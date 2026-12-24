@@ -4113,6 +4113,122 @@ async fn a_request_published_after_root_loss_does_not_hold_the_checkout() {
     );
 }
 
+/// Start an index request and hold it after its admission, before it is written. Its root is
+/// replaced meanwhile, so the runtime closes, and then the root returns. The request is accepted
+/// into the closed runtime. With `asleep`, the close is held until the client sleeps on it.
+/// Returns what the client was told, after the request ran in the next activation (#1889).
+#[cfg(feature = "test-support")]
+async fn index_accepted_by_a_closing_runtime(asleep: bool) -> String {
+    let base = tempfile::tempdir().unwrap();
+    let (root, moved) = (base.path().join("work"), base.path().join("moved"));
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("a.js"), "function a() {}\n").unwrap();
+    let id = identity(&root);
+    let mut registry = CheckoutRegistry::with_roots(roots(base.path()));
+    registry.attach_launch(1, &id).unwrap();
+    let runtime = registry.activate(&id.root_key).unwrap();
+    ready(&runtime).await;
+    let scheduler = runtime.browser_scheduler().unwrap();
+    let store =
+        trellis::testing::retry_admission(|| Store::open(roots(base.path()), identity(&root)));
+    let (admitted_tx, admitted) = std::sync::mpsc::channel();
+    let (write, written) = std::sync::mpsc::channel::<()>();
+    store.set_before_enqueue_hook_for_tests(move || {
+        admitted_tx.send(()).unwrap();
+        let _ = written.recv();
+    });
+    let (closing_tx, closing) = std::sync::mpsc::channel();
+    let (close, closed) = std::sync::mpsc::channel::<()>();
+    if asleep {
+        scheduler.set_closing_hook_for_tests(move || {
+            closing_tx.send(()).unwrap();
+            let _ = closed.recv();
+        });
+    }
+    let (sleeping_tx, sleeping) = std::sync::mpsc::channel();
+    store.set_before_terminal_wait_hook_for_tests(move || {
+        let _ = sleeping_tx.send(());
+    });
+    // A plain thread: a client that is never answered then fails this test, not hangs it.
+    let (answer_tx, answer) = std::sync::mpsc::channel();
+    let indexer = runtime.clone();
+    let options = trellis::indexer::IndexOptions::new(root.clone());
+    std::thread::spawn(move || {
+        let _ = answer_tx.send(indexer.cli_index(&options));
+    });
+    entered(admitted, "the request's admission").await;
+    fs::rename(&root, &moved).unwrap();
+    fs::create_dir(&root).unwrap();
+    let _ = scheduler.submit_watch_event_for_tests(Ok(notify::Event::new(
+        notify::EventKind::Create(notify::event::CreateKind::Any),
+    )
+    .add_path(root.join("a.js"))));
+    if asleep {
+        entered(closing, "the close").await;
+    } else {
+        retired(&scheduler).await;
+    }
+    fs::remove_dir(&root).unwrap();
+    fs::rename(&moved, &root).unwrap();
+    write.send(()).unwrap();
+    if asleep {
+        entered(sleeping, "the client's wait").await;
+        close.send(()).unwrap();
+    }
+    let error =
+        tokio::task::spawn_blocking(move || answer.recv_timeout(trellis::testing::HANG_BACKSTOP))
+            .await
+            .unwrap()
+            .expect("the client was never answered")
+            .expect_err("a closed runtime runs no request");
+    let row = store.earliest_unfinished_request().unwrap().unwrap();
+    // The answer says the request still runs: the next activation completes it.
+    retired(&scheduler).await;
+    registry.disconnect(1);
+    assert!(registry.release(&id.root_key).unwrap());
+    registry.attach_launch(2, &id).unwrap();
+    let next = registry.activate(&id.root_key).unwrap();
+    ready(&next).await;
+    let row = store.request_by_id(&row.id).unwrap().unwrap();
+    assert_eq!(row.state, "done");
+    error.to_string()
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn a_request_accepted_after_its_checkout_closed_ends_its_wait() {
+    let told = index_accepted_by_a_closing_runtime(false).await;
+    assert_eq!(told, trellis::daemon::registry::CLOSED_ACCEPTED);
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn a_client_asleep_on_a_closing_checkout_is_woken_by_the_close() {
+    let told = index_accepted_by_a_closing_runtime(true).await;
+    assert_eq!(told, trellis::daemon::registry::CLOSED_ACCEPTED);
+}
+
+/// #1889: a `gc --run` that arrives after its checkout's worker ended is refused at once.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn a_gc_run_after_the_worker_ended_is_refused() {
+    let base = tempfile::tempdir().unwrap();
+    let checkout = base.path().join("work");
+    fs::create_dir(&checkout).unwrap();
+    let id = identity(&checkout);
+    let mut registry = CheckoutRegistry::with_roots(roots(base.path()));
+    let runtime = idle_detached(&mut registry, &id).await;
+    let scheduler = runtime.browser_scheduler().unwrap();
+    registry.release(&id.root_key).unwrap();
+    retired(&scheduler).await;
+    let error =
+        tokio::task::spawn_blocking(move || scheduler.run_gc_now(trellis::testing::HANG_BACKSTOP))
+            .await
+            .unwrap()
+            .expect_err("no worker is left to run it");
+    assert_eq!(error.to_string(), "index_not_ready: checkout released");
+}
+
 /// A CLI queue read may pass its first root check before rename, then lose
 /// the pathname to legitimate GC before it acquires SH. The protected second
 /// root check must preserve the accepted request's root_changed outcome.

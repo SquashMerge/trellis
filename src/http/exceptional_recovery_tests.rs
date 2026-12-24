@@ -2291,6 +2291,33 @@ fn deferred_full_gate_clears_only_matching_explicit_registration() {
 }
 
 #[cfg(feature = "test-support")]
+/// #1889: a request that finishes just before its runtime closes is reported finished, and one
+/// still open after the close ends the wait.
+#[test]
+fn a_request_wait_reads_the_close_before_the_row() {
+    use crate::daemon::registry::{CLOSED_ACCEPTED, wait_for_request};
+    let (_tmp, store, state, options) = serving_queue_watch_fixture();
+    let queued = state.enqueue_index(&options, None).unwrap();
+    let mut first = true;
+    let row = wait_for_request(&store, &state, &queued.id, || {
+        let row = store.request_by_id(&queued.id)?;
+        // Between this read and the wait's decision, the request finishes and the runtime closes.
+        if std::mem::take(&mut first) {
+            state.worker_step().unwrap();
+            state.request_retire(|_| true);
+            state.worker_step().unwrap();
+            assert!(state.retired());
+            assert_eq!(row.as_ref().unwrap().state, "queued");
+        }
+        Ok(row)
+    })
+    .unwrap();
+    assert_eq!(row.state, "done");
+    let error = wait_for_request(&store, &state, &queued.id, || Ok(Some(queued.clone())))
+        .expect_err("a closed runtime finishes nothing");
+    assert_eq!(error.to_string(), CLOSED_ACCEPTED);
+}
+
 #[test]
 fn causal_watch_ack_follows_published_fifo_and_watch_status() {
     let (_tmp, store, state, options) = serving_queue_watch_fixture();

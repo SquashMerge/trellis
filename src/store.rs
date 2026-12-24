@@ -159,6 +159,8 @@ struct PublicationGate {
     terminal_commits: Mutex<u64>,
     #[cfg(feature = "test-support")]
     test_before_terminal_wait: TestOneShotHook,
+    #[cfg(feature = "test-support")]
+    test_before_enqueue: TestOneShotHook,
     terminal_changed: Condvar,
     /// Set while a live publication's transaction has spilled pages to
     /// `index.db`. In rollback-journal mode that spill takes EXCLUSIVE until

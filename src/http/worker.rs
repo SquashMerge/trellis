@@ -1190,6 +1190,8 @@ impl DaemonState {
         self.store.end_closing();
         *self.runtime.lock().unwrap() = RuntimeState::Retired;
         self.note_state_change();
+        // A client may be asleep on a request accepted too late to be settled here (#1889).
+        self.store.wake_request_waiters();
         if let Some(lifecycle) = self.lifecycle.get() {
             lifecycle();
         }
@@ -1367,7 +1369,7 @@ fn worker_loop_with_wait(
         }
         if inbox.shutdown.load(Ordering::Acquire) {
             if let Some(state) = weak.upgrade() {
-                state.fail_requested_gc();
+                state.close_requested_gc();
             }
             return;
         }
@@ -1375,7 +1377,7 @@ fn worker_loop_with_wait(
             return;
         };
         if matches!(*state.runtime.lock().unwrap(), RuntimeState::Retired) {
-            state.fail_requested_gc();
+            state.close_requested_gc();
             return;
         }
         // A test hold covers the whole iteration: the step and the gc, retention
@@ -1395,7 +1397,7 @@ fn worker_loop_with_wait(
         // A runtime this step retired (a stop or a release) has no further
         // work: end now, so a waiting `gc --run` gets its answer (#1293).
         if matches!(*state.runtime.lock().unwrap(), RuntimeState::Retired) {
-            state.fail_requested_gc();
+            state.close_requested_gc();
             state.note_state_change();
             return;
         }

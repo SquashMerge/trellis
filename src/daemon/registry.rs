@@ -26,6 +26,9 @@ pub const DAEMON_IDLE_DELAY: Duration = Duration::from_secs(30 * 60);
 /// A client wait an explicit daemon stop ended (#1293). The accepted
 /// request is durable and runs on the checkout's next activation.
 pub const STOPPING_ACCEPTED: &str = "daemon_stopping: the daemon is stopping; the accepted request stays queued and runs when the checkout next activates";
+/// A wait on an accepted request whose checkout runtime closed (#1889). The request may also
+/// be running already, on a newer runtime.
+pub const CLOSED_ACCEPTED: &str = "index_not_ready: the checkout closed while the client waited; the accepted request stays accepted and runs with the checkout's next activation";
 /// A closing runtime finishes bounded local work (watcher, session, witness
 /// handles); activation waits this long for it before reporting not ready.
 const RETIRED_WAIT: Duration = Duration::from_secs(5);
@@ -52,6 +55,9 @@ pub use selection::event_checkout;
 #[cfg(feature = "test-support")]
 mod test_support;
 
+#[cfg(test)]
+#[cfg(test)]
+pub(crate) use runtime_cli::wait_for_request;
 #[cfg(test)]
 use runtime_cli::{cli_index_contention, cli_index_request};
 
