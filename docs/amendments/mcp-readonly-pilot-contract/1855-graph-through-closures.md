@@ -3,7 +3,7 @@
 - **Issue:** [#1855](https://github.com/SquashMerge/trellis/issues/1855)
 - **Owner ruling:** on 2026-12-23 the owner decided that the walk continues **through** a closure to the function that contains it, in both directions, and that stopping there with a notice isn't enough ([#1855](https://github.com/SquashMerge/trellis/issues/1855), "Decided")
 - **Date:** 2026-12-23
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** ratified by the supervisor under the owner's delegation, 2026-12-24
 - **Amends:** [`trellis_call_graph` (#40)](../../mcp-readonly-pilot-contract.md#trellis_call_graph-40), [`trellis_outgoing_calls` (W4)](../../mcp-readonly-pilot-contract.md#trellis_outgoing_calls-w4), [Hand-reviewed contract checks](../../mcp-readonly-pilot-contract.md#hand-reviewed-contract-checks-not-executed-tests), [Rooted graph answers](../../semantic-evidence/contract-v1.md#rooted-graph-answers), [Pinned bounded priority algorithm](../../semantic-evidence/contract-v1.md#pinned-bounded-priority-algorithm), [#1598 bounded caller traversal](1598-call-graph-callers.md#amendment-1598-bounded-caller-traversal), [#1674 The summary](1674-answer-completeness.md#the-summary), [#1684 Directional lists and graphs](1684-producer-references-in-native-gaps.md#directional-lists-and-graphs), [#1687 `GraphResult.partial`](../contract-v1/1687-graph-partial-scope.md#graphresultpartial)
 
 `toolVersion` is **84** (previously 83).
@@ -27,9 +27,9 @@ closure, and nothing after it: in `const load = flag ? () => a() : () => b()`, n
 is the whole value. A known limit: a closure in parentheses, behind a cast or after a comment isn't
 found to be the whole value either, so its name gets the `closure` row below. No other declaration
 qualifies. A Rust `static` or a Java field does not, nor does a variable in a named class's
-`static` block, or either name in Python's `a = b = lambda: …`. A known limit: a class without a
-name has no declaration, so in `export default class { static { const load = () => … } }`,
-`load` counts as a file-level name.
+`static` block, or either name in Python's `a = b = lambda: …`. A known limit: a class or
+`function` without a name has no declaration, so a name inside it can count as a file-level
+name: `load` in `export default class { static { const load = () => … } }`.
 
 Call and control ownership (#801) and `Call.ownerSyntaxId` are unchanged.
 
@@ -102,8 +102,8 @@ here are null.
   `complete`.
 
 The row sets `partial`, not `truncated`, and adds no hint. The answer is then never `complete`:
-`completeness.truncated` is true. For callers, the note says that the walk stopped at a closure
-that no named function contains. For callees, when nothing else cut the graph, it says how many
+`completeness.truncated` is true. When nothing else cut the graph, the note says for callers
+that the walk stopped at a closure that no named function contains, and for callees how many
 calls are left out, the sum of the rows. Otherwise it names the other cut, and the `closure`
 rows are still in `frontier`.
 
