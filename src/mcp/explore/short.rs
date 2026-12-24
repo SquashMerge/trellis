@@ -72,9 +72,14 @@ pub(super) fn section(section: &mut Value, uncounted: bool) {
     }
     let mut labels = meta["labels"].take();
     labels["warnings"] = codes;
+    // `paths` left the file out: only this null tells it from an empty file.
+    let left_out = meta["source"].get("contentHash") == Some(&Value::Null);
     clean(&mut meta, &Map::new());
     if !meta.is_object() {
         meta = json!({});
+    }
+    if left_out {
+        meta["source"]["contentHash"] = Value::Null;
     }
     if !defaults.is_empty() {
         meta["defaults"] = Value::Object(defaults);
@@ -566,9 +571,12 @@ fn header(meta: &mut Value, verdicts: Vec<Value>) {
         }
     }
     if meta["source"].is_object() {
-        let source = &meta["source"];
-        meta["source"] =
-            json!({"path":source["document"]["path"],"totalLines":source["totalLines"]});
+        let source = &mut meta["source"];
+        source["path"] = source["document"]["path"].take();
+        omit(source, &["document", "startLine", "endLine"]);
+        if !source["contentHash"].is_null() {
+            omit(source, &["contentHash"]);
+        }
     }
     if meta["metrics"].is_object() {
         reported(&mut meta["metrics"], &["partialFileCount"]);

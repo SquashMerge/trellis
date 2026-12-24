@@ -652,6 +652,15 @@ fn expected_meta(short: &Value, whole: &Value) -> Value {
         let source = &detail["source"];
         meta["source"] =
             json!({"path":source["document"]["path"],"totalLines":source["totalLines"]});
+        // A file that `paths` left out was not read, unlike an empty one.
+        if source["contentHash"].is_null() {
+            assert_eq!(
+                kept["source"].get("contentHash"),
+                Some(&Value::Null),
+                "{kept}"
+            );
+            meta["source"]["contentHash"] = Value::Null;
+        }
     }
     if detail["metrics"].is_object() {
         let metrics = &mut meta["metrics"];

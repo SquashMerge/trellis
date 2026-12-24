@@ -490,6 +490,37 @@ async fn explore_short_shows_stale_and_truncated_answers() {
     assert_eq!(callers["page"]["total"], 2);
 }
 
+/// The `source` of a file that `paths` leave out is not that of an empty file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_tells_a_file_left_out_from_an_empty_one() {
+    let checkout = Checkout::with_files(&[("a.rs", "fn run() {}\n"), ("empty.rs", "")]).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    for (target, paths, expected) in [
+        (
+            "a.rs",
+            json!(["nowhere/**"]),
+            json!({"path":"a.rs","totalLines":0,"contentHash":null}),
+        ),
+        (
+            "empty.rs",
+            json!([]),
+            json!({"path":"empty.rs","totalLines":0}),
+        ),
+        ("a.rs", json!([]), json!({"path":"a.rs","totalLines":1})),
+    ] {
+        let answer = compare(
+            &mut session,
+            json!({"kind":"file","target":target,"aspects":["source"],"paths":paths}),
+            &mut BTreeSet::new(),
+        );
+        assert_eq!(
+            section(&answer, "source")["meta"]["source"],
+            expected,
+            "{answer}"
+        );
+    }
+}
+
 /// A last page read without `expectedBasis` doesn't count the sites of earlier pages, and says so
 /// beside any other reason. One read at a basis counts them all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

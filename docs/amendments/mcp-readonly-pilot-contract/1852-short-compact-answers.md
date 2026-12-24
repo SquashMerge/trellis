@@ -4,7 +4,7 @@
 - **Owner ruling:** on 2026-12-23 the owner approved [#1852](https://github.com/SquashMerge/trellis/issues/1852)'s four cuts (facts written once, internal IDs and byte ranges only in full detail, short evidence samples, and a smaller page with `--text-results`) and the two added call facts, and directed that a compact answer keep every signal and leave its explanation to `detail:"full"`. A ready-made `nextCall` stays complete
 - **Date:** 2026-12-23
 - **Ratification:** proposed, for ratification under the owner's amendment-ratification delegation (2026-11-08)
-- **Amends:** [#1584 closed output and rows](1584-explore.md#closed-output-and-rows), [#1584 metadata](1584-explore.md#exact-metadata-and-closure), [#1584 admission and fit](1584-explore.md#admission-hints-and-fit), [#1640 compact rows and metadata](1640-explore-compact-sections.md#default-compact-rows-and-metadata), [#1672 section defaults](1672-slim-compact-rows.md#section-defaults), [#1672 compact rows](1672-slim-compact-rows.md#compact-rows), [#1672 compact metadata](1672-slim-compact-rows.md#compact-metadata), [#1674 the summary](1674-answer-completeness.md#the-summary), [#1684 Explore display](1684-producer-references-in-native-gaps.md#explore-and-architecture-display), [#1690 Explore and the graph](1690-producer-call-rows.md#explore-and-the-graph), [#1690 call lists](1690-producer-call-rows.md#call-lists), [#1744 metrics rows](1744-explore-metrics.md#rows-metadata-and-labels), [#1744 workspace declaration](1744-explore-workspace-target.md#declaration), [#1825 text results](1825-text-results.md#amendment-1825-whole-results-in-the-text-opt-in), [compact call graphs](1672-slim-compact-rows.md#compact-call-graph), [outgoing calls (W4)](../../mcp-readonly-pilot-contract.md#trellis_outgoing_calls-w4), [incoming calls](../../mcp-readonly-pilot-contract.md#incoming-calls-syntax-tier)
+- **Amends:** [#1584 closed output and rows](1584-explore.md#closed-output-and-rows), [#1584 metadata](1584-explore.md#exact-metadata-and-closure), [#1584 admission and fit](1584-explore.md#admission-hints-and-fit), [#1640 compact rows and metadata](1640-explore-compact-sections.md#default-compact-rows-and-metadata), [#1672 section defaults](1672-slim-compact-rows.md#section-defaults), [#1672 compact rows](1672-slim-compact-rows.md#compact-rows), [#1672 compact metadata](1672-slim-compact-rows.md#compact-metadata), [#1674 the summary](1674-answer-completeness.md#the-summary), [#1684 Explore display](1684-producer-references-in-native-gaps.md#explore-and-architecture-display), [#1690 Explore and the graph](1690-producer-call-rows.md#explore-and-the-graph), [#1690 call lists](1690-producer-call-rows.md#call-lists), [#1744 metrics rows](1744-explore-metrics.md#rows-metadata-and-labels), [#1744 workspace declaration](1744-explore-workspace-target.md#declaration), [#1825 text results](1825-text-results.md#amendment-1825-whole-results-in-the-text-opt-in), [#1856 Explore](1856-references-no-file.md#explore), [compact call graphs](1672-slim-compact-rows.md#compact-call-graph), [outgoing calls (W4)](../../mcp-readonly-pilot-contract.md#trellis_outgoing_calls-w4), [incoming calls](../../mcp-readonly-pilot-contract.md#incoming-calls-syntax-tier)
 
 `toolVersion` is **85** (previously 84, #1855).
 
@@ -20,7 +20,7 @@ report. The description of `trellis_explore` says so, and the test
 `code-mode discovery of the default and explore catalogs stays small` in
 `tests/mcp-catalog-sdk.test.mjs` pins the sentence. Left out are:
 
-- null, and empty lists and objects;
+- null, and empty lists and objects, except the nulls that a rule below keeps;
 - `freshness:"fresh"`, `boundaryReason:"none"` and `disposition:"resolved"`;
 - `partial:false`, `catchingUp:false`, a null `truncationReason`, and empty `warnings` and
   `semanticStatus`, in the envelope and in a section's labels. Of the envelope's fields,
@@ -70,7 +70,7 @@ envelope only.
   `unprovenMentions`, `unreadSource`, `unmeasuredSource`, `macroText` or `unverifiedInclude`
   says it more exactly.
 - `observedOnly` comes with every rules, endpoints and metrics section, except the rules of a
-  file that isn't indexed, and with an endpoint's `declaration` and a partial structure section.
+  symbol or of a file that isn't indexed, and with an endpoint's `declaration` and a partial structure section.
   So it is no news by itself. What the answer counts as not read or not judged has its own code
   beside it.
 - The relation `noFileSelected` concerns has `noFileSelected` in its `limits`.
@@ -158,7 +158,8 @@ opens the group. Only its type, `view` and an external target's shared fields ca
   Its `apps` and `noApp`, the same counts for each app, are full-only. Of its `limitations`,
   those with a count are the codes above, and the fixed texts are full-only.
   `governance` keeps `layerPolicy`, any denied packages and `verdicts`.
-- **`meta.endpoints.query`** is `{extracted}`. **`meta.source`** is `{path, totalLines}`.
+- **`meta.endpoints.query`** is `{extracted}`. **`meta.source`** is `{path, totalLines}`,
+  with `contentHash:null` when `paths` left the file out: it wasn't read, so it isn't empty.
   **`meta.metrics.partialFileCount`** is there when it isn't zero.
 - **`data.omitted`** lists the sections that weren't asked for in one entry,
   `{reason:"not_requested", aspects:[…]}`, after the others.
