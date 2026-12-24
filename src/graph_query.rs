@@ -902,6 +902,9 @@ struct Expansion {
     expanded: BTreeSet<String>,
     /// The owners whose calls a callee graph has read: nodes and closures in them (#1855).
     read: BTreeSet<String>,
+    /// Each inspected node with the closures written in it that aren't its own, and each
+    /// closure's calls (#1855).
+    left_out: Vec<(String, Vec<(String, u64)>)>,
     /// Whether the expansion's budget ran out (#1701).
     interrupted: bool,
 }
@@ -925,6 +928,7 @@ impl Expansion {
             inspected: BTreeSet::new(),
             expanded: BTreeSet::new(),
             read: BTreeSet::new(),
+            left_out: Vec::new(),
             interrupted: false,
         }
     }
@@ -942,9 +946,23 @@ impl Expansion {
             Err(error) if error.is::<GraphBudget>() => {
                 self.interrupted = true;
                 self.pending.clear();
-                Ok(())
             }
-            outcome => outcome,
+            outcome => outcome?,
+        }
+        self.say_left_out();
+        Ok(())
+    }
+
+    /// #1855: after the walk, one `closure` row for each node that holds closure calls the
+    /// walk never read. A call counts once, for the first such node.
+    fn say_left_out(&mut self) {
+        for (node_id, closures) in std::mem::take(&mut self.left_out) {
+            let calls = closures
+                .into_iter()
+                .filter(|(closure, _)| self.read.insert(closure.clone()))
+                .map(|(_, calls)| calls)
+                .sum();
+            add_omission(&mut self.frontier, &node_id, FrontierReason::Closure, calls);
         }
     }
 
@@ -1135,20 +1153,12 @@ impl Expansion {
             .filter_map(|owner| doc.calls.get(owner))
             .flatten()
             .collect();
-        // #1855: calls in closures that belong to no function here are left out, and said so.
-        let left_out: usize = closures
+        let left_out: Vec<_> = closures
             .left_out(&node_id)
-            .filter(|closure| !self.read.contains(*closure))
-            .filter_map(|closure| doc.calls.get(closure))
-            .map(Vec::len)
-            .sum();
-        if left_out > 0 {
-            add_omission(
-                &mut self.frontier,
-                &node_id,
-                FrontierReason::Closure,
-                left_out as u64,
-            );
+            .filter_map(|id| Some((id.to_owned(), doc.calls.get(id)?.len() as u64)))
+            .collect();
+        if !left_out.is_empty() {
+            self.left_out.push((node_id.clone(), left_out));
         }
         local.sort_by_key(|call| {
             (

@@ -389,8 +389,16 @@ pub(super) fn with_graph_references(
             .copied()
             .unwrap_or(0);
         // A subject's emitted rows are a prefix of its standalone stream only when no
-        // graph filter narrowed them.
-        let offset = if handoff.broadened.is_empty() {
+        // graph filter narrowed them, and no other subject has some of its rows: a root
+        // closure has its own, which its function's stream also holds (#1855).
+        let shares = subjects.iter().any(|closure| {
+            crate::closures::is_closure(closure)
+                && closure.syntax_id != subject.syntax_id
+                && closure.document == subject.document
+                && subject.range.start <= closure.range.start
+                && closure.range.end <= subject.range.end
+        });
+        let offset = if handoff.broadened.is_empty() && !shares {
             shown
         } else {
             0
