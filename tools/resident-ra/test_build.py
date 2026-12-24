@@ -41,12 +41,12 @@ class Pinned(unittest.TestCase):
         # macOS one locally, the Linux ones in rust-analyzer-driver-qualify.yml. Each record is
         # checked in beside this file, for the hash the pin names.
         for target, record in (
-                ("aarch64-apple-darwin", "qualification-ra-driver-fbfc9b88f77b.json"),
-                ("aarch64-unknown-linux-gnu", "qualification-ra-driver-fbfc9b88f77b-aarch64-unknown-linux-gnu.json"),
-                ("x86_64-unknown-linux-gnu", "qualification-ra-driver-fbfc9b88f77b-x86_64-unknown-linux-gnu.json")):
+                ("aarch64-apple-darwin", "qualification-ra-driver-e71fec6b0228.json"),
+                ("aarch64-unknown-linux-gnu", "qualification-ra-driver-e71fec6b0228-aarch64-unknown-linux-gnu.json"),
+                ("x86_64-unknown-linux-gnu", "qualification-ra-driver-e71fec6b0228-x86_64-unknown-linux-gnu.json")):
             found = build.pinned(target)
             self.assertIsNotNone(found, target)
-            self.assertEqual(found["tag"], "ra-driver-fbfc9b88f77b")
+            self.assertEqual(found["tag"], "ra-driver-e71fec6b0228")
             self.assertEqual(found["asset"], "trellis-rust-analyzer-driver-" + target)
             qualified = json.loads((Path(build.__file__).parent / record).read_text())
             self.assertEqual(qualified["result"], "passed", target)

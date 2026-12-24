@@ -460,7 +460,7 @@ pub fn prompt_result_for(
     }
     // The grammar, then the apps text (always, #794) and the per-app text when payload.apps
     // lists two or more apps (#783), as the skill's reference files hold them.
-    let explore = matches!(tool_set, super::catalog::ToolSet::Explore);
+    let explore = tool_set.explore_text();
     let head = if explore {
         PROMPT_HEAD
             .replace(
@@ -2250,7 +2250,12 @@ for (const entry of entries.filter(e => ['trellis_rules_check','trellis_rules_ex
                     capped_prompt(&id, envelope.clone(), modern, ToolSet::All)
                 );
                 let explore = capped_prompt(&id, envelope.clone(), modern, ToolSet::Explore);
+                assert_eq!(
+                    explore,
+                    capped_prompt(&id, envelope.clone(), modern, ToolSet::Preview)
+                );
                 let text = instructions(&explore);
+                assert!(!text.contains("trellis_search"));
                 for tool in super::super::catalog::NAMES {
                     assert!(!text.contains(tool), "{tool}: {text}");
                 }

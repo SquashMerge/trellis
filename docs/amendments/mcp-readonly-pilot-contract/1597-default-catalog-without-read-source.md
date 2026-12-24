@@ -37,6 +37,8 @@ bounds the largest catalog, `--tools all --full-output-schemas`.
 
 `toolVersion` is **50** (previously 49, #1590), because the catalog text changes.
 
+*Amended by [#1744: `trellis_search`, and the `preview` tool set](1744-trellis-search.md): a `preview` set lists `trellis_explore` and `trellis_search`.*
+
 ## Declaration body
 
 W3 adds the optional boolean input `includeBody`; a value of any other type fails
