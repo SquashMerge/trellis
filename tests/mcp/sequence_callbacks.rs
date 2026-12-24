@@ -13,13 +13,17 @@ fn publish_with(
     bindings: Vec<Bind>,
     interactions: bool,
 ) -> SequenceView {
-    let state = tempfile::tempdir().unwrap();
-    let root = tempfile::tempdir().unwrap();
-    let mut publisher = Publisher::open(state.path(), root.path());
     let mut spec = Spec::new(files);
     spec.languages = vec![language];
     spec.bindings = bindings;
-    let pin = publisher.publish(&spec);
+    publish_spec(&spec, interactions)
+}
+
+fn publish_spec(spec: &Spec, interactions: bool) -> SequenceView {
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut publisher = Publisher::open(state.path(), root.path());
+    let pin = publisher.publish(spec);
     let seed = syntax_id(publisher.native(), "run");
     let store = &publisher.store;
     if interactions {
@@ -158,6 +162,23 @@ fn a_binding_only_in_a_closure_of_the_seed_uses_semantic_evidence() {
             Some("No semantic binding covers this method's calls; showing syntax.")
         );
     }
+}
+
+/// #1881: with no fresh binding, a stale one in a closure of the seed gives the stale reason.
+#[test]
+fn a_stale_binding_in_a_closure_of_the_seed_gives_the_stale_reason() {
+    let mut spec = Spec::new(&[("a.js", JS_WRAP), ("b.js", JS_OTHER)]);
+    spec.languages = vec![s::Language::Javascript];
+    spec.bindings = vec![bind("anonymous#0", 0, "thing")];
+    spec.requested_version = "v2".into();
+    let view = publish_spec(&spec, false);
+    assert_eq!(view.semantic.tier, EvidenceTier::Syntax);
+    assert_eq!(
+        view.semantic.reason.as_deref(),
+        Some(
+            "Semantic evidence for a.js is stale: it was imported for an earlier version of the file. Showing syntax."
+        )
+    );
 }
 
 /// Negative control: a callback whose calls stay in the seed's own column draws no

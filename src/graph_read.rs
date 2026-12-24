@@ -1238,6 +1238,32 @@ fn seed_gaps(
     Ok(())
 }
 
+/// Whether one of `calls` has a fresh selected binding; `stale` is set when one has a stale one.
+fn calls_are_fresh<'a>(
+    semantic: &SemanticDocument,
+    calls: impl IntoIterator<Item = &'a crate::native_records::Call>,
+    source: &mut dyn GraphSource,
+    stale: &mut bool,
+) -> Result<bool> {
+    for call in calls {
+        match crate::graph_query::call_disposition(Some(semantic), call, source)
+            .map_err(engine_error)?
+            .selected
+        {
+            Some((_, proof))
+                if proof.freshness == sem::Freshness::Fresh
+                    || semantic.projection.is_some()
+                        && proof.freshness != sem::Freshness::Stale =>
+            {
+                return Ok(true);
+            }
+            Some(_) => *stale = true,
+            None => {}
+        }
+    }
+    Ok(false)
+}
+
 /// Why a seed with a selected producer still shows syntax (#522): its coverage is not
 /// usable, or none of its measured calls, or of its closures' (#1881), has a fresh selected
 /// binding. One fresh binding is enough to enrich; the others then keep their own stale or
@@ -1270,31 +1296,17 @@ fn syntax_fallback(
     if calls.is_empty() {
         return Ok(None);
     }
+    let mut stale = false;
+    if calls_are_fresh(semantic, calls, source, &mut stale)? {
+        return Ok(None);
+    }
     let closures = crate::closures::Closures::new(document.declarations.values(), &mut || {
         source.source_bytes(&document.key)
     })?;
-    let mut stale = false;
-    for call in calls.iter().chain(
-        closures
-            .within(seed)
-            .into_iter()
-            .filter_map(|closure| document.calls.get(closure))
-            .flatten(),
-    ) {
-        match crate::graph_query::call_disposition(Some(semantic), call, source)
-            .map_err(engine_error)?
-            .selected
-        {
-            Some((_, proof))
-                if proof.freshness == sem::Freshness::Fresh
-                    || semantic.projection.is_some()
-                        && proof.freshness != sem::Freshness::Stale =>
-            {
-                return Ok(None);
-            }
-            Some(_) => stale = true,
-            None => {}
-        }
+    let closures = closures.within(seed);
+    let inner = closures.iter().filter_map(|id| document.calls.get(*id));
+    if calls_are_fresh(semantic, inner.flatten(), source, &mut stale)? {
+        return Ok(None);
     }
     Ok(Some(if stale {
         format!(
