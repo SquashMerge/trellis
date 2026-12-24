@@ -1898,6 +1898,7 @@ fn outgoing_answer(calls: usize) -> crate::store::mcp_read::McpOutgoingWithLines
         unmeasured: Default::default(),
         before: None,
         end: None,
+        left_out: 0,
     }
 }
 

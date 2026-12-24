@@ -209,6 +209,7 @@ pub fn outgoing_rows(
             unmeasured: facts.unmeasured.clone(),
             before: None,
             end: None,
+            left_out: facts.left_out,
         };
         let page = selection.page(facts.calls.len());
         let sites = outgoing_sites(

@@ -23,7 +23,7 @@ const SENTENCES: [(&str, &str); 3] = [
         "Not seen by a name match: aliases, function values, re-exports, dynamic dispatch, implicit calls, procedural macros.",
     ),
     (
-        "dynamicDispatch",
+        "functionValues",
         "Not seen: dynamic dispatch targets, implicit calls, procedural macro output.",
     ),
     (

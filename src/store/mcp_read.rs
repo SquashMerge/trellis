@@ -66,7 +66,8 @@ pub struct McpReferenceScope<'a> {
     /// Eligible opposite-end documents (source for callers, destination for callees).
     pub documents: Option<&'a BTreeSet<DocumentKey>>,
     pub include_tests: bool,
-    /// The root of an outgoing graph may itself be a test declaration.
+    /// The root of an outgoing graph. When it is itself test code, its uses are kept; those of
+    /// a test closure in a production root are not (#1855).
     pub test_root: Option<&'a str>,
     /// If supplied, start and end must both be in this handler's range.
     pub range: Option<&'a crate::native_records::Range>,
@@ -227,7 +228,9 @@ impl EvidenceResponse {
                 GraphDirection::Callees => (
                     &key.target_document,
                     key.target_test
-                        || (key.source_test && scope.test_root != Some(&subject.syntax_id)),
+                        || (key.source_test
+                            && !(subject.role == crate::native_records::DeclarationRole::Test
+                                && scope.test_root == Some(&subject.syntax_id))),
                 ),
             };
             if (scope.include_tests || !test)
@@ -400,34 +403,57 @@ impl EvidenceResponse {
     }
 
     /// The selected rows that match `subjects` in `direction`, as the `matching` CTE of a
-    /// reference read, and its JSON subject keys.
+    /// reference read, and its JSON subject keys, each with its subject's index.
     fn reference_subjects(
         &self,
+        selected: &ReadRevision,
         direction: GraphDirection,
         subjects: &[&Declaration],
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<(&'static str, String)> {
         let mut keys = Vec::with_capacity(subjects.len());
-        for subject in subjects {
+        // #1855: a closure and its function may both be subjects; its uses count once.
+        let mut seen = BTreeSet::new();
+        for (index, subject) in subjects.iter().enumerate() {
             check()?;
-            let id = id_codec::encode_sid(&subject.syntax_id)
-                .ok_or_else(|| self.corrupt_evidence("store_unavailable: reference subject ID"))?;
-            keys.push((
-                &subject.document.source_set_id,
-                &subject.document.language,
-                &subject.document.path,
-                hex::encode(id),
-            ));
+            let mut ids = vec![subject.syntax_id.clone()];
+            // #1855: a declaration's uses include those of the closures it contains.
+            if direction == GraphDirection::Callees
+                && let Some(scope) = v8_native_scope_for(&self.db, &subject.document, selected)?
+            {
+                let closures = self.mcp_document_closures(&scope)?;
+                ids.extend(
+                    closures
+                        .within(&subject.syntax_id)
+                        .into_iter()
+                        .map(str::to_owned),
+                );
+            }
+            for id in ids {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let id = id_codec::encode_sid(&id).ok_or_else(|| {
+                    self.corrupt_evidence("store_unavailable: reference subject ID")
+                })?;
+                keys.push((
+                    &subject.document.source_set_id,
+                    &subject.document.language,
+                    &subject.document.path,
+                    hex::encode(id),
+                    index,
+                ));
+            }
         }
         let filter = match direction {
-            GraphDirection::Callers => "SELECT s.key AS subject, r.rowid AS fact_row, p.* FROM json_each(?3) s
+            GraphDirection::Callers => "SELECT s.value->>4 AS subject, r.rowid AS fact_row, p.* FROM json_each(?3) s
                 CROSS JOIN semantic_producer_references r INDEXED BY semantic_producer_references_target
                   ON r.target_id=unhex(s.value->>3)
                   AND r.target_language=s.value->>1 AND r.target_path=s.value->>2
                 CROSS JOIN semantic_payloads rp ON rp.payload_id=r.payload_id
                 CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.path=rp.path
                   AND p.language=rp.language AND p.source_set=s.value->>0 AND p.language=s.value->>1",
-            GraphDirection::Callees => "SELECT s.key AS subject, r.rowid AS fact_row, p.* FROM json_each(?3) s
+            GraphDirection::Callees => "SELECT s.value->>4 AS subject, r.rowid AS fact_row, p.* FROM json_each(?3) s
                 JOIN payloads p ON p.source_set=s.value->>0 AND p.language=s.value->>1 AND p.path=s.value->>2
                 JOIN semantic_producer_references r ON r.payload_id=p.payload_id AND r.owner_id=unhex(s.value->>3)",
         };
@@ -448,7 +474,8 @@ impl EvidenceResponse {
         if subjects.is_empty() || producers == "{}" {
             return Ok(());
         }
-        let (filter, subject_rows) = self.reference_subjects(direction, subjects, check)?;
+        let (filter, subject_rows) =
+            self.reference_subjects(selected, direction, subjects, check)?;
         let limit = crate::references::work::site_limit();
         let matched: i64 = self
             .db
@@ -486,7 +513,8 @@ impl EvidenceResponse {
         if subjects.is_empty() || producers == "{}" {
             return Ok(());
         }
-        let (filter, subject_rows) = self.reference_subjects(direction, subjects, check)?;
+        let (filter, subject_rows) =
+            self.reference_subjects(selected, direction, subjects, check)?;
         let sql = reference_sql(
             filter,
             "m.subject,m.fact_row,m.source_set,m.language,m.path,r.start_byte,r.end_byte,
@@ -582,7 +610,8 @@ impl EvidenceResponse {
             (path_set(paths.sources)?, path_set(paths.destinations)?);
         let (filter, subject_rows, fact_rows) = match subjects {
             Some((direction, subjects, rows)) => {
-                let (filter, keys) = self.reference_subjects(direction, subjects, check)?;
+                let (filter, keys) =
+                    self.reference_subjects(selected, direction, subjects, check)?;
                 (filter, keys, Some(rows))
             }
             None => (
@@ -1542,6 +1571,17 @@ fn lookup_keys_refused(error: &anyhow::Error) -> bool {
     message.starts_with("input_bounds_exceeded:") || message.starts_with("unsupported_encoding:")
 }
 
+/// The stored source of a selected document version.
+pub(crate) fn native_source_bytes(db: &Connection, scope: &V8NativeScope) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    super::count_selected_read(|counts| counts.source_reads += 1);
+    Ok(db.query_row(
+        "SELECT source_bytes FROM document_versions WHERE id=?1 AND language=?2 AND path=?3",
+        params![scope.version_id, scope.key.language, scope.key.path],
+        |row| row.get(0),
+    )?)
+}
+
 impl EvidenceResponse {
     fn mcp_document_lookup_keys(
         &self,
@@ -1553,6 +1593,7 @@ impl EvidenceResponse {
             return Ok(keys.clone());
         }
         let declarations = read_native_declarations_v8(&self.db, scope, None, true)?;
+        self.document_closures(scope, &declarations)?;
         let needs_source = scope.key.language == "rust"
             && declarations.iter().any(|declaration| {
                 declaration.name.is_some()
@@ -1644,6 +1685,80 @@ impl EvidenceResponse {
                 .get(&declaration.syntax_id)
             {
                 keys.insert(declaration.syntax_id.clone(), key.clone());
+            }
+        }
+        Ok(keys)
+    }
+
+    /// #1855: a selected document's closures, read once per response.
+    fn mcp_document_closures(
+        &self,
+        scope: &V8NativeScope,
+    ) -> Result<Arc<crate::closures::Closures>> {
+        if let Some(closures) = self.closures.borrow().get(&scope.key) {
+            return Ok(closures.clone());
+        }
+        let declarations = read_native_declarations_v8(&self.db, scope, None, true)?;
+        self.document_closures(scope, &declarations)
+    }
+
+    /// The closures of `declarations`, all of `scope`'s, kept for the response.
+    fn document_closures(
+        &self,
+        scope: &V8NativeScope,
+        declarations: &[Declaration],
+    ) -> Result<Arc<crate::closures::Closures>> {
+        let closures = Arc::new(crate::closures::Closures::new(declarations, &mut || {
+            native_source_bytes(&self.db, scope).map(Some)
+        })?);
+        self.closures
+            .borrow_mut()
+            .insert(scope.key.clone(), closures.clone());
+        Ok(closures)
+    }
+
+    /// #1855: how many calls are left out of `declaration`'s outgoing relation, because they
+    /// are in closures written in it that belong to no named function here.
+    fn mcp_left_out_calls(
+        &self,
+        selected: &ReadRevision,
+        declaration: &Declaration,
+    ) -> Result<usize> {
+        let scope = v8_native_scope_for(&self.db, &declaration.document, selected)?
+            .ok_or_else(|| self.corrupt_evidence("store_unavailable: closure scope absent"))?;
+        let closures = self.mcp_document_closures(&scope)?;
+        let left_out: BTreeSet<&str> = closures.left_out(&declaration.syntax_id).collect();
+        if left_out.is_empty() {
+            return Ok(0);
+        }
+        Ok(read_native_calls_v8(&self.db, &scope, None)?
+            .iter()
+            .filter(|call| left_out.contains(call.owner_syntax_id.as_str()))
+            .count())
+    }
+
+    /// #1855: for each closure among `declarations`, the stable lookup key of its nearest named
+    /// function, by the closure's syntax ID. A closure that no named function holds is left out.
+    pub fn mcp_closure_lookup_keys<'a>(
+        &self,
+        declarations: impl IntoIterator<Item = &'a crate::native_records::Declaration>,
+        pin: IndexPin,
+    ) -> Result<BTreeMap<String, String>> {
+        let selected = self.selected(Some(pin))?;
+        let mut keys = BTreeMap::new();
+        for closure in declarations
+            .into_iter()
+            .filter(|declaration| crate::closures::is_closure(declaration))
+        {
+            let scope = v8_native_scope_for(&self.db, &closure.document, &selected)?
+                .ok_or_else(|| self.corrupt_evidence("store_unavailable: lookup scope absent"))?;
+            let named = self.mcp_document_lookup_keys(&selected, &scope, None)?;
+            let closures = self.mcp_document_closures(&scope)?;
+            if let Some(key) = closures
+                .function(&closure.syntax_id)
+                .and_then(|function| named.get(function))
+            {
+                keys.insert(closure.syntax_id.clone(), key.clone());
             }
         }
         Ok(keys)
@@ -2845,6 +2960,8 @@ pub struct McpOutgoingWithLines {
     /// #1690: the kept calls' count when this page reached their end, so that the producer
     /// references after them can be paged; `None` when more calls follow, or unknown.
     pub end: Option<usize>,
+    /// #1855: the calls in closures written in the owner that aren't its own, so not listed.
+    pub left_out: usize,
 }
 
 /// An outgoing page, its left-out external calls and those of them unproven (#1674), and the
@@ -3033,11 +3150,15 @@ impl EvidenceResponse {
                 self.corrupt_evidence("store_unavailable: selected outgoing source hash mismatch")
             );
         }
-        let mut measured = read_native_calls_v8(&self.db, &scope, Some(symbol_id))?;
+        // #1855: the calls of the closures the declaration contains are its calls too.
+        let closures = self.mcp_document_closures(&scope)?;
+        let mut owners = BTreeSet::from([symbol_id]);
+        owners.extend(closures.within(symbol_id));
+        let mut measured = read_native_calls_v8(&self.db, &scope, None)?;
+        measured.retain(|call| owners.contains(call.owner_syntax_id.as_str()));
         for call in &measured {
             check()?;
-            if !(call.owner_syntax_id == symbol_id
-                && *call.document == scope.key
+            if !(*call.document == scope.key
                 && *call.revision_id == *scope.native_revision_id
                 && *call.provenance_id == *scope.proof_id())
             {
@@ -3588,9 +3709,11 @@ impl EvidenceResponse {
                 0,
                 check,
             )?;
-            // #1856: a file that is not searched leaves no gap in what was.
+            // #1856: a file that is not searched leaves no gap in what was, and leaves out all
+            // of the declaration's calls, not those of its closures alone (#1855).
             if let Some(result) = result.as_mut() {
                 result.unmeasured = Default::default();
+                result.left_out = 0;
             }
             check()?;
             return Ok(result);
@@ -3649,6 +3772,7 @@ impl EvidenceResponse {
             &outgoing.owner.coverage,
             true,
         )?;
+        let left_out = self.mcp_left_out_calls(&selected, &outgoing.owner.declaration)?;
         let calls = outgoing
             .calls
             .into_iter()
@@ -3703,6 +3827,7 @@ impl EvidenceResponse {
             unmeasured,
             before: None,
             end: None,
+            left_out,
         }))
     }
 }
@@ -3959,6 +4084,7 @@ impl EvidenceResponse {
             unmeasured: Default::default(),
             before: None,
             end: Some(0),
+            left_out: 0,
         }))
     }
 
@@ -5038,6 +5164,7 @@ pub(crate) mod producer_reference_tests {
     fn the_site_bound_is_index_served_before_the_sorting_key_pass() {
         let fixture = ReferenceFixture::new();
         let read = fixture.store.evidence_response().unwrap();
+        let selected = read.selected(Some(fixture.pin)).unwrap();
         let db = Connection::open(fixture.store.index_db_path_for_tests()).unwrap();
         let plan = |sql: &str| {
             let mut statement = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
@@ -5062,7 +5189,7 @@ pub(crate) mod producer_reference_tests {
             (GraphDirection::Callees, &fixture.caller),
         ] {
             let (filter, _) = read
-                .reference_subjects(direction, &[subject], &mut || Ok(()))
+                .reference_subjects(&selected, direction, &[subject], &mut || Ok(()))
                 .unwrap();
             let bound = plan(&reference_bound_sql(filter));
             assert!(
@@ -5097,7 +5224,12 @@ pub(crate) mod producer_reference_tests {
         let selected = read.selected(Some(fixture.pin)).unwrap();
         let producers = reference_producers(&read.db, &selected, None).unwrap();
         let (filter, subjects) = read
-            .reference_subjects(GraphDirection::Callers, &[&fixture.target], &mut || Ok(()))
+            .reference_subjects(
+                &selected,
+                GraphDirection::Callers,
+                &[&fixture.target],
+                &mut || Ok(()),
+            )
             .unwrap();
         drop(read);
         let db = Connection::open(fixture.store.index_db_path_for_tests()).unwrap();
@@ -5180,6 +5312,82 @@ pub(crate) mod producer_reference_tests {
                 "work is flat in the documents: {count} vs 64, {measured:?}"
             );
         }
+    }
+
+    /// #1855: `holder`, a function whose closure owns one producer reference, and the closure.
+    fn closure_reference() -> (ReferenceFixture, Declaration, Declaration) {
+        const HOLDER: &str = "pub fn holder() { let run = || target(); run(); }\n";
+        let fixture = ReferenceFixture::with_source_suffix(HOLDER);
+        let holder = fixture.endpoint("holder");
+        let closure = fixture
+            .store
+            .evidence_response()
+            .unwrap()
+            .architecture_reference_document(fixture.pin, &fixture.target.document)
+            .unwrap()
+            .declarations
+            .into_iter()
+            .find(crate::closures::is_closure)
+            .unwrap();
+        let start = fixture.source_text().find("|| target()").unwrap() + 3;
+        let id = id_codec::encode_sid(&closure.syntax_id).unwrap();
+        fixture.edit(&format!(
+            "INSERT INTO semantic_producer_references
+             SELECT payload_id,{start},{end},target_language,target_path,target_id,x'{id}',
+                 provenance_ordinal,json_set(body,'$.ownerSyntaxId','{owner}',
+                     '$.range.start',{start},'$.range.end',{end}),is_call
+             FROM semantic_producer_references WHERE target_path='{path}' LIMIT 1",
+            end = start + "target".len(),
+            id = hex::encode(id),
+            owner = closure.syntax_id,
+            path = fixture.target.document.path,
+        ));
+        (fixture, holder, closure)
+    }
+
+    /// #1855: a function's uses include those its closure owns, once, also when the closure is
+    /// asked for with it, as a call graph from a closure back to its function does.
+    #[test]
+    fn a_function_has_the_references_its_closure_owns_once() {
+        let (fixture, holder, closure) = closure_reference();
+        let totals = |subjects: &[&Declaration]| {
+            fixture
+                .relation(
+                    fixture.pin,
+                    GraphDirection::Callees,
+                    subjects,
+                    &McpReferenceScope::default(),
+                )
+                .totals
+        };
+        assert_eq!(totals(&[&holder]), [1]);
+        assert_eq!(totals(&[&closure, &holder]), [1, 0]);
+    }
+
+    /// #1855: a test closure in a production root: only the root's own test role keeps its uses.
+    #[test]
+    fn a_test_closures_references_are_filtered_from_a_production_root() {
+        let (fixture, holder, closure) = closure_reference();
+        let total = || {
+            fixture
+                .relation(
+                    fixture.pin,
+                    GraphDirection::Callees,
+                    &[&holder],
+                    &McpReferenceScope {
+                        include_tests: false,
+                        test_root: Some(&holder.syntax_id),
+                        ..Default::default()
+                    },
+                )
+                .totals
+        };
+        assert_eq!(total(), [1]);
+        fixture.edit(&format!(
+            "UPDATE native_version_declarations SET role='test' WHERE syntax_id=x'{}'",
+            hex::encode(id_codec::encode_sid(&closure.syntax_id).unwrap())
+        ));
+        assert_eq!(total(), [0]);
     }
 
     /// #1690: a gap candidate is a producer call only when the call's record is an occurrence,
@@ -5420,12 +5628,16 @@ pub(crate) mod producer_reference_tests {
         );
         assert!(read(incoming, &fixture.target, &no_tests).is_empty());
         assert!(read(outgoing, &fixture.caller, &no_tests).is_empty());
+        let caller = Declaration {
+            role: crate::native_records::DeclarationRole::Test,
+            ..fixture.caller.clone()
+        };
         assert_eq!(
             read(
                 outgoing,
-                &fixture.caller,
+                &caller,
                 &McpReferenceScope {
-                    test_root: Some(&fixture.caller.syntax_id),
+                    test_root: Some(&caller.syntax_id),
                     ..no_tests
                 }
             )
