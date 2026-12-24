@@ -622,10 +622,12 @@ class Pages(unittest.TestCase):
         with self.subTest("a caller the other form doesn't count"):
             self.assertFalse(check.same_relation(full, listed(other)))
 
-    def test_a_section_that_hides_the_calls_that_follow(self):
-        change = on(0, lambda d: d["sections"][0]["meta"]["native"]["incoming"]["completeness"].update(truncated=False))
-        with self.assertRaisesRegex(Broken, "calls after"):
-            asker(change).explore("s")
+    def test_a_section_that_hides_the_rows_that_follow(self):
+        """After the first page a call follows; after the second, only references do."""
+        for offset in (0, 2):
+            change = on(offset, lambda d: d["sections"][0]["meta"]["native"]["incoming"]["completeness"].update(truncated=False))
+            with self.subTest(offset), self.assertRaisesRegex(Broken, "says nothing follows"):
+                asker(change).explore("s")
 
     def test_a_row_type_nobody_knows(self):
         with self.assertRaisesRegex(Broken, "unknown type"):

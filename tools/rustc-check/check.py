@@ -512,7 +512,7 @@ class Asker:
 
     def explore(self, symbol):
         """The same relation as an Explore section."""
-        rows, made, references, offset, more, whole = {}, {}, {}, 0, True, None
+        rows, made, references, offset, whole = {}, {}, {}, 0, None
         while offset is not None:
             answer = self.explorer.call("trellis_explore", target=symbol, aspects=["callers"], detail="full", limit=PAGE,
                                         offset=offset, expectedBasis=self.basis)
@@ -525,8 +525,6 @@ class Asker:
             self.pinned(answer, native["documents"])
             self.produced(native)
             calls = [t["row"] for t in tagged if t["type"] == "incoming_call"]
-            if calls and not more:
-                raise Broken("calls after a page that says there are no more")
             meta, completeness = native["incoming"], native["incoming"]["completeness"]
             self.counted(symbol, self.rows(symbol, native, calls, rows), meta)
             self.produced_calls(symbol, [t["row"] for t in tagged if t["type"] == "producerCalls"],
@@ -535,6 +533,8 @@ class Asker:
             whole = self.steady(whole, completeness, section["page"]["total"])
             more = completeness["truncated"]
             offset = self.following(offset, section["page"], len(tagged), more)
+            if offset is not None and not more:
+                raise Broken(f"a page that says nothing follows, and goes on at {offset}")
         return self.answer(symbol, rows, made, references, meta, completeness, section["page"]["total"] - len(rows))
 
     @staticmethod

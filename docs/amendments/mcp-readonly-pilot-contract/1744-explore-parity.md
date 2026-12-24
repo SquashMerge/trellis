@@ -64,8 +64,9 @@ Without `kind`, such a literal stays `not_found`. Its candidates end with
 
 **A pinned last page.** #1700's completeness of a page applies to the `callers` and `callees`
 sections. A last page (`nextOffset` null) past offset 0, read at an `expectedBasis`, counts
-the whole relation the section lists. An unpinned page past offset 0 is `partial`, and its
-note says to pass `expectedBasis`. A page that has a `nextOffset` is never `complete`.
+the whole relation the section lists. An unpinned page past offset 0 is `partial`. On the last
+page its note says to pass `expectedBasis`; when more pages follow, it gives the next offset.
+A page that has a `nextOffset` is never `complete`.
 
 `boundSites` and `unprovenSites` count the whole relation on a page at offset 0, as before, and
 on such a last page. Any other page counts only the native calls it lists, as #1700 does.
