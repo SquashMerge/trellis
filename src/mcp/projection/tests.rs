@@ -757,7 +757,7 @@ fn a_byte_full_graph_hands_its_subjects_off_from_the_restart_node() {
 #[test]
 #[cfg(feature = "test-support")]
 fn a_graph_hands_off_the_function_of_a_root_closure_from_its_start() {
-    use crate::graph_query::GraphDirection::Callees;
+    use crate::graph_query::GraphDirection::{Callees, Callers};
     use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
 
     let fixture = ReferenceFixture::new();
@@ -772,19 +772,20 @@ fn a_graph_hands_off_the_function_of_a_root_closure_from_its_start() {
     relation.groups = vec![Vec::new(), row.groups[0].clone()];
     relation.totals = vec![0, 3];
     relation.call_totals = vec![0, 0];
-    let handoff = Handoff::new(&serde_json::Map::new(), Callees, fixture.pin, true).unwrap();
     let envelope = json!({"requestId":1,"truncated":false,"data":{"result":{"nodes":[
         {"declaration":{"syntaxId":closure.syntax_id}},
         {"declaration":{"syntaxId":function.syntax_id}}],"edges":[]}}});
-    let offset = |closure: &crate::native_records::Declaration| {
+    let offset = |closure: &crate::native_records::Declaration, direction| {
+        let handoff = Handoff::new(&serde_json::Map::new(), direction, fixture.pin, true).unwrap();
         let subjects = [closure, function];
         let answer =
             with_graph_references(envelope.clone(), true, &relation, &subjects, &handoff).unwrap();
         answer["data"]["producerHandoff"]["subjects"][0]["offset"].clone()
     };
-    assert_eq!(offset(&closure), 0);
-    // Any other subject beside it shares none.
-    assert_eq!(offset(&fixture.target), 1);
+    assert_eq!(offset(&closure, Callees), 0);
+    // Any other subject beside it shares none, and neither do the uses of the two.
+    assert_eq!(offset(&fixture.target, Callees), 1);
+    assert_eq!(offset(&closure, Callers), 1);
 }
 
 /// #1690 (D2): a call list page whose first row, here a producer reference, cannot fit even

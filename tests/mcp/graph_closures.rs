@@ -53,8 +53,12 @@ fn publish(spec: &Spec) -> Published {
 
 impl Published {
     fn query(&self, root: &str) -> GraphQuery {
+        self.query_id(syntax_id(self.publisher.native(), root))
+    }
+
+    fn query_id(&self, root_syntax_id: String) -> GraphQuery {
         GraphQuery {
-            root_syntax_id: syntax_id(self.publisher.native(), root),
+            root_syntax_id,
             semantic_producer_id: Some(graph_fixtures::PRODUCER.into()),
             depth: 3,
             max_nodes: 150,
@@ -87,6 +91,13 @@ impl Published {
             .outcome
             .unwrap()
     }
+}
+
+/// The syntax ID of the one file's module.
+fn module_id(native: &trellis::native_records::Artifact) -> String {
+    let mut modules = native.declarations.iter();
+    let module = modules.find(|d| d.kind == "module" && d.ancestors.is_empty());
+    module.unwrap().syntax_id.clone()
 }
 
 /// Each node's name (`||` for a closure) and depth, in the answer's order.
@@ -230,6 +241,12 @@ fn closures_link_in_every_indexed_language() {
             s::Language::Typescript,
             "a.ts",
             "function target() {}\nclass Panel {\n  middle = () => target();\n  top() { this.middle(); }\n}\n",
+            "middle",
+        ),
+        (
+            s::Language::Javascript,
+            "a.js",
+            "function target() {}\nconst Panel = class {\n  middle = () => target();\n  top() { this.middle(); }\n};\n",
             "middle",
         ),
         (
@@ -520,6 +537,63 @@ fn callees_say_which_closure_calls_they_leave_out() {
     assert!(!form.partial);
 }
 
+/// The file's module holds the closures of its own code, though no `ancestors` names it.
+#[test]
+fn a_file_module_says_which_closure_calls_it_leaves_out() {
+    for (language, path, text, calls) in [
+        (
+            s::Language::Javascript,
+            "a.js",
+            "function target() {}\nfunction each(f) {}\neach(() => target());\n",
+            1,
+        ),
+        (
+            s::Language::Javascript,
+            "a.js",
+            "function target() {}\nconst load = debounce(() => target());\n",
+            1,
+        ),
+        // One declaration, as long as the file: the closure's own.
+        (s::Language::Javascript, "a.js", "() => target()", 1),
+        (
+            s::Language::Python,
+            "a.py",
+            "def target():\n    pass\neach(lambda: target())\n",
+            1,
+        ),
+        // Named functions have these.
+        (
+            s::Language::Javascript,
+            "a.js",
+            "function target() {}\nconst load = () => target();\nfunction form() { return () => target(); }\n",
+            0,
+        ),
+    ] {
+        let mut spec = Spec::new(&[(path, text)]);
+        spec.languages = vec![language];
+        let published = publish(&spec);
+        let mut query = published.query_id(module_id(published.publisher.native()));
+        query.depth = 1;
+        let callees = published
+            .answer(&query, GraphDirection::Callees)
+            .outcome
+            .unwrap();
+        let rows: Vec<_> = callees
+            .frontier
+            .iter()
+            .filter(|row| row.reason == FrontierReason::Closure)
+            .map(|row| (row.node_id == query.root_syntax_id, row.omitted_calls))
+            .collect();
+        let expected = if calls == 0 {
+            vec![]
+        } else {
+            vec![(true, calls)]
+        };
+        assert_eq!(rows, expected, "{text}");
+        assert_eq!(callees.partial, calls > 0, "{text}");
+    }
+}
+
 /// A closure's calls are left out once, and only when the walk never reads them.
 #[test]
 fn a_left_out_call_counts_once_and_never_when_it_is_shown() {
@@ -806,6 +880,11 @@ fn closures_obey_the_bounds_filters_and_prefixes() {
 }
 
 async fn checkout(spec: &Spec) -> Checkout {
+    checkout_and_module(spec).await.0
+}
+
+/// The checkout, and the syntax ID of its one file's module.
+async fn checkout_and_module(spec: &Spec) -> (Checkout, String) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("checkout");
     std::fs::create_dir_all(root.join(".git")).unwrap();
@@ -819,10 +898,11 @@ async fn checkout(spec: &Spec) -> Checkout {
         .mcp_prepare_virgin_queue_for_tests()
         .unwrap();
     publisher.publish(spec);
+    let module = module_id(publisher.native());
     drop(publisher);
     let topology =
         TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
-    Checkout::published(temp, identity, topology).await
+    (Checkout::published(temp, identity, topology).await, module)
 }
 
 fn ask(session: &mut Session, tool: &str, arguments: Value) -> Value {
@@ -1058,6 +1138,42 @@ async fn callees_that_leave_out_closure_calls_are_never_complete() {
             assert_eq!(completeness["truncated"], true, "{completeness}");
             assert_eq!(completeness["note"], json!(note), "{completeness}");
         }
+    }
+}
+
+/// A file module's callees leave out the calls of its code's closures in every answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_modules_callees_are_partial_with_a_closure() {
+    let mut spec = Spec::new(&[(
+        "src/a.js",
+        "function target() {}\nfunction each(f) {}\neach(() => target());\n",
+    )]);
+    spec.languages = vec![s::Language::Javascript];
+    let (checkout, module) = checkout_and_module(&spec).await;
+    let mut session = checkout.session(ToolSet::All);
+    let mut explorer = checkout.session(ToolSet::Explore);
+    let outgoing = ask(
+        &mut session,
+        "trellis_outgoing_calls",
+        json!({"schemaVersion":1,"symbolId":module}),
+    );
+    let graph = ask(
+        &mut session,
+        "trellis_call_graph",
+        json!({"schemaVersion":1,"symbolId":module,"direction":"callees"}),
+    );
+    let explore = explorer.explore(json!({"schemaVersion":1,"target":module,"kind":"symbol",
+        "aspects":["callees"]}));
+    assert_eq!(outgoing["data"]["calls"].as_array().unwrap().len(), 1);
+    for completeness in [
+        &outgoing["data"]["completeness"],
+        &graph["data"]["completeness"],
+        &explore["data"]["sections"][0]["meta"]["native"]["outgoing"]["completeness"],
+    ] {
+        assert_eq!(completeness["status"], "partial", "{completeness}");
+        assert_eq!(completeness["truncated"], true, "{completeness}");
+        let note = completeness["note"].as_str().unwrap();
+        assert!(note.contains("1 call in closures"), "{note}");
     }
 }
 
