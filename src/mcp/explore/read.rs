@@ -1358,6 +1358,7 @@ fn prospective_attempt(
         modern: cx.modern,
         tiers: &Default::default(),
         compact,
+        text_results: cx.text_results,
     };
     let resolved = candidate("file", path, path, json!({"path":path,"indexed":false}));
     frame.sections(&resolved, &sections, &omitted, check)

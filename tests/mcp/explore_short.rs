@@ -315,10 +315,7 @@ async fn explore_short_every_partial_answer_says_why() {
             "[package]\nname = \"srv\"\nversion = \"0.1.0\"\n",
         ),
         ("src/lib.rs", hidden.as_str()),
-        (
-            "src/main.rs",
-            "async fn health() {}\nfn router() -> Router { Router::new().route(\"/health\", get(health)) }\n",
-        ),
+        ("src/main.rs", "fn main() {}\n"),
         ("web/bad.js", "const broken = ;\n"),
         (
             ".trellis/rules.toml",
@@ -327,6 +324,8 @@ async fn explore_short_every_partial_answer_says_why() {
     ];
     let checkout = Checkout::with_files(&sources).await;
     let mut session = checkout.session(ToolSet::Explore);
+    let routes = Checkout::with_files(&files()).await;
+    let mut routes = routes.session(ToolSet::Explore);
     let mut missing = Vec::new();
     for (kind, target, aspect, code) in [
         ("symbol", "src/lib.rs::hides", "callees", "unmeasuredSource"),
@@ -340,8 +339,13 @@ async fn explore_short_every_partial_answer_says_why() {
         ("workspace", ".", "rules", "observedOnly"),
         ("endpoint", "GET /health", "declaration", "observedOnly"),
     ] {
+        let session = if kind == "endpoint" {
+            &mut routes
+        } else {
+            &mut session
+        };
         let answer = compare(
-            &mut session,
+            session,
             json!({"kind":kind,"target":target,"aspects":[aspect]}),
             &mut BTreeSet::new(),
         );
@@ -566,7 +570,7 @@ async fn explore_short_calls_in_macros_are_marked() {
     for compact in [true, false] {
         let listed = tools.ask(
             "trellis_incoming_calls",
-            json!({"schemaVersion":1,"lookupKey":"src/lib.rs::price","compact":compact}),
+            json!({"schemaVersion":1,"lookupKey":"src/lib.rs::price","compact":compact,"limit":50}),
         );
         let listed = listed["data"]["callers"].as_array().unwrap().clone();
         let marked: Vec<_> = marks(listed)
