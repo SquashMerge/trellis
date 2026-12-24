@@ -497,7 +497,8 @@ async fn explore_rules_routing_is_deterministic() {
                 {"aspect":"references","reason":"not_requested"},
                 {"aspect":"endpoints","reason":"not_requested"},
                 {"aspect":"source","reason":"not_requested"},
-                {"aspect":"metrics","reason":"not_requested"}
+                {"aspect":"metrics","reason":"not_requested"},
+                {"aspect":"structure","reason":"not_requested"}
             ])
         );
         let metrics = explore(
@@ -517,7 +518,8 @@ async fn explore_rules_routing_is_deterministic() {
                 {"aspect":"rules","reason":"not_requested"},
                 {"aspect":"endpoints","reason":"not_requested"},
                 {"aspect":"source","reason":"not_requested"},
-                {"aspect":"metrics","reason":"not_applicable"}
+                {"aspect":"metrics","reason":"not_applicable"},
+                {"aspect":"structure","reason":"not_requested"}
             ])
         );
     }
@@ -528,7 +530,8 @@ async fn explore_rules_routing_is_deterministic() {
         ),
         (
             json!({"schemaVersion":1,"target":"no-call"}),
-            json!([{"kind":"rule","target":"no-calls"}]),
+            // #1783: without a kind, a valid path may be a file about to be written.
+            json!([{"kind":"rule","target":"no-calls"},{"kind":"file","target":"no-call"}]),
         ),
         (
             json!({"schemaVersion":1,"target":"no_such_rule_anywhere","kind":"rule"}),
@@ -556,7 +559,7 @@ async fn explore_rules_routing_is_deterministic() {
     // Another explicit kind misses a rule's name, and points at the rule.
     let answer = explore(
         &mut session,
-        json!({"schemaVersion":1,"target":"$layers","kind":"file"}),
+        json!({"schemaVersion":1,"target":"$layers","kind":"layer"}),
     );
     assert_eq!(answer["error"]["code"], "unsupported_target", "{answer}");
     let alternative = &answer["error"]["alternative"];
@@ -566,6 +569,17 @@ async fn explore_rules_routing_is_deterministic() {
         json!({"schemaVersion":1,"target":alternative["target"],"kind":alternative["kind"]}),
     );
     success(&answer);
+    // #1783: as an explicit file, the same text is the path of a file about to be written.
+    let answer = explore(
+        &mut session,
+        json!({"schemaVersion":1,"target":"$layers","kind":"file"}),
+    );
+    success(&answer);
+    assert_eq!(
+        answer["data"]["resolved"]["identity"],
+        json!({"path":"$layers","indexed":false}),
+        "{answer}"
+    );
     // A malformed instance is `invalid_request`.
     let target = json!({"sourceSetId":"s","language":"rust","path":"src/lib.rs",
         "sid":"sid:v1:00000000000000000000000000000000"});

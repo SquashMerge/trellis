@@ -11,7 +11,10 @@ use trellis::mcp::catalog::{OutputSchemas, ToolSet, advertised};
 /// unresolved and self references.
 fn files() -> Vec<(&'static str, &'static str)> {
     vec![
-        ("web/package.json", "{\"name\":\"shop\"}\n"),
+        (
+            "web/package.json",
+            "{\"name\":\"shop\",\"dependencies\":{\"react\":\"18.0.0\"}}\n",
+        ),
         (
             "web/src/main.js",
             "import '../../lib/util.js';\nimport './view.js';\nimport React from 'react';\nimport './missing.js';\n",
@@ -22,7 +25,10 @@ fn files() -> Vec<(&'static str, &'static str)> {
         ),
         ("web/src/view.test.js", "import './view.js';\n"),
         ("web/shared/s.js", "export const s = 1;\n"),
-        ("admin/package.json", "{\"name\":\"shop\"}\n"),
+        (
+            "admin/package.json",
+            "{\"name\":\"shop\",\"dependencies\":{\"react\":\"18.0.0\",\"lodash\":\"4.0.0\"}}\n",
+        ),
         (
             "admin/main.js",
             "import '../lib/util.js';\nimport '../web/src/view.js';\nimport React from 'react';\nimport _ from 'lodash';\n",
@@ -59,9 +65,14 @@ fn classic(session: &mut Session, fields: Value) -> Value {
 
 /// One view's rows as the classic tool writes them: the group texts, not their selectors.
 fn view(answer: &Value, view: &str) -> Vec<Value> {
-    rows(section(answer, "structure"), "reference_group")
+    let section = section(answer, "structure");
+    rows(section, "reference_group")
         .into_iter()
-        .filter(|row| row["view"] == view)
+        .filter(|row| {
+            *row.get("view")
+                .unwrap_or(&section["meta"]["defaults"]["view"])
+                == view
+        })
         .map(|row| {
             let end = |end: &Value| end.get("group").unwrap_or(end).clone();
             json!({"source":end(&row["source"]),"target":end(&row["target"]),
@@ -233,6 +244,7 @@ async fn explore_structure_pages_across_views() {
     let whole_section = section(&whole, "structure").clone();
     let expected = whole_section["rows"].as_array().unwrap().clone();
     let total = expected.len();
+    let mut any_crossed = false;
     for limit in [1, 2, 3] {
         let mut listed = Vec::new();
         let mut crossed = false;
@@ -290,12 +302,13 @@ async fn explore_structure_pages_across_views() {
         let mut expected = expected.clone();
         expected[0]["row"].as_object_mut().unwrap().remove("list");
         assert_eq!(listed, expected, "limit {limit}");
-        assert_eq!(
-            crossed,
-            limit > 1 || !total.is_multiple_of(limit),
-            "limit {limit}"
-        );
+        let first_view = whole_section["meta"]["structure"]["views"][0]["total"]
+            .as_u64()
+            .unwrap() as usize;
+        assert_eq!(crossed, !first_view.is_multiple_of(limit), "limit {limit}");
+        any_crossed |= crossed;
     }
+    assert!(any_crossed, "some page holds rows of both views");
 }
 
 /// Each native end's `target` opens its group, `noApp` opens none, and a compact row leaves
@@ -338,7 +351,8 @@ async fn explore_structure_selectors_round_trip() {
                     continue;
                 }
                 let opened = session.explore(json!({"schemaVersion":1,
-                    "kind":end["target"]["kind"],"target":end["target"]["target"]}));
+                    "kind":end["target"]["kind"],"target":end["target"]["target"],
+                    "aspects":["structure"]}));
                 success(&opened);
                 assert_eq!(opened["data"]["resolved"]["kind"], *view, "{opened}");
             }
@@ -351,6 +365,8 @@ async fn explore_structure_selectors_round_trip() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_structure_applicability_and_invalid_rules() {
     let mut with_rules = files();
+    // A layer names its app, so the names here are distinct.
+    with_rules[0].1 = "{\"name\":\"web\"}\n";
     with_rules.push((
         ".trellis/rules.toml",
         "version = 1\n[layers.web]\napp = \"web\"\norder = 1\npaths = [\"web/**\"]\n",
@@ -396,4 +412,62 @@ async fn explore_structure_applicability_and_invalid_rules() {
     assert_eq!(view(&directory, "directory"), view(&before, "directory"));
     let workspace = explore(&mut session, json!({"target":".","kind":"workspace"}));
     assert_eq!(workspace["error"]["code"], "invalid_rules", "{workspace}");
+}
+
+/// An authored app has no manifest: its group is #837's `[apps.<name>]`, which its name opens.
+/// A checkout without an app has one group, `noApp`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_structure_authored_apps_and_no_apps() {
+    let mut authored = files();
+    authored.push((
+        ".trellis/rules.toml",
+        "version = 1\n[apps.console]\nroots = [\"admin\"]\n",
+    ));
+    let checkout = Checkout::with_files(&authored).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let answer = explore(
+        &mut session,
+        json!({"target":".","kind":"workspace","detail":"full"}),
+    );
+    success(&answer);
+    assert_eq!(
+        view(&answer, "app"),
+        groups(&classic(
+            &mut checkout.session(ToolSet::Default),
+            json!({"groupBy":"package"})
+        ))
+    );
+    let rows_of = rows(section(&answer, "structure"), "reference_group");
+    let console = rows_of
+        .iter()
+        .find(|row| row["source"]["group"] == "[apps.console]")
+        .expect("the authored app's group");
+    assert_eq!(
+        console["source"]["target"],
+        json!({"kind":"app","target":"console"})
+    );
+    let opened = explore(&mut session, json!({"target":"console","kind":"app"}));
+    success(&opened);
+
+    let checkout = Checkout::with_files(&[
+        ("a/one.js", "import '../b/two.js';\n"),
+        ("b/two.js", "export const two = 2;\n"),
+    ])
+    .await;
+    let answer = explore(
+        &mut checkout.session(ToolSet::Explore),
+        json!({"target":".","kind":"workspace"}),
+    );
+    success(&answer);
+    assert_eq!(
+        view(&answer, "app")
+            .iter()
+            .map(|row| (
+                row["source"].clone(),
+                row["target"].clone(),
+                row["sites"].clone()
+            ))
+            .collect::<Vec<_>>(),
+        [(json!("noApp"), json!("noApp"), json!(1))]
+    );
 }

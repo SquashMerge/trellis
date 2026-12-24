@@ -99,7 +99,7 @@ async fn explore_app_rules_equal_the_classic_app_bucket() {
                     from_outside |= app == "web"
                         && expected
                             .iter()
-                            .any(|row| row["source"].to_string().contains("lib/util.js"));
+                            .any(|row| row["target"]["path"] == "lib/util.js");
                 }
                 assert_eq!(
                     without_hint(rows(&rules, tag)),

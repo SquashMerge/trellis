@@ -51,6 +51,9 @@ passes the `trellis_rules_for` path validator (#1376). Any other such literal is
   architecture core, so it never answers `building`. `partial` is false.
 - A path outside `paths` gives an empty section with total 0.
 - It fails `rules_not_found`, `invalid_rules`, `bounded_work` or `invalid_request`.
+- With `kind:"file"`, this replaces the lookup failures of #1639 and #1705: a rule name, a tool
+  name, the rules file's path or a mistyped path is a prospective file too. Every other kind,
+  and no kind, keeps them.
 
 Without `kind`, such a literal stays `not_found`. Its candidates end with
 `{kind:"file",target:<path>}`, after at most four ranked suggestions.

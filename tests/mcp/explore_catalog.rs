@@ -117,6 +117,76 @@ async fn explore_workspace_1775_startup_failure_schemas() {
     assert!(building["error"].get("retryAfterMs").is_some());
     assert!(building["error"].get("indexState").is_none());
     assert!(building.get("data").is_none());
+    // #1783: asked for with others, `structure` is named as what is not ready, with whatever
+    // else waits for the core, and the offered rest does answer.
+    let clock = Arc::downgrade(&runtime);
+    // Spends the wait for the owner, but not the answer reserve.
+    runtime.set_mcp_building_gate_for_tests(Arc::new(move || {
+        clock
+            .upgrade()
+            .unwrap()
+            .advance_mcp_clock_for_tests(std::time::Duration::from_secs(4));
+    }));
+    let clock = runtime.clone();
+    let mut session = checkout.hooked(
+        ToolSet::Explore,
+        trellis::mcp::TransportHooksForTests {
+            paused_clock_for_tests: Some(Arc::new(move || clock.mcp_call_clock_now_for_tests())),
+            ..Default::default()
+        },
+    );
+    for (target, kind, aspects, waiting, ready) in [
+        (
+            ".",
+            "workspace",
+            json!(["declaration", "structure"]),
+            "structure",
+            Some("declaration"),
+        ),
+        (
+            ".",
+            "workspace",
+            json!(["rules", "structure", "metrics"]),
+            "rules, structure",
+            Some("metrics"),
+        ),
+        (
+            "src",
+            "directory",
+            json!(["structure", "metrics", "source"]),
+            "structure",
+            Some("metrics"),
+        ),
+        (
+            "src",
+            "directory",
+            json!(["declaration", "structure"]),
+            "declaration, structure",
+            None,
+        ),
+        ("src", "directory", json!(["structure"]), "", None),
+    ] {
+        let answer = session.explore(json!({"schemaVersion":1,"target":target,"kind":kind,
+            "aspects":aspects}));
+        assert_eq!(answer["error"]["code"], "building", "{answer}");
+        assert_eq!(answer["error"]["retryable"], true, "{answer}");
+        let message = answer["error"]["message"].as_str().unwrap();
+        let named = match (waiting, ready) {
+            ("", _) => "retry shortly".to_owned(),
+            (_, None) => format!("retry shortly. Not ready: {waiting}"),
+            (_, Some(ready)) => {
+                format!("retry shortly. Not ready: {waiting}; {ready} can be asked for now")
+            }
+        };
+        assert!(message.ends_with(&named), "{message}");
+        if let Some(ready) = ready {
+            success(
+                &session.explore(json!({"schemaVersion":1,"target":target,"kind":kind,
+                "aspects":[ready]})),
+            );
+        }
+    }
+    drop(session);
     let mut progressed = building.clone();
     progressed["error"]["progress"] = json!({"phase":"reading","completed":1,"total":2});
     pairs.push(

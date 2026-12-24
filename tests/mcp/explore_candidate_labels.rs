@@ -295,6 +295,6 @@ async fn type_member_lookup_runs_past_the_fuzzy_cutoff() {
         "trellis_explore",
         json!({"schemaVersion":1,"target":typo}),
     );
-    assert_eq!(failure["error"]["candidates"], json!([]), "{failure}");
-    assert_eq!(text, "trellis_explore failed: not_found: Not found");
+    assert!(ranked(&failure, &typo).is_empty(), "{failure}");
+    assert!(text.starts_with("trellis_explore failed: not_found: Not found; "));
 }

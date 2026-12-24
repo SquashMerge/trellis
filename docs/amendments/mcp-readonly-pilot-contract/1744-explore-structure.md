@@ -72,4 +72,13 @@ page (default 20, 1–50), within the 24,576-byte page target. Offsets, `expecte
 
 The section reads the published architecture core and never builds one. `invalid_rules` fails
 only the `app` view, so a directory target answers under a missing or invalid rules file.
-`building` and `deadline_exceeded` are typed failures of the whole call.
+`building`, `bounded_work` and `deadline_exceeded` are typed failures of the whole call.
+
+Interpretation of design §2.3, which names `building` for the app view: the failure follows
+from reading the architecture core, so it is the same for apps, layers, directories and the
+workspace. Nothing is omitted instead, since an omission never hides an attempted read (#1584).
+
+When a call asked for `structure` with other aspects, the `building` message names every
+requested aspect that waits for the core. For a workspace or directory target it also names
+the requested aspects that can be asked for now; any other target is itself resolved from the
+core.

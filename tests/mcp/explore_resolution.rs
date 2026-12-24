@@ -477,6 +477,7 @@ async fn explore_resolution_each_kind_resolves_with_its_defaults() {
             "endpoints",
             "source",
             "metrics",
+            "structure",
         ]
         .into_iter()
         .filter(|aspect| !aspects.contains(aspect))
@@ -495,7 +496,8 @@ async fn explore_resolution_each_kind_resolves_with_its_defaults() {
             {"aspect":"references","reason":"not_requested"},
             {"aspect":"endpoints","reason":"not_requested"},
             {"aspect":"source","reason":"not_requested"},
-            {"aspect":"metrics","reason":"not_requested"}])
+            {"aspect":"metrics","reason":"not_requested"},
+            {"aspect":"structure","reason":"not_requested"}])
     );
     for (target, kind) in [
         ("src/lib.rs::caller", "symbol"),
@@ -515,7 +517,8 @@ async fn explore_resolution_each_kind_resolves_with_its_defaults() {
                 {"aspect":"rules","reason":"not_requested"},
                 {"aspect":"endpoints","reason":"not_requested"},
                 {"aspect":"source","reason":"not_requested"},
-                {"aspect":"metrics","reason":"not_applicable"}
+                {"aspect":"metrics","reason":"not_applicable"},
+                {"aspect":"structure","reason":"not_requested"}
             ])
         );
     }

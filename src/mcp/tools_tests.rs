@@ -1644,9 +1644,8 @@ fn explore_metrics_1775_schema_and_validation() {
             uint
         );
     }
-    // #1783: each progress shape has one use, so it is written there.
-    let failure = &output["oneOf"][1]["properties"]["error"];
-    let startup = &failure["else"]["then"]["properties"]["progress"];
+    let startup = crate::mcp::schema_form::expanded(&json!({
+        "$defs":authored["outputSchema"]["$defs"],"$ref":"#/$defs/StartupProgress"}));
     assert_eq!(startup["type"], json!(["object", "null"]));
     assert_eq!(startup["properties"]["completed"], uint);
     assert_eq!(startup["properties"]["total"]["anyOf"][0], uint);
@@ -1686,7 +1685,7 @@ fn explore_structure_and_endpoint_instance_validation() {
     ] {
         check(name, &with(bad), "invalid_request");
     }
-    let basis = json!({"indexGeneration":"g","indexRevision":1});
+    let basis = json!({"indexGeneration":"00000000-0000-4000-8000-000000000001","indexRevision":1});
     let configured = json!({"ordinal":1,"configuration":{"path":".trellis/rules.toml",
         "contentHash":"a","rulesVersion":"architecture-rules:v1"}});
     for instance in [&configured, &json!({"ordinal":0,"configuration":null})] {
@@ -1743,14 +1742,18 @@ fn explore_failure_branch_is_the_shared_failure() {
         let error = &mut ours["properties"]["error"];
         assert_eq!(
             error["then"]["properties"]["progress"],
+            json!({"$ref":"#/$defs/BuildingProgress"})
+        );
+        assert_eq!(
+            schema["$defs"]["BuildingProgress"],
             original_error["properties"]["progress"]
         );
         assert_eq!(error["then"]["properties"]["indexState"], false);
         // Every branch types `progress` or forbids it, so the property itself is open.
         assert_eq!(error["properties"]["progress"], json!({}));
         assert_eq!(
-            error["else"]["then"]["properties"]["progress"]["type"],
-            json!(["object", "null"])
+            error["else"]["then"]["properties"]["progress"],
+            json!({"$ref":"#/$defs/StartupProgress"})
         );
         assert_eq!(error["else"]["if"], json!({"required":["indexState"]}));
         assert_eq!(
