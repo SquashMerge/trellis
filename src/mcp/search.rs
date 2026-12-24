@@ -81,131 +81,27 @@ pub(super) fn search_read<'a>(
             "revision conflict: expected basis differs from admitted head"
         );
         // #851: the ranked hits in the app's files, before the limit.
-        let in_app = match app_files(runtime, response, id, app, &mut check)? {
-            Ok(Some(files)) => {
-                let paths = response.mcp_vid_paths(pin)?;
-                Some((files, paths))
-            }
-            Ok(None) => None,
+        let files = match app_files(runtime, response, id, app, &mut check)? {
+            Ok(files) => files,
             Err(envelope) => return Ok(envelope),
         };
-        let policy = response.mcp_search_policy(query, pin, role, &mut check)?;
-        let service = runtime.search_service();
-        let head = runtime.browser_scheduler()?.search_head_slot(false);
-        if service.is_some_and(|service| service.model_configured())
-            && let Some(head) = &head
-        {
-            head.fault()?;
-        }
-        let warm = match (&head, service, prepared.model_id()) {
-            (Some(head), Some(service), Some(model)) => {
-                head.declarations(pin, model, service.cache_epoch())?
-            }
-            _ => None,
-        };
-        let rank_cx = RankCx {
-            runtime,
-            response,
+        let query = RankedQuery {
             prepared,
             query,
+            role,
+            files: files.as_deref(),
             pin,
-            policy: &policy,
-            service,
-            head: &head,
         };
-        let resident = if let Some(declarations) = warm {
-            rank_resident(rank_cx, declarations, &mut check)?
-        } else {
-            None
+        let (ranked, search_index) = match ranked_query(id, runtime, response, query, &mut check)? {
+            Ok(ranked) => ranked,
+            Err(envelope) => return Ok(envelope),
         };
-        let resident_used = resident.is_some();
-        let mut head_pending = None;
-        let (declarations, ranked, lexical) = match resident {
-            Some(resident) => resident,
-            None if head.is_some() => {
-                let (pending, cold) = rank_cold_head(rank_cx, &mut check)?;
-                head_pending = Some(pending);
-                cold
-            }
-            None => rank_standalone(rank_cx, &mut check)?,
-        };
-        let (mut ranked, budget_exceeded) = match ranked {
-            Ok(ranked) => (ranked, false),
-            Err(error)
-                if matches!(
-                    error.downcast_ref::<crate::search_embed::EmbedError>(),
-                    Some(crate::search_embed::EmbedError::BudgetExceeded)
-                ) =>
-            {
-                (
-                    crate::search_rank::fuse_lexical(&lexical, &policy, &mut check)?,
-                    true,
-                )
-            }
-            Err(error) if crate::store::cli_read_retryable_contention(&error) => {
-                if prepared
-                    .budget()
-                    .is_some_and(|budget| budget.check().is_err())
-                {
-                    check()?;
-                    (
-                        crate::search_rank::fuse_lexical(&lexical, &policy, &mut check)?,
-                        true,
-                    )
-                } else {
-                    return Err(error);
-                }
-            }
-            Err(error) if error.is::<crate::search_vectors::StoreUnavailable>() => {
-                return Ok(tools::failure(id, "store_unavailable"));
-            }
-            Err(error) => return Err(error),
-        };
-        // A matrix head uses vectors only through its admitted
-        // matrix; a standalone stream uses them with a query vector.
-        let vector_used = if head.is_some() {
-            resident_used
-        } else {
-            prepared.model_id().is_some()
-        };
-        // Used vectors keep the exact running-pin signal; only a
-        // lexical-only head answer uses the broader pending signal.
-        let pending = match head_pending {
-            Some(pending) => pending,
-            None => runtime.browser_scheduler()?.search_fill_building(pin),
-        };
-        let mut search_index =
-            prepared.status(declarations as u64, ranked.embedded, vector_used, pending);
-        if budget_exceeded {
-            search_index.state = crate::search_model::SearchIndexState::Unavailable(
-                crate::search_model::SearchUnavailableReason::VectorBudgetExceeded,
-            );
-            search_index.model_id = None;
-            search_index.model_name = None;
-            search_index.embedded = 0;
-        }
-        if let Some((files, paths)) = &in_app {
-            ranked.hits.retain(|hit| {
-                paths
-                    .get(&hit.key.version_id)
-                    .is_some_and(|path| files.contains(path))
-            });
-        }
         let has_more = ranked.hits.len() > limit;
         let prefix = &ranked.hits[..ranked.hits.len().min(limit)];
         let keys: Vec<_> = prefix.iter().map(|hit| hit.key.clone()).collect();
         let matched_by = prefix
             .iter()
-            .map(|hit| {
-                let mut arms = Vec::new();
-                if hit.lexical_rank.is_some() {
-                    arms.push("lexical".to_owned());
-                }
-                if hit.vector_rank.is_some() {
-                    arms.push("vector".to_owned());
-                }
-                arms
-            })
+            .map(|hit| arms(hit).into_iter().map(str::to_owned).collect())
             .collect();
         let mut symbols = response.mcp_search_hydrate(&keys, pin, &mut check)?;
         symbols.has_more = has_more;
@@ -227,6 +123,153 @@ pub(super) fn search_read<'a>(
         .map_err(|error| anyhow::anyhow!(error))
         .map(|envelope| envelope.unwrap_or_else(|| tools::failure(id, "range_too_large")))
     }))
+}
+
+/// The retrieval arms that hold `hit`, lexical first.
+pub(super) fn arms(hit: &crate::search_rank::RankedHit) -> Vec<&'static str> {
+    [
+        hit.lexical_rank.map(|_| "lexical"),
+        hit.vector_rank.map(|_| "vector"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// One admitted ranked query: its prepared vector, role filter and app files.
+#[derive(Clone, Copy)]
+pub(super) struct RankedQuery<'a> {
+    pub prepared: &'a crate::daemon::search::SearchQuery,
+    pub query: &'a str,
+    pub role: crate::search_rank::SearchRole,
+    pub files: Option<&'a std::collections::BTreeSet<String>>,
+    pub pin: crate::model::IndexPin,
+}
+
+/// The fused hits of one query in rank order with its retrieval status, or the failure that
+/// answers the call. `role` filters each arm before its cutoff; `files` filters the fused hits.
+pub(super) fn ranked_query(
+    id: &serde_json::Value,
+    runtime: &crate::daemon::registry::CheckoutRuntime,
+    response: &crate::daemon::registry::CheckoutEvidence,
+    request: RankedQuery<'_>,
+    check: &mut impl FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<Result<(crate::search_rank::SearchRanking, SearchIndexStatus), serde_json::Value>>
+{
+    let RankedQuery {
+        prepared,
+        query,
+        role,
+        files,
+        pin,
+    } = request;
+    let in_app = match files {
+        Some(files) => Some((files, response.mcp_vid_paths(pin)?)),
+        None => None,
+    };
+    let policy = response.mcp_search_policy(query, pin, role, check)?;
+    let service = runtime.search_service();
+    let head = runtime.browser_scheduler()?.search_head_slot(false);
+    if service.is_some_and(|service| service.model_configured())
+        && let Some(head) = &head
+    {
+        head.fault()?;
+    }
+    let warm = match (&head, service, prepared.model_id()) {
+        (Some(head), Some(service), Some(model)) => {
+            head.declarations(pin, model, service.cache_epoch())?
+        }
+        _ => None,
+    };
+    let rank_cx = RankCx {
+        runtime,
+        response,
+        prepared,
+        query,
+        pin,
+        policy: &policy,
+        service,
+        head: &head,
+    };
+    let resident = if let Some(declarations) = warm {
+        rank_resident(rank_cx, declarations, check)?
+    } else {
+        None
+    };
+    let resident_used = resident.is_some();
+    let mut head_pending = None;
+    let (declarations, ranked, lexical) = match resident {
+        Some(resident) => resident,
+        None if head.is_some() => {
+            let (pending, cold) = rank_cold_head(rank_cx, check)?;
+            head_pending = Some(pending);
+            cold
+        }
+        None => rank_standalone(rank_cx, check)?,
+    };
+    let (mut ranked, budget_exceeded) = match ranked {
+        Ok(ranked) => (ranked, false),
+        Err(error)
+            if matches!(
+                error.downcast_ref::<crate::search_embed::EmbedError>(),
+                Some(crate::search_embed::EmbedError::BudgetExceeded)
+            ) =>
+        {
+            (
+                crate::search_rank::fuse_lexical(&lexical, &policy, check)?,
+                true,
+            )
+        }
+        Err(error) if crate::store::cli_read_retryable_contention(&error) => {
+            if prepared
+                .budget()
+                .is_some_and(|budget| budget.check().is_err())
+            {
+                check()?;
+                (
+                    crate::search_rank::fuse_lexical(&lexical, &policy, check)?,
+                    true,
+                )
+            } else {
+                return Err(error);
+            }
+        }
+        Err(error) if error.is::<crate::search_vectors::StoreUnavailable>() => {
+            return Ok(Err(tools::failure(id, "store_unavailable")));
+        }
+        Err(error) => return Err(error),
+    };
+    // A matrix head uses vectors only through its admitted
+    // matrix; a standalone stream uses them with a query vector.
+    let vector_used = if head.is_some() {
+        resident_used
+    } else {
+        prepared.model_id().is_some()
+    };
+    // Used vectors keep the exact running-pin signal; only a
+    // lexical-only head answer uses the broader pending signal.
+    let pending = match head_pending {
+        Some(pending) => pending,
+        None => runtime.browser_scheduler()?.search_fill_building(pin),
+    };
+    let mut search_index =
+        prepared.status(declarations as u64, ranked.embedded, vector_used, pending);
+    if budget_exceeded {
+        search_index.state = crate::search_model::SearchIndexState::Unavailable(
+            crate::search_model::SearchUnavailableReason::VectorBudgetExceeded,
+        );
+        search_index.model_id = None;
+        search_index.model_name = None;
+        search_index.embedded = 0;
+    }
+    if let Some((files, paths)) = &in_app {
+        ranked.hits.retain(|hit| {
+            paths
+                .get(&hit.key.version_id)
+                .is_some_and(|path| files.contains(path))
+        });
+    }
+    Ok(Ok((ranked, search_index)))
 }
 
 /// The resident matrix head: lexical and vector arms fused through the admitted matrix.

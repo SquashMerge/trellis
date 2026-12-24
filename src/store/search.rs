@@ -302,7 +302,7 @@ fn search_lexical_sql(has_expression: bool) -> String {
     )
 }
 
-fn search_role_filter(role: crate::search_vocab::SearchRole) -> Option<&'static str> {
+pub(super) fn search_role_filter(role: crate::search_vocab::SearchRole) -> Option<&'static str> {
     use crate::search_vocab::SearchRole;
     match role {
         SearchRole::Any => None,
@@ -805,6 +805,17 @@ impl EvidenceResponse {
         expected: IndexPin,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<super::mcp_read::McpFindWithLines> {
+        self.hydrate_ranked("native_version_search_cards", keys, expected, check)
+    }
+
+    /// `keys` in order from the `(vid, syntax_id)` rows of `table` in the selected revision.
+    pub(super) fn hydrate_ranked(
+        &self,
+        table: &str,
+        keys: &[crate::search_vocab::SearchCandidateKey],
+        expected: IndexPin,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<super::mcp_read::McpFindWithLines> {
         let _phase = crate::search_vocab::SearchPhaseTimer::start("search_hydration");
         ensure!(keys.len() <= 50, "invalid_request: search hydration limit");
         self.search_read(check, |check| {
@@ -825,10 +836,12 @@ impl EvidenceResponse {
                 let version = self
                     .db
                     .query_row(
-                        "SELECT v.id FROM native_version_search_cards c
+                        &format!(
+                            "SELECT v.id FROM {table} c
                      JOIN document_versions v ON v.vid=c.vid
                      JOIN revision_documents m ON m.vid=c.vid AND m.revision_id=?1
-                     WHERE c.vid=?2 AND c.syntax_id=?3",
+                     WHERE c.vid=?2 AND c.syntax_id=?3"
+                        ),
                         params![selected.key, key.version_id, stored_sid(&key.syntax_id)?],
                         |row| row.get::<_, String>(0),
                     )

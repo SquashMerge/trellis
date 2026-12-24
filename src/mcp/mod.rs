@@ -20,6 +20,7 @@ pub mod search;
 pub mod session;
 pub mod show;
 pub mod skills;
+pub mod target_search;
 pub mod text_results;
 pub mod tools;
 pub mod wire;
@@ -1541,6 +1542,7 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 }
                 (architecture::RULES_FOR, Some(args)) => readers::rules_for_read(cx, args),
                 ("trellis_search_symbols", Some(args)) => search::search_read(cx, args),
+                (target_search::NAME, Some(args)) => target_search::reader(cx, args),
                 (metrics::NAME, Some(args)) => readers::metrics_read(cx, args),
                 ("trellis_find_symbols", Some(args)) => readers::find_read(cx, args),
                 ("trellis_declaration", Some(args)) => readers::declaration_read(cx, args),
@@ -1582,11 +1584,15 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                     id,
                     #[cfg(feature = "test-support")]
                     workspace.hooks.evidence_error.as_ref(),
-                    (name == "trellis_search_symbols").then(|| {
-                        args.expect("validated search arguments")["query"]
-                            .as_str()
-                            .expect("validated search query")
-                    }),
+                    match name.as_str() {
+                        "trellis_search_symbols" => Some(
+                            args.expect("validated search arguments")["query"]
+                                .as_str()
+                                .expect("validated search query"),
+                        ),
+                        target_search::NAME => args.and_then(target_search::ranked_text),
+                        _ => None,
+                    },
                     architecture_read,
                     name == explore::NAME,
                     name == explore::NAME

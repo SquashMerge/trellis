@@ -4,6 +4,7 @@ pub mod anchors;
 pub(crate) mod batch_input;
 pub(crate) mod captured_witness;
 pub(crate) mod delta_batch;
+pub(crate) mod exact_names;
 #[cfg(feature = "test-support")]
 pub use delta_batch::SelectedBatchForTests;
 pub(crate) mod id_codec;

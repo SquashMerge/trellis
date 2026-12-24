@@ -383,6 +383,10 @@ fn valid_calls(tool: &str) -> Vec<Value> {
                 "metric":"parameters","offset":3}),
             ),
         ],
+        "trellis_search" => vec![
+            with(json!({"query":"q","match":"auto","role":"test","app":"app","limit":5})),
+            with(json!({"query":"q","match":"name"})),
+        ],
         other => panic!("no valid calls for {other}"),
     }
 }
@@ -395,7 +399,7 @@ fn cases() -> Value {
     let full = advertised(OutputSchemas::Full, ToolSet::All);
     for entry in full
         .into_iter()
-        .chain(advertised(OutputSchemas::Full, ToolSet::Explore))
+        .chain(advertised(OutputSchemas::Full, ToolSet::Preview))
     {
         let tool = entry["name"].as_str().unwrap();
         let schema = &entry["inputSchema"];
@@ -491,7 +495,7 @@ fn every_dropped_bound_is_still_enforced() {
     let envelopes = advertised(OutputSchemas::Envelope, ToolSet::All);
     for entry in envelopes
         .into_iter()
-        .chain(advertised(OutputSchemas::Envelope, ToolSet::Explore))
+        .chain(advertised(OutputSchemas::Envelope, ToolSet::Preview))
     {
         let mut left = BTreeSet::new();
         bound_pointers(&entry["inputSchema"], "", &mut left);

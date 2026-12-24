@@ -80,7 +80,8 @@ fn emission(
         .iter()
         .filter_map(|(file_id, document)| {
             let document = document.as_ref()?;
-            Some((document.relative_path.clone(), expansions[file_id].clone()))
+            let entry = serde_json::from_str(&expansions[file_id]).unwrap();
+            Some((document.relative_path.clone(), entry))
         })
         .collect();
     (entries, emitted)
