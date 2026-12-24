@@ -3,7 +3,7 @@
 - **Issue:** [#1881](https://github.com/SquashMerge/trellis/issues/1881)
 - **Owner ruling:** follows the owner's decision that the call graph goes through closures ([#1855](https://github.com/SquashMerge/trellis/issues/1855), "Decided")
 - **Date:** 2026-12-24
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** ratified by the supervisor under the owner's delegation, 2026-12-24
 - **Amends:** [Participants, expansion and incidental calls (#522)](../../sequence-slice-contract.md#participants-expansion-and-incidental-calls-522)
 
 One fresh selected binding is enough to use semantic evidence, as in #522. A binding of a call
