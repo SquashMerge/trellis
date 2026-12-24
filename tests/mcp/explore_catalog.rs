@@ -330,10 +330,9 @@ impl Checkout {
     }
 
     /// A session whose calls run on a paused clock, for a test of what an answer holds, not
-    /// of how fast it comes: a busy host cannot pass the call's deadline (#197). One step
-    /// still uses real time: Explore's `callees` scan has 5 real seconds until #1868.
+    /// of how fast it comes: a busy host cannot pass the call's deadline (#197).
     ///
-    /// This freezes the clock of the checkout's shared runtime for good, and another call
+    /// This freezes the clock of the checkout's shared runtime for good. Calling this again
     /// resets it. Don't use it to test a real deadline or budget, or beside a session on the
     /// real clock of the same checkout.
     pub async fn paused_session(&self, selection: ToolSet) -> Session {

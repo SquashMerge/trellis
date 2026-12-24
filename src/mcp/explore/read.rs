@@ -956,9 +956,8 @@ pub(super) fn attempt(
                         symbol.context("not_found")?,
                         None,
                         Some(&sources),
-                        std::time::Instant::now()
-                            + cx.deadline
-                                .saturating_duration_since(runtime.mcp_clock_now()),
+                        &|| runtime.mcp_clock_now(),
+                        cx.deadline,
                         check,
                     )?
                     .context("not_found")?;

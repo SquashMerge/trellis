@@ -1155,6 +1155,7 @@ mod tests {
                 &fixture.caller.syntax_id,
                 Some(fixture.pin),
                 None,
+                &std::time::Instant::now,
                 std::time::Instant::now() + crate::testing::HANG_BACKSTOP,
                 &mut check,
             )
@@ -1269,6 +1270,7 @@ mod tests {
                 &fixture.caller.syntax_id,
                 Some(fixture.pin),
                 None,
+                &std::time::Instant::now,
                 std::time::Instant::now() + crate::testing::HANG_BACKSTOP,
                 &mut check,
             )
