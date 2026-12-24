@@ -205,14 +205,19 @@ fn classify(event: &notify::Result<Event>, root: &Path, executable: Option<&Path
 
 /// Whether an event that capture drops may have changed a rules file: the root's, or that of a
 /// nested app, whose root is any directory capture descends into (#1569). A `.trellis`
-/// directory that appears counts too, since a file created in it at once may not be reported.
+/// directory that appears, created or renamed, counts too, since the files in it may not be
+/// reported.
 fn changes_rules(event: &Event, root: &Path) -> bool {
     !read_only(event.kind)
         && event.paths.iter().any(|path| {
             let relative = path.strip_prefix(root).unwrap_or(path);
             let dir = if relative.ends_with(crate::rules::RULES_PATH) {
                 relative.parent()
-            } else if matches!(event.kind, EventKind::Create(_)) && relative.ends_with(".trellis") {
+            } else if matches!(
+                event.kind,
+                EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))
+            ) && relative.ends_with(".trellis")
+            {
                 Some(relative)
             } else {
                 None

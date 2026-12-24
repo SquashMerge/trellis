@@ -559,18 +559,26 @@ impl BuildRecord {
 
     fn fault(&self, _point: &'static str) -> anyhow::Result<()> {
         #[cfg(feature = "test-support")]
-        {
-            let mut fault = self.fault.lock().unwrap();
-            if fault.as_ref().is_some_and(|(point, _)| *point == _point) {
-                let (_, message) = fault.take().unwrap();
-                if message.starts_with("storage_busy:") {
-                    return Err(crate::store::topology::StorageBusy.into());
-                }
-                anyhow::bail!("{message}");
-            }
-        }
+        injected_fault(&self.fault, _point)?;
         Ok(())
     }
+}
+
+/// Fail with the fault a test set for `at`, once.
+#[cfg(feature = "test-support")]
+fn injected_fault(
+    fault: &Mutex<Option<(&'static str, String)>>,
+    at: &'static str,
+) -> anyhow::Result<()> {
+    let mut fault = fault.lock().unwrap();
+    if fault.as_ref().is_some_and(|(point, _)| *point == at) {
+        let (_, message) = fault.take().unwrap();
+        if message.starts_with("storage_busy:") {
+            return Err(crate::store::topology::StorageBusy.into());
+        }
+        anyhow::bail!("{message}");
+    }
+    Ok(())
 }
 
 fn contention(error: &anyhow::Error) -> bool {
@@ -609,6 +617,9 @@ impl DaemonState {
     /// and no lease a retirement would wait for, to a step that changed nothing.
     /// A runtime that is retiring, closing or closed, or has no readable head, has nothing to
     /// build, and this reads nothing from it.
+    /// When contention stops that comparison, the owner is hinted anyway: its turn makes the
+    /// same one, and retries contention on its own bound. The wake that led here is spent, so
+    /// a rules file change would otherwise wait for the next timed step (#1865).
     pub(crate) fn architecture_hint_after_step(self: &Arc<Self>) {
         use super::RuntimePhase;
         if matches!(
@@ -617,18 +628,22 @@ impl DaemonState {
         ) {
             return;
         }
-        let Ok(head) = self.store.index_baseline() else {
-            return;
+        let read = || {
+            #[cfg(feature = "test-support")]
+            injected_fault(&self.architecture.0.fault, "step_read")?;
+            let head = self.store.index_baseline()?;
+            let response = self.store.evidence_response_daemon_local()?;
+            let rules = response.owner_rules_at(None);
+            anyhow::Ok((head, response.finish(rules)?))
         };
-        let Ok((loaded, unreadable)) =
-            self.store
-                .evidence_response_daemon_local()
-                .and_then(|response| {
-                    let rules = response.owner_rules_at(None);
-                    response.finish(rules)
-                })
-        else {
-            return;
+        let (head, (loaded, unreadable)) = match read() {
+            Ok(read) => read,
+            Err(error) => {
+                if crate::store::cli_read_retryable_contention(&error) {
+                    self.architecture_hint();
+                }
+                return;
+            }
         };
         let observed_rules = loaded.as_ref().map(|config| config.content_hash.clone());
         let rules = if unreadable {
@@ -2231,6 +2246,26 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(state.architecture_builds_for_tests(), 1);
+    }
+
+    /// #1865: a rules file wake is spent by its step, so contention in the step's comparison
+    /// still leaves the owner a turn, which finds the changed rules.
+    #[test]
+    fn contention_after_a_step_does_not_lose_a_rules_change() {
+        let (_tmp, _store, state, _roots, identity) =
+            crate::http::exceptional_recovery_tests::fixture();
+        state.worker_step().unwrap();
+        state.await_architecture_idle_for_tests();
+        assert_eq!(state.architecture_builds_for_tests(), 1);
+        let rules = identity.root.join(crate::rules::RULES_PATH);
+        std::fs::create_dir_all(rules.parent().unwrap()).unwrap();
+        std::fs::write(&rules, "version = 1\n").unwrap();
+        let fault = &state.architecture.0.fault;
+        *fault.lock().unwrap() = Some(("step_read", "storage_busy: test".into()));
+        state.worker_step().unwrap();
+        assert!(fault.lock().unwrap().is_none(), "the comparison failed");
+        state.await_architecture_idle_for_tests();
+        assert_eq!(state.architecture_builds_for_tests(), 2);
     }
 
     /// What the owner has published, the paths it recorded and the comparisons it made.

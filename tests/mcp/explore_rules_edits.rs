@@ -69,10 +69,7 @@ async fn explore_answers_after_each_rules_file_change_without_timed_work() {
     };
     let answered = |what: &str, answer: Value| {
         success(&answer);
-        assert_eq!(
-            answer["basis"], first["basis"],
-            "{what}: a rules file is not captured"
-        );
+        assert_eq!(answer["basis"], first["basis"], "{what}: the same revision");
     };
     for dir in [root.join(".trellis"), root.join("probe/.trellis")] {
         let rules = dir.join("rules.toml");

@@ -1171,6 +1171,12 @@ fn a_rules_file_change_only_wakes_the_worker() {
         assert_eq!(wakes(EventKind::Access(AccessKind::Read), &[&rules]), 0);
         fs::remove_file(root.join(&rules)).unwrap();
         assert_eq!(wakes(remove, &[&rules]), 1, "{rules}");
+        // A directory moved here from another excluded place reports only the two ends.
+        fs::remove_dir_all(root.join(&dir)).unwrap();
+        fs::create_dir_all(root.join("target/moved")).unwrap();
+        fs::write(root.join("target/moved/rules.toml"), "version = 1\n").unwrap();
+        fs::rename(root.join("target/moved"), root.join(&dir)).unwrap();
+        assert_eq!(wakes(rename, &["target/moved", &dir]), 1, "{dir}");
         let other = format!("{dir}/producers.toml");
         fs::write(root.join(&other), "").unwrap();
         for kind in [create, edit] {
