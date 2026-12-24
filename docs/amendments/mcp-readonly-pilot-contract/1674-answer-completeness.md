@@ -181,6 +181,7 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
 *Amended by [#1795: a `textual` status for incoming calls](1795-textual-completeness.md).*
 
 *Amended by [#1687: a graph answer's `partial` and `coverageIncomplete` follow its own sites](../contract-v1/1687-graph-partial-scope.md).*
+*Amended by [#1744: `trellis_search`, and the `preview` tool set](1744-trellis-search.md): its `name` answers carry find's completeness as `data.completeness`.*
 
 ## What `partial` means, now
 

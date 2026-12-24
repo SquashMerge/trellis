@@ -392,7 +392,9 @@ fn events_pending_result(
         .get("toolSet")
         .map(|value| serde_json::from_value::<mcp::catalog::ToolSet>(value.clone()))
         .transpose()
-        .map_err(|_| anyhow::anyhow!("invalid_request: toolSet must be default, all or explore"))?
+        .map_err(|_| {
+            anyhow::anyhow!("invalid_request: toolSet must be default, all, explore or preview")
+        })?
         .unwrap_or_default();
     let session = payload
         .get("session")
