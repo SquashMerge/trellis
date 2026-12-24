@@ -959,7 +959,12 @@ impl Frame<'_> {
         // round adds `step` rows to each section: twice as many after a round that fits, half
         // after one that doesn't. The sections grow together, and a page ends only at a single
         // row that doesn't fit.
-        let most = 64 / sections.len().max(1);
+        // Full detail grows a row at a time, so its pages stay as they were.
+        let most = if self.compact {
+            64 / sections.len().max(1)
+        } else {
+            1
+        };
         let mut step = 1;
         loop {
             let (mut advanced, mut cut) = (false, false);
