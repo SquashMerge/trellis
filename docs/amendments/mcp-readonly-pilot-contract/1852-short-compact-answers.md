@@ -52,6 +52,7 @@ envelope only.
 | `unmeasuredSource` | another list, the checker, metrics or a language: source was only partly measured | documents |
 | `macroText` | callers: the gaps left don't spell the name in code: other macro text, the name in a string, or a followed include. Never beside the two codes above | documents |
 | `unverifiedInclude` | callers: an `OUT_DIR` include wasn't verified, so the file it includes could hold a call. This is beyond the `textual` claim (#1795) | documents, whatever else they hold |
+| `earlierSitesUncounted` | callers and callees: this is the last page, read without `expectedBasis`, so the sites of earlier pages aren't in its counts and it can't prove the whole list. Pass `expectedBasis` to count them all (#1700) | none |
 | `observedOnly` | rules, endpoints, metrics and structure report what the index holds, not a whole relation | none |
 | `unjudgedReferences` | rules: unresolved references that access rules didn't judge | references |
 | `unjudgedEndpointCalls` | rules: endpoint calls that access rules didn't judge, as their endpoint is unresolved | calls |
@@ -67,8 +68,10 @@ envelope only.
   `truncationReason` and `page.nextOffset` say. `coverageIncomplete` is left out when
   `unprovenMentions`, `unreadSource`, `unmeasuredSource`, `macroText` or `unverifiedInclude`
   says it more exactly.
-- `observedOnly` comes with every rules, endpoints and metrics section, an endpoint's
-  `declaration` and a partial structure section, so it is no news by itself. What the answer counts as not read or not judged has its own code beside it.
+- `observedOnly` comes with every rules, endpoints and metrics section, except the rules of a
+  file that isn't indexed, and with an endpoint's `declaration` and a partial structure section.
+  So it is no news by itself. What the answer counts as not read or not judged has its own code
+  beside it.
 - Counts of the same code add up across an envelope's sections. A document that several
   sections count is counted once for each.
 
@@ -158,8 +161,8 @@ opens the group. Only its type, `view` and an external target's shared fields ca
 - **`data.omitted`** lists the sections that weren't asked for in one entry,
   `{reason:"not_requested", aspects:[…]}`, after the others.
 - **`data.resolved.identity`** is left out for a symbol, file or directory, which its
-  `lookupKey` names. A file that isn't indexed keeps it: `indexed:false` is the only sign that
-  the path names no file of the snapshot.
+  `lookupKey` names. A file that isn't indexed keeps it: its `indexed:false` says that the path
+  names no file of the snapshot. A governance row says so too, but not every page has one.
 
 ## Calls inside a macro
 

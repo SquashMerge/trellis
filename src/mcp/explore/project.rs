@@ -675,7 +675,8 @@ impl Section {
         let mut section = json!({"aspect":self.aspect,"rows":rows,"meta":meta,"page":page});
         // #1852: last, so that every fit measures the short form.
         if self.compact {
-            super::short::section(&mut section);
+            let uncounted = next.is_none() && self.place(&range).counted_from() > 0;
+            super::short::section(&mut section, uncounted);
         }
         Ok(section)
     }

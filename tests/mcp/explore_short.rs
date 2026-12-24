@@ -128,11 +128,18 @@ fn explained(answer: &Value) {
 async fn explore_short_restores_every_section_from_its_defaults() {
     let mut seen = BTreeSet::new();
     let mut sources = files();
-    sources.retain(|(path, _)| *path != "web/app.js" && *path != ".trellis/rules.toml");
+    sources.retain(|(path, _)| {
+        !["web/package.json", "web/app.js", ".trellis/rules.toml"].contains(path)
+    });
     sources.extend([
+        // A declared package has its manifest as evidence, with proofs that only full detail has.
+        (
+            "web/package.json",
+            "{\"name\":\"web\",\"dependencies\":{\"react\":\"^19.0.0\"}}\n",
+        ),
         (
             "web/app.js",
-            "import './missing.js';\nimport 'node:fs';\nimport {util} from './util.js';\n\
+            "import './missing.js';\nimport 'node:fs';\nimport 'react';\nimport {util} from './util.js';\n\
              export async function load() { await fetch('/health'); await fetch('/missing'); util(); }\n",
         ),
         ("web/app.test.js", "import {util} from './util.js';\ntest('u', () => { util(); });\n"),
@@ -198,11 +205,20 @@ async fn explore_short_restores_every_section_from_its_defaults() {
         ),
     ] {
         for aspect in aspects {
-            compare(
+            let answer = compare(
                 &mut session,
                 json!({"kind":kind,"target":target,"aspects":[aspect],"limit":50}),
                 &mut seen,
             );
+            // The packages its rows name, a declared one with its manifest.
+            if *aspect == "structure" {
+                let packages =
+                    &section(&answer, "structure")["meta"]["structure"]["externalPackages"];
+                assert!(
+                    packages.to_string().contains("web/package.json"),
+                    "{answer}"
+                );
+            }
         }
     }
     // Producer calls and references, which only a semantic import gives.
@@ -450,6 +466,49 @@ async fn explore_short_shows_stale_and_truncated_answers() {
     let callers = section(&answer, "callers");
     assert_eq!(callers["page"]["nextOffset"], 1, "{callers}");
     assert_eq!(callers["page"]["total"], 2);
+}
+
+/// A last page read without `expectedBasis` doesn't count the sites of earlier pages, and says so
+/// beside any other reason. One read at a basis counts them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_last_page_says_when_it_does_not_count_earlier_sites() {
+    let sources = [
+        ("a.rs", "fn run() { helper(); helper(); }\nfn helper() {}\n"),
+        ("b.rs", "fn says() { let _ = relay!(\"helper failed\"); }\n"),
+    ];
+    let mut spec = Spec::new(&sources);
+    spec.bindings = vec![bind("run", 0, "helper"), bind("run", 1, "helper")];
+    let checkout = published(&spec).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    for (target, aspect, other) in [
+        ("a.rs::helper", "callers", vec!["macroText"]),
+        ("a.rs::run", "callees", vec![]),
+    ] {
+        let mut page = |offset: usize, basis: Option<&Value>| {
+            let mut args = json!({"kind":"symbol","target":target,"aspects":[aspect],
+                "offset":offset,"limit":1});
+            if let Some(basis) = basis {
+                args["expectedBasis"] = basis.clone();
+            }
+            compare(&mut session, args, &mut BTreeSet::new())
+        };
+        let first = page(0, None);
+        assert_eq!(first["truncated"], true, "{first}");
+        assert_eq!(codes(&first), other, "{first}");
+        let last = page(1, None);
+        assert_eq!(last["partial"], true, "{last}");
+        assert_eq!(
+            codes(&last),
+            [other.clone(), vec!["earlierSitesUncounted"]].concat(),
+            "{last}"
+        );
+        let summary = completeness(section(&last, aspect));
+        assert_eq!(summary["boundSites"], 1, "{last}");
+        let pinned = page(1, Some(&first["basis"]));
+        assert_eq!(codes(&pinned), other, "{pinned}");
+        let summary = completeness(section(&pinned, aspect));
+        assert_eq!(summary["boundSites"], 2, "{pinned}");
+    }
 }
 
 /// With several sections, only the ones with something to report carry labels, and the

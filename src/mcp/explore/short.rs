@@ -13,7 +13,7 @@ const QUIET: [(&str, &str); 3] = [
 ];
 
 /// A compact answer's warning codes, in the order it lists them.
-pub(super) const CODES: [&str; 18] = [
+pub(super) const CODES: [&str; 19] = [
     "coverageIncomplete",
     "unprovenSites",
     "unprovenMentions",
@@ -21,6 +21,7 @@ pub(super) const CODES: [&str; 18] = [
     "unmeasuredSource",
     "macroText",
     "unverifiedInclude",
+    "earlierSitesUncounted",
     "observedOnly",
     "unjudgedReferences",
     "unjudgedEndpointCalls",
@@ -44,9 +45,10 @@ const COVERAGE: [&str; 5] = [
 ];
 
 /// Shorten a projected compact section, its rows already marked. Its labels keep every field
-/// until [`finish`], since a byte cut still changes them.
-pub(super) fn section(section: &mut Value) {
-    let codes = codes(section);
+/// until [`finish`], since a byte cut still changes them. `uncounted` is whether a call list's
+/// last page leaves the sites of earlier pages out of its counts (#1700).
+pub(super) fn section(section: &mut Value, uncounted: bool) {
+    let codes = codes(section, uncounted);
     let Value::Array(mut rows) = section["rows"].take() else {
         return;
     };
@@ -137,7 +139,7 @@ fn report_only(labels: &mut Map<String, Value>, flags: &[&str]) {
 
 /// Every reason the section reports, as `{code}` or `{code,count}`. A partial section that
 /// its cursor does not explain always has one.
-fn codes(section: &Value) -> Value {
+fn codes(section: &Value, uncounted: bool) -> Value {
     let (meta, labels) = (&section["meta"], &section["meta"]["labels"]);
     let mut found: Vec<(&str, Option<u64>)> = Vec::new();
     let mut add = |code: &'static str, count: Option<u64>| {
@@ -193,6 +195,9 @@ fn codes(section: &Value) -> Value {
         } else {
             add("unmeasuredSource", Some(documents));
         }
+    }
+    if uncounted && native.iter().any(|direction| direction.is_object()) {
+        add("earlierSitesUncounted", None);
     }
     let check = &meta["rules"]["check"];
     let files = number(&check["partialFileCount"]) + number(&meta["metrics"]["partialFileCount"]);
@@ -866,7 +871,7 @@ mod tests {
             .map(|(tag, row)| json!({"type":tag,"row":row}))
             .collect();
         let mut section = json!({"rows":rows,"meta":{"labels":{"warnings":[],"partial":false}}});
-        super::section(&mut section);
+        super::section(&mut section, false);
         section
     }
 

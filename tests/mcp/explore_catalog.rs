@@ -538,7 +538,7 @@ pub(super) fn expanded_rows(section: &Value) -> Vec<Value> {
             "membership" => &[("/row", &["app", "layer", "freshness"])],
             "metric" => &[("/row", &["path", "kind", "role"])],
             "reference_group" => &[("/row", &["view"])],
-            "source_line" => &[("/row", &["evidenceTier", "freshness"])],
+            "source_line" => &[("/row", &["evidenceTier"])],
             "rule_instance" | "rule_test_only" => &[(
                 "/row",
                 &[
@@ -547,11 +547,17 @@ pub(super) fn expanded_rows(section: &Value) -> Vec<Value> {
                     "sourceLayer",
                     "destinationLayer",
                     "target",
-                    "freshness",
                 ],
             )],
             _ => &[],
         };
+        // These rows share no freshness: only a page without that default leaves out a quiet one.
+        if ["source_line", "rule_instance", "rule_test_only"].contains(&tag.as_str())
+            && defaults.get("freshness").is_none()
+            && row["row"].get("freshness").is_none()
+        {
+            row["row"]["freshness"] = json!("fresh");
+        }
         for (at, fields) in positions {
             let object = row.pointer_mut(at).unwrap().as_object_mut().unwrap();
             for field in *fields {

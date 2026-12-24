@@ -13,11 +13,9 @@ pub(super) fn same_section(short: &Value, whole: &Value) {
     // A full call row has its document in the section's table.
     source_sets(&whole["meta"]["native"]["documents"], &mut sets);
     let defaults = &short["meta"]["defaults"];
-    let check = Check {
-        one_set: sets.len() == 1,
-    };
+    let one_set = sets.len() == 1;
     let mut found = Vec::new();
-    if check.one_set && defaults.get("sourceSetId").is_some() {
+    if one_set && defaults.get("sourceSetId").is_some() {
         found.push("a page of one source set names it".to_owned());
     }
     for (index, (row, detail)) in expanded_rows(short).iter().zip(rows).enumerate() {
@@ -25,9 +23,16 @@ pub(super) fn same_section(short: &Value, whole: &Value) {
         assert_eq!(row["type"], detail["type"], "row {index}: {row}");
         let (row, detail) = (&row["row"], &detail["row"]);
         let expected = expected_row(tag, row, detail, whole);
+        // These rows keep the source set of their keys.
+        let check = Check {
+            one_set: one_set
+                && !["references", "language", "app", "workspace_status"].contains(&tag),
+        };
         check.compare(row, &expected, &format!("{tag} {index}"), &mut found);
     }
     let expected = expected_meta(short, whole);
+    // The rule is about the rows' keys only.
+    let check = Check { one_set: false };
     check.compare(&short["meta"], &expected, "meta", &mut found);
     warnings(short, whole, &mut found);
     for field in ["aspect", "page"] {
@@ -40,8 +45,8 @@ pub(super) fn same_section(short: &Value, whole: &Value) {
 }
 
 struct Check {
-    /// The page has one source set, which no key names. [`expanded_rows`] has restored
-    /// every other field.
+    /// The page has one source set, which no key of the row names. [`expanded_rows`] has
+    /// restored every other field.
     one_set: bool,
 }
 
@@ -50,12 +55,21 @@ impl Check {
     fn compare(&self, short: &Value, expected: &Value, at: &str, found: &mut Vec<String>) {
         match (short, expected) {
             (Value::Object(short), Value::Object(expected)) => {
+                let key = ["path", "package", "callerLookupKey"]
+                    .iter()
+                    .any(|name| expected.get(*name).is_some_and(Value::is_string));
                 for (field, value) in expected {
                     let at = format!("{at}.{field}");
                     match short.get(field) {
-                        Some(kept) => self.compare(kept, value, &at, found),
-                        None if nothing(field, value) || self.one_set && field == "sourceSetId" => {
+                        // A ready-made call is whole.
+                        Some(kept) if field == "nextCall" => {
+                            if kept != value {
+                                found.push(format!("{at} is {kept}, not {value}"));
+                            }
                         }
+                        Some(kept) => self.compare(kept, value, &at, found),
+                        None if nothing(field, value)
+                            || self.one_set && key && field == "sourceSetId" => {}
                         None => found.push(format!("{at} is missing: {value}")),
                     }
                 }
@@ -216,19 +230,28 @@ fn expected_row(tag: &str, short: &Value, detail: &Value, whole: &Value) -> Valu
             }
             named(short, &mut row);
             // Its target, but not the section's root, which every caller's call has.
-            let target = short.get("target");
-            let external = detail["disposition"] == "external"
-                && detail["binding"]["declaredTarget"]["kind"] == "external";
-            if tag == "outgoing_call" && (detail["targetId"].is_string() || external) {
-                assert!(target.is_some(), "no target: {short}");
-            }
-            if let Some(target) = target {
-                if detail["targetId"].is_string() {
-                    assert_eq!(target["syntaxId"], detail["targetId"], "{short}");
-                }
-                row["target"] = target.clone();
+            let root = &whole["meta"]["native"]["root"]["symbolId"];
+            let declared = &detail["binding"]["declaredTarget"];
+            let internal = declared["kind"] == "internal" && detail["targetId"].is_string();
+            let external = declared["kind"] == "external" && detail["disposition"] == "external";
+            if internal || external {
                 // A bound target needs no name hints.
                 remove(&mut row, &["nativeCandidates"]);
+            }
+            if external {
+                row["target"] = declared.clone();
+            } else if detail["targetId"].is_string() && detail["targetId"] != *root {
+                if internal {
+                    row["target"] = json!({"kind":"internal","syntaxId":detail["targetId"]});
+                    let place = if declared["document"].is_object() {
+                        declared["document"].clone()
+                    } else {
+                        document(&declared["doc"])
+                    };
+                    merge(&mut row["target"], &place);
+                } else {
+                    row["targetId"] = detail["targetId"].clone();
+                }
             }
             each(&mut row["nativeCandidates"]["items"], |hint| {
                 let place = document(&hint["doc"]);
@@ -281,6 +304,9 @@ fn expected_row(tag: &str, short: &Value, detail: &Value, whole: &Value) -> Valu
                 let group = json!({"kind":detail["view"],"target":detail[side]["group"]});
                 if detail[side]["group"].is_string() && detail[side]["target"] == group {
                     remove(&mut row[side], &["target"]);
+                } else if detail[side].get("target") == Some(&Value::Null) {
+                    // Without it, the reader would take the group as its target.
+                    assert_eq!(short[side].get("target"), Some(&Value::Null), "{short}");
                 }
             }
         }
@@ -611,6 +637,11 @@ fn expected_meta(short: &Value, whole: &Value) -> Value {
             rules["governance"] = header;
         }
     }
+    if detail["structure"].is_object() {
+        each(&mut meta["structure"]["externalPackages"], |package| {
+            each(&mut package["evidence"], |item| remove(item, &PROOF));
+        });
+    }
     if detail["endpoints"].is_object() {
         meta["endpoints"]["query"] = json!({"extracted":detail["endpoints"]["query"]["extracted"]});
         if let Some(handler) = meta["endpoints"]["target"].get_mut("handler") {
@@ -755,27 +786,47 @@ fn warnings(short: &Value, whole: &Value, found: &mut Vec<String>) {
     {
         found.push(format!("{includes} unverified includes, not {given:?}"));
     }
-    let partial = detail["rules"]["check"]["partialFiles"]
-        .as_array()
-        .map_or(0, Vec::len);
+    let uncounted = native.iter().any(|direction| {
+        direction["completeness"]["note"]
+            .as_str()
+            .is_some_and(|note| note.to_lowercase().contains("pass expectedbasis"))
+    });
+    if given.contains_key("earlierSitesUncounted") != uncounted {
+        found.push(format!(
+            "earlier sites uncounted: {uncounted}, not {given:?}"
+        ));
+    }
+    let mut unjudged = Map::new();
     for text in detail["rules"]["check"]["limitations"]
         .as_array()
         .into_iter()
         .flatten()
     {
+        // Each number is right before what it counts.
         let text = text.as_str().unwrap();
-        for count in text
-            .split(|c: char| !c.is_ascii_digit())
-            .filter_map(|n| n.parse().ok())
-        {
-            let count: u64 = count;
-            // The partial files' text states the parser's bounds too.
-            if count > 0
-                && !text.starts_with(&format!("{partial} source file(s)"))
-                && !given.values().any(|given| *given == json!(count))
-            {
-                found.push(format!("no warning counts {count}: {text}"));
+        for (phrase, code) in LIMITATIONS {
+            let count = text
+                .find(phrase)
+                .and_then(|at| text[..at].rsplit([' ', '(']).next()?.parse::<u64>().ok());
+            if let Some(count) = count.filter(|count| *count > 0) {
+                unjudged.insert(code.to_owned(), json!(count));
             }
         }
     }
+    for (_, code) in LIMITATIONS {
+        if given.get(code) != unjudged.get(code) {
+            found.push(format!("{code} is not {:?}: {given:?}", unjudged.get(code)));
+        }
+    }
 }
+
+/// What a checker limitation counts, and its code.
+const LIMITATIONS: [(&str, &str); 7] = [
+    (" unresolved reference", "unjudgedReferences"),
+    (" unresolved endpoint call", "unjudgedEndpointCalls"),
+    (" call whose", "unjudgedCalls"),
+    (" calls whose", "unjudgedCalls"),
+    (" Cargo manifest", "unprovedManifests"),
+    (" build manifest", "unreadManifests"),
+    (" nested rules file", "unreadRulesFiles"),
+];
