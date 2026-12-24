@@ -331,8 +331,8 @@ pub fn write_preface_until(stream: &mut UnixStream, deadline: Instant) -> io::Re
 mod tests {
     use super::*;
 
-    /// #1861: a change to one tool's entry, in either schema form, changes the identity,
-    /// whichever set advertises it.
+    /// #1861: a change to one tool's entry, in either schema form and in one tool set only,
+    /// changes the identity.
     #[test]
     fn mcp_identity_covers_the_entries_of_every_tool_set() {
         use crate::mcp::catalog::{OutputSchemas, ToolSet, advertised};
@@ -348,7 +348,7 @@ mod tests {
                 let advertised = |schemas, tools| {
                     let mut entries = advertised(schemas, tools);
                     for entry in &mut entries {
-                        if schemas == form && entry["name"] == tool {
+                        if schemas == form && tools as u8 == set as u8 && entry["name"] == tool {
                             entry["description"] = serde_json::json!("changed");
                         }
                     }
@@ -369,6 +369,17 @@ mod tests {
     fn mcp_identity_covers_the_skills_prompts_and_events_of_every_tool_set() {
         use crate::mcp::catalog::{ToolSet, advertised};
         use clap::ValueEnum as _;
+        // Each set gives its own texts, and the prompt's include the per-app text.
+        let (default, explore) = (listed(ToolSet::Default), listed(ToolSet::Explore));
+        for field in ["events", "promptText"] {
+            assert_ne!(default[field], explore[field], "{field}");
+        }
+        for listed in [&default, &explore] {
+            let text = listed["promptText"]["messages"][0]["content"]["text"]
+                .as_str()
+                .unwrap();
+            assert!(text.contains(crate::mcp::skills::RULES_PER_APP.trim_end()));
+        }
         for &set in ToolSet::value_variants() {
             let mut texts = vec![
                 "/events/events/0/description",
