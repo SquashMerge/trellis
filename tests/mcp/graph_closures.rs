@@ -1162,8 +1162,21 @@ async fn a_file_modules_callees_are_partial_with_a_closure() {
         "trellis_call_graph",
         json!({"schemaVersion":1,"symbolId":module,"direction":"callees"}),
     );
-    let explore = explorer.explore(json!({"schemaVersion":1,"target":module,"kind":"symbol",
-        "aspects":["callees"]}));
+    let mut arguments = json!({"schemaVersion":1,"target":module,"kind":"symbol",
+        "aspects":["callees"]});
+    // #1852: a compact answer has a code for it, beside the module's own unproven call.
+    let short = crate::explore_short::compare(
+        &mut explorer,
+        arguments.clone(),
+        &mut std::collections::BTreeSet::new(),
+    );
+    for code in ["unprovenSites", "closureCallsLeftOut"] {
+        let warning = json!({"code":code,"count":1});
+        let warnings = short["warnings"].as_array().unwrap();
+        assert!(warnings.contains(&warning), "{warning}: {short}");
+    }
+    arguments["detail"] = json!("full");
+    let explore = explorer.explore(arguments);
     assert_eq!(outgoing["data"]["calls"].as_array().unwrap().len(), 1);
     for completeness in [
         &outgoing["data"]["completeness"],

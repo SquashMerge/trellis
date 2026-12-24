@@ -68,7 +68,11 @@ pub(super) async fn published(spec: &Spec) -> Checkout {
 }
 
 /// Ask for one aspect in both detail modes and compare them. Adds the row tags it saw.
-fn compare(session: &mut Session, mut arguments: Value, seen: &mut BTreeSet<String>) -> Value {
+pub(super) fn compare(
+    session: &mut Session,
+    mut arguments: Value,
+    seen: &mut BTreeSet<String>,
+) -> Value {
     arguments["schemaVersion"] = json!(1);
     let compact = session.explore(arguments.clone());
     arguments["detail"] = json!("full");
