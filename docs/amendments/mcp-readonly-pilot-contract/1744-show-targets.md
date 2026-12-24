@@ -3,7 +3,7 @@
 - **Issue:** [#1744](https://github.com/SquashMerge/trellis/issues/1744), slice 6 ([#1869](https://github.com/SquashMerge/trellis/issues/1869))
 - **Owner ruling:** `trellis_show` stays a targeted tool, retargeted to Explore's targets, and its fit with Combine is decided later; the owner accepted the approved design's recommendations on 2026-12-17 ([design](../../design/1744-explore-first-surface.md), [PR #1751](https://github.com/SquashMerge/trellis/pull/1751))
 - **Date:** 2026-12-17
-- **Ratification:** proposed, for ratification by the supervisor, under the owner's delegation
+- **Ratification:** ratified by the supervisor under the owner's delegation, 2026-12-24
 - **Amends:** [`trellis_show` (#818)](../../mcp-readonly-pilot-contract.md#trellis_show-818), [the `preview` set](1744-trellis-search.md#the-preview-set)
 
 `trellis_show` has two contracts under one name, and a connection's tool set selects one. The
@@ -86,4 +86,4 @@ The approved design leaves these open.
 3. **Candidates have one shape,** #1702's, for a miss and for an ambiguous target. Explore's
    ambiguous answer has a larger candidate with `identity`, which show doesn't need.
 4. **A target Explore resolves only as another kind,** such as a directory or a layer, is
-   `not_found`.
+   `not_found` with candidates, like any target that resolves to nothing.
