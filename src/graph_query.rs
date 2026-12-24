@@ -1011,7 +1011,7 @@ impl Expansion {
             return Ok(closures.clone());
         }
         let closures = Arc::new(Closures::new(doc.declarations.values(), &mut || {
-            source.source_bytes(&doc.key)
+            Ok(source.source_bytes(&doc.key)?.map(Into::into))
         })?);
         self.closures.insert(doc.key.clone(), closures.clone());
         Ok(closures)

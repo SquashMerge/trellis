@@ -3,10 +3,10 @@
 //! through it to that function. Pure over shared records; the caller reads the source.
 use crate::native_records::Declaration;
 use anyhow::Result;
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 /// Reads the document's source, `None` when the caller has none.
-pub(crate) type ReadSource<'a> = &'a mut dyn FnMut() -> Result<Option<Vec<u8>>>;
+pub(crate) type ReadSource<'a, 's> = &'a mut dyn FnMut() -> Result<Option<Cow<'s, [u8]>>>;
 
 /// Whether `declaration` is a closure: a Rust closure, a JavaScript or TypeScript arrow
 /// function, or a Java or Python lambda.
@@ -145,7 +145,7 @@ impl Closures {
     /// `source` is read at most once, and only when a name may have a closure as its value.
     pub(crate) fn new<'a>(
         declarations: impl IntoIterator<Item = &'a Declaration>,
-        source: ReadSource<'_>,
+        source: ReadSource<'_, '_>,
     ) -> Result<Self> {
         let mut ordered: Vec<&Declaration> = declarations.into_iter().collect();
         if !ordered.iter().any(|declaration| is_closure(declaration)) {

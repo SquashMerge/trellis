@@ -27,7 +27,12 @@ fn source(path: &str, text: &str, bound: bool) -> Snapshot {
 
 /// The one instance of the rule for `run`.
 fn instance(mode: &str, snapshot: &Snapshot) -> Value {
-    let data = check(&rule(mode, RUN), snapshot);
+    instance_of(mode, RUN, snapshot)
+}
+
+/// The one instance of the rule for the declaration that the selector `from` names.
+fn instance_of(mode: &str, from: &str, snapshot: &Snapshot) -> Value {
+    let data = check(&rule(mode, from), snapshot);
     let instances = data["instances"].as_array().unwrap();
     assert_eq!(instances.len(), 1, "{instances:?}");
     instances[0].clone()
@@ -67,6 +72,14 @@ fn a_forbidden_call_in_a_closure_deviates_for_its_named_function() {
         (
             "src/a.py",
             "def forbidden():\n    pass\ndef run():\n    return lambda: forbidden()\n",
+        ),
+        (
+            "src/a.js",
+            "function forbidden() {}\nclass A { run = () => forbidden(); }\n",
+        ),
+        (
+            "src/a.py",
+            "def forbidden():\n    pass\nclass A:\n    run = lambda: forbidden()\n",
         ),
     ] {
         let snapshot = source(path, text, true);
@@ -126,6 +139,10 @@ fn a_named_nested_function_keeps_the_calls_of_its_closures() {
             json!(["required_call_absent"]),
             "{text}"
         );
+        for (mode, status) in [("forbid", "deviates"), ("require", "conforms")] {
+            let inner = instance_of(mode, "{name='inner'}", &snapshot);
+            assert_eq!(inner["status"], status, "{mode}: {text}");
+        }
     }
 }
 
@@ -165,13 +182,21 @@ fn the_caller_of_a_call_in_an_unnamed_function_is_around_it() {
     }
 }
 
-/// The kinds of the deviating declarations of `text` when the role selects every file.
+/// The kinds of the deviating declarations of `text` when the role selects every file. No
+/// closure with a declaration that has its calls gets an instance of its own.
 fn deviating(path: &str, text: &str) -> Vec<String> {
     let snapshot = source(path, text, true);
     let data = check(&rule("forbid", "{paths=['src/**']}"), &snapshot);
-    data["instances"]
-        .as_array()
-        .unwrap()
+    let instances = data["instances"].as_array().unwrap();
+    let declarations = snapshot.documents[0].declarations.iter();
+    assert_eq!(
+        instances.len(),
+        declarations
+            .filter(|d| d.kind != "anonymousFunction")
+            .count(),
+        "{text}"
+    );
+    instances
         .iter()
         .filter(|row| row["status"] == "deviates")
         .map(|row| {
@@ -200,6 +225,16 @@ fn a_role_that_selects_by_path_reports_a_closures_call_once() {
             "src/A.java",
             "class A { static void forbidden() {}\n Runnable run = () -> forbidden(); }\n",
             "type",
+        ),
+        (
+            "src/lib.rs",
+            "fn forbidden() {}\nstruct A;\nimpl A { const RUN: fn() = || forbidden(); }\n",
+            "implementation",
+        ),
+        (
+            "src/a.ts",
+            "function forbidden() {}\nfunction each(f) {}\nnamespace N { each(() => forbidden()); }\n",
+            "namespace",
         ),
     ] {
         assert_eq!(deviating(path, text), [kind], "{text}");
@@ -246,6 +281,57 @@ fn a_test_only_statement_counts_for_its_production_function() {
     }
 }
 
+/// An exception for a function covers the calls in its closures, as it does its own.
+#[test]
+fn an_exception_for_a_function_covers_its_closures_calls() {
+    let rule = rule("forbid", "{paths=['src/**']}");
+    for body in ["forbidden();", "let f = || forbidden();"] {
+        let text = format!("fn forbidden() {{}}\nfn run() {{ {body} }}\n");
+        let snapshot = source("src/lib.rs", &text, true);
+        let run = &instance("forbid", &snapshot)["target"];
+        let exception = format!(
+            "[[exceptions]]\nrule='r'\ntarget={{source_set={},language='rust',path='src/lib.rs',sid={}}}\nreason='Reviewed.'\n",
+            run["sourceSetId"], run["sid"]
+        );
+        let data = check(&format!("{rule}{exception}"), &snapshot);
+        let deviating: Vec<_> = data["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["status"] == "deviates")
+            .map(|row| (&row["target"], &row["excepted"]))
+            .collect();
+        assert_eq!(deviating, [(run, &json!(true))], "{text}");
+    }
+}
+
+/// An exception that names a closure matches nothing: the closure has no instance.
+#[test]
+fn an_exception_for_a_closure_matches_nothing() {
+    let text = "fn forbidden() {}\nfn run() { let f = || forbidden(); }\n";
+    let snapshot = source("src/lib.rs", text, true);
+    let closure = snapshot.documents[0]
+        .declarations
+        .iter()
+        .find(|d| d.kind == "anonymousFunction")
+        .unwrap();
+    let exception = format!(
+        "[[exceptions]]\nrule='r'\ntarget={{source_set='{}',language='rust',path='src/lib.rs',sid='{}'}}\nreason='Reviewed.'\n",
+        closure.document.source_set_id, closure.syntax_id
+    );
+    let rule = rule("forbid", "{paths=['src/**']}");
+    let data = check(&format!("{rule}{exception}"), &snapshot);
+    let deviating: Vec<_> = data["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["status"] == "deviates")
+        .collect();
+    assert_eq!(deviating.len(), 1);
+    assert_eq!(deviating[0]["excepted"], false);
+    assert_ne!(deviating[0]["target"]["sid"], json!(closure.syntax_id));
+}
+
 #[test]
 fn the_diff_reports_a_forbidden_call_added_in_a_closure() {
     let side = |body: &str| {
@@ -262,6 +348,8 @@ fn the_diff_reports_a_forbidden_call_added_in_a_closure() {
     .into_iter()
     .collect();
     let (base, head) = (side(""), side("return () => forbidden();"));
+    let own = side("forbidden();");
+    let both = side("forbidden(); return () => forbidden();");
     let of = |check| DiffSide {
         check,
         standing: &standing,
@@ -272,6 +360,9 @@ fn the_diff_reports_a_forbidden_call_added_in_a_closure() {
     let answer = diff(of(&base), of(&head), &mut || Ok(())).unwrap();
     assert_eq!(answer["counts"]["new"], 1, "{answer}");
     assert_eq!(answer["new"][0]["head"]["status"], "deviates");
+    // A second call is nothing new, in a closure or not.
+    let answer = diff(of(&own), of(&both), &mut || Ok(())).unwrap();
+    assert_eq!(answer["counts"]["new"], 0, "{answer}");
 }
 
 /// Layer and access rules judge each call site, so a closure's call is judged as the
