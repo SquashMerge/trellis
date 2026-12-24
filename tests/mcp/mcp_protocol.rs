@@ -7419,7 +7419,7 @@ pub(crate) fn hooked_session(
 /// call's deadline and budgets pass only when the test advances the clock, however loaded
 /// the host is (#197). The origin is past, so an accidental real-clock check fails. The
 /// connection then has no expiry timer: after advancing, send a frame to wake it.
-fn paused_clock_hooks(
+pub(crate) fn paused_clock_hooks(
     runtime: &std::sync::Arc<trellis::daemon::registry::CheckoutRuntime>,
 ) -> trellis::mcp::TransportHooksForTests {
     runtime

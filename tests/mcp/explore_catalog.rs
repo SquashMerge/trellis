@@ -230,6 +230,13 @@ impl Checkout {
         self.hooked(selection, Default::default())
     }
 
+    /// A session whose calls run on a paused clock, for a test of what an answer holds, not
+    /// of how fast it comes: a busy host cannot pass the call's deadline (#197).
+    pub async fn paused_session(&self, selection: ToolSet) -> Session {
+        let hooks = crate::mcp_protocol::paused_clock_hooks(&self.runtime().await);
+        self.hooked(selection, hooks)
+    }
+
     pub fn hooked(
         &self,
         selection: ToolSet,
