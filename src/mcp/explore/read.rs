@@ -1,5 +1,6 @@
 //! Adapters over the admitted native facts and the owner-published architecture context.
 use super::project::{self, Frame, Rows, Section, tagged};
+use super::structure::{Apps, Structure};
 use super::{ASPECTS, BUILT_IN_RULES, KINDS, applicable, defaults};
 use crate::architecture_read::{
     ArchitectureConfiguration, ArchitectureContext, ArchitectureEndpointInventory,
@@ -412,13 +413,61 @@ fn resolve(
     Ok(targets)
 }
 
+/// The indexed symbols and files `literal` names, as Explore resolves and orders them, each as
+/// Explore's candidate (#1869). `documents` is the index's; a file outside it is no target.
+pub(in crate::mcp) fn showable(
+    literal: &str,
+    kind: Option<&str>,
+    runtime: &CheckoutRuntime,
+    response: &CheckoutEvidence,
+    documents: &[DocumentKey],
+    check: &mut (impl FnMut() -> Result<()> + Send),
+) -> Result<Vec<Value>> {
+    let mut found = Vec::new();
+    for wanted in ["symbol", "file"] {
+        if kind.is_some_and(|kind| kind != wanted) {
+            continue;
+        }
+        // Only a crate-relative Rust module path resolves through the architecture core.
+        let context = if wanted == "symbol" && rust_module_path(literal).is_some() {
+            let configuration = response.capture_architecture_configuration(true)?;
+            Some(runtime.explore_architecture_context(response, configuration, check)?)
+        } else {
+            None
+        };
+        let targets = resolve(
+            literal,
+            Some(wanted),
+            response,
+            documents,
+            context.as_ref(),
+            None,
+            check,
+        )?;
+        found.extend(targets.into_iter().map(|target| target.candidate));
+    }
+    Ok(found)
+}
+
 fn source_set(
     documents: &[DocumentKey],
     args: &serde_json::Map<String, Value>,
 ) -> Result<BTreeSet<DocumentKey>> {
+    let Some(globs) = source_globs(args)? else {
+        return Ok(documents.iter().cloned().collect());
+    };
+    Ok(documents
+        .iter()
+        .filter(|document| globs.is_match(&document.path))
+        .cloned()
+        .collect())
+}
+
+/// The call's `paths`, or `None` when it selects every source.
+fn source_globs(args: &serde_json::Map<String, Value>) -> Result<Option<globset::GlobSet>> {
     let patterns = args.get("paths").and_then(Value::as_array);
     if patterns.is_none_or(Vec::is_empty) {
-        return Ok(documents.iter().cloned().collect());
+        return Ok(None);
     }
     let mut builder = globset::GlobSetBuilder::new();
     for pattern in patterns.into_iter().flatten() {
@@ -428,12 +477,85 @@ fn source_set(
                 .build()?,
         );
     }
-    let globs = builder.build()?;
-    Ok(documents
-        .iter()
-        .filter(|document| globs.is_match(&document.path))
-        .cloned()
-        .collect())
+    Ok(Some(builder.build()?))
+}
+
+/// Whether answering `aspect` of a target of this kind reads the published architecture core.
+/// Every kind but a symbol, file, directory or the workspace is itself resolved from it.
+pub(super) fn waits_for_core(kind: &str, literal: &str, aspect: &str) -> bool {
+    match kind {
+        // A Rust module path resolves through the core's proved module tree (#1671).
+        "symbol" => aspect == "endpoints" || rust_module_path(literal).is_some(),
+        "file" => matches!(aspect, "declaration" | "references" | "rules" | "endpoints"),
+        "directory" => matches!(
+            aspect,
+            "declaration" | "references" | "rules" | "endpoints" | "structure"
+        ),
+        "workspace" => matches!(aspect, "rules" | "endpoints" | "structure"),
+        _ => true,
+    }
+}
+
+/// Whether the call gave a `paths` filter.
+fn filtered(args: &serde_json::Map<String, Value>) -> bool {
+    args.get("paths")
+        .and_then(Value::as_array)
+        .is_some_and(|paths| !paths.is_empty())
+}
+
+/// #1856: each of a section's relations, with its completeness's pointer, that `sources`, which the caller's
+/// `paths` selected, leave no document to search. Callers are searched in the declaration's
+/// language, callees in its own document, outbound references in the target's files and inbound
+/// ones in every source. A target without files has an empty relation, whatever the filter.
+fn unsearched(
+    rows: &Rows,
+    meta: &Value,
+    sources: &BTreeSet<DocumentKey>,
+    members: &BTreeSet<DocumentKey>,
+) -> Vec<(&'static str, &'static str)> {
+    let mut unsearched = Vec::new();
+    match rows {
+        Rows::Incoming { facts, .. } => {
+            let owner = &facts.relation.selected.selected.declaration.document;
+            if !sources.iter().any(|source| {
+                source.source_set_id == owner.source_set_id && source.language == owner.language
+            }) {
+                unsearched.push(("callers", "/native/incoming/completeness"));
+            }
+        }
+        Rows::Outgoing { facts, .. }
+            if !sources.contains(&facts.owner.selected.declaration.document) =>
+        {
+            unsearched.push(("callees", "/native/outgoing/completeness"));
+        }
+        _ => {}
+    }
+    let no_source = sources.is_empty();
+    for (view, relation, pointer, unselected) in [
+        (
+            "out",
+            "outbound references",
+            "/references/out/completeness",
+            members.is_disjoint(sources),
+        ),
+        (
+            "in",
+            "inbound references",
+            "/references/in/completeness",
+            no_source,
+        ),
+        (
+            "users",
+            "observed users",
+            "/references/users/completeness",
+            no_source,
+        ),
+    ] {
+        if !members.is_empty() && unselected && !meta["references"][view].is_null() {
+            unsearched.push((relation, pointer));
+        }
+    }
+    unsearched
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -460,41 +582,48 @@ pub(super) fn attempt(
             hook,
         );
     }
-    // #1705: an instance is always a rule's.
-    let instance = args.get("instance");
+    let kind = args.get("kind").and_then(Value::as_str);
+    // #1783: with kind `endpoint` an instance is one route's identity; else it is a rule's
+    // (#1705), whose kind may be left out.
+    let (route, instance) = match args.get("instance") {
+        Some(identity) if kind == Some("endpoint") => (Some(identity), None),
+        instance => (None, instance),
+    };
     let kind = if instance.is_some() {
         Some("rule")
     } else {
-        args.get("kind").and_then(Value::as_str)
+        kind
     };
     let compact = args.get("detail").and_then(Value::as_str) != Some("full");
     let explicit = args.get("aspects").and_then(Value::as_array);
     let requested =
         |aspect| explicit.is_none_or(|aspects| aspects.iter().any(|value| value == aspect));
-    let native = kind.is_some_and(|kind| matches!(kind, "symbol" | "file" | "directory"));
     let literal = args["target"]
         .as_str()
         .context("invalid_request: literal target")?;
-    let core_needed = !native
-        || match kind {
-            // A Rust module path resolves through the core's proved module tree (#1671).
-            Some("symbol") => {
-                (explicit.is_some() && requested("endpoints"))
-                    || rust_module_path(literal).is_some()
-            }
-            Some("file" | "directory") => {
-                explicit.is_none()
-                    || requested("declaration")
-                    || requested("references")
-                    || requested("rules")
-                    || requested("endpoints")
-            }
-            _ => true,
-        };
+    let documents = response.mcp_native_documents(None, check)?;
+    if kind == Some("file") && !documents.iter().any(|document| document.path == literal) {
+        return prospective_attempt(cx, args, response, sampled, pin, literal, check);
+    }
+    let core_needed = match (kind, explicit) {
+        // A directory's `structure` takes the core itself, whatever its rules file says.
+        (Some(kind), Some(aspects)) => aspects.iter().filter_map(Value::as_str).any(|aspect| {
+            !(kind == "directory" && aspect == "structure") && waits_for_core(kind, literal, aspect)
+        }),
+        (Some("symbol"), None) => rust_module_path(literal).is_some(),
+        _ => true,
+    };
     let strict = core_needed
         || explicit.is_some_and(|aspects| aspects.iter().any(|aspect| aspect == "rules"));
     let configuration = response.capture_architecture_configuration(strict)?;
     let descriptor = configuration.descriptor();
+    if let Some(route) = route {
+        let hash = |configuration: &Value| configuration["contentHash"].clone();
+        ensure!(
+            hash(&route["configuration"]) == descriptor.as_ref().map_or(Value::Null, hash),
+            "revision conflict: endpoint instance of another rules file"
+        );
+    }
     let (context, configuration): (
         Option<ArchitectureContext>,
         Option<ArchitectureConfiguration>,
@@ -514,7 +643,6 @@ pub(super) fn attempt(
     if let Some(hook) = hook {
         hook(super::Stage::Captured);
     }
-    let documents = response.mcp_native_documents(None, check)?;
     let endpoint_inventory = if kind.is_none()
         || kind == Some("endpoint")
         || (explicit.is_some() && requested("endpoints") && kind != Some("rule"))
@@ -537,6 +665,11 @@ pub(super) fn attempt(
         endpoint_inventory.as_ref(),
         check,
     )?;
+    if let Some(route) = route {
+        let ordinal = crate::mcp::wire::uint(&route["ordinal"]);
+        targets.retain(|target| target.ordinal.map(|ordinal| ordinal as u64) == ordinal);
+        ensure!(!targets.is_empty(), "not_found: endpoint instance");
+    }
     // #1705: a rule is a target only when no other kind resolves, or by `kind:"rule"`.
     if targets.is_empty()
         && kind.is_none_or(|kind| kind == "rule")
@@ -596,6 +729,7 @@ pub(super) fn attempt(
     }
     let target = targets.pop().expect("one resolved target");
     let sources = source_set(&documents, args)?;
+    let filtered = filtered(args);
     let source_paths: BTreeSet<_> = sources
         .iter()
         .map(|document| document.path.clone())
@@ -1093,6 +1227,9 @@ pub(super) fn attempt(
                             &mut |row| row["rule"] == literal,
                             check,
                         )?
+                    } else if let Some(app) = target.ordinal.filter(|_| kind == "app") {
+                        // #1783: the app's own bucket over the selected sources.
+                        context.rules_in_app(&source_paths, app, check)?
                     } else {
                         context.rules(&included_paths, check)?
                     };
@@ -1188,7 +1325,39 @@ pub(super) fn attempt(
                 };
                 Rows::Source(source)
             }
+            "structure" => {
+                // #1783: a directory target reads no rules; an app or layer target has the
+                // assignment its app view and its members come from.
+                let (relation, apps) = if kind == "directory" {
+                    let relation = runtime.explore_directory_references(
+                        response,
+                        configuration,
+                        &included_paths,
+                        check,
+                    )?;
+                    (relation, None)
+                } else {
+                    let context = context
+                        .as_ref()
+                        .context("store_unavailable: structure context absent")?;
+                    (
+                        context.structure_references(response, &included_paths, check)?,
+                        Some(structure_apps(context)),
+                    )
+                };
+                let grouping = architecture::Grouping {
+                    package: false,
+                    depth: depth(args),
+                    prefix: (kind == "directory" && literal != ".").then(|| literal.to_owned()),
+                };
+                structure_section(relation, apps, Some(grouping), &mut meta)
+            }
             _ => unreachable!("closed aspect"),
+        };
+        let no_file = if filtered {
+            unsearched(&rows, &meta, &sources, &members)
+        } else {
+            Vec::new()
         };
         sections.push(Section {
             aspect,
@@ -1197,7 +1366,12 @@ pub(super) fn attempt(
             compact,
             offset,
             limit: effective_limit,
-            architecture: matches!(aspect, "references" | "rules" | "endpoints" | "metrics"),
+            architecture: matches!(
+                aspect,
+                "references" | "rules" | "endpoints" | "metrics" | "structure"
+            ),
+            pinned: args.contains_key("expectedBasis"),
+            no_file,
         });
     }
     check()?;
@@ -1206,6 +1380,92 @@ pub(super) fn attempt(
         hook(super::Stage::Materialized);
     }
     frame.sections(&target.candidate, &sections, &omitted, check)
+}
+
+/// #1783: a file the index does not hold, such as one about to be written, answers what the
+/// rules say of its path, as `trellis_rules_for` does: from the live rules file, the path and
+/// the head's manifests. It needs no core, so it never answers `building`.
+fn prospective_attempt(
+    cx: ReadCx<'_>,
+    args: &serde_json::Map<String, Value>,
+    response: &CheckoutEvidence,
+    sampled: bool,
+    pin: crate::model::IndexPin,
+    path: &str,
+    check: &mut (impl FnMut() -> Result<()> + Send),
+) -> Result<Value> {
+    if !crate::rules::valid_rules_for_path(path) {
+        let mut failure = crate::mcp::tools::failure(cx.id, "invalid_request");
+        failure["error"]["message"] = json!(
+            "`target` with kind \"file\" must be a checkout-relative file path, not a glob: no \
+             `*` or `?`, no backslash or NUL, no empty, `.` or `..` segment, at most 4096 bytes"
+        );
+        return Ok(failure);
+    }
+    let compact = args.get("detail").and_then(Value::as_str) != Some("full");
+    let count = |field| {
+        args.get(field)
+            .and_then(crate::mcp::wire::uint)
+            .map(|value| value as usize)
+    };
+    let requested = |aspect| {
+        args.get("aspects")
+            .and_then(Value::as_array)
+            .map_or(aspect == "rules", |aspects| {
+                aspects.iter().any(|value| value == aspect)
+            })
+    };
+    let mut sections = Vec::new();
+    let mut omitted = Vec::new();
+    for aspect in ASPECTS {
+        check()?;
+        if !requested(aspect) {
+            omitted.push(json!({"aspect":aspect,"reason":"not_requested"}));
+            continue;
+        }
+        if aspect != "rules" {
+            omitted.push(json!({"aspect":aspect,"reason":"not_applicable"}));
+            continue;
+        }
+        let configuration = response.capture_architecture_configuration(true)?;
+        // As for an indexed file, also when `paths` leaves this one out.
+        configuration.config().context("rules_not_found")?;
+        let mut meta = project::meta();
+        meta["rules"] = configured_meta(configuration.descriptor());
+        let mut rows = Vec::new();
+        if source_globs(args)?.is_none_or(|globs| globs.is_match(path)) {
+            rows.push(tagged(
+                "governance",
+                explore_governance(response.rules_for_configuration(
+                    &configuration,
+                    &[path.to_owned()],
+                    check,
+                )?),
+            ));
+        }
+        sections.push(Section {
+            aspect,
+            rows: Rows::Values(rows),
+            meta,
+            compact,
+            offset: count("offset").unwrap_or(0),
+            limit: count("limit").unwrap_or(20),
+            architecture: true,
+            pinned: args.contains_key("expectedBasis"),
+            no_file: Vec::new(),
+        });
+    }
+    let frame = Frame {
+        id: cx.id,
+        root: cx.root,
+        sampled,
+        pin,
+        modern: cx.modern,
+        tiers: &Default::default(),
+        compact,
+    };
+    let resolved = candidate("file", path, path, json!({"path":path,"indexed":false}));
+    frame.sections(&resolved, &sections, &omitted, check)
 }
 
 /// Workspace inventory is passive, while the attempted checker and endpoint reads
@@ -1262,7 +1522,7 @@ fn workspace_attempt(
     };
     let context = if requested
         .iter()
-        .any(|aspect| matches!(*aspect, "rules" | "endpoints"))
+        .any(|aspect| waits_for_core("workspace", ".", aspect))
     {
         Some(runtime.explore_architecture_context(response, configuration?, check)?)
     } else {
@@ -1310,6 +1570,7 @@ fn workspace_attempt(
             continue;
         }
         let mut meta = project::meta();
+        let mut no_file = Vec::new();
         let rows = match aspect {
             "metrics" => {
                 let documents = response.mcp_native_documents(None, check)?;
@@ -1401,6 +1662,23 @@ fn workspace_attempt(
                 }
                 Rows::Values(rows)
             }
+            "structure" => {
+                let context = context.as_ref().expect("structure context");
+                let documents = response.mcp_native_documents(None, check)?;
+                let sources = source_set(&documents, args)?;
+                let files = sources
+                    .iter()
+                    .map(|document| document.path.clone())
+                    .collect();
+                let relation = context.structure_references(response, &files, check)?;
+                let rows =
+                    structure_section(relation, Some(structure_apps(context)), None, &mut meta);
+                if filtered(args) {
+                    let all = documents.iter().cloned().collect();
+                    no_file = unsearched(&rows, &meta, &sources, &all);
+                }
+                rows
+            }
             _ => unreachable!("workspace applicability"),
         };
         sections.push(Section {
@@ -1411,6 +1689,8 @@ fn workspace_attempt(
             offset,
             limit,
             architecture: true,
+            no_file,
+            pinned: args.contains_key("expectedBasis"),
         });
     }
     #[cfg(feature = "test-support")]
@@ -1506,6 +1786,55 @@ fn metrics_section(
         offset,
         total,
     })
+}
+
+/// The `depth` of a structure section's directory view.
+fn depth(args: &serde_json::Map<String, Value>) -> Option<usize> {
+    args.get("depth")
+        .and_then(crate::mcp::wire::uint)
+        .map(|depth| depth as usize)
+}
+
+fn structure_apps(context: &ArchitectureContext) -> Apps {
+    Apps::new(
+        context.apps()["items"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice),
+        context
+            .memberships()
+            .iter()
+            .map(|member| (member.document.path.as_str(), member.app)),
+    )
+}
+
+/// #1783: one outbound relation, summed by app and by directory. Its header describes the
+/// relation, so it is the same on every page and for every view, which `views` names.
+fn structure_section(
+    mut relation: Value,
+    apps: Option<Apps>,
+    directory: Option<architecture::Grouping>,
+    meta: &mut Value,
+) -> Rows {
+    architecture::public_data(&mut relation);
+    let structure = Structure::new(&relation, apps, directory);
+    meta["structure"] = structure.meta();
+    meta["labels"] =
+        architecture_labels(&relation, architecture::uses_semantic_evidence(&relation));
+    let header = project::header(
+        &relation,
+        &[
+            "modules",
+            "externalPackages",
+            "production",
+            "tests",
+            "unresolved",
+            "groups",
+            "page",
+            "groupBy",
+        ],
+    );
+    meta["references"] = json!({"out":header,"in":null,"users":null});
+    Rows::Structure(structure)
 }
 
 /// #1690: a callers or callees section's page reads only its own producer reference rows:

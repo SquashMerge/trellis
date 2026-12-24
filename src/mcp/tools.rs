@@ -494,8 +494,61 @@ const SPECS: [ToolSpec; TOOLS.len()] = [
 fn spec(name: &str) -> Option<&'static ToolSpec> {
     SPECS
         .iter()
-        .chain([&EXPLORE_SPEC])
+        .chain([&EXPLORE_SPEC, &TARGET_SEARCH_SPEC])
         .find(|spec| spec.name == name)
+}
+/// The spec a connection of `tool_set` validates `name` against: `trellis_show` has a contract
+/// per set (#1869).
+fn spec_in(name: &str, tool_set: super::catalog::ToolSet) -> Option<&'static ToolSpec> {
+    if name == super::show::NAME && tool_set.shows_targets() {
+        Some(&SHOW_TARGET_SPEC)
+    } else {
+        spec(name)
+    }
+}
+const SHOW_TARGET_SPEC: ToolSpec = ToolSpec {
+    name: super::show::NAME,
+    fields: &[
+        "schemaVersion",
+        "target",
+        "kind",
+        "view",
+        "line",
+        "workspace",
+        "expectedBasis",
+    ],
+    required: &["schemaVersion", "target"],
+    validate: show_target_args,
+    // Its summary names the outcome instead (`show::summary`).
+    summary: Summary::Count(&[], "targets"),
+};
+fn show_target_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
+    use super::show_target::{KINDS, VIEWS};
+    if string(o.get("target")).is_none_or(str::is_empty) {
+        return Err(r.bad("target"));
+    }
+    let one_of = |field: &'static str, values: &[&str]| match o.get(field) {
+        None => Ok(None),
+        Some(value) => string(Some(value))
+            .filter(|value| values.contains(value))
+            .map(Some)
+            .ok_or_else(|| r.bad(field)),
+    };
+    let kind = one_of("kind", &KINDS)?;
+    let view = one_of("view", &VIEWS)?;
+    if o.get("line")
+        .is_some_and(|line| wire::uint(line).is_none_or(|line| line < 1))
+    {
+        return Err(r.bad("line"));
+    }
+    // A `line` is what asks for a file's source, and nothing else takes one.
+    let source = o.contains_key("line");
+    if kind.is_some_and(|kind| (kind == "file") != source)
+        || view.is_some_and(|view| (view == "source") != source)
+    {
+        return Err(r.bad("line:target"));
+    }
+    Ok(())
 }
 const EXPLORE_SPEC: ToolSpec = ToolSpec {
     name: super::explore::NAME,
@@ -512,11 +565,42 @@ const EXPLORE_SPEC: ToolSpec = ToolSpec {
         "expectedBasis",
         "instance",
         "metric",
+        "depth",
     ],
     required: &["schemaVersion", "target"],
     validate: explore_args,
     summary: Summary::Custom(explore_count, "rows"),
 };
+const TARGET_SEARCH_SPEC: ToolSpec = ToolSpec {
+    name: super::target_search::NAME,
+    fields: &[
+        "schemaVersion",
+        "query",
+        "workspace",
+        "match",
+        "role",
+        "app",
+        "limit",
+        "expectedBasis",
+    ],
+    required: &["schemaVersion", "query"],
+    validate: target_search_args,
+    summary: Summary::Count(&[(&["hits"], "search hits")], "hits"),
+};
+fn target_search_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
+    let mode = super::target_search::mode(o).ok_or_else(|| r.bad("match"))?;
+    query(o, r, super::target_search::QUERY_BYTES)?;
+    if mode == "name" {
+        query(o, r, FIND_QUERY_BYTES).map_err(|_| r.bad("query:name"))?;
+        // W2 has no role filter, so no `role` value is right here.
+        if o.contains_key("role") {
+            return Err(r.bad("role:name"));
+        }
+    } else {
+        role(o, r)?;
+    }
+    limit(o).map_err(|code| r.coded("limit", code))
+}
 fn explore_count(envelope: &Value) -> usize {
     envelope["data"]["sections"]
         .as_array()
@@ -524,6 +608,26 @@ fn explore_count(envelope: &Value) -> usize {
         .flatten()
         .map(|section| section["rows"].as_array().map_or(0, Vec::len))
         .sum()
+}
+/// An endpoint candidate's `identity`: `{ordinal, configuration}`, the configuration the rules
+/// file's descriptor (`rules::descriptor`), or null without a rules file.
+fn endpoint_instance(instance: &Value) -> bool {
+    let fields = ["ordinal", "configuration"];
+    let described = ["path", "source", "contentHash"];
+    instance.as_object().is_some_and(|instance| {
+        closed(instance, &fields, &fields)
+            && instance
+                .get("ordinal")
+                .and_then(super::wire::uint)
+                .is_some()
+            && (instance["configuration"].is_null()
+                || instance["configuration"].as_object().is_some_and(|rules| {
+                    closed(rules, &described, &described)
+                        && rules["path"] == crate::rules::RULES_PATH
+                        && rules["source"] == "checkout-config"
+                        && string(rules.get("contentHash")).is_some_and(hash)
+                }))
+    })
 }
 fn explore_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
     if !o
@@ -541,7 +645,15 @@ fn explore_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
     }
     // #1705: a rule instance, as a rules row's `nextCall` gives it: the explain target and
     // destination of the rule `target` names, with the bounds `trellis_rules_explain` takes.
-    if !o.get("instance").is_none_or(|instance| {
+    if let Some(instance) = o.get("instance")
+        && o.get("kind").is_some_and(|kind| kind == "endpoint")
+    {
+        // #1783: an endpoint candidate's `identity`. Its ordinal is local to one index and
+        // one rules file, so it means nothing without the basis it was answered at.
+        if !endpoint_instance(instance) || !o.contains_key("expectedBasis") {
+            return Err(r.bad("instance"));
+        }
+    } else if !o.get("instance").is_none_or(|instance| {
         o.get("kind").is_none_or(|kind| kind == "rule")
             && o.get("target")
                 .and_then(Value::as_str)
@@ -591,6 +703,15 @@ fn explore_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
             .is_some_and(|aspects| aspects.iter().any(|aspect| aspect == "metrics"))
     }) {
         return Err(r.bad("metric"));
+    }
+    // #1783: a directory view's depth; without `structure` it would be silently ignored.
+    if !o.get("depth").is_none_or(|depth| {
+        super::wire::uint(depth).is_some_and(|depth| (1..=32).contains(&depth))
+            && o.get("aspects")
+                .and_then(Value::as_array)
+                .is_some_and(|aspects| aspects.iter().any(|aspect| aspect == "structure"))
+    }) {
+        return Err(r.bad("depth"));
     }
     if o.contains_key("offset")
         && o.get("aspects").and_then(Value::as_array).map(Vec::len) != Some(1)
@@ -651,13 +772,27 @@ fn field_message(name: &str, field: &str) -> &'static str {
              \"metrics\" also needs `expectedBasis`"
         }
         (_, "offset") => "`offset` must be a non-negative integer, such as page.nextOffset",
-        ("trellis_explore", "target") => "`target` must be a nonempty literal indexed selector",
+        ("trellis_explore", "target") => {
+            "`target` must be a nonempty literal selector: an indexed one or, with kind \"file\", \
+             also the path of a file that isn't indexed yet"
+        }
+        // The retargeted `trellis_show` (#1869); #818's has none of these fields.
+        ("trellis_show", "target") => {
+            "`target` must be a nonempty literal selector of an indexed symbol or file, as \
+             trellis_explore takes it"
+        }
+        ("trellis_show", "kind") => "`kind` must be \"symbol\" or \"file\"",
+        ("trellis_show", "line:target") => {
+            "`line` goes with a file's \"source\" view, which needs it; a symbol takes \
+             \"sequence\" or \"class\""
+        }
         ("trellis_explore", "kind") => {
             "`kind` must be symbol, file, directory, endpoint, layer, app, rule or workspace"
         }
         ("trellis_explore", "instance") => {
             "`instance` must be a rule instance as a rules row's nextCall gives it: {target, \
-             destination?}, for a rule `target` of at most 256 bytes and kind \"rule\" or none"
+             destination?}, for a rule `target` of at most 256 bytes and kind \"rule\" or none; \
+             or, with kind \"endpoint\" and expectedBasis, an endpoint candidate's identity"
         }
         ("trellis_explore", "aspects") => {
             "`aspects` must be a nonempty array of distinct exploration aspects"
@@ -666,6 +801,10 @@ fn field_message(name: &str, field: &str) -> &'static str {
         ("trellis_explore", "metric") => {
             "`metric` must be cognitive, cyclomatic, loc or parameters, with explicit \
              aspects containing \"metrics\""
+        }
+        ("trellis_explore", "depth") => {
+            "`depth` must be an integer from 1 to 32, with explicit aspects containing \
+             \"structure\""
         }
         ("trellis_rules_for", "paths") => {
             "`paths` must be 1 to 20 distinct checkout-relative file paths, not globs: no `*` \
@@ -716,8 +855,15 @@ fn field_message(name: &str, field: &str) -> &'static str {
              sourceSetId, language, package, standardLibrary} or {kind:\"endpoint\", method, \
              pathTemplate}"
         }
-        ("trellis_search_symbols", "query") => {
+        ("trellis_search_symbols" | "trellis_search", "query") => {
             "`query` must be a nonempty string of at most 1024 bytes"
+        }
+        (_, "match") => "`match` must be \"auto\", \"name\" or \"meaning\"",
+        (_, "query:name") => {
+            "`query` must be a nonempty string of at most 256 bytes with `match` \"name\""
+        }
+        (_, "role:name") => {
+            "`role` goes only with `match` \"auto\" or \"meaning\": name matching has no role filter"
         }
         (_, "query") => "`query` must be a nonempty string of at most 256 bytes",
         (_, "query|lookupKey") => "Pass `query` or `lookupKey`, not both",
@@ -767,6 +913,7 @@ fn field_message(name: &str, field: &str) -> &'static str {
             "`prefix` must be a checkout-relative directory such as \"src/store/\": `/` \
              separators, no `.` or `..` segment, at most 4096 bytes"
         }
+        ("trellis_search", "app") => super::target_search::APP_FIELD,
         (_, "app") => {
             "`app` must be an app name or manifest path of 1 to 4096 bytes, as \
              trellis_workspace_describe lists them"
@@ -812,6 +959,14 @@ fn field_message(name: &str, field: &str) -> &'static str {
 pub fn validate(name: &str, args: Option<&Value>) -> Result<(), &'static str> {
     check(name, args).map_err(|rejection| rejection.code)
 }
+/// [`validate`] on a connection of `tool_set`.
+pub fn validate_in(
+    name: &str,
+    args: Option<&Value>,
+    tool_set: super::catalog::ToolSet,
+) -> Result<(), &'static str> {
+    check_in(name, args, tool_set).map_err(|rejection| rejection.code)
+}
 /// The tool and arguments under validation, for building its rejections.
 struct Reject<'a> {
     name: &'a str,
@@ -848,7 +1003,15 @@ impl Reject<'_> {
 /// [`validate`], with the failing field's message (#769). The order is the contract:
 /// unknown field, missing field, the shared fields, the tool's own, then `workspace`.
 pub fn check(name: &str, args: Option<&Value>) -> Result<(), Rejection> {
-    let Some(spec) = spec(name) else {
+    check_in(name, args, super::catalog::ToolSet::All)
+}
+/// [`check`] on a connection of `tool_set`, whose `trellis_show` contract applies (#1869).
+pub fn check_in(
+    name: &str,
+    args: Option<&Value>,
+    tool_set: super::catalog::ToolSet,
+) -> Result<(), Rejection> {
+    let Some(spec) = spec_in(name, tool_set) else {
         return Err(Rejection {
             code: "invalid_request",
             message: None,
@@ -1092,14 +1255,19 @@ fn find_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
     }
     limit(o).map_err(|code| r.coded("limit", code))
 }
-fn search_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
-    query(o, r, 1024)?;
-    if !o
-        .get("role")
+/// A search `role`: absent, `any`, `production` or `test`.
+fn role(o: &Args, r: &Reject) -> Result<(), Rejection> {
+    if o.get("role")
         .is_none_or(|role| matches!(role.as_str(), Some("any" | "production" | "test")))
     {
-        return Err(r.bad("role"));
+        Ok(())
+    } else {
+        Err(r.bad("role"))
     }
+}
+fn search_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
+    query(o, r, 1024)?;
+    role(o, r)?;
     limit(o).map_err(|code| r.coded("limit", code))
 }
 fn show_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
@@ -1610,17 +1778,19 @@ fn identity_error(error: IdentityError) -> &'static str {
     }
 }
 /// Build one envelope; the text is a display summary of the structured result.
+/// `tool_set` is the connection's: a `workspace` that a call selects has none of its own.
 pub fn prepare(
     name: &str,
     args: Option<&Value>,
     id: &Value,
     modern: bool,
+    tool_set: super::catalog::ToolSet,
     workspace: &OpenedWorkspace,
 ) -> PreparedTool {
     let validation = if name == super::architecture::PROMPT_NAME {
         Ok(())
     } else {
-        check(name, args)
+        check_in(name, args, tool_set)
     };
     let valid_arguments = validation.is_ok();
     let invalid_workspace = args.and_then(Value::as_object).and_then(|object| {
@@ -1633,7 +1803,7 @@ pub fn prepare(
         }
         let mut without = object.clone();
         let attempted = without.remove("workspace")?;
-        validate(name, Some(&Value::Object(without)))
+        validate_in(name, Some(&Value::Object(without)), tool_set)
             .ok()
             .map(|_| attempted)
     });

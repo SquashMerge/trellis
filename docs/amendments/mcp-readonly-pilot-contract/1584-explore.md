@@ -36,6 +36,10 @@ UInt, workspace, basis and typed failures retain the parent contract.
 
 *Proposed amendment [#1744: explicit workspace input and resolution](1744-explore-workspace-target.md#resolution-and-admission).*
 
+*Amended by [#1744: the structure aspect and its `depth`](1744-explore-structure.md#input-and-views).*
+
+*Amended by [#1744: prospective files](1744-explore-parity.md#prospective-files) and [endpoint `instance`](1744-explore-parity.md#endpoint-instance).*
+
 *Proposed amendment [#1640: compact Explore sections](1640-explore-compact-sections.md) adds optional `detail`.*
 
 *Proposed amendment [#1705: Explore answers rules and rule instances](1705-explore-rule-targets.md#rule-targets) adds kind `rule` and optional `instance`.*
@@ -95,6 +99,8 @@ Expand once after resolution. Explicit calls on nonfunctions retain native reade
 *Proposed amendment [#1744: metrics applicability, with unchanged defaults](1744-explore-metrics.md#input-and-population).*
 
 *Proposed amendment [#1744: workspace declaration default](1744-explore-workspace-target.md#declaration).*
+
+*Amended by [#1744: structure applicability, with unchanged defaults](1744-explore-structure.md#input-and-views).*
 
 *Proposed amendment [#1705: rule targets](1705-explore-rule-targets.md#rule-targets): a rule answers only `rules`, its default.*
 
@@ -168,6 +174,10 @@ each row that names it: a shared layer can serve many apps. They appear as the
 
 *Proposed amendment [#1744: tagged callable metrics rows](1744-explore-metrics.md#rows-metadata-and-labels).*
 
+*Amended by [#1744: `reference_group` rows](1744-explore-structure.md#rows-and-metadata).*
+
+*Amended by [#1744: an app target's check rows are the app's bucket](1744-explore-parity.md#an-app-targets-check-rows).*
+
 *Amended by [#1684: append a typed references group to declaration call sections](1684-producer-references-in-native-gaps.md#explore-and-architecture-display).*
 
 Reference file is the selected source for out, destination for in; support modules/packages
@@ -191,6 +201,10 @@ references:ReferenceMeta|null,rules:RulesMeta|null,endpoints:EndpointMeta|null,s
 *Proposed amendment [#1744: metrics metadata and structural labels](1744-explore-metrics.md#rows-metadata-and-labels).*
 
 *Proposed amendment [#1744: workspace metadata](1744-explore-workspace-target.md#declaration).*
+
+*Amended by [#1744: `meta.structure`](1744-explore-structure.md#rows-and-metadata).*
+
+*Amended by [#1744: pinned last pages, and callers that point elsewhere](1744-explore-parity.md#callers-and-callees).*
 
 *Amended by [#1684: keep separate reference coverage and proof metadata in both detail modes](1684-producer-references-in-native-gaps.md#explore-and-architecture-display).*
 
@@ -252,11 +266,17 @@ ORs, with reason priority response_bytes, limit, callee_text.
 
 *Proposed amendment [#1744: workspace declaration ignores paths; rules and endpoints select sources](1744-explore-workspace-target.md).*
 
+*Amended by [#1856: a relation that `paths` leave no file to search isn't `complete`](1856-references-no-file.md#explore).*
+
 S is native documents matching paths. M is the unfiltered resolved member set.
 Resolution, identity, full assignment/configuration, stored roles and destination mappings
 are never scoped. An excluded applicable aspect is an empty total-zero section, not absence.
 
 *Proposed amendment [#1744: metrics selects complete M∩S document identities](1744-explore-metrics.md#input-and-population).*
+
+*Amended by [#1744: structure groups the outbound relation of M∩S](1744-explore-structure.md#input-and-views).*
+
+*Amended by [#1744: an app target checks S](1744-explore-parity.md#an-app-targets-check-rows).*
 
 | Kind | declaration | callers | callees | references | rules | endpoints | source |
 |---|---|---|---|---|---|---|---|
@@ -278,6 +298,8 @@ opposite side and original totals/samples. Endpoint callers separately scope act
 *Proposed amendment [#1744: metrics admission, paging and rules-edit restart](1744-explore-metrics.md#paging-admission-and-failures).*
 
 *Proposed amendment [#1744: workspace passive inventory, prepared check and fixed-prefix fit](1744-explore-workspace-target.md).*
+
+*Amended by [#1744: structure paging and failures](1744-explore-structure.md#paging-and-failures).*
 
 One evidence admission/head/finish and one configuration capture govern each attempt.
 Check expectedBasis before resolution; no historical fallback. Match only an already

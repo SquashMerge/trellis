@@ -738,7 +738,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         json!(-9007199254740991_i64),
     ];
     let describe_expected = json!({"schemaVersion":1,"requestId":7,"evidenceBasis":null,"data":{
-        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":80,"schemaVersion":1,
+        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":86,"schemaVersion":1,
         "searchIndex":{"backend":null,"unavailableReason":null},
         "apps":{"state":"unavailable","items":[],"noApp":null},
         "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,"sourceLines":200,"defaultLimit":20,"callDefaultLimit":6,"maxLimit":50,"pageBytes":24576,"calleeTextBytes":1024,"hintWorkMs":1000,"deadlineMs":5000,"concurrency":8}},
@@ -748,7 +748,14 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         for id in &max_ids {
             for name in TOOLS {
                 let good = good(name);
-                let prepared = prepare(name, Some(&good), id, modern, &workspace);
+                let prepared = prepare(
+                    name,
+                    Some(&good),
+                    id,
+                    modern,
+                    workspace.tool_set,
+                    &workspace,
+                );
                 let result = &prepared.response;
                 assert_eq!(result.get("resultType").is_some(), modern);
                 assert_eq!(result["isError"], name != "trellis_workspace_describe");
@@ -779,6 +786,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
                     Some(&json!({"schemaVersion":1,"unknown":0})),
                     id,
                     modern,
+                    workspace.tool_set,
                     &workspace,
                 );
                 assert_eq!(
@@ -830,6 +838,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         Some(&good("trellis_workspace_describe")),
         &json!("pending"),
         true,
+        workspace.tool_set,
         &workspace,
     );
     assert_eq!(unsent.response["isError"], false);
@@ -842,7 +851,14 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
     );
     for name in TOOLS {
         let valid = good(name);
-        let mut prepared = prepare(name, Some(&valid), &json!(2), true, &workspace);
+        let mut prepared = prepare(
+            name,
+            Some(&valid),
+            &json!(2),
+            true,
+            workspace.tool_set,
+            &workspace,
+        );
         assert_eq!(
             prepared.response["structuredContent"]["error"]["code"],
             "root_changed"
@@ -857,6 +873,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
             Some(&json!({"schemaVersion":1,"unknown":0})),
             &json!(2),
             true,
+            workspace.tool_set,
             &workspace,
         );
         final_check(&mut invalid, &workspace);
@@ -879,6 +896,7 @@ fn marker_verification_error_is_sanitized_and_does_not_repair() {
         Some(&good("trellis_workspace_describe")),
         &json!(5),
         false,
+        workspace.tool_set,
         &workspace,
     );
     assert_eq!(prepared.response["isError"], false);
@@ -895,6 +913,7 @@ fn marker_verification_error_is_sanitized_and_does_not_repair() {
         Some(&good("trellis_find_symbols")),
         &json!(6),
         true,
+        workspace.tool_set,
         &workspace,
     );
     assert_eq!(
@@ -906,6 +925,7 @@ fn marker_verification_error_is_sanitized_and_does_not_repair() {
         Some(&json!({"schemaVersion":1,"query":""})),
         &json!(7),
         true,
+        workspace.tool_set,
         &workspace,
     );
     assert_eq!(
@@ -1048,7 +1068,14 @@ fn incoming_is_prepared_and_catalogued() {
     check(name, &valid, "invalid_request");
     valid["symbolId"] = json!(sid());
     let (_dir, workspace) = context();
-    let prepared = prepare(name, Some(&valid), &json!(1), true, &workspace);
+    let prepared = prepare(
+        name,
+        Some(&valid),
+        &json!(1),
+        true,
+        workspace.tool_set,
+        &workspace,
+    );
     assert!(prepared.valid_arguments);
 }
 /// #467: the call tools take an optional explicit producer of 1..=512 bytes; anything
@@ -1342,6 +1369,72 @@ fn show_arguments_are_closed_per_view() {
     );
 }
 
+/// #1869: `preview`'s show takes an Explore target, and the other sets keep #818's fields.
+#[test]
+fn show_takes_an_explore_target_in_preview_only() {
+    use super::super::catalog::ToolSet;
+    let n = "trellis_show";
+    let targets = |v: &Value| validate_in(n, Some(v), ToolSet::Preview);
+    let classic = json!({"schemaVersion":1,"view":"sequence","symbolId":sid()});
+    assert_eq!(targets(&classic), Err("invalid_request"));
+    for v in [
+        json!({"schemaVersion":1,"target":"src/a.rs::A"}),
+        json!({"schemaVersion":1,"target":sid(),"kind":"symbol","expectedBasis":pin()}),
+        json!({"schemaVersion":1,"target":"src/a.rs::A","view":"sequence"}),
+        json!({"schemaVersion":1,"target":"src/a.rs::A","kind":"symbol","view":"class"}),
+        json!({"schemaVersion":1,"target":"src/a.rs","line":1}),
+        json!({"schemaVersion":1,"target":"src/a.rs","kind":"file","view":"source","line":9}),
+    ] {
+        assert_eq!(targets(&v), Ok(()), "{v}");
+        for set in [ToolSet::Default, ToolSet::All] {
+            assert_eq!(validate_in(n, Some(&v), set), Err("invalid_request"), "{v}");
+        }
+    }
+    let targeted = |v: Value| {
+        let rejected = check_in(n, Some(&v), ToolSet::Preview).unwrap_err();
+        assert_eq!(rejected.code, "invalid_request", "{v}");
+        rejected.message
+    };
+    let line = field_message(n, "line:target");
+    for (v, message) in [
+        (json!({"schemaVersion":1}), field_message(n, "target")),
+        (
+            json!({"schemaVersion":1,"target":""}),
+            field_message(n, "target"),
+        ),
+        (
+            json!({"schemaVersion":1,"target":"f","kind":"directory"}),
+            field_message(n, "kind"),
+        ),
+        (
+            json!({"schemaVersion":1,"target":"f","view":"calls"}),
+            field_message(n, "view"),
+        ),
+        (
+            json!({"schemaVersion":1,"target":"f","line":0}),
+            field_message(n, "line"),
+        ),
+        (
+            json!({"schemaVersion":1,"target":"src/a.rs","kind":"file"}),
+            line,
+        ),
+        (
+            json!({"schemaVersion":1,"target":"src/a.rs","view":"source"}),
+            line,
+        ),
+        (
+            json!({"schemaVersion":1,"target":"f","kind":"symbol","line":1}),
+            line,
+        ),
+        (
+            json!({"schemaVersion":1,"target":"f","view":"class","line":1}),
+            line,
+        ),
+    ] {
+        assert_eq!(targeted(v).as_deref(), Some(message));
+    }
+}
+
 /// #780: describe's `coverageDocuments` is an optional closed object; its bounds are
 /// typed, and a bad request never falls back to a plain describe.
 #[test]
@@ -1542,11 +1635,22 @@ fn explore_tool_set_lists_and_accepts_only_explore() {
     // Every implemented tool is known to the relay; each connection accepts only its set.
     let implemented: Vec<_> = SPECS
         .iter()
-        .chain([&EXPLORE_SPEC])
+        .chain([&EXPLORE_SPEC, &TARGET_SEARCH_SPEC])
         .map(|spec| spec.name)
         .collect();
     assert!(implemented.iter().all(|name| catalog::known(name)));
-    assert_eq!(implemented.len(), catalog::NAMES.len() + 1);
+    assert_eq!(implemented.len(), catalog::NAMES.len() + 2);
+    for set in [ToolSet::Default, ToolSet::All, ToolSet::Explore] {
+        assert!(!set.allows("trellis_search"), "{set:?}");
+    }
+    let preview: Vec<_> = implemented
+        .iter()
+        .filter(|name| ToolSet::Preview.allows(name))
+        .collect();
+    assert_eq!(
+        preview,
+        [&"trellis_show", &"trellis_explore", &"trellis_search"]
+    );
 }
 
 /// #1584: the single-tool catalog is a small fraction of the default one. The advertised
@@ -1653,6 +1757,88 @@ fn explore_metrics_1775_schema_and_validation() {
         authored["inputSchema"]["properties"]["limit"],
         json!({"type":"integer","minimum":1,"maximum":50,"description":"At most 50."})
     );
+}
+
+/// #1783: `depth` needs explicit `structure`, and an endpoint instance needs its basis and
+/// exactly a candidate's identity.
+#[test]
+fn explore_structure_and_endpoint_instance_validation() {
+    let name = crate::mcp::explore::NAME;
+    let with = |fields: Value| {
+        let mut args = json!({"schemaVersion":1,"target":"src"});
+        args.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        args
+    };
+    for depth in [1, 32] {
+        for aspects in [json!(["structure"]), json!(["declaration", "structure"])] {
+            assert_eq!(
+                validate(name, Some(&with(json!({"aspects":aspects,"depth":depth})))),
+                Ok(())
+            );
+        }
+    }
+    for bad in [
+        json!({"depth":1}),
+        json!({"depth":1,"aspects":["references"]}),
+        json!({"depth":0,"aspects":["structure"]}),
+        json!({"depth":33,"aspects":["structure"]}),
+        json!({"depth":"1","aspects":["structure"]}),
+        json!({"depth":null,"aspects":["structure"]}),
+    ] {
+        check(name, &with(bad), "invalid_request");
+    }
+    let basis = json!({"indexGeneration":"00000000-0000-4000-8000-000000000001","indexRevision":1});
+    let hash = "0123456789abcdef".repeat(4);
+    let rules = json!({"path":".trellis/rules.toml","source":"checkout-config",
+        "contentHash":hash});
+    let configured = json!({"ordinal":1,"configuration":rules});
+    for instance in [&configured, &json!({"ordinal":0,"configuration":null})] {
+        assert_eq!(
+            validate(
+                name,
+                Some(&with(
+                    json!({"kind":"endpoint","instance":instance,"expectedBasis":basis})
+                ))
+            ),
+            Ok(())
+        );
+    }
+    for bad in [
+        json!({"kind":"endpoint","instance":configured}),
+        json!({"kind":"endpoint","instance":{"ordinal":1},"expectedBasis":basis}),
+        json!({"kind":"endpoint","instance":{"configuration":null},"expectedBasis":basis}),
+        json!({"kind":"endpoint","instance":{"ordinal":-1,"configuration":null},
+            "expectedBasis":basis}),
+        json!({"kind":"endpoint","instance":{"ordinal":1,"configuration":{}},
+            "expectedBasis":basis}),
+        json!({"kind":"endpoint","instance":{"ordinal":1,"configuration":null,"x":1},
+            "expectedBasis":basis}),
+        json!({"kind":"file","instance":configured,"expectedBasis":basis}),
+        json!({"instance":configured,"expectedBasis":basis}),
+    ] {
+        check(name, &with(bad), "invalid_request");
+    }
+    // The configuration is exactly the descriptor a candidate carries.
+    for (field, value) in [
+        ("contentHash", json!("")),
+        ("contentHash", json!(hash.to_uppercase())),
+        ("contentHash", json!(&hash[1..])),
+        ("contentHash", Value::Null),
+        ("path", json!("other/rules.toml")),
+        ("source", json!("elsewhere")),
+        ("extra", json!(1)),
+    ] {
+        let mut rules = rules.clone();
+        rules[field] = value;
+        check(
+            name,
+            &with(json!({"kind":"endpoint","expectedBasis":basis,
+                "instance":{"ordinal":1,"configuration":rules}})),
+            "invalid_request",
+        );
+    }
 }
 
 /// #1684 (supervisor ruling 2026-12-15): the full schema's last `oneOf` branch is still the
@@ -1863,5 +2049,60 @@ fn failure_text_keeps_the_bound_with_long_candidate_labels() {
                 "{name} failed: not_found: Not found; 1 candidate omitted (see structuredContent)"
             )
         );
+    }
+}
+
+/// #1744 §5: nothing the `explore` and `preview` sets' tools publish or refuse with names a
+/// tool those sets lack: their catalog entries, each field's message, each code's message.
+#[test]
+fn explore_and_preview_texts_name_no_tool_they_lack() {
+    use super::super::catalog::{NAMES, OutputSchemas, ToolSet, advertised};
+    fn codes(value: &Value, found: &mut Vec<String>) {
+        if let Some(listed) = value["properties"]["code"]["enum"].as_array() {
+            found.extend(listed.iter().map(|code| code.as_str().unwrap().to_owned()));
+        }
+        match value {
+            Value::Object(fields) => fields.values().for_each(|field| codes(field, found)),
+            Value::Array(items) => items.iter().for_each(|item| codes(item, found)),
+            _ => {}
+        }
+    }
+    for set in [ToolSet::Explore, ToolSet::Preview] {
+        let clean = |text: &str| {
+            for name in NAMES.iter().chain(&["trellis_explore", "trellis_search"]) {
+                assert!(
+                    set.allows(name) || !text.contains(name),
+                    "{set:?} {name}: {text}"
+                );
+            }
+        };
+        for schemas in [OutputSchemas::Envelope, OutputSchemas::Full] {
+            for entry in advertised(schemas, set) {
+                clean(&entry.to_string());
+                let name = entry["name"].as_str().unwrap();
+                let spec = spec_in(name, set).unwrap();
+                for field in spec.fields {
+                    let text = field_message(name, field);
+                    assert_ne!(text, UNKNOWN_FIELD, "{name} {field}");
+                    assert!(text.contains(&format!("`{field}`")), "{text}");
+                    assert!(format!("{name} failed: invalid_request: {text}").len() <= 512);
+                    clean(text);
+                }
+                for field in [
+                    "arguments",
+                    "expectedBasis:string",
+                    "query:name",
+                    "role:name",
+                    "line:target",
+                ] {
+                    clean(field_message(name, field));
+                }
+                clean(&unknown_field("unexpected", spec.fields));
+                let mut failures = Vec::new();
+                codes(&entry["outputSchema"], &mut failures);
+                assert!(schemas == OutputSchemas::Envelope || !failures.is_empty());
+                failures.iter().for_each(|code| clean(details(code).0));
+            }
+        }
     }
 }

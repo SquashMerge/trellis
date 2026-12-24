@@ -52,6 +52,29 @@ pub(crate) struct DiffInput<'a> {
     pub(crate) explain: bool,
 }
 
+/// #1783: the outbound references of exactly `files`, as `trellis_references` answers them,
+/// with a header that describes this relation only. A structure view sums the edges, so each
+/// keeps one sample site.
+pub(crate) fn structure_references(
+    core: &ArchitectureCore,
+    response: &EvidenceResponse,
+    configuration: &ArchitectureConfiguration,
+    files: &BTreeSet<String>,
+    check: &mut (impl FnMut() -> Result<()> + Send),
+) -> Result<serde_json::Value> {
+    let selection = crate::references::DisplaySelection {
+        paths: &[],
+        prefix: None,
+        files: Some(files),
+        destinations: None,
+        test_features: configuration.test_features(),
+        sample_limit: 1,
+        checkout_partial_files: false,
+        completeness: true,
+    };
+    Ok(core.display_references(response, &selection, check)?.data)
+}
+
 /// One read's live configuration, including captured absence. Consumers must reuse it:
 /// falling back to a fresh load would mix mappings, test features and governance.
 pub struct ArchitectureConfiguration {
@@ -62,6 +85,12 @@ pub struct ArchitectureConfiguration {
 impl ArchitectureConfiguration {
     pub(crate) fn config(&self) -> Option<&crate::rules::Config> {
         self.config.as_ref()
+    }
+
+    fn test_features(&self) -> &[String] {
+        self.config
+            .as_ref()
+            .map_or(&[][..], crate::rules::Config::test_features)
     }
 
     pub fn pin(&self) -> IndexPin {
@@ -557,17 +586,12 @@ impl ArchitectureContext {
         sample_limit: usize,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<serde_json::Value> {
-        let test_features = self
-            .configuration
-            .config
-            .as_ref()
-            .map_or(&[][..], crate::rules::Config::test_features);
         let selection = crate::references::DisplaySelection {
             paths: &[],
             prefix: None,
             files: Some(files),
             destinations,
-            test_features,
+            test_features: self.configuration.test_features(),
             sample_limit,
             checkout_partial_files: true,
             completeness: true,
@@ -578,6 +602,16 @@ impl ArchitectureContext {
             .data;
         data["groupBy"] = serde_json::json!("file");
         Ok(data)
+    }
+
+    /// #1783: [`structure_references`] over this attempt's core.
+    pub(crate) fn structure_references(
+        &self,
+        response: &EvidenceResponse,
+        files: &BTreeSet<String>,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<serde_json::Value> {
+        structure_references(&self.core, response, &self.configuration, files, check)
     }
 
     /// The authoritative checker, with exact source selection and whole-checkout
@@ -659,6 +693,25 @@ impl ArchitectureContext {
             self.part.layers.clone(),
         );
         assignment.check_relation_counts(&mut data, check)?;
+        Ok(data)
+    }
+
+    /// #1783: the check of `sources` with the rows `trellis_rules_check` keeps for the app at
+    /// `app`: its #784 bucket, which can attribute an instance by its destination, and the
+    /// unassigned files in it. Counts stay the whole check's.
+    pub fn rules_in_app(
+        &self,
+        sources: &BTreeSet<String>,
+        app: usize,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<serde_json::Value> {
+        let mut data = self.rules(sources, check)?;
+        let assignment = crate::rules::AppAssignment::of(
+            self.configuration.config.as_ref(),
+            self.part.apps.clone(),
+            self.part.layers.clone(),
+        );
+        EvidenceResponse::check_rows_in(&mut data, &assignment, &BTreeSet::from([app]), check)?;
         Ok(data)
     }
 
@@ -1910,7 +1963,16 @@ impl EvidenceResponse {
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<serde_json::Value> {
         let mut payload = match kind {
-            "references" => references.data,
+            "references" => {
+                let mut data = references.data;
+                // #1856: a search of no document proves nothing, so the answer says so.
+                if references.scope.documents.is_empty() && !data["completeness"].is_null() {
+                    data["completeness"]["status"] = serde_json::json!("partial");
+                    data["completeness"]["note"] =
+                        serde_json::json!(crate::references::completeness::no_file(arguments));
+                }
+                data
+            }
             "prompt" => serde_json::json!({
                 // #1569: a checkout with only nested apps' own files has no root file to show.
                 "rulesText": config.and_then(crate::rules::Config::root_text),

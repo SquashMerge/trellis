@@ -471,6 +471,61 @@ async fn explore_sections_list_producer_calls_between_calls_and_references() {
     }
 }
 
+/// #1700: a later page that holds native and producer rows counts only its own native calls,
+/// unless it is a last page read at an `expectedBasis`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_counts_a_later_page_of_native_and_producer_rows() {
+    // Before the bound native call, the macro's line has a native call that no producer bound.
+    let world = published_from(ReferenceCheckout::publish_expanded_line(&MacroLine {
+        text: "    passthrough!(target()); caller();\n",
+        at: 17,
+        from_body: false,
+        callee: "target",
+        name: "target",
+    }))
+    .await;
+    let mut session = world.checkout.session(ToolSet::Explore);
+    let mut page = |offset: usize, basis: Option<&Value>| {
+        let mut args = json!({"schemaVersion":1,"kind":"symbol","target":"src/lib.rs::caller",
+            "aspects":["callees"],"offset":offset});
+        if let Some(basis) = basis {
+            args["expectedBasis"] = basis.clone();
+        }
+        let answer = session.explore(args);
+        assert!(answer.get("error").is_none(), "{answer}");
+        answer
+    };
+    let types = |answer: &Value| -> Vec<String> {
+        answer["data"]["sections"][0]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| text(&row["type"]).to_owned())
+            .collect()
+    };
+    let counts = |answer: &Value| {
+        let completeness =
+            &answer["data"]["sections"][0]["meta"]["native"]["outgoing"]["completeness"];
+        (
+            completeness["boundSites"].as_u64().unwrap(),
+            completeness["unprovenSites"].as_u64().unwrap(),
+        )
+    };
+    let first = page(0, None);
+    assert_eq!(
+        types(&first),
+        ["outgoing_call", "outgoing_call", "producerCalls"],
+        "{first}"
+    );
+    assert_eq!(counts(&first), (1, 1), "{first}");
+    let unpinned = page(1, None);
+    assert_eq!(types(&unpinned), ["outgoing_call", "producerCalls"]);
+    assert_eq!(counts(&unpinned), (1, 0), "{unpinned}");
+    let pinned = page(1, Some(&first["basis"]));
+    assert_eq!(types(&pinned), ["outgoing_call", "producerCalls"]);
+    assert_eq!(counts(&pinned), (1, 1), "{pinned}");
+}
+
 /// A graph samples a subject's producer calls before its references and hands the same stream
 /// off; its nodes and edges stay native.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

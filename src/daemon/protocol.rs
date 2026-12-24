@@ -19,27 +19,32 @@ pub fn mcp_identity() -> &'static str {
     IDENTITY.get_or_init(|| identity_of(crate::mcp::catalog::advertised))
 }
 
-/// The MCP identity of the catalog that `advertised` lists.
+/// The MCP identity of the catalog that `advertised` lists. It covers every tool set: no set
+/// holds every tool, and a session of any set must restart when its entries change (#1861).
 pub(crate) fn identity_of(
     advertised: impl Fn(
         crate::mcp::catalog::OutputSchemas,
         crate::mcp::catalog::ToolSet,
     ) -> Vec<serde_json::Value>,
 ) -> String {
+    use clap::ValueEnum as _;
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     // v4: the attach also carries the connection's tool set (#1597).
     hash.update(b"trellis-mcp-relay-v4\0");
-    for schemas in [
-        crate::mcp::catalog::OutputSchemas::Full,
-        crate::mcp::catalog::OutputSchemas::Envelope,
-    ] {
+    for &tools in crate::mcp::catalog::ToolSet::value_variants() {
+        for schemas in [
+            crate::mcp::catalog::OutputSchemas::Full,
+            crate::mcp::catalog::OutputSchemas::Envelope,
+        ] {
+            hash.update(
+                serde_json::to_vec(&advertised(schemas, tools)).expect("static MCP catalog"),
+            );
+        }
         hash.update(
-            serde_json::to_vec(&advertised(schemas, crate::mcp::catalog::ToolSet::All))
-                .expect("static MCP catalog"),
+            serde_json::to_vec(&crate::mcp::events::list_for(tools)).expect("static event list"),
         );
     }
-    hash.update(serde_json::to_vec(&crate::mcp::events::list()).expect("static event list"));
     hex::encode(hash.finalize())
 }
 
@@ -310,6 +315,30 @@ pub fn write_preface_until(stream: &mut UnixStream, deadline: Instant) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1861: a change to one tool's entry changes the identity, whichever set advertises it.
+    #[test]
+    fn mcp_identity_covers_the_entries_of_every_tool_set() {
+        use crate::mcp::catalog::{ToolSet, advertised};
+        for (tool, set) in [
+            ("trellis_explore", ToolSet::Explore),
+            ("trellis_search", ToolSet::Preview),
+            ("trellis_read_source", ToolSet::All),
+            ("trellis_declaration", ToolSet::Default),
+        ] {
+            assert!(set.allows(tool), "{tool}");
+            let changed = identity_of(|schemas, tools| {
+                let mut entries = advertised(schemas, tools);
+                for entry in &mut entries {
+                    if entry["name"] == tool {
+                        entry["description"] = serde_json::json!("changed");
+                    }
+                }
+                entries
+            });
+            assert_ne!(changed, mcp_identity(), "{tool}");
+        }
+    }
 
     /// A peer may read a whole frame, reply and close before the writer's
     /// flush. On macOS every socket option is then refused with EINVAL, but

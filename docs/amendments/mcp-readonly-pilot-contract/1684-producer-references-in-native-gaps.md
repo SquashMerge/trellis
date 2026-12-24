@@ -55,6 +55,7 @@ required row and proof cannot fit even alone, not a zero-progress success.
 in both detail modes. This proof table is not the native provenance removed by compact
 projection. Native labels still describe the native subset and native scope; a
 reference-only continuation does not signal call truncation.
+*Amended by [#1744: it does, as in the call tools](1744-explore-parity.md#callers-and-callees).*
 *Amended by [#1690: reference rows follow the segment order, and a section reads only its page's rows](1690-producer-calls-and-paging.md#explore).*
 
 The MCP and CLI architecture reference views, Explore inbound/outbound references and

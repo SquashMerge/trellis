@@ -126,6 +126,24 @@ test("the explore catalog is a valid one-tool tools/list result for the MCP SDK"
   assert.ok("basis" in entry.outputSchema.properties);
 });
 
+// `trellis mcp --tools preview` (#1744): Explore as `--tools explore` lists it, search, and show
+// on Explore targets (#1869).
+const preview = JSON.parse(readFileSync(new URL("./fixtures/mcp/preview-catalog.json", import.meta.url)));
+
+test("the preview catalog is Explore, search and show, within its discovery budgets", () => {
+  assert.ok(ListToolsResultSchema.safeParse({ tools: preview }).success);
+  assert.deepEqual(preview.map(tool => tool.name), ["trellis_explore", "trellis_search", "trellis_show"]);
+  assert.deepEqual(preview[0], explore[0]);
+  assert.ok(![...tools, ...explore].some(tool => tool.name === "trellis_search"));
+  assert.deepEqual(Object.keys(preview[1].outputSchema.properties.data.properties).sort(),
+    ["completeness", "defaults", "exactName", "hits", "match", "searchIndex"]);
+  const bytes = catalog => Buffer.byteLength(discovery("trellis", catalog));
+  assert.ok(Buffer.byteLength(preview[1].description) <= 256);
+  assert.ok(bytes([preview[1]]) - bytes([]) <= 1_000, `search is ${bytes([preview[1]]) - bytes([])} bytes`);
+  assert.ok(bytes([preview[2]]) - bytes([]) <= 864, `show is ${bytes([preview[2]]) - bytes([])} bytes`);
+  assert.ok(bytes(preview) <= 3_584, `preview discovery is ${bytes(preview)} bytes`);
+});
+
 test("find and declaration schemas require closed declaration roles", () => {
   for (const [toolName, pointer] of [
     ["trellis_find_symbols", SYMBOL],
@@ -178,7 +196,7 @@ test("the opt-in sixteen-tool order and describe version are explicit", () => {
     "trellis_rules_for", "trellis_metrics",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 80);
+  assert.equal(describe.toolVersion.const, 86);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
@@ -893,7 +911,7 @@ test("trellis_endpoints input is closed and its rows are structural evidence", (
 // branches rendered as `unknown`, hiding every parameter, so a tool's selector choice is
 // advertised as `allOf:[{oneOf:[...]}]` instead, which validates the same.
 test("every tool's input renders with its parameters in code mode", () => {
-  for (const tool of [...tools, ...envelopes, ...explore]) {
+  for (const tool of [...tools, ...envelopes, ...preview]) {
     const rendered = inputType(tool);
     assert.notEqual(rendered, "unknown", tool.name);
     const required = new Set(tool.inputSchema.required);
@@ -943,6 +961,29 @@ const unfold = value => Array.isArray(value) ? value.map(unfold)
   : Array.isArray(value.$repeat) && Object.keys(value).length === 1 ? value.$repeat[0].repeat(value.$repeat[1])
   : Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, unfold(inner)]));
 const inputCases = unfold(JSON.parse(readFileSync(new URL("./fixtures/mcp/input-cases.json", import.meta.url))));
+// `preview`'s `trellis_show` shares its name with #818's, and has its own cases (#1869).
+const caseName = tool => tool === preview[2] ? "trellis_show preview" : tool.name;
+test("preview's show takes one Explore target per view", () => {
+  const { full, advertised } = inputCases.schemas["trellis_show preview"];
+  for (const input of [ajv.compile(full), ajv.compile(advertised)]) {
+    for (const ok of [
+      { schemaVersion: 1, target: "src/a.rs::f" },
+      { schemaVersion: 1, target: "src/a.rs::A", kind: "symbol", view: "class" },
+      { schemaVersion: 1, target: "src/a.rs", line: 3 },
+      { schemaVersion: 1, target: "src/a.rs", kind: "file", view: "source", line: 3 },
+    ]) assert.ok(input(ok), JSON.stringify([ok, input.errors]));
+    for (const bad of [
+      { schemaVersion: 1 },
+      { schemaVersion: 1, target: "f", kind: "directory" },
+      { schemaVersion: 1, target: "f", view: "architecture" },
+      { schemaVersion: 1, target: "f", kind: "file" },
+      { schemaVersion: 1, target: "f", view: "source" },
+      { schemaVersion: 1, target: "f", view: "class", line: 3 },
+      { schemaVersion: 1, target: "f", kind: "symbol", line: 3 },
+      { schemaVersion: 1, target: "f", symbolId: `sid:v1:${"a".repeat(32)}` },
+    ]) assert.ok(!input(bad), JSON.stringify(bad));
+  }
+});
 test("Explore metrics schemas independently enforce the metric enum and explicit aspect", () => {
   const schemas = inputCases.schemas.trellis_explore;
   for (const schema of [schemas.full, schemas.advertised]) {
@@ -968,10 +1009,10 @@ test("advertised inputs accept every call the full inputs judge, and the full in
   // The fixture carries each tool's full and advertised input schema; where a catalog fixture
   // has the tool, they are that fixture's.
   const { schemas } = inputCases;
-  assert.deepEqual(Object.keys(schemas).sort(), [...tools, ...explore].map(tool => tool.name).sort());
+  assert.deepEqual(Object.keys(schemas).sort(), [...tools, ...preview].map(caseName).sort());
   for (const tool of tools) assert.deepEqual(schemas[tool.name].full, tool.inputSchema, tool.name);
-  for (const tool of [...envelopes, ...explore]) {
-    assert.deepEqual(schemas[tool.name].advertised, tool.inputSchema, tool.name);
+  for (const tool of [...envelopes, ...preview]) {
+    assert.deepEqual(schemas[caseName(tool)].advertised, tool.inputSchema, tool.name);
   }
   const compiled = Object.fromEntries(Object.entries(schemas).map(([name, { full, advertised }]) =>
     [name, { full: ajv.compile(full), advertised: ajv.compile(advertised) }]));
@@ -992,7 +1033,7 @@ test("advertised inputs accept every call the full inputs judge, and the full in
   assert.deepEqual([...broken].sort(), ["maxItems", "maxLength", "maximum", "minItems", "minLength", "minimum", "pattern", "uniqueItems"]);
   // Every `oneOf` is advertised as `anyOf`: without its bounds, a second alternative can match a
   // call only one matched in full, which a `oneOf` would refuse.
-  for (const { inputSchema } of [...envelopes, ...explore]) {
+  for (const { inputSchema } of [...envelopes, ...preview]) {
     assert.ok(!JSON.stringify(inputSchema).includes('"oneOf"'));
   }
   const { overlap } = inputCases;
@@ -1018,7 +1059,8 @@ test("advertised inputs accept every call the full inputs judge, and the full in
 // `producerHandoff`, with shorter call tool sentences: 18,941 and 1,302 (+96). Its producer
 // calls name `producerCalls` in the three call tools, whose sentences are shorter again:
 // 19,080 and 1,302 (+139). #1775 adds Explore's `workspace` kind, `metrics` aspect and shared
-// rules: 19,080 and 1,436 (toolVersion 80). The default pin leaves 256 bytes of headroom over
+// rules: 19,080 and 1,436 (toolVersion 80). #1783 adds `structure` and `depth`, with a shorter
+// first sentence: 19,080 and 1,483 (toolVersion 82). The default pin leaves 256 bytes of headroom over
 // #1698/#1699; the Explore pin is #1744's (its entry at most 1,664 bytes).
 const DISCOVERY_BYTES = 19_101;
 const EXPLORE_DISCOVERY_BYTES = 1_728;

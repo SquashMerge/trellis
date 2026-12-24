@@ -101,10 +101,12 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
 - **`status`** is `complete` exactly when `truncated` is false, `unprovenSites` is 0 and
   `gapDocuments` is 0. It means the answer is the whole relation and every site in it is
   proven.
+  *Amended by [#1856: an Explore relation that `paths` leave no file to search isn't `complete`](1856-references-no-file.md#explore).*
 - **`truncated`**: the answer holds less than the relation. The `note` says how to get the
   rest: raise `limit`, ask with `compact:true` (response bytes), page an Explore section from
   its `nextOffset`, or see a graph's `frontier`.
   *Amended by [#1700: completeness of a page](1700-call-list-paging.md#completeness-of-a-page): call lists page with `offset`, and a pinned last page counts the whole relation.*
+  *Amended by [#1744: so does a pinned last Explore page](1744-explore-parity.md#callers-and-callees).*
   *Amended by [#1690: a call list's `truncated` also covers its producer references](1690-producer-calls-and-paging.md#standalone-call-lists).*
 - **Incoming calls.** `boundSites` counts the listed `boundHere` callers. `unprovenSites`
   counts the listed `pointsHere` and `noTarget` callers, plus the `pointsElsewhere` callers,
@@ -179,6 +181,7 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
 *Amended by [#1795: a `textual` status for incoming calls](1795-textual-completeness.md).*
 
 *Amended by [#1687: a graph answer's `partial` and `coverageIncomplete` follow its own sites](../contract-v1/1687-graph-partial-scope.md).*
+*Amended by [#1744: `trellis_search`, and the `preview` tool set](1744-trellis-search.md): its `name` answers carry find's completeness as `data.completeness`.*
 
 ## What `partial` means, now
 

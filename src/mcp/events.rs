@@ -132,7 +132,7 @@ pub fn list_for(tool_set: super::catalog::ToolSet) -> Value {
             "A producer's automatic re-run failed, needs the owner's approval (a manual producer run), or its configuration is invalid. Trellis never starts a producer because of it. Read-only; at most once. Details: trellis producer status.",
             attention),
     ]});
-    if matches!(tool_set, super::catalog::ToolSet::Explore) {
+    if tool_set.explore_text() {
         result["events"][0]["description"] = json!(
             "A language's semantic evidence became fresh at the checkout's published head, for example after a producer import. Read-only: it reports state and starts nothing. Delivery is at most once (cursor null); after subscribing or an events error, re-read with trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"declaration\"]}."
         );
