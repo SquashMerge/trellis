@@ -689,9 +689,25 @@ impl BuildRecord {
 
     fn fault(&self, _point: &'static str) -> anyhow::Result<()> {
         #[cfg(feature = "test-support")]
-        injected_fault(&self.fault, _point)?;
+        {
+            // A fault of `every` stage lasts, so the full build that an incremental failure
+            // falls back to fails too.
+            let fault = self.fault.lock().unwrap().clone();
+            if let Some(("every", message)) = fault {
+                return Err(fault_error(message));
+            }
+            injected_fault(&self.fault, _point)?;
+        }
         Ok(())
     }
+}
+
+#[cfg(feature = "test-support")]
+fn fault_error(message: String) -> anyhow::Error {
+    if message.starts_with("storage_busy:") {
+        return crate::store::topology::StorageBusy.into();
+    }
+    anyhow::anyhow!("{message}")
 }
 
 /// Fail with the fault a test set for `at`, once.
@@ -702,11 +718,7 @@ fn injected_fault(
 ) -> anyhow::Result<()> {
     let mut fault = fault.lock().unwrap();
     if fault.as_ref().is_some_and(|(point, _)| *point == at) {
-        let (_, message) = fault.take().unwrap();
-        if message.starts_with("storage_busy:") {
-            return Err(crate::store::topology::StorageBusy.into());
-        }
-        anyhow::bail!("{message}");
+        return Err(fault_error(fault.take().unwrap().1));
     }
     Ok(())
 }
@@ -2478,7 +2490,7 @@ mod tests {
                     }
                 }));
             self.state
-                .set_architecture_fault_for_tests("prepare", error.into());
+                .set_architecture_fault_for_tests("every", error.into());
         }
 
         /// What Explore reads: the published outcome of the rules on disk.
@@ -2646,7 +2658,7 @@ mod tests {
                 edits.stop_failing();
                 edits
                     .state
-                    .set_architecture_fault_for_tests("prepare", "an ordinary fault".into());
+                    .set_architecture_fault_for_tests("every", "an ordinary fault".into());
             }
             builds += 1;
             for _ in 0..3 {
@@ -2784,7 +2796,7 @@ mod tests {
             edits.state.architecture.0.state.lock().unwrap().retries = CONTENTION_RETRIES;
             edits
                 .state
-                .set_architecture_fault_for_tests("prepare", old_failure.into());
+                .set_architecture_fault_for_tests("every", old_failure.into());
             edits.write("", Some("new"));
             edits.step();
             // The new rules' first build is contended too.

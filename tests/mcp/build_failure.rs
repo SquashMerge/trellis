@@ -18,16 +18,22 @@ async fn a_failed_build_is_retryable_in_explore_and_preview_show_while_it_may_pa
         ),
         ("src/lib.rs", "mod outside;\n"),
         ("src/outside.rs", "pub fn outside() {}\n"),
+        (
+            ".trellis/rules.toml",
+            "version = 1\n[layers.first]\norder = 1\npaths = [\"src/**\"]\n",
+        ),
     ])
     .await;
     let scheduler = checkout.runtime().await.browser_scheduler().unwrap();
+    scheduler.architecture_hint();
+    tokio::task::block_in_place(|| scheduler.await_architecture_idle_for_tests());
     let mut preview = checkout.session(ToolSet::Preview);
     let mut both = || {
         [
             (
                 "trellis_explore",
                 json!({"schemaVersion":1,"kind":"file","target":"src/outside.rs",
-                    "aspects":["references"]}),
+                    "aspects":["rules"]}),
             ),
             (
                 "trellis_show",
@@ -40,7 +46,6 @@ async fn a_failed_build_is_retryable_in_explore_and_preview_show_while_it_may_pa
         assert!(answer.get("error").is_none(), "{answer}");
     }
     let rules = checkout.identity.root.join(".trellis/rules.toml");
-    std::fs::create_dir_all(rules.parent().unwrap()).unwrap();
     // New rules need a core of their own, whose build fails as the caller arranged.
     let fail_build_of = |layer: &str| {
         let builds = scheduler.architecture_builds_for_tests();
@@ -57,7 +62,7 @@ async fn a_failed_build_is_retryable_in_explore_and_preview_show_while_it_may_pa
     };
 
     // A build that repeats its failure for the same head and rules.
-    scheduler.set_architecture_fault_for_tests("prepare", "bounded_work: a test bound".into());
+    scheduler.set_architecture_fault_for_tests("every", "bounded_work: a test bound".into());
     fail_build_of("repeating");
     let repeating = both();
     for (name, answer) in &repeating {
