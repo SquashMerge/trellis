@@ -6,7 +6,7 @@
 - **Ratification:** ratified 2026-12-23 by the supervisor, under the owner's delegation; the [Explore](#explore) part on 2026-12-24 UTC
 - **Amends:** [#1688 The summary](1688-reference-completeness.md#the-summary), [#1688 Labels](1688-reference-completeness.md#labels), [#1674 The summary](1674-answer-completeness.md#the-summary), [#1584 Source scope](1584-explore.md#source-scope)
 
-`toolVersion` is **84** (previously 80).
+`toolVersion` is **83** (previously 82).
 
 `trellis_references` answered `complete` when `paths`, `prefix` and `app` together selected no
 indexed file: "All 0 reference sites in scope are proved". A mistyped directory, or a file
