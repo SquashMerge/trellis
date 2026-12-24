@@ -6,6 +6,8 @@
 - **Ratification:** ratified by the supervisor under the owner's delegation, 2026-12-24
 - **Amends:** [#1856 Explore](1856-references-no-file.md#explore), [#1744 structure rows and metadata](1744-explore-structure.md#rows-and-metadata), [#1852 warnings are codes](1852-short-compact-answers.md#warnings-are-codes), [#1852 metadata](1852-short-compact-answers.md#metadata)
 
+`toolVersion` is **87** (previously 86, #1880).
+
 ## Sections that read the target's files
 
 When `paths` leave out every file of the target, these sections are empty. Their labels are now

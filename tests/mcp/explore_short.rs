@@ -126,6 +126,27 @@ fn explained(answer: &Value) {
     }
 }
 
+/// #1863: so does an answer over an index without files, whose code is `indexEmpty`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_restores_an_answer_over_an_empty_index() {
+    let rules = "version = 1\n[layers.core]\norder = 1\npaths = [\"src/**\"]\n";
+    let checkout = Checkout::with_files(&[(".trellis/rules.toml", rules)]).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    for (kind, target, aspect) in [
+        ("workspace", ".", "structure"),
+        ("layer", "core", "structure"),
+        ("layer", "core", "references"),
+        ("layer", "core", "rules"),
+    ] {
+        let answer = compare(
+            &mut session,
+            json!({"kind":kind,"target":target,"aspects":[aspect]}),
+            &mut BTreeSet::new(),
+        );
+        assert!(codes(&answer).contains(&"indexEmpty"), "{answer}");
+    }
+}
+
 /// Restoring the defaults of a compact answer gives back what full detail says, for every row
 /// type and every section.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
