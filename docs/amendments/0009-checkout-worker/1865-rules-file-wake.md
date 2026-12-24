@@ -8,5 +8,5 @@
 
 A dropped watcher event that may have changed a rules file wakes the worker without changing
 the watcher generation. Its durable condition is the file on disk, which the worker compares
-after every step. The rule that every sender updates its durable or sticky condition first is
-unchanged.
+after every step. When contention stops that comparison, the architecture owner makes it. The
+rule that every sender updates its durable or sticky condition first is unchanged.

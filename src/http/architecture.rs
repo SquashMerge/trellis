@@ -134,9 +134,11 @@ struct OwnerState {
 const PUBLISHED_CORES: usize = 2;
 
 impl OwnerState {
-    fn observe_rules(&mut self, key: &CoreKey) {
+    /// Record the rules hash just read, and say whether it differs from the last one read.
+    fn observe_rules(&mut self, key: &CoreKey) -> bool {
         let live = (key.pin.index_generation, key.rules_hash.clone());
-        if self.live_rules.as_ref() != Some(&live) {
+        let changed = self.live_rules.as_ref() != Some(&live);
+        if changed {
             self.eligible.clear();
             if let Some(cancelled) = self
                 .running
@@ -147,6 +149,7 @@ impl OwnerState {
             }
             self.live_rules = Some(live);
         }
+        changed
     }
 
     /// The final admission and publication share the owner lock with observations.
@@ -655,11 +658,13 @@ impl DaemonState {
         // The head is recorded and its turn submitted under one lock, so the settled wait
         // never sees the head stepped with no turn due.
         let mut state = self.architecture.0.state.lock().unwrap();
-        state.observe_rules(&CoreKey {
+        // The owner may have read, and built, rules this step never saw: a file that is back to
+        // what the last step saw still needs a turn, since that build replaced its core.
+        let changed = state.observe_rules(&CoreKey {
             pin: head,
             rules_hash: observed_rules,
         });
-        if state.stepped == seen {
+        if state.stepped == seen && !changed {
             return;
         }
         state.stepped = seen;
@@ -2248,24 +2253,59 @@ mod tests {
         assert_eq!(state.architecture_builds_for_tests(), 1);
     }
 
+    /// One head under rules A, whose core is published. The file then changes to B, `turn` gives
+    /// the owner a turn that builds B while the step's record stays at A, and the file goes
+    /// back to A. The next step must give A's core another turn: B's replaced it (#1865).
+    fn rules_return_after(turn: impl Fn(&Arc<DaemonState>)) {
+        let (_tmp, _store, state, _roots, identity) =
+            crate::http::exceptional_recovery_tests::fixture();
+        let path = identity.root.join(crate::rules::RULES_PATH);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let write = |layer: &str| {
+            let text = format!("version=1\n[layers.{layer}]\norder=1\npaths=['**/*.js']\n");
+            std::fs::write(&path, text).unwrap();
+            let config = crate::rules::load(&identity.root).unwrap().unwrap();
+            Some(config.content_hash)
+        };
+        let settled = |rules: &Option<String>, builds: usize| {
+            state.await_architecture_idle_for_tests();
+            assert_eq!(state.architecture_builds_for_tests(), builds);
+            let pin = head(&state);
+            let owner = state.architecture.0.state.lock().unwrap();
+            let published = &owner.published[0].key;
+            assert_eq!((published.pin, &published.rules_hash), (pin, rules));
+            owner.stepped.as_ref().unwrap().1.clone()
+        };
+        let before = write("before");
+        state.worker_step().unwrap();
+        assert_eq!(settled(&before, 1), before);
+        let after = write("after");
+        turn(&state);
+        assert_eq!(settled(&after, 2), before, "no step recorded the change");
+        write("before");
+        state.worker_step().unwrap();
+        settled(&before, 3);
+        // With nothing changed since, a step gives no turn.
+        state.worker_step().unwrap();
+        settled(&before, 3);
+    }
+
     /// #1865: a rules file wake is spent by its step, so contention in the step's comparison
     /// still leaves the owner a turn, which finds the changed rules.
     #[test]
     fn contention_after_a_step_does_not_lose_a_rules_change() {
-        let (_tmp, _store, state, _roots, identity) =
-            crate::http::exceptional_recovery_tests::fixture();
-        state.worker_step().unwrap();
-        state.await_architecture_idle_for_tests();
-        assert_eq!(state.architecture_builds_for_tests(), 1);
-        let rules = identity.root.join(crate::rules::RULES_PATH);
-        std::fs::create_dir_all(rules.parent().unwrap()).unwrap();
-        std::fs::write(&rules, "version = 1\n").unwrap();
-        let fault = &state.architecture.0.fault;
-        *fault.lock().unwrap() = Some(("step_read", "storage_busy: test".into()));
-        state.worker_step().unwrap();
-        assert!(fault.lock().unwrap().is_none(), "the comparison failed");
-        state.await_architecture_idle_for_tests();
-        assert_eq!(state.architecture_builds_for_tests(), 2);
+        rules_return_after(|state| {
+            let fault = &state.architecture.0.fault;
+            *fault.lock().unwrap() = Some(("step_read", "storage_busy: test".into()));
+            state.worker_step().unwrap();
+            assert!(fault.lock().unwrap().is_none(), "the comparison failed");
+        });
+    }
+
+    /// #1865: an owner turn that was already due can read changed rules before any step does.
+    #[test]
+    fn an_owner_turn_before_the_step_does_not_lose_the_rules_return() {
+        rules_return_after(|state| state.architecture_hint());
     }
 
     /// What the owner has published, the paths it recorded and the comparisons it made.
