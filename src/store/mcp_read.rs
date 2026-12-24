@@ -5331,7 +5331,7 @@ pub(crate) mod producer_reference_tests {
              SELECT payload_id,{start},{end},target_language,target_path,target_id,x'{id}',
                  provenance_ordinal,json_set(body,'$.ownerSyntaxId','{owner}',
                      '$.range.start',{start},'$.range.end',{end}),is_call
-             FROM semantic_producer_references WHERE target_path='{path}' AND is_call LIMIT 1",
+             FROM semantic_producer_references WHERE target_path='{path}' LIMIT 1",
             end = start + "target".len(),
             id = hex::encode(id),
             owner = closure.syntax_id,
@@ -5363,21 +5363,26 @@ pub(crate) mod producer_reference_tests {
     #[test]
     fn a_test_closures_references_are_filtered_from_a_production_root() {
         let (fixture, holder, closure) = closure_reference();
+        let total = || {
+            fixture
+                .relation(
+                    fixture.pin,
+                    GraphDirection::Callees,
+                    &[&holder],
+                    &McpReferenceScope {
+                        include_tests: false,
+                        test_root: Some(&holder.syntax_id),
+                        ..Default::default()
+                    },
+                )
+                .totals
+        };
+        assert_eq!(total(), [1]);
         fixture.edit(&format!(
             "UPDATE native_version_declarations SET role='test' WHERE syntax_id=x'{}'",
             hex::encode(id_codec::encode_sid(&closure.syntax_id).unwrap())
         ));
-        let production = fixture.relation(
-            fixture.pin,
-            GraphDirection::Callees,
-            &[&holder],
-            &McpReferenceScope {
-                include_tests: false,
-                test_root: Some(&holder.syntax_id),
-                ..Default::default()
-            },
-        );
-        assert_eq!(production.totals, [0]);
+        assert_eq!(total(), [0]);
     }
 
     /// #1690: a gap candidate is a producer call only when the call's record is an occurrence,
