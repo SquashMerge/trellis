@@ -9,7 +9,7 @@ use trellis::{
     graph_query::{
         BoundaryReason, FrontierReason, GraphAnswer, GraphDirection, GraphQuery, GraphResult,
     },
-    mcp::catalog::ToolSet,
+    mcp::catalog::{OutputSchemas, ToolSet, advertised},
     semantic_evidence as s,
     store::topology::{TopologyRoots, WorkspaceIdentity},
 };
@@ -469,6 +469,8 @@ async fn closures_give_the_graph_the_lists_and_explore_the_same_calls() {
     spec.files = vec![("src/a.rs".into(), RUST.into())];
     let checkout = checkout(&spec).await;
     let mut session = checkout.session(ToolSet::All);
+    let mut explorer = checkout.session(ToolSet::Explore);
+    let explore_schema = &advertised(OutputSchemas::Full, ToolSet::Explore)[0]["outputSchema"];
     for compact in [false, true] {
         let mut graph = |key: &str, direction: &str, depth: u64| {
             ask(
@@ -517,13 +519,13 @@ async fn closures_give_the_graph_the_lists_and_explore_the_same_calls() {
             json!({"schemaVersion":1,"lookupKey":"src/a.rs::middle","includeExternal":true,
                 "compact":compact}),
         );
-        let explore = ask(
-            &mut session,
-            "trellis_explore",
-            json!({"schemaVersion":1,"target":"src/a.rs::middle","kind":"symbol",
-                "aspects":["callees"],
-                "detail":if compact {"compact"} else {"full"}}),
-        );
+        let explore = explorer.explore(json!({"schemaVersion":1,"target":"src/a.rs::middle",
+            "kind":"symbol","aspects":["callees"],
+            "detail":if compact {"compact"} else {"full"}}));
+        validate_structured_content(&[
+            json!({"name":"trellis_explore","structuredContent":explore,
+            "fullSchema":explore_schema}),
+        ]);
         let section = &explore["data"]["sections"][0];
         let rows: Vec<&Value> = section["rows"]
             .as_array()
