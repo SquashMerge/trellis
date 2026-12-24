@@ -44,7 +44,13 @@ fn preview_shows_a_selected_workspace_through_the_relay_and_after_a_reconnect() 
         assert_eq!(answer["data"]["outcome"], "no_viewer", "{reply}");
         assert_eq!(answer["workspace"], json!(selected), "{reply}");
     };
+    let daemon = || {
+        let pid = fs::read_to_string(home.path().join("auto-daemon.pid")).unwrap();
+        pid.parse::<u32>().unwrap()
+    };
     show();
+    let first = daemon();
     stop_fixture_daemon(home.path());
     show();
+    assert_ne!(daemon(), first, "the daemon was never replaced");
 }
