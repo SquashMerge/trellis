@@ -328,6 +328,8 @@ fn section_pages(session: &mut Session, arguments: Value, whole: u64) {
         }
         assert_eq!(status, "partial", "{arguments}: {section}");
         arguments["offset"] = page["nextOffset"].clone();
+        // #1783: the last page proves the whole relation only at the first page's basis.
+        arguments["expectedBasis"] = answer["basis"].clone();
     }
     panic!("{aspect} paging does not end");
 }

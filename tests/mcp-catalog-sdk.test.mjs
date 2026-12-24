@@ -194,7 +194,7 @@ test("the opt-in sixteen-tool order and describe version are explicit", () => {
     "trellis_rules_for", "trellis_metrics",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 81);
+  assert.equal(describe.toolVersion.const, 82);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
@@ -1034,7 +1034,8 @@ test("advertised inputs accept every call the full inputs judge, and the full in
 // `producerHandoff`, with shorter call tool sentences: 18,941 and 1,302 (+96). Its producer
 // calls name `producerCalls` in the three call tools, whose sentences are shorter again:
 // 19,080 and 1,302 (+139). #1775 adds Explore's `workspace` kind, `metrics` aspect and shared
-// rules: 19,080 and 1,436 (toolVersion 80). The default pin leaves 256 bytes of headroom over
+// rules: 19,080 and 1,436 (toolVersion 80). #1783 adds `structure` and `depth`, with a shorter
+// first sentence: 19,080 and 1,483 (toolVersion 82). The default pin leaves 256 bytes of headroom over
 // #1698/#1699; the Explore pin is #1744's (its entry at most 1,664 bytes).
 const DISCOVERY_BYTES = 19_101;
 const EXPLORE_DISCOVERY_BYTES = 1_728;

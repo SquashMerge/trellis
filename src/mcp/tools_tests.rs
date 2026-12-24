@@ -738,7 +738,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         json!(-9007199254740991_i64),
     ];
     let describe_expected = json!({"schemaVersion":1,"requestId":7,"evidenceBasis":null,"data":{
-        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":81,"schemaVersion":1,
+        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":82,"schemaVersion":1,
         "searchIndex":{"backend":null,"unavailableReason":null},
         "apps":{"state":"unavailable","items":[],"noApp":null},
         "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,"sourceLines":200,"defaultLimit":20,"callDefaultLimit":6,"maxLimit":50,"pageBytes":24576,"calleeTextBytes":1024,"hintWorkMs":1000,"deadlineMs":5000,"concurrency":8}},
@@ -1661,6 +1661,88 @@ fn explore_metrics_1775_schema_and_validation() {
         authored["inputSchema"]["properties"]["limit"],
         json!({"type":"integer","minimum":1,"maximum":50,"description":"At most 50."})
     );
+}
+
+/// #1783: `depth` needs explicit `structure`, and an endpoint instance needs its basis and
+/// exactly a candidate's identity.
+#[test]
+fn explore_structure_and_endpoint_instance_validation() {
+    let name = crate::mcp::explore::NAME;
+    let with = |fields: Value| {
+        let mut args = json!({"schemaVersion":1,"target":"src"});
+        args.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        args
+    };
+    for depth in [1, 32] {
+        for aspects in [json!(["structure"]), json!(["declaration", "structure"])] {
+            assert_eq!(
+                validate(name, Some(&with(json!({"aspects":aspects,"depth":depth})))),
+                Ok(())
+            );
+        }
+    }
+    for bad in [
+        json!({"depth":1}),
+        json!({"depth":1,"aspects":["references"]}),
+        json!({"depth":0,"aspects":["structure"]}),
+        json!({"depth":33,"aspects":["structure"]}),
+        json!({"depth":"1","aspects":["structure"]}),
+        json!({"depth":null,"aspects":["structure"]}),
+    ] {
+        check(name, &with(bad), "invalid_request");
+    }
+    let basis = json!({"indexGeneration":"00000000-0000-4000-8000-000000000001","indexRevision":1});
+    let hash = "0123456789abcdef".repeat(4);
+    let rules = json!({"path":".trellis/rules.toml","source":"checkout-config",
+        "contentHash":hash});
+    let configured = json!({"ordinal":1,"configuration":rules});
+    for instance in [&configured, &json!({"ordinal":0,"configuration":null})] {
+        assert_eq!(
+            validate(
+                name,
+                Some(&with(
+                    json!({"kind":"endpoint","instance":instance,"expectedBasis":basis})
+                ))
+            ),
+            Ok(())
+        );
+    }
+    for bad in [
+        json!({"kind":"endpoint","instance":configured}),
+        json!({"kind":"endpoint","instance":{"ordinal":1},"expectedBasis":basis}),
+        json!({"kind":"endpoint","instance":{"configuration":null},"expectedBasis":basis}),
+        json!({"kind":"endpoint","instance":{"ordinal":-1,"configuration":null},
+            "expectedBasis":basis}),
+        json!({"kind":"endpoint","instance":{"ordinal":1,"configuration":{}},
+            "expectedBasis":basis}),
+        json!({"kind":"endpoint","instance":{"ordinal":1,"configuration":null,"x":1},
+            "expectedBasis":basis}),
+        json!({"kind":"file","instance":configured,"expectedBasis":basis}),
+        json!({"instance":configured,"expectedBasis":basis}),
+    ] {
+        check(name, &with(bad), "invalid_request");
+    }
+    // The configuration is exactly the descriptor a candidate carries.
+    for (field, value) in [
+        ("contentHash", json!("")),
+        ("contentHash", json!(hash.to_uppercase())),
+        ("contentHash", json!(&hash[1..])),
+        ("contentHash", Value::Null),
+        ("path", json!("other/rules.toml")),
+        ("source", json!("elsewhere")),
+        ("extra", json!(1)),
+    ] {
+        let mut rules = rules.clone();
+        rules[field] = value;
+        check(
+            name,
+            &with(json!({"kind":"endpoint","expectedBasis":basis,
+                "instance":{"ordinal":1,"configuration":rules}})),
+            "invalid_request",
+        );
+    }
 }
 
 /// #1684 (supervisor ruling 2026-12-15): the full schema's last `oneOf` branch is still the

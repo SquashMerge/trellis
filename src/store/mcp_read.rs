@@ -3750,10 +3750,9 @@ pub struct McpNativeIncoming {
     pub relation: McpIncomingWithLines,
     /// #724: callers proven bound elsewhere, ranked before each kept position.
     pub excluded_before: Vec<u64>,
-    /// #1638: `pointsElsewhere` callers left out, ranked before each kept position.
+    /// #1638: `pointsElsewhere` callers left out, each proven to call its other target
+    /// (#1783), ranked before each kept position.
     pub elsewhere_before: Vec<u64>,
-    /// #1674: of those, the ones whose binding does not prove another target.
-    pub unproven_elsewhere_before: Vec<u64>,
     /// #1822: for [`EvidenceResponse::mcp_native_incoming_semantics`], which takes them.
     bindings: Option<KeptBindings>,
 }
@@ -3766,12 +3765,33 @@ struct KeptBindings {
     calls: Vec<Option<super::CallSemantic>>,
 }
 
+/// Which `pointsElsewhere` callers an excluding scan leaves out besides #724's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Elsewhere {
+    /// None: a standalone call that asked for them.
+    List,
+    /// Every one, proven or not: the standalone default (#1638).
+    Omit,
+    /// Only those whose binding proves another target (#1674): Explore's rule (#1783).
+    OmitProven,
+}
+
+impl Elsewhere {
+    /// Whether a `pointsElsewhere` caller is left out; `proven` is #1674's proof.
+    fn omits(self, proven: bool) -> bool {
+        match self {
+            Self::List => false,
+            Self::Omit => true,
+            Self::OmitProven => proven,
+        }
+    }
+}
+
 /// What a scan records beside each kept caller, for [`McpNativeIncoming`].
 #[derive(Default)]
 struct KeptIncoming {
     excluded_before: Vec<u64>,
     elsewhere_before: Vec<u64>,
-    unproven_elsewhere_before: Vec<u64>,
     bindings: Vec<Option<super::CallSemantic>>,
 }
 
@@ -3787,20 +3807,11 @@ impl McpNativeIncoming {
         )
     }
 
-    /// #1638: the `pointsElsewhere` callers the same virtual scan left out.
+    /// #1638: the `pointsElsewhere` callers the same virtual scan left out, each proven to
+    /// call its other target (#1783).
     pub fn points_elsewhere_omitted(&self, offset: usize, limit: usize) -> u64 {
         Self::before(
             &self.elsewhere_before,
-            offset,
-            limit,
-            self.relation.calls.len(),
-        )
-    }
-
-    /// #1674: of those, the callers whose binding does not prove another target.
-    pub fn points_elsewhere_unproven(&self, offset: usize, limit: usize) -> u64 {
-        Self::before(
-            &self.unproven_elsewhere_before,
             offset,
             limit,
             self.relation.calls.len(),
@@ -3949,7 +3960,15 @@ impl EvidenceResponse {
         limit: usize,
         expected: Option<IndexPin>,
     ) -> Result<Option<McpIncomingWithLines>> {
-        self.mcp_incoming_scan(symbol_id, 0, limit, expected, None, false, &mut || Ok(()))
+        self.mcp_incoming_scan(
+            symbol_id,
+            0,
+            limit,
+            expected,
+            None,
+            Elsewhere::List,
+            &mut || Ok(()),
+        )
     }
 
     /// #724 (owner ruling 2026-11-06): name-matched incoming calls without the callers
@@ -3977,14 +3996,18 @@ impl EvidenceResponse {
             limit,
             expected,
             Some(producer),
-            !include_elsewhere,
+            if include_elsewhere {
+                Elsewhere::List
+            } else {
+                Elsewhere::Omit
+            },
             check,
         )
     }
 
     /// `exclude` is `None` to keep every caller, or the explicit producer (itself optional)
-    /// whose selected bindings decide exclusion. `omit_elsewhere` also leaves out the
-    /// `pointsElsewhere` callers (#1638); it needs `exclude`.
+    /// whose selected bindings decide exclusion. `elsewhere` says which `pointsElsewhere`
+    /// callers are also left out (#1638); it needs `exclude`.
     #[allow(clippy::too_many_arguments)]
     fn mcp_incoming_scan(
         &self,
@@ -3993,25 +4016,18 @@ impl EvidenceResponse {
         limit: usize,
         expected: Option<IndexPin>,
         exclude: Option<Option<&str>>,
-        omit_elsewhere: bool,
+        elsewhere: Elsewhere,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<McpIncomingWithLines>> {
         self.mcp_incoming_scan_scoped(
-            symbol_id,
-            offset,
-            limit,
-            expected,
-            exclude,
-            omit_elsewhere,
-            None,
-            None,
-            check,
+            symbol_id, offset, limit, expected, exclude, elsewhere, None, None, check,
         )
     }
 
     /// Complete incoming facts. Source filtering precedes exclusion and paging; name
     /// ambiguity remains checkout-wide. `sources` contains full native document identities.
-    /// Like the standalone tool's default, `pointsElsewhere` callers are left out (#1638).
+    /// A `pointsElsewhere` caller is left out only when its binding proves another target
+    /// (#1783); the standalone tool's default leaves out every one (#1638).
     pub fn mcp_native_incoming(
         &self,
         symbol_id: &str,
@@ -4030,7 +4046,7 @@ impl EvidenceResponse {
                 usize::MAX - 1,
                 expected,
                 Some(producer),
-                true,
+                Elsewhere::OmitProven,
                 sources,
                 Some(&mut kept),
                 check,
@@ -4039,7 +4055,6 @@ impl EvidenceResponse {
                 relation,
                 excluded_before: kept.excluded_before,
                 elsewhere_before: kept.elsewhere_before,
-                unproven_elsewhere_before: kept.unproven_elsewhere_before,
                 bindings: Some(KeptBindings {
                     producer: producer.map(str::to_owned),
                     pin,
@@ -4056,7 +4071,7 @@ impl EvidenceResponse {
         limit: usize,
         expected: Option<IndexPin>,
         exclude: Option<Option<&str>>,
-        omit_elsewhere: bool,
+        elsewhere: Elsewhere,
         sources: Option<&BTreeSet<crate::native_records::DocumentKey>>,
         mut kept: Option<&mut KeptIncoming>,
         check: &mut dyn FnMut() -> Result<()>,
@@ -4360,9 +4375,10 @@ impl EvidenceResponse {
                 // call's binding rows proves that without the whole per-call reader. Such a
                 // caller points elsewhere and is never proven bound elsewhere (no internal
                 // target), so it counts only in `points_elsewhere_omitted`.
-                if omit_elsewhere
+                if elsewhere != Elsewhere::List
                     && let Some(bindings) = bindings.as_mut()
                     && let Some(fresh) = bindings.certainly_external(call)?
+                    && elsewhere.omits(fresh)
                 {
                     #[cfg(feature = "test-support")]
                     external_agrees_for_tests(bindings, call, &owner.declaration.syntax_id)?;
@@ -4381,7 +4397,7 @@ impl EvidenceResponse {
                     }
                     // #1638: the binding names another target without proof. The
                     // projection labels a listed caller with this same test (#994).
-                    if omit_elsewhere
+                    if elsewhere.omits(bound.proves_target())
                         && super::semantic_display::BindingMatch::of(Some(&bound), selected_id)
                             == super::semantic_display::BindingMatch::PointsElsewhere
                     {
@@ -4440,8 +4456,6 @@ impl EvidenceResponse {
                     if let Some(kept) = kept.as_mut() {
                         kept.excluded_before.push(bound_elsewhere_omitted);
                         kept.elsewhere_before.push(points_elsewhere_omitted);
-                        kept.unproven_elsewhere_before
-                            .push(points_elsewhere_unproven);
                         kept.bindings.push(kept_binding);
                     }
                     calls.push(McpIncomingCallWithLines {
@@ -4467,8 +4481,6 @@ impl EvidenceResponse {
         if let Some(kept) = kept {
             kept.excluded_before.push(bound_elsewhere_omitted);
             kept.elsewhere_before.push(points_elsewhere_omitted);
-            kept.unproven_elsewhere_before
-                .push(points_elsewhere_unproven);
         }
         Ok(Some(McpIncomingWithLines {
             selected: McpDeclarationWithLines {
@@ -5798,6 +5810,20 @@ pub(crate) mod explore_semantic_tests {
     }
 
     impl PublishedFixture {
+        /// Sets the freshness of what `path`'s bindings say.
+        pub fn set_freshness(&self, path: &str, freshness: &str) {
+            let changed = self
+                .store
+                .cache_write()
+                .unwrap()
+                .execute(
+                    "UPDATE semantic_coverage_freshness SET freshness=?1 WHERE tuple_id IN (SELECT tuple_id FROM semantic_coverage WHERE path=?2)",
+                    [freshness, path],
+                )
+                .unwrap();
+            assert!(changed >= 1, "{path}: {freshness}");
+        }
+
         pub fn new(files: &[(&str, &str)], call_targets: &[(&str, &str)]) -> Self {
             let state = tempfile::tempdir().unwrap();
             let root = tempfile::tempdir().unwrap();
@@ -5952,32 +5978,50 @@ pub(crate) mod explore_semantic_tests {
                     continue;
                 };
                 // `external:<symbol>` binds the call to an external symbol (#1638).
+                // #1783: `ambiguous:<path>|<path>` leaves the call between two targets, and
+                // `dispatch:<path>` binds it to a target that dispatches.
+                let named = |path: &str| {
+                    let declaration = native
+                        .declarations
+                        .iter()
+                        .find(|declaration| {
+                            declaration.document.path == path
+                                && declaration.name.as_deref() == Some("Target")
+                        })
+                        .unwrap();
+                    target(declaration)
+                };
+                let mut candidates = Vec::new();
                 let (resolution, declared_target, dispatch) =
                     if let Some(symbol) = destination.strip_prefix("external:") {
                         (
                             s::Resolution::External,
-                            s::Target::External {
+                            Some(s::Target::External {
                                 symbol: s::SymbolKey {
                                     scheme: s::SymbolScheme::Scip,
                                     symbol: symbol.to_owned(),
                                     scope: s::SymbolScope::Global,
                                     document: None,
                                 },
-                            },
+                            }),
                             s::Dispatch::Unknown,
                         )
-                    } else {
-                        let declaration = native
-                            .declarations
-                            .iter()
-                            .find(|declaration| {
-                                declaration.document.path == *destination
-                                    && declaration.name.as_deref() == Some("Target")
-                            })
-                            .unwrap();
+                    } else if let Some(paths) = destination.strip_prefix("ambiguous:") {
+                        candidates = paths.split('|').map(named).collect();
+                        candidates.sort_by_key(|target| {
+                            native_ids::canonical(&serde_json::to_value(target).unwrap())
+                        });
+                        (s::Resolution::Ambiguous, None, s::Dispatch::Unknown)
+                    } else if let Some(path) = destination.strip_prefix("dispatch:") {
                         (
                             s::Resolution::Resolved,
-                            target(declaration),
+                            Some(named(path)),
+                            s::Dispatch::Virtual,
+                        )
+                    } else {
+                        (
+                            s::Resolution::Resolved,
+                            Some(named(destination)),
                             s::Dispatch::Direct,
                         )
                     };
@@ -5996,10 +6040,10 @@ pub(crate) mod explore_semantic_tests {
                         call.id.clone(),
                     ),
                     resolution,
-                    stale_target: matches!(declared_target, s::Target::Internal { .. })
+                    stale_target: matches!(declared_target, Some(s::Target::Internal { .. }))
                         .then_some(false),
-                    declared_target: Some(declared_target),
-                    candidates: vec![],
+                    declared_target,
+                    candidates,
                     dispatch,
                     possible_dispatch: vec![],
                     possible_dispatch_complete: false,
@@ -6453,16 +6497,7 @@ pub(crate) mod explore_semantic_tests {
                     ),
                 ],
             );
-            {
-                let db = fixture.store.cache_write().unwrap();
-                let changed = db
-                    .execute(
-                        "UPDATE semantic_coverage_freshness SET freshness=?1 WHERE tuple_id IN (SELECT tuple_id FROM semantic_coverage WHERE path='src/b_ext.rs')",
-                        [freshness],
-                    )
-                    .unwrap();
-                assert!(changed >= 1, "{freshness}");
-            }
+            fixture.set_freshness("src/b_ext.rs", freshness);
             let read = fixture.store.evidence_response().unwrap();
             let root = fixture.declaration("defs/target.rs", "Target");
             let scan = |include| {

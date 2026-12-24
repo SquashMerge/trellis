@@ -618,11 +618,10 @@ fn incoming_pages_the_filtered_callers() {
     assert_eq!(page["truncationReason"], "limit", "{page}");
 }
 
-/// #1638: `trellis_explore`'s callers section reads the same scan (`mcp_native_incoming`)
-/// and projection, so it leaves the same callers out and reports the same counts per page.
+/// #1783: `trellis_explore`'s callers section lists a caller whose binding points elsewhere
+/// without proof, where the standalone tool leaves it out.
 #[test]
-fn explore_callers_share_the_points_elsewhere_default() {
-    use crate::mcp::projection::native::{IncomingOmitted, RetainedRows, incoming_rows};
+fn explore_callers_list_unproven_points_elsewhere_callers() {
     use points_elsewhere::*;
     let fixture = fixture();
     let read = fixture.store.evidence_response().unwrap();
@@ -639,52 +638,24 @@ fn explore_callers_share_the_points_elsewhere_default() {
         .iter()
         .map(|call| call.call.document.path.as_str())
         .collect();
-    assert_eq!(paths, ["src/a_keep.rs", "src/c_keep.rs", "src/e_keep.rs"]);
-    assert_eq!(facts.elsewhere_before, [1, 2, 3, 4]);
-    assert_eq!(facts.excluded_before, [0, 0, 0, 0]);
-    let semantic = read
-        .mcp_native_call_semantics(
-            None,
-            &root.document,
-            facts.relation.calls.iter().map(|call| &call.call),
-            facts
-                .relation
-                .calls
-                .iter()
-                .map(|call| call.call.document.as_ref()),
-            &mut || Ok(()),
-        )
-        .unwrap();
-    // The second one-caller page: the standalone tool's counts at the same position.
-    let (offset, limit) = (1, 1);
-    let projected = incoming_rows(
-        &facts.relation,
-        &semantic,
-        &Default::default(),
-        RetainedRows {
-            range: offset..offset + limit,
-            compact: false,
-            local_closure: true,
-            producer_calls: 0,
-            paging: None,
-        },
-        IncomingOmitted {
-            bound_elsewhere: facts.bound_elsewhere_omitted(offset, limit),
-            points_elsewhere: facts.points_elsewhere_omitted(offset, limit),
-            points_elsewhere_unproven: 0,
-        },
-    )
-    .unwrap();
-    assert_eq!(projected.data["pointsElsewhereOmitted"], 3);
-    assert!(projected.data.get("boundElsewhereOmitted").is_none());
+    // The fixture's bindings are possibly stale, so none proves another target.
     assert_eq!(
-        projected.data["bindingMatches"],
-        json!({"boundHere":0,"pointsHere":1,"pointsElsewhere":3,"noTarget":0})
+        paths,
+        [
+            "excluded/first.rs",
+            "src/a_keep.rs",
+            "src/b_else.rs",
+            "src/c_keep.rs",
+            "src/d_else.rs",
+            "src/e_keep.rs",
+            "src/f_else.rs"
+        ]
     );
-    assert_eq!(projected.data["callers"][0]["bindingMatch"], "pointsHere");
+    assert_eq!(facts.elsewhere_before, [0; 8]);
+    assert_eq!(facts.excluded_before, [0; 8]);
     assert_eq!(
-        page(&fixture, 2, false)["data"]["pointsElsewhereOmitted"],
-        projected.data["pointsElsewhereOmitted"]
+        page(&fixture, 50, false)["data"]["pointsElsewhereOmitted"],
+        4
     );
 }
 

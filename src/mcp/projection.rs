@@ -1546,9 +1546,10 @@ impl Paging<'_> {
         Some(page)
     }
 
-    /// The site counts an answer reports, and the offset the counts start from: a section's
-    /// whole relation; a standalone page's own sites; or, on the last page of a relation read
-    /// at an `expectedBasis`, the whole relation's, with the sites `before` it (#1700).
+    /// The site counts an answer reports, and the offset the counts start from: a section's,
+    /// already counted for its page (#1783); a standalone page's own sites; or, on the last
+    /// page of a relation read at an `expectedBasis`, the whole relation's, with the sites
+    /// `before` it (#1700).
     fn sites(
         self,
         page: (u64, u64),
@@ -1556,11 +1557,23 @@ impl Paging<'_> {
         next: Option<usize>,
     ) -> (u64, u64, usize) {
         match self {
-            Self::Section(section) => (section.whole.0, section.whole.1, 0),
+            Self::Section(section) => (
+                section.sites.0,
+                section.sites.1,
+                section.page.counted_from(),
+            ),
             Self::Standalone { offset, .. } => match before {
                 Some((bound, unproven)) if next.is_none() => (bound + page.0, unproven + page.1, 0),
                 _ => (page.0, page.1, offset),
             },
+        }
+    }
+
+    /// The offset the page starts at.
+    fn offset(self) -> usize {
+        match self {
+            Self::Section(section) => section.page.offset,
+            Self::Standalone { offset, .. } => offset,
         }
     }
 
@@ -1620,7 +1633,7 @@ impl Paging<'_> {
     /// hold more (#1700): a section's own cursor, or the stream position after this page.
     fn next(self, count: usize, listed: usize, has_more: bool) -> (Option<usize>, bool) {
         match self {
-            Self::Section(section) => (section.next, false),
+            Self::Section(section) => (section.page.next, false),
             Self::Standalone { offset, stream, .. } => {
                 let (cut, raise_limit) = self.cut(count, listed, has_more);
                 let native = if self.native() { count } else { 0 };
@@ -1884,6 +1897,7 @@ pub fn outgoing_page(
                 local_closure: false,
                 producer_calls: 0,
                 paging: Some(paging),
+                section: None,
             },
             shown,
         )
@@ -2761,6 +2775,7 @@ pub fn incoming_page(
                 local_closure: false,
                 producer_calls: 0,
                 paging: Some(paging),
+                section: None,
             },
             native::IncomingOmitted {
                 bound_elsewhere: result.bound_elsewhere_omitted,
@@ -2962,7 +2977,7 @@ fn project_incoming(
     });
     let (reason, _) = paging.cut(count, result.calls.len(), result.has_more);
     let truncated = reason.is_some();
-    // #1674: a section counts its whole relation; a standalone answer counts its callers.
+    // A section has counted its own sites; a standalone answer counts its callers here.
     let (next, raise_limit) = paging.next(count, result.calls.len(), result.has_more);
     let page_sites = match paging {
         Paging::Section(_) => (0, 0),
@@ -2970,7 +2985,7 @@ fn project_incoming(
     };
     let (bound_sites, unproven_sites, from) = paging.sites(page_sites, result.before, next);
     // #1795: a pinned last page past offset 0 counts the whole relation (#1700).
-    let pinned = matches!(paging, Paging::Standalone { offset, .. } if offset > 0) && from == 0;
+    let pinned = paging.offset() > 0 && from == 0;
     let sites = completeness::Sites {
         relation: completeness::Relation::Callers,
         bound: bound_sites,

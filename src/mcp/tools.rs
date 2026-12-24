@@ -512,6 +512,7 @@ const EXPLORE_SPEC: ToolSpec = ToolSpec {
         "expectedBasis",
         "instance",
         "metric",
+        "depth",
     ],
     required: &["schemaVersion", "target"],
     validate: explore_args,
@@ -555,6 +556,26 @@ fn explore_count(envelope: &Value) -> usize {
         .map(|section| section["rows"].as_array().map_or(0, Vec::len))
         .sum()
 }
+/// An endpoint candidate's `identity`: `{ordinal, configuration}`, the configuration the rules
+/// file's descriptor (`rules::descriptor`), or null without a rules file.
+fn endpoint_instance(instance: &Value) -> bool {
+    let fields = ["ordinal", "configuration"];
+    let described = ["path", "source", "contentHash"];
+    instance.as_object().is_some_and(|instance| {
+        closed(instance, &fields, &fields)
+            && instance
+                .get("ordinal")
+                .and_then(super::wire::uint)
+                .is_some()
+            && (instance["configuration"].is_null()
+                || instance["configuration"].as_object().is_some_and(|rules| {
+                    closed(rules, &described, &described)
+                        && rules["path"] == crate::rules::RULES_PATH
+                        && rules["source"] == "checkout-config"
+                        && string(rules.get("contentHash")).is_some_and(hash)
+                }))
+    })
+}
 fn explore_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
     if !o
         .get("target")
@@ -571,7 +592,15 @@ fn explore_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
     }
     // #1705: a rule instance, as a rules row's `nextCall` gives it: the explain target and
     // destination of the rule `target` names, with the bounds `trellis_rules_explain` takes.
-    if !o.get("instance").is_none_or(|instance| {
+    if let Some(instance) = o.get("instance")
+        && o.get("kind").is_some_and(|kind| kind == "endpoint")
+    {
+        // #1783: an endpoint candidate's `identity`. Its ordinal is local to one index and
+        // one rules file, so it means nothing without the basis it was answered at.
+        if !endpoint_instance(instance) || !o.contains_key("expectedBasis") {
+            return Err(r.bad("instance"));
+        }
+    } else if !o.get("instance").is_none_or(|instance| {
         o.get("kind").is_none_or(|kind| kind == "rule")
             && o.get("target")
                 .and_then(Value::as_str)
@@ -621,6 +650,15 @@ fn explore_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
             .is_some_and(|aspects| aspects.iter().any(|aspect| aspect == "metrics"))
     }) {
         return Err(r.bad("metric"));
+    }
+    // #1783: a directory view's depth; without `structure` it would be silently ignored.
+    if !o.get("depth").is_none_or(|depth| {
+        super::wire::uint(depth).is_some_and(|depth| (1..=32).contains(&depth))
+            && o.get("aspects")
+                .and_then(Value::as_array)
+                .is_some_and(|aspects| aspects.iter().any(|aspect| aspect == "structure"))
+    }) {
+        return Err(r.bad("depth"));
     }
     if o.contains_key("offset")
         && o.get("aspects").and_then(Value::as_array).map(Vec::len) != Some(1)
@@ -687,7 +725,8 @@ fn field_message(name: &str, field: &str) -> &'static str {
         }
         ("trellis_explore", "instance") => {
             "`instance` must be a rule instance as a rules row's nextCall gives it: {target, \
-             destination?}, for a rule `target` of at most 256 bytes and kind \"rule\" or none"
+             destination?}, for a rule `target` of at most 256 bytes and kind \"rule\" or none; \
+             or, with kind \"endpoint\" and expectedBasis, an endpoint candidate's identity"
         }
         ("trellis_explore", "aspects") => {
             "`aspects` must be a nonempty array of distinct exploration aspects"
@@ -696,6 +735,10 @@ fn field_message(name: &str, field: &str) -> &'static str {
         ("trellis_explore", "metric") => {
             "`metric` must be cognitive, cyclomatic, loc or parameters, with explicit \
              aspects containing \"metrics\""
+        }
+        ("trellis_explore", "depth") => {
+            "`depth` must be an integer from 1 to 32, with explicit aspects containing \
+             \"structure\""
         }
         ("trellis_rules_for", "paths") => {
             "`paths` must be 1 to 20 distinct checkout-relative file paths, not globs: no `*` \
