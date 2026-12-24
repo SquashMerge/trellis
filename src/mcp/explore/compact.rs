@@ -328,6 +328,7 @@ fn call(row: &mut Value, documents: &Value, root: &Value) -> Result<()> {
         "boundaryReason",
         "evidenceTier",
         "freshness",
+        "inMacro",
     ] {
         if let Some(value) = source.get(field) {
             slim.insert(field.to_owned(), value.clone());

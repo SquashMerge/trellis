@@ -4,7 +4,7 @@
 use crate::explore_rust_items::semantic_checkout;
 use crate::semantic_batch_support::DocSpec;
 use protobuf::Message;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::path::Path;
 use trellis::mcp::catalog::ToolSet;
 
@@ -82,7 +82,7 @@ async fn callers_through_another_module_path_are_listed_and_never_complete() {
         let explored = explore
             .explore(json!({"schemaVersion":1,"target":key,"kind":"symbol","aspects":["callers"]}));
         let meta = &explored["data"]["sections"][0]["meta"];
-        let explored_native = &meta["native"]["incoming"]["completeness"];
+        let explored_native = &meta["completeness"];
         for (form, completeness) in [
             ("incoming", &incoming["data"]["completeness"]),
             ("graph", &graph["data"]["completeness"]),
@@ -92,10 +92,11 @@ async fn callers_through_another_module_path_are_listed_and_never_complete() {
             let sites = (&completeness["boundSites"], &completeness["unprovenSites"]);
             assert_eq!(sites, (&json!(bound), &json!(unbound)), "{key} {form}");
         }
-        // Reference coverage counts only macro gaps, and there is none here.
-        let coverage: &Value = &meta["referenceCoverage"];
+        // A compact answer leaves out coverage without a gap (#1852).
+        let coverage = &incoming["data"]["referenceCoverage"];
         assert_eq!(
-            coverage, &incoming["data"]["referenceCoverage"],
+            meta.get("referenceCoverage"),
+            (coverage["gapDocuments"] != 0).then_some(coverage),
             "{key}: {meta}"
         );
     }

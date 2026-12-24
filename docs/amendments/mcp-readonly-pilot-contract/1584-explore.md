@@ -126,6 +126,8 @@ data.page pages candidates. It is never an aggregate row cursor.
 *Amended by [#1740: a native callers or callees section's `page` repeats its completeness](1740-page-completeness.md).*
 *Amended by [#1790: `page` no longer repeats it; a section's first row carries its list status](1790-list-status-on-first-row.md).*
 
+*Amended by [#1852: a compact envelope leaves out what has nothing to report, and lists unrequested sections once](1852-short-compact-answers.md#a-missing-field).*
+
 All new objects below are closed; all fields are required unless explicitly optional.
 Inherited DTOs retain their exact existing noncompact fields and optionality:
 DeclarationValue, IncomingItem, OutgoingItem, file-mode ReferenceModule/ExternalPackage/
@@ -193,6 +195,8 @@ references:ReferenceMeta|null,rules:RulesMeta|null,endpoints:EndpointMeta|null,s
 *Proposed amendment [#1744: workspace metadata](1744-explore-workspace-target.md#declaration).*
 
 *Amended by [#1684: keep separate reference coverage and proof metadata in both detail modes](1684-producer-references-in-native-gaps.md#explore-and-architecture-display).*
+
+*Amended by [#1852: compact metadata is one status with its counts](1852-short-compact-answers.md#metadata).*
 
 `Labels={warnings:Warning[],semanticStatus:SemanticStatusItem[],partial:boolean,
 truncated:boolean,truncationReason:null|"response_bytes"|"limit"|"callee_text"}`.
@@ -300,6 +304,8 @@ calls/sites6, candidates20; reference limit is per-edge site sample default5; ru
 counts checker instances/testOnly default20, not governance/dependencies/users/support.
 Architecture pages target24576 bytes (lone larger row allowed). Source pages retain
 complete LF-delimited lines, CRLF and raw UTF-8 guards, ≤200 lines/16384 bytes.
+
+*Amended by [#1852: with `--text-results`, a compact answer stops growing at 9,728 bytes](1852-short-compact-answers.md#the-text-mode-page).*
 
 Fit fixed-order first rows then round-robin, never skip a blocked prefix. A row fitting
 alone but not composite leaves a resumable over_budget descriptor; an oversized-alone

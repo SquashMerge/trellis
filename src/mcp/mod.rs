@@ -41,6 +41,7 @@ pub struct OpenedWorkspace {
     /// What this connection's `tools/list` advertises (#1590).
     output_schemas: catalog::OutputSchemas,
     tool_set: catalog::ToolSet,
+    text_results: bool,
     #[cfg(feature = "test-support")]
     hooks: TransportHooksForTests,
     /// A fixture's call-worker budget, in place of the process-wide one.
@@ -136,6 +137,7 @@ impl OpenedWorkspace {
             call_deadline: CALL_DEADLINE,
             output_schemas: catalog::OutputSchemas::default(),
             tool_set: catalog::ToolSet::default(),
+            text_results: false,
             #[cfg(feature = "test-support")]
             hooks: TransportHooksForTests::default(),
             #[cfg(feature = "test-support")]
@@ -151,6 +153,12 @@ impl OpenedWorkspace {
 
     pub fn with_tool_set(mut self, tool_set: catalog::ToolSet) -> Self {
         self.tool_set = tool_set;
+        self
+    }
+    /// Fit compact Explore pages for a client whose relay shows the model the result's text:
+    /// `trellis mcp --text-results` (#1852).
+    pub fn with_text_results(mut self, text_results: bool) -> Self {
+        self.text_results = text_results;
         self
     }
     /// Count this connection's call workers against `budget`, which only the
@@ -1516,6 +1524,7 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 id,
                 root,
                 modern,
+                text_results: workspace.text_results,
                 deadline,
                 accepted,
                 cancel,
@@ -1690,7 +1699,10 @@ fn finish_envelope(
 ) -> serde_json::Value {
     *resolved.lock().unwrap() = Some((answering.root().to_owned(), sampled_catching_up));
     envelope["workspace"] = serde_json::json!(answering.root());
-    envelope["catchingUp"] = serde_json::json!(sampled_catching_up);
+    // An Explore answer wrote its own, and a compact one leaves out a false one (#1852).
+    if sampled_catching_up || name != explore::NAME || envelope.get("data").is_none() {
+        envelope["catchingUp"] = serde_json::json!(sampled_catching_up);
+    }
     // #1376 part 2: a patch that does not apply at the head may apply once the workspace
     // has caught up with the caller's tree.
     if envelope["error"]["code"] == "patch_conflict" {

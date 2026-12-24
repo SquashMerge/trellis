@@ -1,7 +1,7 @@
 #![cfg(feature = "test-support")]
 //! The benchmark's tool-truth checks (`run.py oracle`) read the same facts from one explore
 //! call as from the existing tools, for its callers, impact, rules and endpoints questions.
-use crate::explore_catalog::{Checkout, rows, section, success};
+use crate::explore_catalog::{Checkout, expanded_rows, rows, section, success};
 use serde_json::{Value, json};
 use trellis::mcp::catalog::ToolSet;
 
@@ -40,10 +40,19 @@ async fn caller_check(target: &str) {
     );
     let expected = callers(direct["data"]["callers"].as_array().unwrap(), None);
     assert!(!expected.is_empty());
-    assert_eq!(
-        callers(&rows(section(&answer, "callers"), "incoming_call"), None),
-        expected
-    );
+    // A caller's key starts with its path, so its row leaves the path out (#1852).
+    let explored: Vec<Value> = expanded_rows(section(&answer, "callers"))
+        .into_iter()
+        .map(|mut row| {
+            let mut row = row["row"].take();
+            if row.get("path").is_none() {
+                let key = row["callerLookupKey"].as_str().unwrap();
+                row["path"] = json!(key.split_once("::").unwrap().0);
+            }
+            row
+        })
+        .collect();
+    assert_eq!(callers(&explored, None), expected);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -78,8 +87,19 @@ async fn explore_oracle_rules() {
             .map(|reference| (reference["status"].clone(), reference["layers"].clone()))
             .collect()
     };
-    let governance = rows(section(&answer, "rules"), "governance");
+    let rules = section(&answer, "rules");
+    let mut governance = rows(rules, "governance");
     assert_eq!(governance.len(), 1);
+    // The page holds each distinct verdict list once (#1852).
+    let verdicts = &rules["meta"]["rules"]["governance"]["verdicts"];
+    let index = governance[0]["paths"][0]["references"].as_u64().unwrap();
+    let mut references = verdicts[index as usize].clone();
+    for reference in references.as_array_mut().unwrap() {
+        if reference.get("layers").is_none() {
+            reference["layers"] = json!([]);
+        }
+    }
+    governance[0]["paths"][0]["references"] = references;
     assert_eq!(collect(&governance[0]), collect(&direct["data"]));
     assert!(!collect(&direct["data"]).is_empty());
 }

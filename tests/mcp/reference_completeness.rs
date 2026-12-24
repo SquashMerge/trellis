@@ -197,8 +197,10 @@ async fn reference_completeness_scopes_inbound_answers() {
 async fn reference_completeness_covers_observed_users() {
     let checkout = Checkout::with_files(&files()).await;
     let mut explore = checkout.session(ToolSet::Explore);
-    let answer = explore
-        .explore(json!({"schemaVersion":1,"target":"core","kind":"layer","aspects":["rules"]}));
+    let answer = explore.explore(
+        json!({"schemaVersion":1,"target":"core","kind":"layer","aspects":["rules"],
+            "detail":"full"}),
+    );
     success(&answer);
     let rules = section(&answer, "rules");
     let users = &rules["meta"]["references"]["users"]["completeness"];

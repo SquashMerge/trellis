@@ -267,6 +267,12 @@ fn open_mcp_workspace(
         .transpose()
         .context("invalid MCP attach: toolSet")?
         .unwrap_or_default();
+    // `trellis mcp --text-results` (#1852); absent means the default mode.
+    let text_results = match request.payload.get("textResults") {
+        None | Some(serde_json::Value::Bool(false)) => false,
+        Some(serde_json::Value::Bool(true)) => true,
+        Some(_) => anyhow::bail!("invalid MCP attach: textResults is not a boolean"),
+    };
     let root: PathBuf = serde_json::from_value(
         request
             .payload
@@ -340,7 +346,8 @@ fn open_mcp_workspace(
     })?;
     Ok(mcp::OpenedWorkspace::new(identity)
         .with_output_schemas(schemas)
-        .with_tool_set(tool_set))
+        .with_tool_set(tool_set)
+        .with_text_results(text_results))
 }
 
 /// Phase D: the `trellis api` request, answered by the browser route's handler.

@@ -28,6 +28,9 @@ struct Replay {
 struct Run {
     output: PathBuf,
     detail: Option<String>,
+    /// Serve the calls as to a `--text-results` client (#1852).
+    #[serde(default)]
+    text_results: bool,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -153,6 +156,7 @@ fn replay(
     let mut reader = BufReader::new(client.try_clone().unwrap());
     let opened = OpenedWorkspace::new(identity)
         .with_tool_set(ToolSet::Explore)
+        .with_text_results(run.text_results)
         .with_call_workers_for_tests(Default::default());
     let handle = tokio::runtime::Handle::current();
     let thread = std::thread::spawn(move || {

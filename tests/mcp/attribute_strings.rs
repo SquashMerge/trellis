@@ -2,7 +2,7 @@
 //! #1813: a helper attribute's string literal that spells a function's name keeps its caller
 //! answers from `complete`, and is named as a candidate. Each case has its own target and its own document.
 use crate::explore_catalog::{Checkout, section};
-use serde_json::json;
+use serde_json::{Value, json};
 use trellis::mcp::catalog::ToolSet;
 
 /// `(target, the document that may spell it)`; `NAME` stands for the target.
@@ -144,7 +144,7 @@ async fn a_helper_attribute_string_that_spells_the_name_is_not_complete() {
         );
         let explore =
             explorer.explore(json!({"schemaVersion":1,"target":key,"aspects":["callers"]}));
-        let callers = &section(&explore, "callers")["meta"]["native"]["incoming"]["completeness"];
+        let callers = &section(&explore, "callers")["meta"]["completeness"];
         let incoming = &calls["data"]["completeness"];
         let status = if holds { "textual" } else { "complete" };
         let candidates = if holds {
@@ -155,8 +155,20 @@ async fn a_helper_attribute_string_that_spells_the_name_is_not_complete() {
         };
         for answer in [incoming, callers] {
             assert_eq!(answer["status"], status, "{name} {answer}");
-            assert_eq!(answer["gapCandidates"], candidates, "{name} {answer}");
         }
+        assert_eq!(incoming["gapCandidates"], candidates, "{name} {incoming}");
+        // A compact Explore answer keeps each place and its cause (#1852).
+        let places: Vec<Value> = candidates
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| json!({"path":row["path"],"line":row["line"],"cause":row["cause"]}))
+            .collect();
+        assert_eq!(
+            callers.get("gapCandidates").unwrap_or(&json!([])),
+            &json!(places),
+            "{name} {callers}"
+        );
         assert!(
             incoming["limits"]
                 .as_array()

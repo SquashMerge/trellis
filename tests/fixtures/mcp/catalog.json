@@ -5953,6 +5953,9 @@
                               null
                             ]
                           },
+                          "inMacro": {
+                            "const": true
+                          },
                           "lines": {
                             "anyOf": [
                               {
@@ -6121,6 +6124,9 @@
                               "unavailable"
                             ]
                           },
+                          "inMacro": {
+                            "const": true
+                          },
                           "language": {
                             "$ref": "#/$defs/Language"
                           },
@@ -6224,6 +6230,9 @@
                           },
                           "freshness": {
                             "$ref": "#/$defs/Freshness"
+                          },
+                          "inMacro": {
+                            "const": true
                           },
                           "lines": {
                             "anyOf": [
@@ -6365,6 +6374,9 @@
                           },
                           "freshness": {
                             "$ref": "#/$defs/Freshness"
+                          },
+                          "inMacro": {
+                            "const": true
                           },
                           "language": {
                             "$ref": "#/$defs/Language"
@@ -8941,6 +8953,9 @@
                               null
                             ]
                           },
+                          "inMacro": {
+                            "const": true
+                          },
                           "lines": {
                             "$ref": "#/$defs/Range"
                           },
@@ -9079,6 +9094,9 @@
                               "stale",
                               "unavailable"
                             ]
+                          },
+                          "inMacro": {
+                            "const": true
                           },
                           "language": {
                             "$ref": "#/$defs/Language"
@@ -9229,6 +9247,9 @@
                           },
                           "freshness": {
                             "$ref": "#/$defs/Freshness"
+                          },
+                          "inMacro": {
+                            "const": true
                           },
                           "lines": {
                             "anyOf": [
@@ -9382,6 +9403,9 @@
                           },
                           "freshness": {
                             "$ref": "#/$defs/Freshness"
+                          },
+                          "inMacro": {
+                            "const": true
                           },
                           "language": {
                             "$ref": "#/$defs/Language"
@@ -12133,6 +12157,9 @@
                           "freshness": {
                             "$ref": "#/$defs/Freshness"
                           },
+                          "inMacro": {
+                            "const": true
+                          },
                           "lines": {
                             "anyOf": [
                               {
@@ -12873,6 +12900,9 @@
                               "stale",
                               null
                             ]
+                          },
+                          "inMacro": {
+                            "const": true
                           },
                           "projection": {
                             "anyOf": [

@@ -141,6 +141,7 @@ pub fn authored() -> Vec<Value> {
                 textual_completeness(defs);
             }
         }
+        macro_fields(defs, native);
         defs["ReferenceItem"] = reference_item_schema(graph);
         // #1690: producer calls, a second variant of a call list's rows; a graph samples them.
         defs["ProducerCallItem"] = producer_call_schema(graph);
@@ -216,6 +217,18 @@ pub fn authored() -> Vec<Value> {
     entries.push(super::architecture::rules_for_entry());
     entries.push(super::metrics::entry());
     entries
+}
+
+/// #1852: a call written in a macro call says so, as does a graph edge whose every site is one.
+fn macro_fields(defs: &mut Value, native: &str) {
+    let rows: &[&str] = match native {
+        "callers" => &["IncomingCaller", "CompactIncomingCaller"],
+        "calls" => &["CallItem", "CompactCallItem"],
+        _ => &["GraphEdge"],
+    };
+    for row in rows {
+        defs[row]["properties"]["inMacro"] = json!({"const":true});
+    }
 }
 
 /// #1795: the incoming-calls `Completeness` and its `list` marker gain `textual`, the gap
@@ -350,8 +363,8 @@ pub(super) fn producer_call_schema(graph: bool) -> Value {
         "ownerSyntaxId":nullable("SyntaxId"),"callerLookupKey":{"type":["string","null"]},
         "callerRole":{"type":["string","null"]},
         "targetDocument":{"$ref":"#/$defs/DocumentKey"},"targetSyntaxId":{"$ref":"#/$defs/SyntaxId"},
-        "expansion":expansion_schema(),"freshness":{"$ref":"#/$defs/Freshness"},
-        "provenanceId":{"$ref":"#/$defs/Text"},"origin":reference_origin_schema(),
+        "expansion":expansion_schema(),"inMacro":{"const":true},
+        "freshness":{"$ref":"#/$defs/Freshness"},"provenanceId":{"$ref":"#/$defs/Text"},"origin":reference_origin_schema(),
         "projection":nullable("SemanticProjection")
     },"required":["evidenceTier","use","document","revisionId","range","lines","calleeText",
         "ownerSyntaxId","targetDocument","targetSyntaxId","expansion","freshness",
@@ -372,7 +385,7 @@ fn compact_producer_call_schema(incoming: bool) -> Value {
         "calleeText":{"type":["string","null"]},"calleeTextTruncated":{"const":true},
         "expansion":{"type":"object","additionalProperties":false,"properties":{
             "origin":{"enum":EXPANSION_ORIGINS},"trigger":{"enum":EXPANSION_TRIGGERS}},
-            "required":["origin","trigger"]},
+            "required":["origin","trigger"]},"inMacro":{"const":true},
         "freshness":{"$ref":"#/$defs/Freshness"},"origin":reference_origin_schema()
     },"required":["evidenceTier","use","path","sourceSetId","language","line","calleeText",
         "expansion","freshness"]});

@@ -575,6 +575,7 @@ pub(super) fn attempt(
         modern: cx.modern,
         tiers: &tiers,
         compact,
+        text_results: cx.text_results,
     };
     let offset = args
         .get("offset")
@@ -1277,6 +1278,7 @@ fn workspace_attempt(
         modern: cx.modern,
         tiers: &Default::default(),
         compact,
+        text_results: cx.text_results,
     };
     let label = cx
         .root

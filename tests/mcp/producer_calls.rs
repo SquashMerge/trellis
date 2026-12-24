@@ -1,7 +1,7 @@
 #![cfg(feature = "test-support")]
 //! #1690 slice 4: a call rust-analyzer resolved inside a macro is listed with the native calls
 //! as producer evidence, with its place and caller, and never as a native call.
-use crate::explore_catalog::{Checkout, Session};
+use crate::explore_catalog::{Checkout, Session, completeness, expanded_rows, typed_rows};
 use crate::graph_query_store::{MacroLine, ReferenceCheckout};
 use crate::reference_paging::{ask, follow_handoff};
 use serde_json::{Value, json};
@@ -89,6 +89,7 @@ async fn producer_calls_follow_the_native_calls_with_their_place_and_caller() {
                 "language":"rust","line":4 + index,"calleeText":"target",
                 "evidenceTier":"producer","use":"call","freshness":"fresh",
                 "origin":"trellisRun",
+                "inMacro":true,
                 "expansion":{"origin":"source","trigger":"macroInvocation"}});
             if tool == "trellis_incoming_calls" {
                 expected["callerLookupKey"] = json!("src/lib.rs::caller");
@@ -227,7 +228,7 @@ async fn an_answer_with_only_producer_callers_does_not_read_as_no_callers() {
     let world = published_with(false, CALLS).await;
     let mut session = world.checkout.session(ToolSet::Default);
     let mut explore = world.checkout.session(ToolSet::Explore);
-    let check = |completeness: &Value, relation: &str| {
+    let check = |completeness: &Value, relation: &str, short: bool| {
         assert_eq!(
             completeness["status"], "partial",
             "{relation}: {completeness}"
@@ -237,6 +238,11 @@ async fn an_answer_with_only_producer_callers_does_not_read_as_no_callers() {
             completeness["unprovenSites"], 0,
             "{relation}: {completeness}"
         );
+        // A compact Explore answer has no note (#1852).
+        if short {
+            assert!(completeness.get("note").is_none(), "{completeness}");
+            return;
+        }
         let note = text(&completeness["note"]);
         assert!(note.ends_with(LISTED), "{relation}: {note}");
         assert!(!note.starts_with("All"), "{relation}: {note}");
@@ -281,32 +287,20 @@ async fn an_answer_with_only_producer_callers_does_not_read_as_no_callers() {
                 &producer_calls(&data[relation_rows(relation)]),
                 &data["completeness"],
             );
-            check(&data["completeness"], relation);
+            check(&data["completeness"], relation, false);
             let answer = explore.explore(json!({"schemaVersion":1,"kind":"symbol",
                 "target":target,"aspects":[relation],
                 "detail":if compact {"compact"} else {"full"}}));
             let section = &answer["data"]["sections"][0];
-            assert_eq!(section["rows"][0]["type"], "producerCalls", "{section}");
-            let direction = if relation == "callers" {
-                "incoming"
-            } else {
-                "outgoing"
-            };
-            let listed: Vec<_> = section["rows"]
-                .as_array()
-                .unwrap()
+            let rows = typed_rows(section);
+            assert_eq!(rows[0]["type"], "producerCalls", "{section}");
+            let listed: Vec<_> = rows
                 .iter()
                 .filter(|row| row["type"] == "producerCalls")
                 .map(|row| &row["row"])
                 .collect();
-            assert_marked(
-                &listed,
-                &section["meta"]["native"][direction]["completeness"],
-            );
-            check(
-                &section["meta"]["native"][direction]["completeness"],
-                relation,
-            );
+            assert_marked(&listed, completeness(section));
+            check(completeness(section), relation, compact);
         }
     }
 }
@@ -371,22 +365,12 @@ async fn every_page_marks_its_first_call_row_native_or_producer() {
                     "target":target,"aspects":[relation],"offset":offset,"limit":2,
                     "detail":if compact {"compact"} else {"full"}}));
                 let section = &answer["data"]["sections"][0];
-                let (listed, others): (Vec<_>, Vec<_>) = section["rows"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .partition(|row| row["type"] != "references");
+                let rows = typed_rows(section);
+                let (listed, others): (Vec<_>, Vec<_>) =
+                    rows.iter().partition(|row| row["type"] != "references");
                 let listed: Vec<_> = listed.into_iter().map(|row| &row["row"]).collect();
                 assert_eq!(listed.len(), calls, "{offset}: {section}");
-                let direction = if relation == "callers" {
-                    "incoming"
-                } else {
-                    "outgoing"
-                };
-                assert_marked(
-                    &listed,
-                    &section["meta"]["native"][direction]["completeness"],
-                );
+                assert_marked(&listed, completeness(section));
                 for row in others {
                     assert!(row["row"].get("list").is_none(), "{row}");
                 }
@@ -435,11 +419,11 @@ async fn explore_sections_list_producer_calls_between_calls_and_references() {
                     assert!(answer.get("error").is_none(), "{answer}");
                     let section = &answer["data"]["sections"][0];
                     assert_eq!(section["page"]["total"], 1 + USES, "{section}");
-                    let page = section["rows"].as_array().unwrap();
+                    let page = expanded_rows(section);
                     let proofs: BTreeSet<_> = section["meta"]["referenceProvenance"]
                         .as_array()
-                        .unwrap()
-                        .iter()
+                        .into_iter()
+                        .flatten()
                         .map(|proof| text(&proof["id"]))
                         .collect();
                     let used: BTreeSet<_> = page
@@ -465,7 +449,27 @@ async fn explore_sections_list_producer_calls_between_calls_and_references() {
                         row
                     })
                     .collect();
-                assert_eq!(calls, expected, "{aspect} {detail}");
+                if detail == "full" {
+                    assert_eq!(calls, expected, "{aspect} {detail}");
+                    continue;
+                }
+                // The tool's compact rows, without what an Explore page says once (#1852).
+                for (row, tool) in calls.iter().zip(&expected) {
+                    for (field, value) in tool.as_object().unwrap() {
+                        let said = match field.as_str() {
+                            // One source set; the caller's key starts with the path; quiet; or
+                            // the same as `inMacro`.
+                            "sourceSetId" | "language" | "freshness" | "expansion" => true,
+                            "path" => aspect == "callers",
+                            _ => false,
+                        };
+                        if field == "target" {
+                            assert_eq!(row[field]["syntaxId"], value["syntaxId"], "{row}");
+                        } else if !said {
+                            assert_eq!(&row[field], value, "{field}: {row}");
+                        }
+                    }
+                }
             }
         }
     }

@@ -122,8 +122,8 @@ async fn explore_resolution_same_name_symbols_return_candidates() {
 async fn explore_resolution_unknown_and_wrong_kind_fail_typed() {
     let checkout = Checkout::new().await;
     let mut session = checkout.session(ToolSet::Explore);
-    let exact_symbol =
-        session.explore(json!({"schemaVersion":1,"target":"target","kind":"symbol"}));
+    let exact_symbol = session.explore(json!({"schemaVersion":1,"target":"target","kind":"symbol",
+            "detail":"full"}));
     success(&exact_symbol);
     let syntax_id = &exact_symbol["data"]["resolved"]["identity"]["syntaxId"];
     assert!(syntax_id.is_string());
@@ -293,7 +293,8 @@ async fn explore_lookup_suggestions_are_ranked_bounded_and_match_standalone_find
             &json!({"kind":"symbol","target":id,"label":by_id[id]["stableLookupKey"]})
         );
         let answer = explore.explore(json!({"schemaVersion":1,
-            "kind":candidate["kind"],"target":candidate["target"],"aspects":["declaration"]}));
+            "kind":candidate["kind"],"target":candidate["target"],"aspects":["declaration"],
+            "detail":"full"}));
         success(&answer);
         assert_eq!(answer["data"]["resolved"]["identity"]["syntaxId"], id);
         assert_eq!(
@@ -408,7 +409,10 @@ async fn explore_lookup_probes_inside_the_second_half_of_symbol_names() {
     files.push(("src/probe.rs", &source));
     let checkout = Checkout::with_files(&files).await;
     let mut session = checkout.session(ToolSet::Explore);
-    let exact = session.explore(json!({"schemaVersion":1,"target":"get_symbol","kind":"symbol"}));
+    let exact = session.explore(
+        json!({"schemaVersion":1,"target":"get_symbol","kind":"symbol",
+        "detail":"full"}),
+    );
     success(&exact);
     let id = &exact["data"]["resolved"]["identity"]["syntaxId"];
     let miss = session.explore(json!({"schemaVersion":1,"target":"get_symbl","kind":"symbol"}));
@@ -460,13 +464,6 @@ async fn explore_resolution_each_kind_resolves_with_its_defaults() {
             .map(|section| section["aspect"].as_str().unwrap())
             .collect();
         assert_eq!(sections, aspects, "{target}");
-        let omitted: Vec<_> = answer["data"]["omitted"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|omission| omission["aspect"].as_str().unwrap())
-            .collect();
-        assert_eq!(sections.len() + omitted.len(), 8, "{target}");
         let expected: Vec<_> = [
             "declaration",
             "callers",
@@ -479,22 +476,20 @@ async fn explore_resolution_each_kind_resolves_with_its_defaults() {
         ]
         .into_iter()
         .filter(|aspect| !aspects.contains(aspect))
-        .map(|aspect| json!({"aspect":aspect,"reason":"not_requested"}))
         .collect();
-        assert_eq!(answer["data"]["omitted"], json!(expected));
+        assert_eq!(
+            answer["data"]["omitted"],
+            json!([{"reason":"not_requested","aspects":expected}])
+        );
     }
     // An aspect that does not apply to the kind is omitted as such, never empty.
     let answer =
         session.explore(json!({"schemaVersion":1,"target":"server","aspects":["callers","rules"]}));
     assert_eq!(
         answer["data"]["omitted"],
-        json!([{"aspect":"declaration","reason":"not_requested"},
-            {"aspect":"callers","reason":"not_applicable"},
-            {"aspect":"callees","reason":"not_requested"},
-            {"aspect":"references","reason":"not_requested"},
-            {"aspect":"endpoints","reason":"not_requested"},
-            {"aspect":"source","reason":"not_requested"},
-            {"aspect":"metrics","reason":"not_requested"}])
+        json!([{"aspect":"callers","reason":"not_applicable"},
+            {"reason":"not_requested","aspects":["declaration","callees","references",
+                "endpoints","source","metrics"]}])
     );
     for (target, kind) in [
         ("src/lib.rs::caller", "symbol"),
@@ -506,16 +501,9 @@ async fn explore_resolution_each_kind_resolves_with_its_defaults() {
         assert_eq!(answer["data"]["sections"], json!([]));
         assert_eq!(
             answer["data"]["omitted"],
-            json!([
-                {"aspect":"declaration","reason":"not_requested"},
-                {"aspect":"callers","reason":"not_requested"},
-                {"aspect":"callees","reason":"not_requested"},
-                {"aspect":"references","reason":"not_requested"},
-                {"aspect":"rules","reason":"not_requested"},
-                {"aspect":"endpoints","reason":"not_requested"},
-                {"aspect":"source","reason":"not_requested"},
-                {"aspect":"metrics","reason":"not_applicable"}
-            ])
+            json!([{"aspect":"metrics","reason":"not_applicable"},
+                {"reason":"not_requested","aspects":["declaration","callers","callees",
+                    "references","rules","endpoints","source"]}])
         );
     }
 }
