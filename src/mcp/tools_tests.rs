@@ -1873,3 +1873,57 @@ fn failure_text_keeps_the_bound_with_long_candidate_labels() {
         );
     }
 }
+
+/// #1744 §5: nothing the `explore` and `preview` sets' tools publish or refuse with names a
+/// tool those sets lack: their catalog entries, each field's message, each code's message.
+#[test]
+fn explore_and_preview_texts_name_no_tool_they_lack() {
+    use super::super::catalog::{NAMES, OutputSchemas, ToolSet, advertised};
+    fn codes(value: &Value, found: &mut Vec<String>) {
+        if let Some(listed) = value["properties"]["code"]["enum"].as_array() {
+            found.extend(listed.iter().map(|code| code.as_str().unwrap().to_owned()));
+        }
+        match value {
+            Value::Object(fields) => fields.values().for_each(|field| codes(field, found)),
+            Value::Array(items) => items.iter().for_each(|item| codes(item, found)),
+            _ => {}
+        }
+    }
+    for set in [ToolSet::Explore, ToolSet::Preview] {
+        let clean = |text: &str| {
+            for name in NAMES.iter().chain(&["trellis_explore", "trellis_search"]) {
+                assert!(
+                    set.allows(name) || !text.contains(name),
+                    "{set:?} {name}: {text}"
+                );
+            }
+        };
+        for schemas in [OutputSchemas::Envelope, OutputSchemas::Full] {
+            for entry in advertised(schemas, set) {
+                clean(&entry.to_string());
+                let name = entry["name"].as_str().unwrap();
+                let spec = spec(name).unwrap();
+                for field in spec.fields {
+                    let text = field_message(name, field);
+                    assert_ne!(text, UNKNOWN_FIELD, "{name} {field}");
+                    assert!(text.contains(&format!("`{field}`")), "{text}");
+                    assert!(format!("{name} failed: invalid_request: {text}").len() <= 512);
+                    clean(text);
+                }
+                for field in [
+                    "arguments",
+                    "expectedBasis:string",
+                    "query:name",
+                    "role:name",
+                ] {
+                    clean(field_message(name, field));
+                }
+                clean(&unknown_field("unexpected", spec.fields));
+                let mut failures = Vec::new();
+                codes(&entry["outputSchema"], &mut failures);
+                assert!(schemas == OutputSchemas::Envelope || !failures.is_empty());
+                failures.iter().for_each(|code| clean(details(code).0));
+            }
+        }
+    }
+}

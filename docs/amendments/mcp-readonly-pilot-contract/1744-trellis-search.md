@@ -3,7 +3,7 @@
 - **Issue:** [#1744](https://github.com/SquashMerge/trellis/issues/1744), slice 5 ([#1853](https://github.com/SquashMerge/trellis/issues/1853))
 - **Owner ruling:** a new `trellis_search` subsumes `trellis_search_symbols` and `trellis_find_symbols` and returns Explore-ready targets; the owner accepted the approved design's recommendations on 2026-12-17 ([design](../../design/1744-explore-first-surface.md), [PR #1751](https://github.com/SquashMerge/trellis/pull/1751))
 - **Date:** 2026-12-17
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** ratified 2026-12-24 by the supervisor, under the owner's delegation
 - **Amends:** [`trellis_find_symbols` (W2)](../../mcp-readonly-pilot-contract.md#trellis_find_symbols-w2), [`trellis_search_symbols` (#211)](../../mcp-readonly-pilot-contract.md#trellis_search_symbols-211), [#715 compact find and search](../../mcp-readonly-pilot-contract.md#amendment-715-compact-find-and-search-result-language-scope-rows), [#1674 labels](1674-answer-completeness.md#labels), [#1702 candidate labels](1702-labelled-lookup-candidates.md#candidate-labels), [#1597 tool catalog](1597-default-catalog-without-read-source.md#tool-catalog), [#1744 hook rendering selection](1744-explore-profile-text.md#events-and-hook-rendering)
 
 `trellis_search` finds declarations by name or by meaning and returns targets for
@@ -77,9 +77,10 @@ mode the call asked for.
 The envelope is the common one, with `evidenceBasis`. Its `coverageIncomplete` and
 `syntaxOnly` warnings are find's for `name` and search's for the other modes.
 
-- **`truncated`** is true when a match is, or may be, left out: a clip by bytes, more matches
-  than `limit`, or an `exactName` status of `more` or `unknown`. `truncationReason` is
-  `response_bytes` when bytes clipped the page, else `limit`.
+- **`truncated`** is true for three causes only: a clip by bytes, more matches than `limit`,
+  or an `exactName` status of `more` or `unknown`. `truncationReason` is `response_bytes` when
+  bytes clipped the page, else `limit`. As in #211, a match past an arm's depth cutoff is not
+  flagged.
 - **`partial`** follows `completeness.status` for `name`. For the other modes it is #211's
   whole-scope rule, or `truncated`.
 - **Fit.** The answer is the longest prefix of the page whose JSON-RPC line fits 65,536
@@ -88,7 +89,10 @@ The envelope is the common one, with `evidenceBasis`. Its `coverageIncomplete` a
   than the classic tool.
 - **Failures** are the common codes and `invalid_request`; `not_found` for an unknown `app`;
   `building`, `invalid_rules` and `bounded_work` with `app`; `index_not_ready`,
-  `revision_conflict` and `deadline_exceeded`.
+  `revision_conflict` and `deadline_exceeded`. No message names a tool that `preview` lacks.
+  In place of #851's text, an unknown `app` answers "No app of this checkout has that name or
+  manifest path; trellis_explore {target:".",kind:"workspace",aspects:["declaration"]} lists
+  them", and a malformed one points to the same call.
 
 ## The `preview` set
 
@@ -120,8 +124,7 @@ one-word and two multi-word queries, as whole JSON-RPC lines:
 
 ## Interpretations
 
-The approved design leaves these open. The supervisor accepted the first three on
-2026-12-23.
+The approved design leaves these open. The supervisor accepted them.
 
 1. **`searchIndex` has five fields.** It leaves out #211's `modelId`, `modelName` and
    `backend`, which say nothing about an answer's coverage. `trellis status`,

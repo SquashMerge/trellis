@@ -11,6 +11,11 @@ pub const NAME: &str = "trellis_search";
 pub(super) const MODES: [&str; 3] = ["auto", "name", "meaning"];
 pub(super) const QUERY_BYTES: usize = 1024;
 
+/// An unknown and a malformed `app`: #851's messages, naming the call that lists the apps in
+/// the set that serves this tool.
+const UNKNOWN_APP: &str = "No app of this checkout has that name or manifest path; trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"declaration\"]} lists them";
+pub(super) const APP_FIELD: &str = "`app` must be an app name or manifest path of 1 to 4096 bytes, as trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"declaration\"]} lists them";
+
 /// The call's `match`, `auto` when absent.
 pub(super) fn mode(args: &Map<String, Value>) -> Option<&'static str> {
     match args.get("match") {
@@ -70,7 +75,12 @@ pub(super) fn reader<'a>(
         );
         let files = match app_files(runtime, response, id, app, &mut check)? {
             Ok(files) => files,
-            Err(envelope) => return Ok(envelope),
+            Err(mut envelope) => {
+                if envelope["error"]["code"] == "not_found" {
+                    envelope["error"]["message"] = json!(UNKNOWN_APP);
+                }
+                return Ok(envelope);
+            }
         };
         let files = files.as_deref();
         let unmeasured;

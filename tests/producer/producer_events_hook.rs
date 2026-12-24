@@ -326,7 +326,7 @@ fn explore_profile_1775_events_pending_wire_and_delivery() {
             refused["error"]
                 .as_str()
                 .unwrap()
-                .starts_with("invalid_request"),
+                .starts_with("invalid_request: toolSet must be default, all, explore or preview"),
             "{refused}"
         );
     }

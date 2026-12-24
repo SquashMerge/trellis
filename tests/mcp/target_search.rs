@@ -22,7 +22,10 @@ fn search(session: &mut Session, arguments: Value) -> Value {
     for (key, value) in arguments.as_object().unwrap() {
         call[key] = value.clone();
     }
-    session.ask("trellis_search", call)
+    let answer = session.ask("trellis_search", call);
+    // `preview` lacks every other tool, so no hint or error may name one (#1744 §5).
+    crate::explore_rules::names_only_explore(&answer);
+    answer
 }
 
 /// The hits with their `defaults` written back.
@@ -337,11 +340,20 @@ async fn bad_calls_fail_typed() {
             "offset",
         ),
         (json!({"query":"one","limit":51}), "range_too_large", ""),
-        (json!({"query":"one","app":"none"}), "not_found", ""),
+        (
+            json!({"query":"one","app":"none"}),
+            "not_found",
+            "path; trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"declaration\"]}",
+        ),
+        (
+            json!({"query":"one","app":""}),
+            "invalid_request",
+            "bytes, as trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"declaration\"]}",
+        ),
         (
             json!({"query":"one","app":"none","match":"name"}),
             "not_found",
-            "",
+            "trellis_explore",
         ),
     ] {
         let answer = search(&mut session, arguments.clone());

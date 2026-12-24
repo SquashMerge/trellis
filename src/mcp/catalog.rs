@@ -484,9 +484,9 @@ pub(super) fn definition_closure<'a>(
 pub fn entries() -> Vec<Value> {
     published()[..NAMES.len()].to_vec()
 }
-/// `authored()`, then `trellis_explore` and `trellis_search`, with each output definition inlined wherever that
-/// makes the schema smaller (#1645). Input schemas, which clients convert for models, stay as
-/// written. Inlining is deterministic, so a catalog is built once, on first use.
+/// `authored()`, then `trellis_explore` and `trellis_search`, with each output definition
+/// inlined wherever that makes the schema smaller (#1645). Input schemas, which clients convert
+/// for models, stay as written. Inlining is deterministic, so a catalog is built once, on first use.
 pub(crate) struct PublishedCatalog {
     cell: std::sync::OnceLock<Vec<Value>>,
     /// How many times this catalog was built: at most once.

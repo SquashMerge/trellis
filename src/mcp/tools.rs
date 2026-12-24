@@ -803,6 +803,7 @@ fn field_message(name: &str, field: &str) -> &'static str {
             "`prefix` must be a checkout-relative directory such as \"src/store/\": `/` \
              separators, no `.` or `..` segment, at most 4096 bytes"
         }
+        ("trellis_search", "app") => super::target_search::APP_FIELD,
         (_, "app") => {
             "`app` must be an app name or manifest path of 1 to 4096 bytes, as \
              trellis_workspace_describe lists them"
