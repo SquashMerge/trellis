@@ -582,6 +582,11 @@ impl CheckoutRegistry {
             }
         }
         if let Some(runtime) = self.runtimes.remove(key) {
+            // What was read from this runtime goes with it: nothing would refresh it again
+            // (#1891). Work noted from outside stays, and queued rows stay on disk.
+            if let Some(entry) = self.entries.get_mut(key) {
+                entry.pending_work = entry.external_work;
+            }
             if runtime
                 .resources()
                 .is_ok_and(|resources| resources.scheduler.checkout_root_loss_retired())

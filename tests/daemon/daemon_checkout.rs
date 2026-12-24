@@ -4208,6 +4208,44 @@ async fn a_client_asleep_on_a_closing_checkout_is_woken_by_the_close() {
     assert_eq!(told, trellis::daemon::registry::CLOSED_ACCEPTED);
 }
 
+/// #1891: work noted while a runtime was active goes with that runtime. Its root is lost, and a
+/// client asks for the checkout again before it is released: the failed activation has removed
+/// the runtime, and the checkout must still be released.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn a_failed_reactivation_after_root_loss_leaves_no_pending_work() {
+    let base = tempfile::tempdir().unwrap();
+    let lost = base.path().join("lost");
+    fs::create_dir(&lost).unwrap();
+    let id = identity(&lost);
+    let mut registry = CheckoutRegistry::with_roots(roots(base.path()));
+    registry.attach_launch(1, &id).unwrap();
+    let runtime = registry.activate(&id.root_key).unwrap();
+    ready(&runtime).await;
+    let scheduler = runtime.browser_scheduler().unwrap();
+    let store =
+        trellis::testing::retry_admission(|| Store::open(roots(base.path()), identity(&lost)));
+    let (release_worker, holder) = hold_worker(scheduler.clone()).await;
+    store
+        .enqueue_request(&trellis::indexer::IndexOptions::new(lost.clone()), None)
+        .unwrap();
+    assert!(registry.refresh_pending_work(&id.root_key).unwrap());
+    fs::rename(&lost, base.path().join("moved")).unwrap();
+    fs::create_dir(&lost).unwrap();
+    release_worker.send(()).unwrap();
+    holder.join().unwrap();
+    retired(&scheduler).await;
+    let Err(error) = registry.activate(&id.root_key) else {
+        panic!("a replaced root activated under its old identity");
+    };
+    assert!(error.to_string().starts_with("root_changed"), "{error:#}");
+    registry.disconnect(1);
+    assert!(
+        registry.release(&id.root_key).unwrap(),
+        "work of the removed runtime still holds the checkout"
+    );
+}
+
 /// #1889: a `gc --run` that arrives after its checkout's worker ended is refused at once.
 #[cfg(feature = "test-support")]
 #[tokio::test]
