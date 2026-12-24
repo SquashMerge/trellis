@@ -24,8 +24,8 @@ TypeScript and Python, when none is around it, it is the file- or class-level `v
 `field` whose whole value is the closure (`const load = () => …`), or is a closure around it:
 callers call the closure by that name. Only the name's type and one `=` may be before the
 closure, and nothing after it: in `const load = flag ? () => a() : () => b()`, neither closure
-is the whole value. A known limit: a closure in parentheses or behind a cast isn't found to be
-the whole value either, so its name gets the `closure` row below. No other declaration
+is the whole value. A known limit: a closure in parentheses, behind a cast or after a comment isn't
+found to be the whole value either, so its name gets the `closure` row below. No other declaration
 qualifies. A Rust `static` or a Java field does not.
 
 Call and control ownership (#801) and `Call.ownerSyntaxId` are unchanged.
@@ -84,33 +84,40 @@ here are null.
   closure, and `omittedCalls` is 0.
 - **Callees.** The walk inspects a declaration that is neither a function nor a closure, and a
   closure written in it has calls. Those calls are left out, unless the closure's nearest named
-  function is also inside the declaration, or the graph has already read them. Examples are a
-  Rust `static`, a Java field, `const load = debounce(() => …)`, a local name for a closure,
-  and a class or module whose own code holds one. `nodeId` is the declaration, with one row for
-  each, and `omittedCalls` counts the calls left out. No total in `omitted` includes them:
-  those totals count what a bound or filter of the request cut, and no other request to this
-  declaration brings these calls back. So zero totals don't mean that nothing was left out;
-  the `closure` rows and `partial` say it.
+  function is also inside the declaration, or the walk reads them through another node. Examples
+  are a Rust `static`, a Java field, `const load = debounce(() => …)`, a local name for a
+  closure, and a class or module whose own code holds one. `nodeId` is the declaration, and
+  `omittedCalls` counts the calls left out. A call counts once: when several nodes hold its
+  closure, only the first in node order counts it, and a node that then counts none has no row.
+  No total in `omitted` includes them: those totals count what a bound or filter of the request
+  cut, and no other request to this declaration brings these calls back. So zero totals don't
+  mean that nothing was left out; the `closure` rows and `partial` say it.
   A closure without measured calls adds no row. Unmeasured source in it, such as a macro that
   isn't expanded, is still a gap in the declaration's range (#1674), so the answer isn't
   `complete`.
 
 The row sets `partial`, not `truncated`, and adds no hint. The answer is then never `complete`:
 `completeness.truncated` is true. For callers, the note says that the walk stopped at a closure
-that no named function contains. For callees, it says how many calls are left out.
+that no named function contains. For callees, it says how many calls are left out, the sum
+of the rows.
 
 `trellis_outgoing_calls` and Explore's `callees` leave out the same calls and list no row for
-them. On the page that ends the list, `completeness.truncated` is true and the note counts them,
-so the answer is never `complete`.
+them. They count every call in such a closure of the declaration, also one that a graph reads
+through another node. On the page that ends the list, `completeness.truncated` is true and the
+note counts them, so the answer is never `complete`.
 
 ## Call lists and Explore
 
-- `trellis_outgoing_calls` and Explore's `callees` list the same calls as the graph at depth
-  1: the declaration's own and those of its closures, in source order. A call in a closure
-  that the declaration contains carries `inClosure:true`. When the declaration asked for is
-  itself a closure, its own calls don't, and those of closures nested in it do. This replaces W4's rule that a nested callable's call is excluded.
-  A **named** nested function's calls stay its own: a call of it is an edge to it.
+- `trellis_outgoing_calls` and Explore's `callees` list the same calls as the graph at depth 1:
+  the declaration's own and those of its closures, in source order. A call in a closure that the
+  declaration contains carries `inClosure:true`. When the declaration asked for is itself a
+  closure, its own calls don't, and those of closures nested in it do. This replaces W4's rule
+  that a nested callable's call is excluded. A **named** nested function's calls stay its own: a
+  call of it is an edge to it.
 - The producer references of a declaration's outgoing relation include those its closures own.
+  When a graph's root closure leads back to its function, the references of that closure count
+  for the closure only, and the function's `producerHandoff` entry has offset 0: rows may
+  repeat but are never skipped.
 - `trellis_incoming_calls` and Explore's `callers` still list the call sites, whose owner may
   be a closure. Asked for a closure itself, they are never `complete`: no call names it, so
   `completeness.truncated` is true, and the note says to ask for the callers of the function

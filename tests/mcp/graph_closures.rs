@@ -484,6 +484,48 @@ fn callees_say_which_closure_calls_they_leave_out() {
     assert!(!form.partial);
 }
 
+/// A closure's calls are left out once, and only when the walk never reads them.
+#[test]
+fn a_left_out_call_counts_once_and_never_when_it_is_shown() {
+    // `m` and `RUN` both hold the closure, and the graph has both.
+    let mut spec = Spec::new(&[(
+        "a.rs",
+        "mod m {\n  fn target() {}\n  static RUN: fn() = || target();\n  static GO: () = RUN();\n}\n",
+    )]);
+    spec.bindings = vec![bind("m", 0, "RUN")];
+    let callees = publish(&spec).callees("m");
+    assert_eq!(nodes(&callees), [("m", 0), ("RUN", 1)]);
+    let [row] = &callees.frontier[..] else {
+        panic!("one row: {:?}", callees.frontier);
+    };
+    assert_eq!(row.reason, FrontierReason::Closure);
+    assert_eq!(row.node_id, callees.nodes[0].declaration.syntax_id);
+    assert_eq!(row.omitted_calls, 1);
+
+    // The class holds the closure, but its named function is `form`, which the class calls.
+    let mut spec = Spec::new(&[(
+        "a.js",
+        "function target() {}\nfunction form() {\n  class Panel { x = form(); h = () => target(); }\n}\n",
+    )]);
+    spec.languages = vec![s::Language::Javascript];
+    spec.bindings = vec![bind("Panel", 0, "form"), bind("anonymous#0", 0, "target")];
+    let published = publish(&spec);
+    let callees = published.callees("Panel");
+    assert!(nodes(&callees).contains(&("target", 2)));
+    assert_eq!(callees.frontier, []);
+    assert!(!callees.partial);
+    // At the depth limit, the call is `form`'s omission.
+    let mut query = published.query("Panel");
+    query.depth = 1;
+    let cut = published
+        .answer(&query, GraphDirection::Callees)
+        .outcome
+        .unwrap();
+    let rows: Vec<_> = cut.frontier.iter().map(|row| row.reason).collect();
+    assert_eq!(rows, [FrontierReason::Depth]);
+    assert_eq!(cut.omitted.depth, 1);
+}
+
 /// A typed name whose whole value is the closure is still that function.
 #[test]
 fn a_typed_name_is_the_function_of_its_closure() {
@@ -529,14 +571,16 @@ fn a_root_closure_that_calls_its_function_counts_each_call_once() {
         let answer = published.answer(&query, GraphDirection::Callees);
         for count in 0..callees.edges.len() {
             let prefix = answer.prefix(count).unwrap();
-            let holds = |graph: &GraphResult, id: &str| {
-                let mut nodes = graph.nodes.iter();
-                nodes.any(|node| node.declaration.syntax_id == id)
+            // The inner closure's calls are the root's, so only `go` can be cut with its call.
+            let go = |graph: &GraphResult| {
+                let mut nodes = graph.nodes.iter().map(|node| &node.declaration);
+                nodes
+                    .find(|node| node.name.as_deref() == Some("go"))
+                    .map(|go| go.syntax_id.clone())
             };
-            let cut = |id: &str| holds(&callees, id) && !holds(&prefix, id);
             let dropped = callees.edges[count..]
                 .iter()
-                .filter(|edge| !cut(&edge.from))
+                .filter(|edge| go(&prefix).is_some() || Some(&edge.from) != go(&callees).as_ref())
                 .count() as u64;
             assert_eq!(prefix.omitted.response_bytes, dropped, "{depth} {count}");
             for edge in &prefix.edges {

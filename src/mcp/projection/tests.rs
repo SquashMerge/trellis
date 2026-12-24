@@ -752,6 +752,41 @@ fn a_byte_full_graph_hands_its_subjects_off_from_the_restart_node() {
     assert_eq!(shown["arguments"]["schemaVersion"], 1);
 }
 
+/// #1855: a root closure and the function that holds it share rows, which count for the
+/// closure. The function's own stream holds them all, so its entry starts at 0.
+#[test]
+#[cfg(feature = "test-support")]
+fn a_graph_hands_off_the_function_of_a_root_closure_from_its_start() {
+    use crate::graph_query::GraphDirection::Callees;
+    use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
+
+    let fixture = ReferenceFixture::new();
+    let function = &fixture.caller;
+    let mut closure = function.clone();
+    closure.kind = "anonymousFunction".into();
+    closure.syntax_id = fixture.target.syntax_id.clone();
+    closure.range.start += 1;
+    let row = fixture.relation(fixture.pin, Callees, &[function], &Default::default());
+    // The sample holds one of the function's three rows.
+    let mut relation = row.clone();
+    relation.groups = vec![Vec::new(), row.groups[0].clone()];
+    relation.totals = vec![0, 3];
+    relation.call_totals = vec![0, 0];
+    let handoff = Handoff::new(&serde_json::Map::new(), Callees, fixture.pin, true).unwrap();
+    let envelope = json!({"requestId":1,"truncated":false,"data":{"result":{"nodes":[
+        {"declaration":{"syntaxId":closure.syntax_id}},
+        {"declaration":{"syntaxId":function.syntax_id}}],"edges":[]}}});
+    let offset = |closure: &crate::native_records::Declaration| {
+        let subjects = [closure, function];
+        let answer =
+            with_graph_references(envelope.clone(), true, &relation, &subjects, &handoff).unwrap();
+        answer["data"]["producerHandoff"]["subjects"][0]["offset"].clone()
+    };
+    assert_eq!(offset(&closure), 0);
+    // Any other subject beside it shares none.
+    assert_eq!(offset(&fixture.target), 1);
+}
+
 /// #1690 (D2): a call list page whose first row, here a producer reference, cannot fit even
 /// alone is refused, never a success that makes no progress; one that fits is listed.
 #[test]
