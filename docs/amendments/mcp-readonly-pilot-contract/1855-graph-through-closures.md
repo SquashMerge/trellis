@@ -33,6 +33,12 @@ closure `to`. The step isn't a call, since the closure may run later or never. I
 `edges`, counts in no `callSiteCount`, `boundSites` or `maxCalls`, and uses no level of
 `depth`. A result with no step leaves the field out. Steps are in the order the walk took them.
 
+The step says where a closure is written, not who runs it. A closure that is stored, returned
+or passed on, and called somewhere else, is still linked only to the function that contains
+its text. No edge or row names the place that calls it: that call goes through a value, which
+is the `functionValues` limit. So a caller above the step may never run the closure, and a
+`complete` answer doesn't claim that it does.
+
 - **Callers.** When the walk reaches a closure, or starts at one, it also admits the closure's
   nearest named function, at the closure's depth, and goes on to that function's callers.
 - **Callees.** A function's calls are its own and those of the closures it is the nearest named
