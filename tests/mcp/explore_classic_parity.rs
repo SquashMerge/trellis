@@ -365,11 +365,10 @@ async fn explore_prospective_file_answers_its_rules() {
     // The rules file is read live, and its failures are rules_for's.
     let rules = checkout.identity.root.join(".trellis/rules.toml");
     std::fs::write(&rules, "version = \"one\"\n").unwrap();
-    // Also when `paths` leaves the file out, as for an indexed file.
+    // Also when `paths` leaves the file out.
     let either = [
         json!({"target":"src/new.rs"}),
         json!({"target":"src/new.rs","paths":["web/**"]}),
-        json!({"target":"src/lib.rs","paths":["web/**"],"aspects":["rules"]}),
     ];
     for fields in &either {
         let answer = prospective(&mut session, fields.clone());
@@ -378,6 +377,17 @@ async fn explore_prospective_file_answers_its_rules() {
     std::fs::remove_file(&rules).unwrap();
     for fields in &either {
         let answer = prospective(&mut session, fields.clone());
+        assert_eq!(answer["error"]["code"], "rules_not_found", "{answer}");
+    }
+
+    // An indexed file fails the same way.
+    let unruled = Checkout::with_files(&[("src/lib.rs", "pub fn f() {}\n")]).await;
+    let mut session = unruled.session(ToolSet::Explore);
+    for target in ["src/lib.rs", "src/new.rs"] {
+        let answer = prospective(
+            &mut session,
+            json!({"target":target,"paths":["web/**"],"aspects":["rules"]}),
+        );
         assert_eq!(answer["error"]["code"], "rules_not_found", "{answer}");
     }
 }
@@ -409,7 +419,10 @@ async fn explore_prospective_file_in_a_nested_app() {
     );
     let governance = rows(section(&answer, "rules"), "governance");
     assert_eq!(governance[0]["paths"], direct["data"]["paths"]);
-    assert_eq!(governance[0]["paths"][0]["scope"], "drivers/probe");
+    assert_eq!(
+        governance[0]["paths"][0]["scope"]["root"], "drivers/probe",
+        "{answer}"
+    );
 }
 
 /// Before the architecture is built, a prospective file still answers.
