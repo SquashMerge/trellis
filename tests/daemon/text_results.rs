@@ -73,8 +73,11 @@ impl Peer {
         }
         peer
     }
-    /// The raw reply line, without its LF. Every request has one ID, so lines compare.
-    fn ask(&mut self, method: &str, mut params: Value) -> Vec<u8> {
+    /// The raw reply line, without its LF. Every request here has one ID, so lines compare.
+    fn ask(&mut self, method: &str, params: Value) -> Vec<u8> {
+        self.ask_as(7, method, params)
+    }
+    pub(crate) fn ask_as(&mut self, id: u64, method: &str, mut params: Value) -> Vec<u8> {
         if self.modern {
             params["_meta"] = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities":{}});
@@ -82,7 +85,7 @@ impl Peer {
         writeln!(
             self.stdin,
             "{}",
-            json!({"jsonrpc":"2.0","id":7,"method":method,"params":params})
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
         )
         .unwrap();
         self.lines
@@ -93,7 +96,7 @@ impl Peer {
         self.ask("tools/call", json!({"name":name,"arguments":arguments}))
     }
     /// A call's answer once the checkout has settled.
-    pub(crate) fn settled(&mut self, name: &str, arguments: &Value) -> Vec<u8> {
+    fn settled(&mut self, name: &str, arguments: &Value) -> Vec<u8> {
         let deadline = Instant::now() + trellis::testing::HANG_BACKSTOP;
         loop {
             let line = self.call(name, arguments);
