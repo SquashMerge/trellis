@@ -777,7 +777,7 @@ fn protocol_event(
 ) -> (crate::mcp::session::Event, crate::mcp::session::Mode) {
     use crate::mcp::{session, wire};
     use serde_json::json;
-    let mut session = session::Session::new();
+    let mut session = session::Session::new().with_tool_set(tool_set);
     let allows = |name: &str| tool_set.allows(name);
     let bootstrap = match mode {
         session::Mode::Unselected => None,
@@ -3815,6 +3815,40 @@ mod relay_failure_tests {
                 admission::Failure::Deadline.code(),
                 "{reply}"
             );
+        }
+    }
+    /// #1861: while disconnected, the relay admits a skill request exactly when the daemon
+    /// would, so a tool set without skills gets the daemon's `-32602`.
+    #[test]
+    fn a_disconnected_relay_refuses_skills_its_tool_set_lacks() {
+        use crate::mcp::{catalog::ToolSet, session, wire};
+        for (tool_set, skills) in [
+            (ToolSet::Default, true),
+            (ToolSet::All, true),
+            (ToolSet::Explore, false),
+            (ToolSet::Preview, false),
+        ] {
+            for method in ["skills/get", "resources/read"] {
+                for mode in [session::Mode::Unselected, session::Mode::Modern] {
+                    let request = wire::Request {
+                        id: Some(json!("skill")),
+                        key: Some(wire::IdKey::String("skill".into())),
+                        method: method.into(),
+                        params: Some(json!({"uri":"skill://explore-checkout/SKILL.md",
+                            "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                                "io.modelcontextprotocol/clientCapabilities":{}}})),
+                    };
+                    let (event, _) = protocol_event(request, mode, tool_set);
+                    match event {
+                        session::Event::Admitted(_) => assert!(skills, "{tool_set:?} {method}"),
+                        session::Event::Error(error) => {
+                            assert!(!skills, "{tool_set:?} {method}");
+                            assert_eq!(error.response()["error"]["code"], -32602);
+                        }
+                        session::Event::Ignore => panic!("{tool_set:?} {method} was ignored"),
+                    }
+                }
+            }
         }
     }
     #[test]

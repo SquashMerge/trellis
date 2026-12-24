@@ -277,10 +277,14 @@ fn reference_completeness_schema(output: &mut Value) {
     for row in ["Module", "ExternalPackage", "Edge", "UnresolvedReference"] {
         output["$defs"][row]["properties"]["list"] = list.clone();
     }
+    output["$defs"]["Warning"]["properties"]["code"]["enum"]
+        .as_array_mut()
+        .expect("warning codes")
+        .push(json!("noFileSelected"));
     let data = &mut output["oneOf"][0]["properties"]["data"];
     data["properties"]["groups"]["items"]["properties"]["list"] = list;
     data["properties"]["completeness"] = json!({"$ref":"#/$defs/ReferenceCompleteness",
-        "description":"The whole relation's completeness before paging (#1688): complete when every site is proved and no uncovered source in the searched documents could hold another; gaps name causes."});
+        "description":"The whole relation's completeness before paging (#1688): complete when a file was searched, every site is proved and no uncovered source in the searched documents could hold another; gaps name causes."});
     data["required"]
         .as_array_mut()
         .expect("references data required fields")
@@ -326,11 +330,25 @@ pub fn envelope_with(id: &Value, payload: Value, semantic: bool) -> Value {
     if let Some(warning) = completeness.and_then(reference_gap_warning) {
         warnings.push(warning);
     }
+    // #1856: with nothing unproven and no gap, an answer is partial only because it searched no
+    // document.
+    if let Some(completeness) = completeness.filter(|completeness| {
+        completeness["status"] == "partial"
+            && completeness["unprovenSites"] == 0
+            && completeness["gapDocuments"] == 0
+    }) {
+        warnings.push(no_file_warning(&completeness["note"]));
+    }
     if !semantic {
         warnings.push(json!({"code":"syntaxOnly","message":"Structural syntax evidence is not semantic dependency resolution","provenanceId":null}));
     }
     json!({"schemaVersion":1,"requestId":id,"evidenceBasis":basis,"data":payload,
         "warnings":warnings,"partial":partial,"truncated":false,"truncationReason":null})
+}
+
+/// #1856: the warning of an answer that had no file to search.
+pub(super) fn no_file_warning(message: &Value) -> Value {
+    json!({"code":"noFileSelected","message":message,"provenanceId":null})
 }
 
 /// #1688: the scoped `coverageIncomplete` warning of a references answer, present only when
