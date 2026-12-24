@@ -5,6 +5,7 @@ use crate::explore_catalog::{
     Checkout, Session, codes, completeness, expanded_rows, files, rows, section, success,
     typed_rows,
 };
+use crate::explore_restore;
 use crate::graph_fixtures::{Publisher, Spec, bind};
 use crate::graph_query_store::ReferenceCheckout;
 use serde_json::{Map, Value, json};
@@ -15,7 +16,7 @@ use trellis::{
 };
 
 /// Every row tag an Explore section can hold.
-const TAGS: [&str; 26] = [
+const TAGS: [&str; 27] = [
     "app",
     "configured_dependency",
     "declaration",
@@ -42,6 +43,7 @@ const TAGS: [&str; 26] = [
     "rule_test_only",
     "rule_unassigned",
     "source_line",
+    "workspace_status",
 ];
 
 pub(super) async fn published(spec: &Spec) -> Checkout {
@@ -64,401 +66,6 @@ pub(super) async fn published(spec: &Spec) -> Checkout {
     Checkout::published(temp, identity, topology).await
 }
 
-fn quiet(value: &Value) -> bool {
-    match value {
-        Value::Null => true,
-        Value::String(text) => ["fresh", "none", "resolved"].contains(&text.as_str()),
-        Value::Array(items) => items.is_empty(),
-        Value::Object(fields) => fields.values().all(quiet),
-        _ => false,
-    }
-}
-
-/// Every field of the full value is in the compact one, or is quiet, or is one the contract
-/// moves to full detail; and the compact one adds none but those `added`.
-fn same(compact: &Value, full: &Value, moved: &[&str], added: &[&str], at: &str) {
-    match (compact, full) {
-        (Value::Object(short), Value::Object(whole)) => {
-            for (field, value) in whole {
-                let at = format!("{at}/{field}");
-                match short.get(field) {
-                    Some(kept) => same(kept, value, moved, added, &at),
-                    None => assert!(
-                        quiet(value) || moved.contains(&field.as_str()),
-                        "{at} is missing: {value}"
-                    ),
-                }
-            }
-            for (field, value) in short {
-                assert!(
-                    whole.contains_key(field) || added.contains(&field.as_str()),
-                    "{at}/{field} is not in full detail: {value}"
-                );
-            }
-        }
-        (Value::Array(short), Value::Array(whole)) => {
-            assert_eq!(short.len(), whole.len(), "{at}");
-            for (index, (short, whole)) in short.iter().zip(whole).enumerate() {
-                same(short, whole, moved, added, &format!("{at}/{index}"));
-            }
-        }
-        _ => assert_eq!(compact, full, "{at}"),
-    }
-}
-
-/// Values a compact row must give, quiet ones by their absence.
-fn gives(compact: &Value, fields: &[(&str, &Value)]) {
-    for (field, value) in fields {
-        match compact.get(*field) {
-            Some(kept) => assert_eq!(&kept, value, "{field}: {compact}"),
-            None => assert!(quiet(value), "{field} should be {value}: {compact}"),
-        }
-    }
-}
-
-/// One compact row, its defaults restored, against the full row at the same place.
-fn same_row(short: &Value, whole: &Value, full: &Value, compact: &Value) {
-    assert_eq!(short["type"], whole["type"]);
-    let tag = short["type"].as_str().unwrap();
-    let (row, detail) = (&short["row"], &whole["row"]);
-    // Every keyed row names its source set in full detail; a page of one set does not.
-    if let Some(set) = row.get("sourceSetId") {
-        assert_eq!(set, &sets(whole)[0], "{row}");
-    }
-    let documents = &full["meta"]["native"]["documents"];
-    let document = |doc: &Value| -> Value {
-        doc.as_u64().map_or(Value::Null, |index| {
-            documents[index as usize]["document"].clone()
-        })
-    };
-    let status = ["evidenceTier", "freshness"];
-    match tag {
-        "incoming_call" | "outgoing_call" => {
-            let place = document(&detail["doc"]);
-            if row.get("path").is_none() {
-                let path = place["path"].as_str().unwrap();
-                let key = row["callerLookupKey"].as_str().unwrap();
-                assert!(key.starts_with(&format!("{path}::")), "{row}");
-            } else {
-                assert_eq!(row["path"], place["path"]);
-            }
-            let mut expected = vec![("line", &detail["lines"]["start"])];
-            if detail["calleeTextTruncated"] == true {
-                expected.push(("calleeTextTruncated", &detail["calleeTextTruncated"]));
-            }
-            for field in [
-                "calleeText",
-                "callerRole",
-                "bindingMatch",
-                "disposition",
-                "boundaryReason",
-                "evidenceTier",
-                "freshness",
-                "inMacro",
-                "list",
-            ] {
-                expected.push((field, &detail[field]));
-            }
-            gives(row, &expected);
-            // The section's root is the resolved target, so a call bound to it names none.
-            if tag == "outgoing_call" && detail["targetId"].is_string() {
-                assert_eq!(row["target"]["syntaxId"], detail["targetId"], "{row}");
-            }
-            if let Some(hints) = row.get("nativeCandidates") {
-                assert_eq!(hints["omitted"], detail["nativeCandidates"]["omitted"]);
-            }
-        }
-        "producerCalls" => {
-            let mut expected = vec![("line", &detail["lines"]["start"])];
-            for field in ["calleeText", "callerRole", "origin", "use", "inMacro"] {
-                expected.push((field, &detail[field]));
-            }
-            for field in status {
-                expected.push((field, &detail[field]));
-            }
-            gives(row, &expected);
-            if tag == "producerCalls" && row.get("inMacro").is_none() {
-                assert_eq!(row["expansion"]["origin"], detail["expansion"]["origin"]);
-            }
-        }
-        "declaration" => {
-            let (value, detail) = (&row["value"], &detail["value"]);
-            assert_eq!(row["path"], document(&detail["doc"])["path"], "{row}");
-            for field in ["name", "kind", "role"] {
-                assert_eq!(value["declaration"][field], detail["declaration"][field]);
-            }
-            gives(
-                value,
-                &[
-                    ("stableLookupKey", &detail["stableLookupKey"]),
-                    ("lines", &detail["lines"]),
-                    ("evidenceTier", &detail["evidence"]["evidenceTier"]),
-                    ("freshness", &detail["evidence"]["freshness"]),
-                ],
-            );
-        }
-        "membership" => gives(
-            row,
-            &[
-                ("path", &detail["document"]["path"]),
-                ("app", &detail["app"]["app"]["name"]),
-                ("layer", &detail["layer"]["name"]),
-            ],
-        ),
-        "metric" => {
-            let mut expected = vec![("path", &detail["path"])];
-            for field in [
-                "name",
-                "kind",
-                "role",
-                "cognitive",
-                "cyclomatic",
-                "loc",
-                "parameters",
-            ] {
-                if let Some(value) = detail.get(field) {
-                    expected.push((field, value));
-                }
-            }
-            let metric = full["meta"]["metrics"]["metric"].as_str().unwrap();
-            expected.push((metric, &detail["value"]));
-            gives(row, &expected);
-            assert!(row["lookupKey"].is_string() && row["lines"].is_object());
-        }
-        "source_line" => {
-            gives(
-                row,
-                &[
-                    ("line", &detail["startLine"]),
-                    ("text", &detail["text"]),
-                    ("evidenceTier", &detail["evidence"]["evidenceTier"]),
-                ],
-            );
-            assert_eq!(compact["meta"]["source"]["path"], detail["path"]);
-        }
-        "language" => {
-            assert_eq!(row["coverage"], detail["coverage"]);
-            for field in ["available", "freshness", "documentStatus"] {
-                gives(&row["semantic"], &[(field, &detail["semantic"][field])]);
-            }
-        }
-        "app" => same(
-            row,
-            detail,
-            &["identity", "id", "source", "evidence", "contentHash"],
-            &[],
-            tag,
-        ),
-        "configured_dependency" => gives(
-            row,
-            &[
-                ("source", &detail["source"]["name"]),
-                ("destination", &detail["destination"]["name"]),
-                ("sourceApp", &detail["sourceApp"]["ordinal"]),
-                ("destinationApp", &detail["destinationApp"]["ordinal"]),
-            ],
-        ),
-        "governance" => {
-            same(
-                &row["paths"],
-                &detail["paths"],
-                &["sourceSetId", "language"],
-                &[],
-                tag,
-            );
-        }
-        "rule_instance" | "rule_test_only" => same_rule(row, detail),
-        "reference_production" | "reference_test" | "observed_user" | "reference_unresolved" => {
-            same_edge(tag, row, detail);
-        }
-        _ => same(
-            row,
-            detail,
-            &[
-                // Moved to full detail, or named by the page: one source set, the resolved
-                // endpoint, a key beside a syntax ID, a path beside a module ID.
-                "sourceSetId",
-                "language",
-                "endpoint",
-                "syntaxId",
-                "sid",
-                "revisionId",
-                "provenanceId",
-                "contentHash",
-                "nativeRevisionId",
-                "dependencyHash",
-            ],
-            &["freshness"],
-            tag,
-        ),
-    }
-}
-
-fn same_rule(row: &Value, detail: &Value) {
-    let mut expected = Vec::new();
-    for field in [
-        "rule",
-        "status",
-        "sourceLayer",
-        "destinationLayer",
-        "unresolved",
-        "exception",
-        "count",
-        "nextCall",
-    ] {
-        expected.push((field, &detail[field]));
-    }
-    gives(row, &expected);
-    assert_eq!(row["target"]["path"], detail["target"]["path"], "{row}");
-    assert_eq!(
-        row.get("excepted").unwrap_or(&json!(false)),
-        detail.get("excepted").unwrap_or(&json!(false))
-    );
-    assert_eq!(
-        row.get("omittedEvidence").unwrap_or(&json!(0)),
-        detail.get("omittedEvidence").unwrap_or(&json!(0))
-    );
-    same_evidence(&row["evidence"], &detail["evidence"], &detail["target"]);
-    let empty = Vec::new();
-    let constraints = row["constraints"].as_array().unwrap_or(&empty);
-    let whole = detail["constraints"].as_array().unwrap_or(&empty);
-    assert_eq!(constraints.len(), whole.len(), "{row}");
-    for (short, whole) in constraints.iter().zip(whole) {
-        gives(
-            short,
-            &[
-                ("status", &whole["status"]),
-                ("unresolved", &whole["unresolved"]),
-            ],
-        );
-        same_evidence(&short["evidence"], &whole["evidence"], &detail["target"]);
-    }
-}
-
-fn same_evidence(short: &Value, whole: &Value, target: &Value) {
-    let empty = Vec::new();
-    let short = short.as_array().unwrap_or(&empty);
-    let whole = whole.as_array().unwrap_or(&empty);
-    assert_eq!(short.len(), whole.len());
-    for (site, detail) in short.iter().zip(whole) {
-        gives(
-            site,
-            &[
-                ("line", &detail["lines"]["start"]),
-                ("relationKind", &detail["relationKind"]),
-                ("spelling", &detail["spelling"]),
-                ("targetReason", &detail["targetReason"]),
-            ],
-        );
-        let path = &detail["document"]["path"];
-        assert_eq!(site.get("path").unwrap_or(&target["path"]), path, "{site}");
-        // The owner's readable key stays when its syntax ID moves to full detail.
-        if detail["owner"]["stableLookupKey"].is_string() {
-            assert_eq!(site["owner"], detail["owner"]["stableLookupKey"]);
-        }
-        if detail["target"]["stableLookupKey"].is_string() {
-            assert_eq!(site["target"], detail["target"]["stableLookupKey"]);
-        }
-    }
-}
-
-fn same_edge(tag: &str, row: &Value, detail: &Value) {
-    let (value, whole) = (&row["value"], &detail["value"]);
-    gives(row, &[("view", &detail["view"]), ("role", &detail["role"])]);
-    gives(
-        value,
-        &[
-            ("count", &whole["count"]),
-            ("reason", &whole["reason"]),
-            ("evidenceTier", &whole["evidenceTier"]),
-        ],
-    );
-    for end in ["source", "target"] {
-        for field in ["path", "package", "language"] {
-            assert_eq!(
-                value[end].get(field),
-                whole[end].get(field),
-                "{tag} {end}.{field}: {row}"
-            );
-        }
-    }
-    let empty = Vec::new();
-    let sites = value["sites"].as_array().unwrap_or(&empty);
-    let wholes = whole["sites"].as_array().unwrap_or(&empty);
-    assert_eq!(sites.len(), wholes.len(), "{row}");
-    for (site, whole) in sites.iter().zip(wholes) {
-        gives(
-            site,
-            &[
-                ("line", &whole["lines"]["start"]),
-                ("relationKind", &whole["relationKind"]),
-                ("spelling", &whole["spelling"]),
-                ("mapping", &whole["mapping"]),
-            ],
-        );
-    }
-}
-
-/// The source sets a full row names.
-fn sets(value: &Value) -> Vec<Value> {
-    match value {
-        Value::Object(fields) => fields
-            .iter()
-            .flat_map(|(field, value)| {
-                if field == "sourceSetId" {
-                    vec![value.clone()]
-                } else {
-                    sets(value)
-                }
-            })
-            .collect(),
-        Value::Array(items) => items.iter().flat_map(sets).collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// The section facts beside the rows: counts, status and labels.
-fn same_meta(short: &Value, whole: &Value) {
-    let (meta, detail) = (&short["meta"], &whole["meta"]);
-    let (status, summary) = (completeness(short), completeness(whole));
-    for field in [
-        "status",
-        "boundSites",
-        "unprovenSites",
-        "gapDocuments",
-        "limits",
-    ] {
-        assert_eq!(status.get(field), summary.get(field), "{field}: {meta}");
-    }
-    let candidates = summary["gapCandidates"].as_array().map_or(0, Vec::len);
-    assert_eq!(
-        status["gapCandidates"].as_array().map_or(0, Vec::len),
-        candidates
-    );
-    for view in ["out", "in", "users"] {
-        let (header, summary) = (&meta["references"][view], &detail["references"][view]);
-        assert_eq!(header.is_object(), summary.is_object(), "{view}: {meta}");
-        for field in ["status", "boundSites", "unprovenSites", "gapDocuments"] {
-            assert_eq!(header.get(field), summary["completeness"].get(field));
-        }
-        assert_eq!(header.get("counts"), summary.get("counts"));
-    }
-    let (check, header) = (&meta["rules"]["check"], &detail["rules"]["check"]);
-    for field in ["counts", "testCounts"] {
-        assert_eq!(check.get(field), header.get(field), "{field}: {meta}");
-    }
-    for field in ["metric", "eligibleCount", "metricsVersion"] {
-        assert_eq!(meta["metrics"].get(field), detail["metrics"].get(field));
-    }
-    let partial = &detail["metrics"]["partialFileCount"];
-    if partial.as_u64().is_some_and(|count| count > 0) {
-        assert_eq!(&meta["metrics"]["partialFileCount"], partial);
-    }
-    assert_eq!(short["aspect"], whole["aspect"]);
-    assert_eq!(short["page"]["total"], whole["page"]["total"]);
-    assert_eq!(short["page"]["offset"], whole["page"]["offset"]);
-}
-
 /// Ask for one aspect in both detail modes and compare them. Adds the row tags it saw.
 fn compare(session: &mut Session, mut arguments: Value, seen: &mut BTreeSet<String>) -> Value {
     arguments["schemaVersion"] = json!(1);
@@ -476,21 +83,22 @@ fn compare(session: &mut Session, mut arguments: Value, seen: &mut BTreeSet<Stri
             );
         }
     }
-    let (short, whole) = (
-        &compact["data"]["sections"][0],
-        &full["data"]["sections"][0],
-    );
-    same_meta(short, whole);
-    let restored = expanded_rows(short);
-    let detailed = whole["rows"].as_array().unwrap();
-    assert!(restored.len() >= detailed.len(), "{arguments}");
+    let mut short = compact["data"]["sections"][0].clone();
+    let whole = &full["data"]["sections"][0];
+    // One section's labels are the envelope's.
+    short["meta"]["labels"] = json!({"warnings":compact["warnings"]});
+    explore_restore::same_section(&short, whole);
+    let count = short["rows"].as_array().unwrap().len();
+    let detailed = whole["rows"].as_array().unwrap().len();
+    assert!(count >= detailed, "{arguments}");
     if full["truncated"] == false {
-        assert_eq!(restored.len(), detailed.len(), "{arguments}");
+        assert_eq!(count, detailed, "{arguments}");
     }
-    for (row, detail) in restored.iter().zip(detailed) {
-        same_row(row, detail, whole, short);
-        seen.insert(row["type"].as_str().unwrap().to_owned());
-    }
+    seen.extend(
+        typed_rows(&short)
+            .iter()
+            .map(|row| row["type"].as_str().unwrap().to_owned()),
+    );
     explained(&compact);
     compact
 }
@@ -614,6 +222,11 @@ async fn explore_short_every_partial_answer_says_why() {
     let macros = "macro_rules! wrap { ($($t:tt)*) => { $($t)* }; }\n";
     let hidden = format!("{macros}fn hides() {{ wrap!(helper()); }}\n");
     let text = "fn says() { let _ = relay!(\"read failed\"); }\n".to_owned();
+    // The file it includes is not in the snapshot, and could hold a caller.
+    let output =
+        "fn built() { let _ = include!(concat!(env!(\"OUT_DIR\"), \"/x.rs\")); }\n".to_owned();
+    let beside = format!("{output}fn says() {{ let _ = relay!(\"helper failed\"); }}\n");
+    let blocked = format!("{output}{hidden}");
     let missing = "include!(concat!(env!(\"OUT_DIR\"), \"/none.rs\"));\nfn other() {}\n";
     // The callers of `helper`: what is off, and the codes it gives.
     for (name, extra, bound, expected) in [
@@ -626,6 +239,24 @@ async fn explore_short_every_partial_answer_says_why() {
             vec!["unprovenMentions"],
         ),
         ("a macro's text", Some(&text), true, vec!["macroText"]),
+        (
+            "an unverified include",
+            Some(&output),
+            true,
+            vec!["unverifiedInclude"],
+        ),
+        (
+            "an unverified include and a name in a string",
+            Some(&beside),
+            true,
+            vec!["macroText", "unverifiedInclude"],
+        ),
+        (
+            "an unverified include and a name in a macro",
+            Some(&blocked),
+            true,
+            vec!["unprovenMentions", "unverifiedInclude"],
+        ),
         (
             "both",
             Some(&hidden),
@@ -672,6 +303,10 @@ async fn explore_short_every_partial_answer_says_why() {
             "[package]\nname = \"srv\"\nversion = \"0.1.0\"\n",
         ),
         ("src/lib.rs", hidden.as_str()),
+        (
+            "src/main.rs",
+            "async fn health() {}\nfn router() -> Router { Router::new().route(\"/health\", get(health)) }\n",
+        ),
         ("web/bad.js", "const broken = ;\n"),
         (
             ".trellis/rules.toml",
@@ -691,6 +326,7 @@ async fn explore_short_every_partial_answer_says_why() {
         ("file", "src/lib.rs", "endpoints", "observedOnly"),
         ("workspace", ".", "declaration", "unmeasuredSource"),
         ("workspace", ".", "rules", "observedOnly"),
+        ("endpoint", "GET /health", "declaration", "observedOnly"),
     ] {
         let answer = compare(
             &mut session,
@@ -703,6 +339,67 @@ async fn explore_short_every_partial_answer_says_why() {
         }
     }
     assert!(missing.is_empty(), "{}", missing.join("\n"));
+}
+
+/// What the checker could not judge has a code and its count, beside verdicts that are all
+/// clear.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_counts_what_the_rules_did_not_judge() {
+    let checkout = Checkout::with_files(&[
+        ("web/package.json", "{\"name\":\"web\"}\n"),
+        ("bad/package.json", "{\"name\": broken\n"),
+        ("web/util.js", "export function util() {}\n"),
+        (
+            "web/app.js",
+            "import './gone.js';\nimport './lost.js';\nimport {util} from './util.js';\nutil();\n",
+        ),
+        (
+            ".trellis/rules.toml",
+            "version = 1\n[layers.util]\norder = 1\npaths = [\"web/util.js\"]\n\
+             [[access_rules]]\nid = \"util\"\nselect = [{layer = \"util\"}]\n\
+             allow_only_from = [\"web/**\"]\n",
+        ),
+    ])
+    .await;
+    let answer = compare(
+        &mut checkout.session(ToolSet::Explore),
+        json!({"kind":"workspace","target":".","aspects":["rules"]}),
+        &mut BTreeSet::new(),
+    );
+    let check = &section(&answer, "rules")["meta"]["rules"]["check"];
+    assert_eq!(check["counts"]["deviates"], 0, "{answer}");
+    assert!(check.get("limitations").is_none(), "{answer}");
+    let warnings = answer["warnings"].as_array().unwrap();
+    for warning in [
+        json!({"code":"observedOnly"}),
+        json!({"code":"unjudgedReferences","count":2}),
+        json!({"code":"unreadManifests","count":1}),
+    ] {
+        assert!(warnings.contains(&warning), "{warning}: {answer}");
+    }
+    assert!(!codes(&answer).contains(&"unjudgedCalls"), "{answer}");
+}
+
+/// Ten files spell the name only in a macro's strings: eight are listed, and the total is
+/// there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_says_how_many_places_it_does_not_list() {
+    let paths: Vec<String> = (0..10).map(|at| format!("s{at}.rs")).collect();
+    let mut sources = vec![("a.rs", "fn run() { helper(); }\nfn helper() {}\n")];
+    for path in &paths {
+        sources.push((path, "fn says() { let _ = relay!(\"helper failed\"); }\n"));
+    }
+    let mut spec = Spec::new(&sources);
+    spec.bindings = vec![bind("run", 0, "helper")];
+    let checkout = published(&spec).await;
+    let answer = compare(
+        &mut checkout.session(ToolSet::Explore),
+        json!({"kind":"symbol","target":"a.rs::helper","aspects":["callers"]}),
+        &mut BTreeSet::new(),
+    );
+    let summary = completeness(section(&answer, "callers"));
+    assert_eq!(summary["gapCandidates"].as_array().unwrap().len(), 8);
+    assert_eq!(summary["gapCandidateCount"], 10, "{answer}");
 }
 
 /// A compact answer that rests on evidence of an older revision says so on the rows and in a
@@ -773,14 +470,24 @@ async fn explore_short_calls_in_macros_are_marked() {
         pub fn price(units: u32) -> u32 {\n    units * 3\n}\n\n\
         impl Cart {\n    pub fn direct(&self) -> u32 {\n        price(1)\n    }\n\n    \
         pub fn in_macro(&self) {\n        assert!(price(1) > 0);\n    }\n\n    \
-        pub fn both(&self) {\n        price(2);\n        assert!(price(2) > 0);\n    }\n}\n";
+        pub fn both(&self) {\n        price(2);\n        assert!(price(2) > 0);\n    }\n\n    \
+        pub fn mixed(&self) {\n        price(3);\n        assert!(price(3) > 0);\n    }\n\n    \
+        pub fn macros(&self) {\n        assert!(price(4) > 0);\n        assert!(price(4) > 1);\n    }\n}\n";
     let mut spec = Spec::new(&[("src/lib.rs", source)]);
     spec.bindings = vec![
         bind("direct", 0, "price"),
         bind("in_macro", 0, "price"),
         bind("both", 0, "price"),
         bind("both", 1, "price"),
+        bind("mixed", 0, "price"),
+        bind("mixed", 1, "price"),
+        bind("macros", 0, "price"),
+        bind("macros", 1, "price"),
     ];
+    // One proof for a caller's two calls makes them one graph edge.
+    for call in &mut spec.bindings[4..] {
+        call.provenance = format!("call-{}", call.caller);
+    }
     let checkout = published(&spec).await;
     let mut session = checkout.session(ToolSet::Explore);
     let mut tools = checkout.session(ToolSet::Default);
@@ -799,6 +506,10 @@ async fn explore_short_calls_in_macros_are_marked() {
         ("in_macro".to_owned(), true),
         ("both".to_owned(), false),
         ("both".to_owned(), true),
+        ("mixed".to_owned(), false),
+        ("mixed".to_owned(), true),
+        ("macros".to_owned(), true),
+        ("macros".to_owned(), true),
     ];
     let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol",
         "target":"src/lib.rs::price","aspects":["callers"]}));
@@ -816,7 +527,11 @@ async fn explore_short_calls_in_macros_are_marked() {
             .into_iter()
             .map(|(_, marked)| marked)
             .collect();
-        assert_eq!(marked, [false, true, false, true], "compact:{compact}");
+        assert_eq!(
+            marked,
+            [false, true, false, true, false, true, true, true],
+            "compact:{compact}"
+        );
         let listed = tools.ask(
             "trellis_outgoing_calls",
             json!({"schemaVersion":1,"lookupKey":"src/lib.rs::Cart::both","compact":compact}),
@@ -832,6 +547,8 @@ async fn explore_short_calls_in_macros_are_marked() {
             ("direct", vec![false]),
             ("in_macro", vec![true]),
             ("both", vec![false, true]),
+            ("mixed", vec![false]),
+            ("macros", vec![true]),
         ] {
             let graph = tools.ask(
                 "trellis_call_graph",
@@ -844,6 +561,9 @@ async fn explore_short_calls_in_macros_are_marked() {
                 .map(|edge| edge.get("inMacro").is_some())
                 .collect();
             assert_eq!(marks, marked, "{caller}: {graph}");
+            if ["mixed", "macros"].contains(&caller) {
+                assert_eq!(edges[0]["callSiteCount"], 2, "{graph}");
+            }
         }
     }
 }
@@ -960,6 +680,56 @@ async fn explore_short_text_pages_fit_and_reach_every_row() {
     let default = wide.explore(arguments);
     full["requestId"] = default["requestId"].clone();
     assert_eq!(full, default);
+}
+
+/// With `--text-results` a row larger than the page is a page of its own, and a list of
+/// candidates pages like rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_text_pages_take_a_large_row_and_page_candidates() {
+    let long = format!("// {}\nfn after() {{}}\n", "x".repeat(12_000));
+    let folder = "deep/".repeat(30);
+    let same: Vec<String> = (0..50).map(|at| format!("{folder}m{at:02}.rs")).collect();
+    let mut sources = vec![("src/long.rs", long.as_str())];
+    sources.extend(same.iter().map(|path| (path.as_str(), "fn twin() {}\n")));
+    let checkout = published(&Spec::syntax_only(&sources)).await;
+    let mut session = checkout.text_session();
+    let mut arguments = json!({"schemaVersion":1,"kind":"file","target":"src/long.rs",
+        "aspects":["source"],"limit":50});
+    let answer = session.explore(arguments.clone());
+    success(&answer);
+    assert!(text(&answer) > 10_240, "{} bytes", text(&answer));
+    let page = section(&answer, "source");
+    assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(page["page"]["nextOffset"], 1, "{page}");
+    assert_eq!(answer["truncated"], true);
+    arguments["kind"] = json!("file");
+    let rows = follow(&mut session, arguments);
+    assert_eq!(rows.len(), 2);
+
+    let mut seen = Vec::new();
+    let mut arguments = json!({"schemaVersion":1,"kind":"symbol","target":"twin",
+        "aspects":["declaration"],"limit":50});
+    loop {
+        arguments["offset"] = json!(seen.len());
+        let answer = session.explore(arguments.clone());
+        success(&answer);
+        assert!(text(&answer) <= 10_240, "{} bytes", text(&answer));
+        arguments["expectedBasis"] = answer["basis"].clone();
+        let candidates = answer["data"]["candidates"].as_array().unwrap();
+        assert!(!candidates.is_empty(), "{answer}");
+        seen.extend(candidates.iter().map(|row| row["target"].clone()));
+        let next = &answer["data"]["page"]["nextOffset"];
+        if next.is_null() {
+            break;
+        }
+        assert_eq!(*next, seen.len(), "{answer}");
+        assert_eq!(answer["truncationReason"], "response_bytes", "{answer}");
+    }
+    let expected: Vec<_> = same
+        .iter()
+        .map(|path| json!(format!("{path}::twin")))
+        .collect();
+    assert_eq!(seen, expected);
 }
 
 /// As [`follow`], without the page bound.

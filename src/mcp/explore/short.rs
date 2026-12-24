@@ -1,6 +1,7 @@
 //! #1852: the short form of a compact answer, over [`super::compact`]'s rows. A fact is
 //! written once, a missing field means nothing to report, and what only a detailed read
 //! needs (internal IDs, byte ranges, proofs, explanations) is in `detail:"full"` alone.
+use super::compact::{INCOMING_DEFAULTS, OUTGOING_DEFAULTS};
 use crate::mcp::projection::hoist_defaults;
 use serde_json::{Map, Value, json};
 
@@ -12,14 +13,21 @@ const QUIET: [(&str, &str); 3] = [
 ];
 
 /// A compact answer's warning codes, in the order it lists them.
-pub(super) const CODES: [&str; 11] = [
+pub(super) const CODES: [&str; 18] = [
     "coverageIncomplete",
     "unprovenSites",
     "unprovenMentions",
     "unreadSource",
     "unmeasuredSource",
     "macroText",
+    "unverifiedInclude",
     "observedOnly",
+    "unjudgedReferences",
+    "unjudgedEndpointCalls",
+    "unjudgedCalls",
+    "unreadManifests",
+    "unprovedManifests",
+    "unreadRulesFiles",
     "staleEvidence",
     "staleTarget",
     "bindingAmbiguous",
@@ -27,11 +35,12 @@ pub(super) const CODES: [&str; 11] = [
 ];
 /// The codes that say which source or site could be missing, more exactly than
 /// `coverageIncomplete`.
-const COVERAGE: [&str; 4] = [
+const COVERAGE: [&str; 5] = [
     "unprovenMentions",
     "unreadSource",
     "unmeasuredSource",
     "macroText",
+    "unverifiedInclude",
 ];
 
 /// Shorten a projected compact section, its rows already marked. Its labels keep every field
@@ -48,11 +57,7 @@ pub(super) fn section(section: &mut Value) {
         row(&tag, &mut tagged["row"], &mut verdicts);
     }
     header(&mut meta, verdicts);
-    let mut defaults = match meta["defaults"].take() {
-        Value::Object(defaults) => defaults,
-        _ => Map::new(),
-    };
-    share(&mut rows, &mut defaults);
+    let mut defaults = share(&mut rows);
     // An absent quiet value says the same as a default of it.
     defaults.retain(|field, value| !value.is_null() && !quiet(field, value));
     for tagged in &mut rows {
@@ -176,8 +181,14 @@ fn codes(section: &Value) -> Value {
             );
             add("unprovenMentions", Some(mentions));
             add("unreadSource", Some(unread));
+            // Beyond what `textual` claims: the included file could hold a caller (#1795).
+            add(
+                "unverifiedInclude",
+                Some(number(&completeness["unverifiedIncludes"])),
+            );
             if mentions + unread == 0 {
-                add("macroText", Some(documents));
+                let includes = count(&["unverifiedInclude"]);
+                add("macroText", Some(documents.saturating_sub(includes)));
             }
         } else {
             add("unmeasuredSource", Some(documents));
@@ -186,6 +197,15 @@ fn codes(section: &Value) -> Value {
     let check = &meta["rules"]["check"];
     let files = number(&check["partialFileCount"]) + number(&meta["metrics"]["partialFileCount"]);
     add("unmeasuredSource", Some(files));
+    for (code, count) in check["limitations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|text| crate::rules::limitation_codes(text.as_str()?))
+        .flatten()
+    {
+        add(code, Some(count));
+    }
     for row in section["rows"].as_array().into_iter().flatten() {
         if row["type"] == "language" {
             let coverage = &row["row"]["coverage"];
@@ -197,14 +217,13 @@ fn codes(section: &Value) -> Value {
     if check["partial"] == true
         || references.iter().any(|header| header["partial"] == true)
         || stale(&section["rows"])
-        || stale(&meta["defaults"])
     {
         add("staleEvidence", None);
     }
     // Rules, endpoints, metrics and structure report what the index holds, never the whole relation. An
     // endpoint's callees are a call list, whose own codes say why it is partial.
     if labels["partial"] == true
-        && meta["native"].is_null()
+        && native.iter().all(|direction| direction.is_null())
         && [
             check,
             &meta["rules"]["governance"],
@@ -218,7 +237,7 @@ fn codes(section: &Value) -> Value {
         add("observedOnly", None);
     }
     let has = |codes: &[&str]| found.iter().any(|(code, _)| codes.contains(code));
-    let explained = has(&CODES[1..9]) || labels["truncated"] == true;
+    let explained = has(&CODES[1..CODES.len() - 1]) || labels["truncated"] == true;
     if unexplained && !has(&COVERAGE) || labels["partial"] == true && !explained {
         found.push(("coverageIncomplete", None));
     }
@@ -252,12 +271,12 @@ fn stale(value: &Value) -> bool {
 fn row(tag: &str, row: &mut Value, verdicts: &mut Vec<Value>) {
     match tag {
         "incoming_call" | "producerCalls" => {
-            // A lookup key starts with its file's path.
+            // A lookup key starts with its file's path, up to the first `::`.
             let named = row["path"].as_str().is_some_and(|path| {
                 row["callerLookupKey"]
                     .as_str()
-                    .and_then(|key| key.strip_prefix(path))
-                    .is_some_and(|rest| rest.starts_with("::"))
+                    .and_then(|key| key.split_once("::"))
+                    .is_some_and(|(file, _)| file == path)
             });
             if named {
                 omit(row, &["path"]);
@@ -454,7 +473,7 @@ fn header(meta: &mut Value, verdicts: Vec<Value>) {
                 .into_iter()
                 .flatten()
                 .filter(|entry| {
-                    ["name", "alias", "literal"]
+                    ["name", "alias", "literal", "bounds"]
                         .iter()
                         .any(|cause| entry["cause"] == *cause)
                 })
@@ -506,11 +525,18 @@ fn header(meta: &mut Value, verdicts: Vec<Value>) {
                 "noApp",
                 "indexGeneration",
                 "indexRevision",
-                "limitations",
                 "rulesVersion",
                 "partial",
             ],
         );
+        // The others are fixed text, or are warning codes with their counts.
+        if let Some(texts) = check["limitations"].as_array_mut() {
+            texts.retain(|text| {
+                text.as_str()
+                    .and_then(crate::rules::limitation_codes)
+                    .is_none()
+            });
+        }
         reported(check, &["unassignedFileCount", "partialFileCount"]);
         pending(check);
     }
@@ -594,35 +620,44 @@ fn pending(header: &mut Value) {
     }
 }
 
-/// Write the values that the page's rows share once more widely than [`super::compact`] does:
-/// the row type, a caller's binding match, and a rule row's rule, outcome, layers and target.
-fn share(rows: &mut [Value], defaults: &mut Map<String, Value>) {
-    // The source set of a page's rows matters only when the page has more than one.
+/// Write the values that the page's rows share once, over rows that are already short: first
+/// the source set and language of the keys, so that a target or a source is shared as the
+/// rows have it, then the fields of each row type, then the types.
+fn share(rows: &mut [Value]) -> Map<String, Value> {
+    let mut defaults = Map::new();
+    let mut sets = Vec::new();
+    rows.iter()
+        .for_each(|row| source_sets(&row["row"], &mut sets));
     for field in ["sourceSetId", "language"] {
-        let mut counts: Vec<(String, usize)> = Vec::new();
-        each_key(rows, field, &mut |value| {
-            match counts.iter_mut().find(|(seen, _)| seen == value) {
+        // A page of one source set names none.
+        if field == "sourceSetId" && sets.len() < 2 {
+            each_key(rows, field, &mut |key| {
+                key.remove(field);
+            });
+            continue;
+        }
+        // A reader gives the default to every key without the field, so each must have one.
+        let (mut counts, mut absent): (Vec<(Value, usize)>, bool) = (Vec::new(), false);
+        each_key(rows, field, &mut |key| match key.get(field) {
+            Some(value) => match counts.iter_mut().find(|(seen, _)| seen == value) {
                 Some((_, count)) => *count += 1,
                 None => counts.push((value.clone(), 1)),
-            }
-            false
+            },
+            None => absent = true,
         });
-        let shared = match defaults.get(field).and_then(Value::as_str) {
-            Some(shared) => shared.to_owned(),
-            None => {
-                let most = counts.iter().map(|(_, count)| *count).max().unwrap_or(0);
-                match counts.iter().find(|(_, count)| *count == most) {
-                    Some((value, _)) if most > 1 || field == "sourceSetId" => value.clone(),
-                    _ => continue,
-                }
-            }
-        };
-        each_key(rows, field, &mut |value| *value == shared);
-        if field == "language" || counts.iter().any(|(value, _)| *value != shared) {
-            defaults.insert(field.to_owned(), json!(shared));
-        } else {
-            defaults.remove(field);
+        let most = counts.iter().map(|(_, count)| *count).max().unwrap_or(0);
+        if absent || most < 2 {
+            continue;
         }
+        let Some((shared, _)) = counts.into_iter().find(|(_, count)| *count == most) else {
+            continue;
+        };
+        each_key(rows, field, &mut |key| {
+            if key.get(field) == Some(&shared) {
+                key.remove(field);
+            }
+        });
+        defaults.insert(field.to_owned(), shared);
     }
     for (tags, at, fields) in SHARED {
         let objects = rows
@@ -630,16 +665,52 @@ fn share(rows: &mut [Value], defaults: &mut Map<String, Value>) {
             .filter(|row| tags.iter().any(|tag| row["type"] == *tag))
             .filter_map(|row| row.pointer_mut(at).and_then(Value::as_object_mut))
             .collect();
-        hoist_defaults(objects, fields, defaults);
+        hoist_defaults(objects, fields, &mut defaults);
     }
     hoist_defaults(
         rows.iter_mut().filter_map(Value::as_object_mut).collect(),
         &["type"],
-        defaults,
+        &mut defaults,
     );
+    defaults
 }
 
+/// The fields each row type shares, by the place in the row that has them.
 const SHARED: &[(&[&str], &str, &[&str])] = &[
+    (&["incoming_call"], "/row", INCOMING_DEFAULTS),
+    (&["outgoing_call"], "/row", OUTGOING_DEFAULTS),
+    (
+        &["declaration"],
+        "/row/value",
+        &["evidenceTier", "freshness"],
+    ),
+    (
+        &["declaration"],
+        "/row/value/declaration",
+        &["kind", "role"],
+    ),
+    // An edge's source or target is often the selected file on every row of its view.
+    (
+        &["reference_production"],
+        "/row/value",
+        &["evidenceTier", "freshness", "source", "target"],
+    ),
+    (
+        &["reference_test"],
+        "/row/value",
+        &["evidenceTier", "freshness", "source", "target"],
+    ),
+    (
+        &["observed_user"],
+        "/row/value",
+        &["evidenceTier", "freshness", "source", "target"],
+    ),
+    (
+        &["reference_unresolved"],
+        "/row/value",
+        &["freshness", "source"],
+    ),
+    (&["membership"], "/row", &["app", "layer", "freshness"]),
     (&["incoming_call"], "/row", &["bindingMatch"]),
     (&["declaration"], "/row", &["path"]),
     (&["metric"], "/row", &["path", "kind", "role"]),
@@ -657,39 +728,63 @@ const SHARED: &[(&[&str], &str, &[&str])] = &[
     ),
 ];
 
-/// Visit `field` of each document or identity key in the rows, and remove it where `remove`
-/// says so. A `nextCall`, a producer reference (whose documents are closed keys) and the rows
-/// that are about a language keep theirs.
-fn each_key(rows: &mut [Value], field: &str, remove: &mut impl FnMut(&String) -> bool) {
-    fn visit(value: &mut Value, field: &str, remove: &mut impl FnMut(&String) -> bool) {
+/// Every source set the rows name, a producer reference's documents included.
+fn source_sets(value: &Value, sets: &mut Vec<Value>) {
+    match value {
+        Value::Object(fields) => {
+            for (field, value) in fields {
+                match field.as_str() {
+                    "nextCall" => {}
+                    "sourceSetId" => {
+                        if !sets.contains(value) {
+                            sets.push(value.clone());
+                        }
+                    }
+                    _ => source_sets(value, sets),
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| source_sets(item, sets)),
+        _ => {}
+    }
+}
+
+/// Visit each key in the rows that a default `field` applies to: an object that names a
+/// document, module or package by its `path` or `package`, or a caller by its lookup key. A
+/// `nextCall`, a producer reference (whose documents are closed keys) and the rows that are
+/// about a language keep theirs, and a package's evidence is a manifest, without a language.
+fn each_key(rows: &mut [Value], field: &str, visit: &mut impl FnMut(&mut Map<String, Value>)) {
+    fn walk(value: &mut Value, skip: &str, visit: &mut impl FnMut(&mut Map<String, Value>)) {
         match value {
             Value::Object(fields) => {
-                if let Some(Value::String(value)) = fields.get(field)
-                    && remove(value)
+                if ["path", "package", "callerLookupKey"]
+                    .iter()
+                    .any(|name| fields.get(*name).is_some_and(Value::is_string))
                 {
-                    fields.remove(field);
+                    visit(fields);
                 }
                 for (name, value) in fields {
-                    if name != "nextCall" {
-                        visit(value, field, remove);
+                    if name != "nextCall" && name != skip {
+                        walk(value, skip, visit);
                     }
                 }
             }
-            Value::Array(items) => {
-                for item in items {
-                    visit(item, field, remove);
-                }
-            }
+            Value::Array(items) => items.iter_mut().for_each(|item| walk(item, skip, visit)),
             _ => {}
         }
     }
     for row in rows {
-        if !["references", "language", "workspace_status", "app"]
-            .iter()
-            .any(|tag| row["type"] == *tag)
-        {
-            visit(&mut row["row"], field, remove);
+        let tag = row["type"].as_str().unwrap_or_default();
+        if ["references", "language", "workspace_status", "app"].contains(&tag) {
+            continue;
         }
+        let package = ["reference_external_package", "rule_external_package"].contains(&tag);
+        let skip = if package && field == "language" {
+            "evidence"
+        } else {
+            ""
+        };
+        walk(&mut row["row"], skip, visit);
     }
 }
 
@@ -753,4 +848,163 @@ fn omit(value: &mut Value, fields: &[&str]) {
 
 fn items(value: &mut Value) -> impl Iterator<Item = &mut Value> {
     value.as_array_mut().into_iter().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    fn key(path: &str, set: &str, language: &str) -> Value {
+        json!({"path":path,"sourceSetId":set,"language":language})
+    }
+
+    /// The short section of `rows`, each `(type, row)`.
+    fn short(rows: &[(&str, Value)]) -> Value {
+        let rows: Vec<Value> = rows
+            .iter()
+            .map(|(tag, row)| json!({"type":tag,"row":row}))
+            .collect();
+        let mut section = json!({"rows":rows,"meta":{"labels":{"warnings":[],"partial":false}}});
+        super::section(&mut section);
+        section
+    }
+
+    fn edge(source: Value, target: Value) -> Value {
+        json!({"view":"in","value":{"source":source,"target":target,"sites":[],
+            "evidenceTier":"syntax","freshness":"fresh"}})
+    }
+
+    /// A page of two source sets names both, although every row shares its target.
+    #[test]
+    fn a_shared_target_of_another_source_set_keeps_both_named() {
+        let target = key("b/src/b.rs", "b", "rust");
+        let page = short(&[
+            (
+                "reference_production",
+                edge(key("a/1.rs", "a", "rust"), target.clone()),
+            ),
+            (
+                "reference_production",
+                edge(key("a/2.rs", "a", "rust"), target),
+            ),
+        ]);
+        let defaults = &page["meta"]["defaults"];
+        assert_eq!(defaults["sourceSetId"], "a", "{page}");
+        assert_eq!(defaults["language"], "rust");
+        assert_eq!(
+            defaults["target"],
+            json!({"path":"b/src/b.rs","sourceSetId":"b"})
+        );
+        assert_eq!(
+            page["rows"][1]["row"]["value"],
+            json!({"source":{"path":"a/2.rs"}})
+        );
+    }
+
+    /// A producer reference's own keys count as a source set of the page.
+    #[test]
+    fn a_producer_reference_of_another_source_set_counts() {
+        let call = |path: &str| {
+            let mut row = key(path, "a", "rust");
+            row["callerLookupKey"] = json!(format!("{path}::run"));
+            row["calleeText"] = json!("target");
+            row
+        };
+        let reference = json!({"document":key("b.rs", "b", "rust"),"use":"import"});
+        let page = short(&[
+            ("incoming_call", call("a.rs")),
+            ("incoming_call", call("c.rs")),
+            ("references", reference.clone()),
+        ]);
+        assert_eq!(page["meta"]["defaults"]["sourceSetId"], "a", "{page}");
+        assert_eq!(
+            page["rows"][0]["row"],
+            json!({"callerLookupKey":"a.rs::run"})
+        );
+        assert_eq!(page["rows"][2]["row"], reference);
+        let page = short(&[("incoming_call", call("a.rs")), ("references", reference)]);
+        // One key alone shares nothing.
+        assert!(
+            page["meta"]["defaults"].get("sourceSetId").is_none(),
+            "{page}"
+        );
+        assert_eq!(page["rows"][0]["row"]["sourceSetId"], "a");
+    }
+
+    /// Only a key takes a default, so only a key gives its value up; and a default needs a
+    /// value on every key.
+    #[test]
+    fn only_keys_share_their_language_and_source_set() {
+        let selector = json!({"npm_scope":"@scope","language":"typescript"});
+        let path = |path: &str| {
+            json!({"path":path,"language":"typescript",
+            "access":[{"rule":"one","select":[selector.clone()]}]})
+        };
+        let page = short(&[("governance", json!({"paths":[path("a.ts"), path("b.ts")]}))]);
+        assert_eq!(page["meta"]["defaults"]["language"], "typescript", "{page}");
+        let paths = &page["rows"][0]["row"]["paths"];
+        assert!(paths[0].get("language").is_none(), "{page}");
+        assert_eq!(paths[0]["access"][0]["select"][0], selector);
+
+        let page = short(&[
+            ("membership", key("a.rs", "a", "rust")),
+            ("membership", key("b.rs", "a", "rust")),
+            (
+                "handler",
+                json!({"path":"c.js","stableLookupKey":"c.js::h"}),
+            ),
+        ]);
+        assert!(
+            page["meta"]
+                .get("defaults")
+                .is_none_or(|defaults| { defaults.get("language").is_none() })
+        );
+        assert_eq!(page["rows"][0]["row"]["language"], "rust", "{page}");
+        // The manifest that declares a package has no language, and takes none.
+        let package = |name: &str| {
+            json!({"identity":{"package":name,"sourceSetId":"a","language":"rust"},
+            "evidence":[{"path":"Cargo.toml","sourceSetId":"a"}]})
+        };
+        let page = short(&[
+            ("rule_external_package", package("one")),
+            ("rule_external_package", package("two")),
+        ]);
+        assert_eq!(page["meta"]["defaults"]["language"], "rust", "{page}");
+        assert!(page["meta"]["defaults"].get("sourceSetId").is_none());
+        assert_eq!(
+            page["rows"][0]["row"]["evidence"],
+            json!([{"path":"Cargo.toml"}])
+        );
+    }
+
+    /// Unresolved rows share their source as they show it, without its internal ID.
+    #[test]
+    fn a_shared_source_has_no_internal_id() {
+        let unresolved = |spelling: &str| {
+            let mut source = key("web/app.js", "a", "javascript");
+            source["sid"] = json!("sid:v1:0");
+            json!({"value":{"source":source,"site":{"line":1,"spelling":spelling},
+                "freshness":"fresh"}})
+        };
+        let page = short(&[
+            ("reference_unresolved", unresolved("./a.js")),
+            ("reference_unresolved", unresolved("./b.js")),
+        ]);
+        assert_eq!(
+            page["meta"]["defaults"]["source"],
+            json!({"path":"web/app.js"}),
+            "{page}"
+        );
+    }
+
+    /// A lookup key is split at its first `::`, so a file with one in its path is written.
+    #[test]
+    fn a_path_that_a_key_does_not_give_stays() {
+        for (path, kept) in [("src/a.rs", false), ("src/a::b.rs", true)] {
+            let mut row = key(path, "a", "rust");
+            row["callerLookupKey"] = json!(format!("{path}::run"));
+            let page = short(&[("incoming_call", row)]);
+            assert_eq!(page["rows"][0]["row"].get("path").is_some(), kept, "{page}");
+        }
+    }
 }

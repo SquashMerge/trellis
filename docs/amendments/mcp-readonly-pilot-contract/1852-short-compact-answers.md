@@ -15,8 +15,10 @@ counts, totals, completeness status and omissions are those of the full answer.
 
 ## A missing field
 
-A field that a compact answer leaves out has nothing to report. `--full-output-schemas` says so
-at `meta.defaults`. Left out are:
+A field that a compact answer leaves out, and that `meta.defaults` doesn't have, has nothing to
+report. The description of `trellis_explore` says so, and the test
+`code-mode discovery of the default and explore catalogs stays small` in
+`tests/mcp-catalog-sdk.test.mjs` pins the sentence. Left out are:
 
 - null, and empty lists and objects;
 - `freshness:"fresh"`, `boundaryReason:"none"` and `disposition:"resolved"`;
@@ -48,24 +50,34 @@ envelope only.
 | `unprovenMentions` | callers: places in unmeasured source spell the name | documents |
 | `unreadSource` | callers: source that could hold a call wasn't read (`unread`, `include`) | documents |
 | `unmeasuredSource` | another list, the checker, metrics or a language: source was only partly measured | documents |
-| `macroText` | callers: the only gaps left are names in macro text (the `textual` status) | documents |
+| `macroText` | callers: the gaps left don't spell the name in code: other macro text, the name in a string, or a followed include. Never beside the two codes above | documents |
+| `unverifiedInclude` | callers: an `OUT_DIR` include wasn't verified, so the file it includes could hold a call. This is beyond the `textual` claim (#1795) | documents, whatever else they hold |
 | `observedOnly` | rules, endpoints and metrics report what the index holds, not a whole relation | none |
+| `unjudgedReferences` | rules: unresolved references that access rules didn't judge | references |
+| `unjudgedEndpointCalls` | rules: endpoint calls that access rules didn't judge, as their endpoint is unresolved | calls |
+| `unjudgedCalls` | rules: calls that access rules didn't judge, as their inheritance isn't proved | calls |
+| `unreadManifests` | rules: build manifests that couldn't be read, so they detect no app | manifests |
+| `unprovedManifests` | rules: Cargo manifests not read, or not proved to be a workspace package, whose declarations weren't judged | manifests |
+| `unreadRulesFiles` | rules: nested rules files not read, as the file above absorbs their workspace | files |
 | `staleEvidence` | a row, or a document the section read, rests on evidence that isn't current | none |
 | `staleTarget`, `bindingAmbiguous`, `syntaxOnly` | as before | none |
 | `coverageIncomplete` | partial for a reason no other code gives | none |
 
 - **Every partial section has a code**, or is truncated, which `truncated`,
   `truncationReason` and `page.nextOffset` say. `coverageIncomplete` is left out when
-  `unprovenMentions`, `unreadSource`, `unmeasuredSource` or `macroText` says it more exactly.
-- `observedOnly` comes with every rules, endpoints and metrics section, so it is no news by
-  itself. A more exact code always comes beside it.
+  `unprovenMentions`, `unreadSource`, `unmeasuredSource`, `macroText` or `unverifiedInclude`
+  says it more exactly.
+- `observedOnly` comes with every rules, endpoints and metrics section, and an endpoint's
+  `declaration`, so it is no news by itself. What the answer counts as not read or not judged has its own code beside it.
 - Counts of the same code add up across an envelope's sections. A document that several
   sections count is counted once for each.
 
 ## Written once
 
-`meta.defaults` (#1672) also takes these fields. A default needs two rows that share it, as
-before. A reader adds a default only to rows of the type it is listed for.
+`meta.defaults` (#1672) also takes these fields. A default needs two rows, or two
+keys, that share it, as before. The page's rows are shortened first, by the rules below. A
+reader first adds the fields of each row type, only to rows of the type they are listed for,
+and then `sourceSetId` and `language` to every key.
 
 | Row type | Fields |
 |---|---|
@@ -76,18 +88,21 @@ before. A reader adds a default only to rows of the type it is listed for.
 | `source_line` | `evidenceTier` |
 | `rule_instance`, `rule_test_only` | `rule`, `status`, `sourceLayer`, `destinationLayer`, `target` |
 
-- `sourceSetId` and `language` are shared by every document or identity key of the page's
-  rows, checker, governance and endpoint rows included. A key is an object with a `path` or
-  `package` that names a document, module or package. `references`, `language`, `app` and
-  `workspace_status` rows keep theirs.
-- `defaults.sourceSetId` is left out when the page's rows are all in one source set.
+- `sourceSetId` and `language` are shared by every key in the page's rows, checker, governance
+  and endpoint rows included. A key is an object with a `path`, a `package` or a
+  `callerLookupKey`, at any depth outside a `nextCall`. Any other object keeps its values.
+  `references`, `language`, `app` and `workspace_status` rows keep theirs too. The `evidence`
+  of an external package names a manifest, which has no language and takes none.
+- Either is a default only when every such key of the page has a value for it.
+- When all the page's rows are in one source set, no key and no default names it. The rows that
+  keep theirs count too.
 - A quiet value is never a default: a missing field says the same.
 
 ## Rows
 
 | Rows | Change from #1640, #1672, #1690 and #1744 |
 |---|---|
-| `incoming_call`, incoming `producerCalls` | `path` is left out when `callerLookupKey` starts with it. A lookup key starts with its file's path, as the description says. |
+| `incoming_call`, incoming `producerCalls` | `path` is left out when it is what `callerLookupKey` has before its first `::`. A lookup key starts with its file's path, as the description says. |
 | `producerCalls` | `inMacro` replaces the `expansion` that says the same: origin `source`, trigger `macroInvocation`. |
 | `references` | no `revisionId` or `provenanceId` |
 | `declaration` | no `declaration.syntaxId` beside a `stableLookupKey` |
@@ -118,7 +133,8 @@ before. A reader adds a default only to rows of the type it is listed for.
   `gapCandidates`, `boundElsewhereOmitted`, `pointsElsewhereOmitted` and `externalOmitted`.
   Its truncation is the section's. A first row's `list` marker (#1790) is unchanged.
 - **`gapCandidates`** keeps `path`, `line`, `cause` and `producerCall`, for at most eight
-  places. `gapCandidateCount` is the total when there are more. By owner ruling of 2026-12-24
+  places. `gapCandidateCount` is the number of documents with such a place, when there are more
+  than are listed. By owner ruling of 2026-12-24
   (recorded on #1852) these places stay, although lists of uncovered files move to full
   detail: each spells the name, and may be a call that still needs a look.
 - **`meta.root`** is `{path, lookupKey}`, and only for an endpoint's callees, whose root is the
@@ -130,6 +146,8 @@ before. A reader adds a default only to rows of the type it is listed for.
   `limits` holds the codes of both `completeness.limits` and `limitationCodes`.
 - **`meta.rules`**: `rulesFile` is its path. `check` keeps its counts, and
   `unassignedFileCount`, `partialFileCount` and `semanticDocumentStatus` when they aren't zero.
+  Its `apps` and `noApp`, the same counts for each app, are full-only. Of its `limitations`,
+  those with a count are the codes above, and the fixed texts are full-only.
   `governance` keeps `layerPolicy`, any denied packages and `verdicts`.
 - **`meta.endpoints.query`** is `{extracted}`. **`meta.source`** is `{path, totalLines}`.
   **`meta.metrics.partialFileCount`** is there when it isn't zero.
@@ -167,8 +185,8 @@ default mode, whose page targets and frames are unchanged.
 
 ## Catalog
 
-- The description of `trellis_explore` says that a lookup key starts with its file's path. Its
-  budgets are unchanged.
+- The description of `trellis_explore` says that a lookup key starts with its file's path, and
+  what a missing field means. Its budgets are unchanged.
 - In Explore's full output schema, the envelope no longer requires the fields that a compact
   answer can leave out. A declaration's callers and callees carry either `completeness`, or
   `referenceCoverage` and `referenceProvenance`. `ReferenceItem` doesn't require

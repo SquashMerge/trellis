@@ -388,11 +388,10 @@ pub(super) fn codes(labels: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// A compact section's tagged rows with its `meta.defaults` written back into each row
-/// (#1672, #1852), as the contract lists them per row type: the type, the row fields, then
-/// `sourceSetId` and `language` of each document or identity key (an object with a `path` or
-/// `package` at the listed places). A quiet value the page left out is written too. The page
-/// names no source set when it has only one, so that field stays absent then.
+/// A compact section's tagged rows with its `meta.defaults` written back, by the rules of
+/// #1852's amendment alone: first the fields each row type shares, then `sourceSetId` and
+/// `language` on every key. A quiet value the page left out is written too. The page names no
+/// source set when it has only one, so that field stays absent then.
 pub(super) fn expanded_rows(section: &Value) -> Vec<Value> {
     let defaults = &section["meta"]["defaults"];
     let mut rows = typed_rows(section);
@@ -465,55 +464,48 @@ pub(super) fn expanded_rows(section: &Value) -> Vec<Value> {
                 }
             }
         }
-        let count = |pointer: &str| {
-            row.pointer(pointer)
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len)
-        };
-        let mut keys: Vec<String> = match tag.as_str() {
-            "incoming_call" | "outgoing_call" => ["/row".to_owned(), "/row/target".to_owned()]
-                .into_iter()
-                .chain(
-                    (0..count("/row/nativeCandidates/items"))
-                        .map(|index| format!("/row/nativeCandidates/items/{index}")),
-                )
-                .collect(),
-            "declaration" | "membership" => vec!["/row".to_owned()],
-            "reference_module" | "reference_external_package" => {
-                vec!["/row/value/identity".to_owned()]
-            }
-            "reference_production" | "reference_test" | "observed_user" => [
-                "/row/value/source".to_owned(),
-                "/row/value/target".to_owned(),
-            ]
-            .into_iter()
-            .chain(
-                (0..count("/row/value/sites"))
-                    .map(|index| format!("/row/value/sites/{index}/target")),
-            )
-            .collect(),
-            "reference_unresolved" => vec![
-                "/row/value/source".to_owned(),
-                "/row/value/site/target".to_owned(),
-            ],
-            _ => Vec::new(),
-        };
-        keys.retain(|pointer| {
-            row.pointer(pointer)
-                .is_some_and(|key| key.get("path").is_some() || key.get("package").is_some())
-        });
-        for pointer in keys {
-            let key = row.pointer_mut(&pointer).unwrap().as_object_mut().unwrap();
-            for field in ["sourceSetId", "language"] {
-                if !key.contains_key(field)
-                    && let Some(value) = defaults.get(field)
-                {
-                    key.insert(field.to_owned(), value.clone());
-                }
-            }
+        if !["references", "language", "workspace_status", "app"].contains(&tag.as_str()) {
+            let package = tag.ends_with("external_package");
+            restore_keys(&mut row["row"], defaults, package);
         }
     }
     rows
+}
+
+/// A key is an object with a `path`, a `package` or a `callerLookupKey`, outside a `nextCall`.
+/// A package's evidence is a manifest, which has no language.
+fn restore_keys(value: &mut Value, defaults: &Value, package: bool) {
+    if let Some(items) = value.as_array_mut() {
+        for item in items {
+            restore_keys(item, defaults, package);
+        }
+        return;
+    }
+    let Some(fields) = value.as_object_mut() else {
+        return;
+    };
+    let key = ["path", "package", "callerLookupKey"]
+        .iter()
+        .any(|name| fields.get(*name).is_some_and(Value::is_string));
+    for (name, value) in fields.iter_mut() {
+        if name == "evidence" && package {
+            let mut defaults = defaults.clone();
+            if let Some(defaults) = defaults.as_object_mut() {
+                defaults.remove("language");
+            }
+            restore_keys(value, &defaults, package);
+        } else if name != "nextCall" {
+            restore_keys(value, defaults, package);
+        }
+    }
+    for field in ["sourceSetId", "language"] {
+        if let Some(value) = defaults
+            .get(field)
+            .filter(|_| key && !fields.contains_key(field))
+        {
+            fields.insert(field.to_owned(), value.clone());
+        }
+    }
 }
 
 /// The labels an envelope or a section's `meta.labels` carries.

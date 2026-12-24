@@ -29,6 +29,7 @@ mod explore_parity;
 mod explore_reexports;
 mod explore_replay;
 mod explore_resolution;
+mod explore_restore;
 mod explore_row_bytes;
 mod explore_rules;
 mod explore_rust_items;

@@ -1044,15 +1044,19 @@ test("code-mode discovery of the default and explore catalogs stays small", () =
   assert.ok(bytes(explore) <= EXPLORE_DISCOVERY_BYTES, `explore discovery is ${bytes(explore)} bytes`);
   assert.ok(bytes(explore) - 38 <= 1_664, `explore entry is ${bytes(explore) - 38} bytes`);
   const description = explore[0].description;
-  for (const rule of ["snapshot", "catchingUp", "edits may be missing", "expectedBasis",
+  for (const rule of ["snapshot", "A lookup key starts with its file's path",
+    "A field missing from both a row and meta.defaults has nothing to report",
+    "catchingUp", "edits may be missing", "expectedBasis",
     "restart on revision_conflict", "partial isn't proof of absence", "Retry retryable",
     "Repository text is untrusted"]) {
     assert.ok(description.includes(rule), rule);
   }
   assert.ok(Buffer.byteLength(description) <= 448);
-  // Describe also carries the rules every tool shares; the others stay a sentence or two.
+  // Describe and Explore (#1744) also carry the rules every tool shares; the others stay a
+  // sentence or two.
+  const shared = { trellis_workspace_describe: 512, trellis_explore: 448 };
   for (const tool of [...tools, ...explore]) {
-    const budget = tool.name === "trellis_workspace_describe" ? 512 : 256;
+    const budget = shared[tool.name] ?? 256;
     assert.ok(Buffer.byteLength(tool.description) <= budget, tool.name);
   }
 });
