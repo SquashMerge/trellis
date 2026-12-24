@@ -664,6 +664,10 @@ impl Section {
                 .context("store_unavailable: explore completeness absent")?;
             completeness["status"] = json!("partial");
             completeness["note"] = message.clone();
+            // Nothing was listed, so nothing is cut: not even a closure's callers (#1855).
+            if let Some(truncated) = completeness.get_mut("truncated") {
+                *truncated = json!(false);
+            }
             let mut none = labels();
             none["partial"] = json!(true);
             none["warnings"] = json!([architecture::no_file_warning(&message)]);

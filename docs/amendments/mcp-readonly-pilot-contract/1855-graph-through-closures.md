@@ -26,7 +26,8 @@ callers call the closure by that name. Only the name's type and one `=` may be b
 closure, and nothing after it: in `const load = flag ? () => a() : () => b()`, neither closure
 is the whole value. A known limit: a closure in parentheses, behind a cast or after a comment isn't
 found to be the whole value either, so its name gets the `closure` row below. No other declaration
-qualifies. A Rust `static` or a Java field does not.
+qualifies. A Rust `static` or a Java field does not, nor does a variable in a class's `static`
+block, or either name in Python's `a = b = lambda: …`.
 
 Call and control ownership (#801) and `Call.ownerSyntaxId` are unchanged.
 
@@ -123,7 +124,8 @@ note counts them, so the answer is never `complete`.
 - `trellis_incoming_calls` and Explore's `callers` still list the call sites, whose owner may
   be a closure. Asked for a closure itself, they are never `complete`: no call names it, so
   `completeness.truncated` is true, and the note says to ask for the callers of the function
-  that contains it.
+  that contains it. In Explore, when the filters select no file, `completeness.truncated` is
+  false and the note says that instead (#1856).
 - The callee `limits` gain `functionValues`, first: a named nested function that is passed as a
   value and never called by name is not found, as with any function value.
 
