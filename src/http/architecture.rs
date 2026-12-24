@@ -53,6 +53,40 @@ struct CoreKey {
     rules_hash: Option<String>,
 }
 
+/// The head and its rules as one read saw them: what the owner's published core must answer.
+struct Live {
+    key: CoreKey,
+    /// Some rules file does not load, so `key` names the fallback rules (`owner_rules_at`).
+    unreadable: bool,
+    /// The import specifier mappings of those rules (#1131).
+    specifiers: Vec<crate::architecture_inputs::SpecifierMapping>,
+}
+impl Live {
+    /// `rules` is what `owner_rules_at` read for the head.
+    fn new(pin: IndexPin, (config, unreadable): &(Option<crate::rules::Config>, bool)) -> Self {
+        let config = config.as_ref();
+        Self {
+            key: CoreKey {
+                pin,
+                rules_hash: config.map(|config| config.content_hash.clone()),
+            },
+            unreadable: *unreadable,
+            specifiers: config.map_or_else(Vec::new, |config| config.specifiers().to_vec()),
+        }
+    }
+
+    /// A rules file that does not load answers its own reads, and metrics do not depend on
+    /// it, so a core of this revision is enough, unless that core resolved references through
+    /// specifier mappings (#1131): a file that does not load maps nothing, so the owner then
+    /// builds the core of no file.
+    fn answered_by(&self, published: &Published) -> bool {
+        published.key == self.key
+            || (self.unreadable
+                && published.key.pin == self.key.pin
+                && published.specifiers == self.specifiers)
+    }
+}
+
 struct Published {
     key: CoreKey,
     outcome: Result<Arc<ArchitectureCore>, CoreFailure>,
@@ -98,9 +132,6 @@ struct OwnerState {
     thread_started: bool,
     /// The owner thread is in a turn: it may take a lease and build.
     stepping: bool,
-    /// The head and rules file the last worker step saw, so an unchanged step does not wake
-    /// the owner to read them under a lease.
-    stepped: Option<(IndexPin, Option<String>)>,
     running: Option<Running>,
     /// Newest first: the head's core and the one before it, or one a page asked for.
     published: Vec<Published>,
@@ -124,8 +155,9 @@ struct OwnerState {
     /// Counts catch-up units that ended, so a turn that sampled the queue before a unit ended
     /// does not skip on that sample.
     catchup_settles: u64,
-    /// A hash returning after a different live hash starts a new eligibility episode.
-    live_rules: Option<(uuid::Uuid, Option<String>)>,
+    /// The head and rules last read, by a worker step or by the owner. A hash returning after
+    /// a different live hash starts a new eligibility episode.
+    live: Option<Live>,
     eligible: Vec<CoreKey>,
     /// #1376 part 2: the one proposal slot.
     proposal: proposal::Slot,
@@ -134,9 +166,10 @@ struct OwnerState {
 const PUBLISHED_CORES: usize = 2;
 
 impl OwnerState {
-    fn observe_rules(&mut self, key: &CoreKey) {
-        let live = (key.pin.index_generation, key.rules_hash.clone());
-        if self.live_rules.as_ref() != Some(&live) {
+    /// Record the head and rules just read.
+    fn observe(&mut self, live: Live) {
+        let episode = |live: &Live| (live.key.pin.index_generation, live.key.rules_hash.clone());
+        if self.live.as_ref().map(episode) != Some(episode(&live)) {
             self.eligible.clear();
             if let Some(cancelled) = self
                 .running
@@ -145,8 +178,28 @@ impl OwnerState {
             {
                 cancelled.store(true, Ordering::Release);
             }
-            self.live_rules = Some(live);
         }
+        self.live = Some(live);
+    }
+
+    /// Whether the head and rules last read have no published core, or kept failure, to answer
+    /// them (#1865). It asks what is published, not what changed, so a build that something
+    /// else replaced, skipped or gave up stays owed until it is made. A head deferred to its
+    /// semantic catch-up is not owed: the end of the catch-up's unit wakes the owner.
+    fn owed(&self) -> bool {
+        self.live.as_ref().is_some_and(|live| {
+            self.deferred != Some(live.key.pin)
+                && !self.published.iter().any(|p| live.answered_by(p))
+        })
+    }
+
+    /// Whether the running build is the one the head and rules last read need.
+    fn building_live(&self) -> bool {
+        self.running.as_ref().is_some_and(|run| {
+            self.live.as_ref().is_some_and(|live| {
+                run.pin == live.key.pin && run.rules_hash == live.key.rules_hash
+            })
+        })
     }
 
     /// The final admission and publication share the owner lock with observations.
@@ -559,18 +612,26 @@ impl BuildRecord {
 
     fn fault(&self, _point: &'static str) -> anyhow::Result<()> {
         #[cfg(feature = "test-support")]
-        {
-            let mut fault = self.fault.lock().unwrap();
-            if fault.as_ref().is_some_and(|(point, _)| *point == _point) {
-                let (_, message) = fault.take().unwrap();
-                if message.starts_with("storage_busy:") {
-                    return Err(crate::store::topology::StorageBusy.into());
-                }
-                anyhow::bail!("{message}");
-            }
-        }
+        injected_fault(&self.fault, _point)?;
         Ok(())
     }
+}
+
+/// Fail with the fault a test set for `at`, once.
+#[cfg(feature = "test-support")]
+fn injected_fault(
+    fault: &Mutex<Option<(&'static str, String)>>,
+    at: &'static str,
+) -> anyhow::Result<()> {
+    let mut fault = fault.lock().unwrap();
+    if fault.as_ref().is_some_and(|(point, _)| *point == at) {
+        let (_, message) = fault.take().unwrap();
+        if message.starts_with("storage_busy:") {
+            return Err(crate::store::topology::StorageBusy.into());
+        }
+        anyhow::bail!("{message}");
+    }
+    Ok(())
 }
 
 fn contention(error: &anyhow::Error) -> bool {
@@ -604,11 +665,15 @@ impl DaemonState {
         self.start_architecture_owner(state);
     }
 
-    /// After a worker step: hint the owner only when the published head or the rules file
-    /// differs from what the last step saw. Building every new head (#798) then adds no read,
-    /// and no lease a retirement would wait for, to a step that changed nothing.
+    /// After a worker step: hint the owner when the published head and its rules have no core
+    /// to answer them (`OwnerState::owed`), unless that build is running. A step with nothing
+    /// owed then adds no turn, and no lease a retirement would wait for (#798). An owed build
+    /// that keeps failing gets one more bounded round of retries from each step.
     /// A runtime that is retiring, closing or closed, or has no readable head, has nothing to
     /// build, and this reads nothing from it.
+    /// When contention stops that comparison, the owner is hinted anyway: its turn makes the
+    /// same one, and retries contention on its own bound. The wake that led here is spent, so
+    /// a rules file change would otherwise wait for the next timed step (#1865).
     pub(crate) fn architecture_hint_after_step(self: &Arc<Self>) {
         use super::RuntimePhase;
         if matches!(
@@ -617,37 +682,29 @@ impl DaemonState {
         ) {
             return;
         }
-        let Ok(head) = self.store.index_baseline() else {
-            return;
+        let read = || {
+            #[cfg(feature = "test-support")]
+            injected_fault(&self.architecture.0.fault, "step_read")?;
+            let response = self.store.evidence_response_daemon_local()?;
+            let live = Live::new(response.selected_pin(None)?, &response.owner_rules_at(None));
+            response.finish(live)
         };
-        let Ok((loaded, unreadable)) =
-            self.store
-                .evidence_response_daemon_local()
-                .and_then(|response| {
-                    let rules = response.owner_rules_at(None);
-                    response.finish(rules)
-                })
-        else {
-            return;
+        let live = match read() {
+            Ok(live) => live,
+            Err(error) => {
+                if crate::store::cli_read_retryable_contention(&error) {
+                    self.architecture_hint();
+                }
+                return;
+            }
         };
-        let observed_rules = loaded.as_ref().map(|config| config.content_hash.clone());
-        let rules = if unreadable {
-            Some("unreadable".into())
-        } else {
-            observed_rules.clone()
-        };
-        let seen = Some((head, rules));
         // The head is recorded and its turn submitted under one lock, so the settled wait
-        // never sees the head stepped with no turn due.
+        // never sees the head recorded with no turn due.
         let mut state = self.architecture.0.state.lock().unwrap();
-        state.observe_rules(&CoreKey {
-            pin: head,
-            rules_hash: observed_rules,
-        });
-        if state.stepped == seen {
+        state.observe(live);
+        if !state.owed() || state.building_live() {
             return;
         }
-        state.stepped = seen;
         self.hint_locked(&mut state);
         drop(state);
         self.architecture.0.changed.notify_all();
@@ -1095,13 +1152,11 @@ impl DaemonState {
         };
         // With this turn's read admitted: a test commits a write against it here.
         owner.hook("architecture_step_admitted");
-        // A rules file that does not load answers its own reads, and metrics do not depend on
-        // it, so a core of this revision is enough, unless that core resolved references through
-        // specifier mappings (#1131): a file that does not load maps nothing, so the owner then
-        // builds the core of no file.
         // #1569: lenient per file, so a nested file that does not load leaves the root file's
         // mappings to the references.
-        let (config, unreadable) = response.owner_rules_at(None);
+        let rules = response.owner_rules_at(None);
+        let live = Live::new(head, &rules);
+        let config = rules.0;
         // #1569: an older revision is built under its own bundle, its nested apps its own. The
         // request is sampled, its bundle read without the lock, and only that exact request is
         // decided below: one queued meanwhile is its successor, left for the next turn.
@@ -1116,13 +1171,8 @@ impl DaemonState {
             .as_ref()
             .map(|older| response.owner_rules_at(Some(older.pin)).0);
         owner.hook("architecture_older_sampled");
-        let specifiers = config
-            .as_ref()
-            .map_or_else(Vec::new, |config| config.specifiers().to_vec());
-        let head_key = CoreKey {
-            pin: head,
-            rules_hash: config.as_ref().map(|config| config.content_hash.clone()),
-        };
+        let specifiers = live.specifiers.clone();
+        let head_key = live.key.clone();
         // #1313 T10b: whether a semantic catch-up of this same head is queued, from this
         // turn's own admitted snapshot: no second snapshot opens while it is held. Its
         // publication is the next head, so an eager build of this one would be superseded.
@@ -1130,10 +1180,8 @@ impl DaemonState {
         let (key, bases, base_cancelled, defer) = {
             let mut state = owner.state.lock().unwrap();
             state.head = Some(head);
-            state.observe_rules(&head_key);
-            let head_done = state.published.iter().any(|p| {
-                p.key == head_key || (unreadable && p.key.pin == head && p.specifiers == specifiers)
-            });
+            let head_done = state.published.iter().any(|p| live.answered_by(p));
+            state.observe(live);
             // The rules decide what an older revision shows, so that request is for this
             // file's bundle at that revision. The head's own pin and a published key need no
             // build; the sampled request is kept only for the bundle read for it; a request
@@ -1558,18 +1606,15 @@ impl DaemonState {
             .evidence_response_daemon_local()
             .and_then(|response| {
                 let selected = response.selected_pin(None)?;
-                let hash = |pin| {
-                    response
-                        .owner_rules_at(pin)
-                        .0
-                        .map(|config| config.content_hash)
-                };
-                let current = hash(None);
+                let current = Live::new(selected, &response.owner_rules_at(None));
                 // #1569: an older revision's bundle decides its nested apps from it.
                 let built = if key.pin == selected {
-                    current.clone()
+                    current.key.rules_hash.clone()
                 } else {
-                    hash(Some(key.pin))
+                    response
+                        .owner_rules_at(Some(key.pin))
+                        .0
+                        .map(|config| config.content_hash)
                 };
                 Ok((selected, current, built))
             });
@@ -1583,15 +1628,7 @@ impl DaemonState {
         })?;
         // An observation ends the episode even when this operation cannot publish.
         // In particular, a later return to A must not resurrect its pre-B base.
-        self.architecture
-            .0
-            .state
-            .lock()
-            .unwrap()
-            .observe_rules(&CoreKey {
-                pin: selected,
-                rules_hash: current.clone(),
-            });
+        self.architecture.0.state.lock().unwrap().observe(current);
         anyhow::ensure!(
             head == Some(selected),
             "cancelled: architecture head superseded"
@@ -1767,19 +1804,8 @@ impl DaemonState {
                 .and_then(|fresh| Ok((fresh.selected_pin(None)?, fresh)))
                 .is_ok_and(|(head, fresh)| {
                     if head.index_generation != pin.index_generation {
-                        let rules = fresh
-                            .owner_rules_at(None)
-                            .0
-                            .map(|config| config.content_hash);
-                        self.architecture
-                            .0
-                            .state
-                            .lock()
-                            .unwrap()
-                            .observe_rules(&CoreKey {
-                                pin: head,
-                                rules_hash: rules,
-                            });
+                        let live = Live::new(head, &fresh.owner_rules_at(None));
+                        self.architecture.0.state.lock().unwrap().observe(live);
                     }
                     head != pin
                 })
@@ -1871,15 +1897,17 @@ impl DaemonState {
     }
 
     /// Whether the owner still owes work for the published head `pin`, for the tests' settled
-    /// wait: a turn is running or due, or no worker step has submitted `pin` yet. A head that
-    /// semantic catch-up or maintenance published is submitted by the worker's next step, so
-    /// until then the owner owes its build (#798).
+    /// wait: a turn is running or due, `pin` was not read yet, or its core is owed
+    /// (`OwnerState::owed`). A head that semantic catch-up or maintenance published is read by
+    /// the worker's next step, so until then the owner owes its build (#798).
     pub(crate) fn architecture_owes(&self, pin: IndexPin) -> bool {
-        let state = self.architecture.0.state.lock().unwrap();
+        let owner = &self.architecture.0;
+        let state = owner.state.lock().unwrap();
         state.hinted
             || state.stepping
             || state.retry_at.is_some()
-            || state.stepped.as_ref().is_none_or(|(head, _)| *head != pin)
+            || state.live.as_ref().is_none_or(|live| live.key.pin != pin)
+            || (owner.wanted(&state) && state.owed())
     }
 
     /// Wait until the owner has no turn running or due.
@@ -2259,6 +2287,279 @@ mod tests {
         assert_eq!(state.architecture_builds_for_tests(), 1);
     }
 
+    /// #1865: rules files changed under one head, with the worker and the owner's turns driven
+    /// by hand.
+    struct RulesEdits {
+        _tmp: tempfile::TempDir,
+        state: Arc<DaemonState>,
+        root: std::path::PathBuf,
+    }
+    impl RulesEdits {
+        /// A settled first head, without a rules file. `nested` is an app of its own.
+        fn new() -> Self {
+            let (tmp, store, state, _roots, identity) =
+                crate::http::exceptional_recovery_tests::fixture();
+            let root = identity.root.clone();
+            for (path, text) in [
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"top\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                ),
+                ("src/lib.rs", "pub fn top() {}\n"),
+                (
+                    "nested/Cargo.toml",
+                    "[package]\nname = \"nested\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+                ),
+                ("nested/src/lib.rs", "pub fn nested() {}\n"),
+            ] {
+                let path = root.join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+            store
+                .enqueue_request(&crate::indexer::IndexOptions::new(root.clone()), None)
+                .unwrap();
+            state.worker_step().unwrap();
+            state.await_architecture_idle_for_tests();
+            let edits = Self {
+                _tmp: tmp,
+                state,
+                root,
+            };
+            edits.answered(edits.builds());
+            edits
+        }
+
+        fn builds(&self) -> usize {
+            self.state.architecture_builds_for_tests()
+        }
+
+        /// Write the rules file of `app` with one layer or, for `None`, one that does not load.
+        fn write(&self, app: &str, layer: Option<&str>) {
+            let path = self.root.join(app).join(crate::rules::RULES_PATH);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let text = match layer {
+                Some(layer) => {
+                    format!("version=1\n[layers.{layer}]\norder=1\npaths=['src/**']\n")
+                }
+                None => "version=1\n[layers.\n".to_owned(),
+            };
+            std::fs::write(path, text).unwrap();
+        }
+
+        fn remove(&self, app: &str) {
+            std::fs::remove_file(self.root.join(app).join(crate::rules::RULES_PATH)).unwrap();
+        }
+
+        fn step(&self) {
+            self.state.worker_step().unwrap();
+        }
+
+        /// An owner turn that no step's comparison led to.
+        fn turn(&self) {
+            self.state.architecture_hint();
+            self.state.await_architecture_idle_for_tests();
+        }
+
+        /// The published core is of exactly the rules on disk, after `builds` builds in all.
+        fn answered(&self, builds: usize) {
+            self.state.await_architecture_idle_for_tests();
+            assert_eq!(self.builds(), builds);
+            let rules = self
+                .state
+                .store
+                .evidence_response_daemon_local()
+                .unwrap()
+                .owner_rules_at(None);
+            assert!(!rules.1, "the rules files load");
+            let hash = rules.0.map(|config| config.content_hash);
+            let pin = head(&self.state);
+            self.state
+                .architecture_published(pin, CoreRules::Exactly(hash.as_deref()), &mut || Ok(()))
+                .expect("a core of the current rules");
+            assert!(!self.state.architecture_owes(pin));
+        }
+
+        /// Fail the next build with `error`, its retries already used up.
+        fn fail_next_build(&self, error: &str) {
+            let state = Arc::downgrade(&self.state);
+            self.state
+                .set_architecture_hook_for_tests(Arc::new(move |at| {
+                    if at == "architecture_build_started"
+                        && let Some(state) = state.upgrade()
+                    {
+                        state.architecture.0.state.lock().unwrap().retries = CONTENTION_RETRIES;
+                    }
+                }));
+            self.state
+                .set_architecture_fault_for_tests("prepare", error.into());
+        }
+
+        fn stop_failing(&self) {
+            self.state.set_architecture_hook_for_tests(Arc::new(|_| {}));
+        }
+    }
+
+    /// Rules A are built; the file changes to B, `turn` gives the owner a turn that builds B
+    /// without a step comparing it, and the file goes back to A. The next step must have A
+    /// built again: B's core replaced it.
+    fn rules_return_after(turn: impl Fn(&RulesEdits)) {
+        let edits = RulesEdits::new();
+        let builds = edits.builds();
+        edits.write("", Some("before"));
+        edits.step();
+        edits.answered(builds + 1);
+        edits.write("", Some("after"));
+        turn(&edits);
+        edits.answered(builds + 2);
+        edits.write("", Some("before"));
+        edits.step();
+        edits.answered(builds + 3);
+        // With nothing changed since, a step gives no turn.
+        edits.step();
+        edits.answered(builds + 3);
+    }
+
+    /// #1865: a rules file wake is spent by its step, so contention in the step's comparison
+    /// still leaves the owner a turn, which finds the changed rules.
+    #[test]
+    fn contention_after_a_step_does_not_lose_a_rules_change() {
+        rules_return_after(|edits| {
+            let fault = &edits.state.architecture.0.fault;
+            *fault.lock().unwrap() = Some(("step_read", "storage_busy: test".into()));
+            edits.step();
+            assert!(fault.lock().unwrap().is_none(), "the comparison failed");
+        });
+    }
+
+    /// #1865: an owner turn that was already due can read changed rules before any step does.
+    #[test]
+    fn an_owner_turn_before_the_step_does_not_lose_the_rules_return() {
+        rules_return_after(|edits| edits.turn());
+    }
+
+    /// #1865: the owner keeps the core of a file that then breaks. Once the broken file is
+    /// deleted, that core no longer answers, although no step ever saw the file.
+    #[test]
+    fn a_rules_file_deleted_after_it_broke_gets_its_build() {
+        for app in ["", "nested"] {
+            let edits = RulesEdits::new();
+            let builds = edits.builds();
+            edits.write(app, Some("valid"));
+            edits.turn();
+            edits.answered(builds + 1);
+            edits.write(app, None);
+            edits.turn();
+            assert_eq!(edits.builds(), builds + 1, "a broken file keeps the core");
+            edits.remove(app);
+            edits.step();
+            edits.answered(builds + 2);
+        }
+    }
+
+    /// A rules file that does not load needs no build while a core of the head is published,
+    /// however many steps read it.
+    #[test]
+    fn a_broken_rules_file_settles_without_a_build() {
+        for app in ["", "nested"] {
+            let edits = RulesEdits::new();
+            edits.write(app, Some("valid"));
+            edits.step();
+            edits.state.await_architecture_idle_for_tests();
+            let builds = edits.builds();
+            edits.write(app, None);
+            for _ in 0..3 {
+                edits.step();
+                edits.state.await_architecture_idle_for_tests();
+                assert!(!edits.state.architecture_owes(head(&edits.state)));
+            }
+            assert_eq!(edits.builds(), builds);
+        }
+    }
+
+    /// #1876: a retirement requested between a step's hint and the owner's turn ends that turn
+    /// without a build. Once a read cancels the retirement, the next step has it built.
+    #[test]
+    fn a_cancelled_retirement_leaves_its_build_owed() {
+        let edits = RulesEdits::new();
+        let builds = edits.builds();
+        let (reached, release) = hold_at(&edits.state, "architecture_step_started", 0);
+        edits.write("", Some("new"));
+        edits.step();
+        reached.recv_timeout(crate::testing::HANG_BACKSTOP).unwrap();
+        assert!(matches!(
+            edits.state.request_retire(|_| true),
+            RetireOutcome::Requested
+        ));
+        drop(release);
+        edits.state.await_architecture_idle_for_tests();
+        assert_eq!(edits.builds(), builds, "a retiring runtime builds nothing");
+        drop(edits.state.admission_lease().unwrap());
+        edits.step();
+        edits.answered(builds + 1);
+    }
+
+    /// #1876: a build that contention stopped through all its retries stays owed. It never
+    /// keeps the runtime from retiring, and the next step has it built.
+    #[test]
+    fn a_build_that_ran_out_of_retries_stays_owed_and_lets_the_runtime_retire() {
+        let edits = RulesEdits::new();
+        let builds = edits.builds();
+        edits.fail_next_build("storage_busy: test");
+        edits.write("", Some("new"));
+        edits.step();
+        edits.state.await_architecture_idle_for_tests();
+        edits.stop_failing();
+        assert_eq!(edits.builds(), builds + 1);
+        assert!(edits.state.architecture_owes(head(&edits.state)));
+        assert_eq!(edits.state.leases(), 0);
+        assert!(matches!(
+            edits.state.request_retire(|_| true),
+            RetireOutcome::Requested
+        ));
+        edits.state.architecture_hint_after_step();
+        edits.state.await_architecture_idle_for_tests();
+        assert_eq!(edits.builds(), builds + 1, "no turn while retiring");
+        drop(edits.state.admission_lease().unwrap());
+        edits.step();
+        edits.answered(builds + 2);
+    }
+
+    /// A build that failed otherwise is published as that failure, which answers: no step
+    /// repeats it.
+    #[test]
+    fn a_published_failure_is_not_built_again_by_a_step() {
+        let edits = RulesEdits::new();
+        let builds = edits.builds();
+        edits.fail_next_build("an ordinary fault");
+        edits.write("", Some("new"));
+        for _ in 0..3 {
+            edits.step();
+            edits.state.await_architecture_idle_for_tests();
+            assert_eq!(edits.builds(), builds + 1);
+            assert!(!edits.state.architecture_owes(head(&edits.state)));
+        }
+    }
+
+    /// #1865: when contention stops the comparison at a new head, the owner's own turn reads
+    /// that head, so nothing stays owed once it is built.
+    #[test]
+    fn a_new_head_behind_a_contended_comparison_settles_without_another_step() {
+        let edits = RulesEdits::new();
+        let (before, builds) = (head(&edits.state), edits.builds());
+        std::fs::write(edits.root.join("src/lib.rs"), "pub fn moved() {}\n").unwrap();
+        edits
+            .state
+            .store
+            .enqueue_request(&crate::indexer::IndexOptions::new(edits.root.clone()), None)
+            .unwrap();
+        *edits.state.architecture.0.fault.lock().unwrap() =
+            Some(("step_read", "storage_busy: test".into()));
+        edits.step();
+        assert_ne!(head(&edits.state), before);
+        edits.answered(builds + 1);
+    }
+
     /// What the owner has published, the paths it recorded and the comparisons it made.
     fn published_state(state: &DaemonState) -> (usize, usize, usize) {
         let owner = &state.architecture.0;
@@ -2316,8 +2617,19 @@ mod tests {
             assert_eq!(head(&state), pin);
             let live = crate::rules::load(root).unwrap().unwrap().content_hash;
             assert_eq!(
-                state.architecture.0.state.lock().unwrap().live_rules,
-                Some((pin.index_generation, Some(live)))
+                state
+                    .architecture
+                    .0
+                    .state
+                    .lock()
+                    .unwrap()
+                    .live
+                    .as_ref()
+                    .map(|live| live.key.clone()),
+                Some(CoreKey {
+                    pin,
+                    rules_hash: Some(live)
+                })
             );
         }
         drop(release);
@@ -2666,6 +2978,14 @@ mod owner_state_tests {
             .collect()
     }
 
+    fn live(key: &CoreKey) -> Live {
+        Live {
+            key: key.clone(),
+            unreadable: false,
+            specifiers: Vec::new(),
+        }
+    }
+
     #[test]
     fn borrowed_base_transition_after_a_check_is_rejected_at_final_admission() {
         let original = CoreKey {
@@ -2678,7 +2998,7 @@ mod owner_state_tests {
         other_generation.pin.index_generation = uuid::Uuid::from_u128(1);
         for changed in [other_rules, other_generation] {
             let mut state = OwnerState::default();
-            state.observe_rules(&original);
+            state.observe(live(&original));
             let base_cancelled = Arc::new(AtomicBool::new(false));
             state.running = Some(Running {
                 pin: original.pin,
@@ -2689,13 +3009,13 @@ mod owner_state_tests {
             });
             let mut same_episode = original.clone();
             same_episode.pin.index_revision += 1;
-            state.observe_rules(&same_episode);
+            state.observe(live(&same_episode));
             check_base_episode(Some(&base_cancelled)).unwrap();
 
             // The last sampled compute check passed. Both transitions now take
             // place before the lock-owned final admission, without another check.
-            state.observe_rules(&changed);
-            state.observe_rules(&original);
+            state.observe(live(&changed));
+            state.observe(live(&original));
             let error = state.finish_running().unwrap_err();
             assert_eq!(
                 error.to_string(),
@@ -2713,7 +3033,7 @@ mod owner_state_tests {
                 base_cancelled: Some(next.clone()),
                 specifiers: Vec::new(),
             });
-            state.observe_rules(&original);
+            state.observe(live(&original));
             state.finish_running().unwrap();
             assert!(!next.load(Ordering::Acquire));
         }

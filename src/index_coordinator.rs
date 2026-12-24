@@ -670,7 +670,8 @@ impl WatcherWork {
         outcome
     }
 
-    /// Wake `waker` after every accepted signal, on this and every later watcher.
+    /// Wake `waker` after every accepted signal and every rules file change (#1865), on this
+    /// and every later watcher.
     pub fn set_waker(&mut self, waker: crate::watch::Waker) {
         self.watch.set_waker(waker.clone());
         self.waker = Some(waker);

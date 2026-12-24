@@ -1114,6 +1114,87 @@ fn ingress_filters_only_certain_excluded_noise_before_debounce() {
     assert!(watch.drain().full);
 }
 
+/// #1865: a change to a rules file wakes the worker, which compares the checkout's rules after
+/// each step, and asks for no capture. Nothing else under `.trellis/` does either.
+#[test]
+fn a_rules_file_change_only_wakes_the_worker() {
+    use notify::{
+        Event, EventKind,
+        event::{AccessKind, CreateKind, DataChange, ModifyKind, RemoveKind, RenameMode},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use trellis::watch::WatchSignals;
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    for dir in ["apps/web", "node_modules/pkg/.trellis", ".trellis/cache"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let mut watch = WatchSignals::synthetic_for_tests(root.to_owned());
+    let woken = Arc::new(AtomicUsize::new(0));
+    let count = woken.clone();
+    watch.set_waker(Arc::new(move || {
+        count.fetch_add(1, Ordering::AcqRel);
+    }));
+    let initial = watch.drain();
+    assert!(watch.acknowledge(&initial));
+    let wakes = |kind: EventKind, paths: &[&str]| {
+        let before = woken.load(Ordering::Acquire);
+        watch.submit_event(Ok(paths.iter().fold(Event::new(kind), |event, path| {
+            event.add_path(root.join(path))
+        })));
+        assert!(!watch.accepted_unacked(), "{kind:?} {paths:?}: captured");
+        woken.load(Ordering::Acquire) - before
+    };
+    let create = EventKind::Create(CreateKind::File);
+    let edit = EventKind::Modify(ModifyKind::Data(DataChange::Content));
+    let rename = EventKind::Modify(ModifyKind::Name(RenameMode::Both));
+    let remove = EventKind::Remove(RemoveKind::File);
+    for app in ["", "apps/web/"] {
+        let dir = format!("{app}.trellis");
+        let rules = format!("{dir}/rules.toml");
+        let new = format!("{dir}/rules.toml.new");
+        fs::create_dir_all(root.join(&dir)).unwrap();
+        // Its first file may be created before the new directory is watched.
+        assert_eq!(wakes(EventKind::Create(CreateKind::Folder), &[&dir]), 1);
+        fs::write(root.join(&rules), "version = 1\n").unwrap();
+        assert_eq!(wakes(create, &[&rules]), 1, "{rules}");
+        assert_eq!(wakes(edit, &[&rules]), 1, "{rules}");
+        fs::write(root.join(&new), "version = 1\n").unwrap();
+        assert_eq!(wakes(create, &[&new]), 0, "{new}");
+        assert_eq!(wakes(edit, &[&new]), 0, "{new}");
+        fs::rename(root.join(&new), root.join(&rules)).unwrap();
+        assert_eq!(wakes(rename, &[&new, &rules]), 1, "{rules}");
+        // The worker reads the file after each wake: that must not wake it again.
+        assert_eq!(wakes(EventKind::Access(AccessKind::Read), &[&rules]), 0);
+        fs::remove_file(root.join(&rules)).unwrap();
+        assert_eq!(wakes(remove, &[&rules]), 1, "{rules}");
+        // A directory moved here from another excluded place reports only the two ends.
+        fs::remove_dir_all(root.join(&dir)).unwrap();
+        fs::create_dir_all(root.join("target/moved")).unwrap();
+        fs::write(root.join("target/moved/rules.toml"), "version = 1\n").unwrap();
+        fs::rename(root.join("target/moved"), root.join(&dir)).unwrap();
+        assert_eq!(wakes(rename, &["target/moved", &dir]), 1, "{dir}");
+        let other = format!("{dir}/producers.toml");
+        fs::write(root.join(&other), "").unwrap();
+        for kind in [create, edit] {
+            assert_eq!(wakes(kind, &[&other]), 0, "{other}");
+        }
+    }
+    // No app's: capture never descends into these directories.
+    for path in [
+        "node_modules/pkg/.trellis/rules.toml",
+        ".trellis/cache/rules.toml",
+        ".trellis/cache/.trellis/rules.toml",
+    ] {
+        fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        fs::write(root.join(path), "version = 1\n").unwrap();
+        assert_eq!(wakes(edit, &[path]), 0, "{path}");
+    }
+}
+
 #[test]
 fn transient_build_output_during_capture_does_not_hide_concurrent_source() {
     use notify::{
