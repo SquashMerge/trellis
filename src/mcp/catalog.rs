@@ -75,6 +75,10 @@ impl ToolSet {
 pub fn authored() -> Vec<Value> {
     let mut entries: Vec<Value> = serde_json::from_str(CATALOG).expect("static catalog must parse");
     for entry in &mut entries {
+        if entry["name"] == "trellis_workspace_describe" {
+            entry["outputSchema"]["oneOf"][0]["properties"]["data"]["properties"]["toolVersion"] =
+                json!({"const":TOOL_VERSION});
+        }
         let native = match entry["name"].as_str() {
             Some("trellis_incoming_calls") => "callers",
             Some("trellis_outgoing_calls") => "calls",

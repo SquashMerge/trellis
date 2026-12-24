@@ -22,12 +22,14 @@ subscriptions that register interest only, deviation counts summed per publicati
   extension's empty settings object means no `notifications/events/list_changed`, since the
   event set is static. Legacy `initialize` is unchanged. Trellis still advertises no
   subscriptions, sampling, elicitation, tasks or roots.
-- **Methods.** In modern mode only, `events/list` (protocol `_meta` only; no pagination,
+- <a id="event-descriptions"></a>**Methods.** In modern mode only, `events/list` (protocol `_meta` only; no pagination,
   so a supplied cursor is `-32602`) and `events/stream`. After a legacy initialization
   every `events/*` request is `-32601`. `events/list` returns `evidence.fresh`,
   `rules.deviations_changed` and `producer.attention_needed`, each with
   `delivery:["push"]`, the closed input `{workspace?: string ≤4096}` resolved as a tool's
   `workspace` (omitted: the launch checkout), and a closed `payloadSchema`.
+
+  *Proposed amendment [#1744: profile-safe event descriptions](1744-explore-profile-text.md#events-and-hook-rendering).*
 - **Admission.** `events/stream` takes `{name, arguments?, cursor?, maxAgeMs?,
   heartbeatMs?, _meta}`. Errors, in this order:
   - malformed params: `-32602`;

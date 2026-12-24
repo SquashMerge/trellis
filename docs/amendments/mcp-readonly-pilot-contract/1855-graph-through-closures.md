@@ -6,7 +6,7 @@
 - **Ratification:** proposed, for ratification under the supervisor's delegation
 - **Amends:** [`trellis_call_graph` (#40)](../../mcp-readonly-pilot-contract.md#trellis_call_graph-40), [`trellis_outgoing_calls` (W4)](../../mcp-readonly-pilot-contract.md#trellis_outgoing_calls-w4), [Hand-reviewed contract checks](../../mcp-readonly-pilot-contract.md#hand-reviewed-contract-checks-not-executed-tests), [Rooted graph answers](../../semantic-evidence/contract-v1.md#rooted-graph-answers), [Pinned bounded priority algorithm](../../semantic-evidence/contract-v1.md#pinned-bounded-priority-algorithm), [#1598 bounded caller traversal](1598-call-graph-callers.md#amendment-1598-bounded-caller-traversal), [#1674 The summary](1674-answer-completeness.md#the-summary), [#1684 Directional lists and graphs](1684-producer-references-in-native-gaps.md#directional-lists-and-graphs), [#1687 `GraphResult.partial`](../contract-v1/1687-graph-partial-scope.md#graphresultpartial)
 
-`toolVersion` is **83** (previously 79).
+`toolVersion` is **83** (previously 80).
 
 A closure owns the calls in its body, and no call names a closure. So a caller graph that
 reached one stopped there, a callee graph never entered one, and both could say `complete`.

@@ -24,6 +24,36 @@ fn no_sections(answer: &Value) {
     assert_eq!(answer["data"]["sections"], json!([]));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_workspace_1775_resolution() {
+    let checkout = Checkout::new().await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let answer = session.explore(json!({"schemaVersion":1,"target":".","kind":"workspace"}));
+    success(&answer);
+    let resolved = &answer["data"]["resolved"];
+    assert_eq!(resolved["kind"], "workspace");
+    assert_eq!(resolved["path"], ".");
+    assert_eq!(resolved["lookupKey"], ".");
+    assert_eq!(
+        resolved["identity"],
+        json!({"workspace":{"label":checkout.identity.root.file_name().unwrap().to_str().unwrap()}})
+    );
+    assert_eq!(answer["data"]["sections"].as_array().unwrap().len(), 1);
+    assert_eq!(answer["data"]["sections"][0]["aspect"], "declaration");
+    let implicit = session.explore(json!({"schemaVersion":1,"target":"."}));
+    success(&implicit);
+    assert_eq!(implicit["data"]["resolved"]["kind"], "directory");
+    for literal in ["src", "trellis_show", ".trellis/rules.toml"] {
+        let miss = session.explore(json!({"schemaVersion":1,"target":literal,"kind":"workspace"}));
+        assert_eq!(miss["error"]["code"], "not_found", "{miss}");
+        assert_eq!(miss["error"]["attemptedKind"], "workspace");
+        assert_eq!(
+            miss["error"]["candidates"],
+            json!([{"kind":"workspace","target":"."}])
+        );
+    }
+}
+
 /// A name shared by a directory, a layer and an app is ambiguous across kinds: candidates
 /// in kind order, no precedence and no section. `kind` picks one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -140,7 +170,8 @@ async fn explore_resolution_unknown_and_wrong_kind_fail_typed() {
                 "endpoint",
                 "layer",
                 "app",
-                "rule"
+                "rule",
+                "workspace"
             ])
         );
         assert_eq!(answer["error"].get("attemptedKind"), arguments.get("kind"));
@@ -413,8 +444,13 @@ async fn explore_resolution_each_kind_resolves_with_its_defaults() {
         ("GET /health", "endpoint", &["endpoints"][..]),
         ("server", "layer", &["rules"][..]),
         ("srv", "app", &["rules"][..]),
+        (".", "workspace", &["declaration"][..]),
     ] {
-        let answer = session.explore(json!({"schemaVersion":1,"target":target}));
+        let mut args = json!({"schemaVersion":1,"target":target});
+        if kind == "workspace" {
+            args["kind"] = json!(kind);
+        }
+        let answer = session.explore(args);
         success(&answer);
         assert_eq!(answer["data"]["resolved"]["kind"], kind, "{target}");
         let sections: Vec<_> = answer["data"]["sections"]
@@ -430,7 +466,22 @@ async fn explore_resolution_each_kind_resolves_with_its_defaults() {
             .iter()
             .map(|omission| omission["aspect"].as_str().unwrap())
             .collect();
-        assert_eq!(sections.len() + omitted.len(), 7, "{target}");
+        assert_eq!(sections.len() + omitted.len(), 8, "{target}");
+        let expected: Vec<_> = [
+            "declaration",
+            "callers",
+            "callees",
+            "references",
+            "rules",
+            "endpoints",
+            "source",
+            "metrics",
+        ]
+        .into_iter()
+        .filter(|aspect| !aspects.contains(aspect))
+        .map(|aspect| json!({"aspect":aspect,"reason":"not_requested"}))
+        .collect();
+        assert_eq!(answer["data"]["omitted"], json!(expected));
     }
     // An aspect that does not apply to the kind is omitted as such, never empty.
     let answer =
@@ -442,6 +493,29 @@ async fn explore_resolution_each_kind_resolves_with_its_defaults() {
             {"aspect":"callees","reason":"not_requested"},
             {"aspect":"references","reason":"not_requested"},
             {"aspect":"endpoints","reason":"not_requested"},
-            {"aspect":"source","reason":"not_requested"}])
+            {"aspect":"source","reason":"not_requested"},
+            {"aspect":"metrics","reason":"not_requested"}])
     );
+    for (target, kind) in [
+        ("src/lib.rs::caller", "symbol"),
+        ("GET /health", "endpoint"),
+    ] {
+        let answer = session.explore(json!({"schemaVersion":1,"target":target,"kind":kind,
+            "aspects":["metrics"]}));
+        success(&answer);
+        assert_eq!(answer["data"]["sections"], json!([]));
+        assert_eq!(
+            answer["data"]["omitted"],
+            json!([
+                {"aspect":"declaration","reason":"not_requested"},
+                {"aspect":"callers","reason":"not_requested"},
+                {"aspect":"callees","reason":"not_requested"},
+                {"aspect":"references","reason":"not_requested"},
+                {"aspect":"rules","reason":"not_requested"},
+                {"aspect":"endpoints","reason":"not_requested"},
+                {"aspect":"source","reason":"not_requested"},
+                {"aspect":"metrics","reason":"not_applicable"}
+            ])
+        );
+    }
 }
