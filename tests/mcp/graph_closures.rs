@@ -1367,7 +1367,7 @@ const load = function () { function inner() {} };
     let native = published.publisher.native();
     let document = (*native.declarations[0].document).clone();
     let response = published.publisher.store.evidence_response().unwrap();
-    let mut listed = |top_level| {
+    let listed = |top_level| {
         response
             .mcp_native_declarations(&document, top_level, None, &mut || Ok(()))
             .unwrap()
