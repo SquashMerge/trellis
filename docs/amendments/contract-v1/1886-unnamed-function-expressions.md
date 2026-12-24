@@ -3,7 +3,7 @@
 - **Issue:** [#1886](https://github.com/SquashMerge/trellis/issues/1886)
 - **Owner ruling:** follows the owner's decision that the call graph goes through closures ([#1855](https://github.com/SquashMerge/trellis/issues/1855), "Decided"), for a form it could not see
 - **Date:** 2026-12-24
-- **Ratification:** ratified by the supervisor under the owner's delegation, 2026-12-24; the text of [What stays as it was](#what-stays-as-it-was) is proposed, apart from its first point
+- **Ratification:** ratified by the supervisor under the owner's delegation, 2026-12-24
 - **Amends:** [Conventions and shared types](../../semantic-evidence/contract-v1.md#conventions-and-shared-types), [Durable anchors](../../semantic-evidence/contract-v1.md#durable-anchors), [#1855 Closures and their functions](../mcp-readonly-pilot-contract/1855-graph-through-closures.md#closures-and-their-functions), [#593 Stable declaration lookup keys](../../mcp-readonly-pilot-contract.md#amendment-593-stable-declaration-lookup-keys), [#1584 Applicability and defaults](../mcp-readonly-pilot-contract/1584-explore.md#applicability-and-defaults), [#785 Classified reference evidence](../../rules.md#classified-reference-evidence-785), [Files outline](../../files-view.md#cached-file-catalog-and-all-symbol-outline)
 
 From native-v22, a JavaScript or TypeScript `function` expression without a name, `async` and
@@ -42,6 +42,10 @@ What names, lists or finds the code in an unnamed `function` expression looks pa
   a grouped rules explanation counts it for, skip such an expression.
 
 An arrow function hides the names in it in all these places, as before.
+
+`displayKey`, a label and never a target, does change. It names every unnamed ancestor, so a
+function `init` in an unnamed `function` around `a.js`'s top-level code goes from `a.js#init` to
+`a.js#anonymousFunction@0.init`.
 
 ## Limits
 
