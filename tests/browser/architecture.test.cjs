@@ -1253,10 +1253,10 @@ test("Architecture unassigned files match the rules check without counting exter
       await page.locator("#architecture-metric-tests").check();
     });
     const dto = (await architecture(selected, "max", role)).data.payload;
-    assert.equal(dto.indexGeneration, mcp.indexGeneration); assert.equal(dto.indexRevision, mcp.indexRevision);
+    assert.equal(dto.indexGeneration, selected.pin.indexGeneration); assert.equal(dto.indexRevision, selected.pin.indexRevision);
     assert.deepEqual(dto.rulesFile, mcp.rulesFile);
     const files = dto.modules.filter(module => module.layer === null).map(module => module.identity.path).sort();
-    assert.equal(files.length, mcp.unassignedFileCount, "the full native inventory agrees with the checkout-wide rules count");
+    assert.equal(files.length, mcp.check.unassignedFileCount, "the full native inventory agrees with the checkout-wide rules count");
     assert.ok(files.includes("src/only.rs"), "test-only files still belong to the file inventory");
     assert.ok(files.includes("src/isolated.rs"), "files without references still belong to the file inventory");
     assert.ok(files.includes("src/latin.rs"), "a module-only file without references still belongs to the file inventory");
