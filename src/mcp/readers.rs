@@ -56,6 +56,8 @@ pub(super) struct ReadCx<'a> {
     /// The answering root.
     pub root: &'a std::path::Path,
     pub modern: bool,
+    /// `trellis mcp --text-results` (#1825): the client shows the model the answer's text.
+    pub text_results: bool,
     pub deadline: std::time::Instant,
     /// When the coordinator accepted the call: `deadline - call_deadline`.
     pub accepted: std::time::Instant,
@@ -641,10 +643,12 @@ pub(super) fn incoming_read<'a>(
         };
         // #1671, #1700: a compact caller row names its caller by the key Explore accepts.
         let keys = if compact {
-            response.mcp_stable_lookup_keys(
-                found.calls.iter().map(|call| &call.caller),
-                found.selected.selected.pin,
-            )?
+            let pin = found.selected.selected.pin;
+            let callers = || found.calls.iter().map(|call| &call.caller);
+            let mut keys = response.mcp_stable_lookup_keys(callers(), pin)?;
+            // #1852: a closure takes the key of its nearest named function.
+            keys.extend(response.mcp_closure_lookup_keys(callers(), pin)?);
+            keys
         } else {
             Default::default()
         };

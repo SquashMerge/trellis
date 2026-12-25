@@ -37,6 +37,8 @@ twice that, 131,072 bytes. That is only transport escaping: the text the client 
 smaller than the default form's line. Nothing is cut to fit, and `Limits.responseBytes`
 keeps its value and its meaning, the cap on the default form.
 
+*Amended by [#1852: a compact Explore answer has a smaller page in this mode, and the relay tells the daemon](1852-short-compact-answers.md#the-text-mode-page).*
+
 **MCP.** Both supported revisions allow this. `outputSchema` is optional, and structured
 results are required only of a tool that advertises one. Both also say that a tool with
 structured content SHOULD return its serialized JSON in a text block. The default still

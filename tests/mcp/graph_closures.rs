@@ -1005,7 +1005,7 @@ async fn closures_give_the_graph_the_lists_and_explore_the_same_calls() {
         }
         for completeness in [
             &outgoing["data"]["completeness"],
-            &section["meta"]["native"]["outgoing"]["completeness"],
+            crate::explore_catalog::completeness(section),
         ] {
             assert_eq!(completeness["status"], "complete", "{completeness}");
             assert_eq!(completeness["boundSites"], 2, "{completeness}");
@@ -1026,9 +1026,15 @@ async fn closures_give_the_graph_the_lists_and_explore_the_same_calls() {
             "detail":if compact {"compact"} else {"full"}}));
         let section = &explore["data"]["sections"][0];
         assert_eq!(section["rows"], json!([]), "{explore}");
-        let completeness = &section["meta"]["native"]["incoming"]["completeness"];
+        let completeness = crate::explore_catalog::completeness(section);
         assert_eq!(completeness["status"], "partial", "{explore}");
-        assert_eq!(completeness["truncated"], true, "{explore}");
+        if compact {
+            // #1852: a code says it.
+            let codes = crate::explore_catalog::codes(&explore);
+            assert!(codes.contains(&"closureTarget"), "{explore}");
+        } else {
+            assert_eq!(completeness["truncated"], true, "{explore}");
+        }
         assert_eq!(incoming["data"]["completeness"]["status"], "partial");
         assert_eq!(incoming["partial"], true);
         // With no file to search, nothing is cut: the answer says only that.
@@ -1036,11 +1042,12 @@ async fn closures_give_the_graph_the_lists_and_explore_the_same_calls() {
             "kind":"symbol","aspects":["callers"],"paths":["nowhere/**"],
             "detail":if compact {"compact"} else {"full"}}));
         let section = &explore["data"]["sections"][0];
-        let completeness = &section["meta"]["native"]["incoming"]["completeness"];
+        let completeness = crate::explore_catalog::completeness(section);
         assert_eq!(completeness["status"], "partial", "{explore}");
         assert_ne!(completeness["truncated"], true, "{explore}");
-        let warnings = section["meta"]["labels"]["warnings"].to_string();
-        assert!(warnings.contains("noFileSelected"), "{explore}");
+        let codes = crate::explore_catalog::codes(&explore);
+        assert!(codes.contains(&"noFileSelected"), "{explore}");
+        assert!(!codes.contains(&"closureTarget"), "{explore}");
     }
 }
 
@@ -1109,15 +1116,22 @@ async fn callees_that_leave_out_closure_calls_are_never_complete() {
             "detail":if compact {"compact"} else {"full"}}));
         let list =
             "1 call in closures that no named function links to their declaration is left out";
+        let explored = crate::explore_catalog::completeness(&explore["data"]["sections"][0]);
+        assert_eq!(explored["status"], "partial", "{explore}");
+        if compact {
+            // #1852: a code counts them, and full detail has the note.
+            let left_out = json!({"code":"closureCallsLeftOut","count":1});
+            let warnings = explore["warnings"].as_array().unwrap();
+            assert!(warnings.contains(&left_out), "{explore}");
+        } else {
+            assert_eq!(explored["truncated"], true, "{explore}");
+            assert_eq!(explored["note"], format!("{list}."), "{explore}");
+        }
         for (completeness, note) in [
             (&outgoing["data"]["completeness"], format!("{list}.")),
             (
                 &graph["data"]["completeness"],
                 format!("{list} (see frontier)."),
-            ),
-            (
-                &explore["data"]["sections"][0]["meta"]["native"]["outgoing"]["completeness"],
-                format!("{list}."),
             ),
         ] {
             assert_eq!(completeness["status"], "partial", "{completeness}");
@@ -1148,8 +1162,21 @@ async fn a_file_modules_callees_are_partial_with_a_closure() {
         "trellis_call_graph",
         json!({"schemaVersion":1,"symbolId":module,"direction":"callees"}),
     );
-    let explore = explorer.explore(json!({"schemaVersion":1,"target":module,"kind":"symbol",
-        "aspects":["callees"]}));
+    let mut arguments = json!({"schemaVersion":1,"target":module,"kind":"symbol",
+        "aspects":["callees"]});
+    // #1852: a compact answer has a code for it, beside the module's own unproven call.
+    let short = crate::explore_short::compare(
+        &mut explorer,
+        arguments.clone(),
+        &mut std::collections::BTreeSet::new(),
+    );
+    for code in ["unprovenSites", "closureCallsLeftOut"] {
+        let warning = json!({"code":code,"count":1});
+        let warnings = short["warnings"].as_array().unwrap();
+        assert!(warnings.contains(&warning), "{warning}: {short}");
+    }
+    arguments["detail"] = json!("full");
+    let explore = explorer.explore(arguments);
     assert_eq!(outgoing["data"]["calls"].as_array().unwrap().len(), 1);
     for completeness in [
         &outgoing["data"]["completeness"],

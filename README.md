@@ -151,12 +151,14 @@ into types the model reads; the server still validates every call in full (#1590
 `trellis mcp --full-output-schemas` advertises the full input and output schemas instead.
 `trellis mcp --text-results` puts each whole result in its text, for clients that show the model
 only the text, such as Google's Antigravity CLI (#1825; see the [quickstart](docs/quickstart.md#4-connect-a-coding-agent-with-mcp)).
+Compact Explore pages then stay under 10 KB, the size such a client shows whole (#1852).
 Clients without their own file reader can add `--tools all` to enable `trellis_read_source`.
 `--tools explore` lists only `trellis_explore`, one tool that resolves a literal target (a
 symbol, file, directory, endpoint, layer, app, rule, or the workspace as `.`) and returns its
 declaration, callers, callees, references, rules, endpoints, source, metrics or structure (its
 references summed by app and by directory) in independently paged sections (#1584). Sections
-are compact by default: a field a row leaves out has its section's `meta.defaults` value (#1672).
+are compact by default: a field a row leaves out has its section's `meta.defaults` value (#1672),
+and any other missing field has nothing to report (#1852).
 Pass `detail: "full"` for IDs, byte ranges, proofs, provenance, coverage and bindings.
 A Rust symbol also resolves by crate-relative module path (`a::b::f` or `crate::a::b::f`), and
 each compact caller row's `callerLookupKey` can be passed back as a target (#1671).

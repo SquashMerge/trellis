@@ -150,6 +150,8 @@ pub struct DocumentFacts {
     pub declarations: BTreeMap<String, native::Declaration>,
     /// Calls grouped by owner syntax ID.
     pub calls: BTreeMap<String, Vec<native::Call>>,
+    /// #1852: the document's measured macro calls, sorted and disjoint.
+    pub macro_expansions: Vec<native::Range>,
     pub native_coverage: sem::Coverage,
     pub native_provenance: sem::Provenance,
     /// `Some` only for a document in producer scope whose coverage row exists.
