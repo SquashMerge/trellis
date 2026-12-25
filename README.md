@@ -50,7 +50,7 @@ retained revisions are protected only within a live index.
 
 ## Local semantic search
 
-`trellis_search_symbols` can combine lexical results with local voyage-4-nano embeddings.
+`trellis_search` can combine lexical results with local voyage-4-nano embeddings.
 Weights are optional. Nothing downloads implicitly: only an explicit install command can
 fetch them. No separate Hugging Face CLI is needed:
 
