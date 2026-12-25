@@ -11255,10 +11255,13 @@ async fn explore_and_the_rules_prompt_share_pinned_evidence_and_current_rules() 
         let missing = ask(8, "tools/call", explore(".", "workspace", "rules"));
         // #1940: the answer leaves the rules out.
         tool(&missing, None, !legacy);
-        assert_eq!(
-            missing["result"]["structuredContent"]["data"]["omitted"][0],
-            json!({"aspect":"rules","reason":"rules_not_found"})
+        let data = &missing["result"]["structuredContent"]["data"];
+        let omission = json!({"aspect":"rules","reason":"rules_not_found"});
+        assert!(
+            data["omitted"].as_array().unwrap().contains(&omission),
+            "{data}"
         );
+        assert_eq!(data["sections"], json!([]));
         check["arguments"]["expectedBasis"] =
             json!({"indexGeneration":"123e4567-e89b-42d3-a456-426614174000","indexRevision":0});
         let stale = ask(9, "tools/call", check);
