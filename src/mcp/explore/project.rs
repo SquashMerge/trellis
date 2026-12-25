@@ -172,6 +172,15 @@ impl Rows {
     }
 }
 
+/// #1856, #1863: why a section, or one of its relations, had no file to read or search.
+pub(super) struct NoFile {
+    /// Where the `meta` has the relation's completeness; `None` for the section itself.
+    pub pointer: Option<&'static str>,
+    /// Its code in a compact answer (#1852). A full one says `noFileSelected`, with `message`.
+    pub code: &'static str,
+    pub message: String,
+}
+
 pub(super) struct Section {
     pub aspect: &'static str,
     pub rows: Rows,
@@ -180,8 +189,8 @@ pub(super) struct Section {
     pub offset: usize,
     pub limit: usize,
     pub architecture: bool,
-    /// #1856: each relation that `paths` left no file, with its completeness's `meta` pointer.
-    pub no_file: Vec<(&'static str, &'static str)>,
+    /// #1856, #1863: what had no file to read or search.
+    pub no_file: Vec<NoFile>,
     /// Whether the call named an `expectedBasis` (#1700).
     pub pinned: bool,
 }
@@ -686,27 +695,34 @@ impl Section {
             }
         };
         // #1856: a relation without a file to search proves nothing, whatever its counts say.
-        for (relation, pointer) in &self.no_file {
-            let message = json!(crate::references::completeness::no_relation_file(relation));
-            let completeness = meta
-                .pointer_mut(pointer)
-                .context("store_unavailable: explore completeness absent")?;
-            completeness["status"] = json!("partial");
-            completeness["note"] = message.clone();
-            // Nothing was listed, so nothing is cut: not even a closure's callers (#1855).
-            if let Some(truncated) = completeness.get_mut("truncated") {
-                *truncated = json!(false);
-            }
-            // #1852: a compact header has no note, so its `limits` say it.
+        for none in &self.no_file {
+            let message = json!(none.message);
+            let mut warning = architecture::no_file_warning(&message);
+            // #1852: a compact warning has no message, so its code says which it is.
             if self.compact {
-                match completeness["limits"].as_array_mut() {
-                    Some(limits) => limits.push(json!("noFileSelected")),
-                    None => completeness["limits"] = json!(["noFileSelected"]),
+                warning["code"] = json!(none.code);
+            }
+            if let Some(pointer) = none.pointer {
+                let completeness = meta
+                    .pointer_mut(pointer)
+                    .context("store_unavailable: explore completeness absent")?;
+                completeness["status"] = json!("partial");
+                completeness["note"] = message;
+                // Nothing was listed, so nothing is cut: not even a closure's callers (#1855).
+                if let Some(truncated) = completeness.get_mut("truncated") {
+                    *truncated = json!(false);
+                }
+                // A compact header has no note either: its `limits` say it.
+                if self.compact {
+                    match completeness["limits"].as_array_mut() {
+                        Some(limits) => limits.push(json!(none.code)),
+                        None => completeness["limits"] = json!([none.code]),
+                    }
                 }
             }
             let mut none = labels();
             none["partial"] = json!(true);
-            none["warnings"] = json!([architecture::no_file_warning(&message)]);
+            none["warnings"] = json!([warning]);
             meta["labels"] = label_union(&meta["labels"], &none)?;
         }
         let next = self.next(&range);
@@ -1979,7 +1995,11 @@ mod tests {
         let producer = Some(crate::store::mcp_read::explore_semantic_tests::PRODUCER);
         for (no_file, listed, missing) in [
             (
-                vec![("callers", "/native/incoming/completeness")],
+                vec![NoFile {
+                    pointer: Some("/native/incoming/completeness"),
+                    code: "noFileSelected",
+                    message: "No file.".to_owned(),
+                }],
                 "noFileSelected",
                 "earlierSitesUncounted",
             ),

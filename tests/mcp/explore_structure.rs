@@ -483,6 +483,11 @@ async fn explore_structure_applicability_and_invalid_rules() {
     assert_eq!(view(&directory, "directory"), view(&before, "directory"));
     let workspace = explore(&mut session, json!({"target":".","kind":"workspace"}));
     assert_eq!(workspace["error"]["code"], "invalid_rules", "{workspace}");
+    // Without a `kind`, or without `aspects`, the call reads the core for more than the view.
+    let unkinded = explore(&mut session, json!({"target":"web"}));
+    assert_eq!(unkinded["error"]["code"], "invalid_rules", "{unkinded}");
+    let defaults = session.explore(json!({"schemaVersion":1,"target":"web","kind":"directory"}));
+    assert_eq!(defaults["error"]["code"], "invalid_rules", "{defaults}");
 }
 
 /// An authored app has no manifest: its group is #837's `[apps.<name>]`, which its name opens.

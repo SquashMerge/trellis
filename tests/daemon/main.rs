@@ -42,6 +42,7 @@ mod metrics_ranked;
 mod pre_startup_read;
 mod requests;
 mod rules_diff_workspace;
+mod show_relay;
 mod telemetry;
 mod text_results;
 mod watch;

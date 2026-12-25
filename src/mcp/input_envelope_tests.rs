@@ -12,7 +12,7 @@
 //! the broken ones, and the advertised schema accepts all of them.
 use super::catalog::{OutputSchemas, ToolSet, advertised};
 use super::input_envelope::BOUNDS;
-use super::tools::check;
+use super::tools::check_in;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -352,6 +352,10 @@ fn valid_calls(tool: &str) -> Vec<Value> {
             calls.push(with(json!({"view":"source","path":"src/a.rs","line":3})));
             calls
         }
+        SHOW_TARGETS => vec![
+            with(json!({"target":"src/a.rs::f","kind":"symbol","view":"class"})),
+            with(json!({"target":"src/a.rs","kind":"file","view":"source","line":3})),
+        ],
         "trellis_endpoints" => vec![with(json!({"app":"app","limit":5,"method":"GET",
             "offset":3,"pathTemplate":"/a"}))],
         "trellis_rules_diff" => [json!({"base":basis.clone()}), json!({"patch":"diff"})]
@@ -392,17 +396,27 @@ fn valid_calls(tool: &str) -> Vec<Value> {
     }
 }
 
+/// `preview`'s `trellis_show` (#1869), which shares its name with #818's.
+const SHOW_TARGETS: &str = "trellis_show preview";
+
 /// The valid and broken calls of every tool, each with the server's answer.
 fn cases() -> Value {
     let mut schemas = serde_json::Map::new();
     let mut valid = Vec::new();
     let mut invalid = Vec::new();
-    let full = advertised(OutputSchemas::Full, ToolSet::All);
-    for entry in full
+    let listed = [ToolSet::All, ToolSet::Preview]
         .into_iter()
-        .chain(advertised(OutputSchemas::Full, ToolSet::Preview))
-    {
-        let tool = entry["name"].as_str().unwrap();
+        .flat_map(|set| {
+            advertised(OutputSchemas::Full, set)
+                .into_iter()
+                .map(move |entry| (set, entry))
+        });
+    for (set, entry) in listed {
+        let name = entry["name"].as_str().unwrap();
+        let tool = match name {
+            "trellis_show" if set.shows_targets() => SHOW_TARGETS,
+            _ => name,
+        };
         let schema = &entry["inputSchema"];
         schemas.insert(
             tool.to_owned(),
@@ -410,7 +424,7 @@ fn cases() -> Value {
         );
         let calls = valid_calls(tool);
         for call in &calls {
-            assert_eq!(check(tool, Some(call)), Ok(()), "{tool} {call}");
+            assert_eq!(check_in(name, Some(call), set), Ok(()), "{tool} {call}");
             valid.push(json!({"tool":tool,"arguments":call}));
         }
         let mut found = Vec::new();
@@ -437,7 +451,7 @@ fn cases() -> Value {
             let mut arguments = call.clone();
             *at_mut(&mut arguments, &site.path) = broken(schema, site, current);
             covered.insert(site.pointer.clone());
-            let rejection = check(tool, Some(&arguments))
+            let rejection = check_in(name, Some(&arguments), set)
                 .expect_err(&format!("{tool} accepts {arguments} ({})", site.pointer));
             invalid.push(
                 json!({"tool":tool,"keyword":site.keyword,"pointer":site.pointer,

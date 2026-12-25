@@ -5,6 +5,7 @@ mod project;
 mod read;
 mod short;
 mod structure;
+pub(super) use read::showable;
 
 use serde_json::{Value, json};
 
@@ -88,30 +89,33 @@ pub(super) fn reader<'a>(
             hook,
         ) {
             Ok(answer) => answer,
-            Err(error)
-                if error
-                    .downcast_ref::<crate::http::architecture::ArchitectureBuilding>()
-                    .is_some()
-                    || crate::store::cli_read_retryable_contention(&error) =>
-            {
-                return Err(error);
-            }
-            Err(error) => {
-                let failure = super::architecture::failure(cx.id, &error);
-                if matches!(
-                    failure["error"]["code"].as_str(),
-                    // #1705: `not_found` is an explained rule instance that does not exist.
-                    Some("invalid_rules" | "rules_not_found" | "bounded_work" | "not_found")
-                ) {
-                    failure
-                } else {
-                    return Err(error);
-                }
-            }
+            Err(error) => failed(cx.id, error)?,
         };
         check()?;
         Ok(answer)
     }))
+}
+
+/// The typed answer of an error Explore's resolution or sections end with; any other error, and
+/// one the caller retries, is returned.
+pub(super) fn failed(id: &Value, error: anyhow::Error) -> anyhow::Result<Value> {
+    if error
+        .downcast_ref::<crate::http::architecture::ArchitectureBuilding>()
+        .is_some()
+        || crate::store::cli_read_retryable_contention(&error)
+    {
+        return Err(error);
+    }
+    let failure = super::architecture::failure(id, &error);
+    if matches!(
+        failure["error"]["code"].as_str(),
+        // #1705: `not_found` is an explained rule instance that does not exist.
+        Some("invalid_rules" | "rules_not_found" | "bounded_work" | "not_found")
+    ) {
+        Ok(failure)
+    } else {
+        Err(error)
+    }
 }
 
 /// #1783: a `building` answer to a call that asked for `structure` with other aspects names the

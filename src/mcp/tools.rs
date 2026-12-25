@@ -497,6 +497,59 @@ fn spec(name: &str) -> Option<&'static ToolSpec> {
         .chain([&EXPLORE_SPEC, &TARGET_SEARCH_SPEC])
         .find(|spec| spec.name == name)
 }
+/// The spec a connection of `tool_set` validates `name` against: `trellis_show` has a contract
+/// per set (#1869).
+fn spec_in(name: &str, tool_set: super::catalog::ToolSet) -> Option<&'static ToolSpec> {
+    if name == super::show::NAME && tool_set.shows_targets() {
+        Some(&SHOW_TARGET_SPEC)
+    } else {
+        spec(name)
+    }
+}
+const SHOW_TARGET_SPEC: ToolSpec = ToolSpec {
+    name: super::show::NAME,
+    fields: &[
+        "schemaVersion",
+        "target",
+        "kind",
+        "view",
+        "line",
+        "workspace",
+        "expectedBasis",
+    ],
+    required: &["schemaVersion", "target"],
+    validate: show_target_args,
+    // Its summary names the outcome instead (`show::summary`).
+    summary: Summary::Count(&[], "targets"),
+};
+fn show_target_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
+    use super::show_target::{KINDS, VIEWS};
+    if string(o.get("target")).is_none_or(str::is_empty) {
+        return Err(r.bad("target"));
+    }
+    let one_of = |field: &'static str, values: &[&str]| match o.get(field) {
+        None => Ok(None),
+        Some(value) => string(Some(value))
+            .filter(|value| values.contains(value))
+            .map(Some)
+            .ok_or_else(|| r.bad(field)),
+    };
+    let kind = one_of("kind", &KINDS)?;
+    let view = one_of("view", &VIEWS)?;
+    if o.get("line")
+        .is_some_and(|line| wire::uint(line).is_none_or(|line| line < 1))
+    {
+        return Err(r.bad("line"));
+    }
+    // A `line` is what asks for a file's source, and nothing else takes one.
+    let source = o.contains_key("line");
+    if kind.is_some_and(|kind| (kind == "file") != source)
+        || view.is_some_and(|view| (view == "source") != source)
+    {
+        return Err(r.bad("line:target"));
+    }
+    Ok(())
+}
 const EXPLORE_SPEC: ToolSpec = ToolSpec {
     name: super::explore::NAME,
     fields: &[
@@ -719,7 +772,20 @@ fn field_message(name: &str, field: &str) -> &'static str {
              \"metrics\" also needs `expectedBasis`"
         }
         (_, "offset") => "`offset` must be a non-negative integer, such as page.nextOffset",
-        ("trellis_explore", "target") => "`target` must be a nonempty literal indexed selector",
+        ("trellis_explore", "target") => {
+            "`target` must be a nonempty literal selector: an indexed one or, with kind \"file\", \
+             also the path of a file that isn't indexed yet"
+        }
+        // The retargeted `trellis_show` (#1869); #818's has none of these fields.
+        ("trellis_show", "target") => {
+            "`target` must be a nonempty literal selector of an indexed symbol or file, as \
+             trellis_explore takes it"
+        }
+        ("trellis_show", "kind") => "`kind` must be \"symbol\" or \"file\"",
+        ("trellis_show", "line:target") => {
+            "`line` goes with a file's \"source\" view, which needs it; a symbol takes \
+             \"sequence\" or \"class\""
+        }
         ("trellis_explore", "kind") => {
             "`kind` must be symbol, file, directory, endpoint, layer, app, rule or workspace"
         }
@@ -893,6 +959,14 @@ fn field_message(name: &str, field: &str) -> &'static str {
 pub fn validate(name: &str, args: Option<&Value>) -> Result<(), &'static str> {
     check(name, args).map_err(|rejection| rejection.code)
 }
+/// [`validate`] on a connection of `tool_set`.
+pub fn validate_in(
+    name: &str,
+    args: Option<&Value>,
+    tool_set: super::catalog::ToolSet,
+) -> Result<(), &'static str> {
+    check_in(name, args, tool_set).map_err(|rejection| rejection.code)
+}
 /// The tool and arguments under validation, for building its rejections.
 struct Reject<'a> {
     name: &'a str,
@@ -929,7 +1003,15 @@ impl Reject<'_> {
 /// [`validate`], with the failing field's message (#769). The order is the contract:
 /// unknown field, missing field, the shared fields, the tool's own, then `workspace`.
 pub fn check(name: &str, args: Option<&Value>) -> Result<(), Rejection> {
-    let Some(spec) = spec(name) else {
+    check_in(name, args, super::catalog::ToolSet::All)
+}
+/// [`check`] on a connection of `tool_set`, whose `trellis_show` contract applies (#1869).
+pub fn check_in(
+    name: &str,
+    args: Option<&Value>,
+    tool_set: super::catalog::ToolSet,
+) -> Result<(), Rejection> {
+    let Some(spec) = spec_in(name, tool_set) else {
         return Err(Rejection {
             code: "invalid_request",
             message: None,
@@ -1696,17 +1778,19 @@ fn identity_error(error: IdentityError) -> &'static str {
     }
 }
 /// Build one envelope; the text is a display summary of the structured result.
+/// `tool_set` is the connection's: a `workspace` that a call selects has none of its own.
 pub fn prepare(
     name: &str,
     args: Option<&Value>,
     id: &Value,
     modern: bool,
+    tool_set: super::catalog::ToolSet,
     workspace: &OpenedWorkspace,
 ) -> PreparedTool {
     let validation = if name == super::architecture::PROMPT_NAME {
         Ok(())
     } else {
-        check(name, args)
+        check_in(name, args, tool_set)
     };
     let valid_arguments = validation.is_ok();
     let invalid_workspace = args.and_then(Value::as_object).and_then(|object| {
@@ -1719,7 +1803,7 @@ pub fn prepare(
         }
         let mut without = object.clone();
         let attempted = without.remove("workspace")?;
-        validate(name, Some(&Value::Object(without)))
+        validate_in(name, Some(&Value::Object(without)), tool_set)
             .ok()
             .map(|_| attempted)
     });

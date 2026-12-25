@@ -96,6 +96,8 @@ The envelope is the common one, with `evidenceBasis`. Its `coverageIncomplete` a
 
 ## The `preview` set
 
+*Amended by [#1744: `trellis_show` on Explore targets](1744-show-targets.md): the set also holds the retargeted `trellis_show`, and its discovery budget is 3,584 bytes.*
+
 `trellis mcp --tools preview` lists and accepts exactly `trellis_explore` and
 `trellis_search`, in both protocol modes. It is the next default set, offered for trial: no
 other route selects its tools. `trellis install` has no way to write it, and doctor never recommends
