@@ -1,51 +1,37 @@
 # Telemetry: exporting spans to an OTLP collector
 
-Trellis can send OpenTelemetry trace spans for its own work to any OTLP/HTTP collector,
-such as [SquashMerge Glasshouse](https://github.com/SquashMerge/glasshouse), a local
-OpenTelemetry Collector or Jaeger (#1442). It's **off by default**. With no endpoint
-configured, Trellis builds no exporter, opens no connection and keeps no buffers.
+Trellis can export OpenTelemetry trace spans for its own MCP and daemon work over **OTLP/HTTP protobuf** to any OTLP/HTTP collector, such as [SquashMerge Glasshouse](https://github.com/SquashMerge/glasshouse), the OpenTelemetry Collector, or Jaeger (#1442).
 
-## Turn it on
+**Off by default.** When neither `OTEL_EXPORTER_OTLP_ENDPOINT` nor `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is set, Trellis builds no exporter, opens no connection, starts no thread, and allocates no buffer.
 
-Set the standard OpenTelemetry environment variables for the process that should export:
+## Enable export
 
-| Variable | Use |
-|---|---|
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | Base URL; Trellis posts to `<base>/v1/traces`. Setting this (or the next one) is what turns export on. |
-| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Full traces URL, used as is. Overrides the base URL. |
-| `OTEL_EXPORTER_OTLP_HEADERS` | Request headers, such as authorization: `key=value,key=value`. |
-| `OTEL_RESOURCE_ATTRIBUTES` | Your own resource attributes, for example `benchmark.task=t17,benchmark.arm=trellis`. |
-| `OTEL_EXPORTER_OTLP_TIMEOUT`, `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` | Export timeout in milliseconds (default 10000, at most 3600000). |
-| `OTEL_EXPORTER_OTLP_COMPRESSION` | `gzip` to compress exports. |
-| `OTEL_BSP_MAX_QUEUE_SIZE` | Spans held for export (default 2048, at most 65536). |
-| `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` | Spans per export (default 512, or the queue size if smaller; never more than the queue). |
-| `OTEL_BSP_SCHEDULE_DELAY` | Milliseconds between exports (default 5000, at most 3600000). |
+Set standard OpenTelemetry environment variables on the process that should export (there is no `[telemetry]` section in `config.toml`, so each run can supply its own resource attributes):
 
-`OTEL_SDK_DISABLED=true` or `OTEL_TRACES_EXPORTER=none` keeps export off. Headers or
-resource attributes alone don't turn it on. Every number above must be a whole number from 1
-to its ceiling. An invalid one logs a warning naming the variable and leaves telemetry off;
-Trellis itself keeps working.
+| Variable | Meaning and bounds |
+| --- | --- |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Base collector URL; Trellis posts to `<base>/v1/traces`. Setting this or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` enables export. |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Full traces URL used as-is; overrides `OTEL_EXPORTER_OTLP_ENDPOINT`. |
+| `OTEL_EXPORTER_OTLP_HEADERS` | Request headers (`key=value,key=value`), such as authorization headers. |
+| `OTEL_RESOURCE_ATTRIBUTES` | Extra resource attributes (`key=value,key=value`), such as `benchmark.task=t17,benchmark.arm=trellis`. |
+| `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` | `http/protobuf` (default). `http/json` logs a warning and still exports `http/protobuf`. `grpc` (or any other value) logs a warning and leaves telemetry off. |
+| `OTEL_EXPORTER_OTLP_COMPRESSION` | Set to `gzip` to compress exports. |
+| `OTEL_EXPORTER_OTLP_TIMEOUT`, `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` | Export timeout in ms. Default `10000`, range `1`–`3600000`. |
+| `OTEL_BSP_MAX_QUEUE_SIZE` | Max queued spans. Default `2048`, range `1`–`65536`. |
+| `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` | Max spans per export. Default `512` (clamped to queue size), range `1`–queue size. |
+| `OTEL_BSP_SCHEDULE_DELAY` | Delay between exports in ms. Default `5000`, range `1`–`3600000`. |
+| `OTEL_SDK_DISABLED`, `OTEL_TRACES_EXPORTER` | `OTEL_SDK_DISABLED=true` or `OTEL_TRACES_EXPORTER=none` disables export. If `OTEL_TRACES_EXPORTER` is set, it must include `otlp` or telemetry stays off. |
 
-Trellis exports OTLP over **HTTP/protobuf** only. `OTEL_EXPORTER_OTLP_PROTOCOL=http/json`
-logs a warning and exports protobuf, which every OTLP/HTTP collector accepts. `grpc` logs
-a warning and leaves telemetry off. There's no `[telemetry]` table in
-`config.toml`: the environment is per process, so each run can carry its own resource
-attributes.
+Headers, resource attributes, or protocol variables alone do not enable export. Invalid numeric values (non-integers, `0`, or above ceiling) log a warning naming only the variable and leave telemetry off; Trellis continues running normally.
 
 ### Which process exports
 
-- **`trellis mcp`** exports one span per tool call, using the environment your agent
-  gives it. Set the variables in the MCP server's `env`.
-- **The daemon** exports index, import, Architecture and producer spans, using the
-  environment it started with. When `trellis mcp` or a CLI command starts the daemon, it
-  inherits that command's environment. A daemon that is already running keeps its own,
-  so stop it first (`trellis daemon stop`) if its spans should carry a new endpoint or new
-  attributes.
+- **`trellis mcp`** exports one span per tool or prompt call using the environment configured in the MCP client.
+- **`trellis daemon`** exports index, semantic-import, Architecture-build, and producer spans using the environment present when the daemon started. A client that auto-starts the daemon passes its environment; an already-running daemon keeps its existing environment, so run `trellis daemon stop` before changing daemon endpoints or attributes.
 
-### Glasshouse
+### Example: Glasshouse or OpenTelemetry Collector
 
-Glasshouse ingests traces at `/v1/traces` with the project selected by a header
-(see its OTel ingest guide). For Claude Code, add `env` to the server in `.mcp.json`:
+Add `env` to the server entry in `.mcp.json` (for an OpenTelemetry Collector, point `OTEL_EXPORTER_OTLP_ENDPOINT` at port `4318`):
 
 ```json
 {
@@ -63,34 +49,23 @@ Glasshouse ingests traces at `/v1/traces` with the project selected by a header
 }
 ```
 
-Any other collector works the same way: point `OTEL_EXPORTER_OTLP_ENDPOINT` at its
-OTLP/HTTP port (4318 for the OpenTelemetry Collector).
+## Exported spans and privacy guarantee
 
-## What is exported
+**No repository content or secrets are ever exported.** Spans carry only fixed labels, lowercase `snake_case` outcome codes (at most 64 bytes; anything else becomes `other`), counts, byte sizes, and timings — never source text, symbol names, queries, file paths, tokens, or error chains.
 
-Every span's resource has `service.name=trellis` (even if `OTEL_SERVICE_NAME` is set for
-the agent), `service.version`, `trellis.process` (`mcp` or `daemon`), the SDK's
-`telemetry.sdk.*`, and your `OTEL_RESOURCE_ATTRIBUTES`. Every span has `trellis.outcome`:
-`ok`, or a typed failure code that is also `error.type` and the error status.
+Every span carries resource attributes `service.name=trellis` (even when `OTEL_SERVICE_NAME` is set for an agent), `service.version`, `trellis.process` (`mcp` or `daemon`), `telemetry.sdk.*`, and your `OTEL_RESOURCE_ATTRIBUTES`. Every span sets `trellis.outcome` (`ok`, or a typed failure code also recorded as `error.type` and span error status).
 
-| Span | Process | Attributes |
-|---|---|---|
-| `tools/call <tool>` (or `prompts/get <prompt>`) | `mcp` | `mcp.method.name`, `gen_ai.tool.name` (`unknown` for a name outside the catalog), `trellis.mcp.response_bytes`, `trellis.mcp.freshness` (`catchingUp`, `stale`, `possiblyStale`, `fresh` or `none`), `trellis.mcp.partial`, `trellis.mcp.truncated`. Timed from the request's arrival to the answer the relay wrote. |
-| `trellis.index` | `daemon` | `trellis.trigger`: `startup` (a checkout's activation, which builds a new checkout's first index), `rebuild`, `request` (a queued index), `watcher` or `periodic`. `trellis.index.mode`: `local`, `full` or `unchanged` for a request; `changed` or `unchanged` for the watcher. |
+| Span name | Process | Attributes |
+| --- | --- | --- |
+| `tools/call <tool>` or `prompts/get <prompt>` | `mcp` | `mcp.method.name`, `gen_ai.tool.name` (for `tools/call`) or `gen_ai.prompt.name` (for `prompts/get`; `unknown` if outside the catalog), `trellis.mcp.response_bytes`, `trellis.mcp.freshness` (`catchingUp`, `stale`, `possiblyStale`, `fresh`, `none`), `trellis.mcp.partial`, `trellis.mcp.truncated`. Timed from request arrival to relay write. |
+| `trellis.index` | `daemon` | `trellis.trigger` (`startup`, `rebuild`, `request`, `watcher`, `periodic`), `trellis.index.mode` (`local`, `full`, or `unchanged` for requests; `changed` or `unchanged` for watcher). |
 | `trellis.semantic_import` | `daemon` | `trellis.trigger` (`request`). |
-| `trellis.architecture.build` | `daemon` | `trellis.architecture.path` (`full` or `incremental`), and for an incremental build the dirty, patched and reused document counts. |
+| `trellis.architecture.build` | `daemon` | `trellis.architecture.path` (`full` or `incremental`), plus dirty, patched, and reused document counts on incremental builds. |
 | `trellis.producer.run` | `daemon` | `trellis.producer`, `trellis.producer.trust_profile`, `trellis.producer.origin` (`manual` or `auto`), `trellis.producer.result`. |
 
-Spans carry fixed labels, codes, counts, sizes and timings only: never source text, symbol
-names, queries, paths, tokens or error chains. A test inspects the exported spans to hold
-this.
+## Failure behavior
 
-## Failure behaviour
-
-- Spans queue in a bounded buffer and are exported from a background thread. A full
-  queue drops spans; a down or slow collector never blocks or fails Trellis work.
-- Export errors go to the process's stderr log (`opentelemetry=warn` by default; the
-  daemon's stderr is discarded when a client starts it).
-- At exit, Trellis waits at most 2 seconds for the last export.
-- Exports never follow a redirect, so the spans and your headers (such as an ingest token)
-  go only to the configured collector. A redirecting collector's export fails and is logged.
+- **Non-blocking:** spans queue in a bounded buffer and export on a background thread. A full queue drops spans; a slow or down collector never blocks or fails Trellis operations.
+- **Shutdown cap:** on process exit, Trellis flushes for at most **2 seconds** (`SHUTDOWN_BOUND`) before continuing.
+- **No redirects:** the HTTP client disables redirects (`Policy::none()`) so spans and authorization headers are sent only to the configured collector. Redirects fail and are logged.
+- **Logging:** export errors log to stderr (`opentelemetry=warn` by default; stderr is discarded for client-auto-started daemons).
