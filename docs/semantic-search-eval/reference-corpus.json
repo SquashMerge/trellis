@@ -21,8 +21,8 @@
   "inputs": {
     "sourceCommit": "693c32cb2d47a16cf69c8265ae7a1291b71fbd93",
     "indexer": "release `trellis` built from the same commit: cargo build --locked --release --bin trellis (default features, Rust 1.99.1)",
-    "workspaceRoot": "The original #214 canonical workspace path, recorded only in local-manifest.json inside the evidence root.",
-    "workspaceRootNote": "`git archive` snapshot with no .git, so the source-set ID and every sid:v1 declaration ID hash the canonical root path. Re-index at the original canonical workspace path (create it, index, remove it); the index key must equal indexKey.",
+    "workspaceRoot": "Any folder. tools/semantic-search/rebuild-reference.py recomputes the declaration IDs with sourceSetId below.",
+    "workspaceRootNote": "sourceSetId is a fixed name. It was once the hash of a folder's path, because the snapshot has no .git; that folder is not needed. indexKey is the same hash, kept as a record.",
     "indexKey": "79e73f121e23a118631a8796a238a34aacb916c681fa4151f093237b382cd207",
     "extractorVersion": "native-v6-delta-v1",
     "indexRevision": 2,
