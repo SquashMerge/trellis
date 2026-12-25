@@ -172,10 +172,11 @@ fn hash(parts: &[&[u8]]) -> Vec<u8> {
     hash.finalize().to_vec()
 }
 
-/// What a Rust `impl` block says before its body, without layout, comments and trailing commas.
-/// `None` unless the header is plain, so that the first brace is certainly the body's: its
-/// brackets close in order, and it has no constant in braces, no string or character and no
-/// macro call. A comparison or a shift in it isn't plain either.
+/// What a Rust `impl` block says before its body, without layout, comments, and a trailing
+/// comma before `>` or before the body. `None` unless the header is plain, so that the first
+/// brace is certainly the body's: its brackets pair up, which those of most comparisons and
+/// shifts don't, and it has no constant in braces, no string or character, no macro call and
+/// no `!` right before the body.
 fn plain_impl_header(text: &str) -> Option<String> {
     let word = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric() || !byte.is_ascii();
     let source = text.as_bytes();

@@ -4,7 +4,7 @@
 - **Owner ruling:** none yet; the owner decides on this text
 - **Date:** 2026-12-24
 - **Ratification:** proposed
-- **Amends:** [#1373's identity](1373-rules-diff.md#identity), [#1459's inputs](1459-base-workspace.md#inputs)
+- **Amends:** [#1373's identity](1373-rules-diff.md#identity), [#1459's inputs](1459-base-workspace.md#inputs), [#1459's answer](1459-base-workspace.md#answer)
 
 - Two worktrees (#1459) have no SID in common, because each has its own source set. Between
   them, a declaration-rule instance is identified by its rule, its source `{language,path}` and
@@ -12,10 +12,12 @@
   around it. Some have more in their place:
   - a Java method or constructor: its parameter types as written, its number of type
     parameters and whether it is variadic;
-  - a Rust `impl` block: its header as written, without layout, comments and trailing commas,
-    so a renamed type parameter or a bound moved to `where` makes another place. A block
-    whose header has a constant in braces, a string, a character, a macro call, a comparison
-    or a shift counts with its whole text instead, so any edit in it makes another place;
+  - a Rust `impl` block: its header as written, without layout, comments, and a trailing comma
+    before `>` or before the body, so a renamed type parameter or a bound moved to `where`
+    makes another place. A block whose header isn't plain counts with its whole text instead,
+    so any edit in it makes another place. That is one with a constant in braces, a string, a
+    character, a macro call, a `!` right before the body, or brackets that don't pair up, as
+    with most comparisons and shifts;
   - a TypeScript function, method or constructor: whether its text ends with `}`, as one with
     a body does. This tells an implementation from its overload signatures.
 
@@ -26,10 +28,11 @@
   declaration that the index records, with or without an instance. The declarations around them
   must be the only ones at theirs too, except `impl` blocks: blocks with the same header are
   one place, also when only `#[cfg]` tells them apart.
-- Otherwise, where a side has several at the place or around it, two at one place pair only when their own source text is the same byte for byte,
-  in the order they are written. Rust attributes and Python decorators aren't in that text. So
-  an edited declaration that shares its place, such as a `#[cfg]` variant or a Python
-  property's setter, has its standing deviation reported as `new` and `fixed`.
+- Otherwise, where a side has several at the place or around it, two at one place pair only
+  when their own source text is the same byte for byte, in the order they are written. Rust
+  attributes and Python decorators aren't in that text. So an edited declaration that shares
+  its place, such as a `#[cfg]` variant or a Python property's setter, has its standing
+  deviation reported as `new` and `fixed`.
 - A renamed declaration, or one whose place changed in another way, is another declaration.
 - Some aren't told apart, so a new deviation can be reported as `unchanged` when another one at
   the same place is gone: a declaration that was replaced by another at its place, such as a
