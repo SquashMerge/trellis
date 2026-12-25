@@ -23,7 +23,7 @@ ALL_FLAGS = dict.fromkeys(("methodRatified", "workerRssMethodApproved",
 def repetition(ordinal, wall=1.0, rss=1024, steady=100, peak=150, denominator=50):
     return {"ordinal": ordinal, "status": "completed",
             "interval": {"wallSeconds": wall},
-            "rss": {"workerMaxRssBytes": rss},
+            "rss": {"workerPeakFootprintBytes": rss},
             "storage": {"steady": {"total": steady}, "peak": {"total": peak},
                         "denominator": {"status": "ratified", "bytes": denominator}}}
 
@@ -161,10 +161,17 @@ class QualificationTests(unittest.TestCase):
 
     def test_missing_instrumentation_is_not_measured(self):
         rep = report(sizes=("medium",))
-        rep["sizes"][0]["repetitions"][1]["rss"]["workerMaxRssBytes"] = None
+        rep["sizes"][0]["repetitions"][1]["rss"]["workerPeakFootprintBytes"] = None
         result = qualify(rep, ALL_FLAGS)
         self.assertEqual(evaluation(result, "medium", "rss")["status"], "notMeasured")
         self.assertEqual(evaluation(result, "medium", "wall")["status"], "passed")
+
+    def test_max_rss_does_not_stand_in_for_a_missing_footprint(self):
+        rep = report(sizes=("medium",))
+        rep["sizes"][0]["repetitions"][1]["rss"] = {"workerMaxRssBytes": 1}
+        result = qualify(rep, ALL_FLAGS)
+        self.assertEqual(evaluation(result, "medium", "rss")["status"], "notMeasured")
+        self.assertIsNone(result["sizes"][0]["peakWorkerFootprintBytes"])
 
     def test_wall_uses_median_of_raw_samples(self):
         limit = POLICY["performance"]["fullIndex"]["medium"]["medianSeconds"]
@@ -181,11 +188,11 @@ class QualificationTests(unittest.TestCase):
     def test_rss_requires_every_sample_within_limit(self):
         limit = POLICY["performance"]["fullIndex"]["small"]["rssMiB"] * 1024**2
         rep = report(sizes=("small",))
-        rep["sizes"][0]["repetitions"][2]["rss"]["workerMaxRssBytes"] = limit + 1
+        rep["sizes"][0]["repetitions"][2]["rss"]["workerPeakFootprintBytes"] = limit + 1
         result = qualify(rep, ALL_FLAGS)
         self.assertEqual(evaluation(result, "small", "rss")["status"], "failed")
-        self.assertEqual(result["sizes"][0]["peakWorkerRssBytes"], limit + 1)
-        rep["sizes"][0]["repetitions"][2]["rss"]["workerMaxRssBytes"] = limit
+        self.assertEqual(result["sizes"][0]["peakWorkerFootprintBytes"], limit + 1)
+        rep["sizes"][0]["repetitions"][2]["rss"]["workerPeakFootprintBytes"] = limit
         self.assertEqual(evaluation(qualify(rep, ALL_FLAGS), "small", "rss")["status"], "passed")
 
     def test_storage_rows_apply_to_medium_and_large_only(self):

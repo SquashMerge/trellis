@@ -171,6 +171,7 @@ class Rusage(unittest.TestCase):
                 patch.object(RUNNER, "EVIDENCE", Path(tmp)), \
                 patch.object(RUNNER.os, "wait4", return_value=(4321, 0, usage)) as wait4, \
                 patch.object(RUNNER.os, "kill") as kill, \
+                patch.object(RUNNER, "peak_footprint_bytes", side_effect=[900, 1000]), \
                 patch.object(RUNNER, "stop_home_processes"), \
                 patch.object(RUNNER, "election_free", return_value=True), \
                 patch.object(RUNNER, "record"):
@@ -182,14 +183,15 @@ class Rusage(unittest.TestCase):
         proc.poll.assert_not_called()
         proc.wait.assert_not_called()
         factor = 1024 if sys.platform.startswith("linux") else 1
-        self.assertEqual(daemon.rusage, {"maxRssBytes": 2048 * factor})
+        self.assertEqual(daemon.rusage, {"maxRssBytes": 2048 * factor, "peakFootprintBytes": 1000})
         self.assertEqual(proc.returncode, 0)
 
 
     def test_reap_with_rusage_never_signals_already_reaped_readiness_failure(self):
         proc = Mock(pid=4321, returncode=1)
         with patch.object(RUNNER.os, "kill") as kill, patch.object(RUNNER.os, "wait4") as wait4:
-            self.assertEqual(RUNNER.reap_with_rusage(proc), {"maxRssBytes": None})
+            self.assertEqual(RUNNER.reap_with_rusage(proc),
+                             {"maxRssBytes": None, "peakFootprintBytes": None})
         kill.assert_not_called()
         wait4.assert_not_called()
 

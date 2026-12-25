@@ -7,8 +7,9 @@ See [known limitations](known-limitations.md) before you rely on it.
 ## 1. Install
 
 Check the [GitHub Releases page](https://github.com/SquashMerge/trellis/releases) for published
-archives. The commands below use `0.1.0` as an example; they do not mean that version has
-been published. Set `VERSION` to an available release. Manual and pull-request workflow
+archives. The commands below use `0.3.0` as an example; they do not mean that version has
+been published. Set `VERSION` to an available release. Archives up to 0.2.4 hold only `trellis`,
+so leave the two drivers out of the `install` and `xattr` lines for those. Manual and pull-request workflow
 artifacts are candidates, not published releases; see [Release builds](releases.md).
 
 | Platform | Target name |
@@ -17,10 +18,10 @@ artifacts are candidates, not published releases; see [Release builds](releases.
 | x86-64 Linux, glibc 2.31 or later | `x86_64-unknown-linux-gnu` |
 | ARM64 Linux, glibc 2.31 or later | `aarch64-unknown-linux-gnu` |
 
-Download the archive and its checksum, check it, and put the binary on your `PATH`:
+Download the archive and its checksum, check it, and put its three programs in one folder on your `PATH`:
 
 ```sh
-VERSION=0.1.0
+VERSION=0.3.0
 TARGET=aarch64-apple-darwin
 BASE=https://github.com/SquashMerge/trellis/releases/download/v$VERSION
 curl -fLO "$BASE/trellis-$VERSION-$TARGET.tar.gz"
@@ -28,15 +29,22 @@ curl -fLO "$BASE/trellis-$VERSION-$TARGET.tar.gz.sha256"
 
 shasum -a 256 -c "trellis-$VERSION-$TARGET.tar.gz.sha256"   # Linux: sha256sum -c
 tar xzf "trellis-$VERSION-$TARGET.tar.gz"
+# Only for a browser download on macOS, and before installing, because install copies the flag:
+# xattr -d com.apple.quarantine trellis trellis-rust-analyzer-driver trellis-pyrefly-driver
 mkdir -p ~/.local/bin
-install -m 755 trellis ~/.local/bin/trellis
+install -m 755 trellis trellis-rust-analyzer-driver trellis-pyrefly-driver ~/.local/bin/
 export PATH="$HOME/.local/bin:$PATH"
 trellis --version
 ```
 
 Add the `export` line to your shell's startup file (such as `~/.zshrc`) to keep it.
 
-The archive holds only `trellis` and `LICENSE`. The binaries aren't signed. If you downloaded the archive with a browser on macOS, clear the quarantine flag after checking the checksum: `xattr -d com.apple.quarantine trellis`.
+The archive holds these programs and `LICENSE`:
+
+- **`trellis`** is Trellis itself.
+- **`trellis-rust-analyzer-driver`** and **`trellis-pyrefly-driver`** keep Rust and Python [evidence fresh within seconds of an edit](#keep-evidence-fresh-with-a-resident-server). Trellis looks for them only in the folder that holds its own binary, and accepts only the exact builds released with it. So keep the three together, and replace all three when you upgrade. Without the drivers everything else works. TypeScript, JavaScript and Java need no extra file.
+
+The binaries aren't signed, so macOS quarantines them if you downloaded the archive with a browser. Once the checksum is right, clear that flag with the `xattr` line above, before you install.
 
 The examples below also use [`jq`](https://jqlang.org) to read Trellis's JSON output.
 
@@ -354,7 +362,7 @@ batteryGate = true      # don't start on battery
 loadGate = true         # don't start while the machine is busy
 ```
 
-Only `enabled` is needed; the rest show their defaults. A value out of range isn't clamped: the file is rejected, and `producer status` shows `invalidConfig` with the reason.
+Only `enabled` is needed; the rest show their defaults. This starts the whole producer each time. To get fresh evidence much sooner, [add a resident server](#keep-evidence-fresh-with-a-resident-server). A value out of range isn't clamped: the file is rejected, and `producer status` shows `invalidConfig` with the reason.
 
 **One manual run approves.** The file alone starts nothing. An automatic run needs an approval, and only a manual `producer run` that ends `imported` writes one. It records the trust profile, limits, executable and environment of that run. Automatic runs keep those limits: to change their memory limit, or to get a new default, run the producer by hand again. If you have changed the toolchain since, or the checkout was garbage-collected or replaced, `producer status` shows `needsApproval` with a reason, and you run the producer by hand again.
 
@@ -364,9 +372,24 @@ Trellis starts a run only when the checkout has been quiet for `quietSecs`, no i
 
 **What you see.** Each producer in `trellis producer status` has an `autoRun` object with `state` (`off`, `idle`, `scheduled`, `running`, `deferred`, `failed`, `needsApproval` or `invalidConfig`), a `reason` and the times `dueSince` and `nextEarliestStart`. While a run is scheduled or running, evidence that would say **needs re-import** says **catching up** instead. After a failure it keeps **needs re-import** with the reason `automatic re-run failed: <code>`, and Trellis doesn't try again until the checkout changes or `minIntervalSecs` has passed, whichever is later. Storage contention, such as `rebuild_in_progress` while the index is being rebuilt, isn't a failure: the re-run stays `scheduled` and is tried again once the rebuild publishes, or, if the producer had already started, once `minIntervalSecs` has passed too.
 
-**After a manual run.** A manual `producer run` never uses rust-analyzer's resident driver, which finds the calls that macros write. With `resident = true` for `rust-analyzer` and its driver installed (`producer doctor` lists it), Trellis follows each manual run with one automatic run, without an edit, and Rust says **catching up** until it ends. If that run fails, `producer status` shows `failed` with the reason, and the evidence from your manual run stays current. A manual run with other settings, such as `--cargo-features`, isn't followed by one.
-
 **Settings.** An automatic run doesn't use your manual overrides, such as `--cargo-features`. It reads settings from your project's files, as a plain `plan` does. If you rely on an override, automatic runs can differ from yours. See [known limitations](known-limitations.md#automatic-re-runs).
+
+#### Keep evidence fresh with a resident server
+
+With `resident = true`, Trellis keeps the producer running between automatic runs. After an edit it then imports only what changed:
+
+```toml
+[auto.rust-analyzer]
+enabled = true
+resident = true
+```
+
+- **It works for all four producers:** `rust-analyzer`, `pyrefly`, `scip-typescript` and `scip-java`. Rust and Python need their [driver beside `trellis`](#1-install). `trellis producer doctor --json` lists each one as `rust-analyzer resident driver` or `pyrefly resident driver`, with `present`. Without `--json`, `doctor` shows only what is missing. A root `tsconfig.json` with `references` always uses the normal command.
+- **Java** needs a Gradle build and a manual run with `--trust trusted`. Other Java runs use the normal command. The server keeps a Gradle daemon of its own, beside any that your own builds use. On a large project it held 4.5 to 5.8 GiB, and over 10 GiB after full recompiles. See [Java provisioning](semantic-evidence/producer-provisioning.md#scip-java-jdk-and-build-tool) for its memory limit and for tasks you may want to leave out.
+- **It starts sooner.** The defaults become `quietSecs = 2` and `minIntervalSecs = 5` (5 is also the lowest allowed value).
+- **It holds memory while it waits.** The server stops after `residentIdleSecs` without use (600 by default, 60 to 86400). A run that can't use the server falls back to the normal command, and `producer status` records why.
+
+**After a manual run.** A manual `producer run` never uses rust-analyzer's resident driver, which finds the calls that macros write. With `resident = true` for `rust-analyzer` and its driver installed (`present` in `producer doctor --json`), Trellis follows each manual run with one automatic run, without an edit, and Rust says **catching up** until it ends. If that run fails, `producer status` shows `failed` with the reason, and the evidence from your manual run stays current. A manual run with other settings, such as `--cargo-features`, isn't followed by one.
 
 ### Project settings
 
@@ -581,11 +604,14 @@ trellis status | jq '.semanticLanguages[] | {language, semanticState, semanticPr
 
 `partial` means Trellis knows something is missing, not that something is wrong. The results you got are valid, but they may not be all of them, so don't read a missing call or reference as proof that there is none.
 
-- **MCP answers** have `partial: true` when the answer was cut off, or when any searched file has incomplete evidence. `warnings` and the per-language coverage counts say which.
+- **MCP answers** about calls and references say it for that answer, in `completeness.status`. For calls, a file with a gap that can't matter to your question doesn't make the answer partial. For references it still does ([#1789](https://github.com/SquashMerge/trellis/issues/1789)).
+  - `complete`: every site that Trellis can see by name is accounted for. `completeness.limits` names what it can't see that way, such as aliases, function values, re-exports and dynamic dispatch. A function that is only passed as a callback can be `complete` with 0 callers. See [what `complete` leaves out](known-limitations.md#what-complete-leaves-out).
+  - `textual` (callers only): Trellis can't prove the list is complete, but a text search of the code it couldn't measure doesn't find the name either, apart from the places listed in `gapCandidates`. That search can't see names that a macro puts together, or files that a build generates and Rust includes from `OUT_DIR`; `unverifiedIncludes` counts the files with such an include.
+  - `partial`: something may be missing, or the answer was cut off. `completeness` and `warnings` say what.
 - **`trellis status`** counts each language's files as complete, partial or failed under `coverage`. `coverage.summary` gives the common reasons, failed first, such as `partial: 1 · native macro/attribute gaps only` or `failed: 2 · not in producer output; partial: 1 · native macro/attribute gaps only`.
 - **`failed` under `coverage`** means the imported evidence doesn't cover a file. Usually the file wasn't compiled, as with Rust behind a feature that no target requires (see [Project settings](#project-settings)), or it changed after the import.
 
-The most common cause is Rust macros. A macro Trellis can't see into is shown as a boundary, and the file counts as partial. See [known limitations](known-limitations.md#rust-macros).
+The most common cause is Rust macros. A macro Trellis can't see into is shown as a boundary, and the file counts as partial under `coverage`. See [known limitations](known-limitations.md#rust-macros).
 
 ### Stale and possibly stale
 
