@@ -1582,6 +1582,9 @@
                     "meaning"
                   ]
                 },
+                "note": {
+                  "type": "string"
+                },
                 "searchIndex": {
                   "additionalProperties": false,
                   "properties": {
@@ -1628,6 +1631,7 @@
               },
               "required": [
                 "match",
+                "note",
                 "hits"
               ],
               "then": {
