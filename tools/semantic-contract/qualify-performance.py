@@ -121,7 +121,7 @@ def evaluate_size(entry, size, limit, flags, host_ok, smoke):
                 evaluations[criterion] = verdict(
                     "passed" if value <= limit["wallSeconds"] else "failed", value, None, limit["wallSeconds"])
         elif criterion == "rss":
-            samples = pairs(lambda r: (dig(r, "rss", "workerMaxRssBytes"), 1))
+            samples = pairs(lambda r: (dig(r, "rss", "workerPeakFootprintBytes"), 1))
             evaluations[criterion] = judge(samples, limit["rssBytes"], missing)
         elif criterion == "steadyAbsolute":
             samples = pairs(lambda r: (storage(r, "steady", "total"), 1))
@@ -137,9 +137,9 @@ def evaluate_size(entry, size, limit, flags, host_ok, smoke):
                 samples = [None]
             evaluations[criterion] = judge(samples, limit["peakToSteadyMultiplier"], missing, ratio=True)
     walls = [dig(rep, "interval", "wallSeconds") for rep in completed]
-    rsses = [dig(rep, "rss", "workerMaxRssBytes") for rep in completed]
+    footprints = [dig(rep, "rss", "workerPeakFootprintBytes") for rep in completed]
     entry["median"] = {"wallSeconds": median(walls) if complete and all(number(w) for w in walls) else None}
-    entry["peakWorkerRssBytes"] = max(rsses) if complete and all(number(r) for r in rsses) else None
+    entry["peakWorkerFootprintBytes"] = max(footprints) if complete and all(number(f) for f in footprints) else None
     entry["evaluations"] = evaluations
     return evaluations
 
