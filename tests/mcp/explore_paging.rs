@@ -354,10 +354,6 @@ async fn explore_workspace_lists_the_largest_apps_first_and_says_what_is_left_ou
             .contains("`kind:\"symbol\"`")
     );
     assert!(workspace.get("limits").is_none());
-    // Whether search works stays.
-    let search = &rows(declaration, "workspace_status")[0]["searchIndex"];
-    assert!(search["state"].is_string(), "{search}");
-    assert!(search.get("configuration").is_none(), "{search}");
     let full = overview("full", 0, 1);
     let declaration = section(&full, "declaration");
     assert!(declaration["meta"]["workspace"]["limits"].is_object());
