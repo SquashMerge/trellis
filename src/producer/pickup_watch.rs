@@ -7,7 +7,7 @@
 //! could not be armed, a dropped event and a directory that appeared later.
 
 use super::state::PickupConfig;
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -322,12 +322,15 @@ fn arm(shared: &Shared, producer: &str, artifact: &Path) -> Option<RecommendedWa
     let tx = shared.tx.clone();
     let producer = producer.to_owned();
     let watched = parent.to_path_buf();
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
+    let handler = move |event: notify::Result<Event>| {
         if pickup_relevant(&event, &watched, &name) {
             let _ = tx.send(Msg::Event(producer.clone()));
         }
-    })
-    .ok()?;
+    };
+    // `pickup_relevant` drops every access event, so none is subscribed to (#1944). Whether
+    // links are followed matters only to a recursive watch: this one always resolves `parent`.
+    let config = Config::default().with_event_kinds(EventKindMask::CORE);
+    let mut watcher = RecommendedWatcher::new(handler, config).ok()?;
     watcher.watch(parent, RecursiveMode::NonRecursive).ok()?;
     Some(watcher)
 }
