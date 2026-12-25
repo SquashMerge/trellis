@@ -1,10 +1,14 @@
 //! #1908: a diff across two worktrees pairs a declaration rule's instances, whose declarations
 //! have another SID in each worktree.
-use super::access_tests::snapshot_in;
-use super::diff::{DiffSide, SemanticStanding, diff};
+use super::access_tests::{check, snapshot_in};
+use super::declarations::portable_id;
+use super::diff::{
+    DiffFacts, DiffSide, DocumentPath, FactsSide, SemanticStanding, diff, diff_facts,
+};
 use super::inheritance_tests::{bind_call, produce};
 use crate::references::Snapshot;
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Whatever the role selects may not call `forbidden`. Each call of `bad1`, `bad2` and `bad3`
 /// is bound to it.
@@ -24,12 +28,16 @@ fn worktree(root: &tempfile::TempDir, path: &str, body: &str) -> Snapshot {
     snapshot
 }
 
-fn compared(base: &Snapshot, head: &Snapshot, worktrees: bool) -> Value {
-    let (base, head) = (
-        super::access_tests::check(RULE, base),
-        super::access_tests::check(RULE, head),
-    );
-    let standing = ["src/a.ts", "src/b.ts"]
+/// A side's facts, as a core digests them.
+fn facts(snapshot: &Snapshot) -> DiffFacts {
+    let base = super::evaluate::prepare(&super::parse(RULE).unwrap(), snapshot, &mut || Ok(()));
+    DiffFacts::of(&check(RULE, snapshot), &mut || Ok(()))
+        .unwrap()
+        .with_portable(base.unwrap().portable())
+}
+
+fn standing() -> BTreeMap<DocumentPath, SemanticStanding> {
+    ["src/a.ts", "src/b.ts"]
         .map(|path| {
             (
                 ("typescript".to_owned(), path.to_owned()),
@@ -37,15 +45,19 @@ fn compared(base: &Snapshot, head: &Snapshot, worktrees: bool) -> Value {
             )
         })
         .into_iter()
-        .collect();
-    let side = |check, workspace: &'static str| DiffSide {
-        check,
+        .collect()
+}
+
+fn compared(base: &Snapshot, head: &Snapshot, worktrees: bool) -> Value {
+    let (base, head, standing) = (facts(base), facts(head), standing());
+    let side = |facts, workspace: &'static str| FactsSide {
+        facts,
         standing: &standing,
         workspace: worktrees.then_some(workspace),
         guards: None,
         explain: true,
     };
-    diff(side(&base, "/base"), side(&head, "/head"), &mut || Ok(())).unwrap()
+    diff_facts(side(&base, "/base"), side(&head, "/head"), &mut || Ok(())).unwrap()
 }
 
 /// The answer across two worktrees whose one file has `base` and `head` in it.
@@ -58,7 +70,7 @@ fn across(base: &str, head: &str) -> Value {
         let declarations = snapshot.documents[0].declarations.iter();
         declarations
             .map(|d| d.syntax_id.clone())
-            .collect::<std::collections::BTreeSet<_>>()
+            .collect::<BTreeSet<_>>()
     };
     assert!(ids(&base).is_disjoint(&ids(&head)));
     compared(&base, &head, true)
@@ -136,4 +148,56 @@ fn a_file_at_another_path_does_not_pair_across_worktrees() {
     let head = worktree(&two, "src/b.ts", body);
     let answer = compared(&base, &head, true);
     assert_eq!(answer["counts"], counts(1, 1, 0), "{answer}");
+}
+
+/// Two revisions of one checkout still pair by SID: the answer is the one without any identity
+/// across worktrees, byte for byte.
+#[test]
+fn a_diff_of_two_revisions_is_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+    let path = "src/a.ts";
+    let base = worktree(
+        &root,
+        path,
+        "function kept() { bad1(); }\nfunction gone() { bad2(); }\nfunction run() {}\n",
+    );
+    let head = worktree(
+        &root,
+        path,
+        "function run() { bad1(); }\nfunction kept() { return () => bad2(); }\nfunction added() { bad3(); }\n",
+    );
+    let answer = compared(&base, &head, false);
+    assert_eq!(answer["counts"], counts(2, 1, 1), "{answer}");
+    let (base, head, standing) = (check(RULE, &base), check(RULE, &head), standing());
+    let side = |check| DiffSide {
+        check,
+        standing: &standing,
+        workspace: None,
+        guards: None,
+        explain: true,
+    };
+    let by_sid = diff(side(&base), side(&head), &mut || Ok(())).unwrap();
+    assert_eq!(answer.to_string(), by_sid.to_string());
+}
+
+/// Every declaration of a file has its own identity, which is the same in each worktree, also
+/// one without a name or a lookup key.
+#[test]
+fn every_declaration_has_an_identity_across_worktrees() {
+    let body = "function run() { return () => () => bad1(); }\nfunction run() { [1].map(function () { bad2(); }); }\nclass A { run() {} static { bad3(); } }\n";
+    let ids = |path: &str| {
+        let root = tempfile::tempdir().unwrap();
+        let snapshot = worktree(&root, path, body);
+        let declarations = &snapshot.documents[0].declarations;
+        assert!(declarations.iter().any(|d| d.kind == "anonymousFunction"));
+        let ids: Vec<_> = declarations
+            .iter()
+            .map(|d| portable_id(d).unwrap())
+            .collect();
+        assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), ids.len());
+        ids
+    };
+    assert_eq!(ids("src/a.ts"), ids("src/a.ts"));
+    let elsewhere: BTreeSet<_> = ids("src/b.ts").into_iter().collect();
+    assert!(ids("src/a.ts").iter().all(|id| !elsewhere.contains(id)));
 }

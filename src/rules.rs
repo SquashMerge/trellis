@@ -1044,11 +1044,19 @@ pub(crate) struct DocumentRuleRows {
     /// forbids unassigned files and the module is production; it is reported only when no
     /// layer assigns the file.
     unassigned: Option<Value>,
+    /// The identity across worktrees (#1908) of each declaration with a row in `instances`, by SID.
+    portable: BTreeMap<String, String>,
 }
 
 impl RulesBase {
     pub(crate) fn work_limit(&self) -> usize {
         self.limit
+    }
+
+    /// The identity across worktrees of every declaration with an instance (#1908), by SID.
+    pub(crate) fn portable(&self) -> BTreeMap<String, String> {
+        let documents = self.documents.iter();
+        documents.flat_map(|rows| rows.portable.clone()).collect()
     }
 
     /// Set the evaluation's work allowance, for a budget-boundary test.
@@ -1084,8 +1092,9 @@ impl RulesBase {
                         instances,
                         test_only,
                         unassigned,
+                        portable,
                     } = rows.as_ref();
-                    json!([instances, test_only, unassigned])
+                    json!([instances, test_only, unassigned, portable])
                 })
                 .collect::<Vec<_>>(),
             "workUsed": work_used,

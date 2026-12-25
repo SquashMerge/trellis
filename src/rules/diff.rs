@@ -78,7 +78,8 @@ pub(crate) struct FactsSide<'a> {
 }
 
 /// A rule instance's identity across revisions: the portable exception key for pairs, and
-/// the declaration's SID for a declaration rule. Sorted by source path first.
+/// the declaration's SID for a declaration rule, paired across worktrees by
+/// [`SideView::pair_with`]. Sorted by source path first.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
     source_path: String,
@@ -130,6 +131,8 @@ pub(crate) struct DiffFacts {
     semantic: bool,
     /// What the change guards compare, from this check itself.
     guards: Guards,
+    /// #1908: the identity across worktrees of each declaration with an instance, by SID.
+    portable: BTreeMap<String, String>,
     /// This side's pin, at which its hints explain.
     pin: Value,
     rules_file: Value,
@@ -138,6 +141,8 @@ pub(crate) struct DiffFacts {
 /// One side of one diff: its facts, and what this diff adds to them.
 struct SideView<'a> {
     facts: &'a DiffFacts,
+    /// #1908: the entries of the base worktree, under the later side's SIDs.
+    paired: Option<BTreeMap<Key, &'a Entry>>,
     /// #1273: the guards of the side's checkout-wide check, when the read is scoped.
     wide: Option<Guards>,
     /// #1269: as the lacking side, whether each package's declarations lost a prerequisite
@@ -431,9 +436,15 @@ impl DiffFacts {
             nested_unproved,
             semantic,
             guards: Guards::of(checked, check)?,
+            portable: BTreeMap::new(),
             pin: pin_of(checked),
             rules_file: checked["rulesFile"].clone(),
         })
+    }
+
+    /// The facts with the identity across worktrees of each declaration, by SID (#1908).
+    pub(crate) fn with_portable(self, portable: BTreeMap<String, String>) -> Self {
+        Self { portable, ..self }
     }
 }
 
@@ -460,6 +471,7 @@ impl<'a> SideView<'a> {
     fn of(side: &FactsSide<'a>, check: &mut impl FnMut() -> Result<()>) -> Result<Self> {
         Ok(Self {
             facts: side.facts,
+            paired: None,
             wide: side
                 .guards
                 .map(|wide| Guards::of(wide, check))
@@ -471,6 +483,35 @@ impl<'a> SideView<'a> {
         })
     }
 
+    /// #1908: this base worktree's declarations are `head`'s where both have an instance of
+    /// one: each worktree has its own source set, so their SIDs differ.
+    fn pair_with(&mut self, head: &DiffFacts) {
+        let there: BTreeMap<_, _> = head.portable.iter().map(|(sid, id)| (id, sid)).collect();
+        let entries = self.facts.entries.iter().map(|(key, entry)| {
+            let mut key = key.clone();
+            let portable = self.facts.portable.get(&key.sid);
+            if let Some(sid) = portable.and_then(|id| there.get(id)) {
+                key.sid = (*sid).clone();
+            }
+            (key, entry)
+        });
+        self.paired = Some(entries.collect());
+    }
+
+    fn entry(&self, key: &Key) -> Option<&'a Entry> {
+        match &self.paired {
+            Some(paired) => paired.get(key).copied(),
+            None => self.facts.entries.get(key),
+        }
+    }
+
+    fn keys(&self) -> Vec<&Key> {
+        match &self.paired {
+            Some(paired) => paired.keys().collect(),
+            None => self.facts.entries.keys().collect(),
+        }
+    }
+
     /// What the change guards compare, checkout-wide (#1273).
     fn guards(&self) -> &Guards {
         self.wide.as_ref().unwrap_or(&self.facts.guards)
@@ -478,13 +519,12 @@ impl<'a> SideView<'a> {
 
     /// An unexcepted production deviation.
     fn deviates(&self, key: &Key) -> bool {
-        self.entries
-            .get(key)
+        self.entry(key)
             .is_some_and(|entry| entry.status == "deviates" && !entry.excepted)
     }
 
     fn excepted(&self, key: &Key) -> bool {
-        self.entries.get(key).is_some_and(|entry| entry.excepted)
+        self.entry(key).is_some_and(|entry| entry.excepted)
     }
 
     /// Whether a manifest a declaration of `destination` (as `has` describes it) needs
@@ -553,7 +593,7 @@ fn reasons(key: &Key, has: &SideView<'_>, lacks: &SideView<'_>) -> Vec<&'static 
     if key.rule == UNASSIGNED {
         return Vec::new();
     }
-    let entry = &has.entries[key];
+    let entry = has.entry(key).expect("the side has the instance");
     // #1269: a dependency declaration follows from the manifests alone, never from the source
     // file's references or semantic evidence, so weaker source evidence on the other side
     // cannot hide it: it is new or fixed when the member's manifest, and (#1569) its own
@@ -569,8 +609,7 @@ fn reasons(key: &Key, has: &SideView<'_>, lacks: &SideView<'_>) -> Vec<&'static 
     let source = (key.source_language.clone(), key.source_path.clone());
     let mut reasons = Vec::new();
     if lacks
-        .entries
-        .get(key)
+        .entry(key)
         .is_some_and(|other| other.status == "unknown")
     {
         reasons.push("unknown");
@@ -622,7 +661,7 @@ fn reasons(key: &Key, has: &SideView<'_>, lacks: &SideView<'_>) -> Vec<&'static 
 
 /// One side's view of an identity: its status, whether excepted, and its reference count.
 fn side_value(context: &SideView<'_>, key: &Key) -> Value {
-    context.entries.get(key).map_or(Value::Null, |entry| {
+    context.entry(key).map_or(Value::Null, |entry| {
         json!({"status":entry.status,"excepted":entry.excepted,"referenceCount":entry.references})
     })
 }
@@ -663,7 +702,7 @@ fn change(
     from: &SideView<'_>,
     extra: Option<(&str, Vec<&'static str>)>,
 ) -> Result<Value> {
-    let entry = &from.entries[key];
+    let entry = from.entry(key).expect("the side has the instance");
     let instance = &entry.instance;
     let mut value = json!({
         "rule": key.rule,
@@ -684,8 +723,7 @@ fn change(
     let hint = if from.explain {
         Some((from, instance))
     } else {
-        base.entries
-            .get(key)
+        base.entry(key)
             .filter(|_| base.explain)
             .map(|entry| (base, &entry.instance))
     };
@@ -746,9 +784,12 @@ pub(crate) fn diff_facts(
     let base_workspace = base
         .workspace
         .map(|root| json!({"root": root, "rulesFile": base.facts.rules_file}));
-    let base = SideView::of(&base, check)?;
+    let mut base = SideView::of(&base, check)?;
     let head = SideView::of(&head, check)?;
-    let keys: BTreeSet<&Key> = base.entries.keys().chain(head.entries.keys()).collect();
+    if base_workspace.is_some() {
+        base.pair_with(head.facts);
+    }
+    let keys: BTreeSet<&Key> = base.keys().into_iter().chain(head.keys()).collect();
     let (mut new, mut fixed, mut unconfirmed, mut unchanged, mut exceptions) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for key in keys {

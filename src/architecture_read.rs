@@ -1117,6 +1117,17 @@ impl EvidenceResponse {
         )
     }
 
+    /// What a rules diff reads of `checked`, a `rules check` of `core` under `config`.
+    fn rules_diff_facts(
+        config: &crate::rules::Config,
+        core: &ArchitectureCore,
+        checked: &serde_json::Value,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<crate::rules::DiffFacts> {
+        let facts = crate::rules::DiffFacts::of(checked, check)?;
+        Ok(facts.with_portable(core.rules(config)?.portable()))
+    }
+
     /// A rules diff of two sides, each evaluated as `rules check` evaluates it in its own
     /// read, under its own rules file, then compared. Across two worktrees (#1459) each side
     /// is its worktree's read.
@@ -1145,7 +1156,7 @@ impl EvidenceResponse {
                     |check| {
                         let checked =
                             Self::rules_diff_check_at(&side, input.config, input.core, check)?;
-                        crate::rules::DiffFacts::of(&checked, check)
+                        Self::rules_diff_facts(input.config, input.core, &checked, check)
                     },
                 )?);
                 continue;
@@ -1169,7 +1180,9 @@ impl EvidenceResponse {
                 WIDE_DIFF_CHECKS.with(|count| count.set(count.get() + 1));
                 wide.push(evaluate(&side)?);
             }
-            evaluated.push(Arc::new(crate::rules::DiffFacts::of(
+            evaluated.push(Arc::new(Self::rules_diff_facts(
+                input.config,
+                input.core,
                 &checked,
                 &mut *check,
             )?));
@@ -1502,7 +1515,7 @@ impl EvidenceResponse {
             .and_then(|(part, payload)| {
                 // Digested as a diff reads it: the payload itself is not kept.
                 let payload = payload.context("rules check payload absent")?;
-                let facts = crate::rules::DiffFacts::of(&payload, &mut tracked);
+                let facts = Self::rules_diff_facts(config, core, &payload, &mut tracked);
                 Ok((part, facts))
             });
             match bounded {
