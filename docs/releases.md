@@ -105,7 +105,8 @@ parity reference corpus described in
 is on the release machine and matches
 [`reference-corpus.json`](semantic-search-eval/reference-corpus.json):
 `tools/semantic-search/check-parity.py --verify-reference` must pass. A missing or
-changed corpus blocks the release until it is restored or rebuilt, so that the next
+changed corpus blocks the release until it is restored or rebuilt
+(`tools/semantic-search/rebuild-reference.py --root <folder>`), so that the next
 model, Candle or embedding change can still be checked.
 
 ### Installed-binary MCP dogfood
