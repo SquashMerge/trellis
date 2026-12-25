@@ -11475,6 +11475,12 @@ fn producer_reference_sql_fault_rolls_back_selection_and_retirement_collects_evi
 }
 
 fn partial_calls_mcp_world() -> World {
+    partial_calls_world_beside(&[])
+}
+
+/// The partial-calls capture, whose only admitted document `src/lib.rs` has `reference` gaps,
+/// beside captured documents the producer excluded.
+fn partial_calls_world_beside(excluded: &[(&str, &str)]) -> World {
     let world = world_with(
         |root| {
             fs::create_dir_all(root.join(".git")).unwrap();
@@ -11486,11 +11492,16 @@ fn partial_calls_mcp_world() -> World {
                 &Path::new(RUST_ANALYZER_PARTIAL_CALLS).join("workspace"),
                 root,
             );
+            write_files(root, excluded);
         },
         true,
     );
     let mut fixture = world.fixture().reference("rust-analyzer");
-    let docs = fixture.paths("rust");
+    for (path, _) in excluded {
+        fixture.exclude("rust", path, "unsupported");
+    }
+    let mut docs = fixture.paths("rust");
+    docs.retain(|doc| excluded.iter().all(|(path, _)| doc.path != *path));
     let ordinal = fixture.artifact("rust", docs);
     fixture.override_artifact_raw(
         ordinal,
@@ -11572,9 +11583,16 @@ fn rust_scope_edit_falls_back_without_losing_real_partial_metadata() {
     assert_eq!(work["fullFallbacks"], 1, "{work}");
     assert_eq!(
         work["fallbackReasons"],
-        json!(["producer reference destination discovery differs"]),
+        json!(["producer_reference_inputs_changed"]),
         "{work}"
     );
+    // #1907: the fallback is certain, so S goes to FULL before any witness work. The one
+    // destination index is FULL's own.
+    assert_eq!(work["witnessProofReads"], 0, "{work}");
+    assert_eq!(work["currentTargetRows"], 0, "{work}");
+    assert_eq!(work["currentTargetLookups"], json!([]), "{work}");
+    assert_eq!(work["reusedDocuments"], json!([]), "{work}");
+    assert_eq!(work["destinationIndexBuilds"], 1, "{work}");
     let after = world
         .store
         .semantic_at(world.store.index_baseline().unwrap())
@@ -11588,6 +11606,94 @@ fn rust_scope_edit_falls_back_without_losing_real_partial_metadata() {
             .reasons,
         reasons
     );
+}
+
+/// #1907: `edits`, where `None` deletes, over the partial-calls capture beside `excluded`: S
+/// takes the witnessed route, or goes to FULL before any witness work. Both equal FULL.
+fn assert_gapped_route(excluded: &[(&str, &str)], edits: &[(&str, Option<&str>)], witnessed: bool) {
+    let world = partial_calls_world_beside(excluded);
+    let counts = world._state.path().join("work-counts.json");
+    world.work_counts(&counts);
+    world.full_oracle(true);
+    let (last, rest) = edits.split_last().unwrap();
+    for (path, text) in rest {
+        match text {
+            Some(text) => write_files(&world.root, &[(path, text)]),
+            None => fs::remove_file(world.root.join(path)).unwrap(),
+        }
+    }
+    let work = if last.0 == ".gitignore" {
+        // A config change is never a document-local publication.
+        write_files(&world.root, &[(last.0, last.1.unwrap())]);
+        world.republish_with_rejoin();
+        serde_json::from_slice(&fs::read(&counts).unwrap()).unwrap()
+    } else {
+        local_edit(&world, last.0, last.1.unwrap(), &counts)
+    };
+    let label = format!("{edits:?}: {work}");
+    if witnessed {
+        assert_eq!(work["witnessedRejoins"], 1, "{label}");
+        assert_eq!(work["fallbackReasons"], json!([]), "{label}");
+    } else {
+        assert_eq!(work["witnessedRejoins"], 0, "{label}");
+        assert_eq!(
+            work["fallbackReasons"],
+            json!(["producer_reference_inputs_changed"]),
+            "{label}"
+        );
+        assert_eq!(work["witnessProofReads"], 0, "{label}");
+        assert_eq!(work["reusedDocuments"], json!([]), "{label}");
+    }
+}
+
+const UNGAPPED: &str = "pub fn plain() {}\n";
+/// A derive is an unmeasured attribute, so its document has a `reference` gap.
+const GAPPED: &str = "#[derive(Debug)]\npub struct Gapped;\n";
+
+/// Any changed, added or deleted document of the producer's languages, or a changed config,
+/// is bound for FULL while the gapped `src/lib.rs` is unchanged.
+#[test]
+fn edits_beside_an_unchanged_gapped_document_go_to_full_early() {
+    let beside = [("src/a.rs", UNGAPPED), ("src/z.rs", UNGAPPED)];
+    let edited = "pub fn plain() { let _ = 1; }\n";
+    let unrelated = ("unrelated.js", Some("function unrelated() {}\n"));
+    for edits in [
+        vec![("src/z.rs", Some(edited))],
+        vec![("src/a.rs", None), ("src/z.rs", Some(edited))],
+        vec![("src/z.rs", None), unrelated],
+        vec![("src/added.rs", Some(UNGAPPED))],
+        vec![(".gitignore", Some("nothing-here/\n"))],
+    ] {
+        assert_gapped_route(&beside, &edits, false);
+    }
+}
+
+/// The passes page through the documents, 64 a step: the gapped `src/lib.rs`, the changed
+/// document and the added one all sort after the first page.
+#[test]
+fn a_change_past_the_first_page_goes_to_full_early() {
+    let paths: Vec<String> = (0..70).map(|n| format!("src/a{n:02}.rs")).collect();
+    let mut beside: Vec<_> = paths.iter().map(|path| (path.as_str(), UNGAPPED)).collect();
+    beside.push(("src/z.rs", UNGAPPED));
+    let edited = "pub fn plain() { let _ = 1; }\n";
+    assert_gapped_route(&beside, &[("src/z.rs", Some(edited))], false);
+    assert_gapped_route(&beside, &[("src/zz.rs", Some(UNGAPPED))], false);
+}
+
+/// Only a certain fallback goes to FULL early. The one admitted gapped document's own edit
+/// fails on its bytes without settling, an excluded gapped document never settles, and another
+/// language's edit changes none of the producer's documents.
+#[test]
+fn edits_a_gapped_document_can_survive_stay_witnessed() {
+    let source =
+        fs::read_to_string(Path::new(RUST_ANALYZER_PARTIAL_CALLS).join("workspace/src/lib.rs"))
+            .unwrap();
+    let edited = format!("{source}pub fn added() {{}}\n");
+    assert_gapped_route(&[], &[("src/lib.rs", Some(&edited))], true);
+    let beside = [("src/excluded.rs", GAPPED), ("src/z.rs", UNGAPPED)];
+    assert_gapped_route(&beside, &[("src/lib.rs", Some(&edited))], true);
+    let unrelated = ("unrelated.js", Some("function unrelated() {}\n"));
+    assert_gapped_route(&beside, &[unrelated], true);
 }
 
 /// #930: during semantic catch-up after an edit, the unchanged documents are `olderBasis`
