@@ -12603,15 +12603,20 @@ forbid = [{{ calls = "helper" }}]
                         let small = mcp.success(name, pinned(query));
                         let items = full["data"]["hits"].as_array().unwrap();
                         assert!(items.iter().any(|item| item["name"] == "helper"), "{full}");
-                        assert_eq!(small["data"]["hits"].as_array().unwrap(), &items[..1]);
+                        // Hits that agree state a field once, in `data.defaults`.
+                        let first = small["data"]["hits"].as_array().unwrap();
+                        assert_eq!(first.len(), 1, "{small}");
+                        assert_eq!(first[0]["target"], items[0]["target"]);
                     }
                 }
                 // #818: no viewer reads status in this fixture, so a checked target is
                 // `no_viewer`; a missing path is `not_found`. Both are typed answers.
                 "trellis_show" => {
                     for (path, outcome) in [(path, "no_viewer"), ("absent.rs", "not_found")] {
-                        let reply = mcp
-                            .success(name, pinned(json!({"view":"source","path":path,"line":1})));
+                        let reply = mcp.success(
+                            name,
+                            pinned(json!({"view":"source","target":path,"line":1})),
+                        );
                         assert_eq!(reply["data"]["outcome"], outcome, "{reply}");
                     }
                 }
@@ -15616,9 +15621,8 @@ async fn incoming_calls_keep_unbound_name_matches() {
 /// `src/main.js` calls its own `plain` twice. Fresh, both calls are `boundHere`. An edit
 /// then adds a second `plain` in `src/other.js`, so the JavaScript evidence is possibly
 /// stale and #724 cannot leave those calls out of the new `plain`'s answer: they are
-/// `pointsElsewhere` there, and `pointsHere` in the old `plain`'s answer. Since #1638 (owner
-/// ruling 2026-12-10) the new `plain`'s answer leaves them out and counts them by default,
-/// .
+/// `pointsElsewhere` there, and `pointsHere` in the old `plain`'s answer. Explore lists
+/// them for both, as a stale binding leaves no caller out (#1783).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn incoming_callers_say_what_their_fresh_or_stale_binding_names() {
     let files = ["src/lib.js", "src/main.js"];
@@ -15696,17 +15700,11 @@ async fn incoming_callers_say_what_their_fresh_or_stale_binding_names() {
     for item in page["data"]["callers"].as_array().unwrap() {
         assert_eq!(item["freshness"], "possiblyStale", "{page}");
     }
-    // #1638: by default both calls are left out and counted, under the same tag.
+    // #1783: only a fresh binding leaves a caller out, so both are listed under the same tag.
     let page = incoming(&mut mcp, &other);
-    assert_eq!(page["data"]["callers"], json!([]), "{page}");
-    assert_eq!(page["data"]["pointsElsewhereOmitted"], 2, "{page}");
-    assert_eq!(
-        page["data"]["bindingMatches"],
-        json!({"boundHere":0,"pointsHere":0,"pointsElsewhere":2,"noTarget":0}),
-        "{page}"
-    );
+    assert_page(&page, &caller, "pointsElsewhere", 2);
     assert!(
-        page["data"].get("boundElsewhereOmitted").is_none(),
+        page["data"].get("pointsElsewhereOmitted").is_none(),
         "{page}"
     );
     mcp.finish();

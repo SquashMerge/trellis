@@ -9,6 +9,19 @@ use std::collections::BTreeSet;
 /// More references than a page of any limit under test holds.
 const REFERENCES: u16 = 12;
 
+/// Leaves out what differs by page: the indexes into its own documents and proofs, and the
+/// optional name hints, which give way to rows when a page is full.
+fn same_on_every_page(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            fields.retain(|name, _| !["doc", "ref", "nativeCandidates"].contains(&name.as_str()));
+            fields.values_mut().for_each(same_on_every_page);
+        }
+        Value::Array(items) => items.iter_mut().for_each(same_on_every_page),
+        _ => {}
+    }
+}
+
 /// Every page of `aspect`'s rows, tagged, read at the first page's basis. Each page agrees
 /// with its own cursor and carries the whole stream's total.
 fn pages(
@@ -37,7 +50,8 @@ fn pages(
                 "{section}"
             );
         }
-        let rows = typed_rows(section);
+        let mut rows = typed_rows(section);
+        rows.iter_mut().for_each(same_on_every_page);
         assert!(!rows.is_empty() && rows.len() <= limit, "{section}");
         if let Some(next) = next.as_u64() {
             let end = arguments["offset"].as_u64().unwrap() + rows.len() as u64;
@@ -86,10 +100,12 @@ async fn reference_paging_pinned_pages_list_calls_then_every_reference_once() {
                 }
                 streams.push(rows);
             }
-            assert!(
-                streams.windows(2).all(|pair| pair[0] == pair[1]),
-                "{aspect} {detail}"
-            );
+            for pair in streams.windows(2) {
+                for (left, right) in pair[0].iter().zip(&pair[1]) {
+                    assert_eq!(left, right, "{aspect} {detail}");
+                }
+                assert_eq!(pair[0].len(), pair[1].len(), "{aspect} {detail}");
+            }
             let rows = &streams[0];
             assert_eq!(rows.len(), 1 + usize::from(REFERENCES));
             assert_ne!(rows[0]["type"], "references", "{aspect} {detail}");
