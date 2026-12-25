@@ -664,6 +664,18 @@ test("a release waits for every job of its workflow", () => {
   const suite = jobs.get("suite");
   const runners = [...jobs.get("candidate").matchAll(/- os: (\S+)/g)].map((match) => match[1]);
   assert.equal(runners.length, 3);
+  // The suite tests the commit that the candidate is built from.
+  for (const name of ["suite", "candidate"]) {
+    assert.match(jobs.get(name), /^      - uses: actions\/checkout@\S+\n        with:\n(?: {10}.*\n)*? {10}ref: \$\{\{ github\.sha \}\}$/m, name);
+  }
+  // The archives keep running on the oldest supported systems: macOS 14 and glibc 2.31.
+  const steps = jobs.get("candidate").split(/^      - /m);
+  const step = (name) => steps.find((step) => step.startsWith(`name: ${name}\n`)) ?? "";
+  assert.match(step("Build macOS release candidate (Metal enabled)"), /^          MACOSX_DEPLOYMENT_TARGET: '14\.0'$/m);
+  const baseline = step("Audit ELF and execute archived bytes on baseline userspace");
+  assert.match(baseline, /^        if: runner\.os == 'Linux'$/m);
+  assert.match(baseline, /^          docker run .* trellis-release-glibc231 .* audit-elf --binary extracted\/trellis /m);
+  assert.match(baseline, /^          docker run .* trellis-release-glibc231 .*release-smoke\.py --binary extracted\/trellis /m);
   assert.match(suite, /^    runs-on: \$\{\{ matrix\.os \}\}$/m);
   assert.deepEqual(suite.match(/^        os: \[(.*)\]$/m)[1].split(", ").sort(), runners.sort());
   assert.deepEqual(suite.match(/^        part: \[(.*)\]$/m)[1].split(", ").sort(), [...suite.matchAll(/- part: (\w+)\n +lanes:/g)].map((match) => match[1]).sort());
@@ -671,14 +683,19 @@ test("a release waits for every job of its workflow", () => {
   for (const entry of suite.split(/^ {10}- /m).slice(1).filter((entry) => /^ *lanes:/m.test(entry))) assert.doesNotMatch(entry.split("    runs-on:")[0], /\bos:/);
   assert.match(suite, /^      - name: Native suite lanes\n        if: matrix\.lanes\n        run: \.\/tools\/verify \$\{\{ matrix\.lanes \}\}$/m);
   assert.match(suite, /^ +- os: macos-15\n +part: metal$/m);
-  const metal = suite.match(/^        if: matrix\.part == 'metal'\n(?: {8,}.*\n)*? {8}run: \|\n((?: {10}.*\n?)+)/m)[1];
-  assert.deepEqual(metal.split("\n").map((line) => line.trim()).filter((line) => line.startsWith("cargo ")), [
+  const metal = suite.match(/^        if: matrix\.part == 'metal'\n(?: {8,}.*\n)*? {8}run: \|\n((?:(?: {10}.*)?\n)+)/m)[1];
+  assert.deepEqual(metal.split("\n").map((line) => line.trim()).filter(Boolean), [
+    "node tools/verify-env.mjs",
     "cargo clippy --locked --all-targets --no-default-features --features metal -- -D warnings",
     "cargo nextest run --locked --all-targets --no-fail-fast --no-default-features --features test-support,metal",
   ]);
-  // Each `lanes:` line holds nothing but lanes: a comment at its end would hide one that no longer runs.
-  for (const [line] of suite.matchAll(/^ *lanes:.*$/gm)) assert.match(line, /^ *lanes:(?: --lane \w+)+$/);
-  const lanes = [...suite.matchAll(/--lane (\w+)/g)].map((match) => match[1]);
+  // Each `lanes:` line holds nothing but lanes, and no line continues it: a comment at its end would
+  // hide a lane that no longer runs.
+  const lanes = [...suite.matchAll(/^( *)lanes:(.*)\n( *)/gm)].flatMap(([, indent, line, next]) => {
+    assert.match(line, /^(?: --lane \w+)+$/);
+    assert.ok(next.length <= indent.length, line);
+    return line.split(" --lane ").slice(1);
+  });
   const defaults = readFileSync(join(ROOT, "tools/verify"), "utf8").match(/^default_lanes="(.*)"$/m)[1];
   assert.deepEqual(lanes.sort(), defaults.split(" ").sort());
 });
