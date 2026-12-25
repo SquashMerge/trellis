@@ -203,6 +203,10 @@ pub trait GraphSource {
         Ok((!eligible).then(|| endpoint_reason(target.projection.as_ref())))
     }
     fn document(&mut self, key: &DocumentKey) -> Result<Arc<DocumentFacts>>;
+    /// The document's source bytes (#1855); `None` for a source that holds facts alone.
+    fn source_bytes(&mut self, _key: &DocumentKey) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
     /// The document of a proven caller `site`, holding at least that site's call evidence
     /// (#1701). A source that reads caller documents lean merges the site's own evidence
     /// into its document instead of reading every fact of the document.

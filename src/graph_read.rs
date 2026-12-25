@@ -465,6 +465,11 @@ impl GraphSource for SnapshotGraphSource<'_> {
         Ok(key)
     }
 
+    fn source_bytes(&mut self, key: &DocumentKey) -> Result<Option<Vec<u8>>> {
+        let scope = self.scope(key)?;
+        crate::store::mcp_read::native_source_bytes(self.db, &scope).map(Some)
+    }
+
     fn projection_endpoint(
         &mut self,
         projection: &crate::model::SemanticProjection,

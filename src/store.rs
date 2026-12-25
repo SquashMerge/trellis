@@ -1712,6 +1712,10 @@ pub struct EvidenceResponse {
     stable_lookup_keys: std::cell::RefCell<
         BTreeMap<crate::native_records::DocumentKey, Arc<BTreeMap<String, String>>>,
     >,
+    /// #1855: each document's closures and their nearest named functions.
+    closures: std::cell::RefCell<
+        BTreeMap<crate::native_records::DocumentKey, Arc<crate::closures::Closures>>,
+    >,
     /// #1820: the whole-document facts this response's probes share.
     pub(crate) facts: unmeasured::facts::Facts,
     /// Runtime labels for automatic producer re-runs (#660); empty unless the daemon sets them.
@@ -2840,6 +2844,7 @@ impl EvidenceResponse {
             fence,
             optional_recovery,
             stable_lookup_keys: _,
+            closures: _,
             auto_run: _,
             facts: _,
         } = self;
@@ -15102,6 +15107,7 @@ impl Store {
             fence: ReadFence(selected.pin),
             optional_recovery,
             stable_lookup_keys: std::cell::RefCell::new(BTreeMap::new()),
+            closures: std::cell::RefCell::new(BTreeMap::new()),
             auto_run: AutoRunLabels::default(),
         })
     }

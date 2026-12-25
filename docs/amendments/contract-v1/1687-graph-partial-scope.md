@@ -33,6 +33,8 @@ agree by construction.
 - unmeasured native source could hold a site of an expanded node (see below);
 - a historical semantic overlay (`semanticProjections`) is returned, as before.
 
+*Amended by [#1855: a `closure` frontier row also sets it](../mcp-readonly-pilot-contract/1855-graph-through-closures.md#stopping-at-a-closure).*
+
 It no longer depends on any coverage row's state. An `external` boundary is a proven site: its
 fresh binding names the external target, as #1674 counts it in `boundSites`. A stale or possibly
 stale external binding is a `stale` boundary and stays unproven.

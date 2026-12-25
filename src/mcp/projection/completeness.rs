@@ -36,6 +36,13 @@ pub enum More {
     Bounds,
     /// #1701: the call deadline cut the graph's expansion; `unexpanded` names what it left.
     Deadline,
+    /// #1855: a caller graph stopped at a closure that no named function holds.
+    Closure,
+    /// #1855: this many calls are in closures that no named function links to the declaration
+    /// they are written in.
+    LeftOut(u64),
+    /// #1855: the callers of a closure, which no call names.
+    Unnamed,
 }
 
 impl More {
@@ -163,7 +170,13 @@ const CALLER_LIMITS: [&str; 6] = [
     "implicitCalls",
     "procMacros",
 ];
-const CALLEE_LIMITS: [&str; 3] = ["dynamicDispatch", "implicitCalls", "procMacros"];
+// #1855: a nested function passed by name, unlike a closure, is a function value.
+const CALLEE_LIMITS: [&str; 4] = [
+    "functionValues",
+    "dynamicDispatch",
+    "implicitCalls",
+    "procMacros",
+];
 
 impl Sites<'_> {
     pub fn complete(&self) -> bool {
@@ -299,6 +312,20 @@ impl Sites<'_> {
                 }
                 More::Bounds => clauses.push(
                     "the graph's depth, node, call or filter bounds cut it (see frontier)".into(),
+                ),
+                More::Closure => clauses.push(
+                    "the walk stopped at a closure that no named function contains (see frontier)"
+                        .into(),
+                ),
+                More::LeftOut(calls) => clauses.push(format!(
+                    "{calls} {} in closures that no named function links to their declaration {} left out{}",
+                    if calls == 1 { "call" } else { "calls" },
+                    if calls == 1 { "is" } else { "are" },
+                    if self.graph.is_some() { " (see frontier)" } else { "" }
+                )),
+                More::Unnamed => clauses.push(
+                    "a closure has no name to call: ask for the callers of the function that contains it"
+                        .into(),
                 ),
                 More::Deadline => clauses.push(format!(
                     "the call deadline cut the expansion: {} {} not searched (see unexpanded); ask with a smaller depth, maxNodes or root",

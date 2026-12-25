@@ -35,6 +35,7 @@ mod explore_rules;
 mod explore_rules_edits;
 mod explore_rust_items;
 mod explore_structure;
+mod graph_closures;
 mod graph_query;
 mod graph_query_store;
 mod graph_query_store_filters;
