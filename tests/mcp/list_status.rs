@@ -7,7 +7,6 @@
 //! `classify_all` 50 bound callees, and `fan_in` calls `lookup_window` at 50 sites.
 use crate::explore_catalog::Session;
 use crate::explore_row_bytes::checkout;
-use crate::mcp_protocol::validate_structured_content;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use trellis::mcp::catalog::ToolSet;

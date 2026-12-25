@@ -618,7 +618,7 @@ async fn reads_answer_while_an_auto_run_runs_and_imports() {
         assert!(envelope.get("error").is_none(), "{tool}: {envelope}");
         assert_eq!(
             revision(&envelope),
-            prior["indexRevision"],
+            &prior["indexRevision"],
             "{tool}: {envelope}"
         );
     }
@@ -652,7 +652,7 @@ async fn reads_answer_while_an_auto_run_runs_and_imports() {
         assert!(envelope.get("error").is_none(), "{tool}: {envelope}");
         assert_eq!(
             revision(&envelope),
-            published["indexRevision"],
+            &published["indexRevision"],
             "{tool}: {envelope}"
         );
     }

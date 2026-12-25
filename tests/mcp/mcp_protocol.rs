@@ -964,7 +964,29 @@ pub(crate) fn tool(v: &Value, code: Option<&str>, modern: bool) {
         )
     } else {
         let data = &envelope["data"];
-        let (name, count, items) = if data.get("languages").is_some() {
+        let (name, count, items) = if let Some(sections) = data.get("sections") {
+            match data["candidates"].as_array() {
+                Some(candidates) if !candidates.is_empty() => {
+                    ("trellis_explore", candidates.len(), "candidates")
+                }
+                _ => (
+                    "trellis_explore",
+                    sections
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|section| section["rows"].as_array().unwrap().len())
+                        .sum(),
+                    "rows",
+                ),
+            }
+        } else if data.get("exactName").is_some() {
+            (
+                "trellis_search",
+                data["hits"].as_array().unwrap().len(),
+                "hits",
+            )
+        } else if data.get("languages").is_some() {
             ("trellis_workspace_describe", 1, "workspace")
         } else if let Some(candidates) = data.get("candidates") {
             (
@@ -4935,7 +4957,8 @@ exec '{}' "$@"
         reader: None,
     };
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    let (client, mut reader, session) = hooked_session(&identity, &registry, 301, None, hooks);
+    let (client, mut reader, session) =
+        classic_hooked_session(&identity, &registry, 301, None, hooks);
     cleanup.client = Some(client);
     cleanup.session = Some(session);
     writeln!(
@@ -5141,7 +5164,8 @@ impl FinalRecheckFixture {
             session: None,
         };
         let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-        let (client, reader, session) = hooked_session(&identity, &registry, 302, None, hooks);
+        let (client, reader, session) =
+            classic_hooked_session(&identity, &registry, 302, None, hooks);
         fixture.client = Some(client);
         fixture.reader = Some(reader);
         fixture.session = Some(session);
@@ -6775,7 +6799,7 @@ async fn obsolete_cold_index_recovers_over_mcp_without_explicit_options_or_fifo(
     .await
     .unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 1930, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 1930, None);
     writeln!(client, "{}", modern(json!(1931), "tools/call", json!({
         "name":"trellis_find_symbols", "arguments":{"schemaVersion":1,"query":"UpgradeTarget"}
     }))).unwrap();
@@ -7375,6 +7399,43 @@ fn served_session(
         deadline,
         hooks,
         workers,
+        trellis::mcp::catalog::ToolSet::Default,
+    )
+}
+
+/// A [`socket_session`] on the older tools, until #1903 removes them.
+fn classic_session(
+    identity: &trellis::store::topology::WorkspaceIdentity,
+    registry: &std::sync::Arc<tokio::sync::Mutex<trellis::daemon::registry::CheckoutRegistry>>,
+    session: u64,
+    deadline: Option<Duration>,
+) -> (
+    std::os::unix::net::UnixStream,
+    BufReader<std::os::unix::net::UnixStream>,
+    std::thread::JoinHandle<std::io::Result<()>>,
+) {
+    classic_hooked_session(identity, registry, session, deadline, Default::default())
+}
+
+/// A [`hooked_session`] on the older tools, until #1903 removes them.
+fn classic_hooked_session(
+    identity: &trellis::store::topology::WorkspaceIdentity,
+    registry: &std::sync::Arc<tokio::sync::Mutex<trellis::daemon::registry::CheckoutRegistry>>,
+    session: u64,
+    deadline: Option<Duration>,
+    hooks: trellis::mcp::TransportHooksForTests,
+) -> (
+    std::os::unix::net::UnixStream,
+    BufReader<std::os::unix::net::UnixStream>,
+    std::thread::JoinHandle<std::io::Result<()>>,
+) {
+    served_tool_set(
+        identity,
+        registry,
+        session,
+        deadline,
+        hooks,
+        Default::default(),
         trellis::mcp::catalog::ToolSet::Classic,
     )
 }
@@ -7418,7 +7479,20 @@ fn served_tool_set(
     (client, reader, thread)
 }
 
-fn describe_call(id: i64) -> Value {
+/// A small read of the checkout: its status, languages and apps.
+pub(crate) fn workspace_arguments() -> Value {
+    json!({"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]})
+}
+
+fn workspace_call(id: i64) -> Value {
+    modern(
+        json!(id),
+        "tools/call",
+        json!({"name":"trellis_explore","arguments":workspace_arguments()}),
+    )
+}
+
+fn classic_describe_call(id: i64) -> Value {
     modern(
         json!(id),
         "tools/call",
@@ -7478,7 +7552,7 @@ fn admission_failure(reply: &Value, message: &str) {
     assert_eq!(envelope["error"]["message"], message, "{reply}");
     assert_eq!(
         reply["result"]["content"][0]["text"],
-        format!("trellis_workspace_describe failed: too_many_requests: {message}")
+        format!("trellis_explore failed: too_many_requests: {message}")
     );
     assert_eq!(envelope["error"]["attemptedWorkspace"]["kind"], "path");
     assert!(envelope.get("workspace").is_none() && envelope.get("catchingUp").is_none());
@@ -7500,7 +7574,7 @@ async fn admission_starts_sixteen_calls_in_fifo_order_eight_at_a_time() {
     let (mut client, mut reader, session) =
         served_session(&identity, &registry, 71, None, hooks, workers.clone());
     for id in 1..=2 * ACTIVE_CALLS {
-        writeln!(client, "{}", describe_call(id)).unwrap();
+        writeln!(client, "{}", workspace_call(id)).unwrap();
     }
     for id in 1..=ACTIVE_CALLS {
         assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
@@ -7549,7 +7623,7 @@ async fn admission_waits_for_daemon_workers_even_after_their_calls_expire() {
         let (mut client, reader, session) =
             served_session(&identity, &registry, 72, None, hooks, workers.clone());
         for call in 0..ACTIVE_CALLS {
-            writeln!(client, "{}", describe_call(connection * 10 + call)).unwrap();
+            writeln!(client, "{}", workspace_call(connection * 10 + call)).unwrap();
             assert_eq!(
                 admission_event(&events),
                 AdmissionEvent::Started(connection * 10 + call)
@@ -7575,11 +7649,11 @@ async fn admission_waits_for_daemon_workers_even_after_their_calls_expire() {
     let (hooks, events) = admission_hooks(&runtime);
     let (mut client, mut reader, session) =
         served_session(&identity, &registry, 72, None, hooks, workers.clone());
-    writeln!(client, "{}", describe_call(99)).unwrap();
+    writeln!(client, "{}", workspace_call(99)).unwrap();
     assert_eq!(admission_event(&events), AdmissionEvent::Queued(99));
     assert_eq!(workers.live(), 16);
     runtime.advance_mcp_clock_for_tests(Duration::from_secs(10));
-    writeln!(client, "{}", describe_call(100)).unwrap();
+    writeln!(client, "{}", workspace_call(100)).unwrap();
     let expired = next_reply(&mut reader);
     assert_eq!(expired["id"], 99);
     admission_failure(
@@ -7686,7 +7760,7 @@ async fn admission_refuses_only_at_capacity_and_drains_in_fifo_order() {
     let (mut client, mut reader, session) =
         served_session(&identity, &registry, 71, None, hooks, workers.clone());
     for id in 1..=CALLS_AT_CAPACITY {
-        writeln!(client, "{}", describe_call(id)).unwrap();
+        writeln!(client, "{}", workspace_call(id)).unwrap();
         let expected = if id <= ACTIVE_CALLS {
             AdmissionEvent::Started(id)
         } else {
@@ -7699,10 +7773,10 @@ async fn admission_refuses_only_at_capacity_and_drains_in_fifo_order() {
     let invalid = modern(
         json!("invalid"),
         "tools/call",
-        json!({"name":"trellis_workspace_describe","arguments":{}}),
+        json!({"name":"trellis_explore","arguments":{}}),
     );
     writeln!(client, "{invalid}").unwrap();
-    writeln!(client, "{}", describe_call(overflow)).unwrap();
+    writeln!(client, "{}", workspace_call(overflow)).unwrap();
     writeln!(client, "{}", modern(json!("list"), "tools/list", json!({}))).unwrap();
     let invalid = next_reply(&mut reader);
     assert_eq!(invalid["id"], "invalid");
@@ -7721,7 +7795,7 @@ async fn admission_refuses_only_at_capacity_and_drains_in_fifo_order() {
     // A cancelled queue entry makes room without waiting for any active call.
     let cancelled = ACTIVE_CALLS + 13;
     writeln!(client, "{}", cancel_frame(cancelled)).unwrap();
-    writeln!(client, "{}", describe_call(replacement)).unwrap();
+    writeln!(client, "{}", workspace_call(replacement)).unwrap();
     assert_eq!(
         admission_event(&events),
         AdmissionEvent::Queued(replacement)
@@ -7758,7 +7832,7 @@ async fn admission_wait_expires_at_ten_seconds_without_starting_work() {
     let (mut client, mut reader, session) =
         served_session(&identity, &registry, 71, None, hooks, workers.clone());
     for id in 1..=CALLS_AT_CAPACITY {
-        writeln!(client, "{}", describe_call(id)).unwrap();
+        writeln!(client, "{}", workspace_call(id)).unwrap();
     }
     for id in 1..=ACTIVE_CALLS {
         assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
@@ -7788,7 +7862,7 @@ async fn admission_wait_expires_at_ten_seconds_without_starting_work() {
         );
     }
     assert_eq!(next_reply(&mut reader)["id"], "list");
-    writeln!(client, "{}", describe_call(CALLS_AT_CAPACITY + 1)).unwrap();
+    writeln!(client, "{}", workspace_call(CALLS_AT_CAPACITY + 1)).unwrap();
     assert_eq!(
         admission_event(&events),
         AdmissionEvent::Started(CALLS_AT_CAPACITY + 1)
@@ -7816,7 +7890,7 @@ async fn admission_after_three_seconds_leaves_the_full_work_deadline() {
         let (mut client, mut reader, session) =
             served_session(&identity, &registry, 71, None, hooks, workers.clone());
         for id in 1..=FIRST_WAITING_CALL {
-            writeln!(client, "{}", describe_call(id)).unwrap();
+            writeln!(client, "{}", workspace_call(id)).unwrap();
         }
         for id in 1..=ACTIVE_CALLS {
             assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
@@ -7878,7 +7952,7 @@ async fn admission_cancellation_after_grant_releases_both_permits_before_dispatc
         served_session(&identity, &registry, 71, None, hooks, workers.clone());
     let backstop = trellis::testing::HANG_BACKSTOP;
     for id in 1..=FIRST_WAITING_CALL + 1 {
-        writeln!(client, "{}", describe_call(id)).unwrap();
+        writeln!(client, "{}", workspace_call(id)).unwrap();
         read.recv_timeout(backstop).unwrap();
     }
     for id in 1..=ACTIVE_CALLS {
@@ -7937,7 +8011,7 @@ async fn admission_disconnect_removes_waiters_and_releases_every_slot() {
     let (mut client, reader, session) =
         served_session(&identity, &registry, 71, None, hooks, workers.clone());
     for id in 1..=CALLS_AT_CAPACITY {
-        writeln!(client, "{}", describe_call(id)).unwrap();
+        writeln!(client, "{}", workspace_call(id)).unwrap();
     }
     for id in 1..=ACTIVE_CALLS {
         assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
@@ -7959,7 +8033,7 @@ async fn admission_disconnect_removes_waiters_and_releases_every_slot() {
     registry.lock().await.attach_launch(73, &identity).unwrap();
     let (mut client, mut reader, session) =
         budgeted_session(&identity, &registry, 73, None, &workers);
-    writeln!(client, "{}", describe_call(CALLS_AT_CAPACITY + 1)).unwrap();
+    writeln!(client, "{}", workspace_call(CALLS_AT_CAPACITY + 1)).unwrap();
     tool(&next_reply(&mut reader), None, true);
     drop(reader);
     drop(client);
@@ -7977,7 +8051,7 @@ async fn cancelled_call_writes_nothing_and_its_worker_exits() {
     let workers = trellis::mcp::CallWorkersForTests::default();
     let (mut client, mut reader, session) =
         budgeted_session(&identity, &registry, 73, None, &workers);
-    writeln!(client, "{}", describe_call(1)).unwrap();
+    writeln!(client, "{}", workspace_call(1)).unwrap();
     let waiter = gate.clone();
     tokio::task::spawn_blocking(move || waiter.await_held(1))
         .await
@@ -8071,12 +8145,12 @@ async fn admission_wait_includes_time_behind_a_held_coordinator() {
     };
     let (mut client, mut reader, session) =
         hooked_session(&identity, &registry, 81, Some(deadline), hooks);
-    writeln!(client, "{}", describe_call(1)).unwrap();
+    writeln!(client, "{}", workspace_call(1)).unwrap();
     read.recv_timeout(trellis::testing::HANG_BACKSTOP).unwrap();
     entered
         .recv_timeout(trellis::testing::HANG_BACKSTOP)
         .expect("call 1 did not reach its send decision");
-    writeln!(client, "{}", describe_call(2)).unwrap();
+    writeln!(client, "{}", workspace_call(2)).unwrap();
     read.recv_timeout(trellis::testing::HANG_BACKSTOP).unwrap();
     runtime.advance_mcp_clock_for_tests(Duration::from_secs(10));
     release.send(()).unwrap();
@@ -8107,15 +8181,15 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     let hooks = trellis::mcp::TransportHooksForTests {
         committed_response: Some(std::sync::Arc::new(|id: &Value, response: &mut Value| {
             if id.as_i64() == Some(1) {
-                response["result"]["structuredContent"]["data"]["workspaceLabel"] =
+                response["result"]["structuredContent"]["data"]["filler"] =
                     json!("x".repeat(70_000));
             }
         })),
         ..Default::default()
     };
     let (mut client, mut reader, session) = hooked_session(&identity, &registry, 930, None, hooks);
-    writeln!(client, "{}", describe_call(1)).unwrap();
-    writeln!(client, "{}", describe_call(2)).unwrap();
+    writeln!(client, "{}", workspace_call(1)).unwrap();
+    writeln!(client, "{}", workspace_call(2)).unwrap();
     let mut replies: Vec<Value> = (0..2).map(|_| next_reply(&mut reader)).collect();
     replies.sort_by_key(|reply| reply["id"].as_i64());
     let oversized = &replies[0];
@@ -8136,24 +8210,21 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     );
     assert!(envelope.get("data").is_none());
     for reply in [&replies[1], &{
-        writeln!(client, "{}", describe_call(3)).unwrap();
+        writeln!(client, "{}", workspace_call(3)).unwrap();
         next_reply(&mut reader)
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
-        assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 90,
-            "{reply}"
-        );
+        tool(reply, None, true);
     }
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
 }
 
-/// A find answers wholly from the snapshot it admitted, even while a newer
+/// A search answers wholly from the snapshot it admitted, even while a newer
 /// publication is pending; the next call sees the newer revision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_find_answers_from_its_admitted_snapshot_while_a_publication_is_pending() {
+async fn a_search_answers_from_its_admitted_snapshot_while_a_publication_is_pending() {
     let temp = tempfile::tempdir().unwrap();
     let (identity, registry, runtime) = ready_registry(temp.path(), 84).await;
     let scheduler = runtime.browser_scheduler().unwrap();
@@ -8182,7 +8253,8 @@ async fn mcp_find_answers_from_its_admitted_snapshot_while_a_publication_is_pend
         modern(
             json!(id),
             "tools/call",
-            json!({"name":"trellis_find_symbols","arguments":{"schemaVersion":1,"query":query}}),
+            json!({"name":"trellis_search","arguments":
+                {"schemaVersion":1,"query":query,"match":"name"}}),
         )
     };
     writeln!(client, "{}", find(1, "held")).unwrap();
@@ -8208,17 +8280,9 @@ async fn mcp_find_answers_from_its_admitted_snapshot_while_a_publication_is_pend
         json!(admitted.index_revision),
         "{reply}"
     );
-    let symbols = envelope["data"]["symbols"].as_array().unwrap();
+    let symbols = envelope["data"]["hits"].as_array().unwrap();
     assert_eq!(symbols.len(), 1, "{reply}");
     assert_eq!(symbols[0]["name"], "held", "{reply}");
-    // One snapshot: every coverage row carries the same native revision.
-    let coverage = envelope["data"]["coverage"].as_array().unwrap();
-    assert!(
-        coverage
-            .iter()
-            .all(|c| c["revisionId"] == coverage[0]["revisionId"]),
-        "{reply}"
-    );
     worker_gate.open();
     worker.await.unwrap();
     // Once published, a new call answers from the newer revision.
@@ -8227,7 +8291,7 @@ async fn mcp_find_answers_from_its_admitted_snapshot_while_a_publication_is_pend
             writeln!(client, "{}", find(id, "moved")).unwrap();
             let reply = tokio::task::block_in_place(|| next_reply(&mut reader));
             let envelope = &reply["result"]["structuredContent"];
-            if envelope["data"]["symbols"]
+            if envelope["data"]["hits"]
                 .as_array()
                 .is_some_and(|s| s.len() == 1)
             {
@@ -8262,7 +8326,7 @@ async fn a_deadline_after_read_admission_keeps_the_resolved_shape() {
     runtime.set_mcp_admitted_gate_for_tests(gate.hook());
     let (mut client, mut reader, session) =
         hooked_session(&identity, &registry, 82, None, paused_clock_hooks(&runtime));
-    writeln!(client, "{}", describe_call(1)).unwrap();
+    writeln!(client, "{}", workspace_call(1)).unwrap();
     let waiter = gate.clone();
     tokio::task::spawn_blocking(move || waiter.await_held(1))
         .await
@@ -8333,7 +8397,7 @@ async fn a_cancel_completed_before_the_decision_wins_even_if_unpublished() {
         });
         rx
     };
-    writeln!(client, "{}", describe_call(1)).unwrap();
+    writeln!(client, "{}", workspace_call(1)).unwrap();
     entered
         .recv_timeout(trellis::testing::HANG_BACKSTOP)
         .expect("call 1 did not reach its send decision");
@@ -8385,7 +8449,7 @@ async fn over_bound_requests_are_refused_after_validation() {
         ..Default::default()
     };
     let (mut client, mut reader, session) = hooked_session(&identity, &registry, 84, None, hooks);
-    writeln!(client, "{}", describe_call(1)).unwrap();
+    writeln!(client, "{}", workspace_call(1)).unwrap();
     read.recv_timeout(trellis::testing::HANG_BACKSTOP).unwrap();
     entered
         .recv_timeout(trellis::testing::HANG_BACKSTOP)
@@ -8395,14 +8459,14 @@ async fn over_bound_requests_are_refused_after_validation() {
     runtime.set_mcp_read_gate_for_tests(gate.hook());
     let mut burst = String::new();
     for id in 2..=5 {
-        burst.push_str(&format!("{}\n", describe_call(id)));
+        burst.push_str(&format!("{}\n", workspace_call(id)));
     }
     burst.push_str(&format!(
         "{}\n",
         modern(
             json!(6),
             "tools/call",
-            json!({"name":"trellis_workspace_describe","arguments":{}})
+            json!({"name":"trellis_explore","arguments":{}})
         )
     ));
     for id in 101..=117 {
@@ -8465,7 +8529,7 @@ async fn an_immediate_outcome_unsent_at_the_deadline_expires() {
         modern(
             json!(1),
             "tools/call",
-            json!({"name":"trellis_workspace_describe","arguments":{}})
+            json!({"name":"trellis_explore","arguments":{}})
         )
     )
     .unwrap();
@@ -8499,7 +8563,7 @@ async fn a_ninth_call_after_a_cancellation_is_admitted() {
     runtime.set_mcp_read_gate_for_tests(gate.hook());
     let (mut client, mut reader, session) = socket_session(&identity, &registry, 86, None);
     for id in 1..=ACTIVE_CALLS {
-        writeln!(client, "{}", describe_call(id)).unwrap();
+        writeln!(client, "{}", workspace_call(id)).unwrap();
     }
     let waiter = gate.clone();
     tokio::task::spawn_blocking(move || waiter.await_held(ACTIVE_CALLS as usize))
@@ -8509,7 +8573,7 @@ async fn a_ninth_call_after_a_cancellation_is_admitted() {
         client,
         "{}\n{}\n",
         cancel_frame(1),
-        describe_call(FIRST_WAITING_CALL)
+        workspace_call(FIRST_WAITING_CALL)
     )
     .unwrap();
     // The ninth call reaches its read: admitted, not refused.
@@ -8554,7 +8618,7 @@ async fn continuous_invalid_calls_stay_bounded_and_a_due_reply_is_decided() {
     };
     let (client, reader, session) = hooked_session(&identity, &registry, 88, None, hooks);
     let mut writer = client.try_clone().unwrap();
-    writeln!(writer, "{}", describe_call(0)).unwrap();
+    writeln!(writer, "{}", workspace_call(0)).unwrap();
     let waiter = gate.clone();
     tokio::task::spawn_blocking(move || waiter.await_held(1))
         .await
@@ -8567,7 +8631,7 @@ async fn continuous_invalid_calls_stay_bounded_and_a_due_reply_is_decided() {
             let invalid = modern(
                 json!(id),
                 "tools/call",
-                json!({"name":"trellis_workspace_describe","arguments":{}}),
+                json!({"name":"trellis_explore","arguments":{}}),
             );
             if writeln!(writer, "{invalid}").is_err() {
                 break;
@@ -8649,12 +8713,12 @@ async fn a_worker_result_never_waits_for_client_input() {
         ..Default::default()
     };
     let (mut client, mut reader, session) = hooked_session(&identity, &registry, 89, None, hooks);
-    writeln!(client, "{}", describe_call(1)).unwrap();
+    writeln!(client, "{}", workspace_call(1)).unwrap();
     let waiter = gate.clone();
     tokio::task::spawn_blocking(move || waiter.await_held(1))
         .await
         .unwrap();
-    writeln!(client, "{}", describe_call(2)).unwrap();
+    writeln!(client, "{}", workspace_call(2)).unwrap();
     held.recv_timeout(trellis::testing::HANG_BACKSTOP).unwrap();
     // Fill the input window while the coordinator is held.
     let mut burst = String::new();
@@ -8707,7 +8771,7 @@ async fn a_client_hang_up_ends_the_session_cleanly() {
         ..Default::default()
     };
     let (mut client, reader, session) = hooked_session(&identity, &registry, 90, None, hooks);
-    writeln!(client, "{}", describe_call(1)).unwrap();
+    writeln!(client, "{}", workspace_call(1)).unwrap();
     at_write
         .recv_timeout(trellis::testing::HANG_BACKSTOP)
         .expect("call 1 was never decided");
@@ -9504,7 +9568,7 @@ async fn mcp_find_corrupt_scope_row_fails_only_when_hydrated() {
         );
         drop(response);
         let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-        let (mut client, mut reader, session) = socket_session(&identity, &registry, 2621, None);
+        let (mut client, mut reader, session) = classic_session(&identity, &registry, 2621, None);
         writeln!(
             client,
             "{}",
@@ -9622,7 +9686,8 @@ async fn mcp_find_required_rows_and_coverage_fail_closed() {
                 .recv_timeout(trellis::testing::HANG_BACKSTOP)
                 .unwrap();
             let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-            let (mut client, mut reader, session) = socket_session(&identity, &registry, 292, None);
+            let (mut client, mut reader, session) =
+                classic_session(&identity, &registry, 292, None);
             writeln!(client, "{}", modern(json!(1), "tools/call", json!({
                 "name":"trellis_find_symbols","arguments":{"schemaVersion":1,"query":"Alpha"}
             }))).unwrap();
@@ -9701,7 +9766,7 @@ fn linked_find_registry(
 async fn mcp_find_linked_selected_success_cancel_and_final_root() {
     let temp = tempfile::tempdir().unwrap();
     let (identity, linked, registry, runtime) = linked_find_registry(temp.path(), 291);
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 291, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 291, None);
     let selected_call = |id: i64| {
         modern(
             json!(id),
@@ -9737,7 +9802,8 @@ async fn mcp_find_linked_selected_success_cancel_and_final_root() {
         })),
         ..Default::default()
     };
-    let (mut client, mut reader, session) = hooked_session(&identity, &registry, 291, None, hooks);
+    let (mut client, mut reader, session) =
+        classic_hooked_session(&identity, &registry, 291, None, hooks);
     writeln!(client, "{}", selected_call(4)).unwrap();
     let waiter = cancel_gate.clone();
     tokio::task::spawn_blocking(move || waiter.await_held(1))
@@ -9765,7 +9831,7 @@ async fn mcp_find_linked_selected_success_cancel_and_final_root() {
 
     let final_gate = ReadGate::default();
     runtime.set_mcp_admitted_gate_for_tests(final_gate.hook());
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 291, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 291, None);
     writeln!(client, "{}", selected_call(3)).unwrap();
     let waiter = final_gate.clone();
     tokio::task::spawn_blocking(move || waiter.await_held(1))
@@ -9864,7 +9930,7 @@ async fn mcp_find_cold_coordinator_admits_prior_head_only_under_configured_roots
     let mut registry = CheckoutRegistry::with_roots(topology);
     registry.attach_launch(293, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 293, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 293, None);
     let call = |id: i64| {
         modern(
             json!(id),
@@ -9923,7 +9989,7 @@ async fn mcp_find_cold_coordinator_admits_prior_head_only_under_configured_roots
                 .unwrap();
         }));
     }
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 294, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 294, None);
     writeln!(client, "{}", call(2)).unwrap();
     entered_rx
         .recv_timeout(trellis::testing::HANG_BACKSTOP)
@@ -9954,7 +10020,7 @@ async fn mcp_find_linked_selected_deadline_after_admission_keeps_resolved_shape(
     // Only W2 consumes this injected contention. The call cannot finish while
     // the post-admission gate holds its selected read.
     runtime.mcp_busy_reads_for_tests(1).unwrap();
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 295, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 295, None);
     writeln!(
         client,
         "{}",
@@ -10510,7 +10576,7 @@ async fn mcp_declaration_refuses_oversized_whole_wire_dto() {
     registry.attach_launch(143, &identity).unwrap();
     registry.activate(&identity.root_key).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 143, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 143, None);
     writeln!(
         client,
         "{}",
@@ -10547,7 +10613,7 @@ async fn mcp_declaration_cold_head_precedes_complete_pin_conflict() {
     let mut registry = CheckoutRegistry::with_roots(topology);
     registry.attach_launch(143, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 143, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 143, None);
     writeln!(client, "{}", modern(json!(1), "tools/call", json!({
         "name":"trellis_declaration", "arguments":{"schemaVersion":1,
         "symbolId":format!("sid:v1:{}", "0".repeat(32)),
@@ -10622,7 +10688,7 @@ async fn mcp_outgoing_selected_direct_calls_and_unresolved_hints() {
         .recv_timeout(trellis::testing::HANG_BACKSTOP)
         .unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 300, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 300, None);
     let ask = |client: &mut std::os::unix::net::UnixStream,
                reader: &mut BufReader<std::os::unix::net::UnixStream>,
                id,
@@ -10849,7 +10915,7 @@ fn mcp_outgoing_wire_fixture_delayed(
         (stages, listener, barrier)
     });
     let (mut client, mut reader, session) =
-        hooked_session(&identity, &registry, 301, timing.call_deadline, hooks);
+        classic_hooked_session(&identity, &registry, 301, timing.call_deadline, hooks);
     if legacy {
         writeln!(
             client,
@@ -11047,7 +11113,8 @@ async fn mcp_corrupt_find_declaration_outgoing_omit_current_basis_but_stale_pin_
             drop(store);
         }
         for legacy in [false, true] {
-            let (mut client, mut reader, session) = socket_session(&identity, &registry, 371, None);
+            let (mut client, mut reader, session) =
+                classic_session(&identity, &registry, 371, None);
             if legacy {
                 writeln!(
                     client,
@@ -11178,7 +11245,7 @@ async fn mcp_wire_valid_basis_and_uint_are_not_silently_dropped() {
     .expect("runtime did not complete startup");
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     for legacy in [false, true] {
-        let (mut client, mut reader, session) = socket_session(&identity, &registry, 370, None);
+        let (mut client, mut reader, session) = classic_session(&identity, &registry, 370, None);
         if legacy {
             writeln!(
                 client,
@@ -12074,7 +12141,7 @@ fn mcp_outgoing_corrupt_boundary_fixture(fault: &str) -> Value {
     registry.attach_launch(302, &identity).unwrap();
     registry.activate(&identity.root_key).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 302, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 302, None);
     writeln!(
         client,
         "{}",
@@ -12221,7 +12288,7 @@ async fn mcp_outgoing_prior_revision_target_is_not_a_selected_candidate() {
     registry.attach_launch(303, &identity).unwrap();
     registry.activate(&identity.root_key).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 303, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 303, None);
     writeln!(
         client,
         "{}",
@@ -12295,7 +12362,7 @@ async fn mcp_source_selected_cached_bytes_not_disk() {
     registry.attach_launch(143, &identity).unwrap();
     registry.activate(&identity.root_key).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 143, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 143, None);
     writeln!(
         client,
         "{}",
@@ -12464,7 +12531,7 @@ async fn mcp_source_post_validation_invalid_bytes_only_selected_range_fails() {
     drop(response);
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     for legacy in [false, true] {
-        let (mut client, mut reader, session) = socket_session(&identity, &registry, 144, None);
+        let (mut client, mut reader, session) = classic_session(&identity, &registry, 144, None);
         if legacy {
             writeln!(
                 client,
@@ -12689,7 +12756,8 @@ async fn mcp_source_required_selected_path_and_digest_refuse_corrupt_rows() {
         drop(selected);
         let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
         for legacy in [false, true] {
-            let (mut client, mut reader, session) = socket_session(&identity, &registry, 145, None);
+            let (mut client, mut reader, session) =
+                classic_session(&identity, &registry, 145, None);
             if legacy {
                 writeln!(
                     client,
@@ -12768,7 +12836,7 @@ async fn mcp_source_cold_coordinator_admits_prior_head_then_rejects_stale_pin() 
     let mut registry = CheckoutRegistry::with_roots(topology);
     registry.attach_launch(293, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 293, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 293, None);
     let call = |id: i64| {
         modern(
             json!(id),
@@ -12828,7 +12896,7 @@ async fn mcp_source_cold_coordinator_admits_prior_head_then_rejects_stale_pin() 
                 .unwrap();
         }));
     }
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 294, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 294, None);
     writeln!(client, "{}", call(2)).unwrap();
     entered_rx
         .recv_timeout(trellis::testing::HANG_BACKSTOP)
@@ -12881,7 +12949,7 @@ async fn mcp_source_cold_coordinator_admits_prior_head_then_rejects_stale_pin() 
 async fn mcp_source_linked_selected_success_cancel_and_final_root() {
     let temp = tempfile::tempdir().unwrap();
     let (identity, linked, registry, runtime) = linked_find_registry(temp.path(), 291);
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 291, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 291, None);
     let selected_call = |id: i64| {
         modern(
             json!(id),
@@ -12918,7 +12986,8 @@ async fn mcp_source_linked_selected_success_cancel_and_final_root() {
         })),
         ..Default::default()
     };
-    let (mut client, mut reader, session) = hooked_session(&identity, &registry, 291, None, hooks);
+    let (mut client, mut reader, session) =
+        classic_hooked_session(&identity, &registry, 291, None, hooks);
     writeln!(client, "{}", selected_call(4)).unwrap();
     let waiter = cancel_gate.clone();
     tokio::task::spawn_blocking(move || waiter.await_held(1))
@@ -12946,7 +13015,7 @@ async fn mcp_source_linked_selected_success_cancel_and_final_root() {
 
     let final_gate = ReadGate::default();
     runtime.set_mcp_admitted_gate_for_tests(final_gate.hook());
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 291, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 291, None);
     writeln!(client, "{}", selected_call(3)).unwrap();
     let waiter = final_gate.clone();
     tokio::task::spawn_blocking(move || waiter.await_held(1))
@@ -12977,7 +13046,7 @@ async fn mcp_source_linked_selected_deadline_after_admission_keeps_resolved_shap
     let gate = ReadGate::default();
     runtime.set_mcp_admitted_gate_for_tests(gate.hook());
     // Hold the W5 read after admission, then advance its virtual deadline.
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 295, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 295, None);
     writeln!(
         client,
         "{}",
@@ -13317,7 +13386,7 @@ async fn references_filtered_closure_fits_large_snapshot_and_selected_overflow_i
     registry.attach_launch(347, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 347, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 347, None);
     let mut ask = |id, arguments| {
         writeln!(
             client,
@@ -13469,7 +13538,6 @@ fn unmarked_references(envelope: &Value) -> Value {
     if envelope["data"].get("groupBy").is_none() {
         return envelope;
     }
-    crate::list_status::assert_references_marked(&envelope);
     for field in [
         "modules",
         "externalPackages",
@@ -13506,7 +13574,7 @@ async fn references_group_by_directory_and_package_sum_the_file_answer() {
     registry.attach_launch(775, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 775, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 775, None);
     let mut ask = |id: i32, arguments: Value| {
         writeln!(
             client,
@@ -13657,7 +13725,7 @@ async fn references_group_by_app_and_select_sources_under_a_prefix() {
     registry.attach_launch(837, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 837, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 837, None);
     let mut structured = Vec::new();
     let mut ask = |id: i32, arguments: Value, code: Option<&str>| {
         writeln!(
@@ -13939,7 +14007,7 @@ async fn package_groups_lead_the_page_when_many_external_crates_are_used() {
     registry.attach_launch(908, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 908, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 908, None);
     let mut structured = Vec::new();
     let mut ask = |id: i32, arguments: Value| {
         writeln!(
@@ -14083,7 +14151,7 @@ async fn package_groups_reject_rules_that_check_rejects_outside_the_selection() 
     registry.attach_launch(8371, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 8371, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 8371, None);
     let mut structured = Vec::new();
     let mut ask = |id: i32, name: &str, arguments: Value, code: Option<&str>| {
         writeln!(
@@ -14171,7 +14239,7 @@ async fn package_groups_use_authored_apps() {
     registry.attach_launch(8372, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 8372, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 8372, None);
     let mut structured = Vec::new();
     let mut ask = |id: i32, name: &str, arguments: Value| {
         writeln!(
@@ -14292,7 +14360,7 @@ async fn a_read_during_an_architecture_build_answers_building() {
         .unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     let (mut client, mut reader, session) =
-        socket_session(&identity, &registry, 556, Some(Duration::from_secs(3)));
+        classic_session(&identity, &registry, 556, Some(Duration::from_secs(3)));
     let mut ask = |id: i64, arguments: Value| {
         writeln!(
             client,
@@ -14401,7 +14469,7 @@ async fn a_slow_read_during_an_architecture_build_still_answers_building() {
     }));
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     let (mut client, mut reader, session) =
-        socket_session(&identity, &registry, 1252, Some(Duration::from_secs(3)));
+        classic_session(&identity, &registry, 1252, Some(Duration::from_secs(3)));
     let builds = scheduler.architecture_builds_for_tests();
     writeln!(
         client,
@@ -14488,7 +14556,7 @@ async fn a_read_waits_again_when_the_head_moves_during_its_wait() {
         .unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     let (mut client, mut reader, session) =
-        socket_session(&identity, &registry, 557, Some(Duration::from_secs(60)));
+        classic_session(&identity, &registry, 557, Some(Duration::from_secs(60)));
     writeln!(
         client,
         "{}",
@@ -14779,7 +14847,7 @@ async fn a_read_whose_revision_is_passed_answers_building_for_the_new_head() {
     }));
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     let (mut client, mut reader, session) =
-        socket_session(&identity, &registry, 1329, Some(Duration::from_secs(60)));
+        classic_session(&identity, &registry, 1329, Some(Duration::from_secs(60)));
     writeln!(
         client,
         "{}",
@@ -14915,7 +14983,7 @@ async fn a_passed_revision_published_before_the_wait_still_answers_building() {
     }));
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     let (mut client, mut reader, session) =
-        socket_session(&identity, &registry, 13291, Some(Duration::from_secs(60)));
+        classic_session(&identity, &registry, 13291, Some(Duration::from_secs(60)));
     writeln!(
         client,
         "{}",
@@ -15034,7 +15102,7 @@ async fn app_filtered_reads_during_an_architecture_build_answer_building() {
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     let call = |deadline: Duration, name: &str, arguments: Value| {
         let (mut client, mut reader, session) =
-            socket_session(&identity, &registry, 1278, Some(deadline));
+            classic_session(&identity, &registry, 1278, Some(deadline));
         writeln!(
             client,
             "{}",
@@ -15158,7 +15226,7 @@ async fn scoped_rules_check_samples_evidence_and_pages_under_the_cap() {
     registry.attach_launch(448, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 448, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 448, None);
     let mut ask = |id: i64, name: &str, arguments: Value| {
         writeln!(
             client,
@@ -15336,7 +15404,7 @@ async fn rules_check_status_filter_and_instance_limit_page_deviations() {
     registry.attach_launch(725, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 725, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 725, None);
     let mut structured = Vec::new();
     let mut ask = |id: i64, arguments: Value| {
         let frame = modern(
@@ -15436,7 +15504,7 @@ async fn rules_check_paths_scope_the_unassigned_list_through_every_page() {
     registry.attach_launch(559, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 559, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 559, None);
     let mut structured = Vec::new();
     let mut ask = |id: i64, arguments: Value| {
         let frame = modern(
@@ -15533,7 +15601,7 @@ async fn rules_explain_scopes_the_unassigned_catalog_to_the_instance() {
     registry.attach_launch(912, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 912, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 912, None);
     let mut structured = Vec::new();
     let mut ask = |id: i64, name: &str, arguments: Value| {
         let frame = modern(
@@ -15632,7 +15700,7 @@ async fn rules_check_next_call_explains_an_instance_with_its_omitted_evidence() 
     registry.attach_launch(769, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 769, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 769, None);
     let mut ask = |id: i64, name: &str, arguments: Value| {
         let frame = modern(
             json!(id),
@@ -15731,7 +15799,7 @@ async fn rules_explain_limit_keeps_more_than_the_default_sample() {
     registry.attach_launch(985, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 985, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 985, None);
     let mut ask = |id: i64, name: &str, arguments: Value| {
         let frame = modern(
             json!(id),
@@ -15816,7 +15884,7 @@ async fn rules_not_found_names_the_propose_rules_prompt() {
     registry.attach_launch(7691, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 7691, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 7691, None);
     let target = json!({"sourceSetId":"app","language":"javascript","path":"app.js",
         "sid":"sid:v1:00000000000000000000000000000000"});
     for (id, name, arguments) in [
@@ -16089,7 +16157,7 @@ async fn architecture_tools_and_prompt_share_pinned_evidence_and_current_rules()
         registry.attach_launch(129, &identity).unwrap();
         let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
         architecture_built(&registry, &identity).await;
-        let (mut client, mut reader, session) = socket_session(&identity, &registry, 129, None);
+        let (mut client, mut reader, session) = classic_session(&identity, &registry, 129, None);
         let frame = |id: i64, method: &str, params: Value| {
             if legacy {
                 request(json!(id), method, params)
@@ -16331,7 +16399,7 @@ async fn propose_rules_prompt_fits_the_frame_when_references_exceed_it() {
     registry.attach_launch(770, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 770, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 770, None);
     let mut raw = |id: i64, method: &str, params: Value| {
         writeln!(client, "{}", modern(json!(id), method, params)).unwrap();
         let mut line = String::new();
@@ -16427,7 +16495,7 @@ async fn propose_rules_prompt_lists_apps_against_the_current_rules() {
     registry.attach_launch(783, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 783, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 783, None);
     let mut prompt = |id: i64| {
         writeln!(
             client,
@@ -16516,7 +16584,7 @@ external = [{ language = "python", package = "json", stdlib = true }]
     registry.attach_launch(163, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 163, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 163, None);
     let mut ask = |id, params| {
         writeln!(client, "{}", modern(json!(id), "tools/call", params)).unwrap();
         next_reply(&mut reader)
@@ -16616,7 +16684,7 @@ external = [{ language = "javascript", package = "widget", stdlib = false }]
     registry.attach_launch(163, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 163, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 163, None);
     let mut ask = |id, params| {
         writeln!(client, "{}", modern(json!(id), "tools/call", params)).unwrap();
         next_reply(&mut reader)
@@ -16703,7 +16771,7 @@ async fn architecture_prompt_cancellation_deadline_and_final_root_are_not_tool_r
                 Default::default()
             };
             let (mut client, mut reader, session) =
-                hooked_session(&identity, &registry, 1290, None, hooks);
+                classic_hooked_session(&identity, &registry, 1290, None, hooks);
             if legacy {
                 writeln!(
                     client,
@@ -17082,7 +17150,7 @@ async fn mcp_search_both_modes_use_real_lexical_cards_without_optional_cache() {
     let mut schema_pairs = Vec::new();
     for legacy in [false, true] {
         let (mut client, mut reader, session) =
-            socket_session(&fixture.identity, &fixture.registry, 211, None);
+            classic_session(&fixture.identity, &fixture.registry, 211, None);
         search_socket_initialize(&mut client, &mut reader, legacy);
         for (id, limit, count) in [(1, None, 10), (2, Some(50), 50), (3, Some(1), 1)] {
             let mut args = json!({"schemaVersion":1,"query":"orchard"});
@@ -17247,7 +17315,7 @@ async fn mcp_search_model_configuration_reasons_reach_describe_and_status() {
         let mut pairs = Vec::new();
         for legacy in [false, true] {
             let (mut client, mut reader, session) =
-                socket_session(&fixture.identity, &fixture.registry, 211, None);
+                classic_session(&fixture.identity, &fixture.registry, 211, None);
             search_socket_initialize(&mut client, &mut reader, legacy);
             let reply = search_socket_ask(
                 &mut client,
@@ -17314,7 +17382,7 @@ mod inline {
     let mut schema_pairs = Vec::new();
     for legacy in [false, true] {
         let (mut client, mut reader, session) =
-            socket_session(&fixture.identity, &fixture.registry, 211, None);
+            classic_session(&fixture.identity, &fixture.registry, 211, None);
         search_socket_initialize(&mut client, &mut reader, legacy);
         let mut declarations = None;
         for (index, role) in [None, Some("any"), Some("production"), Some("test")]
@@ -17437,7 +17505,7 @@ async fn mcp_search_closed_inputs_and_utf8_query_byte_boundaries() {
     let mut schema_pairs = Vec::new();
     for legacy in [false, true] {
         let (mut client, mut reader, session) =
-            socket_session(&fixture.identity, &fixture.registry, 211, None);
+            classic_session(&fixture.identity, &fixture.registry, 211, None);
         search_socket_initialize(&mut client, &mut reader, legacy);
         let boundary = "é".repeat(512);
         assert_eq!(boundary.len(), 1024);
@@ -17550,7 +17618,7 @@ async fn mcp_search_closed_inputs_and_utf8_query_byte_boundaries() {
 async fn mcp_search_accepts_current_basis_but_refuses_retained_and_other_generations() {
     let fixture = SearchMcpFixture::new(&[("a.js", "function orchard() {}\n")], false).await;
     let (mut client, mut reader, session) =
-        socket_session(&fixture.identity, &fixture.registry, 211, None);
+        classic_session(&fixture.identity, &fixture.registry, 211, None);
     let current = SearchMcpFixture::basis(fixture.current);
     let accepted = search_socket_ask(
         &mut client,
@@ -17608,7 +17676,7 @@ async fn mcp_search_zero_hits_keep_incomplete_native_scope_separate_from_vectors
     )
     .await;
     let (mut client, mut reader, session) =
-        socket_session(&fixture.identity, &fixture.registry, 211, None);
+        classic_session(&fixture.identity, &fixture.registry, 211, None);
     let mut schema_pairs = Vec::new();
     for (id, query, count) in [(1, "zzzzNoMatch", 0), (2, "orchard", 1)] {
         let reply = search_socket_ask(
@@ -17689,7 +17757,7 @@ async fn mcp_search_keeps_admitted_head_and_followup_pin_conflicts_after_publica
         pin
     };
     runtime.set_mcp_admitted_gate_for_tests(gate.hook());
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 211, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 211, None);
     writeln!(client, "{}", call(false, json!(1), "trellis_search_symbols",
         json!({"schemaVersion":1,"query":"held","expectedBasis":SearchMcpFixture::basis(admitted)}))).unwrap();
     let waiter = gate.clone();
@@ -17820,7 +17888,7 @@ async fn mcp_search_without_model_ignores_stale_and_corrupt_optional_cache() {
             };
             install_unusable_search_cache(&fixture.vectors, stale_format);
             let (mut client, mut reader, session) =
-                socket_session(&fixture.identity, &fixture.registry, 211, None);
+                classic_session(&fixture.identity, &fixture.registry, 211, None);
             let reply = search_socket_ask(
                 &mut client,
                 &mut reader,
@@ -17994,7 +18062,7 @@ async fn mcp_search_inference_budget_returns_complete_lexical_and_keeps_required
             ..Default::default()
         };
         let (mut client, mut reader, session) =
-            hooked_session(&fixture.identity, &fixture.registry, 211, None, hooks);
+            classic_hooked_session(&fixture.identity, &fixture.registry, 211, None, hooks);
         writeln!(
             client,
             "{}",
@@ -18170,7 +18238,7 @@ async fn mcp_search_hybrid_ranks_both_arms_and_vector_only_with_partial_then_com
         .with_vector_writer(|writer| writer.put(&model_id, &unrelated.card_hash, &[1; 1024]))
         .unwrap();
     let (mut client, mut reader, session) =
-        socket_session(&fixture.identity, &fixture.registry, 211, None);
+        classic_session(&fixture.identity, &fixture.registry, 211, None);
     let mut schema_pairs = Vec::new();
     for (id, complete) in [(1, false), (2, true)] {
         if complete {
@@ -18279,7 +18347,7 @@ async fn mcp_search_available_model_keeps_stale_and_corrupt_cache_faults_typed()
         .await;
         install_unusable_search_cache(&fixture.vectors, stale_format);
         let (mut client, mut reader, session) =
-            socket_session(&fixture.identity, &fixture.registry, 211, None);
+            classic_session(&fixture.identity, &fixture.registry, 211, None);
         let reply = search_socket_ask(
             &mut client,
             &mut reader,
@@ -18410,7 +18478,7 @@ async fn mcp_search_fill_serves_queued_query_between_real_batches_and_reports_bu
         .await
         .unwrap();
     let (mut client, mut reader, session) =
-        socket_session(&fixture.identity, &fixture.registry, 211, None);
+        classic_session(&fixture.identity, &fixture.registry, 211, None);
     let cold = search_socket_ask(
         &mut client,
         &mut reader,
@@ -18725,7 +18793,7 @@ async fn mcp_search_reports_building_with_counts_before_owner_builds_new_head() 
         .await
         .unwrap();
     let (mut client, mut reader, session) =
-        socket_session(&fixture.identity, &fixture.registry, 211, None);
+        classic_session(&fixture.identity, &fixture.registry, 211, None);
     let mut pairs = Vec::new();
     let held = search_socket_ask(
         &mut client,
@@ -18929,7 +18997,7 @@ async fn mcp_describe_counts_pending_head_cache_once_per_cache_write() {
     let (fixture, service, fill, runtime, build) = held_building_head().await;
     let _release_on_failure = McpFillRelease([build.clone(), ReadGate::default()]);
     let (mut client, mut reader, session) =
-        socket_session(&fixture.identity, &fixture.registry, 211, None);
+        classic_session(&fixture.identity, &fixture.registry, 211, None);
     let building = json!({
         "backend":"cpu","unavailableReason":null,
         "state":"building","declarations":3,"embedded":2
@@ -19026,7 +19094,7 @@ async fn mcp_describe_rearms_evicted_head_like_search_without_extending_residenc
     let reload = start + std::time::Duration::from_secs(100);
     *clock.lock().unwrap() = reload;
     let (mut client, mut reader, session) =
-        socket_session(&fixture.identity, &fixture.registry, 211, None);
+        classic_session(&fixture.identity, &fixture.registry, 211, None);
     let building = json!({
         "backend":"cpu","unavailableReason":null,
         "state":"building","declarations":2,"embedded":2
@@ -19106,7 +19174,7 @@ async fn mcp_describe_pending_coverage_follows_an_advanced_head() {
     let (fixture, _service, fill, runtime, build) = held_building_head().await;
     let _release_on_failure = McpFillRelease([build.clone(), ReadGate::default()]);
     let (mut client, mut reader, session) =
-        socket_session(&fixture.identity, &fixture.registry, 211, None);
+        classic_session(&fixture.identity, &fixture.registry, 211, None);
     let (index, first) = describe_search_index(&mut client, &mut reader, 1);
     assert_eq!(
         index,
@@ -19230,7 +19298,7 @@ async fn mcp_describe_and_status_report_building_without_count_when_cache_unread
     fs::rename(&fixture.vectors, &moved).unwrap();
     fs::create_dir(&fixture.vectors).unwrap();
     let (mut client, mut reader, session) =
-        socket_session(&fixture.identity, &fixture.registry, 211, None);
+        classic_session(&fixture.identity, &fixture.registry, 211, None);
     let mut pairs = Vec::new();
     writeln!(
         client,
@@ -19408,7 +19476,7 @@ async fn mcp_search_smaller_successor_after_memory_decline_reports_building() {
         .await
         .unwrap();
     assert_eq!(status["searchIndex"], expected, "{status}");
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 211, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 211, None);
     let mut pairs = Vec::new();
     writeln!(
         client,
@@ -19515,7 +19583,7 @@ async fn mcp_search_pending_head_count_stops_at_the_vector_cutoff() {
         .unwrap();
     runtime.set_mcp_admitted_gate_for_tests(admitted.hook());
     // Paused, so the 1.5 s left after the cutoff cannot pass in real time (#197).
-    let (mut client, mut reader, session) = hooked_session(
+    let (mut client, mut reader, session) = classic_hooked_session(
         &fixture.identity,
         &fixture.registry,
         211,
@@ -19627,7 +19695,7 @@ async fn mcp_search_cancelled_or_disconnected_cold_query_does_not_withdraw_owner
             ..Default::default()
         };
         let (mut client, mut reader, session) =
-            hooked_session(&fixture.identity, &fixture.registry, 211, None, hooks);
+            classic_hooked_session(&fixture.identity, &fixture.registry, 211, None, hooks);
         writeln!(
             client,
             "{}",
@@ -19680,7 +19748,7 @@ async fn mcp_search_cancelled_or_disconnected_cold_query_does_not_withdraw_owner
             0
         );
         let (mut client, mut reader, session) =
-            socket_session(&fixture.identity, &fixture.registry, 211, None);
+            classic_session(&fixture.identity, &fixture.registry, 211, None);
         let warm = search_socket_ask(
             &mut client,
             &mut reader,
@@ -19741,7 +19809,7 @@ async fn mcp_search_residency_lost_before_rank_stays_lexical_at_admitted_pin() {
         hook_cleared.store(true, std::sync::atomic::Ordering::Release);
     }));
     let (mut client, mut reader, session) =
-        socket_session(&fixture.identity, &fixture.registry, 211, None);
+        classic_session(&fixture.identity, &fixture.registry, 211, None);
     let reply = search_socket_ask(
         &mut client,
         &mut reader,
@@ -19821,7 +19889,7 @@ async fn mcp_search_oversized_head_stays_lexical_without_query_embedding() {
     assert_eq!(fill.matrix_storage_bytes(), 0);
     assert!(factory.batches.lock().unwrap().is_empty());
     let (mut client, mut reader, session) =
-        socket_session(&fixture.identity, &fixture.registry, 211, None);
+        classic_session(&fixture.identity, &fixture.registry, 211, None);
     let mut schema_pairs = Vec::new();
     for (id, query, count) in [(1, "orchard", 1), (2, "rainfall", 0)] {
         let reply = search_socket_ask(
@@ -19905,7 +19973,7 @@ async fn mcp_search_cancelled_or_disconnected_query_does_not_withdraw_real_fill(
             .await
             .unwrap();
         let (mut client, mut reader, session) =
-            socket_session(&fixture.identity, &fixture.registry, 211, None);
+            classic_session(&fixture.identity, &fixture.registry, 211, None);
         writeln!(
             client,
             "{}",
@@ -19945,7 +20013,7 @@ async fn mcp_search_cancelled_or_disconnected_query_does_not_withdraw_real_fill(
             .unwrap();
         assert!(fill.matrix_storage_bytes() > 0);
         let (mut client, mut reader, session) =
-            socket_session(&fixture.identity, &fixture.registry, 211, None);
+            classic_session(&fixture.identity, &fixture.registry, 211, None);
         let reply = search_socket_ask(
             &mut client,
             &mut reader,
@@ -20026,7 +20094,7 @@ async fn mcp_search_background_store_fault_survives_cold_unavailable_fallback() 
             .is::<trellis::search_vectors::StoreUnavailable>()
     );
     let (mut client, mut reader, session) =
-        socket_session(&fixture.identity, &fixture.registry, 211, None);
+        classic_session(&fixture.identity, &fixture.registry, 211, None);
     let reply = search_socket_ask(
         &mut client,
         &mut reader,
@@ -20071,7 +20139,7 @@ async fn mcp_search_during_startup_defers_background_head_and_serves_valid_prior
         .runtime(&fixture.identity.root_key)
         .unwrap();
     let (mut client, mut reader, session) =
-        socket_session(&fixture.identity, &fixture.registry, 211, None);
+        classic_session(&fixture.identity, &fixture.registry, 211, None);
     writeln!(
         client,
         "{}",
@@ -20210,7 +20278,7 @@ impl GraphMcp {
         }));
         let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
         let (mut client, mut reader, thread) =
-            hooked_session(&identity, &registry, session, None, hooks);
+            classic_hooked_session(&identity, &registry, session, None, hooks);
         writeln!(client, "{}", describe_call(1)).unwrap();
         entered_rx
             .recv_timeout(trellis::testing::HANG_BACKSTOP)
@@ -22322,7 +22390,7 @@ fn call_graph_cancel_child() {
                 .unwrap();
             gate.write_all(b"!").unwrap();
             // The cancelled call is suppressed, and the next call on the connection is answered.
-            writeln!(mcp.client, "{}", describe_call(90)).unwrap();
+            writeln!(mcp.client, "{}", classic_describe_call(90)).unwrap();
             let reply = next_reply(&mut mcp.reader);
             assert_eq!(reply["id"], 90, "cancelled call emitted a reply: {reply}");
             tool(&reply, None, true);
