@@ -10,9 +10,7 @@ use crate::graph_fixtures::{Publisher, Spec, bind};
 use crate::graph_query_store::ReferenceCheckout;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
-use trellis::{
-    store::topology::{TopologyRoots, WorkspaceIdentity},
-};
+use trellis::store::topology::{TopologyRoots, WorkspaceIdentity};
 
 /// Every row tag an Explore section can hold.
 const TAGS: [&str; 28] = [

@@ -14,9 +14,7 @@
 use crate::explore_catalog::{Checkout, Session, section};
 use crate::graph_fixtures::{Publisher, Spec};
 use serde_json::{Value, json};
-use trellis::{
-    store::topology::{TopologyRoots, WorkspaceIdentity},
-};
+use trellis::store::topology::{TopologyRoots, WorkspaceIdentity};
 
 /// The bytes a full-detail reply stays within on the wire, LF included.
 const FULL_FRAME: usize = 49_152;

@@ -54,9 +54,7 @@ async fn explore_metrics_1775_byte_fit_and_failures() {
     let huge = format!("function f{}() {{}}\n", "x".repeat(70_000));
     let checkout = Checkout::with_files(&[("a.js", &huge)]).await;
     for detail in ["compact", "full"] {
-        let failed = checkout
-            .session()
-            .explore(json!({"schemaVersion":1,
+        let failed = checkout.session().explore(json!({"schemaVersion":1,
             "target":".","kind":"workspace","aspects":["metrics"],"detail":detail}));
         assert_eq!(failed["error"]["code"], "range_too_large", "{failed}");
         assert!(failed.get("data").is_none());
@@ -70,18 +68,14 @@ async fn explore_metrics_1775_byte_fit_and_failures() {
         .map(|(path, text)| (path.as_str(), *text))
         .collect();
     let checkout = Checkout::with_files(&borrowed).await;
-    let compact = checkout
-        .session()
-        .explore(json!({"schemaVersion":1,
+    let compact = checkout.session().explore(json!({"schemaVersion":1,
         "target":".","kind":"workspace","aspects":["metrics"]}));
     success(&compact);
     assert_eq!(
         section(&compact, "metrics")["meta"]["metrics"]["partialFileCount"],
         400
     );
-    let full = checkout
-        .session()
-        .explore(json!({"schemaVersion":1,
+    let full = checkout.session().explore(json!({"schemaVersion":1,
         "target":".","kind":"workspace","aspects":["metrics"],"detail":"full"}));
     assert_eq!(full["error"]["code"], "range_too_large", "{full}");
     assert!(full.get("data").is_none());
@@ -107,9 +101,7 @@ async fn explore_metrics_1775_byte_fit_and_failures() {
         .unwrap();
     let scheduler = runtime.browser_scheduler().unwrap();
     let builds = scheduler.architecture_builds_for_tests();
-    let native = checkout
-        .session()
-        .explore(json!({"schemaVersion":1,
+    let native = checkout.session().explore(json!({"schemaVersion":1,
         "target":".","kind":"workspace","aspects":["metrics"]}));
     success(&native);
     assert_eq!(scheduler.architecture_builds_for_tests(), builds);
@@ -124,14 +116,12 @@ async fn explore_metrics_1775_byte_fit_and_failures() {
     for (target, kind) in [("local", "layer"), ("package.json", "app")] {
         let clock = runtime.clone();
         let failed = checkout
-            .hooked(
-                trellis::mcp::TransportHooksForTests {
-                    paused_clock_for_tests: Some(std::sync::Arc::new(move || {
-                        clock.mcp_call_clock_now_for_tests()
-                    })),
-                    ..Default::default()
-                },
-            )
+            .hooked(trellis::mcp::TransportHooksForTests {
+                paused_clock_for_tests: Some(std::sync::Arc::new(move || {
+                    clock.mcp_call_clock_now_for_tests()
+                })),
+                ..Default::default()
+            })
             .explore(json!({"schemaVersion":1,
             "target":target,"kind":kind,"aspects":["metrics"]}));
         assert_eq!(failed["error"]["code"], "building", "{failed}");
@@ -142,19 +132,17 @@ async fn explore_metrics_1775_byte_fit_and_failures() {
     }
     let clock = runtime.clone();
     let transport_clock = runtime.clone();
-    let mut deadline = checkout.hooked(
-        trellis::mcp::TransportHooksForTests {
-            paused_clock_for_tests: Some(std::sync::Arc::new(move || {
-                transport_clock.mcp_call_clock_now_for_tests()
-            })),
-            explore: Some(std::sync::Arc::new(move |stage| {
-                if stage == trellis::mcp::explore::Stage::Materialized {
-                    clock.advance_mcp_clock_for_tests(std::time::Duration::from_secs(60));
-                }
-            })),
-            ..Default::default()
-        },
-    );
+    let mut deadline = checkout.hooked(trellis::mcp::TransportHooksForTests {
+        paused_clock_for_tests: Some(std::sync::Arc::new(move || {
+            transport_clock.mcp_call_clock_now_for_tests()
+        })),
+        explore: Some(std::sync::Arc::new(move |stage| {
+            if stage == trellis::mcp::explore::Stage::Materialized {
+                clock.advance_mcp_clock_for_tests(std::time::Duration::from_secs(60));
+            }
+        })),
+        ..Default::default()
+    });
     let failed = deadline.explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
         "aspects":["declaration","metrics"]}));
     assert_eq!(failed["error"]["code"], "deadline_exceeded", "{failed}");
@@ -275,9 +263,7 @@ async fn explore_workspace_1775_declaration_cursor_and_fit() {
         ("index.js", "export function a() {}\n"),
     ])
     .await;
-    let failed = checkout
-        .session()
-        .explore(json!({"schemaVersion":1,
+    let failed = checkout.session().explore(json!({"schemaVersion":1,
         "target":".","kind":"workspace","detail":"full","limit":1}));
     assert_eq!(failed["error"]["code"], "range_too_large", "{failed}");
     assert!(failed.get("data").is_none());

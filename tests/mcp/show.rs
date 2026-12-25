@@ -302,15 +302,13 @@ async fn show_explore_targets_with_the_same_outcomes_and_side_effect() {
     let phases = tempfile::tempdir().unwrap();
     let phase = phases.path().join("phase.sock");
     let barrier = trellis::testing::PhaseBarrier::new("", &phase);
-    let mut session = checkout.hooked(
-        trellis::mcp::TransportHooksForTests {
-            scope: trellis::testing::FixtureScope {
-                phase: Some(barrier.clone()),
-                git: None,
-            },
-            ..Default::default()
+    let mut session = checkout.hooked(trellis::mcp::TransportHooksForTests {
+        scope: trellis::testing::FixtureScope {
+            phase: Some(barrier.clone()),
+            git: None,
         },
-    );
+        ..Default::default()
+    });
     let app = trellis::http::ProvisionedBrowser::new(
         checkout.registry.clone(),
         TOKEN.to_owned(),
@@ -628,12 +626,10 @@ async fn show_plain_targets_while_the_core_is_building() {
             .advance_mcp_clock_for_tests(std::time::Duration::from_secs(4));
     }));
     let clock = runtime.clone();
-    let mut session = checkout.hooked(
-        trellis::mcp::TransportHooksForTests {
-            paused_clock_for_tests: Some(Arc::new(move || clock.mcp_call_clock_now_for_tests())),
-            ..Default::default()
-        },
-    );
+    let mut session = checkout.hooked(trellis::mcp::TransportHooksForTests {
+        paused_clock_for_tests: Some(Arc::new(move || clock.mcp_call_clock_now_for_tests())),
+        ..Default::default()
+    });
     let mut show =
         |target: &str| session.ask("trellis_show", json!({"schemaVersion":1,"target":target}));
     let building = show("outside::outside");

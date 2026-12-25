@@ -154,9 +154,7 @@ async fn explore_app_endpoints_keep_an_unsampled_client() {
     ));
     files.retain(|(path, _)| *path != ".trellis/rules.toml");
     let checkout = Checkout::with_files(&files).await;
-    let answer = checkout
-        .session()
-        .explore(json!({"schemaVersion":1,
+    let answer = checkout.session().explore(json!({"schemaVersion":1,
         "target":"zed","kind":"app","aspects":["endpoints"],"limit":50,"detail":"full"}));
     success(&answer);
     let expected = rows(section(&answer, "endpoints"), "endpoint");
@@ -423,10 +421,7 @@ async fn explore_prospective_file_needs_no_core() {
     let temp = tempfile::tempdir().unwrap();
     let (identity, topology) = published_inactive_checkout(temp.path(), &files());
     let (checkout, _release) = Checkout::held(temp, identity, topology).await;
-    let answer = prospective(
-        &mut checkout.session(),
-        json!({"target":"src/new.rs"}),
-    );
+    let answer = prospective(&mut checkout.session(), json!({"target":"src/new.rs"}));
     success(&answer);
     assert_eq!(rows(section(&answer, "rules"), "governance").len(), 1);
 }

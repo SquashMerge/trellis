@@ -137,9 +137,7 @@ async fn explore_workspace_1775_endpoints_scope_and_witnesses() {
     success(&empty);
     assert!(rows(section(&empty, "endpoints"), "endpoint").is_empty());
     let checkout = Checkout::with_files(&[("only.js", "export function only() {}\n")]).await;
-    let not_extracted = checkout
-        .session()
-        .explore(json!({"schemaVersion":1,
+    let not_extracted = checkout.session().explore(json!({"schemaVersion":1,
         "target":".","kind":"workspace","aspects":["endpoints"]}));
     success(&not_extracted);
     assert_eq!(

@@ -102,9 +102,7 @@ async fn explore_workspace_1775_startup_failure_schemas() {
     runtime.set_mcp_building_gate_for_tests(Arc::new(move || {
         clock.advance_mcp_clock_for_tests(std::time::Duration::from_secs(60));
     }));
-    let building = checkout
-        .session()
-        .explore(json!({"schemaVersion":1,
+    let building = checkout.session().explore(json!({"schemaVersion":1,
         "target":".","kind":"workspace","aspects":["declaration","rules"]}));
     assert_eq!(building["error"]["code"], "building", "{building}");
     assert!(building["error"].get("progress").is_some());
@@ -122,12 +120,10 @@ async fn explore_workspace_1775_startup_failure_schemas() {
             .advance_mcp_clock_for_tests(std::time::Duration::from_secs(4));
     }));
     let clock = runtime.clone();
-    let mut session = checkout.hooked(
-        trellis::mcp::TransportHooksForTests {
-            paused_clock_for_tests: Some(Arc::new(move || clock.mcp_call_clock_now_for_tests())),
-            ..Default::default()
-        },
-    );
+    let mut session = checkout.hooked(trellis::mcp::TransportHooksForTests {
+        paused_clock_for_tests: Some(Arc::new(move || clock.mcp_call_clock_now_for_tests())),
+        ..Default::default()
+    });
     for (target, kind, aspects, waiting, ready) in [
         (
             ".",
@@ -358,18 +354,11 @@ impl Checkout {
         self.hooked(hooks)
     }
 
-    pub fn hooked(
-        &self,
-        hooks: trellis::mcp::TransportHooksForTests,
-    ) -> Session {
+    pub fn hooked(&self, hooks: trellis::mcp::TransportHooksForTests) -> Session {
         self.open(false, hooks)
     }
 
-    fn open(
-        &self,
-        text_results: bool,
-        hooks: trellis::mcp::TransportHooksForTests,
-    ) -> Session {
+    fn open(&self, text_results: bool, hooks: trellis::mcp::TransportHooksForTests) -> Session {
         let (client, server) = UnixStream::pair().unwrap();
         client
             .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))

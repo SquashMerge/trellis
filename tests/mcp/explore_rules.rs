@@ -102,16 +102,14 @@ async fn explore_workspace_1775_rules_parity_and_atomicity() {
         .runtime(&checkout.identity.root_key)
         .unwrap();
     let clock = runtime.clone();
-    let mut deadline = checkout.hooked(
-        trellis::mcp::TransportHooksForTests {
-            explore: Some(std::sync::Arc::new(move |stage| {
-                if stage == trellis::mcp::explore::Stage::Materialized {
-                    clock.advance_mcp_clock_for_tests(std::time::Duration::from_secs(60));
-                }
-            })),
-            ..Default::default()
-        },
-    );
+    let mut deadline = checkout.hooked(trellis::mcp::TransportHooksForTests {
+        explore: Some(std::sync::Arc::new(move |stage| {
+            if stage == trellis::mcp::explore::Stage::Materialized {
+                clock.advance_mcp_clock_for_tests(std::time::Duration::from_secs(60));
+            }
+        })),
+        ..Default::default()
+    });
     let failed = deadline.explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
         "aspects":["declaration","rules","endpoints"]}));
     assert_eq!(failed["error"]["code"], "deadline_exceeded", "{failed}");
@@ -126,9 +124,7 @@ async fn explore_workspace_1775_rules_parity_and_atomicity() {
             files.push((".trellis/rules.toml", text));
         }
         let checkout = Checkout::with_files(&files).await;
-        let failed = checkout
-            .session()
-            .explore(json!({"schemaVersion":1,
+        let failed = checkout.session().explore(json!({"schemaVersion":1,
             "target":".","kind":"workspace","aspects":["declaration","rules","endpoints"]}));
         assert_eq!(failed["error"]["code"], code, "{failed}");
         assert!(failed.get("data").is_none());
@@ -170,9 +166,7 @@ async fn explore_workspace_1775_bounded_core() {
         .explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
             "aspects":["declaration"]}))["basis"]
         .clone();
-    let failed = checkout
-        .session()
-        .explore(json!({"schemaVersion":1,
+    let failed = checkout.session().explore(json!({"schemaVersion":1,
         "target":".","kind":"workspace","aspects":["rules"],"paths":["web/app.js"],
         "expectedBasis":basis,"limit":50}));
     assert_eq!(failed["error"]["code"], "bounded_work", "{failed}");
@@ -811,12 +805,10 @@ async fn explore_rules_instance_reads_only_the_captured_rules_file() {
             std::fs::write(&path, &edited).unwrap();
         }
     });
-    let mut hooked = checkout.hooked(
-        trellis::mcp::TransportHooksForTests {
-            explore: Some(hook),
-            ..Default::default()
-        },
-    );
+    let mut hooked = checkout.hooked(trellis::mcp::TransportHooksForTests {
+        explore: Some(hook),
+        ..Default::default()
+    });
     let answer = explore(&mut hooked, arguments);
     assert!(fired.load(Ordering::Acquire));
     success(&answer);
