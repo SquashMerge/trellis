@@ -512,7 +512,7 @@ impl Mcp {
             .attach_marker()
             .unwrap();
         let workspace = trellis::mcp::OpenedWorkspace::new(identity)
-            .with_tool_set(trellis::mcp::catalog::ToolSet::Classic)
+            .with_tool_set(trellis::mcp::catalog::ToolSet::Default)
             .with_call_workers_for_tests(Default::default())
             .with_transport_hooks_for_tests(hooks);
         let (registry, handle) = (auto.registry.clone(), tokio::runtime::Handle::current());
@@ -554,30 +554,33 @@ impl Drop for Mcp {
     }
 }
 
+/// The index revision an answer was read at.
+fn revision(envelope: &Value) -> &Value {
+    let basis = envelope.get("basis").unwrap_or(&envelope["evidenceBasis"]);
+    &basis["indexRevision"]
+}
+
 /// The read surface the issue names, against the fixture's one edited function.
-fn read_surface(mcp: &mut Mcp, lookup: &str) -> Vec<(&'static str, Value)> {
-    let symbol = json!({"schemaVersion":1,"lookupKey":lookup});
-    vec![
-        (
-            "trellis_workspace_describe",
-            mcp.call("trellis_workspace_describe", json!({"schemaVersion":1})),
+fn read_surface(mcp: &mut Mcp, target: &str) -> Vec<(&'static str, Value)> {
+    let mut explore = |target: &str, kind: &str, aspect: &str| {
+        mcp.call(
+            "trellis_explore",
+            json!({"schemaVersion":1,"target":target,"kind":kind,"aspects":[aspect]}),
+        )
+    };
+    let mut answers = vec![
+        ("workspace", explore(".", "workspace", "declaration")),
+        ("declaration", explore(target, "symbol", "declaration")),
+        ("callees", explore(target, "symbol", "callees")),
+    ];
+    answers.push((
+        "search",
+        mcp.call(
+            "trellis_search",
+            json!({"schemaVersion":1,"query":"edited","match":"name"}),
         ),
-        (
-            "trellis_find_symbols",
-            mcp.call(
-                "trellis_find_symbols",
-                json!({"schemaVersion":1,"query":"edited","compact":true}),
-            ),
-        ),
-        (
-            "trellis_declaration",
-            mcp.call("trellis_declaration", symbol.clone()),
-        ),
-        (
-            "trellis_outgoing_calls",
-            mcp.call("trellis_outgoing_calls", symbol),
-        ),
-    ]
+    ));
+    answers
 }
 
 /// MCP reads keep answering while an automatic run runs its producer and while its import
@@ -598,10 +601,10 @@ async fn reads_answer_while_an_auto_run_runs_and_imports() {
     auto.emit(1);
     let mut mcp = Mcp::start(&auto);
     let found = mcp.call(
-        "trellis_find_symbols",
-        json!({"schemaVersion":1,"query":"edited","compact":true}),
+        "trellis_search",
+        json!({"schemaVersion":1,"query":"edited","match":"name"}),
     );
-    let lookup = found["data"]["symbols"][0]["stableLookupKey"]
+    let lookup = found["data"]["hits"][0]["target"]
         .as_str()
         .unwrap_or_else(|| panic!("{found}"))
         .to_owned();
@@ -614,7 +617,8 @@ async fn reads_answer_while_an_auto_run_runs_and_imports() {
     for (tool, envelope) in read_surface(&mut mcp, &lookup) {
         assert!(envelope.get("error").is_none(), "{tool}: {envelope}");
         assert_eq!(
-            envelope["evidenceBasis"]["indexRevision"], prior["indexRevision"],
+            revision(&envelope),
+            prior["indexRevision"],
             "{tool}: {envelope}"
         );
     }
@@ -628,7 +632,7 @@ async fn reads_answer_while_an_auto_run_runs_and_imports() {
     let mut held = None;
     for (tool, envelope) in read_surface(&mut mcp, &lookup) {
         assert!(envelope.get("error").is_none(), "{tool}: {envelope}");
-        let revision = envelope["evidenceBasis"]["indexRevision"].clone();
+        let revision = revision(&envelope).clone();
         assert_eq!(*held.get_or_insert(revision.clone()), revision, "{tool}");
     }
 
@@ -647,7 +651,8 @@ async fn reads_answer_while_an_auto_run_runs_and_imports() {
     for (tool, envelope) in read_surface(&mut mcp, &lookup) {
         assert!(envelope.get("error").is_none(), "{tool}: {envelope}");
         assert_eq!(
-            envelope["evidenceBasis"]["indexRevision"], published["indexRevision"],
+            revision(&envelope),
+            published["indexRevision"],
             "{tool}: {envelope}"
         );
     }
@@ -720,7 +725,10 @@ impl Mcp {
 
     /// Nothing was written before a call's own reply: no event is pending.
     fn quiet(&mut self) {
-        let reply = self.call("trellis_workspace_describe", json!({"schemaVersion":1}));
+        let reply = self.call(
+            "trellis_explore",
+            json!({"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]}),
+        );
         assert!(reply.get("error").is_none(), "{reply}");
     }
 }

@@ -133,7 +133,6 @@ fn relay(fixture: &Fixture) -> Relay {
     let mut command = fixture.cli();
     command
         .arg("mcp")
-        .arg("--classic-tools")
         .arg("--workspace")
         .arg(&fixture.root)
         .stdin(Stdio::piped())
@@ -189,7 +188,7 @@ impl Relay {
     fn describe(&mut self, id: u64) -> serde_json::Value {
         self.send(
             serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
-            "name":"trellis_workspace_describe","arguments":{"schemaVersion":1}}}),
+            "name":"trellis_explore","arguments":{"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]}}}),
         );
         self.response(id)
     }

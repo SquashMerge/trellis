@@ -224,12 +224,12 @@ fn same_line(default_line: &[u8], text_line: &[u8], modern: bool) -> Value {
     envelope
 }
 
-/// A default and a `--text-results` client with every tool.
+/// A default and a `--text-results` client.
 fn both(home: &Path, root: &Path, modern: bool) -> (Peer, Peer) {
-    let mut default = Peer::start(home, root, &["--classic-tools"], modern);
+    let mut default = Peer::start(home, root, &[], modern);
     // Its daemon answers first, so the second client starts none.
     default.ask("tools/list", json!({}));
-    let text = Peer::start(home, root, &["--classic-tools", "--text-results"], modern);
+    let text = Peer::start(home, root, &["--text-results"], modern);
     (default, text)
 }
 
@@ -278,125 +278,70 @@ pub(crate) fn index(home: &Path, root: &Path) {
 }
 
 #[test]
-fn text_results_carry_the_default_data_in_modern_mode_with_all_tools() {
+fn text_results_carry_the_default_data() {
     let home = tempfile::tempdir().unwrap();
     let root = checkout(home.path());
     let _cleanup = Cleanup(home.path());
     index(home.path(), &root);
-    let tools = ["--classic-tools"];
-    let mut default = Peer::start(home.path(), &root, &tools, true);
-    let mut text = Peer::start(
-        home.path(),
-        &root,
-        &["--classic-tools", "--text-results"],
-        true,
-    );
-    same_catalog(&mut default, &mut text);
-
-    let (found, _) = same(
-        &mut default,
-        &mut text,
-        "trellis_find_symbols",
-        json!({"schemaVersion":1,"query":"target"}),
-    );
-    let target = &found["data"]["symbols"][0]["symbolId"];
-    let (failed, _) = same(
-        &mut default,
-        &mut text,
-        "trellis_declaration",
-        json!({"schemaVersion":1,"lookupKey":"src/lib.rs::missing"}),
-    );
-    assert!(failed["error"]["code"].is_string(), "{failed}");
-
-    // A later page of a list that the page target cut.
-    let callers =
-        |offset: u64| json!({"schemaVersion":1,"symbolId":target,"limit":50,"offset":offset});
-    let (first, _) = same(
-        &mut default,
-        &mut text,
-        "trellis_incoming_calls",
-        callers(0),
-    );
-    let next = first["data"]["page"]["nextOffset"].as_u64().unwrap();
-    assert!(next < 50, "the page target cut the page: {next}");
-    let (later, _) = same(
-        &mut default,
-        &mut text,
-        "trellis_incoming_calls",
-        callers(next),
-    );
-    assert_eq!(later["data"]["page"]["offset"], next);
-    assert!(!later["data"]["callers"].as_array().unwrap().is_empty());
-
-    // An answer clipped at the response cap: its escaped line is longer than that cap.
-    let (clipped, bytes) = same(
-        &mut default,
-        &mut text,
-        "trellis_call_graph",
-        json!({"schemaVersion":1,"lookupKey":"src/lib.rs::entry","direction":"callees",
-            "depth":1,"maxCalls":60,"maxNodes":60}),
-    );
-    assert_eq!(clipped["truncationReason"], "response_bytes");
-    assert!(clipped["data"]["responseOmitted"]["edges"].as_u64() > Some(0));
-    assert!(bytes > RESPONSE_BYTES, "{bytes}");
-}
-
-#[test]
-fn text_results_carry_the_default_data_in_legacy_mode_with_explore() {
-    let home = tempfile::tempdir().unwrap();
-    let root = checkout(home.path());
-    let _cleanup = Cleanup(home.path());
-    index(home.path(), &root);
-    let mut default = Peer::start(home.path(), &root, &[], false);
-    let mut text = Peer::start(home.path(), &root, &["--text-results"], false);
-    same_catalog(&mut default, &mut text);
-    let callers = |offset: Option<u64>| {
-        let mut arguments = json!({"schemaVersion":1,"target":"src/lib.rs::target",
+    for modern in [true, false] {
+        let (mut default, mut text) = both(home.path(), &root, modern);
+        same_catalog(&mut default, &mut text);
+        let callers = |offset: Option<u64>| {
+            let mut arguments = json!({"schemaVersion":1,"target":"src/lib.rs::target",
             "aspects":["callers"],"limit":50,"detail":"full"});
-        if let Some(offset) = offset {
-            arguments["offset"] = json!(offset);
-        }
-        arguments
-    };
-    let page = |answer: &Value| answer["data"]["sections"][0]["page"].clone();
-    let (first, _) = same(&mut default, &mut text, "trellis_explore", callers(None));
-    assert_eq!(first["truncated"], true);
-    let next = page(&first)["nextOffset"].as_u64().unwrap();
-    let (later, _) = same(
-        &mut default,
-        &mut text,
-        "trellis_explore",
-        callers(Some(next)),
-    );
-    assert_eq!(page(&later)["offset"], next);
-    // A compact page is the one answer the mode changes: it ends where its text still fits the
-    // client (#1852), so it is the start of the default page.
-    let mut compact = callers(None);
-    compact["detail"] = json!("compact");
-    let whole: Value =
-        serde_json::from_slice(&default.settled("trellis_explore", &compact)).unwrap();
-    let whole = &whole["result"]["structuredContent"];
-    let cut: Value = serde_json::from_slice(&text.settled("trellis_explore", &compact)).unwrap();
-    let cut = cut["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(cut.len() <= 10_240, "{} bytes", cut.len());
-    let cut: Value = serde_json::from_str(cut).unwrap();
-    let rows = |answer: &Value| answer["data"]["sections"][0]["rows"].clone();
-    let (whole, cut_rows) = (rows(whole), rows(&cut));
-    let count = cut_rows.as_array().unwrap().len();
-    assert!(count > 1 && count < whole.as_array().unwrap().len());
-    assert_eq!(
-        cut_rows.as_array().unwrap()[..],
-        whole.as_array().unwrap()[..count]
-    );
-    assert_eq!(page(&cut)["nextOffset"], count);
-    assert_eq!(cut["truncationReason"], "response_bytes");
-    let (failed, _) = same(
-        &mut default,
-        &mut text,
-        "trellis_explore",
-        json!({"schemaVersion":1,"target":"src/lib.rs::tarret"}),
-    );
-    assert_eq!(failed["error"]["code"], "not_found");
+            if let Some(offset) = offset {
+                arguments["offset"] = json!(offset);
+            }
+            arguments
+        };
+        let page = |answer: &Value| answer["data"]["sections"][0]["page"].clone();
+        let (first, _) = same(&mut default, &mut text, "trellis_explore", callers(None));
+        assert_eq!(first["truncated"], true);
+        let next = page(&first)["nextOffset"].as_u64().unwrap();
+        let (later, _) = same(
+            &mut default,
+            &mut text,
+            "trellis_explore",
+            callers(Some(next)),
+        );
+        assert_eq!(page(&later)["offset"], next);
+        // A compact page is the one answer the mode changes: it ends where its text still fits the
+        // client (#1852), so it is the start of the default page.
+        let mut compact = callers(None);
+        compact["detail"] = json!("compact");
+        let whole: Value =
+            serde_json::from_slice(&default.settled("trellis_explore", &compact)).unwrap();
+        let whole = &whole["result"]["structuredContent"];
+        let cut: Value =
+            serde_json::from_slice(&text.settled("trellis_explore", &compact)).unwrap();
+        let cut = cut["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(cut.len() <= 10_240, "{} bytes", cut.len());
+        let cut: Value = serde_json::from_str(cut).unwrap();
+        let rows = |answer: &Value| answer["data"]["sections"][0]["rows"].clone();
+        let (whole, cut_rows) = (rows(whole), rows(&cut));
+        let count = cut_rows.as_array().unwrap().len();
+        assert!(count > 1 && count < whole.as_array().unwrap().len());
+        assert_eq!(
+            cut_rows.as_array().unwrap()[..],
+            whole.as_array().unwrap()[..count]
+        );
+        assert_eq!(page(&cut)["nextOffset"], count);
+        assert_eq!(cut["truncationReason"], "response_bytes");
+        let (failed, _) = same(
+            &mut default,
+            &mut text,
+            "trellis_explore",
+            json!({"schemaVersion":1,"target":"src/lib.rs::tarret"}),
+        );
+        assert_eq!(failed["error"]["code"], "not_found");
+        let (found, _) = same(
+            &mut default,
+            &mut text,
+            "trellis_search",
+            json!({"schemaVersion":1,"query":"target","match":"name"}),
+        );
+        assert_eq!(found["data"]["hits"][0]["name"], "target", "{found}");
+    }
 }
 
 /// Failures of a call are tool results and move into the text. A JSON-RPC error has no tool
@@ -409,14 +354,14 @@ fn text_results_carry_invalid_arguments() {
     for modern in [true, false] {
         let (mut default, mut text) = both(home.path(), &root, modern);
         for (name, arguments, code) in [
-            ("trellis_workspace_describe", json!({}), "invalid_request"),
+            ("trellis_explore", json!({}), "invalid_request"),
             (
-                "trellis_find_symbols",
+                "trellis_search",
                 json!({"schemaVersion":1,"query":"target","surprise":true}),
                 "invalid_request",
             ),
             (
-                "trellis_find_symbols",
+                "trellis_search",
                 json!({"schemaVersion":1,"query":"target","limit":0}),
                 "range_too_large",
             ),
@@ -431,33 +376,6 @@ fn text_results_carry_invalid_arguments() {
     }
 }
 
-/// `trellis_metrics` lists every file with a syntax error whole, and no page can shorten that.
-#[test]
-fn text_results_carry_response_too_large() {
-    let home = tempfile::tempdir().unwrap();
-    let root = checkout(home.path());
-    let deep = ["a", "b", "c"].map(|name| name.repeat(200)).join("/");
-    fs::create_dir_all(root.join(&deep)).unwrap();
-    for file in 0..=RESPONSE_BYTES / deep.len() {
-        fs::write(
-            root.join(&deep).join(format!("{file}.rs")),
-            "fn broken( {\n",
-        )
-        .unwrap();
-    }
-    let _cleanup = Cleanup(home.path());
-    index(home.path(), &root);
-    let (mut default, mut text) = both(home.path(), &root, true);
-    let (failed, _) = same(
-        &mut default,
-        &mut text,
-        "trellis_metrics",
-        json!({"schemaVersion":1,"metric":"parameters"}),
-    );
-    assert_eq!(failed["error"]["code"], "response_too_large", "{failed}");
-    assert!(failed.get("data").is_none());
-}
-
 /// With no daemon to reach, the relay itself answers.
 #[test]
 fn text_results_carry_the_relays_own_failures() {
@@ -469,12 +387,11 @@ fn text_results_carry_the_relays_own_failures() {
         // Each relay has its daemon before that goes.
         same_catalog(&mut default, &mut text);
         let _no_daemon = NoDaemon::replace(home.path());
-        let describe = json!({"schemaVersion":1});
         let error = same_failure(
             &mut default,
             &mut text,
-            "trellis_workspace_describe",
-            describe,
+            "trellis_explore",
+            json!({"schemaVersion":1,"target":"src/lib.rs::target"}),
         );
         assert_eq!(error["code"], "workspace_selection_failed", "{error}");
         let get = json!({"name":"trellis_propose_rules"});

@@ -581,7 +581,6 @@ impl Mcp {
             .cli()
             .envs(env.iter().map(|(name, value)| (name, value)))
             .arg("mcp")
-            .arg("--classic-tools")
             .arg("--workspace")
             .arg(&checkout.root)
             .current_dir(&checkout.root)
@@ -957,37 +956,52 @@ impl Mcp {
     }
 }
 
-/// The `semanticStatus` of `trellis_declaration` for the first symbol matching `query`, once the
-/// head indexes one.
-pub(crate) fn declaration_semantic_status(mcp: &mut Mcp, query: &str) -> Value {
+/// One aspect of `target` in full, with its section's page as large as a call may ask for.
+pub(crate) fn explored(mcp: &mut Mcp, target: &Value, aspect: &str) -> Value {
+    mcp.tool(
+        "trellis_explore",
+        json!({"schemaVersion": 1, "target": target, "aspects": [aspect], "detail": "full",
+            "limit": 50}),
+    )
+}
+
+/// The first symbol matching `query`, once the head indexes one.
+pub(crate) fn indexed_symbol(mcp: &mut Mcp, query: &str) -> Value {
     let mut symbol = Value::Null;
     trellis::testing::wait_until("the symbol is indexed", || {
         let found = mcp.tool(
-            "trellis_find_symbols",
-            json!({"schemaVersion": 1, "query": query, "limit": 5}),
+            "trellis_search",
+            json!({"schemaVersion": 1, "query": query, "match": "name", "limit": 5}),
         );
-        symbol = found["data"]["symbols"][0]["symbolId"].clone();
+        symbol = found["data"]["hits"][0]["target"].clone();
         symbol.is_string()
     });
-    mcp.tool(
-        "trellis_declaration",
-        json!({"schemaVersion": 1, "symbolId": symbol}),
-    )["semanticStatus"]
-        .clone()
+    symbol
+}
+
+/// The `semanticStatus` of a declaration answer for the first symbol matching `query`, once
+/// the head indexes one.
+pub(crate) fn declaration_semantic_status(mcp: &mut Mcp, query: &str) -> Value {
+    let symbol = indexed_symbol(mcp, query);
+    explored(mcp, &symbol, "declaration")["semanticStatus"].clone()
 }
 
 /// What the stub's language (javascript) reports through the MCP tools and the CLI at the head
-/// the test just edited to: `(semanticStatus of a declaration answer, describe's javascript
+/// the test just edited to: `(semanticStatus of a declaration answer, the workspace's javascript
 /// semantic block, the status reply's javascript row)`.
 fn javascript_views(world: &World, mcp: &mut Mcp, edit: u32) -> (Value, Value, Value) {
     let semantic_status = declaration_semantic_status(mcp, &format!("edited{edit}"));
-    let described = mcp.tool("trellis_workspace_describe", json!({"schemaVersion": 1}));
-    let language = described["data"]["languages"]
+    let workspace = mcp.tool(
+        "trellis_explore",
+        json!({"schemaVersion": 1, "target": ".", "kind": "workspace",
+            "aspects": ["declaration"], "detail": "full"}),
+    );
+    let language = workspace["data"]["sections"][0]["rows"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["language"] == "javascript")
-        .unwrap()["semantic"]
+        .find(|row| row["type"] == "language" && row["row"]["language"] == "javascript")
+        .unwrap()["row"]["semantic"]
         .clone();
     let status = crate::child::run_cli_json(
         world
