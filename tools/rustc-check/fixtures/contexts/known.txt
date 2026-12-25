@@ -31,21 +31,12 @@ two-modules/shared: unbound: modules/src/lib.rs:5:43 `same`
 library-and-binary/shared: textual, where it was complete
 
 # Limits that Trellis states: `aliases` and `reExports`, a function held by a variable, and calls
-# through a trait that could run the function.
+# through a trait that could run the function. A call that is listed as one that points elsewhere, without
+# proof, is told of, so it is no finding here.
 implicit/operator: textual but for dynamicDispatch: relations/src/lib.rs:22 `add`
 relations/function: complete but for functionValues: relations/src/lib.rs:34 `f`
 relations/function: missing: relations/src/lib.rs:34 `f`
-relations/implementation: textual but for dynamicDispatch: relations/src/lib.rs:53 `step`
-relations/implementation: textual but for dynamicDispatch: relations/src/lib.rs:66 `step`
-relations/implementation: textual but for dynamicDispatch: relations/src/lib.rs:69 `step`
-relations/trait: textual but for dynamicDispatch: relations/src/lib.rs:63 `step`
-trait-by-build/left: textual but for dynamicDispatch: relations/src/lib.rs:97 `side`
-trait-by-build/right: textual but for dynamicDispatch: relations/src/lib.rs:97 `side`
 names/function: missing: names/src/lib.rs:27 `renamed`
-same-name/only-trait: textual but for dynamicDispatch: dispatch/src/lib.rs:39 `act`
-same-name/only-trait: textual but for dynamicDispatch: dispatch/src/lib.rs:77 `act`
-same-name/trait: textual but for dynamicDispatch: dispatch/src/lib.rs:39 `act`
-same-name/trait: textual but for dynamicDispatch: dispatch/src/lib.rs:77 `act`
 
 # A call through a trait is listed, and names the function without proof (`pointsHere`).
 implicit/operator: unproven: relations/src/lib.rs:16 `add`

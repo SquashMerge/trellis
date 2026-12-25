@@ -10,6 +10,8 @@
 
 ## The set
 
+*Amended by [#1744: the 15 older tools are removed](1744-remove-legacy-catalog.md): their code and `--classic-tools` are gone from every build.*
+
 `trellis mcp` lists and accepts exactly `trellis_explore`, `trellis_search` and
 `trellis_show`, in that order, in both protocol modes. `trellis_show` is the
 [retargeted form](1744-show-targets.md). These are the tools and contracts that `preview`
