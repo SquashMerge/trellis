@@ -8,6 +8,7 @@
 
 The definition of the nearest named function is
 [#1855's](../mcp-readonly-pilot-contract/1855-graph-through-closures.md).
+`toolVersion` is **88** (previously 87, #1863).
 
 ## Which calls count
 
