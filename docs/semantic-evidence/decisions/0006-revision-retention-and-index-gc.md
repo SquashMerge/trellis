@@ -7,7 +7,7 @@
 > **Summary (not part of the contract).** Sets how long old index revisions stay readable, when unused indexes are deleted, and how no-change re-indexes behave.
 > - Superseded revisions stay readable for 15 minutes, longer if still needed. Expired pins return a conflict, never head.
 > - Indexes and their queues are deleted when the checkout is gone, the schema is old, or after 30 days unopened.
-> - Unchanged index requests publish no new revision, replacing section 3 via the amendment below.
+> - Unchanged index requests publish no new revision (section 3, as amended).
 > The rules below win.
 
 ## Background

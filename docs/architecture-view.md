@@ -5,7 +5,7 @@
 > Amendments made before #1388 stay where they are.
 
 > **Summary (not part of the contract).** Contract for the browser Architecture and Deviations tabs and HTTP interface detection. To write rules, see [Architecture rules guide](rules-guide.md).
-> - The daemon computes each revision and rules file in the background. Reads wait for that result; counts match `trellis rules check`.
+> - The daemon computes each revision and rules file in the background. Reads wait briefly, then answer `building`; some path-scoped MCP and CLI reads compute their own. Counts match `trellis rules check`.
 > - Browser edits to `.trellis/rules.toml` need a confirmed diff preview and fail if the file changed meanwhile.
 > - Later amendments apply; they are linked at the rule or written into the page.
 > - Text below that names an older MCP tool, such as `trellis_rules_check`, `trellis_references` or `trellis_endpoints`: those tools are removed in 0.3 ([#1744](amendments/mcp-readonly-pilot-contract/1744-remove-legacy-catalog.md)). The rows, verdicts and failures defined there still apply to `trellis_explore` and the CLI.

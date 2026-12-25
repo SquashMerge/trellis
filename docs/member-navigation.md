@@ -20,7 +20,7 @@ Source and member navigation uses only the current cached snapshot. It never exe
 ## Class members
 
 - Clicking a method name in **Classes** opens its sequence directly.
-- Click a member type hint, right-click a member row, or open the row's menu button to inspect navigation choices (method menus can offer both the method's sequence and its declared parameter/return type hints). Primitive, unmatched, or unsupported types do not create invented targets.
+- Right-click a member row to inspect navigation choices; the fallback cards also have a separate type-hint link and a menu button on each row (method menus can offer both the method's sequence and its declared parameter/return type hints). Primitive, unmatched, or unsupported types do not create invented targets.
 - Java field names and types are paired via a bounded cached Java syntax tree and recorded type evidence, never neighboring text guesses.
 
 ## API and bounds

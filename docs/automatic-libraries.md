@@ -28,7 +28,7 @@ The catalog builds in the background at daemon startup and after explicit re-ind
 
 - **Cargo cache:** `--cargo-home PATH`, else `CARGO_HOME`, else `~/.cargo`.
 - **Rust standard library:** `--rust-library PATH`, else `RUST_SRC_PATH`, else the probe below. With none of the three, the catalog has no standard library.
-- **Optional sysroot probe:** `--trusted-rustc /absolute/path/to/rustc` (outside the checkout) runs only `rustc --print sysroot` once at startup outside the workspace with a cleared environment, a 3-second timeout, and bounded output. Never pass a repository-supplied wrapper; missing standard-library sources are never downloaded.
+- **Optional sysroot probe:** `--trusted-rustc /absolute/path/to/rustc` (outside the checkout) runs only `rustc --print sysroot` once at startup outside the workspace with a cleared environment, a 3-second timeout, and bounded output. This is not an OS sandbox. Never pass a repository-supplied wrapper; missing standard-library sources are never downloaded.
 
 ## HTTP API and resource limits
 

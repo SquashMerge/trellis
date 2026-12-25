@@ -23,7 +23,7 @@ The Candle parity check ([semantic-search-candle.md](../semantic-search-candle.m
 
 Keep it in a permanent folder, outside any one issue's evidence: it has been lost twice.
 
-[`reference-corpus.json`](reference-corpus.json) and `tools/semantic-search/check-parity.py` pin identical SHA-256 digests for the source commit, cards, queries, ordered IDs, harness scripts, Python packages, `.npy` vectors, `eval.json`, and model pin manifest.
+[`reference-corpus.json`](reference-corpus.json) records the source commit, the Python package versions, and the SHA-256 of every pinned file. `tools/semantic-search/check-parity.py` pins the same hashes for the cards, queries, ordered IDs, harness scripts, `.npy` vectors, `eval.json`, and model pin manifest.
 
 **Restoration history (#1323):** The original #214 evidence root was lost in November 2026 with no backup. #1323 rebuilt it by the original method, using the four harness scripts committed in [`tools/semantic-search/reference/`](../../tools/semantic-search/reference/) and the original package resolution timestamp. `scripts/evaluate.py`, `results/cards.jsonl`, and all four `voyage-4-nano` `.npy` arrays match the original pins byte for byte; `results/eval.json` was regenerated for `voyage-4-nano` alone, without the other models' entries, which the checker never reads. That copy was deleted in December 2026, and #1904 made the rebuild independent of the folder.
 

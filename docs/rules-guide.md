@@ -53,7 +53,7 @@ Trellis 0.3 has no separate rules tool. Use the `rules` aspect of `trellis_explo
 | --- | --- |
 | Does the repository follow its rules? | `trellis_explore {schemaVersion: 1, target: ".", kind: "workspace", aspects: ["rules"]}` |
 | What governs this file, even before I create it? | `trellis_explore {schemaVersion: 1, target: "src/api/new_route.rs", kind: "file", aspects: ["rules"]}` |
-| Why is this one finding reported? | Make the call in the row's `nextCall` (a `rule` target with `instance` and `expectedBasis`). |
+| Why is this one finding reported? | If the row has a `nextCall` (a `rule` target with `instance` and `expectedBasis`), make that call to see the rest of its evidence. A row without one already shows it all. |
 
 Ask what governs a file before you edit it, and check the repository after the index has caught up with your edits. To check a change before you write it, use [`trellis rules diff --patch`](#compare-two-states). `trellis hook grade` can check each agent turn automatically; see [Grade each turn](agent-install.md#grade-each-turn).
 
@@ -259,7 +259,7 @@ reason = "Reviewed justification for this pair"
 
 - `test_features = ["test-support"]`: Rust code under `#[cfg(feature = "test-support")]` counts as test code.
 - `[[specifiers]]`: maps a custom JavaScript or TypeScript import prefix to files (`prefix`, with `dir`, `suffix`, or `exact`).
-- `[[interfaces.wrappers]]`: names your own HTTP request helpers (`callee`, `method`, `at`, `prefix`, and `root` or `app`), so that Trellis sees the endpoints they call.
+- `[[interfaces.wrappers]]`: names your own JavaScript or TypeScript HTTP request helpers (`callee`, `method`, `at`, `prefix`, and `root` or `app`), so that Trellis sees the endpoints they call.
 
 The [contract](rules.md) has the exact form of each.
 
@@ -291,7 +291,7 @@ trellis rules diff --base GENERATION:REVISION                 # an earlier index
 
 - **Only observed, resolved references are checked.** Dependency injection, reflection, and runtime loading are not seen. An import that Trellis can't resolve is `unknown`, and references in a file listed in `partialFiles` can be missing.
 - **The rules are read live, the code from the index.** Editing `.trellis/rules.toml` can change the result for the same index revision.
-- **Limits:** the file is at most 2 MiB, with at most 1,024 entries in a collection and 8,192 globs in total. Past a limit, the check fails; it never gives a partial answer.
+- **Limits:** the file is at most 2 MiB, with at most 1,024 entries in a collection (64 in `test_features`, `[[specifiers]]` and `[[interfaces.wrappers]]`) and 8,192 globs and selectors in total. Past a limit, the check fails; it never gives a partial answer.
 
 ## See also
 

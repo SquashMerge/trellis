@@ -130,7 +130,7 @@ python3 tools/semantic-identity.py --workspace <checkout> \
 
 Run it through the heavy-run lease at the `medium` tier because it performs real imports.
 
-- **Inputs and options:** `--scratch` must not already exist. Pass `--keep` to retain the scratch directory, `--json <path>` to write an extra copy of `<scratch>/report.json`, and `--env <label>=<KEY>=<VALUE>` to toggle a measurement-only switch (keys must match `^TRELLIS_[0-9]+_[A-Z0-9_]+$`).
+- **Inputs and options:** `--scratch` must not already exist. The scratch directory with `report.json` always stays. Pass `--keep` to keep each run's private `HOME` and index too, `--json <path>` to write an extra copy of `<scratch>/report.json`, and `--env <label>=<KEY>=<VALUE>` to toggle a measurement-only switch (keys must match `^TRELLIS_[0-9]+_[A-Z0-9_]+$`).
 - **Worktree rewriting:** An artifact saved from `trellis producer run` names the run's private worktree as its project root; the harness imports a copy naming `--workspace` instead and changes nothing else.
 - **Control run first:** Pass the same binary twice first. It must report `identical` to prove normalization is complete for that workspace and those artifacts.
 - **Strict vs. `--cross-binary`:** Two distinct Trellis binaries never match strictly because the native index embeds the executable's digest in revision, proof, and provenance IDs. For a strict check, build one binary with a `TRELLIS_<issue>_<NAME>` switch and compare it against itself with `--env`. Use `--cross-binary` as a second check: it masks binary-identity fields (executable digest/path, toolchain hash, native revision ID, derived proof/provenance IDs, and payload join-input digests) while requiring every other column and row count to match.

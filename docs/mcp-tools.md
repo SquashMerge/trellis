@@ -64,7 +64,7 @@ Inspect one literal entity across independently paged sections. Replaces per-ent
   - `layer`: authored layer name or `app-selector::layer-name`.
   - `app`: app name or manifest path.
   - `rule`: built-in (`$layers`, `$external`, `$non_production`, `$unassigned`, `$declarations`) or authored rule name; pass `instance` to explain one finding.
-- **`instance`** (optional): picks one of several. For a `rule`, copy it from a rules row's `nextCall`. For an `endpoint`, use the `identity` of the entry in `data.candidates`, and pass `expectedBasis` too (required).
+- **`instance`** (optional): picks one of several. For a `rule`, copy it from a rules row's `nextCall`, if it has one. It can also have `groupBy: "declaration"`, which sums the references by declaration (#1903). For an `endpoint`, use the `identity` of the entry in `data.candidates`, and pass `expectedBasis` too (required).
 - **`aspects`** (optional): nonempty list of distinct aspects. Defaults by kind:
   - `workspace`: `["declaration"]`
   - callable `symbol` (function/method): `["declaration", "callers", "callees"]`; other symbols: `["declaration"]`

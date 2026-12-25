@@ -6,7 +6,7 @@
 - **Evidence:** `trellis-evidence/rust-scip-partial/REPORT.md` (2026-10-31). Native-v11 skipped every Rust `macro_invocation`, `token_tree` and attribute span. On this repository that hid 4,895 internal call sites (17.5%), and it was the only reason 243 of 257 rust-analyzer SCIP documents were `partial`. A SCIP call binding needs a native call site (contract §166), so rust-analyzer could not add those calls either.
 
 > **Summary (not part of the contract).** Lets Trellis's Rust extractor parse arguments inside allowlisted expression macros instead of skipping every macro body.
-> - Facts inside a macro are numbered after the owner's other facts, so IDs outside macros stay unchanged. A macro body that doesn't parse cleanly stays skipped.
+> - Facts inside a macro are numbered after the owner's other facts, so IDs outside macros stay unchanged. A macro body that doesn't parse cleanly stays skipped, except the first argument of `matches!`.
 > - Later amendments added logging macros and `matches!` and let `rust-analyzer` report calls inside skipped macros; each rule links to its amendment.
 > The rules below win.
 

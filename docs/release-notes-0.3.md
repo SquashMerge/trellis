@@ -22,7 +22,7 @@
 
 2. **Install three programs instead of one.** The download now contains `trellis`, `trellis-rust-analyzer-driver`, and `trellis-pyrefly-driver`. Put them in the same folder. See [Install](quickstart.md#1-install).
 
-3. **Update your agent setup.** Your existing `trellis mcp` configuration keeps working. Run `trellis install` again if you used it before: it updates the Trellis block in `AGENTS.md`, which still names the old tools. An MCP entry with `--tools`, an option that builds between 0.2.4 and 0.3 had, no longer starts; `trellis install` corrects that too. Replace the old tool names in your prompts, skills, and permission lists; the [table below](#old-and-new-mcp-tools) shows the new calls. The new [`trellis install`](agent-install.md) command can set up the server and the agent instructions for you.
+3. **Update your agent setup.** Your existing `trellis mcp` configuration keeps working. Replace the old tool names in your prompts, skills, and permission lists; the [table below](#old-and-new-mcp-tools) shows the new calls. The new [`trellis install`](agent-install.md) command can set up the server and the agent instructions for you. If you used a build between 0.2.4 and 0.3, run `trellis install` again: it updates the Trellis block in your agent instructions, and removes `--tools`, which no longer starts.
 
 4. **Open your repository.** Trellis builds its index again by itself, which can take minutes for a large repository. Files in a `build/` folder are now indexed too, unless an ignore file excludes them.
 
@@ -53,7 +53,7 @@ Each call also needs `schemaVersion: 1`. The [MCP tools reference](mcp-tools.md)
 | `trellis_read_source` | The agent's own file reader, or `trellis_explore`, aspect `source` |
 | `trellis_endpoints` | `trellis_explore` on the workspace, an app, or one endpoint, aspect `endpoints` |
 | `trellis_rules_check` | `trellis_explore` on the workspace or an app, aspect `rules` |
-| `trellis_rules_explain` | The call in the finding's `nextCall` |
+| `trellis_rules_explain` | The call in the finding's `nextCall`, if it has one; otherwise the row is complete |
 | `trellis_show` | Same name, new inputs: `target`, with optional `kind`, `view`, and `line` |
 
 ### What has no replacement

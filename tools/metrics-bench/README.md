@@ -42,6 +42,8 @@ For a fresh home, `run.py` starts `trellis serve --workspace <generated>/<size> 
 
 To reuse an already indexed isolated `HOME` (as in the 2026-10-18 release rerun) without re-indexing, pass `--reuse-home`, `--pin`, and `--token-file`. Each run verifies the generation and checks that the pin is not newer than head; the pinned metrics request itself decides whether the revision is still retained.
 
+The paths and pins below are from that run. Replace `--reuse-home`, `--token-file` and `--pin` with your own.
+
 Run `medium` over HTTP:
 
 ```sh

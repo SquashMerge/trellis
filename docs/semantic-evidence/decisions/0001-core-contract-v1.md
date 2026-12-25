@@ -6,7 +6,7 @@
 - **Decision target:** `../contract-v1.md`
 
 > **Summary (not part of the contract).** Ratifies [contract-v1.md](../contract-v1.md) as Trellis's baseline static-evidence and call-graph model.
-> - Call graphs expand only through fresh, exact, unambiguous internal calls that are direct or constructor calls; everything else stays a visible boundary.
+> - Call graphs expand only through fresh, exact, unambiguous internal calls that are direct or constructor calls, plus the step between a closure and the function that contains it ([#1855](../../amendments/mcp-readonly-pilot-contract/1855-graph-through-closures.md)); everything else stays a visible boundary.
 > - Occurrence IDs and collision checks were partly replaced by [Decision 0003](0003-per-document-occurrence-ids.md) and [Decision 0015](0015-native-hash-based-identity.md); amendments below changed dispatch and freshness.
 > The rules below win.
 

@@ -18,7 +18,7 @@
   opening its PR; never change the #90 factory branch or reserve a competing main format.
 
 > **Summary (not part of the contract).** Contract for local hybrid symbol search combining exact matches, full-text search, and local embeddings. For setup, see [Local semantic-search cache](../../semantic-search-local-cache.md).
-> - Exact names rank first, then production before test code. Neither a hit nor an empty result proves anything.
+> - Exact names rank first, production before test among them. Other hits keep the combined ranking. Neither a hit nor an empty result proves anything.
 > - A missing model or vectors falls back to full lexical search; storage faults still fail.
 > - Later amendments apply; they are linked at the rule or written into the page.
 > The rules below win.

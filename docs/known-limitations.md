@@ -58,6 +58,10 @@ Sequence still treats **every** Rust macro as a boundary (even macros measured f
 
 When a Rust file belongs to more than one module (for example via `#[path]`), `rust-analyzer` resolves calls in that file for one module only. Callers of a function reached through another module can therefore miss that call and still report `complete` ([#1819](https://github.com/SquashMerge/trellis/issues/1819)).
 
+### Named function expressions in JavaScript and TypeScript
+
+In `const load = function inner() { … }`, the calls belong to `inner`, and nothing links it to `load`. Callees of `load` are empty and callers stop at `inner`, and both answers can still say `complete` ([#1886](https://github.com/SquashMerge/trellis/issues/1886)).
+
 ### Nested Cargo workspaces
 
 A Cargo workspace inside the repository outside the root workspace is analyzed alone. `path` dependencies leading outside it are not resolved by `rust-analyzer`, so calls across them get no semantic target. At most 16 nested workspaces are covered per run; the rest stay syntax-only ([#1636](https://github.com/SquashMerge/trellis/issues/1636)).

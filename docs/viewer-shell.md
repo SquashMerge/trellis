@@ -3,7 +3,7 @@
 > **Summary (not part of the contract).** How Trellis's browser viewer lays out Diagrams and Files, selects checkouts, pins revisions, and recovers from stalls.
 > - Switching sections or selecting a checkout never starts indexing. Source comes from the index; Git status and the Diagrams file explorer are live.
 > - Indexed views stay pinned to one index generation and revision, and clear when that pin changes.
-> - Classes appears only when supported production code exists; heat defaults to production code.
+> - The Classes tab normally appears only when supported production code exists, and an explicit class action still opens it; heat defaults to production code.
 > The rules below win.
 
 **Contents**

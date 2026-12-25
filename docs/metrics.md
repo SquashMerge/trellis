@@ -2,7 +2,7 @@
 
 > **Summary (not part of the contract).** Contract for complexity, size, and maintainability metrics, heat bands, and oracle checks. For everyday queries, see [MCP tools](mcp-tools.md).
 > - Metrics are computed from one pinned snapshot, never stored.
-> - Missing values are null, never zero. Files with syntax errors are partial, with lower-bound scores.
+> - Missing values are null, never zero. Files with syntax errors are reported as partial. Only a callable whose body the parser lost has a lower-bound score.
 > - The browser defaults to production code; the API and CLI default to `all`.
 > - Later amendments apply; they are linked at the rule or written into the page.
 > The rules below win.

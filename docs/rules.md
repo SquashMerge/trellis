@@ -5,7 +5,7 @@
 > Amendments made before #1388 stay where they are.
 
 > **Summary (not part of the contract).** Contract for `.trellis/rules.toml` architecture rules and the check, explain and diff outputs. To write rules, see [Architecture rules guide](rules-guide.md).
-> - Checks compare the live rules file with one pinned code snapshot. The CLI and MCP never edit rules.
+> - Checks compare the live rules files with one pinned code snapshot. The CLI and MCP never edit rules.
 > - Production deviations without a reviewed exception fail `trellis rules check`. Test-only ones and `unknown` don't, but `unknown` proves nothing.
 > - Later amendments apply; they are linked at the rule or written into the page.
 > - Text below that names an older MCP tool, such as `trellis_rules_check`, `trellis_references` or `trellis_endpoints`: those tools are removed in 0.3 ([#1744](amendments/mcp-readonly-pilot-contract/1744-remove-legacy-catalog.md)). The rows, verdicts and failures defined there still apply to `trellis_explore` and the CLI.

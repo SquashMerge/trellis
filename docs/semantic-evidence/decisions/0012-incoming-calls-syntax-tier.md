@@ -6,7 +6,7 @@
 
 > **Summary (not part of the contract).** Adds syntax-level name matching for incoming calls within one snapshot, language, and source set.
 > - A name match never proves the call's target, and an empty list never proves there are no callers.
-> - Callers whose binding points to another declaration are left out by default and counted.
+> - Callers whose fresh binding proves another target are left out and counted. Other name matches are listed.
 > - Later amendments apply; they are linked at the rule or written into the page.
 > The rules below win.
 

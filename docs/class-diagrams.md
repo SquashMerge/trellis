@@ -11,10 +11,10 @@ The **Classes** tab shows indexed type declarations, fields, and methods for Jav
 - **Controls:**
   - **Show all returned classes** / **Show selected classes** toggles between the focused declaration and other declarations in the bounded response.
   - **Change class** opens search results; **Focus this class** starts a fresh view on that declaration.
-  - **Members** (or the class menu) folds or unfolds fields and methods; classes stay collapsed with a notice when expanding would exceed the diagram size limit.
+  - Click a class card for its menu: **Show members** and **Hide members** unfold and fold fields and methods (the simpler fallback cards have a **Members** button instead); classes stay collapsed with a notice when expanding would exceed the diagram size limit.
   - Click a method with an indexed sequence to open it in **Sequence**; right-click a member for navigation choices ([Navigate from source and class members](member-navigation.md)).
   - **Read class source** opens the cached declaration explicitly (selecting cards or toggling members never reads source).
-- **Keyboard:** tap a card header or `…` for its menu, or press `Shift+F10` / Context Menu on a focused card; menus support arrow keys, `Home`/`End`, and `Escape`. Switching between **Classes** and **Sequence** keeps the current class view until the checkout or index pin changes.
+- **Keyboard:** tap a card (on fallback cards, its header or `…`) for its menu, or press `Shift+F10` / Context Menu on a focused card; menus support arrow keys, `Home`/`End`, and `Escape`. Switching between **Classes** and **Sequence** keeps the current class view until the checkout or index pin changes.
 
 Recorded member type hints appear beside members when available (for example `count: int`). Unmatched type hints remain plain declaration text and do not create extra cards.
 

@@ -1,6 +1,6 @@
 # Trellis documentation index
 
-All Trellis documentation, grouped by reader. If you are new to Trellis, start with the [README](../README.md) and [Quickstart](quickstart.md).
+The main Trellis documentation, grouped by reader. If you are new to Trellis, start with the [README](../README.md) and [Quickstart](quickstart.md).
 
 ## Users and developers
 

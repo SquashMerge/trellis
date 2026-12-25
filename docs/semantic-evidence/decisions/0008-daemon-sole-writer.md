@@ -16,7 +16,7 @@
 - **Amended by [Decision 0009](0009-checkout-worker.md):** one worker per checkout owns everything §1 assigns to the daemon, and serve registers in place instead of replacing a runtime. **Terminology:** "mandatory H" here is the worker's **startup reconciliation**; the rules are unchanged.
 
 > **Summary (not part of the contract).** Makes the per-user daemon the sole writer and reader of every checkout's index and request queue.
-> - Commands that need index or queue data go through the daemon and fail with `daemon_unavailable` without it; they never open SQLite directly.
+> - Commands that need index or queue data go through the daemon, starting it if needed, and fail with `daemon_unavailable` if it can't start or be reached; they never open SQLite directly.
 > - Section 1's daemon duties were moved to one worker per checkout in [Decision 0009](0009-checkout-worker.md).
 > The rules below win.
 

@@ -220,6 +220,8 @@ Resident mode supports all four producers (`rust-analyzer`, `pyrefly`, `scip-typ
 
 ### Upgrading Trellis
 
+From 0.2, follow [the steps in the 0.3 release notes](release-notes-0.3.md): most MCP tools have new names.
+
 When a Trellis upgrade rebuilds the native index, Trellis keeps the last successful `producer run` input directory per producer and tries to re-import it without re-running the producer. If retained inputs are missing or incompatible, status, the web app, and MCP report **semantic evidence needs re-import**; run the producer again to clear it. See [Semantic producers: Upgrading Trellis](producers.md#upgrading-trellis).
 
 ## 6. Architecture rules
