@@ -103,6 +103,8 @@ pub(crate) struct OriginalAdmissionCursor {
     source_count: u64,
     /// The last symbol whose shared key the restore check has decided (#1611).
     shared_symbol: String,
+    /// Whether the destination's config differs from the capture's (#1907).
+    config_changed: bool,
     phase: u8,
 }
 
@@ -1774,6 +1776,7 @@ pub(crate) fn source_authority(
             captures.next()?.is_some() && captures.next()?.is_none(),
             "witness artifact count mismatch"
         );
+        cursor.config_changed = captured.revision.config_hash != current.revision.config_hash;
         cursor.manifest = Some(SourceManifestHasher::new(&descriptor.source_set.id));
         cursor.authority = Some(SourceAuthority {
             batch_id: selection.batch_id,
@@ -1872,13 +1875,9 @@ pub(crate) fn source_authority(
             .query_row(params![authority.capture_id, cursor.shared_symbol], |r| r.get(0))
             .optional()?;
         let Some(symbol) = next else {
-            if producer_reference_inputs_changed(db, authority, target.pin)? {
-                return Ok(AuthorityStep::Full(PRODUCER_REFERENCE_INPUTS_CHANGED));
-            }
+            cursor.inventory = Default::default();
             cursor.phase = 4;
-            return Ok(AuthorityStep::Eligible(Box::new(
-                cursor.authority.take().unwrap(),
-            )));
+            return Ok(AuthorityStep::Progress);
         };
         match shared_key_restorable(db, authority, target.pin, &symbol, cancel)? {
             Some(true) => return Ok(AuthorityStep::Full(SHARED_KEY_RESTORABLE)),
@@ -1886,6 +1885,49 @@ pub(crate) fn source_authority(
             None => return Ok(AuthorityStep::Full(SHARED_KEY_CHECK_BOUND)),
         }
         cursor.shared_symbol = symbol;
+        return Ok(AuthorityStep::Progress);
+    }
+    if let Some(query) = usize::from(cursor.phase)
+        .checked_sub(4)
+        .and_then(|pass| BOUND_FOR_FULL.get(pass))
+    {
+        let Some(language) = authority.producer.languages.get(cursor.inventory.0) else {
+            cursor.inventory = Default::default();
+            if cursor.phase == 5 {
+                cursor.phase = 6;
+                return Ok(AuthorityStep::Progress);
+            }
+            // No gapped document settles, or nothing it depends on changed.
+            cursor.phase = 7;
+            return Ok(AuthorityStep::Eligible(Box::new(
+                cursor.authority.take().unwrap(),
+            )));
+        };
+        let page: Vec<(String, bool)> = db
+            .prepare_cached(query)?
+            .query_map(
+                params![
+                    semantic_pin_key(authority.captured_pin),
+                    semantic_pin_key(target.pin),
+                    language.as_str(),
+                    cursor.inventory.1,
+                    authority.capture_id,
+                    BOUND_FOR_FULL_PAGE
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        if page.iter().any(|(_, hit)| *hit) {
+            if cursor.phase > 4 || cursor.config_changed {
+                return Ok(AuthorityStep::Full(PRODUCER_REFERENCE_INPUTS_CHANGED));
+            }
+            cursor.inventory = Default::default();
+            cursor.phase = 5;
+        } else if let Some((path, _)) = page.into_iter().next_back() {
+            cursor.inventory.1 = path;
+        } else {
+            cursor.inventory = (cursor.inventory.0 + 1, String::new());
+        }
         return Ok(AuthorityStep::Progress);
     }
     if let Some(language) = authority
@@ -1931,57 +1973,32 @@ pub(crate) const SHARED_KEY_RESTORABLE: &str = "shared_key_restorable";
 /// claims than one bounded step decides (#620): FULL decides it instead.
 pub(crate) const SHARED_KEY_CHECK_BOUND: &str = "shared_key_check_bound";
 
-/// The fallback reason of a witness whose settlement would certainly decline: see
-/// [`producer_reference_inputs_changed`].
+/// The fallback reason of a witness whose settlement would certainly decline (#1907): a
+/// document it has to settle has a `reference` gap, and settling that needs every document of
+/// the producer's languages and the config to be as captured (#1684). Deciding it here saves
+/// the witness work.
 pub(crate) const PRODUCER_REFERENCE_INPUTS_CHANGED: &str = "producer_reference_inputs_changed";
 
-/// Whether the witnessed settlement is bound to end in FULL with "producer reference
-/// destination discovery differs" (#1684), decided before any witness work (#1907). That
-/// takes both:
-/// - an admitted document with the same version at the capture and at `destination`, whose
-///   version has a `reference` gap. S never copies it (`copy_source`), so it settles;
-/// - a changed, added or deleted document of the producer's languages, or a changed config.
-///
-/// An edited document fails on its own bytes and never settles, so its gaps alone do not
-/// count: an edit of the only gapped document still takes the witnessed route.
-fn producer_reference_inputs_changed(
-    db: &Connection,
-    authority: &SourceAuthority,
-    destination: IndexPin,
-) -> Result<bool> {
-    let (captured, destination) = (
-        semantic_pin_key(authority.captured_pin),
-        semantic_pin_key(destination),
-    );
-    let mut changed: bool = db
-        .prepare_cached("SELECT config_hash<>?2 FROM native_revisions WHERE id=?1")?
-        .query_row(params![destination, authority.config_hash], |r| r.get(0))?;
-    let mut differs = db.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM revision_documents a WHERE a.revision_id=?1 AND a.language=?3 \
-         AND NOT EXISTS(SELECT 1 FROM revision_documents b WHERE b.revision_id=?2 \
-         AND b.language=a.language AND b.path=a.path AND b.vid=a.vid))",
-    )?;
-    let mut gapped = db.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM semantic_raw_documents r \
-         JOIN revision_documents a ON a.revision_id=?1 AND a.language=r.language AND a.path=r.path \
-         JOIN revision_documents b ON b.revision_id=?2 AND b.language=a.language AND b.path=a.path AND b.vid=a.vid \
-         WHERE r.capture_id=?4 AND r.language=?3 \
-         AND EXISTS(SELECT 1 FROM native_version_capability_gaps g WHERE g.vid=a.vid AND g.kind='reference'))",
-    )?;
-    let mut settles = false;
-    for language in &authority.producer.languages {
-        let language = language.as_str();
-        for (from, to) in [(&captured, &destination), (&destination, &captured)] {
-            changed = changed || differs.query_row(params![from, to, language], |r| r.get(0))?;
-        }
-        settles = settles
-            || gapped.query_row(
-                params![captured, destination, language, authority.capture_id],
-                |r| r.get(0),
-            )?;
-    }
-    Ok(changed && settles)
-}
+/// The passes that decide [`PRODUCER_REFERENCE_INPUTS_CHANGED`], each a page of one language's
+/// documents a step, with whether a document is a hit:
+/// - an admitted document with a `reference` gap that is unchanged since the capture. S never
+///   copies it (`copy_source`), so it settles. A changed one fails on its own bytes and never
+///   settles, and without a hit nothing else is read;
+/// - a captured document that is changed or deleted;
+/// - a document the capture lacks.
+const BOUND_FOR_FULL: [&str; 3] = [
+    "SELECT c.path,EXISTS(SELECT 1 FROM native_version_capability_gaps g WHERE g.vid=c.vid AND g.kind='reference') \
+     AND EXISTS(SELECT 1 FROM semantic_raw_documents r WHERE r.capture_id=?5 AND r.language=c.language AND r.path=c.path) \
+     AND EXISTS(SELECT 1 FROM revision_documents n WHERE n.revision_id=?2 AND n.language=c.language AND n.path=c.path AND n.vid=c.vid) \
+     FROM revision_documents c WHERE c.revision_id=?1 AND c.language=?3 AND c.path>?4 ORDER BY c.path LIMIT ?6",
+    "SELECT c.path,NOT EXISTS(SELECT 1 FROM revision_documents n WHERE n.revision_id=?2 AND n.language=c.language AND n.path=c.path AND n.vid=c.vid) \
+     FROM revision_documents c WHERE c.revision_id=?1 AND c.language=?3 AND c.path>?4 AND ?5 IS NOT NULL ORDER BY c.path LIMIT ?6",
+    "SELECT n.path,NOT EXISTS(SELECT 1 FROM revision_documents c WHERE c.revision_id=?1 AND c.language=n.language AND c.path=n.path) \
+     FROM revision_documents n WHERE n.revision_id=?2 AND n.language=?3 AND n.path>?4 AND ?5 IS NOT NULL ORDER BY n.path LIMIT ?6",
+];
+
+/// The documents one step of a [`BOUND_FOR_FULL`] pass reads.
+const BOUND_FOR_FULL_PAGE: i64 = 64;
 
 /// The most retained claims of one shared symbol that one authority step reads, each with two
 /// keyed version reads.
