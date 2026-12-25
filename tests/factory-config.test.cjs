@@ -647,6 +647,35 @@ test("no pull-request workflow runs the ratchet lane", () => {
   assert.deepEqual(triggered, ["pyrefly-driver.yml", "release-candidates.yml", "resident-driver-qualify.yml", "rust-analyzer-driver.yml", "rust.yml", "rustc-check.yml"]);
 });
 
+// A tag publishes only after every other job of the release workflow has passed (#1905). GitHub skips
+// a job when one it needs failed, was cancelled or was skipped, unless its `if` calls a status function.
+test("a release waits for every job of its workflow", () => {
+  const text = readFileSync(join(ROOT, ".github/workflows/release-candidates.yml"), "utf8").replace(/^\s*#.*\n/gm, "");
+  const jobs = new Map(text.split(/^jobs:\n/m)[1].split(/^(?=  [\w-]+: *(?:#.*)?\n)/m).map((job) => [job.match(/^  ([\w-]+):/)[1], job]));
+  const publish = jobs.get("publish");
+  const needs = publish.match(/^    needs: \[(.*)\]$/m)[1].split(", ");
+  assert.deepEqual(needs.sort(), [...jobs.keys()].filter((name) => name !== "publish").sort());
+  assert.equal(publish.match(/^    if: (.*)$/m)[1], "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')");
+  for (const [name, job] of jobs) {
+    assert.doesNotMatch(job, /continue-on-error|\|\| true|^ +exclude:/m, name);
+    if (name !== "publish") assert.doesNotMatch(job, /^    if:/m, name);
+  }
+  // Each candidate's platform runs the suite, whose parts are ./tools/verify's default lanes.
+  const suite = jobs.get("suite");
+  const runners = [...jobs.get("candidate").matchAll(/- os: (\S+)/g)].map((match) => match[1]);
+  assert.equal(runners.length, 3);
+  assert.deepEqual(suite.match(/^        os: \[(.*)\]$/m)[1].split(", ").sort(), runners.sort());
+  assert.deepEqual(suite.match(/^        part: \[(.*)\]$/m)[1].split(", ").sort(), [...suite.matchAll(/- part: (\w+)\n +lanes:/g)].map((match) => match[1]).sort());
+  // The lanes of a part go to every platform: an `os` in the entry would limit them to one.
+  for (const entry of suite.split(/^ {10}- /m).slice(1).filter((entry) => /^ *lanes:/m.test(entry))) assert.doesNotMatch(entry.split("    runs-on:")[0], /\bos:/);
+  assert.match(suite, /^      - name: Native suite lanes\n        if: matrix\.lanes\n        run: \.\/tools\/verify \$\{\{ matrix\.lanes \}\}$/m);
+  assert.match(suite, /^ +- os: macos-15\n +part: metal$/m);
+  assert.match(suite, /^        if: matrix\.part == 'metal'\n(?: {8,}.*\n)*? {10}cargo nextest run .*--features test-support,metal$/m);
+  const lanes = [...suite.matchAll(/--lane (\w+)/g)].map((match) => match[1]);
+  const defaults = readFileSync(join(ROOT, "tools/verify"), "utf8").match(/^default_lanes="(.*)"$/m)[1];
+  assert.deepEqual(lanes.sort(), defaults.split(" ").sort());
+});
+
 // A pull request that changes an input of the resident-driver qualification must re-run it
 // (#1554): every repository path or local action its steps name, the existing files the `trellis`
 // corpus's steps edit, and the inputs below, which no step names.
