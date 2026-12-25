@@ -3338,11 +3338,10 @@ fn the_textual_summary_is_bounded() {
     }
 }
 
-/// #1690: the producer-call clause is in the note at any realistic count, in its longest
-/// forms, and gives way whole to the note's bound only at counts near 2^53. Nothing else in
-/// the summary depends on it.
+/// #1690: the producer-call clause is in the note at any count, and its longest forms keep the
+/// note's bound. Nothing else in the summary depends on it.
 #[test]
-fn the_producer_call_clause_gives_way_only_at_impossible_counts() {
+fn the_producer_call_clause_fits_the_note_at_any_count() {
     use crate::store::unmeasured::Textual;
     use completeness::More;
     let summary = |n: u64, more: More, producer_calls: u64| {
@@ -3372,7 +3371,6 @@ fn the_producer_call_clause_gives_way_only_at_impossible_counts() {
         }
         .value()
     };
-    let mut dropped = 0;
     for n in [9_999_999, (1_u64 << 53) - 1] {
         let clause = format!("; {n} producer calls also listed, not counted.");
         for more in [More::None, More::Offset(n as usize)] {
@@ -3381,18 +3379,12 @@ fn the_producer_call_clause_gives_way_only_at_impossible_counts() {
             let note = with["note"].as_str().unwrap().to_owned();
             let base = without["note"].as_str().unwrap().to_owned();
             assert!(with["note"].to_string().len() <= 640, "{note}");
-            if note == base {
-                assert!(n > 9_999_999, "the clause is missing: {note}");
-                dropped += 1;
-            } else {
-                assert_eq!(note, format!("{}{clause}", base.strip_suffix('.').unwrap()));
-            }
+            assert_eq!(note, format!("{}{clause}", base.strip_suffix('.').unwrap()));
             with["note"].take();
             without["note"].take();
             assert_eq!(with, without);
         }
     }
-    assert!(dropped > 0, "the bound was never reached");
 }
 
 /// #1795 N9: only incoming calls are `textual`: outgoing calls keep `complete` and `partial`.

@@ -102,9 +102,6 @@ pub struct Sites<'a> {
     pub pinned: bool,
 }
 
-/// The incoming note's encoded bound (#1795).
-const MAX_NOTE_BYTES: usize = 640;
-
 const CALLER_LIMITS: [&str; 6] = [
     "aliases",
     "functionValues",
@@ -259,16 +256,11 @@ impl Sites<'_> {
         }
         let mut note = clauses.join("; ");
         if self.producer_calls > 0 {
-            let clause = format!(
+            note.push_str(&format!(
                 "; {} producer {} also listed, not counted",
                 self.producer_calls,
                 plural(self.producer_calls, "call", "calls")
-            );
-            // The clause gives way to the note's bound, which counts the final stop and the
-            // quotes. Only counts near 2^53 reach it.
-            if note.len() + clause.len() + 3 <= MAX_NOTE_BYTES {
-                note.push_str(&clause);
-            }
+            ));
         }
         if let Some(first) = note.get_mut(..1) {
             first.make_ascii_uppercase();

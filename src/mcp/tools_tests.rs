@@ -844,7 +844,9 @@ fn texts_name_no_unknown_tool() {
     let clean = |text: &str| {
         for word in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
             assert!(
-                !word.starts_with("trellis_") || NAMES.contains(&word),
+                !word.starts_with("trellis_")
+                    || NAMES.contains(&word)
+                    || word == super::super::architecture::PROMPT_NAME,
                 "{word}: {text}"
             );
         }

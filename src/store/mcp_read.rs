@@ -6321,13 +6321,12 @@ pub(crate) mod explore_semantic_tests {
         }
     }
 
-    /// #1638: freshness never changes an external binding's tag, so a stale or possibly stale
-    /// one is left out by the shortcut exactly as the per-call reader labels it:
-    /// `pointsElsewhere`, not proven bound elsewhere. The reader's own decision is read
-    /// from the list of every caller, independently of the test-support re-read.
+    /// #1783 (owner answer 6): a stale or possibly stale external binding proves nothing, so
+    /// the shortcut doesn't leave its caller out: the caller is listed, and the per-call reader
+    /// labels it `pointsElsewhere`, not proven bound elsewhere.
     #[cfg(feature = "test-support")]
     #[test]
-    fn incoming_external_shortcut_matches_the_reader_for_stale_bindings() {
+    fn incoming_external_shortcut_leaves_stale_bindings_to_the_reader() {
         use super::super::semantic_display::BindingMatch;
         for freshness in ["stale", "possiblyStale"] {
             let fixture = PublishedFixture::new(
@@ -6368,13 +6367,17 @@ pub(crate) mod explore_semantic_tests {
                 .relation;
             assert_eq!(
                 EvidenceResponse::take_incoming_external_fast_for_tests(),
-                1,
-                "{freshness}: the shortcut decides the external caller"
+                0,
+                "{freshness}: the shortcut decides only a proven external caller"
             );
-            assert_eq!(paths(&default), ["src/a_keep.rs"], "{freshness}");
-            assert_eq!(default.points_elsewhere_omitted, 1, "{freshness}");
+            assert_eq!(
+                paths(&default),
+                ["src/a_keep.rs", "src/b_ext.rs"],
+                "{freshness}"
+            );
+            assert_eq!(default.points_elsewhere_omitted, 0, "{freshness}");
             assert_eq!(default.bound_elsewhere_omitted, 0, "{freshness}");
-            // The per-call reader, of every caller, labels it the same way.
+            // So does the list of every caller.
             let listed = read
                 .mcp_incoming_with_lines(&root.syntax_id, 50, Some(fixture.pin))
                 .unwrap()

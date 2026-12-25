@@ -167,22 +167,32 @@ fn incoming_scope_has_five_rows() {
     assert_eq!(rows[4]["coverage"]["selected"], 1);
 }
 #[test]
-fn incoming_scope_and_limit_are_independent_of_emitted_calls() {
-    let mut result = fixture(1, true, 0);
+fn incoming_scope_and_page_cut_are_independent_of_emitted_calls() {
+    let mut result = fixture(2, false, 0);
     result.scope[3] = [2, 1, 1, 0, 4];
     result.calls[0].caller.role = crate::native_evidence::DeclarationRole::Test;
-    let envelope = project(result);
+    // The page holds the first of the two retained calls.
+    let page = native::incoming_rows(
+        &result,
+        &crate::store::McpSemantic::syntax_only(crate::graph_query::NO_PRODUCER_NOTE, 0),
+        &Default::default(),
+        native::RetainedRows {
+            range: 0..1,
+            producer_calls: 0,
+            section: None,
+        },
+        Default::default(),
+    )
+    .unwrap();
     // #1674: a partial scope tuple whose unmeasured source holds no site does not label the
     // answer; the cut list does.
-    assert_eq!(envelope["warnings"][0]["code"], "syntaxOnly");
-    assert_eq!(envelope["partial"], true);
-    assert_eq!(envelope["data"]["completeness"]["truncated"], true);
-    assert_eq!(envelope["data"]["callers"][0]["callerRole"], "test");
-    assert_eq!(envelope["truncationReason"], "limit");
-    assert_eq!(
-        envelope["data"]["scopeCoverage"][3]["coverage"]["partial"],
-        1
-    );
+    assert_eq!(page.labels["warnings"][0]["code"], "syntaxOnly");
+    assert_eq!(page.labels["partial"], true);
+    assert_eq!(page.labels["truncationReason"], "limit");
+    assert_eq!(page.data["completeness"]["truncated"], true);
+    assert_eq!(page.data["callers"].as_array().unwrap().len(), 1);
+    assert_eq!(page.data["callers"][0]["callerRole"], "test");
+    assert_eq!(page.data["scopeCoverage"][3]["coverage"]["partial"], 1);
 }
 
 /// #1638 fixture: `Target` in `defs/target.rs` and a same-name `Target` in `defs/other.rs`.
