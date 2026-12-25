@@ -424,6 +424,14 @@ fn impl_blocks_of_one_header_in_a_function_are_several() {
     let answer = across_at("src/lib.rs", &base, &siblings(&run("bad1"), ""));
     assert_eq!(answer["counts"], counts(0, 0, 1), "{answer}");
 
+    // So can those of two unnamed constants, which are recorded.
+    let constants = |one: &str, two: &str| {
+        format!("const _: () = {{ struct A; {one} }};\nconst _: () = {{ struct A; {two} }};\n")
+    };
+    let base = constants(&run("bad1"), other);
+    let answer = across_at("src/lib.rs", &base, &constants(other, &run("bad2")));
+    assert_eq!(answer["counts"], counts(1, 1, 0), "{answer}");
+
     // In a module they are of one type, also when a function has the module.
     let module = |items: &str| format!("fn f() {{\n mod m {{ struct A; {items} }}\n}}\n");
     let base = module(&run("bad1"));
