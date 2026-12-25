@@ -76,6 +76,7 @@ jobs:
           save-if: false
       # The same extra swap as rust.yml's tests job: the build needs more than the runner has (#1675).
       - name: Add swap for the tests
+        id: swap
         if: runner.os == 'Linux'
         run: |
           sudo fallocate -l 16G /swapfile-tests || sudo dd if=/dev/zero of=/swapfile-tests bs=1M count=16384 status=none
@@ -112,7 +113,7 @@ jobs:
       # run ID, so a failure can be replayed with PROPTEST_RNG_SEED.
       - name: Deep property pass
         id: deep
-        if: ${{ !cancelled() && steps.cache.outcome == 'success' && (inputs.proptest_cases || '1024') != '0' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' && steps.swap.outcome != 'failure' && (inputs.proptest_cases || '1024') != '0' }}
         env:
           PROPTEST_CASES: ${{ inputs.proptest_cases || '1024' }}
           TEST_THREADS: ${{ inputs.test_threads }}
