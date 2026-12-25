@@ -50,6 +50,25 @@ export function dependencies() {
   };
 }
 
+// A new checkout has no index at first, and then no search vectors. Waits until it has both, or
+// for `budgetMs`, and says on stderr what is missing; the smoke then judges what it finds.
+export async function ready(client, workspace, {sleep = defaultSleep, log = console.error, budgetMs = 1_800_000} = {}) {
+  for (let waited = 0; waited < budgetMs; waited += 10_000) {
+    let answer;
+    try {
+      answer = (await client.callTool({name: search, arguments: {schemaVersion: 1, workspace,
+        query: 'main', match: 'meaning', limit: 1}})).structuredContent;
+    } catch { return; }
+    const index = answer?.data?.searchIndex;
+    if (answer?.error?.code === 'index_not_ready') log('waiting for the index');
+    else if (index?.state === 'building') log(`waiting for the search vectors: ${index.embedded} of ${index.declarations}`);
+    // This search ran out of time for its vectors, so it has no count.
+    else if (index?.unavailableReason === 'vector_budget_exceeded') log('waiting for the search vectors: the search was too slow');
+    else return;
+    await sleep(10_000);
+  }
+}
+
 // Only closed local labels reach the report. Never print repository values,
 // server messages, validator errors, exceptions, or the child's stderr.
 export async function exercise(client, tools, workspace, query, deps = dependencies()) {
@@ -328,6 +347,7 @@ export async function main(args) {
       if (cursor && seen.has(cursor)) throw new Error();
       seen.add(cursor);
     } while (cursor);
+    await ready(client, options.workspace);
     report = await exercise(client, tools, options.workspace, options.query, deps);
   } catch {
     report = {ok: false, reason: 'connection_or_catalog_error'};
