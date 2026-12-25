@@ -127,7 +127,7 @@ The `trellis_propose_rules` MCP prompt stays. Its text changes per profile (§5)
   `trellis query` keeps `--semantic-producer-id`.
 - `compact`. Explore uses `detail`, and search rows are always compact.
 - rules check `status`.
-- `includeExternal`. Explore callees keep their `externalOmitted` count.
+- `includeExternal`. Explore callees always name external calls, in both forms.
 - `includeElsewhere`. §2.4 replaces it.
 
 ### 1.1 Filter parity

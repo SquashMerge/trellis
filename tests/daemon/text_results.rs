@@ -266,20 +266,15 @@ fn checkout(home: &Path) -> std::path::PathBuf {
     root
 }
 
-/// A describe starts a cold checkout's first index; wait for it.
+/// A read starts a cold checkout's first index; wait for it.
 pub(crate) fn index(home: &Path, root: &Path) {
     let mut peer = Peer::start(home, root, &[], true);
-    let describe = json!({"schemaVersion":1});
-    let deadline = Instant::now() + trellis::testing::HANG_BACKSTOP;
-    loop {
-        let line = peer.settled("trellis_workspace_describe", &describe);
-        let reply: Value = serde_json::from_slice(&line).unwrap();
-        if reply["result"]["structuredContent"]["data"]["indexState"] == "ready" {
-            return;
-        }
-        assert!(Instant::now() < deadline, "never indexed: {reply}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let line = peer.settled(
+        "trellis_explore",
+        &json!({"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]}),
+    );
+    let reply: Value = serde_json::from_slice(&line).unwrap();
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
 }
 
 #[test]
