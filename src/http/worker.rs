@@ -623,14 +623,29 @@ pub(super) struct FifoPublication {
     /// Counts accepted-work publications. An observation of the queue is only as new as the
     /// count it was made at.
     accepted: AtomicU64,
+    /// The runtime closed: nothing here observes the queue again, so a later publication would
+    /// stand forever and keep the checkout from being released (#1888).
+    closed: AtomicBool,
 }
 
 impl FifoPublication {
-    /// A request was accepted, or may have been: publish pending.
+    /// A request was accepted, or may have been: publish pending. A closed runtime publishes
+    /// nothing: a row still queued then waits, durably, for the next activation.
     pub(super) fn accept(&self, watch_status: &Mutex<Option<WatchStatus>>) {
         let _published = watch_status.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         self.accepted.fetch_add(1, Ordering::AcqRel);
         self.pending.store(true, Ordering::Release);
+    }
+
+    /// The runtime is closing: drop its watch status, and publish nothing pending, for good.
+    fn close(&self, watch_status: &Mutex<Option<WatchStatus>>) {
+        let mut published = watch_status.lock().unwrap();
+        *published = None;
+        self.closed.store(true, Ordering::Release);
+        self.pending.store(false, Ordering::Release);
     }
 
     /// The count to observe the queue at. Read it before the observation.
@@ -641,16 +656,16 @@ impl FifoPublication {
     /// Publish what an observation of the queue made at `observed` found, and return what
     /// was published before. An empty queue is published only if nothing was accepted since:
     /// otherwise the accepted request's own publication is newer and stands (`None`), and the
-    /// wake it sent has the worker observe again. `observed: None` is unconditional.
+    /// wake it sent has the worker observe again. A closed runtime's publication stands too.
     pub(super) fn publish(
         &self,
         watch_status: &Mutex<Option<WatchStatus>>,
-        observed: Option<u64>,
+        observed: u64,
         pending: bool,
     ) -> Option<bool> {
         let _published = watch_status.lock().unwrap();
-        if !pending
-            && observed.is_some_and(|observed| observed != self.accepted.load(Ordering::Acquire))
+        if self.closed.load(Ordering::Acquire)
+            || (!pending && observed != self.accepted.load(Ordering::Acquire))
         {
             return None;
         }
@@ -812,20 +827,19 @@ impl DaemonState {
     pub(super) fn publish_fifo_pending(&self) {
         // Read before the queue: a request accepted after this is newer than what is seen.
         let observed = self.fifo.observe();
-        let (pending, observed) = if matches!(
+        if matches!(
             *self.runtime.lock().unwrap(),
             RuntimeState::Closing | RuntimeState::Retired
         ) {
-            (false, None)
-        } else {
-            // A deletion can race the step. Never recreate the directory in
-            // this publication probe, even when an admitted read delays close.
-            let pending = match self.close_if_index_missing() {
-                Ok(true) => !self.retired(),
-                Ok(false) => !matches!(self.store.earliest_unfinished_request(), Ok(None)),
-                Err(_) => true,
-            };
-            (pending, Some(observed))
+            // Closing published the last word, and its own lifecycle wake.
+            return;
+        }
+        // A deletion can race the step. Never recreate the directory in
+        // this publication probe, even when an admitted read delays close.
+        let pending = match self.close_if_index_missing() {
+            Ok(true) => !self.retired(),
+            Ok(false) => !matches!(self.store.earliest_unfinished_request(), Ok(None)),
+            Err(_) => true,
         };
         #[cfg(test)]
         self.test_fifo_between_observation_and_publication.run();
@@ -1164,7 +1178,7 @@ impl DaemonState {
         self.search_fill.lock().unwrap().take();
         self.architecture.0.shut_down();
         self.note_state_change();
-        *self.watch_status.lock().unwrap() = None;
+        self.fifo.close(&self.watch_status);
         *self.watcher_work.lock().unwrap() = None;
         self.watcher_health.reset();
         #[cfg(feature = "test-support")]
