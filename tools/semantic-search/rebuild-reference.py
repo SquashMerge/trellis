@@ -15,7 +15,7 @@ used as a fixed name: `repin` copies what the cards need from the index and reco
 with that name, so neither the snapshot's folder nor the corpus's matters.
 """
 import argparse
-from contextlib import closing
+from contextlib import closing, suppress
 import hashlib
 import json
 import os
@@ -35,6 +35,8 @@ SCRIPTS = Path(__file__).resolve().parent / "reference"
 MODEL = "voyage-4-nano"
 # Marks a folder that this script may write to and clean up.
 MARKER = ".trellis-parity-reference"
+# Written into the Python environment once its install has finished.
+INSTALLED = "trellis-install-complete"
 KEEP = """# Keep this folder
 
 This is the parity reference corpus of Trellis's semantic search. Every release needs it:
@@ -44,8 +46,9 @@ It belongs to no single issue, so don't delete it with an issue's evidence.
 The folder can be anywhere. The source-set ID in the corpus (`source-set:v1:path-...`) is only a
 fixed name: it was once the hash of a folder's path, and that folder isn't needed.
 
-If the corpus is lost, `tools/semantic-search/rebuild-reference.py --root <folder>` in a Trellis
-checkout rebuilds it with the same hashes.
+If the corpus is lost, this command in a Trellis checkout rebuilds it with the same hashes:
+
+    python3 tools/semantic-search/rebuild-reference.py --root <folder>
 """
 
 SID = re.compile(r"sid:v1:[0-9a-f]{32}")
@@ -143,7 +146,8 @@ def recomputed_ids(db, source_set):
 def repin(index, copy, source_set):
     """Write `copy`: the tables of `index` that the cards need, with every declaration ID
     recomputed under `source_set`. `index` is only read."""
-    with closing(sqlite3.connect(f"file:{index}?mode=ro", uri=True)) as source, closing(sqlite3.connect(copy)) as out:
+    with closing(sqlite3.connect(Path(index).resolve().as_uri() + "?mode=ro", uri=True)) as source, \
+            closing(sqlite3.connect(copy)) as out:
         ids = recomputed_ids(source, source_set)
         for table in TABLES:
             for (sql,) in source.execute(
@@ -176,13 +180,18 @@ def repin(index, copy, source_set):
 # --------------------------------------------------------------------------- steps
 
 def clean_environment(root):
-    """No Trellis setting and no Hugging Face login of the caller reaches a step."""
+    """No Trellis or uv setting and no Hugging Face login of the caller reaches a step."""
     env = {name: value for name, value in os.environ.items()
-           if not name.startswith(("TRELLIS_", "HF_", "HUGGING_FACE_", "OTEL_", "PYTHON", "XDG_"))
-           and name != "RUSTUP_TOOLCHAIN"}
+           if not name.startswith(("TRELLIS_", "HF_", "HUGGING_FACE_", "OTEL_", "PYTHON", "XDG_", "UV_"))
+           and name not in ("RUSTUP_TOOLCHAIN", "NETRC")}
     env.update(HF_HOME=str(root / "hf-home"), HF_HUB_DISABLE_IMPLICIT_TOKEN="1", HF_HUB_DISABLE_TELEMETRY="1",
                UV_CACHE_DIR=str(root / "uv-cache"))
     return env
+
+
+def python_step(root, env):
+    """The harness's Python never sees the caller's HOME, which may hold a login or a `.netrc`."""
+    return {**env, "HOME": str(root / "hf-home")}
 
 
 def run(argv, cwd, env):
@@ -222,14 +231,18 @@ def python_versions(python, recorded, env):
 def python_environment(root, manifest, env):
     recorded, python = manifest["environment"], root / "venv/bin/python"
     expected = [recorded["python"], recorded["packages"]]
-    # An interrupted install leaves an interpreter without its packages: start it again.
-    if python_versions(python, recorded, env) != expected:
-        run(["uv", "venv", "--clear", "--python", recorded["python"], root / "venv"], root, env)
+    # An interrupted install leaves an interpreter without some of its packages, and only the
+    # main ones have a recorded version: install again unless the last install finished.
+    installed = root / "venv" / INSTALLED
+    if not installed.is_file() or python_versions(python, recorded, env) != expected:
+        installed.unlink(missing_ok=True)
+        run(["uv", "venv", "--no-config", "--clear", "--python", recorded["python"], root / "venv"], root, env)
         cutoff = re.search(r"--exclude-newer (\S+)", recorded["resolution"])[1]
-        run(["uv", "pip", "install", "--python", python, "--exclude-newer", cutoff, "onnxruntime",
+        run(["uv", "pip", "install", "--no-config", "--python", python, "--exclude-newer", cutoff, "onnxruntime",
              *(f"{name}=={version}" for name, version in recorded["packages"].items())], root, env)
     found = python_versions(python, recorded, env)
     require(found == expected, f"Python environment differs: {found}")
+    installed.touch()
     return python
 
 
@@ -237,7 +250,7 @@ def model(root, manifest, python, env):
     pin = manifest["modelPinManifest"]
     files = {f"models/{MODEL}/{name}": entry["sha256"] for name, entry in pin["content"]["reference"]["files"].items()}
     if not matches(root, files):
-        run([python, "-I", "scripts/download.py", root / "models", MODEL], root, env)
+        run([python, "-I", "scripts/download.py", root / "models", MODEL], root, python_step(root, env))
     check(root, files)
     (root / pin["path"]).write_text(json.dumps(pin["content"], indent=2, ensure_ascii=False) + "\n")
     check(root, {pin["path"]: pin["sha256"]})
@@ -250,7 +263,8 @@ def stop_daemon(binary):
         return [int(line.split(None, 1)[0]) for line in listing.splitlines()
                 if line.split(None, 1)[1].strip() == f"{binary} daemon"]
     for pid in running():
-        os.kill(pid, signal.SIGTERM)
+        with suppress(ProcessLookupError):  # it stopped by itself
+            os.kill(pid, signal.SIGTERM)
     deadline = time.monotonic() + 120
     while running():
         require(time.monotonic() < deadline, f"the daemon of {binary} did not stop")
@@ -263,8 +277,10 @@ def cards(root, manifest, python, env):
     if matches(root, pin):
         return
     work = root / "build"
-    shutil.rmtree(work, ignore_errors=True)
     snapshot, home, binary = work / "snapshot", work / "home", work / "target/release/trellis"
+    # A run that was killed can leave its daemon behind, still using this folder.
+    stop_daemon(binary)
+    shutil.rmtree(work, ignore_errors=True)
     snapshot.mkdir(parents=True)
     home.mkdir()
     commit = manifest["inputs"]["sourceCommit"]
@@ -280,7 +296,8 @@ def cards(root, manifest, python, env):
     require(len(indexes) == 1, f"expected one index, found {len(indexes)}")
     count = repin(indexes[0], work / "repinned.db", manifest["inputs"]["sourceSetId"])
     print(f"recomputed {count} declaration IDs", flush=True)
-    run([python, "-I", "scripts/cards.py", work / "repinned.db", root / manifest["cards"]["path"]], root, env)
+    run([python, "-I", "scripts/cards.py", "build/repinned.db", manifest["cards"]["path"]], root,
+        python_step(root, env))
     if not matches(root, pin):
         explain_cards(root, manifest)
     check(root, pin)
@@ -305,12 +322,12 @@ def vectors(root, manifest, python, env):
     if not matches(root, manifest["embeddings"]):
         run([python, "-I", "scripts/embed.py", MODEL, root / "models", manifest["cards"]["path"],
              manifest["queries"]["path"], "results/emb", "a,b,c", str(manifest["environment"]["maxTokens"])],
-            root, {**env, "HF_HUB_OFFLINE": "1"})
+            root, {**python_step(root, env), "HF_HUB_OFFLINE": "1"})
         check(root, manifest["embeddings"])
     evaluation = {manifest["evaluation"]["path"]: manifest["evaluation"]["sha256"]}
     if not matches(root, evaluation):
         run([python, "-I", "scripts/evaluate.py", manifest["cards"]["path"], manifest["queries"]["path"],
-             "results/emb", manifest["evaluation"]["path"], MODEL], root, env)
+             "results/emb", manifest["evaluation"]["path"], MODEL], root, python_step(root, env))
     check(root, evaluation)
 
 
@@ -327,6 +344,8 @@ def main():
     (root / MARKER).touch()
     (root / "KEEP.md").write_text(KEEP)
     env = clean_environment(root)
+    # End like any exit, so that the daemon this run started is stopped.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     try:
         scripts(root, manifest)
         python = python_environment(root, manifest, env)

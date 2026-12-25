@@ -5,7 +5,9 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import signal
 import sqlite3
 import sys
 import tempfile
@@ -103,6 +105,13 @@ class RecomputedIds(unittest.TestCase):
             self.assertFalse(set(old) & set(R.SID.findall(repr(copies[-1]))))
         self.assertEqual(copies[0], copies[1])
 
+    def test_a_folder_name_with_uri_characters(self):
+        folder = self.root / "issue#1904?mode=rwc"
+        folder.mkdir()
+        index(folder / "index.db", "source-set:v1:path-one")
+        self.assertEqual(R.repin(folder / "index.db", folder / "copy.db", RECORDED), 4)
+        self.assertEqual([path.name for path in self.root.iterdir()], [folder.name])
+
     def test_a_stored_id_that_cannot_be_recomputed_stops_it(self):
         index(self.root / "i.db", "source-set:v1:path-one")
         with connect(self.root / "i.db") as db:
@@ -137,7 +146,7 @@ class Steps(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name).resolve() / "corpus"
+        self.root = Path(temp.name).resolve() / "corpus#1"
         self.manifest = json.loads(R.MANIFEST.read_text())
         self.ran = []
 
@@ -152,24 +161,27 @@ class Steps(unittest.TestCase):
                 return exit.code, errors.getvalue()
 
     def test_an_interrupted_install_starts_again(self):
-        """uv makes the interpreter first, so after an interruption it is there without packages."""
+        """uv makes the interpreter first and the packages later, not all of them with a recorded version."""
         recorded = self.manifest["environment"]
         python = self.root / "venv/bin/python"
         python.parent.mkdir(parents=True)
         good = json.dumps([recorded["python"], recorded["packages"]])
 
         def run(argv, cwd, env):
-            self.ran.append([str(arg) for arg in argv[:3]])
+            self.assertFalse(stamp.exists(), "an install starts without the stamp")
+            self.ran.append([str(arg) for arg in argv[:2]])
             if argv[1] == "pip":
                 python.write_text(f"#!/bin/sh\necho '{good}'\n")
 
-        for left_over in ("#!/bin/sh\nexit 1\n", "#!/bin/sh\necho '[\"3.12.14\", {}]'\n"):
-            python.write_text(left_over)
+        stamp = self.root / "venv" / R.INSTALLED
+        for printed, finished in (("", True), ('["3.12.14", {}]', True), (good, False)):
+            python.write_text(f"#!/bin/sh\necho '{printed}'\n" if printed else "#!/bin/sh\nexit 1\n")
             python.chmod(0o755)
+            stamp.touch() if finished else stamp.unlink(missing_ok=True)
             self.ran.clear()
             with patch.object(R, "run", run):
                 self.assertEqual(R.python_environment(self.root, self.manifest, {}), python)
-                self.assertEqual(self.ran, [["uv", "venv", "--clear"], ["uv", "pip", "install"]])
+                self.assertEqual(self.ran, [["uv", "venv"], ["uv", "pip"]])
                 R.python_environment(self.root, self.manifest, {})
             self.assertEqual(len(self.ran), 2, "a complete environment is kept")
 
@@ -177,7 +189,10 @@ class Steps(unittest.TestCase):
         def run(argv, cwd, env):
             self.ran.append(Path(argv[2]).name if "-I" in argv else argv[0])
             if "scripts/cards.py" in argv:
-                Path(argv[-1]).write_text('{"id": "sid:v1:other"}\n')
+                # Relative, because cards.py puts the path into a URI too.
+                self.assertEqual(argv[-2:], ["build/repinned.db", "results/cards.jsonl"])
+                self.assertNotEqual(env["HOME"], os.environ["HOME"])
+                (cwd / argv[-1]).write_text('{"id": "sid:v1:other"}\n')
             elif "index" in argv:
                 (Path(env["HOME"]) / "index.db").touch()
 
@@ -189,6 +204,36 @@ class Steps(unittest.TestCase):
         self.assertIn("1 cards, recorded 6722", errors)
         self.assertEqual(self.ran[-1], "cards.py")
         self.assertNotIn("embed.py", self.ran)
+
+    def test_a_killed_run_leaves_no_daemon_in_the_way(self):
+        """The folder goes only after the last run's daemon, and SIGTERM stops this run's."""
+        left_over = self.root / "build/home/left-over"
+        left_over.parent.mkdir(parents=True)
+        left_over.touch()
+        (self.root / R.MARKER).touch()
+        stops = []
+
+        def run(argv, cwd, env):
+            if "index" in argv:
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        with patch.object(R, "run", run), patch.object(R, "stop_daemon", lambda _: stops.append(left_over.exists())), \
+                patch.object(R, "python_environment", return_value="python"), patch.object(R, "model"):
+            code, _ = self.main()
+        self.assertEqual((code, stops), (143, [True, False]))
+
+    def test_a_daemon_that_stops_by_itself_is_no_error(self):
+        listings = iter(["  7 /x/trellis daemon\n  8 /y/trellis daemon\n", "  8 /y/trellis daemon\n"])
+        with patch.object(R.subprocess, "check_output", lambda *_, **__: next(listings)), \
+                patch.object(R.os, "kill", side_effect=ProcessLookupError) as kill:
+            R.stop_daemon(Path("/x/trellis"))
+        kill.assert_called_once_with(7, signal.SIGTERM)
+
+    def test_the_callers_settings_stay_out(self):
+        with patch.dict(os.environ, {"UV_INDEX_URL": "x", "HF_TOKEN": "x", "NETRC": "x", "TRELLIS_SEARCH_MODEL": "x"}):
+            env = R.clean_environment(self.root)
+        self.assertFalse({"UV_INDEX_URL", "HF_TOKEN", "NETRC", "TRELLIS_SEARCH_MODEL"} & set(env))
 
     def test_a_foreign_folder_is_left_alone(self):
         (self.root / "build").mkdir(parents=True)
