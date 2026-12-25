@@ -12,8 +12,10 @@
   around it. Some have more in their place:
   - a Java method or constructor: its parameter types as written, its number of type
     parameters and whether it is variadic;
-  - a Rust `impl` block: its text before the body, without layout, comments and trailing
-    commas;
+  - a Rust `impl` block: its header as written, without layout, comments and trailing commas,
+    so a renamed type parameter or a bound moved to `where` makes another place. A block
+    whose header has a constant in braces, a string, a character, a macro call, a comparison
+    or a shift counts with its whole text instead, so any edit in it makes another place;
   - a TypeScript function, method or constructor: whether its text ends with `}`, as one with
     a body does. This tells an implementation from its overload signatures.
 
@@ -23,15 +25,16 @@
 - Two declarations pair when each is the only one at its place in its file, counting every
   declaration that the index records, with or without an instance. The declarations around them
   must be the only ones at theirs too, except `impl` blocks: blocks with the same header are
-  one place.
-- Otherwise, two at one place pair only when their own source text is the same byte for byte,
+  one place, also when only `#[cfg]` tells them apart.
+- Otherwise, where a side has several at the place or around it, two at one place pair only when their own source text is the same byte for byte,
   in the order they are written. Rust attributes and Python decorators aren't in that text. So
   an edited declaration that shares its place, such as a `#[cfg]` variant or a Python
   property's setter, has its standing deviation reported as `new` and `fixed`.
 - A renamed declaration, or one whose place changed in another way, is another declaration.
 - Some aren't told apart, so a new deviation can be reported as `unchanged` when another one at
-  the same place is gone: a declaration that was replaced by another at its place, declarations
-  at one place whose texts were exchanged, such as two `#[cfg]` variants, and which of several
+  the same place is gone: a declaration that was replaced by another at its place, such as a
+  method that moved from a `#[cfg(unix)]` block to a `#[cfg(windows)]` one, declarations at one
+  place whose texts were exchanged, such as two `#[cfg]` variants, and which of several
   with the same text deviates. One more deviation at a place is always `new` or `unconfirmed`.
 - Every declaration has a place, also one without a lookup key, such as an `impl` block or a
   function in a closure.

@@ -82,7 +82,16 @@ pub(super) fn places(
             .split_last()
             .map(|(last, rest)| path(rest, last));
         let around = around.and_then(|path| at.get(&path)).cloned();
-        let header = (d.kind == "implementation").then(|| text(d).map(impl_header));
+        // A block whose header isn't plain counts with its whole text, and a declaration whose
+        // text can't be read is at a place of its own.
+        let header = (d.kind == "implementation").then(|| {
+            let text = text(d).unwrap_or_default();
+            match plain_impl_header(text) {
+                Some(header) => (true, hash(&[header.as_bytes()])),
+                None => (false, hash(&[text.as_bytes()])),
+            }
+        });
+        let unread = text(d).is_none().then_some(&d.syntax_id);
         // An overload's signature that ends in a type's brace only counts as one more at the
         // implementation's place.
         let body = (d.document.language == "typescript"
@@ -94,6 +103,7 @@ pub(super) fn places(
             (&d.key.kind, &d.key.name, &d.key.signature),
             header,
             body,
+            unread,
         ));
         at.insert(path(&d.ancestors, &d.key), place.clone());
         members.entry(place.clone()).or_default().push(d);
@@ -134,11 +144,8 @@ pub(super) fn places(
         let mut numbers: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
         for d in same {
             check()?;
-            // Text that can't be read is like no other's.
-            let own = match text(d) {
-                Some(text) => digest(&(&place, text)),
-                None => digest(&(&place, &d.syntax_id, "unread")),
-            };
+            // A place has one length, so it can't run into the text.
+            let own = hash(&[&place, text(d).unwrap_or_default().as_bytes()]);
             let number = numbers.entry(own.clone()).or_default();
             if let Some(known) = places.get_mut(&d.syntax_id) {
                 known.text = hex::encode(digest(&(&own, *number)));
@@ -154,17 +161,25 @@ fn path(ancestors: &[Key], key: &Key) -> Vec<u8> {
 }
 
 fn digest(value: &impl Serialize) -> Vec<u8> {
-    let bytes = serde_json::to_vec(value).expect("strings and numbers");
-    Sha256::digest(bytes).to_vec()
+    hash(&[&serde_json::to_vec(value).expect("strings and numbers")])
 }
 
-/// What a Rust `impl` block says before its body, without layout, comments and trailing
-/// commas. A brace inside brackets is a constant's, as in `impl T<{ N }> for A {`.
-fn impl_header(text: &str) -> String {
+fn hash(parts: &[&[u8]]) -> Vec<u8> {
+    let mut hash = Sha256::new();
+    for part in parts {
+        hash.update(part);
+    }
+    hash.finalize().to_vec()
+}
+
+/// What a Rust `impl` block says before its body, without layout, comments and trailing commas.
+/// `None` unless the header is plain, so that the first brace is certainly the body's: its
+/// brackets close in order, and it has no constant in braces, no string or character and no
+/// macro call. A comparison or a shift in it isn't plain either.
+fn plain_impl_header(text: &str) -> Option<String> {
     let word = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric() || !byte.is_ascii();
     let source = text.as_bytes();
-    let mut header: Vec<u8> = Vec::new();
-    let (mut brackets, mut braces, mut gap) = (0usize, 0usize, false);
+    let (mut header, mut open, mut gap) = (Vec::new(), Vec::new(), false);
     let mut at = 0;
     while let Some(&byte) = source.get(at) {
         let rest = &source[at..];
@@ -180,41 +195,49 @@ fn impl_header(text: &str) -> String {
             at += blank;
             continue;
         }
-        // A quoted text or character is taken whole. A lifetime has no closing quote.
-        let whole = match byte {
-            b'"' => quoted(rest),
-            b'\'' if rest.get(1) == Some(&b'\\') => quoted(rest),
-            b'\'' if rest.get(2) == Some(&b'\'') => 3,
-            _ => 1,
-        };
-        if whole == 1 {
-            match byte {
-                b'{' if brackets == 0 && braces == 0 => break,
-                b'{' => braces += 1,
-                b'}' => braces = braces.saturating_sub(1),
-                _ if braces > 0 => {}
-                b'<' | b'(' | b'[' => brackets += 1,
-                b'>' if header.last() == Some(&b'-') => {}
-                b'>' | b')' | b']' => {
-                    brackets = brackets.saturating_sub(1);
-                    if byte == b'>' && header.last() == Some(&b',') {
-                        header.pop();
-                    }
+        match byte {
+            b'"' | b'}' => return None,
+            // A lifetime has a name and no closing quote.
+            b'\'' => {
+                let name = rest[1..].iter().take_while(|b| word(**b)).count();
+                if name == 0 || rest.get(name + 1) == Some(&b'\'') {
+                    return None;
                 }
-                _ => {}
             }
+            b'<' | b'(' | b'[' | b'{' if header.last() == Some(&b'!') => return None,
+            b'{' if open.is_empty() => {
+                if header.last() == Some(&b',') {
+                    header.pop();
+                }
+                return String::from_utf8(header).ok();
+            }
+            b'{' => return None,
+            b'<' | b'(' | b'[' => open.push(byte),
+            // The arrow of `Fn(A) -> B`.
+            b'>' if source[..at].ends_with(b"-") => {}
+            b'>' | b')' | b']' => {
+                let opening = match byte {
+                    b'>' => b'<',
+                    b')' => b'(',
+                    _ => b'[',
+                };
+                if open.pop() != Some(opening) {
+                    return None;
+                }
+                if byte == b'>' && header.last() == Some(&b',') {
+                    header.pop();
+                }
+            }
+            _ => {}
         }
         if gap && word(byte) && header.last().is_some_and(|last| word(*last)) {
             header.push(b' ');
         }
         gap = false;
-        header.extend(&rest[..whole]);
-        at += whole;
+        header.push(byte);
+        at += 1;
     }
-    if header.last() == Some(&b',') {
-        header.pop();
-    }
-    String::from_utf8_lossy(&header).into_owned()
+    None
 }
 
 /// The length of the block comment that `rest` starts with; they nest.
@@ -237,53 +260,53 @@ fn block_comment(rest: &[u8]) -> usize {
     rest.len()
 }
 
-/// The length of the quoted text that `rest` starts with.
-fn quoted(rest: &[u8]) -> usize {
-    let mut at = 1;
-    while at < rest.len() {
-        match rest[at] {
-            b'\\' => at += 2,
-            byte if byte == rest[0] => return at + 1,
-            _ => at += 1,
-        }
-    }
-    rest.len()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::impl_header;
+    use super::plain_impl_header;
 
     #[test]
-    fn an_impl_header_ends_at_its_body() {
+    fn only_a_plain_impl_header_is_read() {
         for (text, header) in [
             ("impl A { fn run() {} }", "impl A"),
             (
                 "impl  < T , >\n T2 < T >\tfor\nG<T>{}",
                 "impl<T>T2<T>for G<T>",
             ),
-            ("impl T<{ N > 1 }> for A {}", "impl T<{N>1}>for A"),
             (
-                "impl T<'{', '\\'', \"} {\"> for A {}",
-                "impl T<'{','\\'',\"} {\">for A",
+                "impl<'a, F: Fn(A) -> &'a u8> T<'a> for F {}",
+                "impl<'a,F:Fn(A)->&'a u8>T<'a>for F",
             ),
             (
-                "impl<'a, F: Fn() -> &'a u8> T for F {}",
-                "impl<'a,F:Fn()->&'a u8>T for F",
-            ),
-            ("impl T for [u8; { 1 + 1 }] {}", "impl T for[u8;{1+1}]"),
-            (
-                "impl A // {\n /* { /* { */ */ where A: B, {}",
-                "impl A where A:B",
+                "impl A // {\n /* { /* { */ */ where A: B<C<D>>, {}",
+                "impl A where A:B<C<D>>",
             ),
             ("impl T for (A,) {}", "impl T for(A,)"),
-            // Not a whole block: nothing is out of bounds.
-            ("impl A", "impl A"),
-            ("impl \"\\", "impl\"\\"),
-            ("impl /* {", "impl"),
-            ("", ""),
+            (
+                "unsafe impl !Send for [u8; N * 2] {}",
+                "unsafe impl!Send for[u8;N*2]",
+            ),
         ] {
-            assert_eq!(impl_header(text), header, "{text}");
+            assert_eq!(plain_impl_header(text).as_deref(), Some(header), "{text}");
+        }
+        for text in [
+            "impl T<{ N }> for A {}",
+            "impl T for [u8; (2 > 1) as usize + { 1 }] {}",
+            "impl T for [u8; (1 < 2) as usize] {}",
+            "impl T for [u8; 8 >> 1] {}",
+            "impl T for [u8; f(r#\"a\"}]){\"#)] {}",
+            "impl T<'{'> for A {}",
+            "impl T<'\\''> for A {}",
+            "impl T for ty! { A } {}",
+            "impl T for ty!(A,) {}",
+            "impl T for ty![A] {}",
+            "impl T for ! {}",
+            "impl T for A } {}",
+            "impl A",
+            "impl /* {",
+            "impl '",
+            "",
+        ] {
+            assert_eq!(plain_impl_header(text), None, "{text}");
         }
     }
 }
