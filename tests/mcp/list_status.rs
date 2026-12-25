@@ -13,7 +13,6 @@ use trellis::mcp::catalog::ToolSet;
 
 const CALLEE: &str = "src/call_selection.rs::call_disposition";
 const CALLER: &str = "src/call_selection.rs::classify_all";
-const HUB_CALLEE: &str = "src/call_selection.rs::lookup_window";
 
 /// The fixed sentences the notes ended with before #1790, by the first of their `limits`.
 const SENTENCES: [(&str, &str); 3] = [

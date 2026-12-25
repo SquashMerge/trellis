@@ -639,13 +639,6 @@ fn restore_keys(value: &mut Value, defaults: &Value, package: bool) {
     }
 }
 
-/// The labels an envelope or a section's `meta.labels` carries.
-pub(super) fn labels(value: &Value) -> Value {
-    json!({"warnings":value["warnings"],"semanticStatus":value["semanticStatus"],
-        "partial":value["partial"],"truncated":value["truncated"],
-        "truncationReason":value["truncationReason"]})
-}
-
 pub(super) fn section<'a>(answer: &'a Value, aspect: &str) -> &'a Value {
     assert!(answer.get("error").is_none(), "{answer}");
     answer["data"]["sections"]
