@@ -1,14 +1,12 @@
 #![cfg(feature = "test-support")]
-//! #1855: call graphs go through a closure to the named function that contains it, in both
-//! directions, and Explore and the call lists agree with them at depth 1.
+//! #1855: a closure's calls belong to the named function that contains it, among its callees and
+//! as a caller; the calls of a closure that no named function holds are counted, not listed.
+use crate::callees::{Callees, callees};
 use crate::explore_catalog::{Checkout, Session};
 use crate::graph_fixtures::{self, Publisher, Spec, bind, syntax_id};
 use crate::mcp_protocol::validate_structured_content;
 use serde_json::{Value, json};
 use trellis::{
-    graph_query::{
-        BoundaryReason, FrontierReason, GraphAnswer, GraphDirection, GraphQuery, GraphResult,
-    },
     mcp::catalog::{OutputSchemas, advertised},
     semantic_evidence as s,
     store::topology::{TopologyRoots, WorkspaceIdentity},
@@ -52,45 +50,53 @@ fn publish(spec: &Spec) -> Published {
 }
 
 impl Published {
-    fn query(&self, root: &str) -> GraphQuery {
-        self.query_id(syntax_id(self.publisher.native(), root))
+    fn callees_of(&self, id: &str) -> Callees {
+        let store = &self.publisher.store;
+        let head = store.index_baseline().unwrap();
+        callees(store, head, Some(graph_fixtures::PRODUCER), id).unwrap()
     }
 
-    fn query_id(&self, root_syntax_id: String) -> GraphQuery {
-        GraphQuery {
-            root_syntax_id,
-            semantic_producer_id: Some(graph_fixtures::PRODUCER.into()),
-            depth: 3,
-            max_nodes: 150,
-            max_calls: 500,
-            include_external: true,
-            include_tests: false,
-            app_paths: None,
-        }
+    fn callees(&self, name: &str) -> Callees {
+        self.callees_of(&syntax_id(self.publisher.native(), name))
     }
 
-    fn answer(&self, query: &GraphQuery, direction: GraphDirection) -> GraphAnswer {
-        self.publisher
-            .store
-            .evidence_response()
+    /// The function that Explore names for each caller of `target`: a closure's own function,
+    /// or `None` when no named function holds the closure.
+    fn callers_of_target(&self) -> Vec<Option<String>> {
+        let read = self.publisher.store.evidence_response().unwrap();
+        let target = syntax_id(self.publisher.native(), "target");
+        let incoming = read
+            .mcp_native_incoming(
+                &target,
+                None,
+                Some(graph_fixtures::PRODUCER),
+                None,
+                &mut || Ok(()),
+            )
             .unwrap()
-            .graph_query_directed(query, direction, None, &mut || Ok(()))
-            .unwrap()
+            .unwrap();
+        let head = self.publisher.store.index_baseline().unwrap();
+        let callers: Vec<_> = incoming.relation.calls.iter().map(|c| &c.caller).collect();
+        let keys = read
+            .mcp_closure_lookup_keys(callers.iter().copied(), head)
+            .unwrap();
+        callers
+            .iter()
+            .map(|caller| {
+                keys.get(&caller.syntax_id)
+                    .map(|key| key.rsplit(['.', ':', '#']).next().unwrap().to_owned())
+            })
+            .collect()
     }
+}
 
-    fn callers(&self, root: &str) -> GraphResult {
-        let query = self.query(root);
-        self.answer(&query, GraphDirection::Callers)
-            .outcome
-            .unwrap()
-    }
-
-    fn callees(&self, root: &str) -> GraphResult {
-        let query = self.query(root);
-        self.answer(&query, GraphDirection::Callees)
-            .outcome
-            .unwrap()
-    }
+/// The calls' callee texts, in source order.
+fn listed(callees: &Callees) -> Vec<&str> {
+    callees
+        .calls
+        .iter()
+        .map(|call| call.spelling.as_deref().unwrap_or("?"))
+        .collect()
 }
 
 /// The syntax ID of the one file's module.
@@ -100,122 +106,9 @@ fn module_id(native: &trellis::native_records::Artifact) -> String {
     module.unwrap().syntax_id.clone()
 }
 
-/// Each node's name (`||` for a closure) and depth, in the answer's order.
-fn nodes(result: &GraphResult) -> Vec<(&str, u64)> {
-    result
-        .nodes
-        .iter()
-        .map(|node| (name(result, &node.declaration.syntax_id), node.depth))
-        .collect()
-}
-
-fn name<'a>(result: &'a GraphResult, id: &str) -> &'a str {
-    result
-        .nodes
-        .iter()
-        .find(|node| node.declaration.syntax_id == id)
-        .map_or("absent", |node| {
-            node.declaration.name.as_deref().unwrap_or("||")
-        })
-}
-
-/// Each contains step, and each call edge with its site count.
-fn steps(result: &GraphResult) -> Vec<(&str, &str)> {
-    result
-        .contains
-        .iter()
-        .map(|step| (name(result, &step.from), name(result, &step.to)))
-        .collect()
-}
-fn calls(result: &GraphResult) -> Vec<(&str, &str, u64)> {
-    result
-        .edges
-        .iter()
-        .map(|edge| {
-            (
-                name(result, &edge.from),
-                name(result, edge.to.as_deref().unwrap_or("")),
-                edge.call_site_count,
-            )
-        })
-        .collect()
-}
-
-#[test]
-fn closures_link_callers_and_callees_through_their_function() {
-    let published = publish(&rust());
-    let callers = published.callers("target");
-    // The closure and its function are both one call away: the step uses no level.
-    assert_eq!(
-        nodes(&callers),
-        [("target", 0), ("||", 1), ("middle", 1), ("top", 2)]
-    );
-    assert_eq!(steps(&callers), [("middle", "||")]);
-    // The step is not a call.
-    assert_eq!(calls(&callers), [("||", "target", 1), ("top", "middle", 1)]);
-    assert_eq!(callers.frontier, []);
-    assert!(!callers.partial && !callers.truncated);
-
-    let callees = published.callees("top");
-    assert_eq!(
-        nodes(&callees),
-        [
-            ("top", 0),
-            ("middle", 1),
-            ("each", 2),
-            ("||", 1),
-            ("target", 2)
-        ]
-    );
-    assert_eq!(steps(&callees), [("middle", "||")]);
-    assert_eq!(callees.edges.len(), 3);
-    assert_eq!(callees.frontier, []);
-    assert!(!callees.partial && !callees.truncated);
-
-    // At depth 1 the function's own callers are its unread sites.
-    let mut query = published.query("target");
-    query.depth = 1;
-    let shallow = published
-        .answer(&query, GraphDirection::Callers)
-        .outcome
-        .unwrap();
-    assert_eq!(nodes(&shallow), [("target", 0), ("||", 1), ("middle", 1)]);
-    assert_eq!(shallow.omitted.depth, 1);
-    assert_eq!(shallow.frontier.len(), 1);
-    assert_eq!(name(&shallow, &shallow.frontier[0].node_id), "middle");
-    // A depth cut counts the calls of the closures with the function's.
-    let mut query = published.query("middle");
-    query.depth = 0;
-    let cut = published
-        .answer(&query, GraphDirection::Callees)
-        .outcome
-        .unwrap();
-    assert_eq!((cut.nodes.len(), cut.omitted.depth), (1, 2));
-}
-
-#[test]
-fn closures_in_closures_link_to_the_same_named_function() {
-    let published = publish(&rust());
-    let callers = published.callers("deep");
-    assert_eq!(nodes(&callers), [("deep", 0), ("||", 1), ("outer", 1)]);
-    assert_eq!(steps(&callers), [("outer", "||")]);
-    let callees = published.callees("outer");
-    assert_eq!(steps(&callees), [("outer", "||"), ("outer", "||")]);
-    assert_ne!(callees.contains[0].to, callees.contains[1].to);
-    assert!(nodes(&callees).contains(&("deep", 1)));
-    assert_eq!(callees.edges.len(), 3);
-
-    // A closure asked for directly: its function on the way up, its nested closure down.
-    let callers = published.callers("anonymous#0");
-    assert_eq!(nodes(&callers), [("||", 0), ("middle", 0), ("top", 1)]);
-    let callees = published.callees("anonymous#1");
-    assert_eq!(steps(&callees), [("||", "||")]);
-    assert!(nodes(&callees).contains(&("deep", 1)));
-}
-
 /// Every language's unnamed functions go through to the function around them. In JavaScript,
 /// TypeScript and Python a file- or class-level name whose value is the closure is that
-/// function; anywhere else a closure that no named function holds stops the walk.
+/// function; anywhere else a closure that no named function holds has none.
 #[test]
 fn closures_link_in_every_indexed_language() {
     let cases = [
@@ -267,6 +160,20 @@ fn closures_link_in_every_indexed_language() {
             "class A {\n  static void each(Runnable r) {}\n  static void target() {}\n  static void middle() { each(() -> target()); }\n  static void top() { middle(); }\n}\n",
             "middle",
         ),
+        // A typed name whose whole value is the closure.
+        (
+            s::Language::Typescript,
+            "a.ts",
+            "function target(): void {}\nconst middle: (n: number) => void = async () => target();\nfunction top() { middle(1); }\n",
+            "middle",
+        ),
+        // A closure in a closure.
+        (
+            s::Language::Rust,
+            "a.rs",
+            "fn each(_: impl Fn()) {}\nfn target() {}\nfn middle() { each(|| each(|| target())); }\nfn top() { middle(); }\n",
+            "middle",
+        ),
     ];
     for (language, path, text, function) in cases {
         let published = publish(&Spec::syntax_only(&[(path, text)]));
@@ -294,23 +201,20 @@ fn closures_link_in_every_indexed_language() {
             bind("top", 0, function),
         ];
         let published = publish(&spec);
-        let callers = published.callers("target");
         assert_eq!(
-            nodes(&callers),
-            [("target", 0), ("||", 1), (function, 1), ("top", 2)],
+            published.callers_of_target(),
+            [Some(function.to_owned())],
             "{text}"
         );
-        assert_eq!(steps(&callers), [(function, "||")], "{text}");
-        assert_eq!(callers.frontier, [], "{text}");
-        let callees = published.callees("top");
-        assert!(nodes(&callees).contains(&("target", 2)), "{text}");
-        assert_eq!(steps(&callees)[0], (function, "||"), "{text}");
+        let callees = published.callees(function);
+        assert!(listed(&callees).contains(&"target"), "{text}");
+        assert_eq!(callees.left_out, 0, "{text}");
     }
 }
 
-/// A closure that no named function holds stops a caller graph, which says so and is partial.
+/// A closure that no named function holds calls for itself: no function is named for it.
 #[test]
-fn closures_without_a_function_stop_the_walk_and_say_so() {
+fn closures_without_a_function_name_none() {
     let cases = [
         (
             s::Language::Rust,
@@ -393,22 +297,12 @@ fn closures_without_a_function_stop_the_walk_and_say_so() {
         spec.languages = vec![language];
         spec.bindings = vec![bind(&format!("anonymous#{nested}"), 0, "target")];
         let published = publish(&spec);
-        let callers = published.callers("target");
-        assert_eq!(nodes(&callers), [("target", 0), ("||", 1)], "{text}");
-        assert_eq!(callers.contains, [], "{text}");
-        let [stop] = &callers.frontier[..] else {
-            panic!("one frontier row: {:?}", callers.frontier);
-        };
-        assert_eq!(stop.reason, FrontierReason::Closure, "{text}");
-        assert_eq!(stop.node_id, callers.nodes[1].declaration.syntax_id);
-        assert_eq!(stop.omitted_calls, 0);
-        assert!(callers.partial && !callers.truncated, "{text}");
-        assert_eq!(callers.hints, [] as [&str; 0], "{text}");
+        assert_eq!(published.callers_of_target(), [None], "{text}");
     }
 }
 
 /// The calls of a closure that no named function links to the declaration it is in are left out
-/// of that declaration's callees. The graph counts them in a `closure` row and is partial.
+/// of that declaration's callees, and counted.
 #[test]
 fn callees_say_which_closure_calls_they_leave_out() {
     let js = |text: &'static str| (s::Language::Javascript, "a.js", text);
@@ -489,52 +383,22 @@ fn callees_say_which_closure_calls_they_leave_out() {
         spec.languages = vec![language];
         let published = publish(&spec);
         let callees = published.callees(root);
-        assert_eq!(nodes(&callees), [(root, 0)], "{text}");
-        let [row] = &callees.frontier[..] else {
-            panic!("one row for {root}: {:?} {text}", callees.frontier);
-        };
-        assert_eq!(row.reason, FrontierReason::Closure, "{text}");
-        assert_eq!(row.node_id, callees.nodes[0].declaration.syntax_id);
-        assert_eq!(row.omitted_calls, calls, "{text}");
-        assert!(callees.partial && !callees.truncated, "{text}");
-        assert_eq!(callees.hints, [] as [&str; 0], "{text}");
-    }
-
-    // Reached from a caller, also at the depth limit.
-    let mut spec = Spec::new(&[(
-        "a.js",
-        "function target() {}\nconst load = debounce(() => target());\nfunction boot() { load(); }\n",
-    )]);
-    spec.languages = vec![s::Language::Javascript];
-    spec.bindings = vec![bind("boot", 0, "load")];
-    let published = publish(&spec);
-    for depth in [1, 3] {
-        let mut query = published.query("boot");
-        query.depth = depth;
-        let callees = published
-            .answer(&query, GraphDirection::Callees)
-            .outcome
-            .unwrap();
-        assert_eq!(nodes(&callees), [("boot", 0), ("load", 1)]);
-        assert_eq!(callees.frontier.len(), 1, "{depth}");
-        assert_eq!(callees.frontier[0].reason, FrontierReason::Closure);
-        assert!(callees.partial, "{depth}");
+        assert!(!listed(&callees).contains(&"target"), "{text}");
+        assert_eq!(callees.left_out, calls, "{root}: {text}");
     }
 
     // A function in between owns its closure's calls, and a class says nothing of them. A
-    // local name whose closure the graph already read through its function leaves out nothing.
+    // function has the calls of a closure that a local name in it holds.
     let mut spec = Spec::new(&[(
         "a.js",
         "function target() {}\nclass Panel {\n  middle = () => target();\n  draw() { [1].map(() => target()); }\n}\nfunction form() { const onClick = () => target(); onClick(); }\n",
     )]);
     spec.languages = vec![s::Language::Javascript];
-    spec.bindings = vec![bind("anonymous#2", 0, "target"), bind("form", 0, "onClick")];
     let published = publish(&spec);
-    assert_eq!(published.callees("Panel").frontier, []);
+    assert_eq!(published.callees("Panel").left_out, 0);
     let form = published.callees("form");
-    assert!(nodes(&form).contains(&("onClick", 1)));
-    assert_eq!(form.frontier, []);
-    assert!(!form.partial);
+    assert_eq!(listed(&form), ["target", "onClick"]);
+    assert_eq!(form.left_out, 0);
 }
 
 /// The file's module holds the closures of its own code, though no `ancestors` names it.
@@ -572,311 +436,22 @@ fn a_file_module_says_which_closure_calls_it_leaves_out() {
         let mut spec = Spec::new(&[(path, text)]);
         spec.languages = vec![language];
         let published = publish(&spec);
-        let mut query = published.query_id(module_id(published.publisher.native()));
-        query.depth = 1;
-        let callees = published
-            .answer(&query, GraphDirection::Callees)
-            .outcome
-            .unwrap();
-        let rows: Vec<_> = callees
-            .frontier
-            .iter()
-            .filter(|row| row.reason == FrontierReason::Closure)
-            .map(|row| (row.node_id == query.root_syntax_id, row.omitted_calls))
-            .collect();
-        let expected = if calls == 0 {
-            vec![]
-        } else {
-            vec![(true, calls)]
-        };
-        assert_eq!(rows, expected, "{text}");
-        assert_eq!(callees.partial, calls > 0, "{text}");
+        let module = module_id(published.publisher.native());
+        assert_eq!(published.callees_of(&module).left_out, calls, "{text}");
     }
 }
 
-/// A closure's calls are left out once, and only when the walk never reads them.
-#[test]
-fn a_left_out_call_counts_once_and_never_when_it_is_shown() {
-    // `m` and `RUN` both hold the closure, and the graph has both.
-    let mut spec = Spec::new(&[(
-        "a.rs",
-        "mod m {\n  fn target() {}\n  static RUN: fn() = || target();\n  static GO: () = RUN();\n}\n",
-    )]);
-    spec.bindings = vec![bind("m", 0, "RUN")];
-    let callees = publish(&spec).callees("m");
-    assert_eq!(nodes(&callees), [("m", 0), ("RUN", 1)]);
-    let [row] = &callees.frontier[..] else {
-        panic!("one row: {:?}", callees.frontier);
-    };
-    assert_eq!(row.reason, FrontierReason::Closure);
-    assert_eq!(row.node_id, callees.nodes[0].declaration.syntax_id);
-    assert_eq!(row.omitted_calls, 1);
-
-    // The class holds the closure, but its named function is `form`, which the class calls.
-    let mut spec = Spec::new(&[(
-        "a.js",
-        "function target() {}\nfunction form() {\n  class Panel { x = form(); h = () => target(); }\n}\n",
-    )]);
-    spec.languages = vec![s::Language::Javascript];
-    spec.bindings = vec![bind("Panel", 0, "form"), bind("anonymous#0", 0, "target")];
-    let published = publish(&spec);
-    let callees = published.callees("Panel");
-    assert!(nodes(&callees).contains(&("target", 2)));
-    assert_eq!(callees.frontier, []);
-    assert!(!callees.partial);
-    // At the depth limit, the call is `form`'s omission.
-    let mut query = published.query("Panel");
-    query.depth = 1;
-    let cut = published
-        .answer(&query, GraphDirection::Callees)
-        .outcome
-        .unwrap();
-    let rows: Vec<_> = cut.frontier.iter().map(|row| row.reason).collect();
-    assert_eq!(rows, [FrontierReason::Depth]);
-    assert_eq!(cut.omitted.depth, 1);
-}
-
-/// A typed name whose whole value is the closure is still that function.
-#[test]
-fn a_typed_name_is_the_function_of_its_closure() {
-    let mut spec = Spec::new(&[(
-        "a.ts",
-        "function target(): void {}\nconst load: (n: number) => void = async () => target();\n",
-    )]);
-    spec.languages = vec![s::Language::Typescript];
-    spec.bindings = vec![bind("anonymous#0", 0, "target")];
-    let callees = publish(&spec).callees("load");
-    assert_eq!(steps(&callees), [("load", "||")]);
-    assert_eq!(callees.frontier, []);
-}
-
-/// A closure that leads back to its own function, which holds it: each call is read once.
-#[test]
-fn a_root_closure_that_calls_its_function_counts_each_call_once() {
-    let mut spec = Spec::new(&[(
-        "a.rs",
-        "fn each(_: impl Fn()) {}\nfn go(n: u32) { each(|| { go(n); each(|| each(|| ())); }); }\n",
-    )]);
-    spec.bindings = vec![
-        bind("go", 0, "each"),
-        bind("anonymous#0", 0, "go"),
-        bind("anonymous#0", 1, "each"),
-        bind("anonymous#1", 0, "each"),
-    ];
-    let published = publish(&spec);
-    for (depth, omitted) in [(1, 1), (3, 0)] {
-        let mut query = published.query("anonymous#0");
-        query.depth = depth;
-        let callees = published
-            .answer(&query, GraphDirection::Callees)
-            .outcome
-            .unwrap();
-        let ids: std::collections::BTreeSet<_> =
-            callees.edges.iter().map(|edge| &edge.call.id).collect();
-        assert_eq!(ids.len(), callees.edges.len(), "{depth}");
-        assert_eq!(callees.edges.len(), 4 - omitted, "{depth}");
-        assert_eq!(callees.omitted.depth, omitted as u64, "{depth}");
-        // A byte cut keeps the step of each closure whose edge it keeps, and counts each
-        // dropped call of a function it keeps once.
-        let answer = published.answer(&query, GraphDirection::Callees);
-        for count in 0..callees.edges.len() {
-            let prefix = answer.prefix(count).unwrap();
-            // The inner closure's calls are the root's, so only `go` can be cut with its call.
-            let go = |graph: &GraphResult| {
-                let mut nodes = graph.nodes.iter().map(|node| &node.declaration);
-                nodes
-                    .find(|node| node.name.as_deref() == Some("go"))
-                    .map(|go| go.syntax_id.clone())
-            };
-            let dropped = callees.edges[count..]
-                .iter()
-                .filter(|edge| go(&prefix).is_some() || Some(&edge.from) != go(&callees).as_ref())
-                .count() as u64;
-            assert_eq!(prefix.omitted.response_bytes, dropped, "{depth} {count}");
-            for edge in &prefix.edges {
-                let root = &callees.nodes[0].declaration.syntax_id;
-                let named = prefix.nodes.iter().any(|node| {
-                    node.declaration.syntax_id == edge.from && node.declaration.name.is_some()
-                });
-                assert!(
-                    edge.from == *root
-                        || named
-                        || prefix.contains.iter().any(|step| step.to == edge.from),
-                    "{depth} {count}: a closure without its step"
-                );
-            }
-        }
-    }
-}
-
-/// The closure of a test function, as the root: its call of that function is filtered once.
-#[test]
-fn a_root_closure_in_a_test_counts_a_filtered_call_once() {
-    let mut spec = Spec::new(&[(
-        "a.rs",
-        "fn each(_: impl Fn()) {}\nfn target() {}\n#[test]\nfn check() { each(|| { target(); check(); }); }\n",
-    )]);
-    spec.bindings = vec![
-        bind("check", 0, "each"),
-        bind("anonymous#0", 0, "target"),
-        bind("anonymous#0", 1, "check"),
-    ];
-    let callees = publish(&spec).callees("anonymous#0");
-    assert_eq!(nodes(&callees), [("||", 0), ("target", 1)]);
-    assert_eq!((callees.edges.len(), callees.omitted.filtered), (1, 1));
-}
-
-/// A test closure in a production function: its calls are test calls, the function's own aren't.
-#[test]
-fn a_test_closure_in_a_production_function_is_filtered() {
-    let mut spec = Spec::new(&[(
-        "a.rs",
-        "fn each(_: impl Fn()) {}\nfn target() {}\nfn prod() { #[cfg(test)] each(|| target()); each(|| ()); }\n",
-    )]);
-    spec.bindings = vec![
-        bind("prod", 0, "each"),
-        bind("prod", 1, "each"),
-        bind("anonymous#0", 0, "target"),
-    ];
-    let published = publish(&spec);
-    let callees = published.callees("prod");
-    assert!(!nodes(&callees).contains(&("target", 1)));
-    assert_eq!(callees.contains, []);
-    assert_eq!(callees.omitted.filtered, 1);
-    let callers = published.callers("target");
-    assert_eq!(nodes(&callers), [("target", 0)]);
-    assert_eq!(callers.omitted.filtered, 1);
-    let mut query = published.query("prod");
-    query.include_tests = true;
-    let all = published
-        .answer(&query, GraphDirection::Callees)
-        .outcome
-        .unwrap();
-    assert_eq!(steps(&all), [("prod", "||")]);
-    assert!(nodes(&all).contains(&("target", 1)));
-}
-
-/// A named function in a closure keeps its own calls: only a call of it links the two.
+/// A named function in a closure keeps its own calls, and the closure's go to the outer one.
 #[test]
 fn a_named_function_in_a_closure_keeps_its_calls() {
-    let mut spec = Spec::new(&[(
+    let published = publish(&Spec::new(&[(
         "a.rs",
         "fn each(_: impl Fn()) {}\nfn target() {}\nfn outer() { each(|| { fn inner() { target(); } inner(); }); }\n",
-    )]);
-    spec.bindings = vec![
-        bind("outer", 0, "each"),
-        bind("inner", 0, "target"),
-        bind("anonymous#0", 0, "inner"),
-    ];
-    let published = publish(&spec);
-    let callees = published.callees("outer");
-    assert_eq!(steps(&callees), [("outer", "||")]);
-    assert!(nodes(&callees).contains(&("inner", 1)));
-    assert!(nodes(&callees).contains(&("target", 2)));
-    assert_eq!((callees.edges.len(), callees.frontier.len()), (3, 0));
-    let callers = published.callers("target");
-    assert_eq!(
-        nodes(&callers),
-        [("target", 0), ("inner", 1), ("||", 2), ("outer", 2)]
-    );
-    assert_eq!(callers.frontier, []);
-}
-
-/// The node limit covers both ends of a contains step, `includeTests` its closures, and every
-/// prefix stays closed: each edge and step it keeps hangs from a node it keeps.
-#[test]
-fn closures_obey_the_bounds_filters_and_prefixes() {
-    let published = publish(&rust());
-    let limited = |root: &str, direction, max_nodes| {
-        let mut query = published.query(root);
-        query.max_nodes = max_nodes;
-        published.answer(&query, direction).outcome.unwrap()
-    };
-    // No room for the closure's function, then none for the closure itself.
-    let up = limited("target", GraphDirection::Callers, 2);
-    assert_eq!(nodes(&up), [("target", 0), ("||", 1)]);
-    assert_eq!(up.frontier[0].reason, FrontierReason::NodeLimit);
-    assert_eq!(
-        up.frontier[0].target_id.as_ref(),
-        Some(&syntax_id(published.publisher.native(), "middle"))
-    );
-    assert!(up.truncated && up.partial);
-    let down = limited("middle", GraphDirection::Callees, 1);
-    assert_eq!(nodes(&down), [("middle", 0)]);
-    assert!(
-        down.edges
-            .iter()
-            .all(|edge| edge.to.is_none() && edge.boundary_reason == BoundaryReason::NodeLimit)
-    );
-    assert_eq!(down.frontier.len(), 2);
-    assert!(down.truncated);
-    // The call limit counts calls alone, and names the function.
-    let mut query = published.query("middle");
-    query.max_calls = 0;
-    let none = published
-        .answer(&query, GraphDirection::Callees)
-        .outcome
-        .unwrap();
-    assert_eq!((none.nodes.len(), none.omitted.call_limit), (1, 2));
-
-    for (root, direction) in [
-        ("target", GraphDirection::Callers),
-        ("deep", GraphDirection::Callers),
-        ("anonymous#0", GraphDirection::Callers),
-        ("top", GraphDirection::Callees),
-        ("outer", GraphDirection::Callees),
-    ] {
-        let answer = published.answer(&published.query(root), direction);
-        let full = answer.outcome.as_ref().unwrap();
-        for count in 0..full.edges.len() {
-            let prefix = answer.prefix(count).unwrap();
-            let kept = |id: &str| {
-                prefix
-                    .nodes
-                    .iter()
-                    .any(|node| node.declaration.syntax_id == id)
-            };
-            for edge in &prefix.edges {
-                assert!(kept(&edge.from) && edge.to.as_deref().is_some_and(kept));
-            }
-            for step in &prefix.contains {
-                assert!(kept(&step.from) && kept(&step.to), "{root} {count}");
-            }
-            for node in &prefix.nodes {
-                let id = &node.declaration.syntax_id;
-                if node.declaration.name.is_none() {
-                    assert!(
-                        prefix.contains.iter().any(|step| step.to == *id),
-                        "{root} {count}: a closure without its step"
-                    );
-                }
-                assert!(
-                    full.nodes
-                        .iter()
-                        .any(|n| n.declaration.syntax_id == *id && n.depth <= node.depth)
-                );
-            }
-            // A caller graph's root closure keeps its function, whose callers are left out.
-            assert!(prefix.omitted.response_bytes > 0, "{root} {count}");
-        }
-    }
-
-    let mut spec = Spec::new(&[(
-        "a.rs",
-        "fn each(_: impl Fn()) {}\nfn target() {}\n#[test]\nfn check() { each(|| target()); }\nfn root() { check(); }\n",
-    )]);
-    spec.bindings = vec![
-        bind("check", 0, "each"),
-        bind("anonymous#0", 0, "target"),
-        bind("root", 0, "check"),
-    ];
-    let published = publish(&spec);
-    let production = published.callers("target");
-    assert_eq!(nodes(&production), [("target", 0)]);
-    assert_eq!(production.omitted.filtered, 1);
-    // A test root's own closures are its calls.
-    assert_eq!(published.callees("check").omitted.filtered, 0);
-    assert_eq!(published.callees("check").edges.len(), 2);
+    )]));
+    let outer = published.callees("outer");
+    assert_eq!(listed(&outer), ["each", "inner"]);
+    assert_eq!(outer.left_out, 0);
+    assert_eq!(listed(&published.callees("inner")), ["target"]);
 }
 
 async fn checkout(spec: &Spec) -> Checkout {

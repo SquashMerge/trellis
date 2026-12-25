@@ -223,7 +223,7 @@ paths = [
   # binding selection (#466). Pure
   # functions over shared records, no I/O. The query engine (re-exported at its old paths
   # in graph_query.rs) and storage's semantic reads (store/semantic_display.rs) share it.
-  "src/call_selection.rs",
+  "src/call_selection.rs", "src/call_selection_tests.rs",
   # Each closure's nearest named function (#1855), which the call graph and storage's
   # outgoing calls go through. Pure over native records.
   "src/closures.rs",

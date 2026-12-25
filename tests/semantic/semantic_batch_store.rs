@@ -1,4 +1,5 @@
 #![cfg(feature = "test-support")]
+use crate::callees::{callees, declared};
 use crate::semantic_batch_support;
 
 #[path = "proptest_retention.rs"]
@@ -5270,11 +5271,11 @@ fn typescript_occurrence_roles_and_type_relationships_join() {
 /// Real scip-typescript 0.4.0 bytes for issue #466 (`index` with the fixture's `tsconfig.json`,
 /// producer metadata dropped). `new Set(..)` names four merged lib declarations and `Error(..)`
 /// two, so each call publishes one ambiguous row per occurrence, all sharing its `call_id`.
-/// The call graph, sequence and line navigation read them as one ambiguous call carrying the
-/// whole candidate union, without failing or scheduling recovery.
+/// The callees reader, the sequence and line navigation read them as one ambiguous call carrying
+/// the whole candidate union, without failing or scheduling recovery.
 #[test]
 fn real_typescript_ambiguous_calls_read_as_one_edge_with_the_union() {
-    use trellis::graph_query::{BoundaryReason, GraphQuery, Visit};
+    use trellis::graph_query::{BoundaryReason, WarningCode};
     let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/semantic-import/issue466-ambiguous-calls");
     let main = fs::read_to_string(fixture_dir.join("src/main.js")).unwrap();
@@ -5332,51 +5333,32 @@ fn real_typescript_ambiguous_calls_read_as_one_edge_with_the_union() {
         .syntax_id
         .clone();
 
-    let answer = world
-        .store
-        .evidence_response()
-        .unwrap()
-        .graph_query(
-            &GraphQuery {
-                root_syntax_id: caller.clone(),
-                semantic_producer_id: Some(producer.clone()),
-                depth: 2,
-                max_nodes: 150,
-                max_calls: 500,
-                include_external: true,
-                include_tests: true,
-                app_paths: None,
-            },
-            None,
-            &mut || Ok(()),
-        )
-        .unwrap();
-    let graph = answer.outcome.expect("contract success");
-    let ambiguous: Vec<_> = graph
-        .edges
-        .iter()
-        .filter(|e| e.boundary_reason == BoundaryReason::Ambiguous)
-        .collect();
-    assert_eq!(ambiguous.len(), 2);
-    for edge in &ambiguous {
-        assert_eq!(edge.visit, Visit::Boundary);
-        let binding = edge.binding.as_ref().unwrap();
-        let callee = &main[binding.join.anchor.range.start..binding.join.anchor.range.end];
+    let read = callees(&world.store, pin, Some(&producer), &caller).unwrap();
+    for (callee, count) in [("Set", 4), ("Error", 2)] {
+        let [(_, Some(bound))] = read.named(callee)[..] else {
+            panic!("{callee}: one bound call");
+        };
+        assert_eq!(bound.boundary_reason, BoundaryReason::Ambiguous);
+        assert_eq!(bound.target_id, None);
         let rows = rows_of(callee);
-        // The row of the lowest raw fact digest represents the call (#1102).
-        let digest = |id: &str| {
-            let proof = graph.provenance.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(bound.binding.candidates, rows[0].candidates, "{callee}");
+        // The row of the lowest raw fact digest represents the call (#1102), and every row's
+        // proof is there.
+        let digest = |proof: &trellis::semantic_evidence::Provenance| {
             proof.derived_from.as_ref().unwrap().fact_digest.clone()
         };
-        let lowest = rows.iter().map(|b| digest(&b.provenance_id)).min().unwrap();
-        assert_eq!(digest(&binding.provenance_id), lowest, "{callee}");
-        assert_eq!(binding.candidates, rows[0].candidates, "{callee}");
-        for row in &rows {
-            assert!(
-                graph.provenance.iter().any(|p| p.id == row.provenance_id),
-                "{callee} proof"
-            );
-        }
+        assert_eq!(bound.proofs.len(), count, "{callee}");
+        assert!(rows.iter().all(|row| {
+            bound
+                .proofs
+                .iter()
+                .any(|proof| proof.id == row.provenance_id)
+        }));
+        assert_eq!(
+            digest(&bound.provenance),
+            bound.proofs.iter().map(digest).min().unwrap(),
+            "{callee}"
+        );
     }
 
     let view = world
@@ -5397,7 +5379,8 @@ fn real_typescript_ambiguous_calls_read_as_one_edge_with_the_union() {
             .sum()
     }
     assert_eq!(ambiguous_steps(&view.steps), 2);
-    assert_eq!(view.semantic_warnings, graph.warnings);
+    let warnings: Vec<_> = view.semantic_warnings.iter().map(|w| w.code).collect();
+    assert_eq!(warnings, [WarningCode::BindingAmbiguous; 2]);
     for line in 1..=3 {
         world
             .store
@@ -9533,14 +9516,13 @@ fn real_rust_analyzer_artifact_imports_and_its_enclosing_range_references_bind_c
     );
 }
 
-/// Owner rulings 2026-10-30 (#470) and 2026-10-31 (#557) through the #40 call graph and the
-/// sequence view, on the real rust-analyzer fixture: `run` -> `util::double` -> `saturating`
-/// are direct path and plain calls of free functions and `Counter::new()` and
-/// `counter.add(..)` are direct inherent calls, so the graph expands into them under the depth
-/// and node bounds.
+/// Owner rulings 2026-10-30 (#470) and 2026-10-31 (#557) through the sequence view, on the real
+/// rust-analyzer fixture: `run` -> `util::double` -> `saturating` are direct path and plain
+/// calls of free functions and `Counter::new()` and `counter.add(..)` are direct inherent
+/// calls, so the view expands into them.
 #[test]
-fn real_rust_analyzer_direct_calls_expand_the_call_graph_and_sequence() {
-    use trellis::graph_query::{BoundaryReason, FrontierReason, GraphQuery, Visit};
+fn real_rust_analyzer_direct_calls_expand_the_sequence() {
+    use trellis::graph_query::BoundaryReason;
     let world = rust_analyzer_world();
     let descriptor = rust_analyzer_batch(&world);
     let (pin, admitted, _) = world.publish(&descriptor).unwrap();
@@ -9575,116 +9557,6 @@ fn real_rust_analyzer_direct_calls_expand_the_call_graph_and_sequence() {
             .clone()
     };
     let (new, add) = (method_of("new"), method_of("add"));
-    let graph = |depth: u64, max_nodes: u64| {
-        world
-            .store
-            .evidence_response()
-            .unwrap()
-            .graph_query(
-                &GraphQuery {
-                    root_syntax_id: run.clone(),
-                    semantic_producer_id: Some(producer.clone()),
-                    depth,
-                    max_nodes,
-                    max_calls: 500,
-                    include_external: true,
-                    include_tests: true,
-                    app_paths: None,
-                },
-                None,
-                &mut || Ok(()),
-            )
-            .unwrap()
-            .outcome
-            .expect("contract success")
-    };
-    let nodes = |result: &trellis::graph_query::GraphResult| {
-        result
-            .nodes
-            .iter()
-            .map(|n| (n.declaration.syntax_id.clone(), n.depth))
-            .collect::<Vec<_>>()
-    };
-    let edge = |result: &trellis::graph_query::GraphResult, from: &str, callee: &str| {
-        let found: Vec<_> = result
-            .edges
-            .iter()
-            .filter(|e| e.from == from && e.call.spelling.as_deref() == Some(callee))
-            .cloned()
-            .collect();
-        assert_eq!(found.len(), 1, "{callee}");
-        found.into_iter().next().unwrap()
-    };
-
-    // Depth 2 follows the direct edges into `new`, `add` and `double`, then into `saturating`.
-    let deep = graph(2, 150);
-    assert_eq!(
-        nodes(&deep),
-        [
-            (run.clone(), 0),
-            (new.clone(), 1),
-            (add.clone(), 1),
-            (double.clone(), 1),
-            (saturating.clone(), 2)
-        ]
-    );
-    for (callee, from, to) in [
-        ("new", &run, &new),
-        ("add", &run, &add),
-        ("double", &run, &double),
-        ("saturating", &add, &saturating),
-    ] {
-        let e = edge(&deep, from, callee);
-        assert_eq!(
-            (e.visit, e.boundary_reason),
-            (Visit::New, BoundaryReason::None)
-        );
-        assert_eq!((&e.from, e.to.as_ref()), (from, Some(to)));
-        let binding = e.binding.unwrap();
-        assert_eq!(
-            binding.dispatch,
-            trellis::semantic_evidence::Dispatch::Direct
-        );
-    }
-    // The depth bound stops at `saturating`: its own call is depth frontier, not expanded.
-    assert!(
-        deep.frontier
-            .iter()
-            .any(|f| f.reason == FrontierReason::Depth && f.node_id == saturating)
-    );
-    assert!(deep.edges.iter().all(|e| e.from != saturating));
-
-    // Depth 1 admits `run`'s callees and leaves `double`'s call on the depth frontier.
-    let shallow = graph(1, 150);
-    assert_eq!(
-        nodes(&shallow),
-        [
-            (run.clone(), 0),
-            (new.clone(), 1),
-            (add.clone(), 1),
-            (double.clone(), 1)
-        ]
-    );
-    assert!(
-        shallow
-            .frontier
-            .iter()
-            .any(|f| f.reason == FrontierReason::Depth && f.node_id == double)
-    );
-    assert!(shallow.edges.iter().all(|e| e.from == run));
-
-    // The node bound holds: with room for two nodes the direct call into `double` is a
-    // node-limit boundary and the result is partial.
-    let bounded = graph(2, 2);
-    assert_eq!(nodes(&bounded), [(run.clone(), 0), (new.clone(), 1)]);
-    let e = edge(&bounded, &run, "double");
-    assert_eq!(
-        (e.visit, e.boundary_reason, e.to),
-        (Visit::Boundary, BoundaryReason::NodeLimit, None)
-    );
-    assert!(bounded.partial);
-
-    // The sequence view takes the same disposition: the direct call names its target.
     let view = world.store.sequence_at(&run, pin, false).unwrap().unwrap();
     fn steps(all: &[trellis::behavior::SequenceStep]) -> Vec<&trellis::behavior::SequenceStep> {
         all.iter()
@@ -9780,13 +9652,13 @@ fn real_rust_analyzer_direct_calls_expand_the_call_graph_and_sequence() {
     assert!(call.children.is_empty());
 }
 
-/// #977 (owner ruling 2026-11-13): a Python call graph expands past its root. A plain call to
+/// #977 (owner ruling 2026-11-13): Python calls are followed past their first callee. A plain call to
 /// a free function (`helper`, `audit`) and a module-attribute call to one (`lib.register`) are
 /// direct and calling a class (`Record`) is constructor, so each is followed; a member call
 /// to a method (`record.save()`) is dynamic and keeps a `dispatch` boundary showing it.
 #[test]
-fn python_direct_and_constructor_calls_expand_the_call_graph() {
-    use trellis::graph_query::{BoundaryReason, GraphQuery, Visit};
+fn python_direct_and_constructor_calls_are_followed() {
+    use trellis::graph_query::BoundaryReason;
     use trellis::semantic_evidence::Dispatch;
     let lib = "def register(key):\n    return audit(key)\n\n\ndef audit(key):\n    return key\n";
     let main = "from app import lib\n\n\nclass Record:\n    def __init__(self, key):\n        self.key = key\n\n    def save(self):\n        return self.key\n\n\ndef helper(key):\n    return lib.register(key)\n\n\ndef run(key):\n    record = Record(helper(key))\n    record.save()\n    return record\n";
@@ -9859,77 +9731,65 @@ fn python_direct_and_constructor_calls_expand_the_call_graph() {
     };
     let [run, record, save, helper, register, audit] =
         ["run", "Record", "save", "helper", "register", "audit"].map(id_of);
-    let graph = world
-        .store
-        .evidence_response()
-        .unwrap()
-        .graph_query(
-            &GraphQuery {
-                root_syntax_id: run.clone(),
-                semantic_producer_id: Some(producer),
-                depth: 3,
-                max_nodes: 150,
-                max_calls: 500,
-                include_external: true,
-                include_tests: true,
-                app_paths: None,
-            },
-            None,
-            &mut || Ok(()),
-        )
-        .unwrap()
-        .outcome
-        .expect("contract success");
-    let edge = |from: &str, callee: &str| {
-        let found: Vec<_> = graph
-            .edges
-            .iter()
-            .filter(|e| e.from == from && e.call.spelling.as_deref() == Some(callee))
-            .collect();
-        assert_eq!(found.len(), 1, "{callee}");
-        let e = found[0];
+    for (caller, callee, target, reason, dispatch) in [
         (
-            e.visit,
-            e.boundary_reason,
-            e.to.clone(),
-            e.binding.as_ref().map(|b| b.dispatch),
-        )
-    };
-    let followed = |to: &str, dispatch| {
-        (
-            Visit::New,
+            &run,
+            "Record",
+            &record,
             BoundaryReason::None,
-            Some(to.to_owned()),
-            Some(dispatch),
-        )
-    };
-    assert_eq!(
-        edge(&run, "Record"),
-        followed(&record, Dispatch::Constructor)
-    );
-    assert_eq!(edge(&run, "helper"), followed(&helper, Dispatch::Direct));
-    assert_eq!(
-        edge(&helper, "register"),
-        followed(&register, Dispatch::Direct)
-    );
-    assert_eq!(edge(&register, "audit"), followed(&audit, Dispatch::Direct));
-    assert_eq!(
-        edge(&run, "save"),
+            Dispatch::Constructor,
+        ),
         (
-            Visit::Boundary,
+            &run,
+            "helper",
+            &helper,
+            BoundaryReason::None,
+            Dispatch::Direct,
+        ),
+        (
+            &helper,
+            "register",
+            &register,
+            BoundaryReason::None,
+            Dispatch::Direct,
+        ),
+        (
+            &register,
+            "audit",
+            &audit,
+            BoundaryReason::None,
+            Dispatch::Direct,
+        ),
+        (
+            &run,
+            "save",
+            &save,
             BoundaryReason::Dispatch,
-            Some(save.clone()),
-            Some(Dispatch::Dynamic)
-        )
+            Dispatch::Dynamic,
+        ),
+    ] {
+        let read = callees(&world.store, pin, Some(&producer), caller).unwrap();
+        let [(_, Some(bound))] = read.named(callee)[..] else {
+            panic!("{callee}: one bound call");
+        };
+        assert_eq!(
+            (
+                bound.boundary_reason,
+                bound.target_id.as_ref(),
+                bound.binding.dispatch
+            ),
+            (reason, Some(target), dispatch),
+            "{callee}"
+        );
+    }
+    // The sequence view gives each followed target a lane, and `save` none.
+    let view = world.store.sequence_at(&run, pin, false).unwrap().unwrap();
+    let lanes: std::collections::BTreeSet<_> =
+        view.participants.iter().map(|lane| &lane.id).collect();
+    assert_eq!(
+        lanes,
+        std::collections::BTreeSet::from([&run, &record, &helper, &register, &audit])
     );
-    let depth_of = |id: &str| {
-        graph
-            .nodes
-            .iter()
-            .find(|n| n.declaration.syntax_id == id)
-            .map(|n| n.depth)
-    };
-    assert_eq!(depth_of(&audit), Some(3));
 }
 
 // Real rust-analyzer 1.98.1 output for `tests/fixtures/scip-rust-analyzer-dispatch/workspace`,
@@ -12764,12 +12624,12 @@ fn real_rust_analyzer_dispatch_follows_the_measured_method_parent() {
     assert_eq!(dispatch(shapes, "area"), ["Resolved Dynamic"]);
 }
 
-/// #557: call graph and Sequence expand through `navigation_at -> navigation_in`-shaped
+/// #557: Sequence expands through `navigation_at -> navigation_in`-shaped
 /// inherent calls. A dynamic call shows the trait's declaration, marked dynamic, and neither
 /// expands through it nor fans out to the implementation.
 #[test]
 fn real_rust_analyzer_inherent_calls_expand_and_trait_calls_stay_boundaries() {
-    use trellis::graph_query::{BoundaryReason, GraphQuery, Visit};
+    use trellis::graph_query::BoundaryReason;
     use trellis::semantic_evidence::Dispatch;
     let world = world(|root| copy_tree(&Path::new(RUST_ANALYZER_DISPATCH).join("workspace"), root));
     let (pin, admitted, _) = world.publish(&rust_dispatch_batch(&world)).unwrap();
@@ -12778,64 +12638,35 @@ fn real_rust_analyzer_inherent_calls_expand_and_trait_calls_stay_boundaries() {
         .id
         .clone();
     let id = |name: &str| dispatch_declaration(&world, name, None);
-    let graph = |root: &str| {
-        world
-            .store
-            .evidence_response()
-            .unwrap()
-            .graph_query(
-                &GraphQuery {
-                    root_syntax_id: root.to_owned(),
-                    semantic_producer_id: Some(producer.clone()),
-                    depth: 2,
-                    max_nodes: 150,
-                    max_calls: 500,
-                    include_external: true,
-                    include_tests: true,
-                    app_paths: None,
-                },
-                None,
-                &mut || Ok(()),
-            )
-            .unwrap()
-            .outcome
-            .expect("contract success")
-    };
-    let nodes = |result: &trellis::graph_query::GraphResult| {
-        result
-            .nodes
-            .iter()
-            .map(|n| (n.declaration.syntax_id.clone(), n.depth))
-            .collect::<Vec<_>>()
-    };
     let (at, inner, scaled) = (id("navigation_at"), id("navigation_in"), id("scaled"));
-    let deep = graph(&at);
-    assert_eq!(
-        nodes(&deep),
-        [(at.clone(), 0), (inner.clone(), 1), (scaled.clone(), 2)]
-    );
-
     // The trait's bodiless `area`: the only `area` whose parent is named.
     let declared = dispatch_declaration(&world, "area", Some("Shape"));
     let twice = id("twice");
     let total = id("total");
-    let result = graph(&total);
-    assert_eq!(nodes(&result), [(total.clone(), 0), (declared.clone(), 1)]);
-    assert_eq!(result.edges.len(), 1);
-    let edge = &result.edges[0];
-    assert_eq!(edge.to.as_deref(), Some(declared.as_str()));
-    assert_eq!(
-        (edge.visit, edge.boundary_reason),
-        (Visit::Boundary, BoundaryReason::Dispatch)
-    );
-    assert_eq!(edge.binding.as_ref().unwrap().dispatch, Dispatch::Dynamic);
-    assert!(result.partial);
-
-    // A provided method has a body, and the declaration still is not expanded through.
+    // A provided method has a body, and the call still stops at the declaration.
     let generic = id("generic");
-    let result = graph(&generic);
-    assert_eq!(nodes(&result), [(generic.clone(), 0), (twice.clone(), 1)]);
-    assert!(result.edges.iter().all(|e| e.from == generic));
+    for (caller, callee, target) in [(&total, "area", &declared), (&generic, "twice", &twice)] {
+        let read = callees(&world.store, pin, Some(&producer), caller).unwrap();
+        let [(_, Some(bound))] = read.named(callee)[..] else {
+            panic!("{callee}: one bound call");
+        };
+        assert_eq!(
+            (
+                bound.boundary_reason,
+                bound.target_id.as_ref(),
+                bound.binding.dispatch
+            ),
+            (BoundaryReason::Dispatch, Some(target), Dispatch::Dynamic),
+            "{callee}"
+        );
+        let view = world
+            .store
+            .sequence_at(caller, pin, false)
+            .unwrap()
+            .unwrap();
+        let lanes: Vec<_> = view.participants.iter().map(|p| p.id.clone()).collect();
+        assert_eq!(lanes, std::slice::from_ref(caller), "{callee}");
+    }
 
     // Sequence expands through `self.navigation_in(..)`, and the boundary names the
     // declaration in its evidence, with no lane and no expansion.
@@ -13026,15 +12857,15 @@ require = [{ calls = "nav" }]
 /// comment edit of the document declaring the inherent methods `new` and `navigation_at` leaves
 /// their caller's payload in place (S copies `src/lib.rs`), and every reader applies the #557
 /// demotion at read time, as re-settling the caller would: the tuple read (MCP declaration and
-/// show, CLI and web semantic views), the call graph's edge bindings, the sequence view, source
+/// show, CLI and web semantic views), the callees reader's bindings, the sequence view, source
 /// navigation (whose call rows are sized in SQL) and the architecture rules check. While the
-/// edit stands the basis is possibly stale, so the graph, sequence and navigation stop at those
+/// edit stands the basis is possibly stale, so callees, sequence and navigation stop at those
 /// calls either way; the bindings they carry still show `unknown`. A later edit reads the same;
 /// a revert to the captured bytes reads, and expands, `direct` again. The in-S oracle is on and
 /// the head equals FULL after each step.
 #[test]
 fn readers_demote_a_capture_bound_direct_after_a_first_edit_and_restore_it_on_revert() {
-    use trellis::graph_query::{BoundaryReason, GraphQuery, Visit};
+    use trellis::graph_query::BoundaryReason;
     use trellis::navigation::{NavigationRequest, SourceSelector};
     use trellis::semantic_evidence::Dispatch;
     let world = world(|root| copy_tree(&Path::new(RUST_ANALYZER_DISPATCH).join("workspace"), root));
@@ -13069,52 +12900,21 @@ fn readers_demote_a_capture_bound_direct_after_a_first_edit_and_restore_it_on_re
                 "{callee}: {found:?}"
             );
         }
-        // The call graph: a direct call expands, an unknown one is a dispatch boundary.
-        let graph = world
-            .store
-            .evidence_response()
-            .unwrap()
-            .graph_query(
-                &GraphQuery {
-                    root_syntax_id: concrete.clone(),
-                    semantic_producer_id: Some(producer.clone()),
-                    depth: 1,
-                    max_nodes: 150,
-                    max_calls: 500,
-                    include_external: true,
-                    include_tests: true,
-                    app_paths: None,
-                },
-                None,
-                &mut || Ok(()),
-            )
-            .unwrap()
-            .outcome
-            .expect("contract success");
-        // Matched by the binding's declared target: after an edit the basis is possibly stale,
-        // so every edge is a `stale` boundary with no `to`, and the projected dispatch shows in
-        // the binding the edge carries.
+        // Callees: a direct call has its target, and one whose basis is possibly stale keeps
+        // the demoted dispatch in its binding.
+        let read = callees(&world.store, head, Some(&producer), &concrete).unwrap();
         for method in &methods {
-            let edges: Vec<_> = graph
-                .edges
-                .iter()
-                .filter(|edge| {
-                    matches!(
-                        edge.binding.as_ref().and_then(|b| b.declared_target.as_ref()),
-                        Some(trellis::semantic_evidence::Target::Internal { syntax_id, .. })
-                            if syntax_id == method
-                    )
-                })
+            let bound: Vec<_> = read
+                .rows()
+                .filter_map(|(_, bound)| bound)
+                .filter(|bound| declared(bound).is_some_and(|(id, _)| id == method))
                 .collect();
-            assert!(!edges.is_empty(), "{method}");
-            for edge in edges {
-                assert_eq!(edge.binding.as_ref().unwrap().dispatch, expected);
+            assert!(!bound.is_empty(), "{method}");
+            for bound in bound {
+                assert_eq!(bound.binding.dispatch, expected);
+                assert_eq!(bound.boundary_reason == BoundaryReason::None, direct);
                 if direct {
-                    assert_eq!(edge.to.as_deref(), Some(method.as_str()));
-                    assert_eq!(edge.boundary_reason, BoundaryReason::None);
-                } else {
-                    assert_eq!(edge.visit, Visit::Boundary);
-                    assert_ne!(edge.boundary_reason, BoundaryReason::None);
+                    assert_eq!(bound.target_id.as_ref(), Some(method));
                 }
             }
         }

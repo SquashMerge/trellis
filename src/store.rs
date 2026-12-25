@@ -1672,11 +1672,6 @@ impl ReadRevision {
             headers: Arc::default(),
         }
     }
-    /// [`Self::new`] for the query-layer tests that read through a selected revision.
-    #[cfg(test)]
-    pub(crate) fn for_tests(pin: IndexPin, key: String) -> Self {
-        Self::new(pin, key)
-    }
     /// `selected_producer_hash`, computed once for this selected revision.
     /// A failure is not memoized: it fails the read and is recomputed if retried.
     fn producer_hash(&self, db: &Connection) -> Result<String> {
@@ -11663,26 +11658,6 @@ pub(crate) struct V8NativeScope {
     identity: OnceLock<crate::native_records::RowIdentity>,
 }
 impl V8NativeScope {
-    /// A scope built field by field, for the query-layer tests that read through one.
-    #[cfg(test)]
-    pub(crate) fn for_tests(
-        revision_key: String,
-        version_id: String,
-        vid: i64,
-        key: crate::native_records::DocumentKey,
-        native_revision_id: String,
-        producer_id: String,
-    ) -> Self {
-        Self {
-            revision_key,
-            version_id,
-            vid,
-            key,
-            native_revision_id,
-            producer_id,
-            identity: OnceLock::new(),
-        }
-    }
     pub(crate) fn proof_id(&self) -> String {
         native_proof_id(&self.producer_id, &self.key, &self.native_revision_id)
     }

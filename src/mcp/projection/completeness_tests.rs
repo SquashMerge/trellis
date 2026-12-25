@@ -667,12 +667,11 @@ fn an_external_call_is_proven_only_by_a_fresh_binding() {
     }
 }
 
-/// #1701 review: a returned caller node whose declaration facts name a missing proof row is a
-/// typed corrupt read in both readings, never a short or empty proof set. Its only proof
-/// dropped, or one of its two proofs missing beside a present one (a mixed set), fails the
-/// same way. The caller's edge proof is intact, so only the node's own facts are dangling.
+/// #1701 review: a shown declaration whose facts name a missing proof row is a typed corrupt
+/// read, never a short or empty proof set. Its only proof dropped, or one of its two proofs
+/// missing beside a present one (a mixed set), fails the same way.
 #[test]
-fn a_dangling_declaration_proof_fails_typed_in_both_readings() {
+fn a_dangling_declaration_proof_fails_typed() {
     for mixed in [false, true] {
         let fixture = PublishedFixture::new(
             &[
@@ -682,56 +681,17 @@ fn a_dangling_declaration_proof_fails_typed_in_both_readings() {
             &[("src/a.rs", "defs/target.rs")],
         );
         let caller = fixture.declaration("src/a.rs", "A").syntax_id.clone();
-        let root = fixture.declaration("defs/target.rs", "Target");
-        let query = crate::graph_query::GraphQuery {
-            root_syntax_id: root.syntax_id.clone(),
-            semantic_producer_id: Some(PRODUCER.into()),
-            depth: 2,
-            max_nodes: 50,
-            max_calls: 50,
-            include_external: true,
-            include_tests: true,
-            app_paths: None,
-        };
-        // Intact, both readings return the same proofs. The read ends before the corruption.
-        {
-            let read = fixture.store.evidence_response().unwrap();
-            let proofs = |lean: bool| {
-                read.graph_query_reading(
-                    &query,
-                    crate::graph_query::GraphDirection::Callers,
-                    Some(fixture.pin),
-                    &mut || Ok(()),
-                    lean,
-                )
-                .unwrap()
-                .outcome
-                .unwrap()
-                .provenance
-            };
-            assert_eq!(proofs(true), proofs(false));
-        }
+        let read = || fixture.store.sequence_at(&caller, fixture.pin, false);
+        assert!(read().unwrap().is_some());
         assert_eq!(fixture.dangle_declaration_proof(&caller, mixed), 1);
-        let read = fixture.store.evidence_response().unwrap();
-        for lean in [true, false] {
-            let error = read
-                .graph_query_reading(
-                    &query,
-                    crate::graph_query::GraphDirection::Callers,
-                    Some(fixture.pin),
-                    &mut || Ok(()),
-                    lean,
-                )
-                .map(|answer| answer.outcome.map(|result| result.nodes.len()))
-                .unwrap_err();
-            let integrity = error
-                .downcast_ref::<crate::store::SelectedIntegrity>()
-                .unwrap_or_else(|| panic!("mixed {mixed} lean {lean}: untyped {error:#}"));
-            assert_eq!(
-                integrity.0, "incompatible_index: semantic fact without provenance",
-                "mixed {mixed} lean {lean}"
-            );
-        }
+        let error = read().unwrap_err();
+        let integrity = error
+            .downcast_ref::<crate::store::SelectedIntegrity>()
+            .unwrap_or_else(|| panic!("mixed {mixed}: untyped {error:#}"));
+        assert_eq!(
+            integrity.0, "incompatible_index: semantic fact without provenance",
+            "mixed {mixed}"
+        );
     }
 }
 
