@@ -63,5 +63,5 @@ All Trellis documentation, grouped by reader. If you are new to Trellis, start w
 
 ## Release notes and historical archive
 
-- **Release notes:** [0.2.4](release-notes-0.2.4.md), [0.2.3](release-notes-0.2.3.md), [0.2.2](release-notes-0.2.2.md), [0.2.1](release-notes-0.2.1.md), [0.2.0](release-notes-0.2.md), [0.1.2](release-notes-0.1.2.md), [0.1.1](release-notes-0.1.1.md), [0.1.0](release-notes-0.1.md)
+- **Release notes:** [0.3.0 (not released yet)](release-notes-0.3.md), [0.2.4](release-notes-0.2.4.md), [0.2.3](release-notes-0.2.3.md), [0.2.2](release-notes-0.2.2.md), [0.2.1](release-notes-0.2.1.md), [0.2.0](release-notes-0.2.md), [0.1.2](release-notes-0.1.2.md), [0.1.1](release-notes-0.1.1.md), [0.1.0](release-notes-0.1.md)
 - **Historical research and proposals:** [Research index](research/README.md), [SPEC history](research/spec-history.md), [0.2.x refactoring spec](refactoring/0.2.x-spec.md), [historical Sept 2026 agent integration plan](agent-integration-plan.md), [optional LSP assessment (not implemented)](lsp-integration-plan.md)
