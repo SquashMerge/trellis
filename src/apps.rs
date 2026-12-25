@@ -88,7 +88,7 @@ impl App {
     }
 }
 
-/// The text of an app's `trellis_references` `groupBy:"package"` group (#837): a detected
+/// The text of an app's `groupBy:"package"` group (#837): a detected
 /// app's manifest path, or `[apps.<name>]` for an authored app, which has none. A manifest
 /// path ends in its manifest file name and an authored group in `]`, and neither is the
 /// `noApp` group, so no two kinds of group collide.

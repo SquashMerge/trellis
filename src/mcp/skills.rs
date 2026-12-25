@@ -316,7 +316,7 @@ mod tests {
 
     /// #1744: a skill names only tools `trellis mcp` lists, or the proposal prompt.
     #[test]
-    fn skills_name_only_default_catalog_tools() {
+    fn skills_name_only_catalog_tools() {
         for skill in &SKILLS {
             for (path, text) in skill.files {
                 for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
@@ -324,8 +324,8 @@ mod tests {
                         && word != super::super::architecture::PROMPT_NAME
                     {
                         assert!(
-                            super::super::catalog::ToolSet::Default.allows(word),
-                            "{}/{path}: {word} is not in the default catalog",
+                            super::super::catalog::known(word),
+                            "{}/{path}: {word} is not in the catalog",
                             skill.name
                         );
                     }

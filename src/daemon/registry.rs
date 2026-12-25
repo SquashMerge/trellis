@@ -460,8 +460,6 @@ impl CheckoutRegistry {
             #[cfg(feature = "test-support")]
             browser_status_projections: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "test-support")]
-            mcp_hint_clock_origin: std::sync::Mutex::new(None),
-            #[cfg(feature = "test-support")]
             mcp_call_clock_origin: std::sync::Mutex::new(None),
             #[cfg(feature = "test-support")]
             mcp_read_hook: std::sync::Mutex::new(None),
@@ -896,9 +894,6 @@ pub struct CheckoutRuntime {
     browser_status_projections: std::sync::atomic::AtomicUsize,
     #[cfg(feature = "test-support")]
     mcp_call_clock_origin: std::sync::Mutex<Option<Instant>>,
-    /// Optional hint clock can be frozen separately from the real mandatory deadline.
-    #[cfg(feature = "test-support")]
-    mcp_hint_clock_origin: std::sync::Mutex<Option<Instant>>,
     /// Test-support hold point at the start of the next MCP selected read.
     #[cfg(feature = "test-support")]
     mcp_read_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,

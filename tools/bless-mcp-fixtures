@@ -2,8 +2,6 @@
 # Rewrite these fixtures in tests/fixtures/mcp/ from the MCP catalog in src/mcp/catalog.rs:
 #   default-catalog.json       the catalog `trellis mcp` lists (#1744), with small schemas (#1590)
 #   default-catalog-full.json  the same tools with `--full-output-schemas`
-#   catalog.json               the removed tools, full schemas (`entries()`, #1903)
-#   catalog-envelope.json      the removed tools with small schemas
 #   input-cases.json           the valid and bound-breaking calls of #1682, with the answers
 # Then review the diff. Use it after a catalog change, or to settle a merge conflict in a
 # fixture: take either side, run this, and commit the result.

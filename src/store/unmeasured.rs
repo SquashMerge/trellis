@@ -232,21 +232,6 @@ impl ReferenceGaps {
     }
 }
 
-/// #1688: every reference gap cause code, closed.
-pub const REFERENCE_GAP_CAUSES: [&str; 11] = [
-    "opaqueMacros",
-    "syntaxError",
-    "walkBounds",
-    "parseBudget",
-    "evidenceBudget",
-    "oversized",
-    "notUtf8",
-    "nonRegular",
-    "extractionFailed",
-    "noReferenceInventory",
-    "other",
-];
-
 /// #1688: why a document's source is uncovered for references, as a stable code, from its
 /// selected native tuple. Recorded opaque gaps the producer did not prove are
 /// `opaqueMacros`; the whole document is uncovered for every other cause.
@@ -4042,18 +4027,10 @@ mod tests {
         let ask = |most: usize| {
             let start = reads();
             let read = fixture.store.evidence_response().unwrap();
-            let answer = read.mcp_incoming_excluding_bound_elsewhere(
-                &target,
-                0,
-                20,
-                None,
-                None,
-                false,
-                &mut || {
-                    anyhow::ensure!(reads() - start < most, "deadline");
-                    Ok(())
-                },
-            );
+            let answer = read.mcp_native_incoming(&target, None, None, None, &mut || {
+                anyhow::ensure!(reads() - start < most, "deadline");
+                Ok(())
+            });
             (answer.is_ok(), reads() - start)
         };
         let (finished, all) = ask(usize::MAX);

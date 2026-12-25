@@ -2,7 +2,6 @@
 //! Literal resolution: one match resolves, several return candidates, none fails (#1584).
 use crate::explore_catalog::{Checkout, success};
 use serde_json::{Value, json};
-use trellis::mcp::catalog::ToolSet;
 
 fn kinds(answer: &Value) -> Vec<(String, String)> {
     answer["data"]["candidates"]
@@ -27,7 +26,7 @@ fn no_sections(answer: &Value) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_workspace_1775_resolution() {
     let checkout = Checkout::new().await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let answer = session.explore(json!({"schemaVersion":1,"target":".","kind":"workspace"}));
     success(&answer);
     let resolved = &answer["data"]["resolved"];
@@ -59,7 +58,7 @@ async fn explore_workspace_1775_resolution() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_resolution_cross_kind_ambiguity_returns_candidates() {
     let checkout = Checkout::new().await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let answer = session.explore(json!({"schemaVersion":1,"target":"web"}));
     no_sections(&answer);
     assert_eq!(
@@ -93,7 +92,7 @@ async fn explore_resolution_same_name_symbols_return_candidates() {
     let mut files = crate::explore_catalog::files();
     files.push(("src/again.rs", "pub fn target() {}\n"));
     let checkout = Checkout::with_files(&files).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let answer = session.explore(json!({"schemaVersion":1,"target":"target"}));
     no_sections(&answer);
     assert_eq!(
@@ -121,7 +120,7 @@ async fn explore_resolution_same_name_symbols_return_candidates() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_resolution_unknown_and_wrong_kind_fail_typed() {
     let checkout = Checkout::new().await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let exact_symbol = session.explore(json!({"schemaVersion":1,"target":"target","kind":"symbol",
             "detail":"full"}));
     success(&exact_symbol);
@@ -210,7 +209,7 @@ async fn explore_lookup_unsupported_targets_do_not_override_exact_resolution() {
     files.last_mut().unwrap().1 = &rules;
     files.push(("src/tools.rs", "pub fn trellis_show() {}\n"));
     let checkout = Checkout::with_files(&files).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     // #1705: a rule name resolves as a rule; the rules file and tool names name no tool.
     for target in [
         "$layers",
@@ -227,7 +226,7 @@ async fn explore_lookup_unsupported_targets_do_not_override_exact_resolution() {
     for target in [
         ".trellis/rules.toml",
         "./.trellis/rules.toml",
-        "trellis_read_source",
+        "trellis_search",
         "trellis_explore",
     ] {
         let answer = session.explore(json!({"schemaVersion":1,"target":target}));
@@ -266,7 +265,7 @@ async fn explore_lookup_suggestions_are_ranked_and_bounded() {
          pub fn targaf() {}\npub fn targag() {}\npub fn targah() {}\n",
     ));
     let checkout = Checkout::with_files(&files).await;
-    let mut explore = checkout.session(ToolSet::Default);
+    let mut explore = checkout.session();
     let miss = explore.explore(json!({"schemaVersion":1,"target":"targte","kind":"symbol",
         "paths":["web/**"],"limit":1}));
     assert_eq!(miss["error"]["code"], "not_found", "{miss}");
@@ -309,7 +308,7 @@ async fn explore_lookup_suggestion_work_guards() {
     let long_path = format!("src/{}/{}/file.rs", "a".repeat(128), "b".repeat(128));
     let checkout =
         Checkout::with_files(&[("src/lib.rs", &source), (&long_path, "pub fn leaf() {}")]).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     // These names still resolve as exact selectors even at the similarity work bounds.
     for target in [&largest_query, &oversized_name] {
         let answer = session.explore(json!({"schemaVersion":1,"target":target,"kind":"symbol"}));
@@ -340,7 +339,7 @@ async fn explore_lookup_suggestion_work_guards() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_lookup_file_and_layer_suggestions_are_exact_indexed_targets() {
     let checkout = Checkout::new().await;
-    let mut explore = checkout.session(ToolSet::Default);
+    let mut explore = checkout.session();
     for (typo, kind, exact) in [
         ("src/lbi.rs", "file", "src/lib.rs"),
         ("sevrer", "layer", "server"),
@@ -368,7 +367,7 @@ async fn explore_lookup_suggests_a_file_after_the_first_500_documents() {
     );
     files.push(("src/zz_lookup.rs", "pub fn lookup() {}\n"));
     let checkout = Checkout::with_files(&files).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let miss = session.explore(json!({"schemaVersion":1,"target":"src/zz_lokup.rs"}));
     assert_eq!(miss["error"]["code"], "not_found", "{miss}");
     let expected = json!({"kind":"file","target":"src/zz_lookup.rs"});
@@ -388,7 +387,7 @@ async fn explore_lookup_probes_inside_the_second_half_of_symbol_names() {
     }
     files.push(("src/probe.rs", &source));
     let checkout = Checkout::with_files(&files).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let exact = session.explore(
         json!({"schemaVersion":1,"target":"get_symbol","kind":"symbol",
         "detail":"full"}),
@@ -408,7 +407,7 @@ async fn explore_lookup_probes_inside_the_second_half_of_symbol_names() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_resolution_each_kind_resolves_with_its_defaults() {
     let checkout = Checkout::new().await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     for (target, kind, aspects) in [
         (
             "src/lib.rs::caller",

@@ -222,6 +222,7 @@ provenance:Provenance[],semanticBases:SemanticBasisEntry[],semanticDocuments:Doc
 incoming:IncomingMeta|null,outgoing:OutgoingMeta|null}`.
 `IncomingMeta={match:NameMatch,scopeCoverage:LanguageStatus[],bindingMatches:BindingMatches,
 boundElsewhereOmitted?:UInt}`; `OutgoingMeta={externalOmitted?:UInt}`, with inherited presence/count meaning.
+*Amended by [#1744: the 16 older tools are removed](1744-remove-legacy-catalog.md): `externalOmitted` is gone.*
 *Amended by [#1638: incoming calls leave out `pointsElsewhere` callers by default](1638-incoming-omits-points-elsewhere.md): `IncomingMeta` adds `pointsElsewhereOmitted?:UInt`, and `bindingMatches.pointsElsewhere` carries that count, also on an empty page.*
 
 *Amended by [#1674: completeness per answer, not per document](1674-answer-completeness.md).*

@@ -1,92 +1,92 @@
 //! #1674: completeness per answer, over a real native publication with fresh bindings.
 //! Rust token trees of macros outside the allowlist are opaque gaps, so most fixture
 //! documents are `partial` the way 693 of this repository's 740 Rust documents are.
+use super::test_support::outgoing;
 use super::*;
 use crate::store::mcp_read::explore_semantic_tests::{PRODUCER, PublishedFixture};
 
-/// #1793: settlement seals the fixture's zero-use Rust macro definition region, but a Rust
-/// seal earns no reference credit, so the graph's reference coverage is the native one, and
-/// its call completeness and references are unchanged.
-#[test]
-#[cfg(feature = "test-support")]
-fn a_sealed_rust_zero_use_region_earns_no_reference_coverage() {
-    use crate::graph_query::GraphDirection::Callers;
-    use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
-
-    let fixture = ReferenceFixture::split();
-    let expr = fixture.endpoint("expr");
-    let absent = fixture.endpoint("absent");
-    let subjects = [&absent, &expr];
-    let calls = json!({"gapDocuments":1,"status":"partial","boundSites":0,"unprovenSites":0});
-    for (pin, uncovered) in [(fixture.native_pin, 1), (fixture.pin, 1)] {
-        let relation = fixture.relation(pin, Callers, &subjects, &Default::default());
-        let page = with_references(
-            "trellis_call_graph",
-            json!({"requestId":1,"truncated":false,"data":{"result":{"edges":[]},"completeness":calls}}),
-            true,
-            &relation,
-            Some(&subjects),
-        )
-        .unwrap();
-        assert_eq!(
-            page["data"]["referenceCoverage"],
-            json!({"gapDocuments":uncovered})
-        );
-        assert_eq!(page["data"]["completeness"], calls);
-        assert_eq!(
-            page["data"]["references"],
-            json!({"total":0,"omitted":0,"items":[],"provenance":[]})
-        );
-    }
-}
-
-/// The standalone incoming tool's read and projection of `Target` in `defs/target.rs`.
-fn incoming_page(
-    fixture: &PublishedFixture,
-    root: (&str, &str),
-    limit: usize,
-    compact: bool,
-) -> Value {
-    let read = fixture.store.evidence_response().unwrap();
-    let root = fixture.declaration(root.0, root.1);
-    let found = read
-        .mcp_incoming_excluding_bound_elsewhere(
+/// The first section page, of at most `limit` callers, of the incoming relation of `root` over
+/// the documents `searched`, or all of them.
+fn section_page(
+    read: &crate::store::EvidenceResponse,
+    root: &crate::native_records::Declaration,
+    pin: crate::model::IndexPin,
+    producer: Option<&str>,
+    searched: Option<&[&str]>,
+    (offset, limit): (usize, usize),
+) -> (Value, crate::store::unmeasured::Unmeasured) {
+    let searched = searched.map(|paths| {
+        let key = |path: &&str| {
+            let mut key = (*root.document).clone();
+            key.path = (*path).to_owned();
+            key
+        };
+        paths.iter().map(key).collect()
+    });
+    let mut facts = read
+        .mcp_native_incoming(
             &root.syntax_id,
-            0,
-            limit,
-            Some(fixture.pin),
-            Some(PRODUCER),
-            false,
+            Some(pin),
+            producer,
+            searched.as_ref(),
             &mut || Ok(()),
         )
         .unwrap()
         .unwrap();
     let semantic = read
-        .mcp_call_semantics(
-            Some(PRODUCER),
-            &root.document,
-            found.calls.iter().map(|call| &call.call),
-        )
+        .mcp_native_incoming_semantics(&mut facts, &mut || Ok(()))
         .unwrap();
-    let places = first_places(&found.unmeasured);
-    let mut page = incoming(
-        &json!(1),
-        found,
+    let calls = facts.relation.calls.len();
+    let end = calls.min(offset + limit);
+    let page = native::incoming_rows(
+        &facts.relation,
         &semantic,
         &Default::default(),
-        compact,
-        std::path::Path::new("/workspace"),
-        false,
-        true,
+        native::RetainedRows {
+            range: offset..end,
+            producer_calls: 0,
+            section: Some(completeness::SectionPage {
+                offset,
+                next: (end < calls).then_some(end),
+                pinned: true,
+            }),
+        },
+        native::IncomingOmitted {
+            bound_elsewhere: facts.bound_elsewhere_omitted(offset, limit),
+            points_elsewhere: facts.points_elsewhere_omitted(offset, limit),
+        },
     )
-    .unwrap()
     .unwrap();
-    super::size_tests::assert_catalog_valid("trellis_incoming_calls", &[&page]);
+    let mut answer = page.labels;
+    answer["data"] = page.data;
+    (answer, facts.relation.unmeasured)
+}
+
+fn incoming_page(fixture: &PublishedFixture, root: (&str, &str), limit: usize) -> Value {
+    incoming_page_in(fixture, root, limit, None)
+}
+
+fn incoming_page_in(
+    fixture: &PublishedFixture,
+    root: (&str, &str),
+    limit: usize,
+    searched: Option<&[&str]>,
+) -> Value {
+    let read = fixture.store.evidence_response().unwrap();
+    let root = fixture.declaration(root.0, root.1);
+    let (mut page, unmeasured) = section_page(
+        &read,
+        root,
+        fixture.pin,
+        Some(PRODUCER),
+        searched,
+        (0, limit),
+    );
     // #1795: `gaps` now samples only the blocking documents without a candidate row. These
     // #1674, #1738 and #1788 regressions check which documents could hold a site, and where
     // first, so they read each gap document's first place (#1674's sample) instead; the
     // #1795 tests read the summary as emitted (`textual_page_at`).
-    page["data"]["completeness"]["gaps"] = places;
+    page["data"]["completeness"]["gaps"] = first_places(&unmeasured);
     page
 }
 
@@ -99,55 +99,31 @@ fn first_places(unmeasured: &crate::store::unmeasured::Unmeasured) -> Value {
         .collect()
 }
 
-fn outgoing_page(fixture: &PublishedFixture, path: &str, name: &str, compact: bool) -> Value {
-    outgoing_page_with(fixture, path, name, compact, false)
-}
-
-/// `omit_external` leaves out the external calls, as `includeExternal:false` does (#665).
-fn outgoing_page_with(
-    fixture: &PublishedFixture,
-    path: &str,
-    name: &str,
-    compact: bool,
-    omit_external: bool,
-) -> Value {
+fn outgoing_page(fixture: &PublishedFixture, path: &str, name: &str) -> Value {
     let read = fixture.store.evidence_response().unwrap();
     let root = fixture.declaration(path, name);
     let deadline = std::time::Instant::now() + crate::testing::HANG_BACKSTOP;
     let found = read
-        .mcp_outgoing_with_lines_excluding(
+        .mcp_native_outgoing(
             &root.syntax_id,
-            0,
-            50,
-            omit_external.then_some(Some(PRODUCER)),
-            None,
             Some(fixture.pin),
+            None,
             &std::time::Instant::now,
             deadline,
+            &mut || Ok(()),
         )
         .unwrap()
         .unwrap();
     let semantic = read
-        .mcp_call_semantics(
+        .mcp_native_call_semantics(
             Some(PRODUCER),
             &root.document,
             found.calls.iter().map(|call| &call.selected.call),
+            std::iter::once(&*root.document),
+            &mut || Ok(()),
         )
         .unwrap();
-    let page = outgoing(
-        &json!(1),
-        found,
-        &semantic,
-        &Default::default(),
-        compact,
-        std::path::Path::new("/workspace"),
-        false,
-        true,
-    )
-    .unwrap()
-    .unwrap();
-    super::size_tests::assert_catalog_valid("trellis_outgoing_calls", &[&page]);
-    page
+    outgoing(&found, &semantic, &Default::default()).unwrap()
 }
 
 fn codes(page: &Value) -> Vec<&str> {
@@ -180,43 +156,41 @@ fn bound_callers_are_complete_beside_unrelated_partial_documents() {
             ("src/b.rs", "defs/target.rs"),
         ],
     );
-    for compact in [false, true] {
-        let page = incoming_page(&fixture, ("defs/target.rs", "Target"), 50, compact);
-        let rust = page["data"]["scopeCoverage"]
-            .as_array()
+    let page = incoming_page(&fixture, ("defs/target.rs", "Target"), 50);
+    let rust = page["data"]["scopeCoverage"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["language"] == "rust")
+        .unwrap();
+    assert!(rust["coverage"]["partial"].as_u64().unwrap() >= 3, "{page}");
+    let completeness = &page["data"]["completeness"];
+    assert_eq!(completeness["status"], "complete", "{page}");
+    assert_eq!(completeness["boundSites"], 2, "{page}");
+    assert_eq!(completeness["unprovenSites"], 0, "{page}");
+    assert_eq!(completeness["gapDocuments"], 0, "{page}");
+    assert_eq!(completeness["gaps"], json!([]), "{page}");
+    assert_eq!(completeness["truncated"], false, "{page}");
+    assert_eq!(
+        completeness["limits"],
+        json!([
+            "aliases",
+            "functionValues",
+            "reExports",
+            "dynamicDispatch",
+            "implicitCalls",
+            "procMacros"
+        ])
+    );
+    assert!(
+        completeness["note"]
+            .as_str()
             .unwrap()
-            .iter()
-            .find(|row| row["language"] == "rust")
-            .unwrap();
-        assert!(rust["coverage"]["partial"].as_u64().unwrap() >= 3, "{page}");
-        let completeness = &page["data"]["completeness"];
-        assert_eq!(completeness["status"], "complete", "{page}");
-        assert_eq!(completeness["boundSites"], 2, "{page}");
-        assert_eq!(completeness["unprovenSites"], 0, "{page}");
-        assert_eq!(completeness["gapDocuments"], 0, "{page}");
-        assert_eq!(completeness["gaps"], json!([]), "{page}");
-        assert_eq!(completeness["truncated"], false, "{page}");
-        assert_eq!(
-            completeness["limits"],
-            json!([
-                "aliases",
-                "functionValues",
-                "reExports",
-                "dynamicDispatch",
-                "implicitCalls",
-                "procMacros"
-            ])
-        );
-        assert!(
-            completeness["note"]
-                .as_str()
-                .unwrap()
-                .starts_with("All 2 name-matched")
-        );
-        assert_eq!(page["partial"], false, "{page}");
-        assert!(!codes(&page).contains(&"coverageIncomplete"), "{page}");
-        assert!(serde_json::to_vec(completeness).unwrap().len() < 512);
-    }
+            .starts_with("All 2 name-matched")
+    );
+    assert_eq!(page["partial"], false, "{page}");
+    assert!(!codes(&page).contains(&"coverageIncomplete"), "{page}");
+    assert!(serde_json::to_vec(completeness).unwrap().len() < 512);
 }
 
 /// A macro token tree that spells the name could hide a call: the answer is partial, names
@@ -238,7 +212,7 @@ fn a_macro_gap_spelling_the_name_makes_the_answer_partial() {
         ],
         &[("src/a.rs", "defs/target.rs")],
     );
-    let page = incoming_page(&fixture, ("defs/target.rs", "Target"), 50, false);
+    let page = incoming_page(&fixture, ("defs/target.rs", "Target"), 50);
     let completeness = &page["data"]["completeness"];
     assert_eq!(completeness["status"], "partial", "{page}");
     assert_eq!(completeness["boundSites"], 1, "{page}");
@@ -277,7 +251,7 @@ fn a_parse_recovered_document_that_spells_the_name_makes_it_partial() {
             ("src/broken.rs", "defs/target.rs"),
         ],
     );
-    let page = incoming_page(&fixture, ("defs/target.rs", "Target"), 50, false);
+    let page = incoming_page(&fixture, ("defs/target.rs", "Target"), 50);
     let completeness = &page["data"]["completeness"];
     assert_eq!(completeness["status"], "partial", "{page}");
     assert_eq!(
@@ -332,38 +306,7 @@ fn a_javascript_unicode_escape_could_spell_the_name() {
         .find(|declaration| declaration.document.path == "defs/target.js")
         .unwrap()
         .clone();
-    let found = read
-        .mcp_incoming_excluding_bound_elsewhere(
-            &root.syntax_id,
-            0,
-            50,
-            Some(pin),
-            None,
-            false,
-            &mut || Ok(()),
-        )
-        .unwrap()
-        .unwrap();
-    let semantic = read
-        .mcp_call_semantics(
-            None,
-            &root.document,
-            found.calls.iter().map(|call| &call.call),
-        )
-        .unwrap();
-    let page = incoming(
-        &json!(1),
-        found,
-        &semantic,
-        &Default::default(),
-        false,
-        std::path::Path::new("/workspace"),
-        false,
-        true,
-    )
-    .unwrap()
-    .unwrap();
-    super::size_tests::assert_catalog_valid("trellis_incoming_calls", &[&page]);
+    let (page, _) = section_page(&read, &root, pin, None, None, (0, 50));
     // A call after U+00A0, a JavaScript separator, counts too.
     let completeness = &page["data"]["completeness"];
     assert_eq!(completeness["gapDocuments"], 2, "{page}");
@@ -399,20 +342,21 @@ fn a_cut_or_unproven_answer_is_partial_with_the_reason() {
             ("src/b.rs", "defs/target.rs"),
         ],
     );
-    let page = incoming_page(&fixture, ("defs/target.rs", "Target"), 1, false);
+    let page = incoming_page(&fixture, ("defs/target.rs", "Target"), 1);
     let completeness = &page["data"]["completeness"];
     assert_eq!(completeness["status"], "partial", "{page}");
     assert_eq!(completeness["truncated"], true, "{page}");
-    assert_eq!(completeness["boundSites"], 1, "{page}");
+    // A first page counts its whole relation (#1783).
+    assert_eq!(completeness["boundSites"], 2, "{page}");
     assert!(
         completeness["note"]
             .as_str()
             .unwrap()
-            .starts_with("More sites past the limit: raise `limit`"),
+            .ends_with("more sites: page with offset 1."),
         "{page}"
     );
     assert_eq!(page["partial"], true, "{page}");
-    let page = incoming_page(&fixture, ("defs/target.rs", "Target"), 50, false);
+    let page = incoming_page(&fixture, ("defs/target.rs", "Target"), 50);
     let completeness = &page["data"]["completeness"];
     assert_eq!(completeness["truncated"], false, "{page}");
     assert_eq!(completeness["boundSites"], 2, "{page}");
@@ -439,255 +383,32 @@ fn an_opaque_gap_with_a_call_shape_in_the_body_makes_outgoing_partial() {
         )],
         &[("src/o.rs", "src/o.rs")],
     );
-    for compact in [false, true] {
-        let page = outgoing_page(&fixture, "src/o.rs", "O", compact);
-        let completeness = &page["data"]["completeness"];
-        assert_eq!(completeness["status"], "partial", "{page}");
-        assert_eq!(completeness["boundSites"], 1, "{page}");
-        assert_eq!(
-            completeness["gaps"],
-            json!([{"path":"src/o.rs","line":4}]),
-            "{page}"
-        );
-        assert_eq!(
-            completeness["limits"],
-            json!([
-                "functionValues",
-                "dynamicDispatch",
-                "implicitCalls",
-                "procMacros"
-            ])
-        );
-        assert_eq!(page["partial"], true, "{page}");
-        assert_eq!(page["warnings"][0]["code"], "coverageIncomplete", "{page}");
-        let page = outgoing_page(&fixture, "src/o.rs", "P", compact);
-        let completeness = &page["data"]["completeness"];
-        assert_eq!(completeness["status"], "complete", "{page}");
-        assert_eq!(completeness["boundSites"], 1, "{page}");
-        assert_eq!(page["partial"], false, "{page}");
-        assert!(!codes(&page).contains(&"coverageIncomplete"), "{page}");
-    }
-}
-
-/// A call graph's answer, with the reader's unmeasured probe of its expanded nodes.
-fn graph_page(fixture: &PublishedFixture, root: (&str, &str), callers: bool) -> Value {
-    graph_page_in(fixture, root, callers, None)
-}
-
-fn graph_page_in(
-    fixture: &PublishedFixture,
-    root: (&str, &str),
-    callers: bool,
-    app: Option<&[&str]>,
-) -> Value {
-    let read = fixture.store.evidence_response().unwrap();
-    let root = fixture.declaration(root.0, root.1);
-    let mut arguments = json!({"schemaVersion":1,"symbolId":root.syntax_id,
-        "semanticProducerId":PRODUCER});
-    let direction = if callers {
-        arguments["direction"] = json!("callers");
-        crate::graph_query::GraphDirection::Callers
-    } else {
-        crate::graph_query::GraphDirection::Callees
-    };
-    let mut query = crate::mcp::tools::call_graph_query(&arguments);
-    query.app_paths =
-        app.map(|files| std::sync::Arc::new(files.iter().map(|file| (*file).to_owned()).collect()));
-    // The unscoped answer the MCP read projects (#1687).
-    let lean = direction == crate::graph_query::GraphDirection::Callers;
-    let mut answer = read
-        .graph_query_reading(&query, direction, Some(fixture.pin), &mut || Ok(()), lean)
-        .unwrap();
-    let unmeasured = match &answer.outcome {
-        Ok(result) => read
-            .mcp_graph_unmeasured(result, answer.basis, &mut || Ok(()))
-            .unwrap(),
-        Err(error) => panic!("graph failed: {error:?}"),
-    };
-    let page = call_graph(
-        &json!(1),
-        &mut answer,
-        &unmeasured,
-        None,
-        &Default::default(),
-        &Default::default(),
-        false,
-        std::path::Path::new("/workspace"),
-        false,
-        true,
-    )
-    .unwrap()
-    .unwrap();
-    super::size_tests::assert_catalog_valid("trellis_call_graph", &[&page]);
-    assert_agrees(&page);
-    page
-}
-
-/// #1687: the contract-v1 `GraphResult` and the envelope agree by construction: the envelope
-/// repeats the result's `partial` and `warnings`, which follow the answer's completeness.
-fn assert_agrees(page: &Value) {
-    let result = &page["data"]["result"];
-    assert_eq!(result["partial"], page["partial"], "{page}");
-    assert_eq!(result["warnings"], page["warnings"], "{page}");
-    let historical = result["semanticProjections"]
-        .as_array()
-        .is_some_and(|projections| !projections.is_empty());
+    let page = outgoing_page(&fixture, "src/o.rs", "O");
+    let completeness = &page["data"]["completeness"];
+    assert_eq!(completeness["status"], "partial", "{page}");
+    assert_eq!(completeness["boundSites"], 1, "{page}");
     assert_eq!(
-        page["partial"].as_bool().unwrap(),
-        page["data"]["completeness"]["status"] == "partial" || historical,
+        completeness["gaps"],
+        json!([{"path":"src/o.rs","line":4}]),
         "{page}"
     );
     assert_eq!(
-        page["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|warning| warning["code"] == "coverageIncomplete"),
-        page["data"]["completeness"]["gapDocuments"] != 0,
-        "{page}"
+        completeness["limits"],
+        json!([
+            "functionValues",
+            "dynamicDispatch",
+            "implicitCalls",
+            "procMacros"
+        ])
     );
-}
-
-/// #1687: `GraphResult.partial` and its `coverageIncomplete` are scoped to the answer's sites.
-/// The documents here have selected `partial` native tuples from opaque macros, returned in
-/// `result.coverage`, yet no gap could hold a site of an expanded node and every site is
-/// bound: the result is not partial. A gap that spells an expanded name, an unproven site or
-/// a graph bound (`maxNodes`) each makes it partial.
-#[test]
-fn graph_result_partial_follows_the_answers_sites() {
-    let quiet = "fn H() { wrap!(other()); }\n";
-    let calm = "fn U() {}\n";
-    let cases = [
-        // (hidden, u, extra, partial, gap)
-        (quiet, calm, json!({}), false, false),
-        ("fn H() { wrap!(Target()); }\n", calm, json!({}), true, true),
-        (quiet, "fn U() { Target(); }\n", json!({}), true, false),
-        (quiet, calm, json!({"maxNodes":2}), true, false),
-    ];
-    for (hidden, u, extra, partial, gap) in cases {
-        let fixture = PublishedFixture::new(
-            &[
-                ("defs/target.rs", "fn Target() { quiet![1]; }\n"),
-                ("src/a.rs", "fn A() { Target(); quiet!(1, other(2)); }\n"),
-                ("src/c.rs", "fn C() { Target(); }\n"),
-                ("src/noise.rs", "fn N() { other!(x, y()); }\n"),
-                ("src/hidden.rs", hidden),
-                ("src/u.rs", u),
-            ],
-            &[
-                ("src/a.rs", "defs/target.rs"),
-                ("src/c.rs", "defs/target.rs"),
-            ],
-        );
-        let mut arguments = json!({"direction":"callers"});
-        for (key, value) in extra.as_object().unwrap() {
-            arguments[key] = value.clone();
-        }
-        let run = graph_run(&fixture, ("defs/target.rs", "Target"), arguments, None);
-        let result = run.answer.outcome.as_ref().unwrap();
-        assert!(
-            result
-                .coverage
-                .iter()
-                .any(|row| row.selected
-                    && row.state == crate::semantic_evidence::CoverageState::Partial),
-            "{}",
-            run.full
-        );
-        for page in [&run.full, &run.compact] {
-            let labels = &page["data"]["result"];
-            assert_eq!(labels["partial"], partial, "{hidden} {u} {extra}: {page}");
-            assert_eq!(
-                labels["warnings"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|warning| warning["code"] == "coverageIncomplete"),
-                gap,
-                "{page}"
-            );
-        }
-    }
-}
-
-/// Caller graphs probe each expanded node's searched scope for its name: a macro gap that
-/// spells the root's name makes the graph partial and is listed; one that only spells a
-/// longer name does not.
-#[test]
-fn a_caller_graph_lists_a_macro_gap_spelling_an_expanded_name() {
-    for (hidden, gaps) in [
-        (
-            "fn H() {\n    wrap!(Target());\n}\n",
-            json!([{"path":"src/hidden.rs","line":2}]),
-        ),
-        ("fn H() {\n    wrap!(TargetLike());\n}\n", json!([])),
-    ] {
-        let fixture = PublishedFixture::new(
-            &[
-                ("defs/target.rs", "fn Target() {}\n"),
-                ("src/a.rs", "fn A() { Target(); }\n"),
-                ("src/hidden.rs", hidden),
-            ],
-            &[("src/a.rs", "defs/target.rs")],
-        );
-        let page = graph_page(&fixture, ("defs/target.rs", "Target"), true);
-        let completeness = &page["data"]["completeness"];
-        assert_eq!(completeness["gaps"], gaps, "{page}");
-        assert_eq!(completeness["boundSites"], 1, "{page}");
-        assert_eq!(completeness["unprovenSites"], 0, "{page}");
-        let partial = gaps != json!([]);
-        assert_eq!(completeness["gapDocuments"], u64::from(partial), "{page}");
-        assert_eq!(
-            completeness["status"],
-            if partial { "partial" } else { "complete" },
-            "{page}"
-        );
-        assert_eq!(page["partial"], partial, "{page}");
-        assert_eq!(
-            page["warnings"][0]["code"] == "coverageIncomplete",
-            partial,
-            "{page}"
-        );
-    }
-}
-
-/// Callee graphs probe each expanded node's own range: an opaque token tree with a `(` in
-/// the root's body makes the graph partial and is listed; a known macro's without one cannot
-/// hold a call.
-#[test]
-fn a_callee_graph_lists_an_opaque_gap_with_a_call_shape_in_an_expanded_body() {
-    let fixture = PublishedFixture::new(
-        &[(
-            "src/o.rs",
-            "fn Target() {}\nfn O() {\n    Target();\n    let _ = wrap!(hidden());\n}\nfn P() {\n    Target();\n    json![1, 2];\n}\n",
-        )],
-        &[("src/o.rs", "src/o.rs")],
-    );
-    for (root, gaps) in [
-        ("O", json!([{"path":"src/o.rs","line":4}])),
-        ("P", json!([])),
-    ] {
-        let page = graph_page(&fixture, ("src/o.rs", root), false);
-        let completeness = &page["data"]["completeness"];
-        assert_eq!(completeness["gaps"], gaps, "{root} {page}");
-        assert_eq!(completeness["boundSites"], 1, "{root} {page}");
-        let partial = gaps != json!([]);
-        assert_eq!(
-            completeness["status"],
-            if partial { "partial" } else { "complete" },
-            "{root} {page}"
-        );
-        assert_eq!(page["partial"], partial, "{root} {page}");
-        assert_eq!(
-            completeness["limits"],
-            json!([
-                "functionValues",
-                "dynamicDispatch",
-                "implicitCalls",
-                "procMacros"
-            ])
-        );
-    }
+    assert_eq!(page["partial"], true, "{page}");
+    assert_eq!(page["warnings"][0]["code"], "coverageIncomplete", "{page}");
+    let page = outgoing_page(&fixture, "src/o.rs", "P");
+    let completeness = &page["data"]["completeness"];
+    assert_eq!(completeness["status"], "complete", "{page}");
+    assert_eq!(completeness["boundSites"], 1, "{page}");
+    assert_eq!(page["partial"], false, "{page}");
+    assert!(!codes(&page).contains(&"coverageIncomplete"), "{page}");
 }
 
 /// Rust compares names after NFC, which maps the Kelvin sign to `K`: a macro gap spelling
@@ -708,7 +429,7 @@ fn a_kelvin_sign_in_a_macro_gap_could_spell_a_rust_name() {
             // gap count is what this checks.
             &[],
         );
-        let page = incoming_page(&fixture, ("defs/k.rs", "K"), 50, false);
+        let page = incoming_page(&fixture, ("defs/k.rs", "K"), 50);
         let completeness = &page["data"]["completeness"];
         assert_eq!(completeness["unprovenSites"], 1, "{page}");
         assert_eq!(completeness["gapDocuments"], u64::from(partial), "{page}");
@@ -727,10 +448,10 @@ fn a_kelvin_sign_in_a_macro_gap_could_spell_a_rust_name() {
     }
 }
 
-/// A caller graph under an `app` filter admits only that app's callers, so only that app's
+/// Callers searched in some documents only come from those, so only those documents'
 /// unmeasured source could hide one: a matching gap elsewhere leaves the answer complete.
 #[test]
-fn a_caller_graph_probes_only_the_app_it_answers_for() {
+fn a_scoped_search_probes_only_the_documents_it_searches() {
     let fixture = PublishedFixture::new(
         &[
             ("defs/target.rs", "fn Target() {}\n"),
@@ -740,11 +461,11 @@ fn a_caller_graph_probes_only_the_app_it_answers_for() {
         &[("src/a.rs", "defs/target.rs")],
     );
     let app = ["defs/target.rs", "src/a.rs"];
-    let page = graph_page_in(&fixture, ("defs/target.rs", "Target"), true, Some(&app));
+    let page = incoming_page_in(&fixture, ("defs/target.rs", "Target"), 50, Some(&app));
     assert_eq!(page["data"]["completeness"]["status"], "complete", "{page}");
     assert_eq!(page["data"]["completeness"]["gapDocuments"], 0, "{page}");
     let app = ["defs/target.rs", "src/a.rs", "other/hidden.rs"];
-    let page = graph_page_in(&fixture, ("defs/target.rs", "Target"), true, Some(&app));
+    let page = incoming_page_in(&fixture, ("defs/target.rs", "Target"), 50, Some(&app));
     assert_eq!(
         page["data"]["completeness"]["gaps"],
         json!([{"path":"other/hidden.rs","line":2}]),
@@ -827,7 +548,7 @@ fn native_store(
     (state, workspace, store, pin)
 }
 
-/// The standalone incoming answer for the declaration `name` in `path`, without a producer.
+/// The incoming page for the declaration `name` in `path`, without a producer.
 fn native_incoming(
     store: &crate::store::Store,
     pin: crate::model::IndexPin,
@@ -845,40 +566,8 @@ fn native_incoming(
         .find(|declaration| declaration.document.path == path)
         .unwrap()
         .clone();
-    let found = read
-        .mcp_incoming_excluding_bound_elsewhere(
-            &root.syntax_id,
-            0,
-            50,
-            Some(pin),
-            None,
-            false,
-            &mut || Ok(()),
-        )
-        .unwrap()
-        .unwrap();
-    let semantic = read
-        .mcp_call_semantics(
-            None,
-            &root.document,
-            found.calls.iter().map(|call| &call.call),
-        )
-        .unwrap();
-    let places = first_places(&found.unmeasured);
-    let mut page = incoming(
-        &json!(1),
-        found,
-        &semantic,
-        &Default::default(),
-        false,
-        std::path::Path::new("/workspace"),
-        false,
-        true,
-    )
-    .unwrap()
-    .unwrap();
-    super::size_tests::assert_catalog_valid("trellis_incoming_calls", &[&page]);
-    page["data"]["completeness"]["gaps"] = places;
+    let (mut page, unmeasured) = section_page(&read, &root, pin, None, None, (0, 50));
+    page["data"]["completeness"]["gaps"] = first_places(&unmeasured);
     page
 }
 
@@ -956,11 +645,9 @@ fn an_id_shaped_find_query_counts_every_unmeasured_region() {
     }
 }
 
-/// An external call left out by `includeExternal:false` (#665) still counts unless its fresh
-/// binding proves the target: a possibly stale external binding makes the answer partial
-/// whether it is listed or left out, and a fresh one leaves it complete either way.
+/// A possibly stale external binding makes the answer partial, and a fresh one proves its call.
 #[test]
-fn a_left_out_external_call_counts_unless_its_binding_proves_it() {
+fn an_external_call_is_proven_only_by_a_fresh_binding() {
     let mut fixture = PublishedFixture::new(
         &[("src/o.rs", "fn O() { ext(); }\n")],
         &[("src/o.rs", "external:pkg ext")],
@@ -970,275 +657,13 @@ fn a_left_out_external_call_counts_unless_its_binding_proves_it() {
             // An unrelated native publication: the external binding becomes possibly stale.
             fixture.advance_native();
         }
-        for omit in [false, true] {
-            let page = outgoing_page_with(&fixture, "src/o.rs", "O", omit, omit);
-            let completeness = &page["data"]["completeness"];
-            assert_eq!(
-                completeness["status"], status,
-                "stale {stale} omit {omit} {page}"
-            );
-            assert_eq!(page["partial"], stale, "stale {stale} omit {omit} {page}");
-            assert_eq!(
-                completeness["unprovenSites"],
-                u64::from(stale),
-                "stale {stale} omit {omit} {page}"
-            );
-            if omit {
-                assert_eq!(page["data"]["externalOmitted"], 1, "{page}");
-                assert_eq!(page["data"]["calls"], json!([]), "{page}");
-            } else {
-                assert_eq!(page["data"]["calls"].as_array().unwrap().len(), 1, "{page}");
-                assert_eq!(completeness["boundSites"], u64::from(!stale), "{page}");
-            }
-        }
-    }
-}
-
-/// #1701: a call graph's answer from `arguments` over `root`, read lean or whole, with the
-/// reader's unmeasured probe, its stable node keys and both projections, and the semantic
-/// tuple reads it made.
-struct GraphRun {
-    answer: crate::graph_query::GraphAnswer,
-    full: Value,
-    compact: Value,
-    reads: std::collections::BTreeMap<crate::graph_read::SemanticRead, usize>,
-}
-
-fn graph_run(
-    fixture: &PublishedFixture,
-    root: (&str, &str),
-    extra: Value,
-    lean: Option<bool>,
-) -> GraphRun {
-    let read = fixture.store.evidence_response().unwrap();
-    let root = fixture.declaration(root.0, root.1);
-    let mut arguments = json!({"schemaVersion":1,"symbolId":root.syntax_id,
-        "semanticProducerId":PRODUCER});
-    for (key, value) in extra.as_object().unwrap() {
-        arguments[key] = value.clone();
-    }
-    let direction = if arguments["direction"] == "callers" {
-        crate::graph_query::GraphDirection::Callers
-    } else {
-        crate::graph_query::GraphDirection::Callees
-    };
-    let query = crate::mcp::tools::call_graph_query(&arguments);
-    crate::graph_read::take_semantic_reads();
-    // The unscoped answer the MCP read projects (#1687), lean for callers by default.
-    let lean = lean.unwrap_or(direction == crate::graph_query::GraphDirection::Callers);
-    let mut answer = read
-        .graph_query_reading(&query, direction, Some(fixture.pin), &mut || Ok(()), lean)
-        .unwrap();
-    let reads = crate::graph_read::take_semantic_reads();
-    let result = answer.outcome.as_ref().unwrap();
-    let unmeasured = read
-        .mcp_graph_unmeasured(result, answer.basis, &mut || Ok(()))
-        .unwrap();
-    let keys = read
-        .mcp_stable_lookup_keys(
-            result.nodes.iter().map(|node| &node.declaration),
-            answer.basis,
-        )
-        .unwrap();
-    let mut page = |compact: bool| {
-        let page = call_graph(
-            &json!(1),
-            &mut answer,
-            &unmeasured,
-            None,
-            &keys,
-            &Default::default(),
-            compact,
-            std::path::Path::new("/workspace"),
-            false,
-            true,
-        )
-        .unwrap()
-        .unwrap();
-        super::size_tests::assert_catalog_valid("trellis_call_graph", &[&page]);
-        assert_agrees(&page);
-        page
-    };
-    let (full, compact) = (page(false), page(true));
-    GraphRun {
-        answer,
-        full,
-        compact,
-        reads,
-    }
-}
-
-/// #1701: a caller graph reads its documents lean: their coverage, each proven site's own
-/// call evidence and each returned node's declaration-fact proofs, never a document's whole
-/// semantic tuple. Its answer, its byte-fitted prefixes and both projections are exactly the
-/// whole-document reading's. The read counts are the regression guard: one coverage read per
-/// document, one call read per name-matched site and one declaration read per returned node.
-#[test]
-fn a_caller_graph_reads_documents_lean_with_identical_answers() {
-    use crate::graph_read::SemanticRead::*;
-    let fixture = PublishedFixture::new(
-        &[
-            (
-                "defs/target.rs",
-                "fn Target() {}\nfn Near() { Target(); }\n",
-            ),
-            (
-                "src/a.rs",
-                "fn A1() { Target(); Target(); }\nfn A2() { Target(); }\n",
-            ),
-            ("src/b.rs", "fn B() { A1(); A2(); Target(); }\n"),
-            ("src/c.rs", "fn C() { Target(); A1(); }\n"),
-            ("tests/t.rs", "#[test]\nfn t() { A2(); Target(); }\n"),
-        ],
-        &[
-            ("defs/target.rs", "defs/target.rs"),
-            ("src/a.rs", "defs/target.rs"),
-            ("tests/t.rs", "defs/target.rs"),
-        ],
-    );
-    for extra in [
-        json!({"direction":"callers"}),
-        json!({"direction":"callers","depth":1}),
-        json!({"direction":"callers","depth":3,"includeTests":true}),
-        json!({"direction":"callers","maxCalls":2}),
-    ] {
-        let whole = graph_run(
-            &fixture,
-            ("defs/target.rs", "Target"),
-            extra.clone(),
-            Some(false),
-        );
-        let lean = graph_run(&fixture, ("defs/target.rs", "Target"), extra.clone(), None);
-        let (whole_result, lean_result) = (
-            whole.answer.outcome.as_ref().unwrap(),
-            lean.answer.outcome.as_ref().unwrap(),
-        );
-        assert_eq!(lean_result, whole_result, "{extra}");
-        assert_eq!(lean.full, whole.full, "{extra}");
-        assert_eq!(lean.compact, whole.compact, "{extra}");
-        for edges in 0..whole_result.edges.len() {
-            assert_eq!(
-                lean.answer.prefix(edges).unwrap(),
-                whole.answer.prefix(edges).unwrap(),
-                "{extra} prefix {edges}"
-            );
-        }
-        let documents = lean.answer.facts.documents.len();
-        let nodes = lean_result.nodes.len();
-        assert_eq!(lean.reads.get(&Whole), None, "{extra}: {:?}", lean.reads);
-        assert_eq!(lean.reads.get(&Coverage), Some(&documents), "{extra}");
-        assert_eq!(lean.reads.get(&Declaration), Some(&nodes), "{extra}");
-        assert_eq!(
-            lean.reads.get(&Call),
-            whole.reads.get(&Call),
-            "the sites' own reads are unchanged: {extra}"
-        );
-        assert_eq!(whole.reads.get(&Whole), Some(&documents), "{extra}");
-    }
-}
-
-/// #1701: a caller graph's gap probe covers only the nodes it searched below the depth
-/// bound. A caller at the bound has no searched relation, so a gap spelling its name lies
-/// past the answer.
-#[test]
-fn a_caller_at_the_depth_bound_is_not_probed() {
-    let fixture = PublishedFixture::new(
-        &[
-            ("defs/target.rs", "fn Target() {}\n"),
-            ("src/a.rs", "fn A() { Target(); }\n"),
-            ("src/hidden.rs", "fn H() {\n    wrap!(A());\n}\n"),
-        ],
-        &[("src/a.rs", "defs/target.rs")],
-    );
-    for (depth, gaps) in [
-        (1, json!([])),
-        (2, json!([{"path":"src/hidden.rs","line":2}])),
-    ] {
-        let run = graph_run(
-            &fixture,
-            ("defs/target.rs", "Target"),
-            json!({"direction":"callers","depth":depth}),
-            None,
-        );
-        let completeness = &run.compact["data"]["completeness"];
-        assert_eq!(completeness["gaps"], gaps, "{depth}: {}", run.compact);
-        assert_eq!(
-            completeness["status"],
-            if depth == 1 { "complete" } else { "partial" },
-            "{depth}: {}",
-            run.compact
-        );
-    }
-}
-
-/// #1701: completeness names the unproven sites by node and reason, largest first (ties in
-/// node order) and at most five, with each node's stable lookup key.
-#[test]
-fn a_call_graph_names_its_unproven_sites_within_the_bound() {
-    let fixture = PublishedFixture::new(
-        &[
-            ("defs/target.rs", "fn Target() {}\n"),
-            (
-                "src/a.rs",
-                "fn A1() { Target(); }\nfn A2() { Target(); }\nfn A3() { Target(); }\nfn A4() { Target(); }\nfn A5() { Target(); }\nfn A6() { Target(); }\n",
-            ),
-            (
-                "src/u.rs",
-                "fn U() { A3(); A3(); A3(); A1(); A2(); A4(); A5(); A6(); A6(); Target(); }\n",
-            ),
-        ],
-        &[("src/a.rs", "defs/target.rs")],
-    );
-    let run = graph_run(
-        &fixture,
-        ("defs/target.rs", "Target"),
-        json!({"direction":"callers"}),
-        None,
-    );
-    for page in [&run.full, &run.compact] {
+        let page = outgoing_page(&fixture, "src/o.rs", "O");
         let completeness = &page["data"]["completeness"];
-        assert_eq!(completeness["unprovenSites"], 10, "{page}");
-        let unproven = completeness["unproven"].as_array().unwrap();
-        let named: Vec<_> = unproven
-            .iter()
-            .map(|group| {
-                (
-                    group["lookupKey"].as_str().unwrap(),
-                    group["sites"].as_u64().unwrap(),
-                )
-            })
-            .collect();
-        // Ties take node order: the root, then the first two one-site callers admitted.
-        let ties: Vec<_> = run
-            .answer
-            .outcome
-            .as_ref()
-            .unwrap()
-            .nodes
-            .iter()
-            .filter_map(|node| node.declaration.name.as_deref())
-            .filter(|name| ["A1", "A2", "A4", "A5"].contains(name))
-            .take(2)
-            .map(|name| (format!("src/a.rs::{name}"), 1))
-            .collect();
-        let mut expected = vec![
-            ("src/a.rs::A3".to_owned(), 3),
-            ("src/a.rs::A6".to_owned(), 2),
-            ("defs/target.rs::Target".to_owned(), 1),
-        ];
-        expected.extend(ties);
-        let named: Vec<_> = named
-            .into_iter()
-            .map(|(key, sites)| (key.to_owned(), sites))
-            .collect();
-        assert_eq!(named, expected, "{page}");
-        assert!(
-            unproven
-                .iter()
-                .all(|group| group["reason"] == unproven[0]["reason"])
-        );
-        assert_eq!(completeness["unexpanded"], json!([]), "{page}");
-        assert_eq!(completeness["unexpandedNodes"], 0, "{page}");
+        assert_eq!(completeness["status"], status, "{page}");
+        assert_eq!(page["partial"], stale, "{page}");
+        assert_eq!(completeness["unprovenSites"], u64::from(stale), "{page}");
+        assert_eq!(completeness["boundSites"], u64::from(!stale), "{page}");
+        assert_eq!(page["data"]["calls"].as_array().unwrap().len(), 1, "{page}");
     }
 }
 
@@ -1258,8 +683,16 @@ fn a_dangling_declaration_proof_fails_typed_in_both_readings() {
         );
         let caller = fixture.declaration("src/a.rs", "A").syntax_id.clone();
         let root = fixture.declaration("defs/target.rs", "Target");
-        let query = crate::mcp::tools::call_graph_query(&json!({"schemaVersion":1,
-            "symbolId":root.syntax_id,"semanticProducerId":PRODUCER,"direction":"callers"}));
+        let query = crate::graph_query::GraphQuery {
+            root_syntax_id: root.syntax_id.clone(),
+            semantic_producer_id: Some(PRODUCER.into()),
+            depth: 2,
+            max_nodes: 50,
+            max_calls: 50,
+            include_external: true,
+            include_tests: true,
+            app_paths: None,
+        };
         // Intact, both readings return the same proofs. The read ends before the corruption.
         {
             let read = fixture.store.evidence_response().unwrap();
@@ -1303,7 +736,7 @@ fn a_dangling_declaration_proof_fails_typed_in_both_readings() {
 }
 
 /// #1738: the issue's spurious gap samples. A format string, its captures, and string
-/// literals and comments in an opaque token tree cannot hold a call, so documents that spell the name only there leave incoming calls and caller graphs
+/// literals and comments in an opaque token tree cannot hold a call, so documents that spell the name only there leave incoming calls
 /// complete. A real call inside an opaque token tree still counts.
 #[test]
 fn names_in_literals_comments_and_format_strings_are_not_call_gaps() {
@@ -1344,21 +777,17 @@ fn names_in_literals_comments_and_format_strings_are_not_call_gaps() {
         sources.extend(hidden.map(|text| ("src/hidden.rs", text)));
         let fixture = PublishedFixture::new(&sources, &[("src/a.rs", "defs/target.rs")]);
         let partial = gaps != json!([]);
-        for page in [
-            incoming_page(&fixture, ("defs/target.rs", "Target"), 50, false),
-            graph_page(&fixture, ("defs/target.rs", "Target"), true),
-        ] {
-            let completeness = &page["data"]["completeness"];
-            assert_eq!(completeness["gaps"], gaps, "{page}");
-            assert_eq!(completeness["gapDocuments"], u64::from(partial), "{page}");
-            assert_eq!(completeness["boundSites"], 1, "{page}");
-            assert_eq!(
-                completeness["status"],
-                if partial { "partial" } else { "complete" },
-                "{page}"
-            );
-            assert_eq!(page["partial"], partial, "{page}");
-        }
+        let page = incoming_page(&fixture, ("defs/target.rs", "Target"), 50);
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["gaps"], gaps, "{page}");
+        assert_eq!(completeness["gapDocuments"], u64::from(partial), "{page}");
+        assert_eq!(completeness["boundSites"], 1, "{page}");
+        assert_eq!(
+            completeness["status"],
+            if partial { "partial" } else { "complete" },
+            "{page}"
+        );
+        assert_eq!(page["partial"], partial, "{page}");
     }
 }
 
@@ -1376,7 +805,7 @@ fn a_parenthesis_in_a_format_string_is_not_an_outgoing_gap() {
         ("O", json!([])),
         ("P", json!([{"path":"src/o.rs","line":9}])),
     ] {
-        let page = outgoing_page(&fixture, "src/o.rs", root, false);
+        let page = outgoing_page(&fixture, "src/o.rs", root);
         let completeness = &page["data"]["completeness"];
         assert_eq!(completeness["gaps"], gaps, "{root} {page}");
         assert_eq!(completeness["boundSites"], 1, "{root} {page}");
@@ -1402,7 +831,7 @@ fn a_hidden_call_beside_tricky_tokens_or_a_user_format_stays_a_gap() {
     // #1802: the scan stops, unsure, at the raw identifier before the escaped literal on line 6,
     // so that line holds any name, and it is the document's first place for both names.
     for (name, line) in [("first_target", 6), ("second_target", 6)] {
-        let page = incoming_page(&fixture, ("src/lib.rs", name), 50, false);
+        let page = incoming_page(&fixture, ("src/lib.rs", name), 50);
         let completeness = &page["data"]["completeness"];
         assert_eq!(completeness["status"], "partial", "{name} {page}");
         assert_eq!(completeness["gapDocuments"], 1, "{name} {page}");
@@ -1431,7 +860,7 @@ fn an_included_fragment_could_hold_a_call() {
             ],
             &[],
         );
-        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50);
         let completeness = &page["data"]["completeness"];
         assert_eq!(completeness["status"], "partial", "{path} {page}");
         assert_eq!(completeness["gapDocuments"], 1, "{path} {page}");
@@ -1473,7 +902,7 @@ fn literals_in_user_or_shadowed_macros_could_hold_a_call() {
         ),
     ] {
         let fixture = PublishedFixture::new(&files, &[]);
-        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50);
         let completeness = &page["data"]["completeness"];
         assert_ne!(completeness["status"], "complete", "{page}");
         assert_eq!(
@@ -1525,7 +954,7 @@ fn an_include_of_a_captured_document_could_hold_only_what_its_text_could() {
         ),
     ] {
         let fixture = PublishedFixture::new(&[("src/lib.rs", lib), ("src/inputs.rs", inputs)], &[]);
-        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50);
         let completeness = &page["data"]["completeness"];
         assert_eq!(completeness["gaps"], gaps, "{lib} {inputs} {page}");
         let documents = gaps.as_array().unwrap().len();
@@ -1557,7 +986,7 @@ fn an_include_in_a_body_is_always_an_outgoing_gap() {
         ),
     ] {
         let fixture = PublishedFixture::new(&[("src/lib.rs", lib), ("src/piece.rs", piece)], &[]);
-        let page = outgoing_page(&fixture, "src/lib.rs", "caller", false);
+        let page = outgoing_page(&fixture, "src/lib.rs", "caller");
         let completeness = &page["data"]["completeness"];
         let line = lib
             .lines()
@@ -1591,7 +1020,7 @@ fn a_renamed_list_name_keeps_its_literals() {
         ],
         &[],
     );
-    let page = outgoing_page(&fixture, "src/lib.rs", "caller", false);
+    let page = outgoing_page(&fixture, "src/lib.rs", "caller");
     assert_eq!(
         page["data"]["completeness"]["gaps"],
         json!([{"path":"src/lib.rs","line":5}]),
@@ -1599,7 +1028,7 @@ fn a_renamed_list_name_keeps_its_literals() {
     );
     // The forwarding definition's `include!($file)` has no literal to look up, so it is a
     // gap too.
-    let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+    let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50);
     assert_eq!(
         page["data"]["completeness"]["gaps"],
         json!([{"path":"src/lib.rs","line":5},{"path":"src/macros.rs","line":1}]),
@@ -1654,7 +1083,7 @@ fn include_reads_are_shared_and_bounded() {
             .map(|(path, text)| (path.as_str(), text.as_str()))
             .collect();
         let fixture = PublishedFixture::new(&files, &[]);
-        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50);
         let completeness = &page["data"]["completeness"];
         if shared {
             assert_eq!(completeness["gapDocuments"], 0, "{page}");
@@ -1699,13 +1128,13 @@ fn user_macros_could_hold_a_site_whatever_their_arguments() {
         ),
     ] {
         let fixture = PublishedFixture::new(&[("src/lib.rs", lib)], &[]);
-        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50);
         assert_eq!(
             page["data"]["completeness"]["status"] != "complete",
             incoming,
             "{lib} {page}"
         );
-        let page = outgoing_page(&fixture, "src/lib.rs", "caller", false);
+        let page = outgoing_page(&fixture, "src/lib.rs", "caller");
         let line = lib
             .lines()
             .position(|line| line.contains("caller"))
@@ -1750,7 +1179,7 @@ fn an_include_chain_past_the_depth_bound_is_a_gap() {
         .map(|(path, text)| (path.as_str(), text.as_str()))
         .collect();
     let fixture = PublishedFixture::new(&files, &[]);
-    let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+    let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50);
     // `a0.rs` to `a3.rs` reach `leaf.rs` within four edges; `lib.rs` needs five.
     assert_eq!(page["data"]["completeness"]["gapDocuments"], 5, "{page}");
 }
@@ -1778,9 +1207,9 @@ fn a_rebound_crate_name_proves_no_macro() {
         sources.extend(files);
         let fixture = PublishedFixture::new(&sources, &[]);
         let gaps = json!([{"path":"src/lib.rs","line":3}]);
-        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50);
         assert_eq!(page["data"]["completeness"]["gaps"], gaps, "{lib} {page}");
-        let page = outgoing_page(&fixture, "src/lib.rs", "caller", false);
+        let page = outgoing_page(&fixture, "src/lib.rs", "caller");
         assert_eq!(page["data"]["completeness"]["gaps"], gaps, "{lib} {page}");
     }
 }
@@ -1802,7 +1231,7 @@ fn an_included_file_inherits_its_includers_bindings() {
         ],
         &[],
     );
-    let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+    let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50);
     assert_eq!(
         page["data"]["completeness"]["gaps"],
         json!([{"path":"src/lib.rs","line":3}]),
@@ -1846,7 +1275,7 @@ fn include_summaries_merge_each_child_once_within_a_bound() {
             ],
             &[],
         );
-        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50);
         assert_eq!(page["data"]["completeness"]["gaps"], gaps, "{page}");
     }
 }
@@ -1873,12 +1302,12 @@ fn grouped_and_overlong_uses_prove_nothing_they_do_not_show() {
         );
         let fixture = PublishedFixture::new(&[("src/lib.rs", lib.as_str())], &[]);
         let gaps = json!([{"path":"src/lib.rs","line":3}]);
-        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50);
         assert_eq!(
             page["data"]["completeness"]["gaps"], gaps,
             "{header} {page}"
         );
-        let page = outgoing_page(&fixture, "src/lib.rs", "caller", false);
+        let page = outgoing_page(&fixture, "src/lib.rs", "caller");
         assert_eq!(
             page["data"]["completeness"]["gaps"], gaps,
             "{header} {page}"
@@ -1898,7 +1327,7 @@ fn grouped_and_overlong_uses_prove_nothing_they_do_not_show() {
         ],
         &[],
     );
-    let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+    let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50);
     assert_eq!(
         page["data"]["completeness"]["gaps"],
         json!([{"path":"src/lib.rs","line":3}]),
@@ -1979,7 +1408,7 @@ fn include_lookups_are_bounded_found_or_not() {
         ],
         &[],
     );
-    let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+    let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50);
     assert_eq!(
         page["data"]["completeness"]["gaps"],
         json!([{"path":"src/a.rs","line":1},{"path":"src/lib.rs","line":2}]),
@@ -1994,7 +1423,7 @@ type MacroCase<'a> = (String, Vec<(&'a str, &'a str)>, &'a str);
 /// #1788: the incoming-calls completeness of `target` in `src/lib.rs` over `files`.
 fn target_completeness(files: &[(&str, &str)]) -> Value {
     let fixture = PublishedFixture::new(files, &[]);
-    incoming_page(&fixture, ("src/lib.rs", "target"), 50, false)["data"]["completeness"].clone()
+    incoming_page(&fixture, ("src/lib.rs", "target"), 50)["data"]["completeness"].clone()
 }
 
 /// The 1-based line of the first line of `text` that contains `marker`.
@@ -2090,7 +1519,7 @@ fn literal_inert_and_qualified_macros_leave_unrelated_calls_complete() {
         if let Some(invocation) = invocation {
             // A literal-inert macro is still a user macro for calls inside a declaration.
             let fixture = PublishedFixture::new(&files, &[]);
-            let page = outgoing_page(&fixture, "src/lib.rs", "caller", false);
+            let page = outgoing_page(&fixture, "src/lib.rs", "caller");
             assert_eq!(page["partial"], true, "{lib} {page}");
             let line = line_of(&lib, invocation);
             let first = page["data"]["completeness"]["gaps"][0]["line"]
@@ -2411,7 +1840,7 @@ fn prime2s_four_fallback_holes_stay_partial() {
             );
             // Outgoing calls of the invoking declaration stay partial at the invocation.
             let fixture = PublishedFixture::new(&files, &[]);
-            let page = outgoing_page(&fixture, "src/lib.rs", "caller", false);
+            let page = outgoing_page(&fixture, "src/lib.rs", "caller");
             assert_eq!(
                 page["data"]["completeness"]["gaps"],
                 json!([{"path":"src/lib.rs","line":invocation}]),
@@ -2689,18 +2118,16 @@ fn producer_rows_settle_no_rust_call_gap() {
     let calls = |fixture: &ReferenceFixture, pin, root: &crate::native_records::Declaration| {
         let read = fixture.store.evidence_response().unwrap();
         let found = read
-            .mcp_incoming_excluding_bound_elsewhere(
+            .mcp_native_incoming(
                 &root.syntax_id,
-                0,
-                50,
                 Some(pin),
                 Some("rust-analyzer"),
-                false,
+                None,
                 &mut || Ok(()),
             )
             .unwrap()
             .unwrap();
-        found.unmeasured
+        found.relation.unmeasured
     };
     // Seal every Rust reference gap of every payload, as a published, stored or inherited
     // seal would.
@@ -2907,7 +2334,7 @@ fn include_capable_constructs_are_gaps() {
         ),
     ] {
         let fixture = PublishedFixture::new(&files, &[]);
-        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50);
         let completeness = &page["data"]["completeness"];
         // #1795: the plain `OUT_DIR` shape is an unverified include, `textual`; every control
         // is never `complete`.
@@ -2924,7 +2351,7 @@ fn include_capable_constructs_are_gaps() {
 }
 
 /// #1802: a rename of `include` counts wherever it is written, even in a complete document
-/// the answer does not search: here a caller graph whose `app` leaves the facade out.
+/// the answer does not search: here a scope that leaves the facade out.
 #[test]
 fn an_include_rename_outside_the_searched_documents_still_counts() {
     let fixture = PublishedFixture::new(
@@ -2939,7 +2366,7 @@ fn an_include_rename_outside_the_searched_documents_still_counts() {
         &[("src/a.rs", "defs/target.rs")],
     );
     let app = ["defs/target.rs", "src/a.rs"];
-    let page = graph_page_in(&fixture, ("defs/target.rs", "Target"), true, Some(&app));
+    let page = incoming_page_in(&fixture, ("defs/target.rs", "Target"), 50, Some(&app));
     let completeness = &page["data"]["completeness"];
     assert_eq!(
         completeness["gaps"],
@@ -2947,7 +2374,7 @@ fn an_include_rename_outside_the_searched_documents_still_counts() {
         "{page}"
     );
     assert_eq!(completeness["status"], "partial", "{page}");
-    // Without the rename, the same graph is complete.
+    // Without the rename, the same answer is complete.
     let fixture = PublishedFixture::new(
         &[
             ("defs/target.rs", "fn Target() {}\n"),
@@ -2956,7 +2383,7 @@ fn an_include_rename_outside_the_searched_documents_still_counts() {
         ],
         &[("src/a.rs", "defs/target.rs")],
     );
-    let page = graph_page_in(&fixture, ("defs/target.rs", "Target"), true, Some(&app));
+    let page = incoming_page_in(&fixture, ("defs/target.rs", "Target"), 50, Some(&app));
     assert_eq!(page["data"]["completeness"]["status"], "complete", "{page}");
 }
 
@@ -3099,11 +2526,11 @@ fn a_direct_leading_parent_include_is_followed_to_a_searched_document() {
             ],
             &[],
         );
-        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50);
         let completeness = &page["data"]["completeness"];
         assert_eq!(completeness["gaps"], gaps, "{tests} {inputs} {page}");
     }
-    // A caller graph whose `app` leaves the target out does not search it, so the include is
+    // A scope that leaves the included file out does not search it, so the include is
     // a gap there.
     let fixture = PublishedFixture::new(
         &[
@@ -3114,10 +2541,10 @@ fn a_direct_leading_parent_include_is_followed_to_a_searched_document() {
         ],
         &[("src/a.rs", "defs/target.rs")],
     );
-    let page = graph_page_in(
+    let page = incoming_page_in(
         &fixture,
         ("defs/target.rs", "Target"),
-        true,
+        50,
         Some(&["defs/target.rs", "src/a.rs", "src/sub/tests.rs"]),
     );
     assert_eq!(
@@ -3125,10 +2552,10 @@ fn a_direct_leading_parent_include_is_followed_to_a_searched_document() {
         json!([{"path":"src/sub/tests.rs","line":1}]),
         "{page}"
     );
-    let page = graph_page_in(
+    let page = incoming_page_in(
         &fixture,
         ("defs/target.rs", "Target"),
-        true,
+        50,
         Some(&[
             "defs/target.rs",
             "src/a.rs",
@@ -3173,7 +2600,7 @@ fn a_metavariable_forwarder_is_a_gap_in_its_own_document() {
             ],
             &[],
         );
-        let page = incoming_page(&fixture, ("src/lib.rs", "open_store"), 50, false);
+        let page = incoming_page(&fixture, ("src/lib.rs", "open_store"), 50);
         let completeness = &page["data"]["completeness"];
         assert_eq!(completeness["status"], "partial", "{macros} {page}");
         assert!(
@@ -3205,7 +2632,7 @@ fn a_parse_recovered_document_is_scanned_for_include_signals() {
             ],
             &[],
         );
-        let page = incoming_page(&fixture, ("src/lib.rs", "open_store"), 50, false);
+        let page = incoming_page(&fixture, ("src/lib.rs", "open_store"), 50);
         let completeness = &page["data"]["completeness"];
         let places = gap_places(completeness);
         assert_eq!(
@@ -3332,49 +2759,19 @@ fn an_include_path_keeps_its_whitespace_characters() {
     }
 }
 
-/// #1795: the standalone incoming page of `open_store` in `src/lib.rs`, from `offset`, with
-/// `limit` callers, its envelope valid against the catalog.
+/// #1795: the page of `limit` callers of `open_store` in `src/lib.rs` from `offset`, with its
+/// summary as emitted.
 fn textual_page_at(fixture: &PublishedFixture, offset: usize, limit: usize) -> Value {
     let read = fixture.store.evidence_response().unwrap();
     let root = fixture.declaration("src/lib.rs", "open_store");
-    let found = read
-        .mcp_incoming_excluding_bound_elsewhere(
-            &root.syntax_id,
-            offset,
-            limit,
-            Some(fixture.pin),
-            Some(PRODUCER),
-            false,
-            &mut || Ok(()),
-        )
-        .unwrap()
-        .unwrap();
-    let semantic = read
-        .mcp_call_semantics(
-            Some(PRODUCER),
-            &root.document,
-            found.calls.iter().map(|call| &call.call),
-        )
-        .unwrap();
-    let page = super::incoming_page(
-        &json!(1),
-        found,
-        &semantic,
-        &Default::default(),
-        false,
-        Paging::Standalone {
-            offset,
-            caller_keys: None,
-            arguments: None,
-            stream: None,
-        },
-        std::path::Path::new("/workspace"),
-        false,
-        true,
-    )
-    .unwrap()
-    .unwrap();
-    super::size_tests::assert_catalog_valid("trellis_incoming_calls", &[&page]);
+    let (page, _) = section_page(
+        &read,
+        root,
+        fixture.pin,
+        Some(PRODUCER),
+        None,
+        (offset, limit),
+    );
     page
 }
 
@@ -3420,8 +2817,7 @@ fn coverage_message(page: &Value) -> Option<String> {
 }
 
 /// #1795 P1: a user macro's literal that does not spell the name is `macroText`: the answer
-/// is `textual`, names no place, and says what no text search can see. The marker carries the
-/// status.
+/// is `textual`, names no place, and says what no text search can see.
 #[test]
 fn a_floor_document_leaves_the_answer_textual() {
     let fixture = textual_fixture(&[(
@@ -3455,11 +2851,6 @@ fn a_floor_document_leaves_the_answer_textual() {
         Some("Unmeasured source in 1 document; none spells the name in code.")
     );
     assert_eq!(page["partial"], true, "{page}");
-    assert_eq!(
-        page["data"]["callers"][0]["list"],
-        json!({"scope":"nativeCalls","status":"textual","gapDocuments":1}),
-        "{page}"
-    );
 }
 
 /// #1795 P2: a document whose user-macro literals spell the name is named once, at its first
@@ -3546,7 +2937,7 @@ fn a_followed_parent_include_accounts_for_its_text() {
 
 /// #1795 P6 and N6: a pinned last page of a `textual` relation is `textual` and says its counts
 /// cover the relation; the page before it is `partial`, cut, and its warning says the page
-/// does not cover the relation. A producer page is never `textual`.
+/// does not cover the relation.
 #[test]
 fn pages_are_textual_only_when_they_cover_the_relation() {
     let fixture = textual_fixture(&[
@@ -3577,45 +2968,6 @@ fn pages_are_textual_only_when_they_cover_the_relation() {
             .contains("counts cover the whole relation at the pinned basis; previous pages"),
         "{last}"
     );
-    let read = fixture.store.evidence_response().unwrap();
-    let root = fixture.declaration("src/lib.rs", "open_store");
-    let found = read
-        .mcp_incoming_producer_page(&root.syntax_id, Some(fixture.pin))
-        .unwrap()
-        .unwrap();
-    let semantic = read
-        .mcp_call_semantics(Some(PRODUCER), &root.document, std::iter::empty())
-        .unwrap();
-    let page = super::incoming_page(
-        &json!(1),
-        found,
-        &semantic,
-        &Default::default(),
-        false,
-        Paging::Standalone {
-            offset: 0,
-            caller_keys: None,
-            arguments: None,
-            stream: Some(Stream {
-                native: false,
-                references: &crate::store::mcp_read::McpReferenceRelation {
-                    groups: Vec::new(),
-                    totals: Vec::new(),
-                    call_totals: Vec::new(),
-                    candidate_calls: Default::default(),
-                    offset: 0,
-                    unmeasured: Default::default(),
-                },
-                emitted: 0,
-            }),
-        },
-        std::path::Path::new("/workspace"),
-        false,
-        true,
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(page["data"]["completeness"]["status"], "partial", "{page}");
 }
 
 /// #1795 P8: a direct, plain `OUT_DIR` include is an unverified include: the answer is
@@ -3968,21 +3320,10 @@ fn the_textual_summary_is_bounded() {
             unmeasured: &unmeasured,
             more,
             offset,
-            graph: None,
-            producer_only: false,
             producer_calls: max,
             pinned,
-            omitted_unproven: max,
         };
         let value = sites.value();
-        // P4: callers left out by #1638 whose binding is not fresh are named, with the opt-in.
-        assert!(
-            value["note"]
-                .as_str()
-                .unwrap()
-                .contains("pointing elsewhere are unproven; includeElsewhere:true lists them"),
-            "{value}"
-        );
         assert!(value["gapCandidates"].to_string().len() <= 2048, "{value}");
         assert!(value["gaps"].to_string().len() <= 1024, "{value}");
         assert!(value["note"].to_string().len() <= 640, "{}", value["note"]);
@@ -4004,7 +3345,7 @@ fn the_textual_summary_is_bounded() {
 fn the_producer_call_clause_gives_way_only_at_impossible_counts() {
     use crate::store::unmeasured::Textual;
     use completeness::More;
-    let summary = |n: u64, more: More, producer_only: bool, producer_calls: u64| {
+    let summary = |n: u64, more: More, producer_calls: u64| {
         let mut textual = Textual {
             searched: n,
             unverified_includes: n,
@@ -4018,8 +3359,7 @@ fn the_producer_call_clause_gives_way_only_at_impossible_counts() {
         completeness::Sites {
             relation: completeness::Relation::Callers,
             bound: n,
-            // A producer-only page reads no native site.
-            unproven: if producer_only { 0 } else { n },
+            unproven: n,
             unmeasured: &crate::store::unmeasured::Unmeasured {
                 documents: n,
                 samples: Vec::new(),
@@ -4027,103 +3367,41 @@ fn the_producer_call_clause_gives_way_only_at_impossible_counts() {
             },
             more,
             offset: if last { 0 } else { n as usize },
-            graph: None,
-            producer_only,
             producer_calls,
             pinned: last,
-            omitted_unproven: if producer_only { 0 } else { n },
         }
         .value()
     };
     let mut dropped = 0;
     for n in [9_999_999, (1_u64 << 53) - 1] {
         let clause = format!("; {n} producer calls also listed, not counted.");
-        for more in [
-            More::None,
-            More::Limit(n as usize),
-            More::Offset(n as usize),
-        ] {
-            for producer_only in [false, true] {
-                let mut with = summary(n, more, producer_only, n);
-                let mut without = summary(n, more, producer_only, 0);
-                let note = with["note"].as_str().unwrap().to_owned();
-                let base = without["note"].as_str().unwrap().to_owned();
-                assert!(with["note"].to_string().len() <= 640, "{note}");
-                if note == base {
-                    assert!(n > 9_999_999, "the clause is missing: {note}");
-                    dropped += 1;
-                } else {
-                    assert_eq!(note, format!("{}{clause}", base.strip_suffix('.').unwrap()));
-                }
-                with["note"].take();
-                without["note"].take();
-                assert_eq!(with, without);
+        for more in [More::None, More::Offset(n as usize)] {
+            let mut with = summary(n, more, n);
+            let mut without = summary(n, more, 0);
+            let note = with["note"].as_str().unwrap().to_owned();
+            let base = without["note"].as_str().unwrap().to_owned();
+            assert!(with["note"].to_string().len() <= 640, "{note}");
+            if note == base {
+                assert!(n > 9_999_999, "the clause is missing: {note}");
+                dropped += 1;
+            } else {
+                assert_eq!(note, format!("{}{clause}", base.strip_suffix('.').unwrap()));
             }
+            with["note"].take();
+            without["note"].take();
+            assert_eq!(with, without);
         }
     }
     assert!(dropped > 0, "the bound was never reached");
 }
 
-/// #1795 N9: a caller graph over a floor document stays `partial`, as does a callee graph:
-/// graphs have no `textual`.
+/// #1795 N9: only incoming calls are `textual`: outgoing calls keep `complete` and `partial`.
 #[test]
-fn call_graphs_are_never_textual() {
+fn outgoing_calls_are_never_textual() {
     let fixture = textual_fixture(&[(
         "src/a.rs",
         "pub fn a() {\n    let _ = relay!(\"read failed\");\n}\n",
     )]);
-    for callers in [true, false] {
-        let root = if callers {
-            ("src/lib.rs", "open_store")
-        } else {
-            ("src/lib.rs", "caller")
-        };
-        let page = graph_page(&fixture, root, callers);
-        assert_ne!(page["data"]["completeness"]["status"], "textual", "{page}");
-    }
-}
-
-/// #1795 N7a: the incoming header's new fields cost at most 5,120 bytes over the same answer
-/// without them: the summary within 4,608, two warning objects within 256 each.
-#[test]
-fn the_incoming_header_exception_is_bounded() {
-    let fixture = textual_fixture(&[(
-        "src/a.rs",
-        "pub fn a() {\n    let _ = relay!(\"open_store\");\n}\n",
-    )]);
-    let page = textual_page_at(&fixture, 0, 50);
-    let mut stripped = page.clone();
-    let completeness = stripped["data"]["completeness"].as_object_mut().unwrap();
-    for key in ["causes", "gapCandidates", "unverifiedIncludes"] {
-        completeness.remove(key);
-    }
-    completeness.insert("gaps".into(), json!([]));
-    stripped["warnings"] = json!([]);
-    let grown = page.to_string().len() - stripped.to_string().len();
-    assert!(grown <= 5120, "{grown}");
-    assert!(
-        page["data"]["completeness"].to_string().len() <= 4608,
-        "{page}"
-    );
-}
-
-/// #1795 N9: only incoming calls carry `textual`: outgoing calls, call graphs and every
-/// references schema keep `complete` and `partial`.
-#[test]
-fn only_incoming_calls_advertise_textual() {
-    for entry in crate::mcp::catalog::authored() {
-        let name = entry["name"].as_str().unwrap();
-        let text = entry["outputSchema"].to_string();
-        assert_eq!(
-            text.contains("\"textual\""),
-            name == "trellis_incoming_calls",
-            "{name}"
-        );
-    }
-    let fixture = textual_fixture(&[(
-        "src/a.rs",
-        "pub fn a() {\n    let _ = relay!(\"read failed\");\n}\n",
-    )]);
-    let page = outgoing_page(&fixture, "src/lib.rs", "caller", false);
+    let page = outgoing_page(&fixture, "src/lib.rs", "caller");
     assert_ne!(page["data"]["completeness"]["status"], "textual", "{page}");
 }

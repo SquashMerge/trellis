@@ -2108,17 +2108,8 @@ impl EvidenceResponse {
     /// Bindings for measured calls of the admitted head, each under its document language's
     /// producer (#483). `language` is the selected declaration's, which names the producer
     /// and, without calls, the note.
-    pub(crate) fn mcp_call_semantics<'c>(
-        &self,
-        explicit: Option<&str>,
-        owner_document: &crate::native_records::DocumentKey,
-        calls: impl IntoIterator<Item = &'c crate::native_records::Call>,
-    ) -> Result<McpSemantic> {
-        self.mcp_call_semantics_of(explicit, owner_document, calls, None)
-    }
-
-    /// [`Self::mcp_call_semantics`] with the calls' bindings when the caller already read them
-    /// from this snapshot with the same producer, in call order (#1822).
+    /// `bound` is the calls' bindings, in call order, when the caller already read them from this
+    /// snapshot with the same producer (#1822).
     pub(super) fn mcp_call_semantics_of<'c>(
         &self,
         explicit: Option<&str>,

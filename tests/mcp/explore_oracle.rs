@@ -3,13 +3,12 @@
 //! for its callers, impact, rules and endpoints questions.
 use crate::explore_catalog::{Checkout, expanded_rows, rows, section, success};
 use serde_json::{Value, json};
-use trellis::mcp::catalog::ToolSet;
 
 /// Each caller's `(path, line, bindingMatch)`, the callers and impact checks' facts.
 async fn caller_check(target: &str, expected: &[(&str, u64)]) {
     let checkout = Checkout::new().await;
     let answer = checkout
-        .session(ToolSet::Default)
+        .session()
         .explore(json!({"schemaVersion":1,"target":target,"aspects":["callers"],"limit":50}));
     success(&answer);
     let mut found: Vec<_> = expanded_rows(section(&answer, "callers"))
@@ -57,7 +56,7 @@ async fn explore_oracle_impact() {
 async fn explore_oracle_rules() {
     let checkout = Checkout::new().await;
     let answer = checkout
-        .session(ToolSet::Default)
+        .session()
         .explore(json!({"schemaVersion":1,"target":"src/lib.rs","aspects":["rules"]}));
     success(&answer);
     let rules = section(&answer, "rules");
@@ -85,7 +84,7 @@ async fn explore_oracle_rules() {
 async fn explore_oracle_endpoints() {
     let checkout = Checkout::new().await;
     let answer = checkout
-        .session(ToolSet::Default)
+        .session()
         .explore(json!({"schemaVersion":1,"target":"src/main.rs","aspects":["endpoints"]}));
     success(&answer);
     let endpoints = rows(section(&answer, "endpoints"), "endpoint");

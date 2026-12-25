@@ -1,5 +1,5 @@
 //! #1273: `[[centralize]]` through a published index and its architecture core, as
-//! `trellis rules check`, `trellis_rules_explain` and `trellis_endpoints` answer them.
+//! `trellis rules check`, Explore and Explore's `endpoints` answer them.
 #![cfg(feature = "test-support")]
 use serde_json::{Value, json};
 use std::{
@@ -160,7 +160,7 @@ owner = "file"
     let explained_rows = explained["instances"].as_array().unwrap();
     assert_eq!(explained_rows.len(), 1, "{explained}");
     assert_eq!(explained_rows[0]["evidence"][0]["request"]["method"], "GET");
-    // `trellis_endpoints` reads the extraction the resource rule opened, without its test
+    // Explore's `endpoints` reads the extraction the resource rule opened, without its test
     // calls (#788 outputs are unchanged by them).
     let endpoints = read(&store, "endpoints", json!({"expectedBasis":pin}));
     assert_eq!(endpoints["extracted"], true, "{endpoints}");
@@ -216,7 +216,7 @@ owner = "file"
     ])
 }
 
-/// Whether `trellis_endpoints` lists both `cli` calls against the route.
+/// Whether Explore's `endpoints` lists both `cli` calls against the route.
 fn lists_cli_calls(store: &Store, pin: IndexPin) {
     let endpoints = read(store, "endpoints", json!({"expectedBasis":pin}));
     assert_eq!(endpoints["extracted"], true, "{endpoints}");
@@ -230,7 +230,7 @@ fn lists_cli_calls(store: &Store, pin: IndexPin) {
 }
 
 /// #1274 acceptances 1 and 3 through a published index: Rust `reqwest` calls of a crate whose
-/// own manifest binds `reqwest` are client sites. `trellis_endpoints` lists them against the
+/// own manifest binds `reqwest` are client sites. Explore's `endpoints` lists them against the
 /// route, and two files calling it deviate under `owner = "file"`.
 #[test]
 fn rust_client_calls_are_endpoint_sites_through_the_core() {
@@ -259,7 +259,7 @@ fn rust_client_calls_are_endpoint_sites_through_the_core() {
 }
 
 /// #1274 acceptance 4 (owner ruling 2026-12-03, rules only): a crate whose manifest doesn't
-/// bind `reqwest` gives no rule site, not even an unknown row, and `trellis_endpoints` still
+/// bind `reqwest` gives no rule site, not even an unknown row, and Explore's `endpoints` still
 /// lists its calls.
 #[test]
 fn unproved_rust_client_calls_list_but_are_no_rule_sites() {

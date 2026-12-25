@@ -931,9 +931,9 @@ fn the_diff_keys_resources_by_endpoint_and_guards_every_owner() {
         row["destination"],
         json!({"kind":"endpoint","method":"GET","pathTemplate":"/api/items/{id}"})
     );
-    // Its hint is an explain call explain accepts.
+    // Its hint is a call Explore accepts.
     assert_eq!(
-        crate::mcp::tools::validate("trellis_rules_explain", Some(&row["nextCall"]["arguments"])),
+        crate::mcp::tools::validate("trellis_explore", Some(&row["nextCall"]["arguments"])),
         Ok(())
     );
     // b.js's call became unresolved: a.js's deviation may not look fixed.
@@ -1066,11 +1066,9 @@ fn explain_selects_an_endpoint_destination_and_refuses_a_malformed_one() {
     ));
 }
 
-/// The wire shapes of real check instances and diff rows, against the catalog's own schemas.
+/// A sampled resource instance's hint explains it by its endpoint, in a call Explore accepts.
 #[test]
-fn resource_rows_satisfy_the_catalog_schemas() {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
+fn a_sampled_resource_row_is_explained_by_its_endpoint() {
     let twice = "export function load(id) { fetch(\"/api/items/\" + id); return fetch(`/api/items/${id}`); }\n";
     let shot = snapshot(&[
         ("srv/app.js", SERVER),
@@ -1096,68 +1094,11 @@ fn resource_rows_satisfy_the_catalog_schemas() {
         .find(|row| row["target"]["path"] == "web/a.js" && row["owners"] == 2)
         .unwrap();
     assert_eq!(hinted["omittedEvidence"], 1);
+    let call = &hinted["nextCall"]["arguments"];
+    assert_eq!(call["instance"]["destination"]["kind"], "endpoint");
     assert_eq!(
-        hinted["nextCall"]["arguments"]["destination"]["kind"],
-        "endpoint"
-    );
-    let base = check(
-        &centralize("file", "any"),
-        &snapshot(&[("srv/app.js", SERVER)]),
-    );
-    let diff = diff_of(&base, &data);
-    let changes: Vec<Value> = diff["new"].as_array().unwrap().clone();
-    assert_eq!(changes.len(), 2, "{diff}");
-    let script = r#"
-const {createRequire} = require('node:module');
-const {readFileSync} = require('node:fs');
-const local = createRequire(process.cwd() + '/tests/mcp/package.json');
-const Ajv = local('ajv/dist/2020.js').default;
-const ajv = new Ajv({strict:false});
-const catalog = JSON.parse(readFileSync('tests/fixtures/mcp/catalog.json','utf8'));
-const [instances, changes, explainInput] = JSON.parse(readFileSync(0,'utf8'));
-const tool = name => catalog.find(tool => tool.name === name);
-for (const name of ['trellis_rules_check','trellis_rules_explain']) {
-  const defs = tool(name).outputSchema.$defs;
-  const validate = ajv.compile({$defs:defs,$ref:'#/$defs/RuleInstance'});
-  for (const instance of instances) {
-    // Only a check instance carries its explain hint.
-    const row = name === 'trellis_rules_check' ? instance : {...instance, nextCall:undefined};
-    if (name !== 'trellis_rules_check') delete row.nextCall;
-    if (!validate(row)) throw Error(name + ': ' + JSON.stringify(validate.errors) + JSON.stringify(row));
-  }
-  const destination = ajv.compile({$defs:defs,$ref:'#/$defs/Destination'});
-  if (destination({...instances[0].destination, extra:1})) throw Error(name + ' accepted an open endpoint');
-}
-// #1645: Change is used once, so it is written in place as the Changes item.
-const defs = tool('trellis_rules_diff').outputSchema.$defs;
-const validate = ajv.compile({...defs.Changes.items, $defs:defs});
-for (const change of changes) {
-  if (!validate(change)) throw Error('diff: ' + JSON.stringify(validate.errors) + JSON.stringify(change));
-}
-const input = ajv.compile(tool('trellis_rules_explain').inputSchema);
-if (!input(explainInput)) throw Error('explain input: ' + JSON.stringify(input.errors));
-"#;
-    let explain_input = json!({"schemaVersion":1,"rule":"one-owner",
-        "target":instances[0]["target"],"destination":instances[0]["destination"]});
-    let mut child = Command::new("node")
-        .args(["-e", script])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("Node is required by tools/verify");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&serde_json::to_vec(&json!([instances, changes, explain_input])).unwrap())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        crate::mcp::tools::validate("trellis_explore", Some(call)),
+        Ok(())
     );
 }
 

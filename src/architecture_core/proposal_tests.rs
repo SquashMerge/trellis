@@ -81,7 +81,7 @@ fn parsed() -> crate::architecture_core::ArchitectureArguments {
     EvidenceResponse::architecture_arguments("check", &json!({})).unwrap()
 }
 
-/// The diff of `checkout`'s head and `patch`, as `trellis_rules_diff` answers it.
+/// The diff of `checkout`'s head and `patch`, as `trellis rules diff --patch` answers it.
 fn proposal_diff(checkout: &Checkout, patch: &str) -> Result<Value> {
     let config = checkout.config();
     let patch = parse_patch(patch, CLI_PATCH_BYTES)?;

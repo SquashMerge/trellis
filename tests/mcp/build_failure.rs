@@ -7,7 +7,6 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use trellis::mcp::catalog::ToolSet;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_build_is_retryable_in_explore_and_show_while_it_may_pass() {
@@ -27,7 +26,7 @@ async fn a_failed_build_is_retryable_in_explore_and_show_while_it_may_pass() {
     let scheduler = checkout.runtime().await.browser_scheduler().unwrap();
     scheduler.architecture_hint();
     tokio::task::block_in_place(|| scheduler.await_architecture_idle_for_tests());
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let mut ask = || {
         [
             (

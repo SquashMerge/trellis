@@ -8,7 +8,7 @@ use notify::{
 };
 use serde_json::{Value, json};
 use std::{fs, path::Path};
-use trellis::{mcp::catalog::ToolSet, testing::wait_until};
+use trellis::testing::wait_until;
 
 /// What changes, how, and the event that reports it: its kind and its paths.
 type Change<'a> = (&'a str, &'a dyn Fn(), EventKind, &'a [&'a Path]);
@@ -36,7 +36,7 @@ async fn explore_answers_after_each_rules_file_change_without_timed_work() {
     let scheduler = checkout.runtime().await.browser_scheduler().unwrap();
     assert!(scheduler.delay_timed_work_for_tests());
     let root = checkout.identity.root.clone();
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     // `references` needs the core of exactly the current rules files, or of none.
     // A slow build can outlast one call, and the call asks for none: the test asks again.
     let mut explore = || {

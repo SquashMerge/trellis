@@ -312,14 +312,11 @@ fn native_meta(data: &Value, incoming: bool) -> Value {
     };
     // #1674: the section's completeness summary sits with its direction's metadata.
     direction["completeness"] = data["completeness"].clone();
-    let optional: &[&str] = if incoming {
-        &["boundElsewhereOmitted", "pointsElsewhereOmitted"]
-    } else {
-        &["externalOmitted"]
-    };
-    for optional in optional {
-        if let Some(value) = data.get(*optional) {
-            direction[*optional] = value.clone();
+    if incoming {
+        for optional in ["boundElsewhereOmitted", "pointsElsewhereOmitted"] {
+            if let Some(value) = data.get(optional) {
+                direction[optional] = value.clone();
+            }
         }
     }
     json!({"kind":"calls","root":{"document":null,"symbolId":data["symbolId"],
@@ -556,17 +553,12 @@ impl Section {
                     tiers,
                     projection::native::RetainedRows {
                         range: window.clone(),
-                        compact: false,
-                        local_closure: true,
                         producer_calls: references.call_totals.iter().sum::<usize>() as u64,
-                        paging: None,
                         section: Some(self.place(&range)),
                     },
                     projection::native::IncomingOmitted {
                         bound_elsewhere: facts.bound_elsewhere_omitted(window.start, self.limit),
                         points_elsewhere: facts.points_elsewhere_omitted(window.start, self.limit),
-                        // #1783: every left-out caller is proven to call something else.
-                        points_elsewhere_unproven: 0,
                     },
                 )
                 .map_err(anyhow::Error::msg)?;
@@ -625,10 +617,7 @@ impl Section {
                     tiers,
                     projection::native::RetainedRows {
                         range: window,
-                        compact: false,
-                        local_closure: true,
                         producer_calls: references.call_totals.iter().sum::<usize>() as u64,
-                        paging: None,
                         section: Some(self.place(&range)),
                     },
                     &shown,
@@ -838,7 +827,6 @@ fn check_page(
         architecture::retained_check(payload, &retained)
     };
     architecture::next_call_context(&mut projected, arguments);
-    super::next_calls(&mut projected);
     meta["rules"]["semanticBases"] = projected["semanticBases"].clone();
     let semantic = architecture::retained_semantic_evidence(&retained)
         || rows.iter().any(|row| {

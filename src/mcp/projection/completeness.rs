@@ -25,19 +25,8 @@ pub enum Relation {
 pub enum More {
     /// The whole relation is here.
     None,
-    /// A `limit` below the maximum cut it: raise the limit, or continue from this offset.
-    Limit(usize),
-    /// The response byte cap cut a graph.
-    Bytes,
-    /// A page cut it (a section's cursor, a call list at the maximum `limit` or cut by the
-    /// response bytes): continue from this offset (#1700).
+    /// A page cut it: continue from this offset (#1700).
     Offset(usize),
-    /// The graph's own bounds (depth, nodes, calls, filters) cut it.
-    Bounds,
-    /// #1701: the call deadline cut the graph's expansion; `unexpanded` names what it left.
-    Deadline,
-    /// #1855: a caller graph stopped at a closure that no named function holds.
-    Closure,
     /// #1855: this many calls are in closures that no named function links to the declaration
     /// they are written in.
     LeftOut(u64),
@@ -46,14 +35,9 @@ pub enum More {
 }
 
 impl More {
-    /// How a call list holds less than its relation: `next` is the offset that continues it,
-    /// and `raise_limit` whether a larger `limit` would also hold more (#1700).
-    pub fn of(next: Option<usize>, raise_limit: bool) -> Self {
-        match next {
-            None => Self::None,
-            Some(offset) if raise_limit => Self::Limit(offset),
-            Some(offset) => Self::Offset(offset),
-        }
+    /// How a call list holds less than its relation: `next` is the offset that continues it.
+    pub fn of(next: Option<usize>) -> Self {
+        next.map_or(Self::None, Self::Offset)
     }
 }
 
@@ -108,55 +92,14 @@ pub struct Sites<'a> {
     pub unproven: u64,
     pub unmeasured: &'a Unmeasured,
     pub more: More,
-    /// #1700: where the counted sites start: a standalone page's offset, whose earlier sites
+    /// #1700: where the counted sites start: a page's offset, whose earlier sites
     /// are on earlier pages, so it is not the whole relation; 0 for a whole relation.
     pub offset: usize,
-    /// #1701: a call graph's named unproven sites and unexpanded nodes; `None` elsewhere.
-    pub graph: Option<GraphDetail>,
-    /// #1690: a `segment:"producer"` page, which lists no native call: its counts never
-    /// prove the native relation.
-    pub producer_only: bool,
     /// #1690: producer calls the call list also holds. No count here includes them, so the
     /// note names them: an answer without native sites may still have callers.
     pub producer_calls: u64,
     /// #1795: a pinned last page past offset 0, whose counts cover the whole relation (#1700).
     pub pinned: bool,
-    /// #1795: name matches #1638 left out as pointing elsewhere whose binding is not fresh.
-    pub omitted_unproven: u64,
-}
-
-/// How many unproven groups and unexpanded nodes a call graph's completeness names.
-pub const NAMED: usize = 5;
-
-/// One node of a call graph, as its completeness names it: its syntax ID and, when it has
-/// one, its stable lookup key for a follow-up call.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NamedNode {
-    pub syntax_id: String,
-    pub lookup_key: Option<String>,
-}
-
-/// The unproven sites of one node of a call graph that share one boundary reason: the
-/// sites of its relation (its callers, or its own calls) whose binding does not prove it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UnprovenGroup {
-    pub node: NamedNode,
-    pub reason: crate::graph_query::BoundaryReason,
-    pub sites: u64,
-}
-
-/// What a call graph's completeness names (#1701), each list largest first and at most
-/// [`NAMED`] long.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct GraphDetail {
-    pub unproven: Vec<UnprovenGroup>,
-    /// The nodes whose relation a deadline left unsearched, and how many there are in all.
-    pub unexpanded: Vec<NamedNode>,
-    pub unexpanded_nodes: u64,
-}
-
-fn named(node: &NamedNode) -> Value {
-    json!({"syntaxId":node.syntax_id,"lookupKey":node.lookup_key})
 }
 
 /// The incoming note's encoded bound (#1795).
@@ -181,7 +124,6 @@ const CALLEE_LIMITS: [&str; 4] = [
 impl Sites<'_> {
     pub fn complete(&self) -> bool {
         self.more == More::None
-            && !self.producer_only
             && self.offset == 0
             && self.unproven == 0
             && self.unmeasured.documents == 0
@@ -192,7 +134,6 @@ impl Sites<'_> {
     pub fn textual(&self) -> bool {
         !self.complete()
             && self.more == More::None
-            && !self.producer_only
             && self.offset == 0
             && self.unmeasured.textual.as_ref().is_some_and(Textual::clear)
     }
@@ -201,7 +142,7 @@ impl Sites<'_> {
     /// producer page, or an answer with no name to search) counts its gap documents as
     /// `include`, the conservative cause.
     fn incoming_textual(&self) -> Option<std::borrow::Cow<'_, Textual>> {
-        if self.relation != Relation::Callers || self.graph.is_some() {
+        if self.relation != Relation::Callers {
             return None;
         }
         if let Some(textual) = &self.unmeasured.textual {
@@ -264,9 +205,6 @@ impl Sites<'_> {
                 ),
             });
         } else {
-            if self.producer_only {
-                clauses.push("native calls are not listed with segment \"producer\"".into());
-            }
             if self.unproven > 0 {
                 clauses.push(format!(
                     "{} unproven {}",
@@ -305,42 +243,18 @@ impl Sites<'_> {
             }
             match self.more {
                 More::None => {}
-                More::Limit(offset) => clauses.push(format!(
-                    "more sites past the limit: raise `limit` or page with offset {offset}"
-                )),
-                More::Bytes => clauses.push(
-                    "more sites than fit in one response: ask with `compact:true` or a smaller `limit`"
-                        .into(),
-                ),
                 More::Offset(offset) => {
                     clauses.push(format!("more sites: page with offset {offset}"))
                 }
-                More::Bounds => clauses.push(
-                    "the graph's depth, node, call or filter bounds cut it (see frontier)".into(),
-                ),
-                More::Closure => clauses.push(
-                    "the walk stopped at a closure that no named function contains (see frontier)"
-                        .into(),
-                ),
                 More::LeftOut(calls) => clauses.push(format!(
-                    "{calls} {} in closures that no named function links to their declaration {} left out{}",
+                    "{calls} {} in closures that no named function links to their declaration {} left out",
                     if calls == 1 { "call" } else { "calls" },
-                    if calls == 1 { "is" } else { "are" },
-                    if self.graph.is_some() { " (see frontier)" } else { "" }
+                    if calls == 1 { "is" } else { "are" }
                 )),
                 More::Unnamed => clauses.push(
                     "a closure has no name to call: ask for the callers of the function that contains it"
                         .into(),
                 ),
-                More::Deadline => clauses.push(format!(
-                    "the call deadline cut the expansion: {} {} not searched (see unexpanded); ask with a smaller depth, maxNodes or root",
-                    self.graph.as_ref().map_or(0, |graph| graph.unexpanded_nodes),
-                    if self.graph.as_ref().map_or(0, |graph| graph.unexpanded_nodes) == 1 {
-                        "node's relation was"
-                    } else {
-                        "nodes' relations were"
-                    }
-                )),
             }
         }
         let mut note = clauses.join("; ");
@@ -383,20 +297,6 @@ impl Sites<'_> {
                 .collect();
             value["gapCandidates"] = textual.candidates.iter().map(|row| row.value()).collect();
             value["unverifiedIncludes"] = json!(textual.unverified_includes);
-        }
-        if let Some(graph) = &self.graph {
-            value["unproven"] = graph
-                .unproven
-                .iter()
-                .map(|group| {
-                    let mut entry = named(&group.node);
-                    entry["reason"] = json!(group.reason);
-                    entry["sites"] = json!(group.sites);
-                    entry
-                })
-                .collect();
-            value["unexpanded"] = graph.unexpanded.iter().map(named).collect();
-            value["unexpandedNodes"] = json!(graph.unexpanded_nodes);
         }
         value
     }
@@ -460,14 +360,6 @@ impl Sites<'_> {
                 "counts cover the whole relation at the pinned basis; previous pages hold its other rows"
                     .into(),
             );
-        }
-        if self.omitted_unproven > 0 {
-            clauses.push(format!(
-                "{} more name {} pointing elsewhere {} unproven; includeElsewhere:true lists them",
-                self.omitted_unproven,
-                plural(self.omitted_unproven, "match", "matches"),
-                plural(self.omitted_unproven, "is", "are")
-            ));
         }
         let documents = |n: u64| plural(n, "document", "documents");
         let literal = textual.count(Cause::Literal);
@@ -575,26 +467,6 @@ pub fn list_marker(completeness: &Value, scope: Option<&str>) -> Option<Value> {
         completeness.get("gapDocuments")?.clone(),
     );
     Some(Value::Object(marker))
-}
-
-/// #1790: the closed schema of [`list_marker`]; `scope` is present exactly for call lists.
-pub fn list_marker_schema(scope: Option<&str>) -> Value {
-    let mut properties = serde_json::Map::new();
-    let mut required = Vec::new();
-    if let Some(scope) = scope {
-        properties.insert("scope".into(), json!({"const":scope}));
-        required.push("scope");
-    }
-    properties.insert("status".into(), json!({"enum":["complete","partial"]}));
-    properties.insert("gapDocuments".into(), json!({"$ref":"#/$defs/UInt"}));
-    required.extend(["status", "gapDocuments"]);
-    let description = if scope.is_some() {
-        "Only on a page's first call row: the native call relation's status and gap documents, as in data.completeness. Producer evidence is not covered."
-    } else {
-        "Only on the first row of each non-empty paged array: the answer's status and gap documents, as in data.completeness."
-    };
-    json!({"type":"object","additionalProperties":false,"properties":properties,
-        "required":required,"description":description})
 }
 
 /// #1790: put `marker` on the first of `rows` that `marks` accepts, as `list`.

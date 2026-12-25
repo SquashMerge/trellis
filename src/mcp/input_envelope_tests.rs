@@ -10,9 +10,9 @@
 //! with the code the server answers and each tool's full and advertised input schema, and the
 //! node catalog test checks them with Ajv: the full schema accepts the valid calls and refuses
 //! the broken ones, and the advertised schema accepts all of them.
-use super::catalog::{OutputSchemas, ToolSet, advertised};
+use super::catalog::{OutputSchemas, advertised};
 use super::input_envelope::BOUNDS;
-use super::tools::check_in;
+use super::tools::check;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -267,10 +267,7 @@ fn broken(root: &Value, site: &Site, current: &Value) -> Value {
 
 fn valid_calls(tool: &str) -> Vec<Value> {
     let basis = json!({"indexGeneration":"123e4567-e89b-42d3-a456-426614174000","indexRevision":7});
-    let sid = format!("sid:v1:{}", "a".repeat(32));
-    let identity =
-        json!({"sourceSetId":"app","language":"rust","path":"src/a.rs","sid":sid.clone()});
-    let common = json!({"schemaVersion":1,"workspace":"/checkout","expectedBasis":basis.clone()});
+    let common = json!({"schemaVersion":1,"workspace":"/checkout","expectedBasis":basis});
     let with = |fields: Value| {
         let mut call = common.clone();
         call.as_object_mut()
@@ -278,106 +275,10 @@ fn valid_calls(tool: &str) -> Vec<Value> {
             .extend(fields.as_object().unwrap().clone());
         call
     };
-    let selectors = |fields: Value| {
-        [
-            json!({"symbolId":sid.clone()}),
-            json!({"lookupKey":"src/a.rs::f"}),
-        ]
-        .into_iter()
-        .map(|selector| {
-            let mut call = with(fields.clone());
-            call.as_object_mut()
-                .unwrap()
-                .extend(selector.as_object().unwrap().clone());
-            call
-        })
-        .collect::<Vec<_>>()
-    };
     match tool {
-        "trellis_workspace_describe" => vec![json!({"schemaVersion":1,"workspace":"/checkout",
-            "coverageDocuments":{"language":"rust","limit":5,"offset":3}})],
-        "trellis_find_symbols" => vec![
-            with(json!({"query":"a","limit":5,"compact":true,"app":"app"})),
-            with(json!({"lookupKey":"src/a.rs::f","limit":5,"app":"app"})),
-        ],
-        "trellis_search_symbols" => {
-            vec![with(
-                json!({"query":"a","limit":5,"role":"test","compact":true,"app":"app"}),
-            )]
-        }
-        "trellis_declaration" => selectors(json!({"includeBody":true})),
-        "trellis_outgoing_calls" => selectors(
-            json!({"limit":5,"offset":3,"semanticProducerId":"scip","compact":true,"includeExternal":true}),
-        ),
-        "trellis_incoming_calls" => selectors(
-            json!({"limit":5,"offset":3,"semanticProducerId":"scip","compact":true,"includeElsewhere":true}),
-        ),
-        "trellis_read_source" => vec![with(json!({"path":"src/a.rs","startLine":1,"endLine":2,
-            "expectedContentHash":"a".repeat(64)}))],
-        "trellis_call_graph" => selectors(json!({"app":"app","compact":true,"depth":2,
-            "direction":"callers","includeExternal":true,"includeTests":true,"maxCalls":10,
-            "maxNodes":8,"semanticProducerId":"scip"})),
-        "trellis_references" => vec![with(json!({"app":"app","depth":2,"groupBy":"directory",
-            "limit":5,"offset":3,"paths":["src/**"],"prefix":"src"}))],
-        "trellis_rules_check" => vec![with(json!({"app":"app","compact":true,"limit":5,
-            "offset":3,"paths":["src/**"],"status":["deviates"]}))],
-        "trellis_rules_explain" => {
-            let external = [
-                ("rust", false, "serde"),
-                ("rust", true, "std"),
-                ("java", false, "org.slf4j:slf4j-api"),
-                ("java", true, "java"),
-                ("python", false, "requests"),
-                ("python", true, "os"),
-                ("javascript", false, "lodash"),
-                ("typescript", true, "fs"),
-            ]
-            .map(|(language, standard_library, package)| {
-                json!({"kind":"externalPackage","sourceSetId":"app","language":language,
-                    "package":package,"standardLibrary":standard_library})
-            });
-            let endpoint = json!({"kind":"endpoint","method":"GET","pathTemplate":"/a"});
-            [identity.clone(), endpoint]
-                .into_iter()
-                .chain(external)
-                .map(|destination| {
-                    with(json!({"rule":"rule-a","target":identity.clone(),
-                        "destination":destination,"compact":true,"groupBy":"declaration",
-                        "limit":5,"offset":3}))
-                })
-                .collect()
-        }
-        "trellis_show" => {
-            let mut calls = selectors(json!({"view":"sequence"}));
-            calls.push(with(json!({"view":"source","path":"src/a.rs","line":3})));
-            calls
-        }
-        SHOW_TARGETS => vec![
+        "trellis_show" => vec![
             with(json!({"target":"src/a.rs::f","kind":"symbol","view":"class"})),
             with(json!({"target":"src/a.rs","kind":"file","view":"source","line":3})),
-        ],
-        "trellis_endpoints" => vec![with(json!({"app":"app","limit":5,"method":"GET",
-            "offset":3,"pathTemplate":"/a"}))],
-        "trellis_rules_diff" => [json!({"base":basis.clone()}), json!({"patch":"diff"})]
-            .into_iter()
-            .map(|selector| {
-                let mut call = with(json!({"limit":5,"offset":3,"paths":["src/**"]}));
-                call.as_object_mut()
-                    .unwrap()
-                    .extend(selector.as_object().unwrap().clone());
-                call
-            })
-            .collect(),
-        "trellis_rules_for" => {
-            vec![json!({"schemaVersion":1,"workspace":"/checkout","paths":["src/a.rs","src/b.rs"]})]
-        }
-        "trellis_metrics" => vec![
-            with(
-                json!({"metric":"loc","app":"app","limit":5,"min":1,"offset":3,"role":"test",
-                "scope":"revision"}),
-            ),
-            with(json!({"metric":"loc","scope":"directory","path":"src",
-                "sourceSetId":format!("source-set:v1:path-{}", "a".repeat(64))})),
         ],
         "trellis_explore" => vec![
             with(json!({"target":"f","kind":"symbol",
@@ -396,27 +297,13 @@ fn valid_calls(tool: &str) -> Vec<Value> {
     }
 }
 
-/// The default set's `trellis_show` (#1869), which shares its name with #818's.
-const SHOW_TARGETS: &str = "trellis_show target";
-
 /// The valid and broken calls of every tool, each with the server's answer.
 fn cases() -> Value {
     let mut schemas = serde_json::Map::new();
     let mut valid = Vec::new();
     let mut invalid = Vec::new();
-    let listed = [ToolSet::Classic, ToolSet::Default]
-        .into_iter()
-        .flat_map(|set| {
-            advertised(OutputSchemas::Full, set)
-                .into_iter()
-                .map(move |entry| (set, entry))
-        });
-    for (set, entry) in listed {
-        let name = entry["name"].as_str().unwrap();
-        let tool = match name {
-            "trellis_show" if set.shows_targets() => SHOW_TARGETS,
-            _ => name,
-        };
+    for entry in advertised(OutputSchemas::Full) {
+        let tool = entry["name"].as_str().unwrap();
         let schema = &entry["inputSchema"];
         schemas.insert(
             tool.to_owned(),
@@ -424,7 +311,7 @@ fn cases() -> Value {
         );
         let calls = valid_calls(tool);
         for call in &calls {
-            assert_eq!(check_in(name, Some(call), set), Ok(()), "{tool} {call}");
+            assert_eq!(check(tool, Some(call)), Ok(()), "{tool} {call}");
             valid.push(json!({"tool":tool,"arguments":call}));
         }
         let mut found = Vec::new();
@@ -451,7 +338,7 @@ fn cases() -> Value {
             let mut arguments = call.clone();
             *at_mut(&mut arguments, &site.path) = broken(schema, site, current);
             covered.insert(site.pointer.clone());
-            let rejection = check_in(name, Some(&arguments), set)
+            let rejection = check(tool, Some(&arguments))
                 .expect_err(&format!("{tool} accepts {arguments} ({})", site.pointer));
             invalid.push(
                 json!({"tool":tool,"keyword":site.keyword,"pointer":site.pointer,
@@ -507,11 +394,7 @@ fn every_dropped_bound_is_still_enforced() {
         assert_eq!(cases, golden, "rebless with tools/bless-mcp-fixtures");
     }
     // The advertised schemas leave every one of these bounds out.
-    let envelopes = advertised(OutputSchemas::Envelope, ToolSet::Classic);
-    for entry in envelopes
-        .into_iter()
-        .chain(advertised(OutputSchemas::Envelope, ToolSet::Default))
-    {
+    for entry in advertised(OutputSchemas::Envelope) {
         let mut left = BTreeSet::new();
         bound_pointers(&entry["inputSchema"], "", &mut left);
         assert!(left.is_empty(), "{}: {left:?}", entry["name"]);

@@ -457,10 +457,6 @@ struct McpArgs {
     /// Removed (#1744): there is one tool set. An entry that still has it gets a usage error.
     #[arg(long, hide = true, value_name = "SET", value_parser = removed_tools)]
     tools: Option<String>,
-    /// List and accept the 16 older tools instead, for the tests they share with Explore.
-    #[cfg(feature = "test-support")]
-    #[arg(long, hide = true)]
-    classic_tools: bool,
     /// Advertise each tool's full input and output schemas in `tools/list`, for clients that
     /// validate or generate code from them. By default each tool advertises a small, open output
     /// envelope and its input schema without patterns or length and range bounds, because
@@ -833,14 +829,6 @@ async fn main() -> Result<()> {
             } else {
                 trellis::mcp::catalog::OutputSchemas::Envelope
             };
-            #[cfg(feature = "test-support")]
-            let tool_set = if args.classic_tools {
-                trellis::mcp::catalog::ToolSet::Classic
-            } else {
-                trellis::mcp::catalog::ToolSet::Default
-            };
-            #[cfg(not(feature = "test-support"))]
-            let tool_set = trellis::mcp::catalog::ToolSet::Default;
             let socket = socket_path()?;
             let stream = client::connect_or_start(&socket, start_daemon, Duration::from_secs(5))
                 .map_err(|_| anyhow::anyhow!("daemon_unavailable"))?;
@@ -855,7 +843,6 @@ async fn main() -> Result<()> {
                 stream,
                 &identity,
                 schemas,
-                tool_set,
                 args.text_results,
                 stdout,
                 |deadline| client::connect_or_start_until(&socket, start_daemon, deadline),

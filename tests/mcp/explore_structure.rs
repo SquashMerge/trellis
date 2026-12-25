@@ -1,11 +1,11 @@
 #![cfg(feature = "test-support")]
-//! #1783: Explore's `structure` aspect equals `trellis_references` grouped by app and by
-//! directory (#775, #837), read as one section.
+//! #1783: Explore's `structure` aspect equals the whole architecture answer grouped by app and
+//! by directory (#775, #837), read as one section.
 use crate::explore_catalog::{Checkout, Session, rows, section, success};
 use crate::mcp_protocol::validate_structured_content;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use trellis::mcp::catalog::{OutputSchemas, ToolSet, advertised};
+use trellis::mcp::catalog::{OutputSchemas, advertised};
 
 /// Two apps share the name `shop`; `lib` is in no app. Sources have test, external,
 /// unresolved and self references.
@@ -45,8 +45,8 @@ fn explore(session: &mut Session, fields: Value) -> Value {
         .unwrap()
         .extend(fields.as_object().unwrap().clone());
     let answer = session.explore(arguments);
-    let full = advertised(OutputSchemas::Full, ToolSet::Default)[0]["outputSchema"].clone();
-    let envelope = advertised(OutputSchemas::Envelope, ToolSet::Default)[0]["outputSchema"].clone();
+    let full = advertised(OutputSchemas::Full)[0]["outputSchema"].clone();
+    let envelope = advertised(OutputSchemas::Envelope)[0]["outputSchema"].clone();
     validate_structured_content(&[json!({"name":"trellis_explore",
         "structuredContent":answer,"fullSchema":full,"advertisedSchema":envelope})]);
     answer
@@ -92,7 +92,7 @@ fn sites(rows: &[Value]) -> u64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_structure_equals_the_grouped_references() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
 
     // The workspace: the app view only. Two apps of one name stay apart, by manifest.
     let whole = explore(
@@ -233,7 +233,7 @@ async fn explore_structure_equals_the_grouped_references() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_structure_pages_across_views() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let target = json!({"target":"web/package.json","kind":"app","detail":"full"});
     let whole = explore(&mut session, target.clone());
     let whole_section = section(&whole, "structure").clone();
@@ -326,7 +326,7 @@ async fn explore_structure_charges_descriptors_to_the_page() {
         .collect();
     let checkout =
         Checkout::with_files(&[("web/package.json", &manifest), ("web/main.js", &source)]).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let bytes = |value: &Value| serde_json::to_vec(value).unwrap().len();
     let mut fields = json!({"target":".","kind":"workspace","detail":"full"});
     let mut pages = Vec::new();
@@ -370,7 +370,7 @@ async fn explore_structure_charges_descriptors_to_the_page() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_structure_selectors_round_trip() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     for target in [
         json!({"target":".","kind":"workspace"}),
         json!({"target":"web/package.json","kind":"app"}),
@@ -426,7 +426,7 @@ async fn explore_structure_applicability_and_invalid_rules() {
         "version = 1\n[layers.web]\napp = \"web\"\norder = 1\npaths = [\"web/**\"]\n",
     ));
     let checkout = Checkout::with_files(&with_rules).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let layer = explore(
         &mut session,
         json!({"target":"web","kind":"layer","detail":"full"}),
@@ -491,7 +491,7 @@ async fn explore_structure_authored_apps_and_no_apps() {
         "version = 1\n[apps.console]\nroots = [\"admin\"]\n",
     ));
     let checkout = Checkout::with_files(&authored).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let answer = explore(
         &mut session,
         json!({"target":".","kind":"workspace","detail":"full"}),
@@ -519,7 +519,7 @@ async fn explore_structure_authored_apps_and_no_apps() {
     ])
     .await;
     let answer = explore(
-        &mut checkout.session(ToolSet::Default),
+        &mut checkout.session(),
         json!({"target":".","kind":"workspace"}),
     );
     success(&answer);

@@ -622,13 +622,11 @@ fn attach_mcp(
     mut stream: UnixStream,
     workspace: &crate::store::topology::WorkspaceIdentity,
     schemas: crate::mcp::catalog::OutputSchemas,
-    tool_set: crate::mcp::catalog::ToolSet,
     text_results: bool,
     attachments: &[protocol::McpAttachment],
     deadline: Instant,
 ) -> io::Result<UnixStream> {
-    #[cfg_attr(not(feature = "test-support"), expect(unused_mut))]
-    let mut request = Request {
+    let request = Request {
         id: 1,
         operation: "mcp".into(),
         payload: serde_json::json!({
@@ -645,13 +643,6 @@ fn attach_mcp(
             "textResults": text_results,
         }),
     };
-    // Only a test-support build can ask for the older tools (#1744).
-    #[cfg(feature = "test-support")]
-    if tool_set == crate::mcp::catalog::ToolSet::Classic {
-        request.payload["classicTools"] = serde_json::Value::Bool(true);
-    }
-    #[cfg(not(feature = "test-support"))]
-    let _ = tool_set;
     // One absolute deadline for the request and its reply (#1293).
     protocol::write_frame_until(&mut stream, &request, deadline)?;
     let reply: Reply = protocol::read_frame_until(&mut stream, deadline)?;
@@ -686,7 +677,6 @@ fn mcp_failure(
     value: &serde_json::Value,
     code: &str,
     workspace: &crate::store::topology::WorkspaceIdentity,
-    tool_set: crate::mcp::catalog::ToolSet,
 ) -> serde_json::Value {
     use serde_json::json;
     let id = value.get("id").cloned().unwrap_or_default();
@@ -704,11 +694,7 @@ fn mcp_failure(
             .filter(|name| crate::mcp::catalog::known(name))
     {
         // Application validation still takes precedence; nothing was answered.
-        let envelope = match crate::mcp::tools::validate_in(
-            name,
-            value.pointer("/params/arguments"),
-            tool_set,
-        ) {
+        let envelope = match crate::mcp::tools::validate(name, value.pointer("/params/arguments")) {
             Err(error) => crate::mcp::tools::failure(&id, error),
             Ok(_) => crate::mcp::tools::failure(&id, protocol::DAEMON_STOPPING),
         };
@@ -738,20 +724,15 @@ fn mcp_failure(
         let selected = arguments
             .and_then(serde_json::Value::as_object)
             .and_then(|object| object.get("workspace"));
-        let envelope = if let Err(error) = crate::mcp::tools::validate_in(name, arguments, tool_set)
-        {
+        let envelope = if let Err(error) = crate::mcp::tools::validate(name, arguments) {
             let mut failure = crate::mcp::tools::failure(&id, error);
             if let Some(selected) = selected
                 && let Some(object) = arguments.and_then(serde_json::Value::as_object)
             {
                 let mut without = object.clone();
                 without.remove("workspace");
-                if crate::mcp::tools::validate_in(
-                    name,
-                    Some(&serde_json::Value::Object(without)),
-                    tool_set,
-                )
-                .is_ok()
+                if crate::mcp::tools::validate(name, Some(&serde_json::Value::Object(without)))
+                    .is_ok()
                     && selected.as_str().is_none_or(|path| path.len() > 4096)
                 {
                     failure["error"]["attemptedWorkspace"] = crate::mcp::tools::attempted(selected);
@@ -783,12 +764,10 @@ fn mcp_failure(
 fn protocol_event(
     request: crate::mcp::wire::Request,
     mode: crate::mcp::session::Mode,
-    tool_set: crate::mcp::catalog::ToolSet,
 ) -> (crate::mcp::session::Event, crate::mcp::session::Mode) {
     use crate::mcp::{session, wire};
     use serde_json::json;
     let mut session = session::Session::new();
-    let allows = |name: &str| tool_set.allows(name);
     let bootstrap = match mode {
         session::Mode::Unselected => None,
         session::Mode::Modern => Some((
@@ -811,7 +790,8 @@ fn protocol_event(
             method: method.into(),
             params: Some(params),
         };
-        let session::Event::Admitted(admission) = session.accept(seed, allows) else {
+        let session::Event::Admitted(admission) = session.accept(seed, crate::mcp::catalog::known)
+        else {
             unreachable!("fixed relay bootstrap must be valid")
         };
         let prepared = session
@@ -825,10 +805,10 @@ fn protocol_event(
                 method: "notifications/initialized".into(),
                 params: None,
             };
-            let _ = session.accept(notification, allows);
+            let _ = session.accept(notification, crate::mcp::catalog::known);
         }
     }
-    let event = session.accept(request, allows);
+    let event = session.accept(request, crate::mcp::catalog::known);
     (event, session.mode())
 }
 
@@ -1101,15 +1081,13 @@ fn spawn_ringing_frame_reader(
 /// Capture the selected root before sending; the daemon alone verifies membership.
 fn explicit_selection(
     value: &serde_json::Value,
-    tool_set: crate::mcp::catalog::ToolSet,
 ) -> Option<crate::store::topology::WorkspaceIdentity> {
     if value.get("method")?.as_str()? != "tools/call" {
         return None;
     }
     let name = value.pointer("/params/name")?.as_str()?;
     if !crate::mcp::catalog::known(name)
-        || crate::mcp::tools::validate_in(name, value.pointer("/params/arguments"), tool_set)
-            .is_err()
+        || crate::mcp::tools::validate(name, value.pointer("/params/arguments")).is_err()
     {
         return None;
     }
@@ -1262,7 +1240,6 @@ fn relay_admission_failure(
     value: &serde_json::Value,
     reason: admission::Failure,
     workspace: &crate::store::topology::WorkspaceIdentity,
-    tool_set: crate::mcp::catalog::ToolSet,
 ) -> serde_json::Value {
     use serde_json::json;
     let id = value.get("id").cloned().unwrap_or_default();
@@ -1275,8 +1252,8 @@ fn relay_admission_failure(
         .and_then(|v| v.as_str())
         .unwrap_or_default();
     let arguments = value.pointer("/params/arguments");
-    if crate::mcp::tools::validate_in(name, arguments, tool_set).is_err() {
-        return mcp_failure(value, "daemon_unavailable", workspace, tool_set);
+    if crate::mcp::tools::validate(name, arguments).is_err() {
+        return mcp_failure(value, "daemon_unavailable", workspace);
     }
     let attempted = arguments
         .and_then(serde_json::Value::as_object)
@@ -1354,7 +1331,6 @@ const MAX_DUE: usize = 2048;
 /// each outcome: cancelled -> its original deadline -> written.
 struct Relay<'a, W: std::io::Write> {
     workspace: &'a crate::store::topology::WorkspaceIdentity,
-    tool_set: crate::mcp::catalog::ToolSet,
     receiver: &'a FrameReceiver,
     stdin: std::sync::Arc<StdinFence>,
     /// The first frame read past the last fence; it is handled next.
@@ -1395,7 +1371,7 @@ impl<W: std::io::Write> Relay<'_, W> {
         } else {
             "daemon_unavailable"
         };
-        mcp_failure(value, code, self.workspace, self.tool_set)
+        mcp_failure(value, code, self.workspace)
     }
 
     fn next_frame(&mut self) -> Option<(crate::mcp::wire::Frame, u64, Instant)> {
@@ -1426,12 +1402,7 @@ impl<W: std::io::Write> Relay<'_, W> {
         Due {
             id: value.get("id").cloned().unwrap_or_default(),
             expired: deadline.map(|_| {
-                relay_admission_failure(
-                    value,
-                    admission::Failure::Deadline,
-                    self.workspace,
-                    self.tool_set,
-                )
+                relay_admission_failure(value, admission::Failure::Deadline, self.workspace)
             }),
             outcome,
             deadline,
@@ -1599,7 +1570,7 @@ impl<W: std::io::Write> Relay<'_, W> {
             self.due_response(value, response, None);
             return Ok(());
         }
-        let (event, mode) = protocol_event(request, self.mode, self.tool_set);
+        let (event, mode) = protocol_event(request, self.mode);
         self.mode = mode;
         match event {
             session::Event::Error(error) => {
@@ -1657,7 +1628,6 @@ impl<W: std::io::Write> Relay<'_, W> {
                     &value,
                     admission::Failure::RelayOutstandingLimit,
                     self.workspace,
-                    self.tool_set,
                 );
                 self.due_response(value, response, deadline);
                 return Ok(());
@@ -1675,12 +1645,8 @@ impl<W: std::io::Write> Relay<'_, W> {
             }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 // Its deadline passed before it could be forwarded.
-                let response = relay_admission_failure(
-                    &value,
-                    admission::Failure::Deadline,
-                    self.workspace,
-                    self.tool_set,
-                );
+                let response =
+                    relay_admission_failure(&value, admission::Failure::Deadline, self.workspace);
                 self.due_response(value, response, deadline);
                 return Ok(());
             }
@@ -1689,7 +1655,7 @@ impl<W: std::io::Write> Relay<'_, W> {
         self.next_relay += 1;
         // A completed handshake is replayed only before later requests.
         let legacy = method != "initialize";
-        let selection = explicit_selection(&value, self.tool_set);
+        let selection = explicit_selection(&value);
         let connected = self.daemon.is_some();
         let mut sent = self.send(relay, &line, legacy);
         if !sent && connected {
@@ -2041,7 +2007,6 @@ impl<W: std::io::Write> Relay<'_, W> {
                     &serde_json::json!({"id": due.id}),
                     "outcome_unknown",
                     self.workspace,
-                    self.tool_set,
                 );
                 self.write(&unknown)?;
                 if let Some(trace) = trace {
@@ -2133,7 +2098,6 @@ pub fn relay_stdio(
     stream: UnixStream,
     workspace: &crate::store::topology::WorkspaceIdentity,
     schemas: crate::mcp::catalog::OutputSchemas,
-    tool_set: crate::mcp::catalog::ToolSet,
     text_results: bool,
     stdout: impl io::Write,
     mut reconnect: impl FnMut(Instant) -> io::Result<UnixStream>,
@@ -2152,7 +2116,6 @@ pub fn relay_stdio(
                 stream?,
                 workspace,
                 schemas,
-                tool_set,
                 text_results,
                 attachments,
                 deadline,
@@ -2214,7 +2177,6 @@ pub fn relay_stdio(
     };
     let mut relay = Relay {
         workspace,
-        tool_set,
         receiver: &receiver,
         stdin,
         held: None,
@@ -2597,8 +2559,6 @@ mod reply_gate_tests {
         fn relay_on<'a>(&'a self, frames: &'a FrameReceiver) -> Relay<'a, Vec<u8>> {
             Relay {
                 workspace: &self.workspace,
-                // These tests call the removed tools (#1903).
-                tool_set: crate::mcp::catalog::ToolSet::Classic,
                 receiver: frames,
                 stdin: self.fence.clone(),
                 held: None,
@@ -2732,7 +2692,7 @@ mod reply_gate_tests {
         });
         for id in [1, 2] {
             let value = json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
-                "params":{"name":"trellis_workspace_describe","arguments":{"schemaVersion":1},
+                "params":{"name":"trellis_explore","arguments":{"schemaVersion":1,"target":"."},
                 "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
                     "io.modelcontextprotocol/clientCapabilities":{}}}});
             relay
@@ -2779,7 +2739,7 @@ mod reply_gate_tests {
                 let request: Request = protocol::read_frame(&mut daemon).unwrap();
                 assert_eq!(request.payload["mcpIdentity"], protocol::mcp_identity());
                 assert_eq!(request.payload["fullOutputSchemas"], false);
-                assert!(request.payload.get("classicTools").is_none());
+                assert!(request.payload.get("tools").is_none());
                 assert_eq!(request.payload["textResults"], true);
                 let mut payload = json!({"result":true});
                 if let Some(identity) = identity {
@@ -2801,7 +2761,6 @@ mod reply_gate_tests {
                 client,
                 &fixture.workspace,
                 crate::mcp::catalog::OutputSchemas::Envelope,
-                Default::default(),
                 true,
                 &[],
                 Instant::now() + ATTACH_TIMEOUT,
@@ -2855,9 +2814,9 @@ mod reply_gate_tests {
             let selected = fixture._temp.path().join("selected");
             std::fs::create_dir_all(selected.join(".git")).unwrap();
             let value = json!({"jsonrpc":"2.0","id":8,"method":"tools/call",
-                "params":{"name":"trellis_workspace_describe",
-                    "arguments":{"schemaVersion":1,"workspace":selected}}});
-            let captured = explicit_selection(&value, Default::default()).unwrap();
+                "params":{"name":"trellis_explore",
+                    "arguments":{"schemaVersion":1,"target":".","workspace":selected}}});
+            let captured = explicit_selection(&value).unwrap();
             let identity = crate::store::topology::WorkspaceIdentity::discover_unattached(
                 Some(&selected),
                 &selected,
@@ -3044,7 +3003,7 @@ mod reply_gate_tests {
         let mut burst = String::new();
         for id in 1..=6 {
             burst.push_str(&format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"trellis_workspace_describe\",\"arguments\":{{\"schemaVersion\":1}},\"_meta\":{{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{{}}}}}}}}\n"
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"trellis_explore\",\"arguments\":{{\"schemaVersion\":1,\"target\":\".\"}},\"_meta\":{{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{{}}}}}}}}\n"
             ));
         }
         fixture.write(&burst);
@@ -3072,7 +3031,7 @@ mod reply_gate_tests {
         let mut burst = String::new();
         for id in 1..=300 {
             burst.push_str(&format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"trellis_workspace_describe\",\"arguments\":{{}},\"_meta\":{{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{{}}}}}}}}\n"
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"trellis_explore\",\"arguments\":{{}},\"_meta\":{{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{{}}}}}}}}\n"
             ));
         }
         let fd = fixture.fds[1];
@@ -3750,16 +3709,11 @@ mod relay_failure_tests {
             ),
         ] {
             let request = json!({"jsonrpc":"2.0","id":"validation",
-                "method":"tools/call","params":{"name":"trellis_workspace_describe",
-                "arguments":{"schemaVersion":1,"workspace":selection},
+                "method":"tools/call","params":{"name":"trellis_explore",
+                "arguments":{"schemaVersion":1,"target":".","workspace":selection},
                 "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
                     "io.modelcontextprotocol/clientCapabilities":{}}}});
-            let reply = mcp_failure(
-                &request,
-                "daemon_unavailable",
-                &workspace,
-                Default::default(),
-            );
+            let reply = mcp_failure(&request, "daemon_unavailable", &workspace);
             assert_eq!(reply["id"], "validation", "{reply}");
             assert_eq!(reply["result"]["isError"], true, "{reply}");
             let envelope = &reply["result"]["structuredContent"];
@@ -3773,20 +3727,15 @@ mod relay_failure_tests {
             assert_eq!(
                 summary,
                 format!(
-                    "trellis_workspace_describe failed: {code}: {}",
+                    "trellis_explore failed: {code}: {}",
                     envelope["error"]["message"].as_str().unwrap()
                 )
             );
             assert!(summary.len() <= 512);
         }
         let legacy = json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
-            "params":{"name":"trellis_workspace_describe","arguments":{"schemaVersion":1}}});
-        let reply = mcp_failure(
-            &legacy,
-            "daemon_unavailable",
-            &workspace,
-            Default::default(),
-        );
+            "params":{"name":"trellis_explore","arguments":{"schemaVersion":1,"target":"."}}});
+        let reply = mcp_failure(&legacy, "daemon_unavailable", &workspace);
         assert_eq!(reply["result"]["structuredContent"]["requestId"], 2);
         assert_eq!(
             reply["result"]["structuredContent"]["error"]["reason"],
@@ -3794,11 +3743,10 @@ mod relay_failure_tests {
         );
         assert!(reply["result"].get("resultType").is_none(), "{reply}");
     }
-    /// #1869: the relay checks `trellis_show` by its connection's contract, so a daemon
-    /// failure is never answered as a malformed call.
+    /// #1869: the relay checks `trellis_show` as the daemon does, so a daemon failure is never
+    /// answered as a malformed call.
     #[test]
-    fn relay_checks_show_arguments_by_the_tool_set() {
-        use crate::mcp::catalog::ToolSet;
+    fn relay_checks_show_arguments() {
         let temp = tempfile::tempdir().unwrap();
         let root = &temp.path().join("checkout");
         std::fs::create_dir_all(root.join(".git")).unwrap();
@@ -3809,34 +3757,28 @@ mod relay_failure_tests {
             json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
                 "params":{"name":"trellis_show","arguments":arguments}})
         };
-        let target = call(json!({"schemaVersion":1,"target":"a.js","line":1,"workspace":root}));
-        let classic = call(
+        let valid = call(json!({"schemaVersion":1,"target":"a.js","line":1,"workspace":root}));
+        let invalid = call(
             json!({"schemaVersion":1,"view":"source","path":"a.js","line":1,
             "workspace":root}),
         );
-        for (set, valid, invalid) in [
-            (ToolSet::Default, &target, &classic),
-            (ToolSet::Classic, &classic, &target),
+        assert!(explicit_selection(&valid).is_some());
+        assert!(explicit_selection(&invalid).is_none());
+        for (request, code) in [
+            (&valid, "workspace_selection_failed"),
+            (&invalid, "invalid_request"),
         ] {
-            assert!(explicit_selection(valid, set).is_some(), "{set:?}");
-            assert!(explicit_selection(invalid, set).is_none(), "{set:?}");
-            for (request, code) in [
-                (valid, "workspace_selection_failed"),
-                (invalid, "invalid_request"),
-            ] {
-                let reply = mcp_failure(request, "daemon_unavailable", workspace, set);
-                let error = &reply["result"]["structuredContent"]["error"];
-                assert_eq!(error["code"], code, "{set:?}: {reply}");
-            }
-            let reply =
-                relay_admission_failure(valid, admission::Failure::Deadline, workspace, set);
+            let reply = mcp_failure(request, "daemon_unavailable", workspace);
             let error = &reply["result"]["structuredContent"]["error"];
-            assert_eq!(
-                error["code"],
-                admission::Failure::Deadline.code(),
-                "{reply}"
-            );
+            assert_eq!(error["code"], code, "{reply}");
         }
+        let reply = relay_admission_failure(&valid, admission::Failure::Deadline, workspace);
+        let error = &reply["result"]["structuredContent"]["error"];
+        assert_eq!(
+            error["code"],
+            admission::Failure::Deadline.code(),
+            "{reply}"
+        );
     }
     #[test]
     fn prompt_relay_admission_failures_are_protocol_errors() {
@@ -3857,7 +3799,7 @@ mod relay_failure_tests {
                 admission::Failure::Deadline,
                 admission::Failure::RelayOutstandingLimit,
             ] {
-                let reply = relay_admission_failure(&value, reason, &workspace, Default::default());
+                let reply = relay_admission_failure(&value, reason, &workspace);
                 assert_eq!(reply["error"]["code"], -32603);
                 assert_eq!(reply["error"]["data"]["code"], reason.code());
                 assert!(reply.get("result").is_none());

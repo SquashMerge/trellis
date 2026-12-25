@@ -213,7 +213,7 @@ fn rule_rows(shot: &Snapshot) -> Vec<serde_json::Value> {
 
 /// Acceptance 4, as the owner ruled it (2026-12-03, rules only): without a proved identity a
 /// call is no rule site, not even an unknown one, and #788 readers such as
-/// `trellis_endpoints` still list it. The proof is the calling document's own crate binding
+/// the endpoint rows still list it. The proof is the calling document's own crate binding
 /// the package by its manifest (#1265), through a proved module chain, with nothing in the
 /// document declaring the name.
 #[test]
@@ -552,7 +552,7 @@ fn borrowed<'a>(manifests: &'a [(&'static str, String)]) -> Vec<(&'static str, &
 /// #1274 (PR #1509 review, supervisor ruling 2026-12-04): Trellis does not resolve Rust names
 /// for the identity proof; it withholds the proof whenever a crate's manifest binds the
 /// package but the call's path may still name something else. Each case is a recognized call
-/// that `trellis_endpoints` still lists, is not proved, and gives no rule row, not even an
+/// that the endpoint rows still list, is not proved, and gives no rule row, not even an
 /// unknown one: wildcard imports at the top level and in a function (of a crate module and of
 /// another crate), any glob whatever its path spells (a local `std` re-exporting another
 /// crate, and the standard library itself), a raw-identifier module, grouped `self` imports,

@@ -1,5 +1,5 @@
 //! #1266: access rules through a published index, as `trellis rules check` and
-//! `trellis_rules_explain` answer them.
+//! Explore answer them.
 #![cfg(feature = "test-support")]
 use serde_json::{Value, json};
 use std::{

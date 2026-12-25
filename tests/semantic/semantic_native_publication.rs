@@ -2313,8 +2313,7 @@ fn selected_case(change_b: &str) {
     }
     if change_b == "regular" {
         use trellis::graph_query::{
-            BoundaryReason, DEFAULT_DEPTH, DEFAULT_MAX_CALLS, DEFAULT_MAX_NODES, GraphQuery, Visit,
-            WarningCode,
+            BoundaryReason, DEFAULT_MAX_CALLS, DEFAULT_MAX_NODES, GraphQuery, Visit, WarningCode,
         };
         // The rejoined importer binding is attached to its edge by the engine's candidate
         // rule, and its possiblyStale freshness is the published one, not recomputed.
@@ -2331,7 +2330,7 @@ fn selected_case(change_b: &str) {
                 &GraphQuery {
                     root_syntax_id: run.syntax_id.clone(),
                     semantic_producer_id: Some(snapshot.producers[0].id.clone()),
-                    depth: DEFAULT_DEPTH,
+                    depth: 2,
                     max_nodes: DEFAULT_MAX_NODES,
                     max_calls: DEFAULT_MAX_CALLS,
                     include_external: true,

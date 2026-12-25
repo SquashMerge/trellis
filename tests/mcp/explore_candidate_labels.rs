@@ -1,10 +1,9 @@
 #![cfg(feature = "test-support")]
 //! #1702: a lookup miss's symbol candidates carry their stable keys as labels, in both
-//! `structuredContent` and the failure text; a file-qualified key missing only its type
-//! offers that member first; and the classic lookup-key tools carry the same candidates.
+//! `structuredContent` and the failure text; and a file-qualified key missing only its
+//! type offers that member first.
 use crate::explore_catalog::{Checkout, success};
 use serde_json::{Value, json};
-use trellis::mcp::catalog::ToolSet;
 
 fn files() -> Vec<(&'static str, &'static str)> {
     vec![
@@ -68,7 +67,7 @@ fn labels(failure: &Value) -> Vec<&str> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_miss_candidates_carry_stable_key_labels() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let (failure, text) = miss(
         &mut session,
         "trellis_explore",
@@ -112,7 +111,7 @@ async fn explore_miss_candidates_carry_stable_key_labels() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_miss_offers_the_one_type_member_first() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let (failure, text) = miss(
         &mut session,
         "trellis_explore",
@@ -162,7 +161,7 @@ async fn explore_miss_offers_the_one_type_member_first() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_reexported_module_path_miss_labels_the_defining_key() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let followed = session.explore(json!({"schemaVersion":1,
         "target":"crate::DestinationMutations","aspects":["declaration"]}));
     success(&followed);
@@ -202,7 +201,7 @@ async fn type_member_lookup_runs_past_the_fuzzy_cutoff() {
         "pub struct Long;\nimpl Long { pub fn open_long() {} }\n",
     ));
     let checkout = Checkout::with_files(&files).await;
-    let mut explore = checkout.session(ToolSet::Default);
+    let mut explore = checkout.session();
 
     let key = format!("{path}::open_long");
     assert!(key.len() > 256, "{}", key.len());

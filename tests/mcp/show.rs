@@ -278,7 +278,7 @@ async fn show_records_only_at_a_successful_send_decision() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn show_explore_targets_with_the_same_outcomes_and_side_effect() {
     use crate::explore_catalog::Checkout;
-    use trellis::mcp::catalog::{OutputSchemas, ToolSet, advertised};
+    use trellis::mcp::catalog::{OutputSchemas, advertised};
     let mut files = vec![
         (
             "a.js".to_owned(),
@@ -303,7 +303,6 @@ async fn show_explore_targets_with_the_same_outcomes_and_side_effect() {
     let phase = phases.path().join("phase.sock");
     let barrier = trellis::testing::PhaseBarrier::new("", &phase);
     let mut session = checkout.hooked(
-        ToolSet::Default,
         trellis::mcp::TransportHooksForTests {
             scope: trellis::testing::FixtureScope {
                 phase: Some(barrier.clone()),
@@ -321,7 +320,7 @@ async fn show_explore_targets_with_the_same_outcomes_and_side_effect() {
     .router();
     let status_path = format!("/api/checkouts/{}/status", checkout.identity.root_key);
     let schema = |schemas| {
-        advertised(schemas, ToolSet::Default)
+        advertised(schemas)
             .into_iter()
             .find(|entry| entry["name"] == "trellis_show")
             .unwrap()["outputSchema"]
@@ -335,7 +334,7 @@ async fn show_explore_targets_with_the_same_outcomes_and_side_effect() {
             arguments[key] = value.clone();
         }
         let answer = session.ask("trellis_show", arguments);
-        // A session lacks every classic tool, so no message may name one (#1744 §5).
+        // No message names a tool the session does not list (#1744 §5).
         crate::explore_rules::names_only_explore(&answer);
         pairs.push(
             json!({"name":"trellis_show","structuredContent":answer.clone(),
@@ -544,7 +543,6 @@ async fn show_explore_targets_with_the_same_outcomes_and_side_effect() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn show_plain_targets_with_an_invalid_rules_file() {
     use crate::explore_catalog::Checkout;
-    use trellis::mcp::catalog::ToolSet;
     let checkout = Checkout::with_files(&[
         (
             "Cargo.toml",
@@ -555,7 +553,7 @@ async fn show_plain_targets_with_an_invalid_rules_file() {
         (".trellis/rules.toml", "version = 1\n[layers.\n"),
     ])
     .await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let mut ask = |name: &str, arguments: Value| session.ask(name, arguments);
     let plain = ask(
         "trellis_show",
@@ -583,9 +581,9 @@ async fn show_plain_targets_with_an_invalid_rules_file() {
 
 /// Each answer satisfies its full and its advertised output schema.
 pub(crate) fn matches_both_schemas(answers: &[(&str, Value)]) {
-    use trellis::mcp::catalog::{OutputSchemas, ToolSet, advertised};
+    use trellis::mcp::catalog::{OutputSchemas, advertised};
     let schema = |schemas, name: &str| {
-        advertised(schemas, ToolSet::Default)
+        advertised(schemas)
             .into_iter()
             .find(|entry| entry["name"] == name)
             .unwrap()["outputSchema"]
@@ -607,7 +605,6 @@ pub(crate) fn matches_both_schemas(answers: &[(&str, Value)]) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn show_plain_targets_while_the_core_is_building() {
     use crate::explore_catalog::Checkout;
-    use trellis::mcp::catalog::ToolSet;
     let temp = tempfile::tempdir().unwrap();
     let (identity, topology) = crate::mcp_protocol::published_inactive_checkout(
         temp.path(),
@@ -632,7 +629,6 @@ async fn show_plain_targets_while_the_core_is_building() {
     }));
     let clock = runtime.clone();
     let mut session = checkout.hooked(
-        ToolSet::Default,
         trellis::mcp::TransportHooksForTests {
             paused_clock_for_tests: Some(Arc::new(move || clock.mcp_call_clock_now_for_tests())),
             ..Default::default()
@@ -652,7 +648,6 @@ async fn show_plain_targets_while_the_core_is_building() {
 /// contract, and its request goes to the selected checkout only.
 async fn show_in(other: bool) {
     use crate::explore_catalog::Checkout;
-    use trellis::mcp::catalog::ToolSet;
     let checkout = Checkout::with_files(&[("a.js", "function Owner() {}\n")]).await;
     let launch = &checkout.identity;
     let root = launch.root.parent().unwrap().join("selected");
@@ -697,7 +692,7 @@ async fn show_in(other: bool) {
     } else {
         ("a.js", launch, &selected)
     };
-    let answer = checkout.session(ToolSet::Default).ask(
+    let answer = checkout.session().ask(
         "trellis_show",
         json!({"schemaVersion":1,"target":target,"line":1,"workspace":shown.root}),
     );

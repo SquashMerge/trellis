@@ -1164,7 +1164,7 @@ pub(super) fn attempt(
                 if kind == "symbol" {
                     Rows::Values(rows)
                 } else if let Some(instance) = instance {
-                    // #1705: the explained instance, evaluated as `trellis_rules_explain`
+                    // #1705: the explained instance, evaluated as `trellis rules explain`
                     // evaluates it, from this attempt's captured file and published core.
                     let context = context
                         .as_ref()
@@ -1183,8 +1183,6 @@ pub(super) fn attempt(
                             arguments[field] = value.clone();
                         }
                     }
-                    let arguments =
-                        architecture::store_arguments("trellis_rules_explain", &arguments);
                     let mut payload = if grouped {
                         context
                             .explain_groups(response, &arguments, check)
@@ -1455,7 +1453,7 @@ pub(super) fn attempt(
 }
 
 /// #1783: a file the index does not hold, such as one about to be written, answers what the
-/// rules say of its path, as `trellis_rules_for` does: from the live rules file, the path and
+/// rules say of its path, as `trellis rules for` does: from the live rules file, the path and
 /// the head's manifests. It needs no core, so it never answers `building`.
 fn prospective_attempt(
     cx: ReadCx<'_>,

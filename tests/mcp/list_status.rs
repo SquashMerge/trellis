@@ -9,7 +9,6 @@ use crate::explore_catalog::Session;
 use crate::explore_row_bytes::checkout;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use trellis::mcp::catalog::ToolSet;
 
 const CALLEE: &str = "src/call_selection.rs::call_disposition";
 const CALLER: &str = "src/call_selection.rs::classify_all";
@@ -224,7 +223,7 @@ fn section_pages(session: &mut Session, arguments: Value, whole: u64) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_status_explore_sections_keep_partial_and_complete_on_their_first_row() {
     let checkout = checkout().await;
-    let mut session = checkout.paused_session(ToolSet::Default).await;
+    let mut session = checkout.paused_session().await;
     for detail in ["compact", "full"] {
         // Callers: sixty bound sites, so a fifty-row page is cut and its last page is whole.
         section_pages(

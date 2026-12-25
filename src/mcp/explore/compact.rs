@@ -90,38 +90,6 @@ pub(super) fn page(rows: &mut [Value], meta: &mut Value) -> Result<()> {
     Ok(())
 }
 
-/// #1700: compact `trellis_incoming_calls` and `trellis_outgoing_calls` rows, the same rows as
-/// an Explore section's `tag` rows: each full call DTO in `rows` (an incoming one with its
-/// `callerLookupKey`) is slimmed by [`call`] against the answer's `documents` table and root,
-/// and the values the rows share go once in the returned defaults.
-pub(in crate::mcp) fn call_rows(
-    rows: Vec<Value>,
-    tag: &str,
-    documents: &Value,
-    root: &Value,
-) -> Result<(Vec<Value>, Map<String, Value>)> {
-    let mut tagged = rows
-        .into_iter()
-        .map(|row| json!({"type":tag,"row":row}))
-        .collect::<Vec<_>>();
-    for row in &mut tagged {
-        call(&mut row["row"], documents, root)?;
-    }
-    let mut defaults = Map::new();
-    identity_defaults(&mut tagged, &mut defaults);
-    let fields = if tag == "incoming_call" {
-        INCOMING_DEFAULTS
-    } else {
-        OUTGOING_DEFAULTS
-    };
-    hoist(&mut tagged, tag, "/row", fields, &mut defaults);
-    let rows = tagged
-        .into_iter()
-        .map(|mut row| row["row"].take())
-        .collect();
-    Ok((rows, defaults))
-}
-
 fn project_row(
     tagged: &mut Value,
     documents: &Value,
@@ -362,23 +330,6 @@ fn document_at<'a>(doc: &Value, documents: &'a Value) -> Result<&'a Value> {
         .context("store_unavailable: Explore document reference absent")
 }
 
-/// #1672: hoist the `tag` rows' listed fields (at `at` inside the tagged row) into
-/// `defaults`, as [`super::super::projection::hoist_defaults`] does.
-fn hoist(
-    rows: &mut [Value],
-    tag: &str,
-    at: &str,
-    fields: &[&str],
-    defaults: &mut Map<String, Value>,
-) {
-    let objects = rows
-        .iter_mut()
-        .filter(|row| row["type"] == tag)
-        .filter_map(|row| row.pointer_mut(at).and_then(Value::as_object_mut))
-        .collect();
-    super::super::projection::hoist_defaults(objects, fields, defaults);
-}
-
 /// #1672: a compact reference site keeps its line, relation, spelling, mapping and owner
 /// key (stable key, or syntax ID without one), and its target's syntax ID and line, with
 /// the target's path only when it is not the edge's target. Returns its freshness.
@@ -434,61 +385,6 @@ fn member(target: &mut Value) {
         _ => return,
     };
     *target = json!({"kind":target["kind"],"name":name});
-}
-
-/// #1672: the document keys of a compact call row, whose `sourceSetId` and `language` the
-/// answer shares: the row, its target and its name hints, where they have a `path`.
-fn identity_keys(tagged: &Value) -> Vec<String> {
-    let hints = tagged["row"]["nativeCandidates"]["items"]
-        .as_array()
-        .map_or(0, Vec::len);
-    let mut keys = vec!["/row".to_owned(), "/row/target".to_owned()];
-    keys.extend((0..hints).map(|index| format!("/row/nativeCandidates/items/{index}")));
-    keys.retain(|pointer| {
-        tagged
-            .pointer(pointer)
-            .is_some_and(|key| key.get("path").is_some())
-    });
-    keys
-}
-
-/// #1672: the most common `sourceSetId` and the most common `language` of the page's
-/// [`identity_keys`] go once in `defaults` (the first such value on a tie) when two or more
-/// keys share it, and the keys that have them leave them out.
-fn identity_defaults(rows: &mut [Value], defaults: &mut Map<String, Value>) {
-    let keys: Vec<Vec<String>> = rows.iter().map(identity_keys).collect();
-    for field in ["sourceSetId", "language"] {
-        let mut counts: Vec<(Value, usize)> = Vec::new();
-        for (row, pointers) in rows.iter().zip(&keys) {
-            for pointer in pointers {
-                if let Some(value) = row.pointer(pointer).and_then(|key| key.get(field)) {
-                    match counts.iter_mut().find(|(seen, _)| seen == value) {
-                        Some((_, count)) => *count += 1,
-                        None => counts.push((value.clone(), 1)),
-                    }
-                }
-            }
-        }
-        let Some(most) = counts.iter().map(|(_, count)| *count).max() else {
-            continue;
-        };
-        if most < 2 {
-            continue;
-        }
-        let Some((default, _)) = counts.into_iter().find(|(_, count)| *count == most) else {
-            continue;
-        };
-        for (row, pointers) in rows.iter_mut().zip(&keys) {
-            for pointer in pointers {
-                if let Some(key) = row.pointer_mut(pointer).and_then(Value::as_object_mut)
-                    && key.get(field) == Some(&default)
-                {
-                    key.remove(field);
-                }
-            }
-        }
-        defaults.insert(field.to_owned(), default);
-    }
 }
 
 /// #1672: compact reference headers give each limitation as a short code.
@@ -592,61 +488,4 @@ fn omit(value: &mut Value, fields: &[&str]) {
 
 fn items(value: &mut Value) -> impl Iterator<Item = &mut Value> {
     value.as_array_mut().into_iter().flatten()
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::{Map, Value, json};
-
-    /// #1672: keys of two source sets and three languages, nested in targets and
-    /// hints, restore exactly from an answer's `defaults`.
-    #[test]
-    fn identity_defaults_restore_mixed_keys() {
-        let key = |path: &str, set: &str, language: &str| json!({"path":path,"sourceSetId":set,"language":language});
-        let call = |path: &str, set: &str, language: &str, target: Value| {
-            let mut row = key(path, set, language);
-            row["line"] = json!(1);
-            row["target"] = target;
-            json!({"type":"outgoing_call","row":row})
-        };
-        let mut hinted = call("c.py", "s2", "python", Value::Null);
-        hinted["row"].as_object_mut().unwrap().remove("target");
-        hinted["row"]["nativeCandidates"] = json!({"items":[key("d.rs", "s1", "rust"), key("e.py", "s2", "python")],
-                "omitted":0,"complete":false});
-        let rows = vec![
-            call("a.rs", "s1", "rust", {
-                let mut target = key("b.js", "s2", "javascript");
-                target["kind"] = json!("internal");
-                target
-            }),
-            call(
-                "b.rs",
-                "s1",
-                "rust",
-                json!({"kind":"external","symbol":{"symbol":"x"}}),
-            ),
-            hinted,
-        ];
-        let mut page = rows.clone();
-        let mut defaults = Map::new();
-        super::identity_defaults(&mut page, &mut defaults);
-        assert_eq!(defaults["sourceSetId"], "s1");
-        assert_eq!(defaults["language"], "rust");
-        assert_ne!(page, rows);
-        assert!(page[0]["row"].get("sourceSetId").is_none());
-        assert_eq!(page[0]["row"]["target"]["sourceSetId"], "s2");
-        // Restoring the defaults at each key (an object with a path at the listed
-        // places) gives back every original value.
-        for row in &mut page {
-            for pointer in super::identity_keys(row) {
-                let key = row.pointer_mut(&pointer).unwrap().as_object_mut().unwrap();
-                for field in ["sourceSetId", "language"] {
-                    if !key.contains_key(field) {
-                        key.insert(field.to_owned(), defaults[field].clone());
-                    }
-                }
-            }
-        }
-        assert_eq!(page, rows);
-    }
 }

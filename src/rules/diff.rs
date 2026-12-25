@@ -55,7 +55,7 @@ pub(crate) struct DiffSide<'a> {
     /// the source of every guard, since a resource's co-owners may lie outside the scope.
     /// `None` when `check` is already checkout-wide.
     pub(crate) guards: Option<&'a Value>,
-    /// Whether `trellis_rules_explain` can show this side's instances: false for a proposed
+    /// Whether an explanation can show this side's instances: false for a proposed
     /// change (#1376 part 2), which no index holds.
     pub(crate) explain: bool,
 }
@@ -72,7 +72,7 @@ pub(crate) struct FactsSide<'a> {
     /// the source of every guard, since a resource's co-owners may lie outside the scope.
     /// `None` when the facts are already checkout-wide.
     pub(crate) guards: Option<&'a Value>,
-    /// Whether `trellis_rules_explain` can show this side's instances: false for a proposed
+    /// Whether an explanation can show this side's instances: false for a proposed
     /// change (#1376 part 2), which no index holds.
     pub(crate) explain: bool,
 }
@@ -642,15 +642,15 @@ fn sample(instance: &Value) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// The `trellis_rules_explain` call that shows an instance's evidence at its own revision.
+/// The Explore call that shows an instance's evidence at its own revision.
 fn next_call(instance: &Value, pin: &Value) -> Value {
-    let mut arguments = json!({"schemaVersion":1,"expectedBasis":pin,
-        "rule":instance["rule"],"target":instance["target"]});
+    let mut named = json!({"target":instance["target"]});
     // #1266: any rule's instance with a destination is selected by it.
     if !instance["destination"].is_null() {
-        arguments["destination"] = instance["destination"].clone();
+        named["destination"] = instance["destination"].clone();
     }
-    json!({"tool":"trellis_rules_explain","arguments":arguments})
+    json!({"tool":"trellis_explore","arguments":{"schemaVersion":1,"expectedBasis":pin,
+        "target":instance["rule"],"kind":"rule","instance":named}})
 }
 
 /// One change: the identity, both sides, and the evidence pointer of the side that has the

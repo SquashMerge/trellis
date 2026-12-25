@@ -8553,8 +8553,7 @@ impl McpSession {
         let catalog = reply["result"]["tools"].clone();
         // #1590: by default `tools/list` advertises each tool's small output envelope.
         let expected = json!(trellis::mcp::catalog::advertised(
-            trellis::mcp::catalog::OutputSchemas::Envelope,
-            trellis::mcp::catalog::ToolSet::Default
+            trellis::mcp::catalog::OutputSchemas::Envelope
         ));
         assert_eq!(
             catalog, expected,
@@ -15696,9 +15695,8 @@ async fn incoming_callers_say_what_their_fresh_or_stale_binding_names() {
     mcp.finish();
 }
 
-/// #724 review: the excluding scan fetches ranked name matches one at a time. It stops at
-/// the first kept caller beyond `limit`, stops when the deadline check fails, and without
-/// a published producer reads only `limit + 1` rows, never draining the remaining matches.
+/// #724 review: the excluding scan fetches ranked name matches one at a time and stops when the
+/// deadline check fails. A list of every caller stops at the first one beyond its `limit`.
 #[test]
 fn incoming_exclusion_scan_fetches_rows_lazily() {
     use trellis::store::EvidenceResponse;
@@ -15709,36 +15707,21 @@ fn incoming_exclusion_scan_fetches_rows_lazily() {
     let response = world.store.evidence_response().unwrap();
     // `fail_after` fails the first deadline check made once that many ranked rows were
     // fetched; checks made before the scan (#1674's unmeasured-source read) pass.
-    let scan = |symbol: &str, limit: usize, fail_after: usize| {
+    let scan = |symbol: &str, fail_after: usize| {
         EvidenceResponse::take_incoming_rows_fetched_for_tests();
-        let outcome = response.mcp_incoming_excluding_bound_elsewhere(
-            symbol,
-            0,
-            limit,
-            None,
-            None,
-            false,
-            &mut || {
-                if EvidenceResponse::incoming_rows_fetched_for_tests() >= fail_after {
-                    anyhow::bail!("deadline_exceeded: test deadline");
-                }
-                Ok(())
-            },
-        );
+        let outcome = response.mcp_native_incoming(symbol, None, None, None, &mut || {
+            if EvidenceResponse::incoming_rows_fetched_for_tests() >= fail_after {
+                anyhow::bail!("deadline_exceeded: test deadline");
+            }
+            Ok(())
+        });
         (
             outcome,
             EvidenceResponse::take_incoming_rows_fetched_for_tests(),
         )
     };
-    // A filled kept prefix: `main` fills `limit:1`, the kept `tests/it.rs` caller proves
-    // more; the excluded `tests/other.rs` row after them is never fetched.
-    let (found, fetched) = scan(&library, 1, usize::MAX);
-    let found = found.unwrap().unwrap();
-    assert_eq!((found.calls.len(), found.has_more), (1, true));
-    assert_eq!(found.bound_elsewhere_omitted, 0);
-    assert_eq!(fetched, 2);
     // Cancellation before the second fetch stops the scan after one row.
-    let (failed, fetched) = scan(&other, 6, 1);
+    let (failed, fetched) = scan(&other, 1);
     let error = failed.err().expect("cancelled scan fails");
     assert!(
         error.to_string().starts_with("deadline_exceeded:"),
@@ -15746,19 +15729,14 @@ fn incoming_exclusion_scan_fetches_rows_lazily() {
     );
     assert_eq!(fetched, 1);
     // An exhausted scan reads every match and counts both excluded callers.
-    let (found, fetched) = scan(&other, 6, usize::MAX);
-    let found = found.unwrap().unwrap();
+    let (found, fetched) = scan(&other, usize::MAX);
+    let found = found.unwrap().unwrap().relation;
     assert_eq!((found.calls.len(), found.has_more), (1, false));
     assert_eq!(found.bound_elsewhere_omitted, 2);
     assert_eq!(fetched, 3);
-    drop(response);
-    // Without a published producer nothing can be excluded: the scan reads `limit + 1`.
-    let unbound = rust_targets_world();
-    let library = declaration_in(&unbound, "run", "src/lib.rs");
-    let response = unbound.store.evidence_response().unwrap();
-    EvidenceResponse::take_incoming_rows_fetched_for_tests();
+    // Without exclusion the scan reads `limit + 1`, never draining the remaining matches.
     let found = response
-        .mcp_incoming_excluding_bound_elsewhere(&library, 0, 1, None, None, false, &mut || Ok(()))
+        .mcp_incoming_with_lines(&library, 1, None)
         .unwrap()
         .unwrap();
     assert_eq!((found.calls.len(), found.has_more), (1, true));

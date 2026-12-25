@@ -895,7 +895,7 @@ impl Projection<'_> {
     }
 }
 
-/// What one `trellis_endpoints` read selects (#851). Every filter is optional.
+/// What one endpoints read selects (#851). Every filter is optional.
 pub(crate) struct EndpointQuery<'q> {
     /// The apps an `app` argument names: a row is kept when either of its ends is in one.
     pub(crate) apps: Option<&'q BTreeSet<usize>>,
@@ -910,7 +910,7 @@ pub(crate) const LIST_SITES: usize = 5;
 /// Call sites one row of the single-endpoint form carries.
 pub(crate) const ENDPOINT_SITES: usize = 50;
 
-/// The `trellis_endpoints` rows (#851) over the whole extraction, every route and every call:
+/// The endpoint rows (#851) over the whole extraction, every route and every call:
 /// each route with the calls matched to it (`matched`), or with none (`serverOnly`), in route
 /// order, then each call matched to no route (`clientOnly`), in call order. Each end carries
 /// the app `assignment` gives its file. Rows are structural name and path matches, never

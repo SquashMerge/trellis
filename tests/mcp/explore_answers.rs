@@ -3,7 +3,6 @@
 use crate::explore_catalog::{Checkout, Session, files, rows, section, success};
 use crate::mcp_protocol::published_inactive_checkout;
 use serde_json::{Value, json};
-use trellis::mcp::catalog::ToolSet;
 
 const CHECKER: [(&str, &str); 4] = [
     ("rule_instance", "instances"),
@@ -76,7 +75,7 @@ async fn explore_app_rules_equal_the_apps_check() {
         ),
     ];
     let checkout = Checkout::with_files(&files).await;
-    let mut explore = checkout.session(ToolSet::Default);
+    let mut explore = checkout.session();
     let mut from_outside = false;
     let mut external = 0;
     for app in ["web", "admin"] {
@@ -156,7 +155,7 @@ async fn explore_app_endpoints_keep_an_unsampled_client() {
     files.retain(|(path, _)| *path != ".trellis/rules.toml");
     let checkout = Checkout::with_files(&files).await;
     let answer = checkout
-        .session(ToolSet::Default)
+        .session()
         .explore(json!({"schemaVersion":1,
         "target":"zed","kind":"app","aspects":["endpoints"],"limit":50,"detail":"full"}));
     success(&answer);
@@ -184,7 +183,7 @@ async fn explore_endpoint_instance_selects_one_route() {
     files.push(("web/one.js", server));
     files.push(("web/two.js", server));
     let checkout = Checkout::with_files(&files).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let ambiguous = session.explore(json!({"schemaVersion":1,"target":"GET /twice"}));
     success(&ambiguous);
     let candidates = ambiguous["data"]["candidates"].as_array().unwrap().clone();
@@ -237,7 +236,7 @@ async fn explore_endpoint_instance_selects_one_route() {
     // Without a rules file the configuration is null, and any other is another file's.
     files.retain(|(path, _)| *path != ".trellis/rules.toml");
     let checkout = Checkout::with_files(&files).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let ambiguous = session.explore(json!({"schemaVersion":1,"target":"GET /twice"}));
     success(&ambiguous);
     let identity = &ambiguous["data"]["candidates"][0]["identity"];
@@ -269,7 +268,7 @@ fn prospective(session: &mut Session, fields: Value) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_prospective_file_answers_its_rules() {
     let checkout = Checkout::new().await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let answer = prospective(
         &mut session,
         json!({"target":"src/new/handler.rs","detail":"full"}),
@@ -375,7 +374,7 @@ async fn explore_prospective_file_answers_its_rules() {
 
     // An indexed file fails the same way.
     let unruled = Checkout::with_files(&[("src/lib.rs", "pub fn f() {}\n")]).await;
-    let mut session = unruled.session(ToolSet::Default);
+    let mut session = unruled.session();
     for target in ["src/lib.rs", "src/new.rs"] {
         let answer = prospective(
             &mut session,
@@ -402,7 +401,7 @@ async fn explore_prospective_file_in_a_nested_app() {
     let checkout = Checkout::with_files(&files).await;
     let path = "drivers/probe/src/new.rs";
     let answer = prospective(
-        &mut checkout.session(ToolSet::Default),
+        &mut checkout.session(),
         json!({"target":path,"detail":"full"}),
     );
     success(&answer);
@@ -425,7 +424,7 @@ async fn explore_prospective_file_needs_no_core() {
     let (identity, topology) = published_inactive_checkout(temp.path(), &files());
     let (checkout, _release) = Checkout::held(temp, identity, topology).await;
     let answer = prospective(
-        &mut checkout.session(ToolSet::Default),
+        &mut checkout.session(),
         json!({"target":"src/new.rs"}),
     );
     success(&answer);

@@ -25,14 +25,14 @@ const VERSION: &str = "rules-for:v2";
 
 /// What every answer says of its own limits.
 const LIMITATIONS: [&str; 4] = [
-    "Verdicts come from .trellis/rules.toml, each nested app's own rules file, the paths, and the head's Cargo.toml files, which say which nested Cargo workspaces are apps. App names are not checked against the checkout's apps here; trellis_rules_check reports an unknown app.",
+    "Verdicts come from .trellis/rules.toml, each nested app's own rules file, the paths, and the head's Cargo.toml files, which say which nested Cargo workspaces are apps. App names are not checked against the checkout's apps here; `trellis rules check` reports an unknown app.",
     "References from test code are reported apart from deviations. A reference to a file or package in no layer is unknown under $layers.",
     "A role marked conditional also selects by declaration name, extends or implements, so it applies only to the declarations it selects.",
-    "Access lists reference access rules only. Dependency declaration placement ($declarations and declare_only_in) depends on Cargo workspace membership, so it is left to trellis_rules_check.",
+    "Access lists reference access rules only. Dependency declaration placement ($declarations and declare_only_in) depends on Cargo workspace membership, so it is left to `trellis rules check`.",
 ];
 
-/// [`LIMITATIONS`] as an Explore session reads them (#1705): it lists only `trellis_explore`,
-/// whose rule, layer and app targets run the checks the others leave to `trellis_rules_check`.
+/// [`LIMITATIONS`] as an Explore session reads them (#1705): Explore's rule, layer and app
+/// targets run the checks that the CLI's answer leaves to `trellis rules check`.
 pub(crate) const EXPLORE_LIMITATIONS: [&str; 4] = [
     "Verdicts come from .trellis/rules.toml, each nested app's own rules file, the paths, and the head's Cargo.toml files, which say which nested Cargo workspaces are apps. App names are not checked against the checkout's apps here; a rule, layer or app target reports an unknown app.",
     LIMITATIONS[1],

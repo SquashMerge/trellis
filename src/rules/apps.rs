@@ -35,7 +35,7 @@ pub(crate) fn app_candidates(
 /// The prompt's `payload.apps` (#783, #794): the effective apps against `config`'s bytes, so a
 /// manifest a hidden layer selects is left out and authored apps shadow the detected apps
 /// under their roots. Without a config every manifest is listed. The authored apps are not
-/// checked against the snapshot here; `trellis_rules_check` reports those errors.
+/// checked against the snapshot here; `trellis rules check` reports those errors.
 pub(crate) fn prompt_apps(
     config: Option<&Config>,
     candidates: &crate::apps::Candidates,
@@ -189,7 +189,7 @@ pub(super) fn join(root: &str, path: &str) -> String {
 /// MCP layer removes it before it answers.
 pub(crate) const PATH_APPS: &str = "_pathApps";
 
-/// The app of every module that `references` emits, for `trellis_references`
+/// The app of every module that `references` emits, for a references read's
 /// `groupBy:"package"` (#837): `{path: manifest|null}`, null for a file in no app. It is the
 /// rules check's and the Architecture summary's file assignment. With a rules file, `apps`
 /// are the rules base's apps (a manifest a hidden layer selects is no app) and `layers` is
@@ -1095,7 +1095,7 @@ impl Config {
     }
 }
 
-/// Each file's app (#851), as `trellis_rules_check`, `groupBy:"package"` and the Architecture
+/// Each file's app (#851), as the rules check, `groupBy:"package"` and the Architecture
 /// summary assign it: through its layer with a rules file ([`AppScope::file`]), by the most
 /// specific root without one. It owns its layer map, so a read keeps it past its evaluation.
 pub(crate) struct AppAssignment<'a> {
@@ -1219,8 +1219,7 @@ impl<'a> AppAssignment<'a> {
 }
 
 /// The message of an `app` argument that names no app of the effective inventory (#851).
-pub(crate) const UNKNOWN_APP: &str =
-    "No app of this checkout has that name or manifest path; trellis_workspace_describe lists them";
+pub(crate) const UNKNOWN_APP: &str = "No app of this checkout has that name or manifest path; trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"declaration\"]} lists them";
 
 /// Check every layer's `app` and `apps` against the effective apps (#794); the first layer in
 /// name order with a problem wins. Then each `[[interfaces.wrappers]]` `app`, in written

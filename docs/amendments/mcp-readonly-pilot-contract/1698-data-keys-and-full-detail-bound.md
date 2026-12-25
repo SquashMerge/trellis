@@ -45,6 +45,8 @@ page is cut (below). No tool accepts anything different, and the full output sch
   check that every key of every real answer's `data` is either advertised or on that list,
   so a new key can't go unadvertised by accident, and that every listed key is one that
   some tool's `data` has.
+  *Amended by [#1744: the 16 older tools are removed](1744-remove-legacy-catalog.md): the list is gone, since no
+  remaining tool's `data` has one of these keys.*
 - **Coarse numbers.** An integer is advertised as `number`, for `data`'s keys and for the
   other named top-level fields (`schemaVersion`, `requestId`). A code-mode renderer writes
   an `@integer` comment line for every integer, and the full schemas still say integer.

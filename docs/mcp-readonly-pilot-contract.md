@@ -849,6 +849,8 @@ changes, only the order of rows within two arrays. This section wins over the #7
 
 ## Tool catalog
 
+*Amended by [#1744: the 16 older tools are removed](amendments/mcp-readonly-pilot-contract/1744-remove-legacy-catalog.md).*
+
 ### `trellis_workspace_describe` (W1)
 
 *Proposed amendment [#1744: Explore workspace inventory and startup failures](amendments/mcp-readonly-pilot-contract/1744-explore-workspace-target.md#declaration).*
