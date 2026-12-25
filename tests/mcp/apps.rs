@@ -567,6 +567,16 @@ async fn endpoints_after_the_rules_file_is_removed_answer_the_unruled_core() {
     assert_eq!(ruled["meta"]["endpoints"]["query"]["extracted"], true);
     assert!(!rows(&ruled, "endpoint").is_empty());
     fs::remove_file(checkout.identity.root.join(".trellis/rules.toml")).unwrap();
+    // Until the unruled core is there, a read waits for it: never the ruled core's answer.
+    let answer = session.explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
+        "aspects":["endpoints"],"detail":"full"}));
+    if answer["error"]["code"] != "building" {
+        success(&answer);
+        let early = section(&answer, "endpoints");
+        let query = &early["meta"]["endpoints"]["query"];
+        assert_eq!(query["extracted"], false, "{answer}");
+        assert!(rows(early, "endpoint").is_empty(), "{answer}");
+    }
     checkout.built().await;
     let removed = endpoints(&mut session, ".", "workspace", (0, 50));
     let meta = &removed["meta"]["endpoints"]["query"];
