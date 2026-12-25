@@ -2,6 +2,7 @@
 //! parent.
 use super::CheckoutRuntime;
 use crate::indexer::IndexOptions;
+use crate::store::requests::Request;
 use std::time::{Duration, Instant};
 
 /// A waiter does not change an accepted row on contention. Only direct,
@@ -19,9 +20,9 @@ pub(super) fn cli_index_contention(error: anyhow::Error, deadline: Instant) -> a
 }
 
 pub(super) fn cli_index_request(
-    mut read: impl FnMut() -> anyhow::Result<Option<crate::store::requests::Request>>,
+    mut read: impl FnMut() -> anyhow::Result<Option<Request>>,
     deadline: Instant,
-) -> anyhow::Result<Option<crate::store::requests::Request>> {
+) -> anyhow::Result<Option<Request>> {
     loop {
         match read() {
             Ok(row) => return Ok(row),
@@ -34,11 +35,7 @@ pub(super) fn cli_index_request(
 }
 
 /// The CLI error for a failed request: its code first, then the recorded reason, if any.
-fn failed_request_error(
-    row: &crate::store::requests::Request,
-    fallback: &str,
-    suffix: &str,
-) -> anyhow::Error {
+fn failed_request_error(row: &Request, fallback: &str, suffix: &str) -> anyhow::Error {
     let (code, reason) =
         crate::store::requests::split_error(row.error_code.as_deref().unwrap_or(fallback));
     match reason {
@@ -57,6 +54,16 @@ impl CheckoutRuntime {
     pub fn cli_gc_run(&self) -> anyhow::Result<serde_json::Value> {
         let resources = self.resources()?;
         resources.store.verify_root()?;
+        // Hold the request until the runtime has closed and its worker has ended.
+        #[cfg(all(feature = "test-support", unix))]
+        if let Some(path) = std::env::var_os("TRELLIS_TEST_GC_RUN_SOCKET") {
+            use std::io::Write;
+            let _ = std::os::unix::net::UnixStream::connect(path)
+                .and_then(|mut hook| hook.write_all(b"G"));
+            crate::testing::wait_until("the worker's end", || {
+                resources.scheduler.worker_ended_for_tests()
+            });
+        }
         let report = resources.scheduler.run_gc_now(GC_RUN_WAIT)?;
         Ok(serde_json::to_value(report)?)
     }
@@ -271,58 +278,23 @@ impl CheckoutRuntime {
         // checkout worker may reconcile and claim this row. A CLI waiter
         // never creates a second writer or re-enqueues an uncertain job.
         let accepted = resources.scheduler.enqueue_index(options, None)?;
-        let mut busy_deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            // Record the terminal-commit count before re-reading, so a COMMIT
-            // between the read and the wait is never missed (Decision 0009 §8).
-            let seen = resources.store.terminal_generation();
-            let row = cli_index_request(
-                || resources.store.request_by_id(&accepted.id),
-                busy_deadline,
-            )?;
-            busy_deadline = Instant::now() + Duration::from_secs(30);
-            let row =
-                row.ok_or_else(|| anyhow::anyhow!("storage_busy: accepted request disappeared"))?;
-            match row.state.as_str() {
-                "done" => {
-                    let revision = row.revision.ok_or_else(|| {
-                        anyhow::anyhow!("store_unavailable: completed request missing pin")
-                    })?;
-                    let (response, catching_up) = self.evidence_response()?;
-                    response.validate_pin(revision)?;
-                    let mut status = response.status()?;
-                    status.catching_up = catching_up;
-                    let status = response.finish(status)?;
-                    return Ok(
-                        serde_json::json!({"publishedRevision": revision, "status": status}),
-                    );
-                }
-                "failed" => {
-                    return Err(failed_request_error(
-                        &row,
-                        "store_unavailable",
-                        "; inspect job status",
-                    ));
-                }
-                "queued" | "running" if resources.scheduler.stop_requested() => {
-                    anyhow::bail!("{}", super::STOPPING_ACCEPTED);
-                }
-                "queued" | "running" => {
-                    crate::index_coordinator::diagnostic_marker(
-                        "-",
-                        "cli_index_wait",
-                        &format!("id={} state={} seen={seen}", accepted.id, row.state),
-                    );
-                    resources.store.wait_terminal_change(seen);
-                    crate::index_coordinator::diagnostic_marker(
-                        "-",
-                        "cli_index_woke",
-                        &format!("id={}", accepted.id),
-                    );
-                }
-                _ => anyhow::bail!("store_unavailable: invalid request state"),
-            }
+        let row = resources.accepted_request(&accepted.id)?;
+        if row.state == "failed" {
+            return Err(failed_request_error(
+                &row,
+                "store_unavailable",
+                "; inspect job status",
+            ));
         }
+        let revision = row
+            .revision
+            .ok_or_else(|| anyhow::anyhow!("store_unavailable: completed request missing pin"))?;
+        let (response, catching_up) = self.evidence_response()?;
+        response.validate_pin(revision)?;
+        let mut status = response.status()?;
+        status.catching_up = catching_up;
+        let status = response.finish(status)?;
+        Ok(serde_json::json!({"publishedRevision": revision, "status": status}))
     }
 
     pub fn cli_semantic_import(
@@ -331,39 +303,70 @@ impl CheckoutRuntime {
     ) -> anyhow::Result<serde_json::Value> {
         let resources = self.resources()?;
         let accepted = resources.scheduler.enqueue_semantic_import(options)?;
-        let mut busy_deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let seen = resources.store.terminal_generation();
-            let row = cli_index_request(
-                || resources.store.request_by_id(&accepted.id),
-                busy_deadline,
-            )?
+        let row = resources.accepted_request(&accepted.id)?;
+        if row.state == "failed" {
+            return Err(failed_request_error(&row, "index_failed", ""));
+        }
+        let pin = row.revision.ok_or_else(|| {
+            anyhow::anyhow!("store_unavailable: completed semantic request missing pin")
+        })?;
+        let report = resources
+            .store
+            .semantic_batch_report_at(pin, &options.descriptor_sha256)?
+            .ok_or_else(|| {
+                anyhow::anyhow!("store_unavailable: completed semantic request missing report")
+            })?;
+        Ok(serde_json::json!({"requestId":accepted.id,"publishedRevision":pin,"report":report}))
+    }
+}
+
+impl super::ActiveResources {
+    fn accepted_request(&self, id: &str) -> anyhow::Result<Request> {
+        wait_for_request(&self.store, &self.scheduler, id, || {
+            self.store.request_by_id(id)
+        })
+    }
+}
+
+/// Wait until the accepted request `id`, as `read` finds it, is `done` or `failed`. The wait
+/// also ends when the daemon stops, and when the runtime closed with the request still open:
+/// its worker is gone, and a newer runtime is not this waiter's to follow (#1889).
+pub(crate) fn wait_for_request(
+    store: &crate::store::Store,
+    scheduler: &crate::http::DaemonState,
+    id: &str,
+    mut read: impl FnMut() -> anyhow::Result<Option<Request>>,
+) -> anyhow::Result<Request> {
+    let mut busy_deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        // Record the wake count before re-reading, so a COMMIT or a close between the read
+        // and the wait is never missed (Decision 0009 §8).
+        let seen = store.terminal_generation();
+        // Before the row: a request that finished just before the close is then read finished.
+        let closed = scheduler.runtime_phase() == crate::http::RuntimePhase::Retired;
+        let row = cli_index_request(&mut read, busy_deadline)?
             .ok_or_else(|| anyhow::anyhow!("storage_busy: accepted request disappeared"))?;
-            busy_deadline = Instant::now() + Duration::from_secs(30);
-            match row.state.as_str() {
-                "done" => {
-                    let pin = row.revision.ok_or_else(|| {
-                        anyhow::anyhow!("store_unavailable: completed semantic request missing pin")
-                    })?;
-                    let report = resources
-                        .store
-                        .semantic_batch_report_at(pin, &options.descriptor_sha256)?
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "store_unavailable: completed semantic request missing report"
-                            )
-                        })?;
-                    return Ok(
-                        serde_json::json!({"requestId":accepted.id,"publishedRevision":pin,"report":report}),
-                    );
-                }
-                "failed" => return Err(failed_request_error(&row, "index_failed", "")),
-                "queued" | "running" if resources.scheduler.stop_requested() => {
-                    anyhow::bail!("{}", super::STOPPING_ACCEPTED);
-                }
-                "queued" | "running" => resources.store.wait_terminal_change(seen),
-                _ => anyhow::bail!("store_unavailable: invalid request state"),
+        busy_deadline = Instant::now() + Duration::from_secs(30);
+        match row.state.as_str() {
+            "done" | "failed" => return Ok(row),
+            "queued" | "running" if scheduler.stop_requested() => {
+                anyhow::bail!("{}", super::STOPPING_ACCEPTED);
             }
+            "queued" | "running" if closed => anyhow::bail!("{}", super::CLOSED_ACCEPTED),
+            "queued" | "running" => {
+                crate::index_coordinator::diagnostic_marker(
+                    "-",
+                    "cli_index_wait",
+                    &format!("id={id} state={} seen={seen}", row.state),
+                );
+                store.wait_terminal_change(seen);
+                crate::index_coordinator::diagnostic_marker(
+                    "-",
+                    "cli_index_woke",
+                    &format!("id={id}"),
+                );
+            }
+            _ => anyhow::bail!("store_unavailable: invalid request state"),
         }
     }
 }

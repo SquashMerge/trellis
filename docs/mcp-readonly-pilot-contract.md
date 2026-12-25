@@ -1425,6 +1425,8 @@ interactive-display certification.
 
 ### `trellis_show` (#818)
 
+*Amended by [#1744: `trellis_show` on Explore targets](amendments/mcp-readonly-pilot-contract/1744-show-targets.md): the `preview` set's form takes an Explore target, with these checks, outcomes and side effect.*
+
 **Input**, closed: `{schemaVersion:1,workspace?:string,view:"sequence"|"class"|"source",symbolId?:SyntaxId,lookupKey?:string,path?:Path,line?:UInt,expectedBasis?:Basis}`. `sequence` and `class` take exactly one of `symbolId` or `lookupKey` and no `path` or `line`; `source` takes `path` (as `trellis_read_source` admits it) and `line` (from 1) and no `symbolId` or `lookupKey`. Any other combination, value or field is `invalid_request`, before any read. The `view` field is this tool's own; the inspect tools still have no `view` discriminator.
 
 **Checks**, in the call's admitted snapshot, in the order the #787 deep link applies them:
@@ -1486,6 +1488,8 @@ Before read admission has sampled `catchingUp`, a `too_many_requests` or `deadli
 | `daemon_unavailable` | Daemon connection/start/reconnect unavailable after bounded attempts; true. |
 | `daemon_stopping` | The call's reconnect reached a daemon that is stopping ([#1293](#amendment-1293-daemon_stopping)); nothing was admitted. True: a later call reaches the successor. |
 | `outcome_unknown` | Acknowledgement for an ambiguous mutation was lost; false, inspect request/job status instead of replaying automatically. |
+
+*Amended by [#1877: a temporary architecture build failure is retryable](amendments/mcp-readonly-pilot-contract/1877-temporary-build-failure.md): `store_unavailable` is then true in Explore and the `preview` set's `trellis_show`.*
 
 For each original tool, the closed output-schema failure enum includes **all seventeen** codes above, including `unsupported_encoding`, `root_changed`, `workspace_selection_failed`, `checkout_capacity`, `daemon_unavailable`, `daemon_stopping` and `outcome_unknown`. Its closed top-level success and failure shapes have `workspace` and `catchingUp` only after resolution. Before resolution, ordinary argument failures (`invalid_request` or `range_too_large`) have neither answering fields nor an attempted workspace; invalid-workspace-type failures additionally include a tagged `attemptedWorkspace`. Selection and pre-resolution admission failures also have a tagged `attemptedWorkspace` and no answering fields. Each of these closed shapes is a branch of every tool's output schema, so `structuredContent` alone validates on either outcome. Sanitize error messages: no SQL, source, credentials or absolute roots. After protocol acceptance, validate application fields, then apply capacity (Decision 0009 §7), then check the opened root pathname and `(device,inode)` before read admission, readiness, basis comparison, object lookup, hash comparison and range/materialization, in that order; repeat the root check at final eligibility before sending. A moved/replaced/missing root at either check takes `root_changed` over a pin, lookup, or unsent success and returns `currentBasis:null`. Startup gives `index_not_ready` before comparing a complete pin; stale complete pin conflicts before not_found; hash guard follows successful cached path lookup. A selected encoding error is not store corruption and requests no repair. Cancellation overrides all unsent outcomes.
 

@@ -1,12 +1,12 @@
 # Known limitations
 
-What Trellis 0.1 doesn't do yet. If you're new to Trellis, start with the [quickstart](quickstart.md).
+What Trellis doesn't do yet. If you're new to Trellis, start with the [quickstart](quickstart.md).
 
 ## Performance
 
-The combined native-index and semantic-import [performance gate (#61)](https://github.com/SquashMerge/trellis/issues/61) remains open. [The 0.1 scope](https://github.com/SquashMerge/trellis/issues/529) treats it as a known limitation, not a release blocker. Large repositories can take minutes to index and import.
+Large repositories can take minutes to index and import. The time, memory and storage targets have not been measured on the current code; that is [#1551](https://github.com/SquashMerge/trellis/issues/1551).
 
-These are **historical measurements**, not a benchmark of the current release candidate: the [corrected 2026-10-31 campaign](https://github.com/SquashMerge/trellis/issues/61#issuecomment-6539835295), on commit `516442d0`, using synthetic four-language repositories and the Apple M5 Pro / 64 GB reference host. Times cover full native indexing, semantic import and publication, but exclude producer execution and search embedding work.
+These are **historical measurements**, not a benchmark of the current release: the [corrected 2026-10-31 campaign](https://github.com/SquashMerge/trellis/issues/61#issuecomment-6539835295), on commit `516442d0`, using synthetic four-language repositories and the Apple M5 Pro / 64 GB reference host. Times cover full native indexing, semantic import and publication, but exclude producer execution and search embedding work.
 
 | Repository | Median total | Target | Peak daemon RSS | Steady index size |
 | --- | ---: | ---: | ---: | ---: |
@@ -16,9 +16,7 @@ These are **historical measurements**, not a benchmark of the current release ca
 
 All three missed their time targets; the largest also exceeded the 4 GiB steady-index limit. The storage-to-canonical-evidence ratio was **not measured** because its denominator was not defined. The earlier `20261031b` campaign was contaminated by search embedding work and is not valid evidence.
 
-The [owner's macOS memory ruling](https://github.com/SquashMerge/trellis/issues/61#issuecomment-6543241975) uses lifetime peak physical footprint, not RSS, for the gate. SMALL's observed footprint was about 485 MB, within the 512 MiB limit but with little headroom. [#511](https://github.com/SquashMerge/trellis/issues/511) remains open; it also records a separate 2026-11-01 dogfood observation of 2.31–2.93 GiB idle daemon RSS after imports. That is not the synthetic gate's memory measurement or a guaranteed idle budget.
-
-[#518's profiling](https://github.com/SquashMerge/trellis/issues/518#issuecomment-6543795684) identified serial work and per-row SQLite costs. Its proposed savings are estimates, not measured improvements or a promise that the targets will be met.
+The [owner's macOS memory ruling](https://github.com/SquashMerge/trellis/issues/61#issuecomment-6543241975) uses lifetime peak physical footprint, not RSS, for the gate. SMALL's observed footprint was about 485 MB, within the 512 MiB limit but with little headroom. [#511](https://github.com/SquashMerge/trellis/issues/511) also records a separate 2026-11-01 dogfood observation of 2.31–2.93 GiB idle daemon RSS after imports. That is not the synthetic gate's memory measurement or a guaranteed idle budget.
 
 ### Edits after a large semantic import
 
@@ -30,21 +28,56 @@ An eligible `producer run` import uses witnessed catch-up only while its inputs 
 
 ## Evidence
 
+### What `complete` leaves out
+
+A `complete` answer about calls accounts for every call that Trellis can see by name. Some uses have no such name, and don't make the answer `partial`. `completeness.limits` lists them with every answer:
+
+- **For callers:** aliases, function values, re-exports, dynamic dispatch, implicit calls and procedural macros.
+- **For callees:** function values, dynamic dispatch, implicit calls and procedural macros.
+
+**0 callers in a `complete` answer doesn't prove that a function is unused.** Search the repository's text for its name. That also finds calls that Trellis misses in a [Rust file that several modules load](#rust-files-that-several-modules-load). Trellis's own reference answers don't replace that search: they are about files, not single functions, and leave out uses within the same file, such as a callback passed on where it is defined.
+
+A function can be in use even if its name appears nowhere else:
+
+- it is reached through a trait or an interface, or the language calls it, such as Rust's `Drop` and `Display` or Python's `__iter__`;
+- an attribute or a macro uses it, or builds its name;
+- it is public or exported, and called from outside the repository.
+
 ### Rust macros
 
-Trellis doesn't run compiler macro expansion. It parses the arguments of this fixed list and measures calls inside them:
+**From your source alone,** Trellis doesn't expand macros. It parses the arguments of this fixed list and measures calls inside them:
 
-`assert`, `assert_eq`, `assert_ne`, `debug_assert`, `debug_assert_eq`, `debug_assert_ne`, `dbg`, `eprint`, `eprintln`, `format`, `format_args`, `panic`, `print`, `println`, `todo`, `unreachable`, `vec`, `write`, `writeln`, plus `anyhow`, `bail` and `ensure` from `anyhow`.
+`assert`, `assert_eq`, `assert_ne`, `debug_assert`, `debug_assert_eq`, `debug_assert_ne`, `dbg`, `eprint`, `eprintln`, `format`, `format_args`, `panic`, `print`, `println`, `todo`, `unreachable`, `vec`, `write`, `writeln`, plus `anyhow`, `bail` and `ensure` from `anyhow`. It also measures:
 
-Everything else stays opaque, including `json!`, `matches!`, logging macros such as `tracing::info!`, your own macros, macro definitions, and attributes.
+- **`trace!`, `debug!`, `info!`, `warn!` and `error!`** from `tracing` or `log`, when the first argument is the format string. Forms with fields, such as `info!(user = id(), "…")`, or with `target:`, `parent:` or `name:` stay opaque.
+- **The first argument of `matches!`,** but not its pattern or guard.
 
-A call inside an opaque macro isn't measured, even with `rust-analyzer` imported, so call results and callers omit it. Format strings that name arguments, and named-argument names, also remain gaps inside the allowlisted macros; an argument list that cannot be parsed within the bounds stays opaque. These gaps can make a file [partial](quickstart.md#partial).
+Everything else stays opaque, including `json!`, your own macros, macro definitions, and attributes. Format strings that name arguments, and named-argument names, also remain gaps inside the measured macros; an argument list that cannot be parsed within the bounds stays opaque. These gaps can make a file [partial](quickstart.md#partial).
 
-Sequence still treats **every** Rust macro as a boundary, including the allowlisted macros whose calls are measured for call results. It shows an `Opaque macro/unsafe/const boundary`. Recognized logging macros instead show a logging boundary, which is [hidden by default](#sequence-diagrams-are-not-traces). See [the macro decision](semantic-evidence/decisions/0019-rust-expression-macro-measurement.md).
+**With rust-analyzer's [resident server](quickstart.md#keep-evidence-fresh-with-a-resident-server),** the lists of a function's callers and callees also include calls inside other macros and calls that a macro writes itself. These limits remain:
+
+- **Only the server finds them.** A manual `producer run` doesn't, and neither does an automatic run that couldn't use the server; after such an automatic run, Trellis says that calls written by macros may be missing. With the server set up, Trellis follows a manual run with an automatic one that adds them, unless the manual run used other settings, such as `--cargo-features`.
+- **Functions that a macro creates aren't listed as declarations,** so calls to them have no target ([#1690](https://github.com/SquashMerge/trellis/issues/1690)).
+- **Large repositories can pass a size limit.** The list of macro-written calls may take 128 MiB per run. Past that, the run falls back to the normal command and has none of them ([#1849](https://github.com/SquashMerge/trellis/issues/1849)).
+- **Reference answers for Rust are rarely `complete`,** because any file with an opaque macro counts as a possible gap, whatever you asked about ([#1789](https://github.com/SquashMerge/trellis/issues/1789)).
+
+Sequence still treats **every** Rust macro as a boundary, including the macros whose calls are measured for call results. It shows an `Opaque macro/unsafe/const boundary`. Recognized logging macros instead show a logging boundary, which is [hidden by default](#sequence-diagrams-are-not-traces). See [the macro decision](semantic-evidence/decisions/0019-rust-expression-macro-measurement.md).
+
+### Rust files that several modules load
+
+A Rust file can belong to more than one module, for example through `#[path]`. rust-analyzer resolves the calls written in it for one of those modules only. The callers of a function that such a file reaches through another module can therefore miss that call and still say `complete` ([#1819](https://github.com/SquashMerge/trellis/issues/1819)).
+
+### Nested Cargo workspaces
+
+A Cargo workspace inside your repository, but outside the root workspace, is analysed alone. A `path` dependency that leads out of it isn't resolved, so calls through that dependency get no semantic target from rust-analyzer. A run covers at most 16 of them; the rest keep syntax evidence only ([#1636](https://github.com/SquashMerge/trellis/issues/1636)).
+
+### Large files
+
+A source file over 2 MiB isn't read, and a producer sees only a placeholder for it. Its declarations, calls and references are missing from both kinds of evidence ([#1746](https://github.com/SquashMerge/trellis/issues/1746)).
 
 ### Class relationships
 
-Classes shows declarations, fields and methods. It draws no inheritance or implementation edges, in any language, and says `No proven class relationships`. `extends`, `implements` and derives are kept only as unverified syntax, and type names stay as hints. Drawing edges from proven semantic relationships is [open work (#512)](https://github.com/SquashMerge/trellis/issues/512), not a 0.1 capability.
+Classes shows declarations, fields and methods. It draws no inheritance or implementation edges, in any language, and says `No proven class relationships`. `extends`, `implements` and derives are kept only as unverified syntax, and type names stay as hints. Drawing edges from proven semantic relationships is [open work (#512)](https://github.com/SquashMerge/trellis/issues/512).
 
 ### Python calls with more than one target
 
@@ -73,9 +106,10 @@ Semantic evidence is tied to one version of the checkout's files in the producer
 Automatic producer re-runs ([quickstart](quickstart.md#automatic-re-runs-optional)) have these limits:
 
 - **Off by default.** Nothing starts until you enable a producer in `.trellis/producers.toml` and one manual run of it has imported. A missing, changed-toolchain or replaced-checkout approval needs a new manual run.
-- **A run is expensive.** It is the same run a manual `producer run` makes: a build or analysis of the whole checkout, with the producer's own CPU, memory and disk use, and one more published revision per import.
-- **A 60-second floor and two gates.** `minIntervalSecs` cannot be set below 60, and a start is skipped on battery or at a load at or above the CPU count. Where the power state or load can't be read, the gate doesn't apply. The gates are checked at start only.
+- **A run without a [resident server](quickstart.md#keep-evidence-fresh-with-a-resident-server) is expensive.** It is the same run a manual `producer run` makes: a build or analysis of the whole checkout, with the producer's own CPU, memory and disk use, and one more published revision per import.
+- **A 60-second floor and two gates.** `minIntervalSecs` cannot be set below 60 (5 with `resident = true`), and a start is skipped on battery or at a load at or above the CPU count. Where the power state or load can't be read, the gate doesn't apply. The gates are checked at start only.
 - **A manifest change makes every producer due.** A change to a manifest, lockfile or project config (the root and nested inputs Trellis hashes, such as `Cargo.toml`, `package.json`, a `tsconfig.json` or a `.gitignore`) makes every producer with an imported run due, whatever language the file belongs to, because those inputs are compared checkout-wide (#1327).
+- **The memory limit can miss memory on a busy Mac.** macOS compresses memory that hasn't been used recently, and the limit doesn't count it. A producer can then use more than its limit, and `producer status` shows too low a figure ([#1847](https://github.com/SquashMerge/trellis/issues/1847)).
 - **Manual overrides aren't used.** Automatic runs re-derive settings from your project's files; options such as `--cargo-features` that you passed to a manual run are not stored in the approval.
 - **The rate limit and the failure back-off survive a restart.** They are restored from the producer's newest automatic run record, and lapse only if count retention has pruned it.
 - **Some failures are remembered only for the checkout runtime's lifetime, until the checkout is reactivated.** A failure that happens before a run record is written (a refused plan preparation, an error before the run starts, a thread that could not start) is not saved. Each time the checkout is reactivated, Trellis tries it once more at an unchanged head; the attempt is cheap and starts no producer.
@@ -144,13 +178,11 @@ A producer plan reads each producer's settings from the project's own files ([#7
 - **`rust-analyzer.toml`.** `rust-analyzer scip` 1.99.1 doesn't read it (probed 2026-11-10 on 1.98.1 and 2026-11-28 on 1.99.1), so the plan doesn't capture or hash it. Cargo features come from the manifests, or from `--cargo-features`.
 - **The Python environment.** The plan doesn't detect or activate a `.venv`.
 
-## Not in 0.1
+## Not included
 
 - Connecting to remote machines over SSH.
 - The Herdr terminal integration (running agents in panes inside Trellis).
 - Design handoff.
-- C4 and Pele class parity.
 - Drawn class edges ([#512](https://github.com/SquashMerge/trellis/issues/512)).
-- CI speed work ([#495](https://github.com/SquashMerge/trellis/issues/495)).
 
-These exclusions follow [the 0.1 scope (#529)](https://github.com/SquashMerge/trellis/issues/529); they are not promises for the next release.
+These are not promises for the next release.

@@ -25,7 +25,7 @@ pub(super) fn answer(
         response,
         Some(Inventories {
             documents,
-            configuration,
+            configuration: Some(configuration),
         }),
         check,
     )?;

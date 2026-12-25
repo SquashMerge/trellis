@@ -13,7 +13,7 @@ const QUIET: [(&str, &str); 3] = [
 ];
 
 /// A compact answer's warning codes, in the order it lists them.
-pub(super) const CODES: [&str; 22] = [
+pub(super) const CODES: [&str; 23] = [
     "coverageIncomplete",
     "unprovenSites",
     "unprovenMentions",
@@ -35,6 +35,7 @@ pub(super) const CODES: [&str; 22] = [
     "staleTarget",
     "bindingAmbiguous",
     "noFileSelected",
+    "indexEmpty",
     "syntaxOnly",
 ];
 /// The codes that say which source or site could be missing, more exactly than
@@ -74,14 +75,9 @@ pub(super) fn section(section: &mut Value, unlisted: &[(&'static str, Option<u64
     }
     let mut labels = meta["labels"].take();
     labels["warnings"] = codes;
-    // `paths` left the file out: only this null tells it from an empty file.
-    let left_out = meta["source"].get("contentHash") == Some(&Value::Null);
     clean(&mut meta, &Map::new());
     if !meta.is_object() {
         meta = json!({});
-    }
-    if left_out {
-        meta["source"]["contentHash"] = Value::Null;
     }
     if !defaults.is_empty() {
         meta["defaults"] = Value::Object(defaults);
@@ -574,10 +570,7 @@ fn header(meta: &mut Value, verdicts: Vec<Value>) {
     if meta["source"].is_object() {
         let source = &mut meta["source"];
         source["path"] = source["document"]["path"].take();
-        omit(source, &["document", "startLine", "endLine"]);
-        if !source["contentHash"].is_null() {
-            omit(source, &["contentHash"]);
-        }
+        omit(source, &["contentHash", "document", "startLine", "endLine"]);
     }
     if meta["metrics"].is_object() {
         reported(&mut meta["metrics"], &["partialFileCount"]);

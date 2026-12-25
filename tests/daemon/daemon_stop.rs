@@ -293,3 +293,23 @@ fn a_stop_leaves_a_held_claim_running_and_the_next_activation_completes_it() {
         fixture.request_states() == ["done"]
     });
 }
+
+/// #1889: a `gc --run` that reaches its checkout only after the stop closed it is answered, so
+/// the stop, which waits for every open connection, finishes.
+#[test]
+fn a_stop_is_not_held_up_by_a_gc_run_that_arrives_after_the_close() {
+    let fixture = fixture();
+    let (gc_hook, gc_path) = fixture.hook("gc.sock");
+    let mut daemon = fixture.daemon(&[("TRELLIS_TEST_GC_RUN_SOCKET", &gc_path)]);
+    let mut gc = fixture.cli();
+    gc.args(["gc", "--run", "--workspace"]).arg(&fixture.root);
+    let mut gc = fixture.spawn("gc", gc);
+    // From here the request waits for its runtime to close, then goes on.
+    drop(arrival(&gc_hook, b'G'));
+    let mut stop = fixture.cli();
+    stop.args(["daemon", "stop"]);
+    let mut stop = fixture.spawn("stop", stop);
+    assert!(stop.exit("daemon stop").success(), "{}", stop.stderr());
+    assert!(daemon.exit("stopped daemon").success());
+    assert!(!gc.exit("gc --run during the stop").success());
+}

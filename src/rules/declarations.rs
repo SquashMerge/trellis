@@ -6,6 +6,7 @@ use super::{
     glob_matches, identity, native_evidence, parse_bases,
 };
 use crate::{
+    closures::Closures,
     native_evidence::{Declaration, DeclarationRole},
     references::{parallel_check::RequestCheck, work::Work},
 };
@@ -142,6 +143,40 @@ pub(super) struct DocumentRows {
     pub(super) work: Work,
 }
 
+/// #1872: the declaration that each closure's calls count for, and that declaration's closures.
+#[derive(Default)]
+struct ClosureCalls<'a> {
+    holders: BTreeMap<&'a str, &'a Declaration>,
+    inner: BTreeMap<&'a str, BTreeSet<&'a str>>,
+}
+
+impl<'a> ClosureCalls<'a> {
+    fn of(doc: &'a crate::references::DocumentInput) -> Result<Self> {
+        let closures = Closures::new(&doc.declarations, &mut || {
+            Ok(Some(doc.file.text.as_bytes().into()))
+        })?;
+        let counted_for: BTreeMap<_, _> = closures.counted_for().collect();
+        let mut calls = Self::default();
+        if counted_for.is_empty() {
+            return Ok(calls);
+        }
+        let declarations: BTreeMap<_, _> = doc
+            .declarations
+            .iter()
+            .map(|d| (d.syntax_id.as_str(), d))
+            .collect();
+        for d in &doc.declarations {
+            let id = d.syntax_id.as_str();
+            if let Some(holder) = counted_for.get(id).and_then(|id| declarations.get(id)) {
+                calls.holders.insert(id, holder);
+                let held = calls.inner.entry(holder.syntax_id.as_str());
+                held.or_default().insert(id);
+            }
+        }
+        Ok(calls)
+    }
+}
+
 pub(super) fn evaluate_document(
     config: &Config,
     targets: &Targets<'_>,
@@ -171,6 +206,8 @@ pub(super) fn evaluate_document(
             }
         }
     }
+    // Read at the first declaration a rule selects, like the callers.
+    let mut closures = None;
     for d in &doc.declarations {
         check()?;
         for rule in &config.rules {
@@ -181,6 +218,20 @@ pub(super) fn evaluate_document(
             check()?;
             let selected = selection(&config.roles[&rule.role], d, bases.get(&d.syntax_id));
             if selected == Some(false) {
+                continue;
+            }
+            let closures = match &mut closures {
+                Some(closures) => closures,
+                None => closures.insert(ClosureCalls::of(doc)?),
+            };
+            // The role selects the declaration these calls count for: one instance has them.
+            if let Some(holder) = closures.holders.get(d.syntax_id.as_str())
+                && selection(
+                    &config.roles[&rule.role],
+                    holder,
+                    bases.get(&holder.syntax_id),
+                ) != Some(false)
+            {
                 continue;
             }
             let mut unresolved = Vec::new();
@@ -201,8 +252,16 @@ pub(super) fn evaluate_document(
                     "bounded_work: rule constraint budget"
                 );
                 check()?;
-                let (status, reason, mut evidence) =
-                    constraint(config, targets, &anchors, doc, d, c, &mut work, check)?;
+                let (status, reason, mut evidence) = constraint(
+                    config,
+                    targets,
+                    &anchors,
+                    doc,
+                    (d, closures.inner.get(d.syntax_id.as_str())),
+                    c,
+                    &mut work,
+                    check,
+                )?;
                 let callers = match &mut callers {
                     Some(callers) => callers,
                     None => callers.insert(crate::references::callers::Callers::new(doc, check)?),
@@ -286,14 +345,15 @@ pub(super) const UNASSIGNED: &str = "$unassigned";
 /// its target is such a declaration. A required edge is proven by one counted binding; a
 /// forbidden one deviates on one. A forbidden call conforms only when every measured call
 /// of the declaration is bound, in a document the producer covers completely. Absence of a
-/// required edge never establishes a violation.
+/// required edge never establishes a violation. The calls of the closures that count for the
+/// declaration are among its measured calls (#1872).
 #[allow(clippy::too_many_arguments)]
 fn constraint(
     config: &Config,
     targets: &Targets<'_>,
     anchors: &BTreeMap<&str, &crate::references::SemanticAnchor>,
     doc: &crate::references::DocumentInput,
-    d: &Declaration,
+    (d, closures): (&Declaration, Option<&BTreeSet<&str>>),
     c: &Constraint,
     work: &mut Work,
     check: &mut impl FnMut() -> Result<()>,
@@ -310,11 +370,10 @@ fn constraint(
             .and_then(|target| selection(role, target, None))
     };
     if calls {
-        for call in doc
-            .calls
-            .iter()
-            .filter(|call| call.owner_syntax_id == d.syntax_id)
-        {
+        for call in doc.calls.iter().filter(|call| {
+            call.owner_syntax_id == d.syntax_id
+                || closures.is_some_and(|ids| ids.contains(call.owner_syntax_id.as_str()))
+        }) {
             ensure!(work.charge(1), "bounded_work: rule evidence budget");
             check()?;
             evidence.push(json!({"document":call.document,"revisionId":call.revision_id,"range":call.range,"kind":"call","syntaxId":call.owner_syntax_id,"callId":call.id,"provenanceId":call.provenance_id}));

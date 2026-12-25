@@ -200,7 +200,7 @@ pub fn new_with_config(
         timed_work_delayed: AtomicBool::new(false),
         startup_release_pass: AtomicBool::new(false),
         gc_last_check: Mutex::new(Instant::now() - Duration::from_secs(3600)),
-        gc_run: Mutex::new(None),
+        gc_run: Mutex::default(),
         gc_run_next: AtomicU64::new(0),
         #[cfg(test)]
         test_queue_before_stream: crate::store::TestOneShotHook::default(),
@@ -827,11 +827,13 @@ impl DaemonState {
         let id = self.gc_run_next.fetch_add(1, Ordering::AcqRel);
         {
             let mut slot = self.gc_run.lock().unwrap();
-            anyhow::ensure!(
-                slot.is_none(),
-                "storage_busy: another gc --run request is pending"
-            );
-            *slot = Some(GcRunTicket { id, reply });
+            match *slot {
+                GcRunSlot::Empty => *slot = GcRunSlot::Pending(GcRunTicket { id, reply }),
+                GcRunSlot::Pending(_) => {
+                    anyhow::bail!("storage_busy: another gc --run request is pending")
+                }
+                GcRunSlot::Closed => anyhow::bail!(GC_RUN_CLOSED),
+            }
         }
         let _withdraw = WithdrawGcRun {
             slot: &self.gc_run,
@@ -852,8 +854,15 @@ impl DaemonState {
             RuntimeState::Ready(session) => session.clone(),
             _ => return,
         };
-        let Some(ticket) = self.gc_run.lock().unwrap().take() else {
-            return;
+        let ticket = {
+            let mut slot = self.gc_run.lock().unwrap();
+            match std::mem::take(&mut *slot) {
+                GcRunSlot::Pending(ticket) => ticket,
+                other => {
+                    *slot = other;
+                    return;
+                }
+            }
         };
         let _step = self.step_lock.lock().unwrap();
         let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -864,13 +873,12 @@ impl DaemonState {
         let _ = ticket.reply.try_send(report);
     }
 
-    /// A retiring worker answers a pending `gc --run` rather than leaving it to
-    /// its waiter's deadline.
-    pub(super) fn fail_requested_gc(&self) {
-        if let Some(ticket) = self.gc_run.lock().unwrap().take() {
-            let _ = ticket
-                .reply
-                .try_send(Err(anyhow::anyhow!("index_not_ready: checkout released")));
+    /// A worker that ends answers a pending `gc --run`, and closes the slot for good: a
+    /// later request is refused at once, since no worker would answer it (#1889).
+    pub(super) fn close_requested_gc(&self) {
+        let slot = std::mem::replace(&mut *self.gc_run.lock().unwrap(), GcRunSlot::Closed);
+        if let GcRunSlot::Pending(ticket) = slot {
+            let _ = ticket.reply.try_send(Err(anyhow::anyhow!(GC_RUN_CLOSED)));
         }
     }
 
@@ -1866,16 +1874,28 @@ pub(super) struct GcRunTicket {
     reply: std::sync::mpsc::SyncSender<anyhow::Result<crate::store::topology::GcRunReport>>,
 }
 
+const GC_RUN_CLOSED: &str = "index_not_ready: checkout released";
+
+/// Where a `gc --run` waits for the checkout's worker.
+#[derive(Default)]
+pub(super) enum GcRunSlot {
+    #[default]
+    Empty,
+    Pending(GcRunTicket),
+    /// The worker ended.
+    Closed,
+}
+
 /// Clears the pending ticket only if it is still the waiter's own.
 struct WithdrawGcRun<'a> {
-    slot: &'a Mutex<Option<GcRunTicket>>,
+    slot: &'a Mutex<GcRunSlot>,
     id: u64,
 }
 impl Drop for WithdrawGcRun<'_> {
     fn drop(&mut self) {
         let mut slot = self.slot.lock().unwrap_or_else(|error| error.into_inner());
-        if slot.as_ref().is_some_and(|ticket| ticket.id == self.id) {
-            *slot = None;
+        if matches!(&*slot, GcRunSlot::Pending(ticket) if ticket.id == self.id) {
+            *slot = GcRunSlot::Empty;
         }
     }
 }
