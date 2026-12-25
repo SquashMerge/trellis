@@ -15,6 +15,7 @@ mod semantic_batch_support;
 
 mod apps_endpoints;
 mod attribute_strings;
+mod build_failure;
 mod call_paging;
 mod declaration_rules;
 mod explore_candidate_labels;
