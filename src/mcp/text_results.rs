@@ -1,8 +1,9 @@
 //! `trellis mcp --text-results` (#1825): the whole result in the tool result's text, for MCP
 //! clients that show the model only the text.
 //!
-//! The relay's stdout goes through [`TextResults`], which rewrites each complete line. The
-//! daemon and every size decision are unaware of it, so both forms carry the same data.
+//! The relay's stdout goes through [`TextResults`], which rewrites each complete line and
+//! changes no data. The relay also tells the daemon the mode when it attaches (#1852), which
+//! only ends compact Explore pages earlier.
 //! A rewritten line is under twice the default line: escaping compact JSON adds one byte to
 //! each `"` and `\` and nothing else.
 use serde_json::{Value, json};

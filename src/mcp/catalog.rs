@@ -159,6 +159,8 @@ pub fn authored() -> Vec<Value> {
                 textual_completeness(defs);
             }
         }
+        macro_fields(defs, native);
+        closure_fields(defs, native);
         defs["ReferenceItem"] = reference_item_schema(graph);
         // #1690: producer calls, a second variant of a call list's rows; a graph samples them.
         defs["ProducerCallItem"] = producer_call_schema(graph);
@@ -234,6 +236,47 @@ pub fn authored() -> Vec<Value> {
     entries.push(super::architecture::rules_for_entry());
     entries.push(super::metrics::entry());
     entries
+}
+
+/// #1852: a call written in a macro call says so, as does a graph edge whose every site is one.
+fn macro_fields(defs: &mut Value, native: &str) {
+    let rows: &[&str] = match native {
+        "callers" => &["IncomingCaller", "CompactIncomingCaller"],
+        "calls" => &["CallItem", "CompactCallItem"],
+        _ => &["GraphEdge"],
+    };
+    for row in rows {
+        defs[row]["properties"]["inMacro"] = json!({"const":true});
+    }
+}
+
+/// #1855, #1852: a graph links a closure to its nearest named function, and a call of either
+/// list says when it runs in a closure.
+fn closure_fields(defs: &mut Value, native: &str) {
+    let rows: &[&str] = match native {
+        "calls" => &["CallItem", "CompactCallItem"],
+        "callers" => &["IncomingCaller", "CompactIncomingCaller"],
+        "result" => &["Declaration", "CompactDeclaration"],
+        _ => return,
+    };
+    for row in rows {
+        defs[row]["properties"]["inClosure"] = json!({"const":true});
+    }
+    if native != "result" {
+        return;
+    }
+    let key = "stableLookupKey";
+    defs["Declaration"]["properties"][key] = json!({"minLength":1,"type":["string","null"],
+        "description":"With inClosure: the key of the nearest named function, null without one."});
+    defs["Frontier"]["properties"]["reason"]["enum"]
+        .as_array_mut()
+        .expect("frontier reasons")
+        .push(json!("closure"));
+    defs["GraphResult"]["properties"]["contains"] = json!({"type":"array",
+        "description":"Function `from` contains closure `to`. Not a call: the closure may run later or never. Uses no depth.",
+        "items":{"type":"object","additionalProperties":false,"properties":{
+            "from":{"$ref":"#/$defs/SyntaxId"},"to":{"$ref":"#/$defs/SyntaxId"}},
+            "required":["from","to"]}});
 }
 
 /// #1795: the incoming-calls `Completeness` and its `list` marker gain `textual`, the gap
@@ -368,8 +411,8 @@ pub(super) fn producer_call_schema(graph: bool) -> Value {
         "ownerSyntaxId":nullable("SyntaxId"),"callerLookupKey":{"type":["string","null"]},
         "callerRole":{"type":["string","null"]},
         "targetDocument":{"$ref":"#/$defs/DocumentKey"},"targetSyntaxId":{"$ref":"#/$defs/SyntaxId"},
-        "expansion":expansion_schema(),"freshness":{"$ref":"#/$defs/Freshness"},
-        "provenanceId":{"$ref":"#/$defs/Text"},"origin":reference_origin_schema(),
+        "expansion":expansion_schema(),"inMacro":{"const":true},"inClosure":{"const":true},
+        "freshness":{"$ref":"#/$defs/Freshness"},"provenanceId":{"$ref":"#/$defs/Text"},"origin":reference_origin_schema(),
         "projection":nullable("SemanticProjection")
     },"required":["evidenceTier","use","document","revisionId","range","lines","calleeText",
         "ownerSyntaxId","targetDocument","targetSyntaxId","expansion","freshness",
@@ -390,7 +433,7 @@ fn compact_producer_call_schema(incoming: bool) -> Value {
         "calleeText":{"type":["string","null"]},"calleeTextTruncated":{"const":true},
         "expansion":{"type":"object","additionalProperties":false,"properties":{
             "origin":{"enum":EXPANSION_ORIGINS},"trigger":{"enum":EXPANSION_TRIGGERS}},
-            "required":["origin","trigger"]},
+            "required":["origin","trigger"]},"inMacro":{"const":true},"inClosure":{"const":true},
         "freshness":{"$ref":"#/$defs/Freshness"},"origin":reference_origin_schema()
     },"required":["evidenceTier","use","path","sourceSetId","language","line","calleeText",
         "expansion","freshness"]});
@@ -534,6 +577,7 @@ fn published() -> &'static [Value] {
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Modern discovery also declares the skills extension and the `resources` capability it
 /// requires (#1437); legacy initialize keeps tools and prompts only.
+// Not in the MCP identity: an incompatible change here bumps the relay protocol revision.
 pub fn discover() -> Value {
     json!({"resultType":"complete","ttlMs":0,"cacheScope":"private",
         "supportedVersions":["2026-07-28","2025-11-25"],
@@ -541,6 +585,7 @@ pub fn discover() -> Value {
             "extensions":{super::skills::EXTENSION:{},super::events::EXTENSION:{}}},
         "_meta":{"io.modelcontextprotocol/serverInfo":{"name":"trellis","version":VERSION}}})
 }
+// Not in the MCP identity: an incompatible change here bumps the relay protocol revision.
 pub fn initialize() -> Value {
     json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{},"prompts":{}},
         "serverInfo":{"name":"trellis","version":VERSION}})
@@ -1052,7 +1097,8 @@ mod tests {
                 advertised(OutputSchemas::Full, tools)
             );
         }
-        let identity = crate::daemon::protocol::identity_of(advertise);
+        let identity =
+            crate::daemon::protocol::identity_of(advertise, crate::daemon::protocol::listed);
         assert_eq!(identity, crate::daemon::protocol::mcp_identity());
         assert_eq!(catalog.builds.load(std::sync::atomic::Ordering::SeqCst), 1);
     }

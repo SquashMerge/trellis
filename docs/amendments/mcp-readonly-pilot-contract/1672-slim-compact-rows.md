@@ -45,6 +45,8 @@ once each page's defaults are applied.
 | `reference_unresolved` (at `value`) | `freshness`, `source` (it has no evidence tier or target) |
 | `membership` | `app`, `layer`, `freshness` |
 
+*Amended by [#1852: more fields have a default, and a quiet value needs none](1852-short-compact-answers.md#written-once).*
+
 Document and identity keys share `sourceSetId` and `language` the same way. A key is an
 object with a `path` or `package` at one of these places, and nowhere else:
 
@@ -90,6 +92,8 @@ handle in a compact row: the row carries neither `callerDisplayKey` nor
 
 *Proposed amendment [#1700: compact rows](1700-call-list-paging.md#compact-rows) gives `trellis_incoming_calls` and `trellis_outgoing_calls` these compact call rows, with `data.defaults`.*
 
+*Amended by [#1852: shorter rows in Explore](1852-short-compact-answers.md#rows).*
+
 ## Compact metadata
 
 Each compact reference header (`meta.references.out`, `in` and `users`) replaces
@@ -101,6 +105,8 @@ bindings, with historical sites keeping their claims). A limitation without a co
 keeps its text. The texts are full-only. Every other #1640 metadata rule holds.
 
 *Amended by [#1684: keep `meta.referenceCoverage` and `meta.referenceProvenance` for declaration callers and callees in both detail modes](1684-producer-references-in-native-gaps.md#explore-and-architecture-display).*
+
+*Amended by [#1852: one `limits` list per reference header, and proofs in full detail only](1852-short-compact-answers.md#metadata).*
 
 ## Compact call graph
 
@@ -120,6 +126,8 @@ these changes:
   `callSiteCount`, `effectiveFreshness` and `historicalFreshness`, the first on a
   tie and only when two or more share it, as for Explore. A node or edge whose value
   equals the default leaves the field out.
+
+*Amended by [#1852: an edge whose call sites are all in macros has `inMacro`](1852-short-compact-answers.md#calls-inside-a-macro).*
 
 Nodes, edges, visits, frontiers, `omitted`, `hints`, warnings, `partial` and
 `truncated` are still those of the full answer for the same request, and the byte fit

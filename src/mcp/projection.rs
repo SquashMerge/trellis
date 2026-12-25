@@ -114,6 +114,15 @@ fn producer_call(row: &mut Value, call: &McpProducerReference) -> Result<(), &'s
         row["callerLookupKey"] = json!(caller.lookup_key);
         row["callerRole"] = json!(caller.role);
     }
+    // #1852: the call runs in a closure; a caller's key is its nearest named function's.
+    if site.in_closure {
+        row["inClosure"] = json!(true);
+    }
+    // #1852: the call is written in a macro call, as a native row in one is.
+    let expansion = &row["expansion"];
+    if expansion["origin"] == "source" && expansion["trigger"]["kind"] == "macroInvocation" {
+        row["inMacro"] = json!(true);
+    }
     Ok(())
 }
 
@@ -126,7 +135,7 @@ pub(super) fn compact_producer_call(row: &Value) -> Value {
         "language":document["language"],"line":row["lines"]["start"],
         "calleeText":row["calleeText"],"evidenceTier":row["evidenceTier"],"use":row["use"],
         "freshness":row["freshness"]});
-    for field in ["calleeTextTruncated", "origin"] {
+    for field in ["calleeTextTruncated", "origin", "inMacro", "inClosure"] {
         if let Some(value) = row.get(field) {
             slim[field] = value.clone();
         }
@@ -389,8 +398,17 @@ pub(super) fn with_graph_references(
             .copied()
             .unwrap_or(0);
         // A subject's emitted rows are a prefix of its standalone stream only when no
-        // graph filter narrowed them.
-        let offset = if handoff.broadened.is_empty() {
+        // graph filter narrowed them, and no other subject has some of its rows: a root
+        // closure has its outgoing ones, which its function's stream also holds (#1855).
+        let shares = subjects.iter().any(|closure| {
+            handoff.tool == "trellis_outgoing_calls"
+                && crate::closures::is_closure(closure)
+                && closure.syntax_id != subject.syntax_id
+                && closure.document == subject.document
+                && subject.range.start <= closure.range.start
+                && closure.range.end <= subject.range.end
+        });
+        let offset = if handoff.broadened.is_empty() && !shares {
             shown
         } else {
             0
@@ -2099,6 +2117,14 @@ fn project_outgoing(
                 "evidenceTier":evidence.evidence_tier,"semanticBasis":evidence.semantic_basis,
                 "freshness":evidence.freshness,"staleBecause":[],
                 "historicalFreshness":evidence.historical_freshness,"projection":evidence.projection});
+        // #1852: the call is written in a macro call.
+        if item.source.in_macro {
+            row["inMacro"] = json!(true);
+        }
+        // #1855: the call runs in a closure the declaration contains.
+        if call.owner_syntax_id != result.owner.selected.declaration.syntax_id {
+            row["inClosure"] = json!(true);
+        }
         // #944: compact leaves out the byte-offset site label and the optional name
         // hints; `lines` and `calleeText` locate the call.
         if !compacted {
@@ -2141,7 +2167,12 @@ fn project_outgoing(
         bound: bound_sites,
         unproven: unproven_sites,
         unmeasured: &result.unmeasured,
-        more: completeness::More::of(next, raise_limit),
+        more: match completeness::More::of(next, raise_limit) {
+            completeness::More::None if result.left_out > 0 => {
+                completeness::More::LeftOut(result.left_out as u64)
+            }
+            more => more,
+        },
         offset: from,
         graph: None,
         producer_only: !paging.native(),
@@ -2327,6 +2358,8 @@ pub(super) fn call_graph_reserving(
                 proof["evidence"] = evidence;
             }
             clip_edge_spellings(&mut projected);
+            mark_macro_edges(&mut projected, result);
+            mark_closures(&mut projected, result, node_keys);
             let omitted = json!({"nodes":nodes - result.nodes.len(),
                 "edges":edges - result.edges.len()});
             let mut data = json!({"stableLookupKey":stable_lookup_key,"requested":requested,
@@ -2420,7 +2453,8 @@ pub fn graph_named_nodes(
 /// #1674: a graph's call sites. Bound: edges the graph traversed or ended at an external
 /// target. Unproven: edges cut by missing, unresolved, ambiguous, dispatch, stale or pending
 /// evidence, and in caller mode the counted candidate sites an evidence cut left unread. The
-/// graph's own bounds (depth, nodes, calls, filters, response bytes) cut the relation.
+/// graph's own bounds (depth, nodes, calls, filters, response bytes) cut the relation, and so
+/// does a closure that no named function holds (#1855).
 fn graph_sites<'a>(
     result: &crate::graph_query::GraphResult,
     unmeasured: &'a crate::store::unmeasured::Unmeasured,
@@ -2517,6 +2551,22 @@ fn graph_sites<'a>(
             completeness::More::Bytes
         } else if bounded {
             completeness::More::Bounds
+        } else if result
+            .frontier
+            .iter()
+            .any(|row| row.reason == crate::graph_query::FrontierReason::Closure)
+        {
+            match result.request.direction {
+                crate::graph_query::GraphDirection::Callers => completeness::More::Closure,
+                crate::graph_query::GraphDirection::Callees => completeness::More::LeftOut(
+                    result
+                        .frontier
+                        .iter()
+                        .filter(|row| row.reason == crate::graph_query::FrontierReason::Closure)
+                        .map(|row| row.omitted_calls)
+                        .sum(),
+                ),
+            }
         } else {
             completeness::More::None
         },
@@ -2526,6 +2576,41 @@ fn graph_sites<'a>(
         producer_calls: 0,
         pinned: false,
         omitted_unproven: 0,
+    }
+}
+
+/// #1852: an edge whose every call site is written in a macro call carries `inMacro:true`. An
+/// edge with other sites too carries nothing: a callers list shows each site.
+fn mark_macro_edges(projected: &mut Value, result: &crate::graph_query::GraphResult) {
+    for (edge, source) in projected["edges"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .zip(&result.edges)
+    {
+        if source.macro_call_sites == source.call_site_count {
+            edge["inMacro"] = json!(true);
+        }
+    }
+}
+
+/// #1855: a closure node has no name of its own. It carries `inClosure:true` and the stable
+/// lookup key of its nearest named function, null when no named function holds it.
+fn mark_closures(
+    projected: &mut Value,
+    result: &crate::graph_query::GraphResult,
+    node_keys: &std::collections::BTreeMap<String, String>,
+) {
+    for (node, closure) in projected["nodes"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .zip(&result.nodes)
+        .filter(|(_, node)| crate::closures::is_closure(&node.declaration))
+    {
+        let key = node_keys.get(&closure.declaration.syntax_id);
+        node["declaration"]["stableLookupKey"] = json!(key);
+        node["declaration"]["inClosure"] = json!(true);
     }
 }
 
@@ -2944,8 +3029,7 @@ fn project_incoming(
         let tag = BindingMatch::of(bound, &owner.declaration.syntax_id);
         matches[tag as usize] += 1;
         let evidence = call_evidence(bound, call_projection(semantic, &call.document))?;
-        callers.push(
-                json!({"callId":call.id,"ownerSyntaxId":call.owner_syntax_id,
+        let mut row = json!({"callId":call.id,"ownerSyntaxId":call.owner_syntax_id,
                 "callerDisplayKey":crate::references::display_key(&item.caller),"callerRole":item.caller.role,
                 "doc":document_ref(&refs, version).ok_or("store_unavailable: missing caller ref")?,
                 "lines":item.source.lines.map(|lines| json!({"start":lines.start,"end":lines.end})),
@@ -2955,8 +3039,15 @@ fn project_incoming(
                 "evidenceTier":evidence.evidence_tier,"semanticBasis":evidence.semantic_basis,
                 "freshness":evidence.freshness,"staleBecause":[],
                 "historicalFreshness":evidence.historical_freshness,"projection":evidence.projection,
-                "bindingMatch":tag.as_str()}),
-            );
+                "bindingMatch":tag.as_str()});
+        if item.source.in_macro {
+            row["inMacro"] = json!(true);
+        }
+        // #1852: the caller is a closure; a compact row's key is its nearest named function's.
+        if crate::closures::is_closure(&item.caller) {
+            row["inClosure"] = json!(true);
+        }
+        callers.push(row);
     }
     let mut coverage: Vec<_> = coverage.into_values().collect();
     coverage.sort_by(|a, b| {
@@ -2991,7 +3082,12 @@ fn project_incoming(
         bound: bound_sites,
         unproven: unproven_sites,
         unmeasured: &result.unmeasured,
-        more: completeness::More::of(next, raise_limit),
+        // #1855: no call names a closure, so an empty list says nothing of who runs it.
+        more: if crate::closures::is_closure(&owner.declaration) {
+            completeness::More::Unnamed
+        } else {
+            completeness::More::of(next, raise_limit)
+        },
         offset: from,
         graph: None,
         producer_only: !paging.native(),

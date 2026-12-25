@@ -42,6 +42,8 @@ reports each frontier node's unread candidate caller sites, the name matches the
 filters keep, as callee mode counts a frontier node's unread calls; their
 bindings are not read, so the count can include sites that are not callers.
 
+*Amended by [#1855: the walk goes through a closure to its function](1855-graph-through-closures.md).*
+
 When evidence prevents expansion, a `frontier` row with `reason:"evidence"`
 identifies the node whose callers could not be fully established, gives the
 `boundaryReason`, and counts the known candidate sites cut in `omittedCalls`.

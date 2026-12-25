@@ -5953,6 +5953,12 @@
                               null
                             ]
                           },
+                          "inClosure": {
+                            "const": true
+                          },
+                          "inMacro": {
+                            "const": true
+                          },
                           "lines": {
                             "anyOf": [
                               {
@@ -6121,6 +6127,12 @@
                               "unavailable"
                             ]
                           },
+                          "inClosure": {
+                            "const": true
+                          },
+                          "inMacro": {
+                            "const": true
+                          },
                           "language": {
                             "$ref": "#/$defs/Language"
                           },
@@ -6224,6 +6236,12 @@
                           },
                           "freshness": {
                             "$ref": "#/$defs/Freshness"
+                          },
+                          "inClosure": {
+                            "const": true
+                          },
+                          "inMacro": {
+                            "const": true
                           },
                           "lines": {
                             "anyOf": [
@@ -6365,6 +6383,12 @@
                           },
                           "freshness": {
                             "$ref": "#/$defs/Freshness"
+                          },
+                          "inClosure": {
+                            "const": true
+                          },
+                          "inMacro": {
+                            "const": true
                           },
                           "language": {
                             "$ref": "#/$defs/Language"
@@ -8941,6 +8965,12 @@
                               null
                             ]
                           },
+                          "inClosure": {
+                            "const": true
+                          },
+                          "inMacro": {
+                            "const": true
+                          },
                           "lines": {
                             "$ref": "#/$defs/Range"
                           },
@@ -9079,6 +9109,12 @@
                               "stale",
                               "unavailable"
                             ]
+                          },
+                          "inClosure": {
+                            "const": true
+                          },
+                          "inMacro": {
+                            "const": true
                           },
                           "language": {
                             "$ref": "#/$defs/Language"
@@ -9229,6 +9265,12 @@
                           },
                           "freshness": {
                             "$ref": "#/$defs/Freshness"
+                          },
+                          "inClosure": {
+                            "const": true
+                          },
+                          "inMacro": {
+                            "const": true
                           },
                           "lines": {
                             "anyOf": [
@@ -9382,6 +9424,12 @@
                           },
                           "freshness": {
                             "$ref": "#/$defs/Freshness"
+                          },
+                          "inClosure": {
+                            "const": true
+                          },
+                          "inMacro": {
+                            "const": true
                           },
                           "language": {
                             "$ref": "#/$defs/Language"
@@ -12133,6 +12181,12 @@
                           "freshness": {
                             "$ref": "#/$defs/Freshness"
                           },
+                          "inClosure": {
+                            "const": true
+                          },
+                          "inMacro": {
+                            "const": true
+                          },
                           "lines": {
                             "anyOf": [
                               {
@@ -12522,6 +12576,26 @@
                 "result": {
                   "additionalProperties": false,
                   "properties": {
+                    "contains": {
+                      "description": "Function `from` contains closure `to`. Not a call: the closure may run later or never. Uses no depth.",
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "from": {
+                            "$ref": "#/$defs/SyntaxId"
+                          },
+                          "to": {
+                            "$ref": "#/$defs/SyntaxId"
+                          }
+                        },
+                        "required": [
+                          "from",
+                          "to"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
                     "coverage": {
                       "items": {
                         "$ref": "#/$defs/Coverage"
@@ -12874,6 +12948,9 @@
                               null
                             ]
                           },
+                          "inMacro": {
+                            "const": true
+                          },
                           "projection": {
                             "anyOf": [
                               {
@@ -12976,7 +13053,8 @@
                               "callLimit",
                               "filtered",
                               "responseBytes",
-                              "evidence"
+                              "evidence",
+                              "closure"
                             ]
                           },
                           "targetId": {
@@ -13091,6 +13169,9 @@
                                     ],
                                     "type": "object"
                                   },
+                                  "inClosure": {
+                                    "const": true
+                                  },
                                   "key": {
                                     "$ref": "#/$defs/Key"
                                   },
@@ -13128,6 +13209,14 @@
                                       "production"
                                     ]
                                   },
+                                  "stableLookupKey": {
+                                    "description": "With inClosure: the key of the nearest named function, null without one.",
+                                    "minLength": 1,
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ]
+                                  },
                                   "syntaxId": {
                                     "$ref": "#/$defs/SyntaxId"
                                   }
@@ -13152,6 +13241,9 @@
                               {
                                 "additionalProperties": false,
                                 "properties": {
+                                  "inClosure": {
+                                    "const": true
+                                  },
                                   "kind": {
                                     "$ref": "#/$defs/Kind"
                                   },
