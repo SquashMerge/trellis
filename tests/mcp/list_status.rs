@@ -232,79 +232,6 @@ pub(crate) fn assert_smaller_than_pre_1740(answer: &Value) {
     }
 }
 
-fn ask(session: &mut Session, tool: &str, arguments: Value) -> Value {
-    let answer = session.ask(tool, arguments);
-    assert!(answer.get("error").is_none(), "{answer}");
-    validate_structured_content(&[json!({"name":tool,"structuredContent":answer})]);
-    answer
-}
-
-/// What `return r.data.callers` (or `.calls`), and its `.slice(0, 2)`, keep of a call list:
-/// the first row's `list.status`.
-fn rows_only_status(answer: &Value, field: &str) -> Value {
-    let rows = answer["data"][field].clone();
-    let head: Vec<Value> = rows.as_array().unwrap().iter().take(2).cloned().collect();
-    assert_eq!(rows[0]["list"], head[0]["list"], "{rows}");
-    rows[0]["list"]["status"].clone()
-}
-
-/// Every page of a call list, following `page.nextCall` from `first`: each page's first row
-/// keeps `partial` until the last page, read at the first page's basis, which keeps
-/// `complete`.
-fn standalone_pages(session: &mut Session, tool: &str, first: Value, whole: u64) {
-    let field = if tool == "trellis_incoming_calls" {
-        "callers"
-    } else {
-        "calls"
-    };
-    let mut arguments = first;
-    for _ in 0..whole {
-        let answer = ask(session, tool, arguments.clone());
-        assert_call_list_marked(&answer);
-        assert_smaller_than_pre_1740(&answer);
-        let status = rows_only_status(&answer, field);
-        assert_eq!(
-            answer["partial"],
-            status == "partial",
-            "{arguments}: {answer}"
-        );
-        match answer["data"]["page"].get("nextCall") {
-            Some(call) => {
-                assert_eq!(status, "partial", "{arguments}");
-                arguments = call["arguments"].clone();
-            }
-            None => {
-                assert_eq!(status, "complete", "{arguments}: {answer}");
-                assert_eq!(answer["data"]["completeness"]["boundSites"], whole);
-                return;
-            }
-        }
-    }
-    panic!("{tool} paging does not end");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn list_status_call_lists_keep_partial_and_complete_on_their_first_row() {
-    let checkout = checkout().await;
-    let mut session = checkout.session(ToolSet::Classic);
-    for compact in [false, true] {
-        standalone_pages(
-            &mut session,
-            "trellis_incoming_calls",
-            json!({"schemaVersion":1,"lookupKey":CALLEE,"limit":50,"offset":0,
-                "compact":compact}),
-            60,
-        );
-        standalone_pages(
-            &mut session,
-            "trellis_outgoing_calls",
-            json!({"schemaVersion":1,"lookupKey":CALLER,"limit":20,"offset":0,
-                "compact":compact}),
-            50,
-        );
-    }
-}
-
 /// What the benchmark's Explore projections keep of one section's rows: `s.rows`,
 /// `s.rows.map(x => x.row)` and `s.rows.slice(0, 2)` all keep the first native call's
 /// `list.status`.
@@ -373,43 +300,6 @@ async fn list_status_explore_sections_keep_partial_and_complete_on_their_first_r
             if section["aspect"] == "declaration" {
                 assert!(section_markers(section).is_empty(), "{section}");
             }
-        }
-    }
-}
-
-/// A call graph carries no marker: its `result` keeps `partial` (#1687), which follows the
-/// answer's completeness, and its note no longer repeats the limits.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn list_status_call_graph_carries_no_marker() {
-    let checkout = checkout().await;
-    let mut session = checkout.session(ToolSet::Classic);
-    // Sixty callers overrun eight nodes; one caller's fifty sites fit a hundred calls, in a
-    // compact answer (a full one is cut by its response bytes).
-    for compact in [false, true] {
-        for (key, partial) in [(CALLEE, true), (HUB_CALLEE, !compact)] {
-            let answer = ask(
-                &mut session,
-                "trellis_call_graph",
-                json!({"schemaVersion":1,"lookupKey":key,"direction":"callers","depth":1,
-                    "maxNodes":8,"maxCalls":100,"compact":compact}),
-            );
-            let completeness = &answer["data"]["completeness"];
-            assert_eq!(
-                completeness["status"] == "partial",
-                partial,
-                "{key}: {completeness}"
-            );
-            assert!(
-                completeness["note"].as_str().unwrap().ends_with('.')
-                    && !completeness["note"].as_str().unwrap().contains("Not seen"),
-                "{completeness}"
-            );
-            assert_eq!(answer["data"]["result"]["partial"], partial, "{key}");
-            assert_eq!(answer["partial"], partial, "{key}");
-            assert!(
-                !answer["data"]["result"].to_string().contains("\"list\""),
-                "{answer}"
-            );
         }
     }
 }

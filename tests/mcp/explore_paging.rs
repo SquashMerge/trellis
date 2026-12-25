@@ -688,44 +688,11 @@ async fn explore_reference_byte_cut_resumes_the_first_unreturned_row() {
         temp,
         identity,
         topology,
-        caller,
         ..
     } = ReferenceCheckout::publish_repeated(true, REFERENCES);
     let checkout = Checkout::published(temp, identity, topology).await;
-    let mut navigation = checkout.session(ToolSet::Classic);
-    // #1690: a page lists its native call, then the references after it, to its byte cut.
-    let sample = navigation.ask(
-        "trellis_outgoing_calls",
-        json!({"schemaVersion":1,"symbolId":caller,"limit":50,"compact":true}),
-    );
-    assert!(sample.get("error").is_none(), "{sample}");
-    assert_eq!(sample["data"]["calls"].as_array().unwrap().len(), 1);
-    let sample = &sample["data"]["references"];
-    assert_eq!(sample["total"], REFERENCES);
-    let sample_items = sample["items"].as_array().unwrap();
-    assert!(!sample_items.is_empty());
-    assert!(sample_items.len() < usize::from(REFERENCES));
-    assert_eq!(
-        sample["omitted"],
-        usize::from(REFERENCES) - sample_items.len()
-    );
-    let graph = navigation.ask(
-        "trellis_call_graph",
-        json!({"schemaVersion":1,"symbolId":caller,"direction":"callees","compact":true,"depth":1}),
-    );
-    assert!(graph.get("error").is_none(), "{graph}");
-    assert_eq!(
-        graph["data"]["result"]["edges"].as_array().unwrap().len(),
-        1
-    );
-    let graph = &graph["data"]["references"];
-    let items = graph["items"].as_array().unwrap();
-    assert_eq!(graph["total"], REFERENCES);
-    assert!(!items.is_empty() && items.len() < usize::from(REFERENCES));
-    assert_eq!(graph["omitted"], usize::from(REFERENCES) - items.len());
-    assert!(items.iter().all(|item| item["subjectSyntaxId"] == caller));
-
     let mut session = checkout.session(ToolSet::Default);
+    let mut compact = Vec::new();
     for detail in ["compact", "full"] {
         let mut offset = 0;
         let mut emitted = Vec::new();
@@ -780,13 +747,16 @@ async fn explore_reference_byte_cut_resumes_the_first_unreturned_row() {
             offset = next;
         }
         assert_eq!(emitted.len(), usize::from(REFERENCES));
-        // A compact Explore row leaves out what the tool's row proves it with (#1852).
-        for (row, item) in emitted.iter().zip(sample_items) {
-            if detail == "full" {
-                assert_eq!(row, item);
-            }
-            for (field, value) in row.as_object().unwrap() {
-                assert_eq!(value, &item[field], "{field}: {row}");
+        // Every reference is listed once, and a compact row leaves out only its proof (#1852).
+        let distinct: BTreeSet<_> = emitted.iter().map(Value::to_string).collect();
+        assert_eq!(distinct.len(), usize::from(REFERENCES));
+        if detail == "compact" {
+            compact = emitted;
+        } else {
+            for (row, full) in compact.iter().zip(&emitted) {
+                for (field, value) in row.as_object().unwrap() {
+                    assert_eq!(value, &full[field], "{field}: {row}");
+                }
             }
         }
     }

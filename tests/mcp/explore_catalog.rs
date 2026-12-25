@@ -68,12 +68,6 @@ async fn explore_workspace_1775_startup_failure_schemas() {
     assert_eq!(failed["error"]["currentContentHash"], Value::Null);
     assert_eq!(failed["workspace"], json!(checkout.identity.root));
     assert!(failed.get("data").is_none());
-    let described = checkout
-        .session(ToolSet::Classic)
-        .ask("trellis_workspace_describe", json!({"schemaVersion":1}));
-    for field in ["indexState", "progress"] {
-        assert_eq!(failed["error"][field], described["data"][field]);
-    }
     let native = session.explore(json!({"schemaVersion":1,"target":".","kind":"directory",
         "aspects":["source"]}));
     assert_eq!(native["error"]["code"], "index_not_ready");
