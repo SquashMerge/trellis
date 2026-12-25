@@ -309,6 +309,13 @@ impl Checkout {
         )
     }
 
+    /// Have the owner build the core of the current head and rules files, and wait for it. A
+    /// test's watcher has no OS delivery, and an Explore read starts no build, so nothing else
+    /// need build the core of a rules file the test changed.
+    pub async fn built(&self) {
+        architecture_built(&self.registry, &self.identity).await;
+    }
+
     pub async fn runtime(&self) -> Arc<trellis::daemon::registry::CheckoutRuntime> {
         let registry = self.registry.lock().await;
         registry.runtime(&self.identity.root_key).unwrap()
