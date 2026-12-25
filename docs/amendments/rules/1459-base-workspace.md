@@ -24,7 +24,7 @@ worktrees is therefore part of the difference: a pair the head's file newly exce
 `fixed` (its `head` side says `excepted:true`), and a pair it newly forbids is `new`.
 Identity, classification and the evidence conditions are #1373's unchanged; `paths` select
 the same sources on both sides.
-*Amended by [#1908: a declaration rule's instances pair across worktrees](1908-declarations-across-worktrees.md): a declaration is identified by its SID's input without the source set. (Proposed.)*
+*Amended by [#1908: a declaration rule's instances pair across worktrees](1908-declarations-across-worktrees.md): a declaration is identified by its place in the file, not by its SID. (Proposed.)*
 
 The base worktree is a normal checkout to the daemon. It is resolved, attached and activated
 as an MCP `workspace` selection is (#839), so a worktree the daemon has not seen before is

@@ -613,9 +613,9 @@ fn a_kept_diff_evaluation_has_the_identities_across_worktrees() {
         })
         .unwrap();
     let bare = crate::rules::DiffFacts::of(&checked, &mut || Ok(())).unwrap();
-    let portable = core.rules(&config).unwrap().portable();
-    assert!(!portable.is_empty());
-    assert_eq!(*kept, bare.with_portable(portable));
+    let places = core.rules(&config).unwrap().places();
+    assert!(!places.is_empty());
+    assert_eq!(*kept, bare.with_places(places));
 }
 
 /// #1908: a diff scoped to some sources pairs declarations across worktrees too. The base's
@@ -632,8 +632,8 @@ fn a_scoped_diff_pairs_declarations_across_worktrees() {
         let core = response
             .architecture_core_at(pin, Some(&config), false, &mut || Ok(()), &|_| {})
             .unwrap();
-        let portable = core.rules(&config).unwrap().portable();
-        portable.into_keys().next().unwrap()
+        let places = core.rules(&config).unwrap().places();
+        places.into_keys().next().unwrap()
     };
     let (there, here) = (target(&base), target(&head));
     assert_ne!(there, here);

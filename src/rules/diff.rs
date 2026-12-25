@@ -5,6 +5,7 @@
 //! A deviation is `new` or `fixed` only when the source file's evidence on the side that lacks
 //! it is at least as good as on the side that has it; otherwise the change is `unconfirmed`,
 //! with the reasons. Missing evidence never makes a deviation look fixed (or new).
+use super::places::{Place, pairs};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -131,8 +132,8 @@ pub(crate) struct DiffFacts {
     semantic: bool,
     /// What the change guards compare, from this check itself.
     guards: Guards,
-    /// #1908: the identity across worktrees of each declaration with an instance, by SID.
-    portable: BTreeMap<String, String>,
+    /// #1908: the place of each declaration with an instance, by SID.
+    places: BTreeMap<String, Place>,
     /// This side's pin, at which its hints explain.
     pin: Value,
     rules_file: Value,
@@ -436,15 +437,15 @@ impl DiffFacts {
             nested_unproved,
             semantic,
             guards: Guards::of(checked, check)?,
-            portable: BTreeMap::new(),
+            places: BTreeMap::new(),
             pin: pin_of(checked),
             rules_file: checked["rulesFile"].clone(),
         })
     }
 
-    /// The facts with the identity across worktrees of each declaration, by SID (#1908).
-    pub(crate) fn with_portable(self, portable: BTreeMap<String, String>) -> Self {
-        Self { portable, ..self }
+    /// The facts with the place of each declaration, by SID (#1908).
+    pub(crate) fn with_places(self, places: BTreeMap<String, Place>) -> Self {
+        Self { places, ..self }
     }
 }
 
@@ -483,15 +484,14 @@ impl<'a> SideView<'a> {
         })
     }
 
-    /// #1908: this base worktree's declarations are `head`'s where both have an instance of
-    /// one: each worktree has its own source set, so their SIDs differ.
+    /// #1908: gives this base worktree's declarations `head`'s SIDs where [`pairs`] says that
+    /// both have an instance of one.
     fn pair_with(&mut self, head: &DiffFacts) {
-        let there: BTreeMap<_, _> = head.portable.iter().map(|(sid, id)| (id, sid)).collect();
+        let there = pairs(&self.facts.places, &head.places);
         let entries = self.facts.entries.iter().map(|(key, entry)| {
             let mut key = key.clone();
-            let portable = self.facts.portable.get(&key.sid);
-            if let Some(sid) = portable.and_then(|id| there.get(id)) {
-                key.sid = (*sid).clone();
+            if let Some(sid) = there.get(key.sid.as_str()) {
+                key.sid = (*sid).to_owned();
             }
             (key, entry)
         });

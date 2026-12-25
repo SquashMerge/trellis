@@ -1125,7 +1125,7 @@ impl EvidenceResponse {
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<crate::rules::DiffFacts> {
         let facts = crate::rules::DiffFacts::of(checked, check)?;
-        Ok(facts.with_portable(core.rules(config)?.portable()))
+        Ok(facts.with_places(core.rules(config)?.places()))
     }
 
     /// A rules diff of two sides, each evaluated as `rules check` evaluates it in its own

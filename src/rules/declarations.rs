@@ -4,6 +4,7 @@ use super::{
     Bases, Config, Constraint, DocumentEvaluation, DocumentRuleRows, Selector, Targets,
     evaluate::{decorate, semantic_evidence},
     glob_matches, identity, native_evidence, parse_bases,
+    places::{Place, places},
 };
 use crate::{
     closures::Closures,
@@ -128,7 +129,7 @@ impl DocumentEvaluation<'_> {
                     instances: rows.instances,
                     test_only: rows.test_only,
                     unassigned: rows.unassigned,
-                    portable: rows.portable,
+                    places: rows.places,
                 }));
                 request.result(request.check())?;
             }
@@ -141,7 +142,7 @@ pub(super) struct DocumentRows {
     instances: Vec<Value>,
     test_only: Vec<Value>,
     unassigned: Option<Value>,
-    portable: BTreeMap<String, String>,
+    places: BTreeMap<String, Place>,
     pub(super) work: Work,
 }
 
@@ -194,7 +195,7 @@ pub(super) fn evaluate_document(
     let mut callers = None;
     let mut instances = Vec::new();
     let mut test_only = Vec::new();
-    let mut portable = BTreeMap::new();
+    let mut wanted = BTreeSet::new();
     let bases = if inheritance {
         parse_bases(doc, check)?
     } else {
@@ -304,10 +305,8 @@ pub(super) fn evaluate_document(
             if test {
                 test_only.push(row)
             } else {
+                wanted.insert(d.syntax_id.as_str());
                 instances.push(row);
-                if !portable.contains_key(&d.syntax_id) {
-                    portable.insert(d.syntax_id.clone(), portable_id(d)?);
-                }
             }
         }
     }
@@ -315,16 +314,9 @@ pub(super) fn evaluate_document(
         instances,
         test_only,
         unassigned: unassigned_row(config, doc)?,
-        portable,
+        places: places(doc, &wanted, check)?,
         work,
     })
-}
-
-/// #1908: a declaration's identity in any worktree of its checkout: its SID's input with one
-/// source set for all, since each worktree has its own.
-pub(super) fn portable_id(d: &Declaration) -> Result<String> {
-    crate::native_ids::syntax_id(&json!({"sourceSet":"portable","path":d.document.path,
-        "language":d.document.language,"ancestors":d.ancestors,"declaration":d.key}))
 }
 
 /// The `$unassigned` instance of `doc`'s file module (#1267), when the file forbids

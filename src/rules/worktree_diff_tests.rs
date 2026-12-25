@@ -1,11 +1,11 @@
 //! #1908: a diff across two worktrees pairs a declaration rule's instances, whose declarations
 //! have another SID in each worktree.
 use super::access_tests::{check, snapshot_in};
-use super::declarations::portable_id;
 use super::diff::{
     DiffFacts, DiffSide, DocumentPath, FactsSide, SemanticStanding, diff, diff_facts,
 };
 use super::inheritance_tests::{bind_calls, produce};
+use super::places::{Place, places};
 use crate::references::Snapshot;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,7 +35,7 @@ fn facts(snapshot: &Snapshot) -> DiffFacts {
     let base = super::evaluate::prepare(&super::parse(RULE).unwrap(), snapshot, &mut || Ok(()));
     DiffFacts::of(&check(RULE, snapshot), &mut || Ok(()))
         .unwrap()
-        .with_portable(base.unwrap().portable())
+        .with_places(base.unwrap().places())
 }
 
 fn standing() -> BTreeMap<DocumentPath, SemanticStanding> {
@@ -189,26 +189,67 @@ fn a_diff_of_two_revisions_is_unchanged() {
     assert_eq!(answer.to_string(), by_sid.to_string());
 }
 
-/// Every declaration of a file has its own identity, which is the same in each worktree, also
-/// one without a name or a lookup key.
+/// Every declaration of a file has a place of its own that is the same in each worktree, also
+/// one without a name or a lookup key, in each language.
 #[test]
-fn every_declaration_has_an_identity_across_worktrees() {
-    let body = "function run() { return () => () => bad1(); }\nfunction run() { [1].map(function () { bad2(); }); }\nclass A { run() {} static { bad3(); } }\n";
-    let ids = |path: &str| {
-        let root = tempfile::tempdir().unwrap();
-        let snapshot = worktree(&root, path, body);
-        let declarations = &snapshot.documents[0].declarations;
-        assert!(declarations.iter().any(|d| d.kind == "anonymousFunction"));
-        let ids: Vec<_> = declarations
-            .iter()
-            .map(|d| portable_id(d).unwrap())
-            .collect();
-        assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), ids.len());
-        ids
-    };
-    assert_eq!(ids("src/a.ts"), ids("src/a.ts"));
-    let elsewhere: BTreeSet<_> = ids("src/b.ts").into_iter().collect();
-    assert!(ids("src/a.ts").iter().all(|id| !elsewhere.contains(id)));
+fn every_declaration_has_a_place_in_each_worktree() {
+    for (path, body, alone) in [
+        (
+            "src/a.ts",
+            "function outer() { return () => () => bad1(); }\nfunction run() { [1].map(function () { bad2(); }); }\nclass A { only() {} run() {} run() {} static { bad3(); } }\n",
+            "only",
+        ),
+        (
+            "src/a.js",
+            "class A { only() {} get run() {} set run(v) {} }\n",
+            "only",
+        ),
+        (
+            "src/lib.rs",
+            "mod m { struct A; impl A { fn only() { let _f = || (); } } impl A { fn other() {} } }\nfn run() {}\n#[cfg(test)]\nfn run() {}\n",
+            "only",
+        ),
+        (
+            "src/a.py",
+            "class A:\n    def only(self):\n        return lambda: 1\n    def run(self):\n        pass\n    def run(self):\n        pass\n",
+            "only",
+        ),
+        (
+            "src/A.java",
+            "class A { void only() { Runnable r = () -> {}; } void run(int a) {} void run(String a) {} }\n",
+            "only",
+        ),
+    ] {
+        let of = |path: &str| {
+            let root = tempfile::tempdir().unwrap();
+            let snapshot = snapshot_in(&root, &[(path, body)]);
+            let doc = &snapshot.documents[0];
+            let all = doc.declarations.iter().map(|d| d.syntax_id.as_str());
+            let places = places(doc, &all.collect(), &mut || Ok(())).unwrap();
+            let place = |d: &crate::native_records::Declaration| places[&d.syntax_id].clone();
+            doc.declarations
+                .iter()
+                .map(|d| (d.name.clone(), place(d)))
+                .collect::<Vec<(Option<String>, Place)>>()
+        };
+        let here = of(path);
+        assert_eq!(here, of(path));
+        let texts: BTreeSet<_> = here.iter().map(|(_, place)| &place.text).collect();
+        assert_eq!(texts.len(), here.len(), "{path}");
+        for (name, place) in &here {
+            match name.as_deref() {
+                Some(name) if name == alone => assert!(place.alone, "{path}: {name}"),
+                // Java's two have a signature each.
+                Some("run") if path != "src/A.java" => assert!(!place.alone, "{path}"),
+                _ => {}
+            }
+        }
+        let extension = path.rsplit_once('.').unwrap().1;
+        let elsewhere = of(&format!("src/other.{extension}"));
+        for ((_, one), (_, other)) in here.iter().zip(&elsewhere) {
+            assert!(one.place != other.place && one.text != other.text, "{path}");
+        }
+    }
 }
 
 /// An `impl` block has no name, so its header tells the methods of two blocks apart, never the
