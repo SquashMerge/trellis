@@ -7,7 +7,7 @@ use crate::graph_fixtures::{Publisher, Spec, bind};
 use crate::mcp_protocol::validate_structured_content;
 use serde_json::{Value, json};
 use trellis::{
-    mcp::catalog::{OutputSchemas, ToolSet, advertised},
+    mcp::catalog::{OutputSchemas, advertised},
     store::topology::{TopologyRoots, WorkspaceIdentity},
 };
 
@@ -126,7 +126,7 @@ fn explore(session: &mut crate::explore_catalog::Session, mut args: Value, full:
 
 fn validated(answer: &Value) {
     success(answer);
-    let schema = |schemas| advertised(schemas, ToolSet::Default)[0]["outputSchema"].clone();
+    let schema = |schemas| advertised(schemas)[0]["outputSchema"].clone();
     validate_structured_content(
         &[json!({"name":"trellis_explore","structuredContent":answer,
         "fullSchema":schema(OutputSchemas::Full),"advertisedSchema":schema(OutputSchemas::Envelope)})],
@@ -145,7 +145,7 @@ fn full_on_wire(session: &mut crate::explore_catalog::Session, mut args: Value) 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_row_bytes_fifty_callers_fit_a_small_page() {
     let checkout = checkout().await;
-    let mut session = checkout.paused_session(ToolSet::Default).await;
+    let mut session = checkout.paused_session().await;
     let args = json!({"schemaVersion":1,"kind":"symbol",
         "target":"src/call_selection.rs::call_disposition","aspects":["callers"],"limit":50});
     let compact = explore(&mut session, args.clone(), false);
@@ -210,7 +210,7 @@ const _: () = assert!(FULL_FRAME < HOST_CAP);
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_row_bytes_full_detail_callers_stay_under_the_host_cap() {
     let checkout = checkout().await;
-    let mut session = checkout.paused_session(ToolSet::Default).await;
+    let mut session = checkout.paused_session().await;
     let target = "src/call_selection.rs::call_disposition";
     let args = json!({"schemaVersion":1,"kind":"symbol","target":target,"aspects":["callers"]});
     let (default, size) = full_on_wire(&mut session, args);
@@ -271,7 +271,7 @@ async fn explore_row_bytes_full_detail_callers_stay_under_the_host_cap() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_row_bytes_fifty_callees_fit_a_small_page() {
     let checkout = checkout().await;
-    let mut session = checkout.paused_session(ToolSet::Default).await;
+    let mut session = checkout.paused_session().await;
     let args = json!({"schemaVersion":1,"kind":"symbol",
         "target":"src/call_selection.rs::classify_all","aspects":["callees"],"limit":50});
     let compact = explore(&mut session, args.clone(), false);
@@ -297,7 +297,7 @@ async fn explore_row_bytes_fifty_callees_fit_a_small_page() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_row_bytes_references_and_members_fit_a_small_page() {
     let checkout = checkout().await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let args = json!({"schemaVersion":1,"kind":"file","target":"src/call_selection.rs",
         "aspects":["references"],"limit":1});
     let compact = explore(&mut session, args.clone(), false);
@@ -425,58 +425,4 @@ async fn explore_row_bytes_references_and_members_fit_a_small_page() {
     }
     let detailed = rows(section(&full, "declaration"), "membership");
     assert!(detailed[0]["layer"]["identity"]["configuration"].is_object());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explore_row_bytes_compact_call_graph_fits_a_small_page() {
-    let checkout = checkout().await;
-    let mut session = checkout.session(ToolSet::Classic);
-    let mut args = json!({"schemaVersion":1,"lookupKey":"src/call_selection.rs::classify_all",
-        "depth":1,"maxNodes":51,"maxCalls":50,"compact":true});
-    let compact = session.ask("trellis_call_graph", args.clone());
-    args["compact"] = json!(false);
-    let full = session.ask("trellis_call_graph", args);
-    validate_structured_content(&[
-        json!({"name":"trellis_call_graph","structuredContent":compact}),
-        json!({"name":"trellis_call_graph","structuredContent":full}),
-    ]);
-    let result = &compact["data"]["result"];
-    let edges = result["edges"].as_array().unwrap();
-    let nodes = result["nodes"].as_array().unwrap();
-    assert_eq!(edges.len(), CALLEES, "{compact}");
-    assert_eq!(nodes.len(), CALLEES + 1);
-    let (edge_bytes, node_bytes) = (bytes(&json!(edges)), bytes(&json!(nodes)));
-    println!(
-        "call graph compact: {} edges {edge_bytes} B, {} nodes {node_bytes} B; full response {} B, compact response {} B",
-        edges.len(),
-        nodes.len(),
-        bytes(&full),
-        bytes(&compact)
-    );
-    if std::env::var_os("DUMP_1672").is_some() {
-        println!("DUMP graph defaults: {}", result["defaults"]);
-        println!("DUMP graph edge: {}", edges[0]);
-        println!("DUMP graph node: {}", nodes[1]);
-    }
-    // Fifty edges, and fifty-one nodes, each stay under the small page.
-    assert!(edge_bytes < SECTION_BYTES, "graph edges {edge_bytes} B");
-    assert!(node_bytes < SECTION_BYTES, "graph nodes {node_bytes} B");
-    assert_eq!(result["defaults"]["effectiveFreshness"], "fresh");
-    for edge in edges {
-        assert!(edge["from"].is_string() && edge["to"].is_string());
-        assert_eq!(edge["resolution"], "resolved");
-        assert!(edge["call"]["spelling"].is_string(), "{edge}");
-        for field in ["id", "ordinal", "ownerSyntaxId", "range", "calleeRange"] {
-            assert!(edge["call"].get(field).is_none(), "{field}: {edge}");
-        }
-        assert!(edge.get("effectiveFreshness").is_none(), "{edge}");
-    }
-    for node in nodes {
-        let declaration = &node["declaration"];
-        assert!(declaration["syntaxId"].is_string() && declaration["path"].is_string());
-        assert!(declaration["stableLookupKey"].is_string(), "{node}");
-        for field in ["document", "range"] {
-            assert!(declaration.get(field).is_none(), "{field}: {node}");
-        }
-    }
 }

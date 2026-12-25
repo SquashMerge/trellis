@@ -107,6 +107,8 @@ Every application object is closed: unknown fields fail. All fields are required
 
 *Amended by [#989: ranked callable metrics](amendments/mcp-readonly-pilot-contract/989-ranked-callable-metrics.md).*
 
+*Amended by [#1744: the 15 older tools are removed](amendments/mcp-readonly-pilot-contract/1744-remove-legacy-catalog.md#fields-that-go-with-them): `Limits` has no `callDefaultLimit`.*
+
 | Wire type | Exact shape and rule |
 | --- | --- |
 | `Basis` | `{indexGeneration:string,indexRevision:UInt}`; generation is fresh on creation/rebuild, non-nil lowercase canonical UUID; revision advances per successful publication. Not #22 revision ID: the snapshot unambiguously maps to each evidence record's source-set/revision identity; inconsistent mapping fails `store_unavailable`. |
@@ -870,6 +872,8 @@ changes, only the order of rows within two arrays. This section wins over the #7
 *Amended by [#990: declaration-grouped explain](amendments/mcp-readonly-pilot-contract/990-explain-group-by-declaration.md#group-explanation-references-by-declaration).*
 
 ## Tool catalog
+
+*Amended by [#1744: the 15 older tools are removed](amendments/mcp-readonly-pilot-contract/1744-remove-legacy-catalog.md).*
 
 ### `trellis_workspace_describe` (W1)
 

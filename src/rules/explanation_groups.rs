@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 
-const GROUP_LIMIT: usize = 20;
+pub(crate) const GROUP_LIMIT: usize = 20;
 const OWNER_BUDGET: &str = "bounded_work: reference owner lookup";
 
 pub(crate) struct ExplanationGroups<'a> {

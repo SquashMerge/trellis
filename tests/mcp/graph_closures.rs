@@ -9,7 +9,7 @@ use trellis::{
     graph_query::{
         BoundaryReason, FrontierReason, GraphAnswer, GraphDirection, GraphQuery, GraphResult,
     },
-    mcp::catalog::{OutputSchemas, ToolSet, advertised},
+    mcp::catalog::{OutputSchemas, advertised},
     semantic_evidence as s,
     store::topology::{TopologyRoots, WorkspaceIdentity},
 };
@@ -1096,11 +1096,14 @@ fn closures_obey_the_bounds_filters_and_prefixes() {
 }
 
 async fn checkout(spec: &Spec) -> Checkout {
-    checkout_and_module(spec).await.0
+    checkout_and(spec, |_| ()).await.0
 }
 
-/// The checkout, and the syntax ID of its one file's module.
-async fn checkout_and_module(spec: &Spec) -> (Checkout, String) {
+/// The checkout, and what `read` takes from its published records.
+async fn checkout_and<T>(
+    spec: &Spec,
+    read: impl FnOnce(&trellis::native_records::Artifact) -> T,
+) -> (Checkout, T) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("checkout");
     std::fs::create_dir_all(root.join(".git")).unwrap();
@@ -1114,194 +1117,125 @@ async fn checkout_and_module(spec: &Spec) -> (Checkout, String) {
         .mcp_prepare_virgin_queue_for_tests()
         .unwrap();
     publisher.publish(spec);
-    let module = module_id(publisher.native());
+    let taken = read(publisher.native());
     drop(publisher);
     let topology =
         TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
-    (Checkout::published(temp, identity, topology).await, module)
+    (Checkout::published(temp, identity, topology).await, taken)
 }
 
-fn ask(session: &mut Session, tool: &str, arguments: Value) -> Value {
-    let answer = session.ask(tool, arguments);
+/// One aspect of a symbol: the whole answer, and that aspect's section.
+fn explore(
+    session: &mut Session,
+    target: &str,
+    aspect: &str,
+    detail: &str,
+    more: Value,
+) -> (Value, Value) {
+    let mut arguments = json!({"schemaVersion":1,"target":target,"kind":"symbol",
+        "aspects":[aspect],"detail":detail});
+    for (field, value) in more.as_object().unwrap() {
+        arguments[field] = value.clone();
+    }
+    let answer = session.explore(arguments);
     assert!(answer.get("error").is_none(), "{answer}");
-    validate_structured_content(&[json!({"name":tool,"structuredContent":answer})]);
-    answer
+    let schema = |schemas| advertised(schemas)[0]["outputSchema"].clone();
+    validate_structured_content(
+        &[json!({"name":"trellis_explore","structuredContent":answer,
+        "fullSchema":schema(OutputSchemas::Full),
+        "advertisedSchema":schema(OutputSchemas::Envelope)})],
+    );
+    let section = crate::explore_catalog::section(&answer, aspect).clone();
+    (answer, section)
 }
 
-/// The calls of `middle` and the callers of `target`, asked of the graph at depth 1, the call
-/// lists and Explore, are the same sites, and each answer is complete.
+/// Each row's callee and whether the call is in a closure.
+fn marks(section: &Value) -> Vec<(Value, Value)> {
+    section["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let call = &row["row"];
+            (call["calleeText"].clone(), call["inClosure"].clone())
+        })
+        .collect()
+}
+
+/// The calls of `middle` include its closure's, marked, and `target`'s caller is `middle`, not
+/// the closure; each answer is complete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn closures_give_the_graph_the_lists_and_explore_the_same_calls() {
+async fn closures_give_their_calls_to_the_function_that_contains_them() {
     let mut spec = rust();
     spec.files = vec![("src/a.rs".into(), RUST.into())];
-    let checkout = checkout(&spec).await;
-    let mut session = checkout.session(ToolSet::Classic);
-    let mut explorer = checkout.session(ToolSet::Default);
-    let explore_schema = &advertised(OutputSchemas::Full, ToolSet::Default)[0]["outputSchema"];
-    for compact in [false, true] {
-        let mut graph = |key: &str, direction: &str, depth: u64| {
-            ask(
-                &mut session,
-                "trellis_call_graph",
-                json!({"schemaVersion":1,"lookupKey":key,"direction":direction,"depth":depth,
-                    "includeExternal":true,"compact":compact}),
-            )
-        };
-        let callees = graph("src/a.rs::middle", "callees", 1);
-        let callers = graph("src/a.rs::target", "callers", 3);
-        for (page, sites) in [(&callees, 2), (&callers, 2)] {
-            let data = &page["data"];
-            if page == &callers {
-                assert_eq!(data["completeness"]["status"], "complete", "{page}");
-                assert_eq!(page["partial"], false, "{page}");
-            }
-            assert_eq!(data["completeness"]["boundSites"], sites, "{page}");
-            let nodes = data["result"]["nodes"].as_array().unwrap();
-            let [step] = &data["result"]["contains"].as_array().unwrap()[..] else {
-                panic!("one contains step: {page}");
-            };
-            let node = |id: &Value| {
-                &nodes
-                    .iter()
-                    .find(|node| node["declaration"]["syntaxId"] == *id)
-                    .unwrap()["declaration"]
-            };
-            assert_eq!(node(&step["from"])["name"], "middle");
-            assert!(node(&step["from"]).get("inClosure").is_none());
-            let closure = node(&step["to"]);
-            assert_eq!(closure["inClosure"], true, "{page}");
-            assert_eq!(closure["stableLookupKey"], "src/a.rs::middle", "{page}");
-        }
-        assert!(
-            callers["data"]["result"]["nodes"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|node| node["declaration"]["name"] == "top")
-        );
-
-        let outgoing = ask(
+    let (checkout, closure) = checkout_and(&spec, |native| syntax_id(native, "anonymous#0")).await;
+    let mut session = checkout.session();
+    for detail in ["compact", "full"] {
+        let (answer, callees) = explore(
             &mut session,
-            "trellis_outgoing_calls",
-            json!({"schemaVersion":1,"lookupKey":"src/a.rs::middle","includeExternal":true,
-                "compact":compact}),
+            "src/a.rs::middle",
+            "callees",
+            detail,
+            json!({}),
         );
-        let explore = explorer.explore(json!({"schemaVersion":1,"target":"src/a.rs::middle",
-            "kind":"symbol","aspects":["callees"],
-            "detail":if compact {"compact"} else {"full"}}));
-        validate_structured_content(&[
-            json!({"name":"trellis_explore","structuredContent":explore,
-            "fullSchema":explore_schema}),
-        ]);
-        let section = &explore["data"]["sections"][0];
-        let rows: Vec<&Value> = section["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| &row["row"])
-            .collect();
-        let listed: Vec<&Value> = outgoing["data"]["calls"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .collect();
-        for calls in [&rows, &listed] {
-            let marks: Vec<(&Value, &Value)> = calls
-                .iter()
-                .map(|call| (&call["calleeText"], &call["inClosure"]))
-                .collect();
-            assert_eq!(
-                marks,
-                [
-                    (&json!("each"), &Value::Null),
-                    (&json!("target"), &json!(true))
-                ],
-                "{outgoing} {explore}"
-            );
-        }
-        for completeness in [
-            &outgoing["data"]["completeness"],
-            crate::explore_catalog::completeness(section),
-        ] {
-            assert_eq!(completeness["status"], "complete", "{completeness}");
-            assert_eq!(completeness["boundSites"], 2, "{completeness}");
-            // A nested function passed by name is not a closure: the answer states the limit.
-            assert_eq!(completeness["limits"][0], "functionValues");
-        }
+        assert_eq!(
+            marks(&callees),
+            [(json!("each"), Value::Null), (json!("target"), json!(true))],
+            "{answer}"
+        );
+        let completeness = crate::explore_catalog::completeness(&callees);
+        assert_eq!(completeness["status"], "complete", "{completeness}");
+        assert_eq!(completeness["boundSites"], 2, "{completeness}");
+        // A nested function passed by name is not a closure: the answer states the limit.
+        assert_eq!(completeness["limits"][0], "functionValues");
+
+        let (answer, callers) = explore(
+            &mut session,
+            "src/a.rs::target",
+            "callers",
+            detail,
+            json!({}),
+        );
+        let rows = crate::explore_catalog::expanded_rows(&callers);
+        assert_eq!(rows.len(), 1, "{answer}");
+        let caller = if detail == "full" {
+            ("callerDisplayKey", "src/a.rs#middle.anonymousFunction@59")
+        } else {
+            ("callerLookupKey", "src/a.rs::middle")
+        };
+        assert_eq!(rows[0]["row"][caller.0], caller.1, "{answer}");
+        assert_eq!(rows[0]["row"]["inClosure"], true, "{answer}");
+        assert_eq!(
+            crate::explore_catalog::completeness(&callers)["status"],
+            "complete",
+            "{answer}"
+        );
 
         // The callers of the closure itself: no call names it, so the list proves nothing.
-        let closure = callers["data"]["result"]["contains"][0]["to"].clone();
-        let incoming = ask(
-            &mut session,
-            "trellis_incoming_calls",
-            json!({"schemaVersion":1,"symbolId":closure,"compact":compact}),
-        );
-        assert_eq!(incoming["data"]["callers"], json!([]));
-        let explore = explorer.explore(json!({"schemaVersion":1,"target":closure,
-            "kind":"symbol","aspects":["callers"],
-            "detail":if compact {"compact"} else {"full"}}));
-        let section = &explore["data"]["sections"][0];
-        assert_eq!(section["rows"], json!([]), "{explore}");
-        let completeness = crate::explore_catalog::completeness(section);
-        assert_eq!(completeness["status"], "partial", "{explore}");
-        if compact {
+        let (answer, callers) = explore(&mut session, &closure, "callers", detail, json!({}));
+        assert_eq!(callers["rows"], json!([]), "{answer}");
+        let completeness = crate::explore_catalog::completeness(&callers);
+        assert_eq!(completeness["status"], "partial", "{answer}");
+        if detail == "compact" {
             // #1852: a code says it.
-            let codes = crate::explore_catalog::codes(&explore);
-            assert!(codes.contains(&"closureTarget"), "{explore}");
+            let codes = crate::explore_catalog::codes(&answer);
+            assert!(codes.contains(&"closureTarget"), "{answer}");
         } else {
-            assert_eq!(completeness["truncated"], true, "{explore}");
+            assert_eq!(completeness["truncated"], true, "{answer}");
         }
-        assert_eq!(incoming["data"]["completeness"]["status"], "partial");
-        assert_eq!(incoming["partial"], true);
         // With no file to search, nothing is cut: the answer says only that.
-        let explore = explorer.explore(json!({"schemaVersion":1,"target":closure,
-            "kind":"symbol","aspects":["callers"],"paths":["nowhere/**"],
-            "detail":if compact {"compact"} else {"full"}}));
-        let section = &explore["data"]["sections"][0];
-        let completeness = crate::explore_catalog::completeness(section);
-        assert_eq!(completeness["status"], "partial", "{explore}");
-        assert_ne!(completeness["truncated"], true, "{explore}");
-        let codes = crate::explore_catalog::codes(&explore);
-        assert!(codes.contains(&"noFileSelected"), "{explore}");
-        assert!(!codes.contains(&"closureTarget"), "{explore}");
+        let nowhere = json!({"paths":["nowhere/**"]});
+        let (answer, callers) = explore(&mut session, &closure, "callers", detail, nowhere);
+        let completeness = crate::explore_catalog::completeness(&callers);
+        assert_eq!(completeness["status"], "partial", "{answer}");
+        assert_ne!(completeness["truncated"], true, "{answer}");
+        let codes = crate::explore_catalog::codes(&answer);
+        assert!(codes.contains(&"noFileSelected"), "{answer}");
+        assert!(!codes.contains(&"closureTarget"), "{answer}");
     }
 }
 
-/// A caller graph that stopped at a closure is never `complete`, and its note says why.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn closures_without_a_function_are_never_complete() {
-    let mut spec = Spec::new(&[(
-        "src/a.rs",
-        "fn target() {}\nstatic RUN: fn() = || target();\n",
-    )]);
-    spec.bindings = vec![bind("anonymous#0", 0, "target")];
-    let checkout = checkout(&spec).await;
-    let mut session = checkout.session(ToolSet::Classic);
-    for compact in [false, true] {
-        let page = ask(
-            &mut session,
-            "trellis_call_graph",
-            json!({"schemaVersion":1,"lookupKey":"src/a.rs::target","direction":"callers",
-                "compact":compact}),
-        );
-        let data = &page["data"];
-        assert_eq!(data["completeness"]["status"], "partial", "{page}");
-        assert_eq!(data["completeness"]["truncated"], true, "{page}");
-        assert_eq!(
-            data["completeness"]["note"],
-            "The walk stopped at a closure that no named function contains (see frontier).",
-        );
-        assert_eq!(page["partial"], true);
-        assert_eq!(page["truncated"], false);
-        assert_eq!(data["result"]["frontier"][0]["reason"], "closure");
-        let closure = &data["result"]["nodes"][1]["declaration"];
-        assert_eq!(closure["stableLookupKey"], Value::Null, "{page}");
-        assert_eq!(closure["inClosure"], true, "{page}");
-    }
-}
-
-/// The call list, Explore's `callees` and the graph all say that they leave out the calls of a
-/// `static`'s closure, and none is `complete`.
+/// `callees` says that it leaves out the calls of a `static`'s closure, and is not `complete`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn callees_that_leave_out_closure_calls_are_never_complete() {
     let checkout = checkout(&Spec::new(&[(
@@ -1309,55 +1243,31 @@ async fn callees_that_leave_out_closure_calls_are_never_complete() {
         "fn target() {}\nstatic RUN: fn() = || target();\n",
     )]))
     .await;
-    let mut session = checkout.session(ToolSet::Classic);
-    let mut explorer = checkout.session(ToolSet::Default);
-    for compact in [false, true] {
-        let outgoing = ask(
-            &mut session,
-            "trellis_outgoing_calls",
-            json!({"schemaVersion":1,"lookupKey":"src/a.rs::RUN","compact":compact}),
-        );
-        assert_eq!(outgoing["data"]["calls"], json!([]));
-        assert_eq!(outgoing["partial"], true, "{outgoing}");
-        let graph = ask(
-            &mut session,
-            "trellis_call_graph",
-            json!({"schemaVersion":1,"lookupKey":"src/a.rs::RUN","direction":"callees",
-                "compact":compact}),
-        );
-        assert_eq!(graph["partial"], true, "{graph}");
-        assert_eq!(graph["truncated"], false, "{graph}");
-        let explore = explorer.explore(json!({"schemaVersion":1,"target":"src/a.rs::RUN",
-            "kind":"symbol","aspects":["callees"],
-            "detail":if compact {"compact"} else {"full"}}));
-        let list =
-            "1 call in closures that no named function links to their declaration is left out";
-        let explored = crate::explore_catalog::completeness(&explore["data"]["sections"][0]);
-        assert_eq!(explored["status"], "partial", "{explore}");
-        if compact {
+    let mut session = checkout.session();
+    for detail in ["compact", "full"] {
+        let (answer, callees) =
+            explore(&mut session, "src/a.rs::RUN", "callees", detail, json!({}));
+        assert_eq!(callees["rows"], json!([]), "{answer}");
+        assert_eq!(answer["partial"], true, "{answer}");
+        let completeness = crate::explore_catalog::completeness(&callees);
+        assert_eq!(completeness["status"], "partial", "{answer}");
+        if detail == "compact" {
             // #1852: a code counts them, and full detail has the note.
             let left_out = json!({"code":"closureCallsLeftOut","count":1});
-            let warnings = explore["warnings"].as_array().unwrap();
-            assert!(warnings.contains(&left_out), "{explore}");
+            let warnings = answer["warnings"].as_array().unwrap();
+            assert!(warnings.contains(&left_out), "{answer}");
         } else {
-            assert_eq!(explored["truncated"], true, "{explore}");
-            assert_eq!(explored["note"], format!("{list}."), "{explore}");
-        }
-        for (completeness, note) in [
-            (&outgoing["data"]["completeness"], format!("{list}.")),
-            (
-                &graph["data"]["completeness"],
-                format!("{list} (see frontier)."),
-            ),
-        ] {
-            assert_eq!(completeness["status"], "partial", "{completeness}");
-            assert_eq!(completeness["truncated"], true, "{completeness}");
-            assert_eq!(completeness["note"], json!(note), "{completeness}");
+            assert_eq!(completeness["truncated"], true, "{answer}");
+            assert_eq!(
+                completeness["note"],
+                "1 call in closures that no named function links to their declaration is left out.",
+                "{answer}"
+            );
         }
     }
 }
 
-/// A file module's callees leave out the calls of its code's closures in every answer.
+/// A file module's callees leave out the calls of its code's closures.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_modules_callees_are_partial_with_a_closure() {
     let mut spec = Spec::new(&[(
@@ -1365,25 +1275,12 @@ async fn a_file_modules_callees_are_partial_with_a_closure() {
         "function target() {}\nfunction each(f) {}\neach(() => target());\n",
     )]);
     spec.languages = vec![s::Language::Javascript];
-    let (checkout, module) = checkout_and_module(&spec).await;
-    let mut session = checkout.session(ToolSet::Classic);
-    let mut explorer = checkout.session(ToolSet::Default);
-    let outgoing = ask(
-        &mut session,
-        "trellis_outgoing_calls",
-        json!({"schemaVersion":1,"symbolId":module}),
-    );
-    let graph = ask(
-        &mut session,
-        "trellis_call_graph",
-        json!({"schemaVersion":1,"symbolId":module,"direction":"callees"}),
-    );
-    let mut arguments = json!({"schemaVersion":1,"target":module,"kind":"symbol",
-        "aspects":["callees"]});
+    let (checkout, module) = checkout_and(&spec, module_id).await;
+    let mut session = checkout.session();
     // #1852: a compact answer has a code for it, beside the module's own unproven call.
     let short = crate::explore_short::compare(
-        &mut explorer,
-        arguments.clone(),
+        &mut session,
+        json!({"schemaVersion":1,"target":module,"kind":"symbol","aspects":["callees"]}),
         &mut std::collections::BTreeSet::new(),
     );
     for code in ["unprovenSites", "closureCallsLeftOut"] {
@@ -1391,23 +1288,17 @@ async fn a_file_modules_callees_are_partial_with_a_closure() {
         let warnings = short["warnings"].as_array().unwrap();
         assert!(warnings.contains(&warning), "{warning}: {short}");
     }
-    arguments["detail"] = json!("full");
-    let explore = explorer.explore(arguments);
-    assert_eq!(outgoing["data"]["calls"].as_array().unwrap().len(), 1);
-    for completeness in [
-        &outgoing["data"]["completeness"],
-        &graph["data"]["completeness"],
-        &explore["data"]["sections"][0]["meta"]["native"]["outgoing"]["completeness"],
-    ] {
-        assert_eq!(completeness["status"], "partial", "{completeness}");
-        assert_eq!(completeness["truncated"], true, "{completeness}");
-        let note = completeness["note"].as_str().unwrap();
-        assert!(note.contains("1 call in closures"), "{note}");
-    }
+    let (answer, callees) = explore(&mut session, &module, "callees", "full", json!({}));
+    assert_eq!(callees["rows"].as_array().unwrap().len(), 1, "{answer}");
+    let completeness = crate::explore_catalog::completeness(&callees);
+    assert_eq!(completeness["status"], "partial", "{completeness}");
+    assert_eq!(completeness["truncated"], true, "{completeness}");
+    let note = completeness["note"].as_str().unwrap();
+    assert!(note.contains("1 call in closures"), "{note}");
 }
 
-/// A closure without a measured call adds no row, but a macro in it is still a gap: neither
-/// answer is `complete`.
+/// A closure without a measured call adds no row, but a macro in it is still a gap: the answer
+/// is not `complete`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_macro_in_a_left_out_closure_keeps_callees_partial() {
     let checkout = checkout(&Spec::new(&[(
@@ -1415,24 +1306,12 @@ async fn a_macro_in_a_left_out_closure_keeps_callees_partial() {
         "macro_rules! run { ($e:expr) => { $e }; }\nfn target() {}\nstatic RUN: fn() = || run!(target());\n",
     )]))
     .await;
-    let mut session = checkout.session(ToolSet::Classic);
-    let outgoing = ask(
-        &mut session,
-        "trellis_outgoing_calls",
-        json!({"schemaVersion":1,"lookupKey":"src/a.rs::RUN"}),
-    );
-    let graph = ask(
-        &mut session,
-        "trellis_call_graph",
-        json!({"schemaVersion":1,"lookupKey":"src/a.rs::RUN","direction":"callees"}),
-    );
-    assert_eq!(graph["data"]["result"]["frontier"], json!([]), "{graph}");
-    for page in [&outgoing, &graph] {
-        let completeness = &page["data"]["completeness"];
-        assert_eq!(completeness["status"], "partial", "{page}");
-        assert_eq!(completeness["gapDocuments"], 1, "{page}");
-        assert_eq!(completeness["truncated"], false, "{page}");
-    }
+    let mut session = checkout.session();
+    let (answer, callees) = explore(&mut session, "src/a.rs::RUN", "callees", "full", json!({}));
+    let completeness = crate::explore_catalog::completeness(&callees);
+    assert_eq!(completeness["status"], "partial", "{answer}");
+    assert_eq!(completeness["gapDocuments"], 1, "{answer}");
+    assert_eq!(completeness["truncated"], false, "{answer}");
 }
 
 /// Pages follow the source order of a function's own calls and its closures' calls, with an
@@ -1449,8 +1328,8 @@ async fn pages_cross_from_own_calls_to_closure_calls_and_back() {
         bind("middle", 1, "last"),
     ];
     let checkout = checkout(&spec).await;
-    let mut session = checkout.session(ToolSet::Classic);
-    let mut basis = Value::Null;
+    let mut session = checkout.session();
+    let mut more = json!({"limit":1});
     for (offset, (text, in_closure)) in [
         ("each", Value::Null),
         ("target", json!(true)),
@@ -1459,19 +1338,22 @@ async fn pages_cross_from_own_calls_to_closure_calls_and_back() {
     .into_iter()
     .enumerate()
     {
-        let mut arguments = json!({"schemaVersion":1,"lookupKey":"src/a.rs::middle","limit":1,
-            "offset":offset});
-        if offset > 0 {
-            arguments["expectedBasis"] = basis.clone();
-        }
-        let page = ask(&mut session, "trellis_outgoing_calls", arguments);
-        basis = page["evidenceBasis"].clone();
-        let calls = page["data"]["calls"].as_array().unwrap();
-        assert_eq!(calls.len(), 1, "{page}");
-        assert_eq!(calls[0]["calleeText"], text, "{page}");
-        assert_eq!(calls[0]["inClosure"], in_closure, "{page}");
+        more["offset"] = json!(offset);
+        let (answer, page) = explore(
+            &mut session,
+            "src/a.rs::middle",
+            "callees",
+            "full",
+            more.clone(),
+        );
+        more["expectedBasis"] = answer["basis"].clone();
+        assert_eq!(marks(&page), [(json!(text), in_closure)], "{answer}");
         let status = if offset == 2 { "complete" } else { "partial" };
-        assert_eq!(page["data"]["completeness"]["status"], status, "{page}");
+        assert_eq!(
+            crate::explore_catalog::completeness(&page)["status"],
+            status,
+            "{answer}"
+        );
     }
 }
 
@@ -1518,31 +1400,22 @@ async fn the_callers_list_keeps_the_key_of_the_function_around_an_unnamed_one() 
     spec.languages = vec![s::Language::Javascript];
     spec.bindings = vec![bind("anonymous#0", 0, "target")];
     let checkout = checkout(&spec).await;
-    let mut session = checkout.session(ToolSet::Classic);
-    // Explore's `callers` has the same compact row. No producer row has a caller here: only
-    // rust-analyzer's calls in macros have one.
-    let mut explore = checkout.session(ToolSet::Default);
-    let explored = explore.explore(json!({"schemaVersion":1,"kind":"symbol",
-        "target":"a.js::target","aspects":["callers"]}));
-    let section = crate::explore_catalog::section(&explored, "callers");
-    let [row] = &crate::explore_catalog::rows(section, "incoming_call")[..] else {
-        panic!("one caller: {explored}");
+    let mut session = checkout.session();
+    let mut callers = |detail: &str| {
+        let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol",
+            "target":"a.js::target","aspects":["callers"],"detail":detail}));
+        let section = crate::explore_catalog::section(&answer, "callers");
+        let [row] = &crate::explore_catalog::rows(section, "incoming_call")[..] else {
+            panic!("one caller: {answer}");
+        };
+        row.clone()
     };
-    assert_eq!(row["callerLookupKey"], "a.js::boot", "{explored}");
-    assert_eq!(row["inClosure"], true, "{explored}");
-    let mut callers = |compact: bool| {
-        let arguments = json!({"schemaVersion":1,"lookupKey":"a.js::target","compact":compact});
-        let answer = ask(&mut session, "trellis_incoming_calls", arguments);
-        let rows = answer["data"]["callers"].as_array().unwrap().clone();
-        assert_eq!(rows.len(), 1, "{answer}");
-        rows[0].clone()
-    };
-    let compact = callers(true);
+    let compact = callers("compact");
     assert_eq!(compact["callerLookupKey"], "a.js::boot", "{compact}");
     assert_eq!(compact["inClosure"], true, "{compact}");
     let start = text.find("function () {").unwrap();
     assert_eq!(
-        callers(false)["callerDisplayKey"],
+        callers("full")["callerDisplayKey"],
         format!("a.js#boot.anonymousFunction@{start}")
     );
 }

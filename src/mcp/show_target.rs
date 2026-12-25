@@ -89,7 +89,7 @@ pub(super) fn reader<'a>(
                 Value::Array(lookup_candidates::candidates(
                     target,
                     response,
-                    Some(inventories),
+                    inventories,
                     &mut check,
                 )?)
             } else {
@@ -133,15 +133,8 @@ fn candidate(found: &Value) -> Value {
 /// The catalog entry: #818's answers with `candidates`, and the failures of a read that resolves
 /// through the architecture core.
 pub fn entry() -> Value {
-    let search = super::catalog::authored()
-        .into_iter()
-        .find(|entry| entry["name"] == "trellis_search_symbols")
-        .expect("search symbols entry");
-    let shared = search["outputSchema"]["$defs"]
-        .as_object()
-        .expect("search symbols definitions");
     let defs = super::catalog::definition_closure(
-        shared,
+        &super::catalog::definitions(),
         ["Basis", "Failure", "RequestId", "Text", "UInt"],
     );
     let mut entry = show::entry();

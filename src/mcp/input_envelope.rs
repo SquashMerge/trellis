@@ -26,7 +26,7 @@
 //! Renaming a `oneOf` breaks no reference, since every reference names a root definition. The
 //! envelope therefore accepts every instance the full schema accepts. The server still
 //! validates every call against the full schema (`tools::check`), so it rejects exactly what it
-//! rejected before. The full schemas stay in `catalog::entries()` (`trellis mcp
+//! rejected before. The full schemas stay in the catalog (`trellis mcp
 //! --full-output-schemas`).
 use serde_json::{Map, Value};
 
@@ -265,15 +265,7 @@ pub(crate) mod tests {
     /// Every catalog input is in the fragment whose envelope only widens.
     #[test]
     fn every_catalog_input_is_supported() {
-        for entry in crate::mcp::catalog::advertised(
-            crate::mcp::catalog::OutputSchemas::Full,
-            crate::mcp::catalog::ToolSet::Classic,
-        )
-        .into_iter()
-        .chain(crate::mcp::catalog::advertised(
-            crate::mcp::catalog::OutputSchemas::Full,
-            crate::mcp::catalog::ToolSet::Default,
-        )) {
+        for entry in crate::mcp::catalog::authored() {
             assert_eq!(
                 supported(&entry["inputSchema"]),
                 Ok(()),

@@ -1,12 +1,12 @@
 #![cfg(feature = "test-support")]
 //! #1690 slice 4: a call rust-analyzer resolved inside a macro is listed with the native calls
 //! as producer evidence, with its place and caller, and never as a native call.
-use crate::explore_catalog::{Checkout, Session, completeness, expanded_rows, typed_rows};
+use crate::explore_catalog::{
+    Checkout, Session, completeness, expanded_rows, rows, section, success, typed_rows,
+};
 use crate::graph_query_store::{MacroLine, ReferenceCheckout};
-use crate::reference_paging::{ask, follow_handoff};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use trellis::mcp::catalog::ToolSet;
 
 /// In-macro uses of `target` inside `caller`: the first [`CALLS`] are calls.
 const USES: u16 = 5;
@@ -16,7 +16,6 @@ struct Published {
     checkout: Checkout,
     caller: String,
     target: String,
-    entry: String,
 }
 
 async fn published(calls: u16) -> Published {
@@ -39,30 +38,23 @@ async fn published_from(checkout: ReferenceCheckout) -> Published {
         topology,
         caller,
         target,
-        entry,
+        ..
     } = checkout;
     Published {
         checkout: Checkout::published(temp, identity, topology).await,
         caller,
         target,
-        entry,
     }
 }
 
-fn list(tool: &str) -> &'static str {
-    if tool == "trellis_incoming_calls" {
-        "callers"
-    } else {
-        "calls"
-    }
-}
+const TARGET: &str = "src/endpoint.rs::target";
+const CALLER: &str = "src/lib.rs::caller";
 
-fn producer_calls(rows: &Value) -> Vec<&Value> {
-    rows.as_array()
-        .unwrap()
-        .iter()
-        .filter(|row| row["evidenceTier"] == "producer")
-        .collect()
+fn explored(session: &mut Session, target: &str, aspect: &str, detail: &str) -> Value {
+    let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol","target":target,
+        "aspects":[aspect],"detail":detail,"limit":50}));
+    success(&answer);
+    section(&answer, aspect).clone()
 }
 
 /// Each call is listed once, after the native call and before the other uses, with what an
@@ -70,51 +62,38 @@ fn producer_calls(rows: &Value) -> Vec<&Value> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn producer_calls_follow_the_native_calls_with_their_place_and_caller() {
     let world = published(CALLS).await;
-    let mut session = world.checkout.session(ToolSet::Classic);
-    for (tool, root) in [
-        ("trellis_incoming_calls", &world.target),
-        ("trellis_outgoing_calls", &world.caller),
-    ] {
-        let compact = ask(
-            &mut session,
-            tool,
-            json!({"schemaVersion":1,"symbolId":root,"compact":true}),
+    let mut session = world.checkout.session();
+    for (aspect, target) in [("callers", TARGET), ("callees", CALLER)] {
+        let compact = expanded_rows(&explored(&mut session, target, aspect, "compact"));
+        let types: Vec<_> = compact.iter().map(|row| text(&row["type"])).collect();
+        assert!(
+            ["incoming_call", "outgoing_call"].contains(&types[0]),
+            "{types:?}"
         );
-        let data = &compact["data"];
-        let rows = &data[list(tool)];
-        assert_eq!(rows.as_array().unwrap().len(), 1 + usize::from(CALLS));
-        assert_ne!(rows[0]["evidenceTier"], "producer", "{rows}");
-        for (index, row) in rows.as_array().unwrap()[1..].iter().enumerate() {
-            let mut expected = json!({"path":"src/lib.rs","sourceSetId":row["sourceSetId"],
-                "language":"rust","line":4 + index,"calleeText":"target",
-                "evidenceTier":"producer","use":"call","freshness":"fresh",
-                "origin":"trellisRun",
-                "inMacro":true,
-                "expansion":{"origin":"source","trigger":"macroInvocation"}});
-            if tool == "trellis_incoming_calls" {
-                expected["callerLookupKey"] = json!("src/lib.rs::caller");
-                expected["callerRole"] = json!("production");
+        assert_eq!(types[1..4], ["producerCalls"; 3], "{types:?}");
+        assert_eq!(types[4..], ["references"; 2], "{types:?}");
+        for (index, row) in compact[1..4].iter().enumerate() {
+            let row = &row["row"];
+            assert_eq!(row["line"], 4 + index, "{row}");
+            assert_eq!(row["calleeText"], "target", "{row}");
+            assert_eq!(row["evidenceTier"], "producer", "{row}");
+            assert_eq!(row["use"], "call", "{row}");
+            assert_eq!(row["origin"], "trellisRun", "{row}");
+            assert_eq!(row["inMacro"], true, "{row}");
+            if aspect == "callers" {
+                assert_eq!(row["callerLookupKey"], CALLER, "{row}");
+                assert_eq!(row["callerRole"], "production", "{row}");
             } else {
-                expected["target"] = json!({"kind":"internal","syntaxId":world.target,
-                    "path":"src/endpoint.rs","sourceSetId":row["sourceSetId"],
-                    "language":"rust"});
+                assert_eq!(row["target"]["syntaxId"], world.target, "{row}");
+                assert_eq!(row["target"]["path"], "src/endpoint.rs", "{row}");
             }
-            assert_eq!(row, &expected);
         }
-        assert_eq!(data["producerCalls"], json!({"total":CALLS,"omitted":0}));
-        let references = &data["references"];
-        assert_eq!(references["total"], USES - CALLS);
-        for row in references["items"].as_array().unwrap() {
-            assert_eq!(row["use"], "reference", "{row}");
+        for row in &compact[4..] {
+            assert_eq!(row["row"]["use"], "reference", "{row}");
         }
 
-        let full = ask(
-            &mut session,
-            tool,
-            json!({"schemaVersion":1,"symbolId":root}),
-        );
-        let data = &full["data"];
-        let calls = producer_calls(&data[list(tool)]);
+        let full = explored(&mut session, target, aspect, "full");
+        let calls = rows(&full, "producerCalls");
         assert_eq!(calls.len(), usize::from(CALLS));
         for (index, row) in calls.iter().enumerate() {
             assert_eq!(
@@ -134,18 +113,19 @@ async fn producer_calls_follow_the_native_calls_with_their_place_and_caller() {
                 assert!(row.get(native).is_none(), "{native}: {row}");
             }
         }
+        let references = rows(&full, "references");
         let used: BTreeSet<_> = calls
             .iter()
-            .map(|row| &row["provenanceId"])
-            .map(text)
+            .chain(&references)
+            .map(|row| text(&row["provenanceId"]))
             .collect();
-        let proofs: BTreeSet<_> = data["producerCalls"]["provenance"]
+        let proofs: BTreeSet<_> = full["meta"]["referenceProvenance"]
             .as_array()
             .unwrap()
             .iter()
             .map(|proof| text(&proof["id"]))
             .collect();
-        assert_eq!(used, proofs, "each call's proof is in its own closure");
+        assert_eq!(used, proofs, "each row's proof is in the section");
     }
 }
 
@@ -158,31 +138,25 @@ fn text(value: &Value) -> &str {
 /// is a listed call says so; a use that is no call leaves its candidate unmarked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn producer_calls_change_no_completeness_and_mark_their_own_candidate() {
-    let arguments = |root: &str| json!({"schemaVersion":1,"symbolId":root,"compact":true});
     let mut answers = Vec::new();
     for calls in [0, CALLS] {
         let world = published(calls).await;
-        let mut session = world.checkout.session(ToolSet::Classic);
-        let incoming = ask(
-            &mut session,
-            "trellis_incoming_calls",
-            arguments(&world.target),
-        );
-        let outgoing = ask(
-            &mut session,
-            "trellis_outgoing_calls",
-            arguments(&world.caller),
-        );
-        let described = ask(
-            &mut session,
-            "trellis_workspace_describe",
-            json!({"schemaVersion":1}),
-        );
-        let sites = described["data"]["languages"][1]["semantic"]["sites"].clone();
+        let mut session = world.checkout.session();
+        let native = |section: Value, direction: &str| section["meta"]["native"][direction].clone();
+        let incoming = explored(&mut session, TARGET, "callers", "full");
+        let outgoing = explored(&mut session, CALLER, "callees", "full");
+        let workspace = session.explore(json!({"schemaVersion":1,"target":".",
+            "kind":"workspace","aspects":["declaration"],"detail":"full"}));
+        let languages = rows(section(&workspace, "declaration"), "language");
+        let sites = languages[1]["semantic"]["sites"].clone();
         assert_eq!(sites["producerCalls"], calls, "{sites}");
-        answers.push((incoming, outgoing, sites));
+        answers.push((
+            native(incoming, "incoming"),
+            native(outgoing, "outgoing"),
+            sites,
+        ));
     }
-    let candidates = |answer: &Value| answer["data"]["completeness"]["gapCandidates"].clone();
+    let candidates = |native: &Value| native["completeness"]["gapCandidates"].clone();
     let (before, after) = (candidates(&answers[0].0), candidates(&answers[1].0));
     let marked = json!({"path":"src/lib.rs","line":4,"cause":"name","region":"macro",
         "unverified":true,"producerCall":true});
@@ -192,26 +166,17 @@ async fn producer_calls_change_no_completeness_and_mark_their_own_candidate() {
     assert_eq!(before, json!([unmarked]));
     let (without, with) = answers.split_at_mut(1);
     let (without, with) = (&without[0], &mut with[0]);
-    with.0["data"]["completeness"]["gapCandidates"] = before;
+    with.0["completeness"]["gapCandidates"] = before;
     // The note alone adds that the producer calls are there, outside every count.
     for (old, new) in [(&without.0, &mut with.0), (&without.1, &mut with.1)] {
-        let note = |answer: &Value| text(&answer["data"]["completeness"]["note"]).to_owned();
+        let note = |native: &Value| text(&native["completeness"]["note"]).to_owned();
         let old = note(old);
         assert_eq!(note(new), format!("{}{LISTED}", old.trim_end_matches('.')));
-        new["data"]["completeness"]["note"] = json!(old);
+        new["completeness"]["note"] = json!(old);
     }
-    assert_eq!(
-        without.0["data"]["completeness"],
-        with.0["data"]["completeness"]
-    );
-    assert_eq!(
-        without.0["data"]["bindingMatches"],
-        with.0["data"]["bindingMatches"]
-    );
-    assert_eq!(
-        without.1["data"]["completeness"],
-        with.1["data"]["completeness"]
-    );
+    assert_eq!(without.0["completeness"], with.0["completeness"]);
+    assert_eq!(without.0["bindingMatches"], with.0["bindingMatches"]);
+    assert_eq!(without.1["completeness"], with.1["completeness"]);
     for field in ["bound", "unresolved", "noEvidence", "opaqueSkips"] {
         assert_eq!(without.2[field], with.2[field], "{field}");
     }
@@ -226,8 +191,7 @@ const LISTED: &str = "; 3 producer calls also listed, not counted.";
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_with_only_producer_callers_does_not_read_as_no_callers() {
     let world = published_with(false, CALLS).await;
-    let mut session = world.checkout.session(ToolSet::Classic);
-    let mut explore = world.checkout.session(ToolSet::Default);
+    let mut session = world.checkout.session();
     let check = |completeness: &Value, relation: &str, short: bool| {
         assert_eq!(
             completeness["status"], "partial",
@@ -253,63 +217,20 @@ async fn an_answer_with_only_producer_callers_does_not_read_as_no_callers() {
             );
         }
     };
-    for (relation, tool, root, target) in [
-        (
-            "callers",
-            "trellis_incoming_calls",
-            &world.target,
-            "src/endpoint.rs::target",
-        ),
-        (
-            "callees",
-            "trellis_outgoing_calls",
-            &world.caller,
-            "src/lib.rs::caller",
-        ),
-    ] {
-        for compact in [true, false] {
-            let answer = ask(
-                &mut session,
-                tool,
-                json!({"schemaVersion":1,"symbolId":root,"compact":compact}),
-            );
-            let data = &answer["data"];
-            assert_eq!(
-                producer_calls(&data[relation_rows(relation)]).len(),
-                usize::from(CALLS)
-            );
-            assert_eq!(
-                data[relation_rows(relation)].as_array().unwrap().len(),
-                usize::from(CALLS),
-                "no native row"
-            );
-            assert_marked(
-                &producer_calls(&data[relation_rows(relation)]),
-                &data["completeness"],
-            );
-            check(&data["completeness"], relation, false);
-            let answer = explore.explore(json!({"schemaVersion":1,"kind":"symbol",
-                "target":target,"aspects":[relation],
-                "detail":if compact {"compact"} else {"full"}}));
-            let section = &answer["data"]["sections"][0];
-            let rows = typed_rows(section);
-            assert_eq!(rows[0]["type"], "producerCalls", "{section}");
+    for (relation, target) in [("callers", TARGET), ("callees", CALLER)] {
+        for detail in ["compact", "full"] {
+            let section = explored(&mut session, target, relation, detail);
+            let rows = typed_rows(&section);
+            assert_eq!(rows[0]["type"], "producerCalls", "no native row: {section}");
             let listed: Vec<_> = rows
                 .iter()
                 .filter(|row| row["type"] == "producerCalls")
                 .map(|row| &row["row"])
                 .collect();
-            assert_marked(&listed, completeness(section));
-            check(completeness(section), relation, compact);
+            assert_eq!(listed.len(), usize::from(CALLS), "{section}");
+            assert_marked(&listed, completeness(&section));
+            check(completeness(&section), relation, detail == "compact");
         }
-    }
-}
-
-fn relation_rows(relation: &str) -> &'static str {
-    if relation == "callers" {
-        "callers"
-    } else {
-        "calls"
     }
 }
 
@@ -328,42 +249,14 @@ fn assert_marked(rows: &[&Value], completeness: &Value) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_page_marks_its_first_call_row_native_or_producer() {
     let world = published(CALLS).await;
-    let mut session = world.checkout.session(ToolSet::Classic);
-    let mut explore = world.checkout.session(ToolSet::Default);
-    for (relation, tool, root, target) in [
-        (
-            "callers",
-            "trellis_incoming_calls",
-            &world.target,
-            "src/endpoint.rs::target",
-        ),
-        (
-            "callees",
-            "trellis_outgoing_calls",
-            &world.caller,
-            "src/lib.rs::caller",
-        ),
-    ] {
-        for compact in [true, false] {
+    let mut session = world.checkout.session();
+    for (relation, target) in [("callers", TARGET), ("callees", CALLER)] {
+        for detail in ["compact", "full"] {
             // One native call, then the producer calls, then the references.
             for (offset, calls) in [(0, 2), (1, 2), (3, 1), (4, 0)] {
-                let answer = ask(
-                    &mut session,
-                    tool,
-                    json!({"schemaVersion":1,"symbolId":root,"compact":compact,
-                        "offset":offset,"limit":2}),
-                );
-                let data = &answer["data"];
-                let rows: Vec<_> = data[list(tool)].as_array().unwrap().iter().collect();
-                assert_eq!(rows.len(), calls, "{offset}: {data}");
-                assert_marked(&rows, &data["completeness"]);
-                for row in data["references"]["items"].as_array().unwrap() {
-                    assert!(row.get("list").is_none(), "{row}");
-                }
-
-                let answer = explore.explore(json!({"schemaVersion":1,"kind":"symbol",
+                let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol",
                     "target":target,"aspects":[relation],"offset":offset,"limit":2,
-                    "detail":if compact {"compact"} else {"full"}}));
+                    "detail":detail}));
                 let section = &answer["data"]["sections"][0];
                 let rows = typed_rows(section);
                 let (listed, others): (Vec<_>, Vec<_>) =
@@ -384,32 +277,10 @@ async fn every_page_marks_its_first_call_row_native_or_producer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_sections_list_producer_calls_between_calls_and_references() {
     let world = published(CALLS).await;
-    let mut standalone = world.checkout.session(ToolSet::Classic);
-    let mut session: Session = world.checkout.session(ToolSet::Default);
-    for (aspect, target, tool, root) in [
-        (
-            "callers",
-            "src/endpoint.rs::target",
-            "trellis_incoming_calls",
-            &world.target,
-        ),
-        (
-            "callees",
-            "src/lib.rs::caller",
-            "trellis_outgoing_calls",
-            &world.caller,
-        ),
-    ] {
+    let mut session: Session = world.checkout.session();
+    for (aspect, target) in [("callers", TARGET), ("callees", CALLER)] {
         for detail in ["compact", "full"] {
-            let listed = ask(
-                &mut standalone,
-                tool,
-                json!({"schemaVersion":1,"symbolId":root,"compact":detail == "compact"}),
-            );
-            let expected: Vec<Value> = producer_calls(&listed["data"][list(tool)])
-                .into_iter()
-                .cloned()
-                .collect();
+            let mut listed = None;
             for limit in [1_usize, 2, 50] {
                 let mut rows = Vec::new();
                 loop {
@@ -449,27 +320,12 @@ async fn explore_sections_list_producer_calls_between_calls_and_references() {
                         row
                     })
                     .collect();
-                if detail == "full" {
-                    assert_eq!(calls, expected, "{aspect} {detail}");
-                    continue;
-                }
-                // The tool's compact rows, without what an Explore page says once (#1852).
-                for (row, tool) in calls.iter().zip(&expected) {
-                    for (field, value) in tool.as_object().unwrap() {
-                        let said = match field.as_str() {
-                            // One source set; the caller's key starts with the path; quiet; or
-                            // the same as `inMacro`.
-                            "sourceSetId" | "language" | "freshness" | "expansion" => true,
-                            "path" => aspect == "callers",
-                            _ => false,
-                        };
-                        if field == "target" {
-                            assert_eq!(row[field]["syntaxId"], value["syntaxId"], "{row}");
-                        } else if !said {
-                            assert_eq!(&row[field], value, "{field}: {row}");
-                        }
-                    }
-                }
+                // The same calls, whatever the page size.
+                assert_eq!(
+                    listed.get_or_insert(calls.clone()),
+                    &calls,
+                    "{aspect} {detail}"
+                );
             }
         }
     }
@@ -488,7 +344,7 @@ async fn explore_counts_a_later_page_of_native_and_producer_rows() {
         name: "target",
     }))
     .await;
-    let mut session = world.checkout.session(ToolSet::Default);
+    let mut session = world.checkout.session();
     let mut page = |offset: usize, basis: Option<&Value>| {
         let mut args = json!({"schemaVersion":1,"kind":"symbol","target":"src/lib.rs::caller",
             "aspects":["callees"],"offset":offset});
@@ -569,77 +425,33 @@ async fn explore_short_text_page_cut_among_producer_rows_is_disclosed() {
     );
 }
 
-/// A graph samples a subject's producer calls before its references and hands the same stream
-/// off; its nodes and edges stay native.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_graph_samples_producer_calls_and_adds_no_edge_for_them() {
-    let world = published(CALLS).await;
-    let mut session = world.checkout.session(ToolSet::Classic);
-    for (direction, root) in [("callees", &world.entry), ("callers", &world.target)] {
-        let answer = ask(
-            &mut session,
-            "trellis_call_graph",
-            json!({"schemaVersion":1,"symbolId":root,"direction":direction,"depth":2}),
-        );
-        let data = &answer["data"];
-        assert_eq!(data["producerCalls"]["total"], CALLS, "{data}");
-        assert_eq!(data["references"]["total"], USES - CALLS, "{data}");
-        let calls = data["producerCalls"]["items"].as_array().unwrap();
-        assert_eq!(calls.len(), usize::from(CALLS));
-        for call in calls {
-            assert_eq!(call["use"], "call");
-            assert_eq!(call["ownerSyntaxId"], world.caller);
-        }
-        assert_eq!(
-            data["result"]["edges"].as_array().unwrap().len(),
-            2,
-            "entry calls caller, and caller calls target natively: {data}"
-        );
-        follow_handoff(&mut session, &answer);
-    }
-}
-
 /// #1690 slice 5: a call that a macro's body makes is listed at the macro, which says where the
 /// callee is written. The use the source does name keeps its own row, and no candidate is
 /// marked, since no name in the source is this callee.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_generated_call_is_listed_at_its_macro_without_a_callee_text() {
     let world = published_from(ReferenceCheckout::publish_generated(USES, CALLS)).await;
-    let mut session = world.checkout.session(ToolSet::Classic);
-    for (tool, root) in [
-        ("trellis_incoming_calls", &world.target),
-        ("trellis_outgoing_calls", &world.caller),
-    ] {
-        let compact = ask(
-            &mut session,
-            tool,
-            json!({"schemaVersion":1,"symbolId":root,"compact":true}),
-        );
-        let data = &compact["data"];
-        let calls = producer_calls(&data[list(tool)]);
-        assert_eq!(calls.len(), usize::from(CALLS), "{data}");
+    let mut session = world.checkout.session();
+    for (aspect, target) in [("callers", TARGET), ("callees", CALLER)] {
+        let compact = explored(&mut session, target, aspect, "compact");
+        let calls = rows(&compact, "producerCalls");
+        assert_eq!(calls.len(), usize::from(CALLS), "{compact}");
         for (index, row) in calls.iter().enumerate() {
             assert_eq!(row["line"], 4 + index, "{row}");
             assert_eq!(row["calleeText"], Value::Null, "{row}");
-            assert_eq!(
-                row["expansion"],
-                json!({"origin":"definitionBody","trigger":"macroInvocation"})
-            );
+            assert_eq!(row["expansion"]["origin"], "definitionBody", "{row}");
+            assert_eq!(row["expansion"]["trigger"], "macroInvocation", "{row}");
         }
-        assert_eq!(data["references"]["total"], USES);
-        if tool == "trellis_incoming_calls" {
-            assert_eq!(calls[0]["callerLookupKey"], "src/lib.rs::caller");
-            let candidates = &data["completeness"]["gapCandidates"];
+        assert_eq!(rows(&compact, "references").len(), usize::from(USES));
+        if aspect == "callers" {
+            assert_eq!(calls[0]["callerLookupKey"], CALLER);
+            let candidates = &completeness(&compact)["gapCandidates"];
             assert!(candidates[0].get("producerCall").is_none(), "{candidates}");
         }
 
-        let full = ask(
-            &mut session,
-            tool,
-            json!({"schemaVersion":1,"symbolId":root}),
-        );
-        let data = &full["data"];
-        for row in producer_calls(&data[list(tool)]) {
+        let full = explored(&mut session, target, aspect, "full");
+        let calls = rows(&full, "producerCalls");
+        for row in &calls {
             assert_eq!(row["calleeText"], Value::Null, "{row}");
             let (range, trigger) = (&row["range"], &row["expansion"]["trigger"]["range"]);
             assert!(
@@ -648,15 +460,17 @@ async fn a_generated_call_is_listed_at_its_macro_without_a_callee_text() {
                 "{row}"
             );
         }
-        for proof in data["producerCalls"]["provenance"].as_array().unwrap() {
-            assert!(proof.to_string().contains("generatedUse"), "{proof}");
+        for proof in full["meta"]["referenceProvenance"].as_array().unwrap() {
+            if calls.iter().any(|row| row["provenanceId"] == proof["id"]) {
+                assert!(proof.to_string().contains("generatedUse"), "{proof}");
+            }
         }
     }
 }
 
 /// The mark compares places, not text: a candidate is the producer's callee exactly when it is
 /// the same written token, however the callee is spelled and whatever else is on its line. In
-/// both tools and both details.
+/// both details.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_candidate_is_marked_by_its_exact_place_on_the_line() {
     // The line before the callee, the callee and the rest, and whether the candidate is it.
@@ -707,27 +521,18 @@ async fn a_candidate_is_marked_by_its_exact_place_on_the_line() {
             name,
         }))
         .await;
-        let mut session = world.checkout.session(ToolSet::Classic);
-        let mut explore = world.checkout.session(ToolSet::Default);
-        for compact in [true, false] {
-            let listed = ask(
-                &mut session,
-                "trellis_incoming_calls",
-                json!({"schemaVersion":1,"symbolId":world.target,"compact":compact}),
+        let mut session = world.checkout.session();
+        for detail in ["compact", "full"] {
+            let target = format!("src/endpoint.rs::{name}");
+            let answer = explored(&mut session, &target, "callers", detail);
+            let candidates = gap_candidates(&answer);
+            assert_eq!(candidates.len(), 1, "{text}: {answer}");
+            assert_eq!(candidates[0]["cause"], "name", "{text}: {answer}");
+            assert_eq!(
+                candidates[0]["producerCall"] == true,
+                marked,
+                "{text}: {candidates:?}"
             );
-            let explored = explore.explore(json!({"schemaVersion":1,"kind":"symbol",
-                "target":format!("src/endpoint.rs::{name}"),"aspects":["callers"],
-                "detail":if compact {"compact"} else {"full"}}));
-            for answer in [&listed, &explored] {
-                let candidates = gap_candidates(answer);
-                assert_eq!(candidates.len(), 1, "{text}: {answer}");
-                assert_eq!(candidates[0]["cause"], "name", "{text}: {answer}");
-                assert_eq!(
-                    candidates[0]["producerCall"] == true,
-                    marked,
-                    "{text}: {candidates:?}"
-                );
-            }
         }
     }
 }
@@ -748,17 +553,12 @@ async fn a_call_an_inactive_cfg_strips_is_listed_and_settles_nothing() {
             name: "target",
         }))
         .await;
-        let mut session = world.checkout.session(ToolSet::Classic);
-        let answer = ask(
-            &mut session,
-            "trellis_incoming_calls",
-            json!({"schemaVersion":1,"symbolId":world.target,"compact":true}),
-        );
-        let data = &answer["data"];
-        assert_eq!(producer_calls(&data["callers"]).len(), 1, "{data}");
-        assert_eq!(data["callers"].as_array().unwrap().len(), 2, "{data}");
-        assert_eq!(data["completeness"]["status"], "partial", "{data}");
-        let candidates = gap_candidates(&answer);
+        let mut session = world.checkout.session();
+        let section = explored(&mut session, TARGET, "callers", "full");
+        assert_eq!(rows(&section, "producerCalls").len(), 1, "{section}");
+        assert_eq!(rows(&section, "incoming_call").len(), 1, "{section}");
+        assert_eq!(completeness(&section)["status"], "partial", "{section}");
+        let candidates = gap_candidates(&section);
         assert_eq!(candidates.len(), 1, "{candidates:?}");
         assert_eq!(candidates[0]["unverified"], true, "{candidates:?}");
         // Only a call written in the source can be the candidate.
@@ -779,37 +579,15 @@ async fn a_producer_call_in_a_closure_names_the_function_around_it() {
         name: "target",
     }))
     .await;
-    let mut session = world.checkout.session(ToolSet::Classic);
-    let mut explore = world.checkout.session(ToolSet::Default);
-    for compact in [true, false] {
-        for (tool, rows, key) in [
-            (
-                "trellis_incoming_calls",
-                "callers",
-                "src/endpoint.rs::target",
-            ),
-            ("trellis_outgoing_calls", "calls", "src/lib.rs::caller"),
-        ] {
-            let listed = ask(
-                &mut session,
-                tool,
-                json!({"schemaVersion":1,"lookupKey":key,"compact":compact}),
-            );
-            let aspect = if rows == "calls" { "callees" } else { rows };
-            let explored = explore.explore(json!({"schemaVersion":1,"kind":"symbol",
-                "target":key,"aspects":[aspect],
-                "detail":if compact {"compact"} else {"full"}}));
-            let explored = crate::explore_catalog::rows(
-                crate::explore_catalog::section(&explored, aspect),
-                "producerCalls",
-            );
-            let calls = producer_calls(&listed["data"][rows]);
-            for calls in [calls.into_iter().cloned().collect(), explored] {
-                assert_eq!(calls.len(), 1, "{tool}: {listed}");
-                assert_eq!(calls[0]["inClosure"], true, "{tool}: {calls:?}");
-                if rows == "callers" {
-                    assert_eq!(calls[0]["callerLookupKey"], "src/lib.rs::caller");
-                }
+    let mut session = world.checkout.session();
+    for detail in ["compact", "full"] {
+        for (aspect, target) in [("callers", TARGET), ("callees", CALLER)] {
+            let section = explored(&mut session, target, aspect, detail);
+            let calls = rows(&section, "producerCalls");
+            assert_eq!(calls.len(), 1, "{section}");
+            assert_eq!(calls[0]["inClosure"], true, "{calls:?}");
+            if aspect == "callers" {
+                assert_eq!(calls[0]["callerLookupKey"], CALLER, "{calls:?}");
             }
         }
     }

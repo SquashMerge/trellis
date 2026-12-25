@@ -1,0 +1,798 @@
+{
+  "Basis": {
+    "additionalProperties": false,
+    "properties": {
+      "indexGeneration": {
+        "pattern": "^(?![0-]+$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])",
+        "type": "string"
+      },
+      "indexRevision": {
+        "$ref": "#/$defs/UInt"
+      }
+    },
+    "required": [
+      "indexGeneration",
+      "indexRevision"
+    ],
+    "type": "object"
+  },
+  "DocumentKey": {
+    "additionalProperties": false,
+    "properties": {
+      "language": {
+        "$ref": "#/$defs/Language"
+      },
+      "path": {
+        "$ref": "#/$defs/Path"
+      },
+      "sourceSetId": {
+        "$ref": "#/$defs/Text"
+      }
+    },
+    "required": [
+      "sourceSetId",
+      "language",
+      "path"
+    ],
+    "type": "object"
+  },
+  "ExploreFailure": {
+    "additionalProperties": false,
+    "else": {
+      "not": {
+        "required": [
+          "catchingUp"
+        ]
+      }
+    },
+    "if": {
+      "required": [
+        "workspace"
+      ]
+    },
+    "properties": {
+      "catchingUp": {
+        "type": "boolean"
+      },
+      "error": {
+        "additionalProperties": false,
+        "else": {
+          "properties": {
+            "progress": false,
+            "retryAfterMs": false
+          }
+        },
+        "if": {
+          "properties": {
+            "code": {
+              "const": "building"
+            }
+          }
+        },
+        "properties": {
+          "attemptedWorkspace": {
+            "additionalProperties": false,
+            "properties": {
+              "jsonType": {
+                "enum": [
+                  "null",
+                  "boolean",
+                  "number",
+                  "array",
+                  "object"
+                ]
+              },
+              "kind": {
+                "enum": [
+                  "path",
+                  "invalid_type"
+                ]
+              },
+              "truncated": {
+                "type": "boolean"
+              },
+              "utf8Bytes": {
+                "$ref": "#/$defs/UInt"
+              },
+              "value": {
+                "maxLength": 256,
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          "code": {
+            "enum": [
+              "invalid_request",
+              "range_too_large",
+              "unsupported_encoding",
+              "revision_conflict",
+              "index_not_ready",
+              "not_found",
+              "too_many_requests",
+              "deadline_exceeded",
+              "rebuild_in_progress",
+              "root_changed",
+              "store_unavailable",
+              "checkout_capacity",
+              "daemon_unavailable",
+              "daemon_stopping",
+              "outcome_unknown",
+              "input_bounds_exceeded",
+              "invalid_rules",
+              "rules_not_found",
+              "bounded_work",
+              "response_too_large",
+              "workspace_selection_failed",
+              "building"
+            ]
+          },
+          "currentBasis": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Basis"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "currentContentHash": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Hash"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "diagnostic": {
+            "$ref": "#/$defs/RuleDiagnostic"
+          },
+          "message": {
+            "$ref": "#/$defs/Text"
+          },
+          "progress": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "completed": {
+                    "$ref": "#/$defs/UInt"
+                  },
+                  "phase": {
+                    "enum": [
+                      "reading",
+                      "resolving",
+                      "evaluating",
+                      "measuring"
+                    ]
+                  },
+                  "total": {
+                    "$ref": "#/$defs/UInt"
+                  }
+                },
+                "required": [
+                  "phase",
+                  "completed",
+                  "total"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "enum": [
+              "not_absolute",
+              "not_checkout",
+              "identity_changed",
+              "unavailable"
+            ]
+          },
+          "retryAfterMs": {
+            "$ref": "#/$defs/UInt"
+          },
+          "retryable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "retryable",
+          "currentBasis",
+          "currentContentHash"
+        ],
+        "then": {
+          "properties": {
+            "currentBasis": {
+              "$ref": "#/$defs/Basis"
+            },
+            "currentContentHash": {
+              "const": null
+            },
+            "retryable": {
+              "const": true
+            }
+          },
+          "required": [
+            "progress",
+            "retryAfterMs"
+          ]
+        },
+        "type": "object"
+      },
+      "requestId": {
+        "$ref": "#/$defs/RequestId"
+      },
+      "schemaVersion": {
+        "const": 1
+      },
+      "workspace": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "schemaVersion",
+      "requestId",
+      "error"
+    ],
+    "then": {
+      "properties": {
+        "error": {
+          "properties": {
+            "attemptedWorkspace": false,
+            "reason": false
+          }
+        }
+      },
+      "required": [
+        "catchingUp"
+      ]
+    },
+    "type": "object"
+  },
+  "Failure": {
+    "additionalProperties": false,
+    "else": {
+      "not": {
+        "required": [
+          "catchingUp"
+        ]
+      }
+    },
+    "if": {
+      "required": [
+        "workspace"
+      ]
+    },
+    "properties": {
+      "catchingUp": {
+        "type": "boolean"
+      },
+      "error": {
+        "additionalProperties": false,
+        "else": {
+          "properties": {
+            "progress": false,
+            "retryAfterMs": false
+          }
+        },
+        "if": {
+          "properties": {
+            "code": {
+              "const": "building"
+            }
+          }
+        },
+        "properties": {
+          "attemptedWorkspace": {
+            "additionalProperties": false,
+            "properties": {
+              "jsonType": {
+                "enum": [
+                  "null",
+                  "boolean",
+                  "number",
+                  "array",
+                  "object"
+                ]
+              },
+              "kind": {
+                "enum": [
+                  "path",
+                  "invalid_type"
+                ]
+              },
+              "truncated": {
+                "type": "boolean"
+              },
+              "utf8Bytes": {
+                "$ref": "#/$defs/UInt"
+              },
+              "value": {
+                "maxLength": 256,
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          "code": {
+            "enum": [
+              "invalid_request",
+              "range_too_large",
+              "unsupported_encoding",
+              "revision_conflict",
+              "index_not_ready",
+              "not_found",
+              "too_many_requests",
+              "deadline_exceeded",
+              "rebuild_in_progress",
+              "root_changed",
+              "store_unavailable",
+              "checkout_capacity",
+              "daemon_unavailable",
+              "daemon_stopping",
+              "outcome_unknown",
+              "input_bounds_exceeded",
+              "invalid_rules",
+              "bounded_work",
+              "response_too_large",
+              "workspace_selection_failed",
+              "building"
+            ]
+          },
+          "currentBasis": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Basis"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "currentContentHash": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Hash"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "$ref": "#/$defs/Text"
+          },
+          "progress": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "completed": {
+                    "$ref": "#/$defs/UInt"
+                  },
+                  "phase": {
+                    "enum": [
+                      "reading",
+                      "resolving",
+                      "evaluating",
+                      "measuring"
+                    ]
+                  },
+                  "total": {
+                    "$ref": "#/$defs/UInt"
+                  }
+                },
+                "required": [
+                  "phase",
+                  "completed",
+                  "total"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "enum": [
+              "not_absolute",
+              "not_checkout",
+              "identity_changed",
+              "unavailable"
+            ]
+          },
+          "retryAfterMs": {
+            "$ref": "#/$defs/UInt"
+          },
+          "retryable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "retryable",
+          "currentBasis",
+          "currentContentHash"
+        ],
+        "then": {
+          "properties": {
+            "currentBasis": {
+              "$ref": "#/$defs/Basis"
+            },
+            "currentContentHash": {
+              "const": null
+            },
+            "retryable": {
+              "const": true
+            }
+          },
+          "required": [
+            "progress",
+            "retryAfterMs"
+          ]
+        },
+        "type": "object"
+      },
+      "requestId": {
+        "$ref": "#/$defs/RequestId"
+      },
+      "schemaVersion": {
+        "const": 1
+      },
+      "workspace": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "schemaVersion",
+      "requestId",
+      "error"
+    ],
+    "then": {
+      "properties": {
+        "error": {
+          "properties": {
+            "attemptedWorkspace": false,
+            "reason": false
+          }
+        }
+      },
+      "required": [
+        "catchingUp"
+      ]
+    },
+    "type": "object"
+  },
+  "Freshness": {
+    "enum": [
+      "fresh",
+      "possiblyStale",
+      "stale"
+    ]
+  },
+  "Hash": {
+    "pattern": "^[0-9a-f]{64}$",
+    "type": "string"
+  },
+  "Kind": {
+    "enum": [
+      "module",
+      "namespace",
+      "type",
+      "implementation",
+      "function",
+      "method",
+      "constructor",
+      "field",
+      "variable",
+      "parameter",
+      "typeParameter",
+      "alias",
+      "anonymousFunction",
+      "variant"
+    ]
+  },
+  "Language": {
+    "enum": [
+      "java",
+      "rust",
+      "python",
+      "javascript",
+      "typescript"
+    ]
+  },
+  "Path": {
+    "minLength": 1,
+    "pattern": "^(?![\\s\\S]*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))[^/\\\\\\u0000]+(?:/[^/\\\\\\u0000]+)*(?![\\s\\S])",
+    "type": "string"
+  },
+  "Range": {
+    "additionalProperties": false,
+    "properties": {
+      "end": {
+        "$ref": "#/$defs/UInt"
+      },
+      "start": {
+        "$ref": "#/$defs/UInt"
+      }
+    },
+    "required": [
+      "start",
+      "end"
+    ],
+    "type": "object"
+  },
+  "RequestId": {
+    "oneOf": [
+      {
+        "type": "string"
+      },
+      {
+        "maximum": 9007199254740991,
+        "minimum": -9007199254740991,
+        "type": "integer"
+      }
+    ]
+  },
+  "RuleDiagnostic": {
+    "additionalProperties": false,
+    "properties": {
+      "attribution": {
+        "enum": [
+          "token",
+          "file",
+          "boundary"
+        ]
+      },
+      "code": {
+        "const": "invalid_rules"
+      },
+      "column": {
+        "$ref": "#/$defs/UInt"
+      },
+      "kind": {
+        "$ref": "#/$defs/Text"
+      },
+      "line": {
+        "$ref": "#/$defs/UInt"
+      },
+      "message": {
+        "$ref": "#/$defs/Text"
+      },
+      "path": {
+        "$ref": "#/$defs/Path"
+      },
+      "range": {
+        "$ref": "#/$defs/Range"
+      }
+    },
+    "required": [
+      "code",
+      "kind",
+      "path",
+      "range",
+      "line",
+      "column",
+      "attribution",
+      "message"
+    ],
+    "type": "object"
+  },
+  "SearchIndexStatus": {
+    "additionalProperties": false,
+    "properties": {
+      "backend": {
+        "enum": [
+          "cpu",
+          "metal",
+          null
+        ]
+      },
+      "declarations": {
+        "$ref": "#/$defs/UInt"
+      },
+      "embedded": {
+        "$ref": "#/$defs/UInt"
+      },
+      "lexical": {
+        "enum": [
+          "complete",
+          "unavailable"
+        ]
+      },
+      "modelId": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/Hash"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "modelName": {
+        "$ref": "#/$defs/TextOrNull"
+      },
+      "state": {
+        "enum": [
+          "complete",
+          "building",
+          "partial",
+          "unavailable"
+        ]
+      },
+      "unavailableReason": {
+        "enum": [
+          null,
+          "vector_budget_exceeded",
+          "model_not_configured",
+          "model_load_failed",
+          "model_not_ready",
+          "matrix_not_resident"
+        ]
+      }
+    },
+    "required": [
+      "state",
+      "modelId",
+      "modelName",
+      "backend",
+      "declarations",
+      "embedded",
+      "lexical",
+      "unavailableReason"
+    ],
+    "type": "object"
+  },
+  "SemanticBasis": {
+    "additionalProperties": false,
+    "properties": {
+      "artifactHash": {
+        "$ref": "#/$defs/Hash"
+      },
+      "configHash": {
+        "$ref": "#/$defs/Hash"
+      },
+      "dependencyHash": {
+        "$ref": "#/$defs/Hash"
+      },
+      "language": {
+        "$ref": "#/$defs/Language"
+      },
+      "lookupDependencies": {
+        "items": {
+          "$ref": "#/$defs/Text"
+        },
+        "type": "array"
+      },
+      "producerHash": {
+        "$ref": "#/$defs/Hash"
+      },
+      "producerId": {
+        "$ref": "#/$defs/Text"
+      },
+      "producerVersion": {
+        "$ref": "#/$defs/Text"
+      },
+      "revisionId": {
+        "$ref": "#/$defs/Text"
+      },
+      "sourceManifestHash": {
+        "$ref": "#/$defs/Hash"
+      },
+      "sourceSetId": {
+        "$ref": "#/$defs/Text"
+      },
+      "toolchainHash": {
+        "$ref": "#/$defs/Hash"
+      }
+    },
+    "required": [
+      "producerId",
+      "producerVersion",
+      "producerHash",
+      "artifactHash",
+      "language",
+      "sourceSetId",
+      "revisionId",
+      "sourceManifestHash",
+      "toolchainHash",
+      "configHash",
+      "dependencyHash",
+      "lookupDependencies"
+    ],
+    "type": "object"
+  },
+  "SemanticProjection": {
+    "additionalProperties": false,
+    "properties": {
+      "basisNativeRevisionId": {
+        "$ref": "#/$defs/Text"
+      },
+      "currentPin": {
+        "$ref": "#/$defs/Basis"
+      },
+      "semanticBasisPin": {
+        "$ref": "#/$defs/Basis"
+      },
+      "semanticStatus": {
+        "enum": [
+          "olderBasis",
+          "catchingUp",
+          "needsReimport"
+        ]
+      }
+    },
+    "required": [
+      "currentPin",
+      "semanticBasisPin",
+      "basisNativeRevisionId",
+      "semanticStatus"
+    ],
+    "type": "object"
+  },
+  "SyntaxId": {
+    "pattern": "^sid:v1:[0-9a-f]{32}$",
+    "type": "string"
+  },
+  "Text": {
+    "minLength": 1,
+    "type": "string"
+  },
+  "TextOrNull": {
+    "anyOf": [
+      {
+        "$ref": "#/$defs/Text"
+      },
+      {
+        "type": "null"
+      }
+    ]
+  },
+  "UInt": {
+    "maximum": 9007199254740991,
+    "minimum": 0,
+    "type": "integer"
+  },
+  "Warning": {
+    "additionalProperties": false,
+    "properties": {
+      "code": {
+        "enum": [
+          "coverageIncomplete",
+          "staleEvidence",
+          "staleTarget",
+          "bindingAmbiguous",
+          "syntaxOnly"
+        ]
+      },
+      "message": {
+        "$ref": "#/$defs/Text"
+      },
+      "provenanceId": {
+        "$ref": "#/$defs/TextOrNull"
+      }
+    },
+    "required": [
+      "code",
+      "message",
+      "provenanceId"
+    ],
+    "type": "object"
+  }
+}

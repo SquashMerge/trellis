@@ -59,6 +59,7 @@ An Explore connection lists only `trellis_explore`, so Explore no longer points 
   does not apply, as explain has no source filter. An instance that does not exist is
   `not_found`, as explain answers it. A malformed endpoint or external destination is
   `invalid_request`.
+  *Amended by [#1903: `groupBy` in `instance` sums references by declaration](1903-explore-homes.md#sums-by-declaration).*
 - **`nextCall`.** In every Explore rules section, a row's `nextCall` is
   `{tool:"trellis_explore",arguments:{schemaVersion:1,target:rule,kind:"rule",
   instance:{target,destination?},limit,workspace?,expectedBasis?}}`. Its fields are the

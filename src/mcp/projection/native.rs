@@ -5,24 +5,16 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 /// `range` indexes the complete, already scoped relation and its aligned semantics.
-/// Standalone tools keep their historical whole-answer semantic document labels.
-/// Composite callers set `local_closure` and use full (`compact: false`) DTOs.
-pub struct RetainedRows<'a> {
+pub struct RetainedRows {
     pub range: Range<usize>,
-    pub compact: bool,
-    pub local_closure: bool,
-    /// #1690: the relation's producer calls, which a section appends after its native rows. A
-    /// standalone page counts its own stream's.
+    /// #1690: the relation's producer calls, which a section appends after its native rows.
     pub producer_calls: u64,
-    /// #1700: a standalone page's place in its relation (`Paging::Standalone`); `None` is
-    /// the first page.
-    pub paging: Option<Paging<'a>>,
-    /// #1783: a `local_closure` page's place in its section's stream; `None` is an unpinned
-    /// page of the native calls alone.
+    /// #1783: the page's place in its section's stream; `None` is an unpinned page of the
+    /// native calls alone.
     pub section: Option<completeness::SectionPage>,
 }
 
-impl RetainedRows<'_> {
+impl RetainedRows {
     fn page(&self, calls: usize) -> completeness::SectionPage {
         self.section.unwrap_or(completeness::SectionPage {
             offset: self.range.start,
@@ -48,28 +40,6 @@ pub fn source_value(result: &crate::store::mcp_read::McpSource) -> Value {
             "freshness":"fresh","staleBecause":[]}})
 }
 
-impl NativeProjection {
-    pub(super) fn envelope(
-        self,
-        id: &Value,
-        pin: crate::model::IndexPin,
-        root: &std::path::Path,
-        catching_up: bool,
-    ) -> Value {
-        let mut envelope = self.labels;
-        envelope["schemaVersion"] = json!(1);
-        envelope["requestId"] = id.clone();
-        envelope["workspace"] = json!(root);
-        envelope["catchingUp"] = json!(catching_up);
-        envelope["evidenceBasis"] = json!({
-            "indexGeneration":pin.index_generation.to_string(),
-            "indexRevision":pin.index_revision,
-        });
-        envelope["data"] = self.data;
-        envelope
-    }
-}
-
 fn retained_semantics(
     semantic: &crate::store::McpSemantic,
     selection: &RetainedRows,
@@ -84,10 +54,7 @@ fn retained_semantics(
         documents: semantic
             .documents
             .iter()
-            .filter(|status| {
-                !selection.local_closure
-                    || documents.contains(&(status.language.clone(), status.path.clone()))
-            })
+            .filter(|status| documents.contains(&(status.language.clone(), status.path.clone())))
             .cloned()
             .collect(),
         producer_id: semantic.producer_id.clone(),
@@ -169,9 +136,6 @@ pub fn outgoing_rows(
     selection: RetainedRows,
     shown: &[usize],
 ) -> Result<NativeProjection, &'static str> {
-    if !selection.local_closure && selection.range.start != 0 {
-        return Err("store_unavailable: standalone projection requires a prefix");
-    }
     let calls = facts
         .calls
         .get(selection.range.clone())
@@ -196,52 +160,29 @@ pub fn outgoing_rows(
         .collect();
     let whole_semantic = semantic;
     let semantic = retained_semantics(semantic, &selection, documents);
-    // The shared builder distinguishes byte cuts from a requested native limit.
-    // Preserve standalone byte-cut labels; composite callers disclose their cursor separately.
-    let count = calls.len();
-    let envelope = if selection.local_closure {
-        let retained = McpOutgoingWithLines {
-            owner: facts.owner.clone(),
-            calls: calls.to_vec(),
-            has_more: facts.has_more || selection.range.end < facts.calls.len(),
-            external_omitted: facts.external_omitted,
-            external_unproven: facts.external_unproven,
-            unmeasured: facts.unmeasured.clone(),
-            before: None,
-            end: None,
-            left_out: facts.left_out,
-        };
-        let page = selection.page(facts.calls.len());
-        let sites = outgoing_sites(
-            whole_semantic,
-            page.counted(selection.range.clone(), facts.calls.len()),
-        );
-        project_outgoing(
-            &retained,
-            &semantic,
-            tiers,
-            selection.compact,
-            count,
-            shown,
-            Paging::Section(completeness::Section {
-                page,
-                sites,
-                producer_calls: selection.producer_calls,
-            }),
-        )?
-    } else {
-        // Keep the complete relation's length for the legacy response_bytes distinction.
-        project_outgoing(
-            facts,
-            &semantic,
-            tiers,
-            selection.compact,
-            count,
-            shown,
-            selection.paging.unwrap_or(Paging::FIRST),
-        )?
+    let retained = McpOutgoingWithLines {
+        owner: facts.owner.clone(),
+        calls: calls.to_vec(),
+        has_more: facts.has_more || selection.range.end < facts.calls.len(),
+        unmeasured: facts.unmeasured.clone(),
+        left_out: facts.left_out,
     };
-    Ok(envelope)
+    let page = selection.page(facts.calls.len());
+    let sites = outgoing_sites(
+        whole_semantic,
+        page.counted(selection.range.clone(), facts.calls.len()),
+    );
+    project_outgoing(
+        &retained,
+        &semantic,
+        tiers,
+        shown,
+        completeness::Section {
+            page,
+            sites,
+            producer_calls: selection.producer_calls,
+        },
+    )
 }
 
 /// The callers a virtual ranked scan left out, as `McpNativeIncoming` counts them.
@@ -251,8 +192,6 @@ pub struct IncomingOmitted {
     pub bound_elsewhere: u64,
     /// #1638: a binding that names another target without proof (`pointsElsewhere`).
     pub points_elsewhere: u64,
-    /// #1674: of those, the callers whose binding does not prove another target.
-    pub points_elsewhere_unproven: u64,
 }
 
 /// Incoming page counts describe emitted rows only. The separate #724 and #1638 virtual
@@ -264,9 +203,6 @@ pub fn incoming_rows(
     selection: RetainedRows,
     omitted: IncomingOmitted,
 ) -> Result<NativeProjection, &'static str> {
-    if !selection.local_closure && selection.range.start != 0 {
-        return Err("store_unavailable: standalone projection requires a prefix");
-    }
     let calls = facts
         .calls
         .get(selection.range.clone())
@@ -282,48 +218,30 @@ pub fn incoming_rows(
         .collect();
     let whole_semantic = semantic;
     let semantic = retained_semantics(semantic, &selection, documents);
-    let count = calls.len();
-    let envelope = if selection.local_closure {
-        let retained = McpIncomingWithLines {
-            selected: facts.selected.clone(),
-            calls: calls.to_vec(),
-            same_name_declarations: facts.same_name_declarations,
-            scope: facts.scope,
-            has_more: facts.has_more || selection.range.end < facts.calls.len(),
-            bound_elsewhere_omitted: omitted.bound_elsewhere,
-            points_elsewhere_omitted: omitted.points_elsewhere,
-            points_elsewhere_unproven: omitted.points_elsewhere_unproven,
-            unmeasured: facts.unmeasured.clone(),
-            before: None,
-            end: None,
-        };
-        let page = selection.page(facts.calls.len());
-        let sites = incoming_sites(
-            facts,
-            whole_semantic,
-            page.counted(selection.range.clone(), facts.calls.len()),
-        );
-        project_incoming(
-            &retained,
-            &semantic,
-            tiers,
-            selection.compact,
-            count,
-            Paging::Section(completeness::Section {
-                page,
-                sites,
-                producer_calls: selection.producer_calls,
-            }),
-        )?
-    } else {
-        project_incoming(
-            facts,
-            &semantic,
-            tiers,
-            selection.compact,
-            count,
-            selection.paging.unwrap_or(Paging::FIRST),
-        )?
+    let retained = McpIncomingWithLines {
+        selected: facts.selected.clone(),
+        calls: calls.to_vec(),
+        same_name_declarations: facts.same_name_declarations,
+        scope: facts.scope,
+        has_more: facts.has_more || selection.range.end < facts.calls.len(),
+        bound_elsewhere_omitted: omitted.bound_elsewhere,
+        points_elsewhere_omitted: omitted.points_elsewhere,
+        unmeasured: facts.unmeasured.clone(),
     };
-    Ok(envelope)
+    let page = selection.page(facts.calls.len());
+    let sites = incoming_sites(
+        facts,
+        whole_semantic,
+        page.counted(selection.range.clone(), facts.calls.len()),
+    );
+    project_incoming(
+        &retained,
+        &semantic,
+        tiers,
+        completeness::Section {
+            page,
+            sites,
+            producer_calls: selection.producer_calls,
+        },
+    )
 }

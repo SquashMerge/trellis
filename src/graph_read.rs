@@ -29,37 +29,6 @@ use std::{
     sync::Arc,
 };
 
-/// The kinds of semantic tuple read a graph makes, counted in tests (#1701).
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum SemanticRead {
-    /// Every fact of a document's tuple.
-    Whole,
-    /// One call's bindings and their proofs.
-    Call,
-    /// One declaration's fact proofs.
-    Declaration,
-    /// The coverage alone.
-    Coverage,
-}
-
-#[cfg(test)]
-thread_local! {
-    static SEMANTIC_READS: std::cell::RefCell<BTreeMap<SemanticRead, usize>> =
-        const { std::cell::RefCell::new(BTreeMap::new()) };
-}
-
-#[cfg(test)]
-fn count_semantic_read(kind: SemanticRead) {
-    SEMANTIC_READS.with(|reads| *reads.borrow_mut().entry(kind).or_default() += 1);
-}
-
-/// The semantic tuple reads this thread made since the last call, by kind.
-#[cfg(test)]
-pub(crate) fn take_semantic_reads() -> BTreeMap<SemanticRead, usize> {
-    SEMANTIC_READS.with(|reads| std::mem::take(&mut *reads.borrow_mut()))
-}
-
 /// How many distinct proof ordinals the selected tuple's declaration facts naming `syntax_id`
 /// refer to: its declaration bindings, the symbols that declare it and the type relationships
 /// whose source it is, selected as the keyed proof read selects them.
@@ -289,13 +258,6 @@ impl SnapshotGraphSource<'_> {
         call: Option<&[u8]>,
         declaration: Option<&str>,
     ) -> Result<Option<SemanticDocument>> {
-        #[cfg(test)]
-        count_semantic_read(match (call, declaration) {
-            (_, Some(_)) => SemanticRead::Declaration,
-            (Some([]), None) => SemanticRead::Coverage,
-            (Some(_), None) => SemanticRead::Call,
-            (None, None) => SemanticRead::Whole,
-        });
         let projection = native_first::semantic_projection_for(
             self.db,
             self.selected.pin,
@@ -1996,8 +1958,6 @@ impl EvidenceResponse {
 
     /// The engine's answer before the #1687 probe, reading documents lean or whole (#1701):
     /// an internal intermediate whose `partial` and `warnings` are the engine's own labels.
-    /// `trellis_call_graph` expands it under its budget, probes it once under the hard
-    /// deadline, and scopes the answer and every byte-fitted prefix with that one probe.
     /// [`Self::graph_query_directed`] returns it scoped.
     pub(crate) fn graph_query_reading(
         &self,

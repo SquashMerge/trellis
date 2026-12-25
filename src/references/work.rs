@@ -68,7 +68,13 @@ thread_local! {
 
 #[cfg(feature = "test-support")]
 thread_local! {
-    static TEST_SITE_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(SITES) };
+    /// A spawned test daemon takes its budget from the environment.
+    static TEST_SITE_LIMIT: std::cell::Cell<usize> = std::cell::Cell::new(
+        std::env::var("TRELLIS_TEST_SITE_LIMIT")
+            .ok()
+            .and_then(|limit| limit.parse().ok())
+            .unwrap_or(SITES),
+    );
 }
 
 /// Restore the applying thread's previous site budget, including on unwinding.

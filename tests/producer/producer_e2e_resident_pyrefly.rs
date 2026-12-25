@@ -8,7 +8,7 @@
 //! missing (CI), and has a strict `#[ignore]` variant that fails instead. Nothing is installed.
 #![cfg(feature = "test-support")]
 
-use crate::producer_auto::Mcp;
+use crate::producer_auto::{Mcp, explored, indexed_symbol};
 use crate::real::{self, Availability};
 use crate::support::{self, start_checkout};
 use serde_json::{Value, json};
@@ -169,23 +169,9 @@ fn evidence(value: &Value) -> Value {
 
 /// The semantic answers about `name`, its outgoing calls, and the references of its package.
 fn answers(mcp: &mut Mcp, name: &str) -> Value {
-    let mut symbol = Value::Null;
-    trellis::testing::wait_until("the symbol is indexed", || {
-        let found = mcp.tool(
-            "trellis_find_symbols",
-            json!({"schemaVersion": 1, "query": name, "limit": 5}),
-        );
-        symbol = found["data"]["symbols"][0]["symbolId"].clone();
-        symbol.is_string()
-    });
-    let calls = mcp.tool(
-        "trellis_outgoing_calls",
-        json!({"schemaVersion": 1, "symbolId": symbol, "limit": 50}),
-    );
-    let references = mcp.tool(
-        "trellis_references",
-        json!({"schemaVersion": 1, "paths": ["pkg/**"], "limit": 50}),
-    );
+    let symbol = indexed_symbol(mcp, name);
+    let calls = explored(mcp, &symbol, "callees");
+    let references = explored(mcp, &json!("pkg"), "references");
     json!({"calls": evidence(&calls["data"]), "references": evidence(&references["data"])})
 }
 

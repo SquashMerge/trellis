@@ -36,7 +36,7 @@ fn keeps_app_failure(error: &anyhow::Error) -> bool {
         && architecture_core::CoreFailure::repeats(error)
 }
 
-/// What every `trellis_endpoints` answer says of its rows (#851).
+/// What every endpoints answer says of its rows (#851).
 const ENDPOINTS_LIMITATION: &str = "Endpoints are structural matches of registered routes and client call sites by method and path template, not proof of what runs: a route with no call site, or a call with no route, does not prove it unused or missing.";
 /// The note of a checkout whose interfaces were not extracted (#851).
 const ENDPOINTS_NOT_EXTRACTED: &str = "not extracted: fewer than two apps";
@@ -53,7 +53,7 @@ pub(crate) struct DiffInput<'a> {
     pub(crate) explain: bool,
 }
 
-/// #1783: the outbound references of exactly `files`, as `trellis_references` answers them,
+/// #1783: the outbound references of exactly `files`, as `trellis references` answers them,
 /// with a header that describes this relation only. A structure view sums the edges, so each
 /// keeps one sample site.
 pub(crate) fn structure_references(
@@ -641,7 +641,7 @@ impl ArchitectureContext {
             .data)
     }
 
-    /// The classic prepared checkout check, using this attempt's admitted response,
+    /// The prepared checkout check, using this attempt's admitted response,
     /// captured configuration and published core. Unlike target checks, path globs go
     /// directly to the checker and no per-file governance is computed.
     pub fn workspace_rules(
@@ -697,7 +697,7 @@ impl ArchitectureContext {
         Ok(data)
     }
 
-    /// #1783: the check of `sources` with the rows `trellis_rules_check` keeps for the app at
+    /// #1783: the check of `sources` with the rows `trellis rules check` keeps for the app at
     /// `app`: its #784 bucket, which can attribute an instance by its destination, and the
     /// unassigned files in it. Counts stay the whole check's.
     pub fn rules_in_app(
@@ -716,7 +716,7 @@ impl ArchitectureContext {
         Ok(data)
     }
 
-    /// #1705: one rule instance explained as `trellis_rules_explain` explains it, from this
+    /// #1705: one rule instance explained as `trellis rules explain` explains it, from this
     /// attempt's captured rules file and published core. `arguments` are explain's (`rule`,
     /// `target`, `destination`, `limit`); nothing reloads the file or asks for a core.
     pub fn explain(
@@ -738,6 +738,31 @@ impl ArchitectureContext {
             &self.core,
             config.test_features(),
             None,
+            check,
+        )
+    }
+
+    /// #1903: [`Self::explain`] with `groupBy:"declaration"`: `arguments` may also hold
+    /// `offset`, which counts groups. The groups name declarations of the target's document,
+    /// which `response` reads at this attempt's pin.
+    pub fn explain_groups(
+        &self,
+        response: &EvidenceResponse,
+        arguments: &serde_json::Value,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<serde_json::Value> {
+        let config = self
+            .configuration
+            .config
+            .as_ref()
+            .context("rules_not_found")?;
+        let parsed = EvidenceResponse::architecture_arguments("explain", arguments)?;
+        response.architecture_response_at(
+            "explain",
+            arguments,
+            &parsed,
+            Some(config),
+            &self.core,
             check,
         )
     }
@@ -1333,7 +1358,7 @@ impl EvidenceResponse {
             None
         };
         // #837: app groups follow the whole checkout's evaluation, so they fail exactly when
-        // an unfiltered `trellis_rules_check` does, whatever sources the read selects.
+        // an unfiltered `trellis rules check` does, whatever sources the read selects.
         let path_apps = match (parsed.apps, config) {
             (false, _) => None,
             // #1562: the kept assignment, or its kept failure, as the `app` filter takes it.
@@ -1402,7 +1427,7 @@ impl EvidenceResponse {
     }
 
     /// #851: each file's app at a core, from the same whole-checkout evaluation an unfiltered
-    /// `trellis_rules_check` runs, and that evaluation's modules. Without a rules file every
+    /// `trellis rules check` runs, and that evaluation's modules. Without a rules file every
     /// detected manifest is an app and files go by root.
     ///
     /// #1562: the core keeps the outcome, a failure the revision and rules file repeat
@@ -1601,7 +1626,7 @@ impl EvidenceResponse {
         Ok(files)
     }
 
-    /// #851: the effective app inventory for `trellis_workspace_describe`, each app with its
+    /// #851: the effective app inventory for a workspace target, each app with its
     /// languages and file count, and the files in no app. A file in an authored hidden layer
     /// counts but adds no language (#909).
     pub(crate) fn app_inventory(
@@ -1682,7 +1707,7 @@ impl EvidenceResponse {
         check()
     }
 
-    /// #851: one `trellis_endpoints` answer at a core, every row before paging.
+    /// #851: one endpoints answer at a core, every row before paging.
     fn endpoints_at(
         parsed: &ArchitectureArguments,
         config: Option<&crate::rules::Config>,

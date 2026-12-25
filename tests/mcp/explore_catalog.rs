@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use trellis::daemon::registry::CheckoutRegistry;
-use trellis::{mcp::catalog::ToolSet, store::topology::TopologyRoots};
+use trellis::store::topology::TopologyRoots;
 
 pub(super) const RULES: &str = "version = 1\n\
 [layers.server]\napp = \"srv\"\norder = 1\npaths = [\"src/**\"]\n\
@@ -55,7 +55,7 @@ async fn explore_workspace_1775_startup_failure_schemas() {
     let topology =
         TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
     let (checkout, _release) = Checkout::held(temp, identity, topology).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let failed = session.explore(json!({"schemaVersion":1,"target":".","kind":"workspace"}));
     assert_eq!(failed["error"]["code"], "index_not_ready", "{failed}");
     assert_eq!(failed["error"]["retryable"], true);
@@ -68,12 +68,6 @@ async fn explore_workspace_1775_startup_failure_schemas() {
     assert_eq!(failed["error"]["currentContentHash"], Value::Null);
     assert_eq!(failed["workspace"], json!(checkout.identity.root));
     assert!(failed.get("data").is_none());
-    let described = checkout
-        .session(ToolSet::Classic)
-        .ask("trellis_workspace_describe", json!({"schemaVersion":1}));
-    for field in ["indexState", "progress"] {
-        assert_eq!(failed["error"][field], described["data"][field]);
-    }
     let native = session.explore(json!({"schemaVersion":1,"target":".","kind":"directory",
         "aspects":["source"]}));
     assert_eq!(native["error"]["code"], "index_not_ready");
@@ -83,8 +77,8 @@ async fn explore_workspace_1775_startup_failure_schemas() {
         session.explore(json!({"schemaVersion":1,"target":".","kind":"workspace","limit":0}));
     assert!(invalid["error"].get("indexState").is_none());
     assert!(invalid["error"].get("progress").is_none());
-    let full = advertised(OutputSchemas::Full, ToolSet::Default)[0]["outputSchema"].clone();
-    let envelope = advertised(OutputSchemas::Envelope, ToolSet::Default)[0]["outputSchema"].clone();
+    let full = advertised(OutputSchemas::Full)[0]["outputSchema"].clone();
+    let envelope = advertised(OutputSchemas::Envelope)[0]["outputSchema"].clone();
     let mut pairs = [failed, native, invalid]
         .into_iter()
         .map(|answer| {
@@ -108,9 +102,7 @@ async fn explore_workspace_1775_startup_failure_schemas() {
     runtime.set_mcp_building_gate_for_tests(Arc::new(move || {
         clock.advance_mcp_clock_for_tests(std::time::Duration::from_secs(60));
     }));
-    let building = checkout
-        .session(ToolSet::Default)
-        .explore(json!({"schemaVersion":1,
+    let building = checkout.session().explore(json!({"schemaVersion":1,
         "target":".","kind":"workspace","aspects":["declaration","rules"]}));
     assert_eq!(building["error"]["code"], "building", "{building}");
     assert!(building["error"].get("progress").is_some());
@@ -128,13 +120,10 @@ async fn explore_workspace_1775_startup_failure_schemas() {
             .advance_mcp_clock_for_tests(std::time::Duration::from_secs(4));
     }));
     let clock = runtime.clone();
-    let mut session = checkout.hooked(
-        ToolSet::Default,
-        trellis::mcp::TransportHooksForTests {
-            paused_clock_for_tests: Some(Arc::new(move || clock.mcp_call_clock_now_for_tests())),
-            ..Default::default()
-        },
-    );
+    let mut session = checkout.hooked(trellis::mcp::TransportHooksForTests {
+        paused_clock_for_tests: Some(Arc::new(move || clock.mcp_call_clock_now_for_tests())),
+        ..Default::default()
+    });
     for (target, kind, aspects, waiting, ready) in [
         (
             ".",
@@ -320,18 +309,58 @@ impl Checkout {
         )
     }
 
+    /// Have the owner build the core of the current head and rules files, and wait for it. A
+    /// test's watcher has no OS delivery, and an Explore read starts no build, so nothing else
+    /// need build the core of a rules file the test changed.
+    pub async fn built(&self) {
+        architecture_built(&self.registry, &self.identity).await;
+    }
+
     pub async fn runtime(&self) -> Arc<trellis::daemon::registry::CheckoutRuntime> {
         let registry = self.registry.lock().await;
         registry.runtime(&self.identity.root_key).unwrap()
     }
 
-    pub fn session(&self, selection: ToolSet) -> Session {
-        self.hooked(selection, Default::default())
+    /// The whole architecture answer that Explore's sections page: `references`, `check` or
+    /// `explain`.
+    pub async fn whole(&self, kind: &str, arguments: Value) -> Value {
+        let evidence = match kind {
+            "check" => Some(1),
+            "explain" => Some(arguments["limit"].as_u64().unwrap_or(5) as usize),
+            _ => None,
+        };
+        let mut answer = self
+            .runtime()
+            .await
+            .architecture_answer_for_tests(kind, arguments)
+            .unwrap();
+        // A check row keeps one evidence entry (#725), an explained one as many as `limit`.
+        if let Some(entries) = evidence {
+            trellis::mcp::architecture::sample_evidence(&mut answer, entries);
+        }
+        // A check lists what deviates first, then what is unknown (#714).
+        if kind == "check" {
+            for field in ["instances", "testOnly"] {
+                answer[field].as_array_mut().unwrap().sort_by_key(|row| {
+                    match row["status"].as_str() {
+                        Some("deviates") => 0,
+                        Some("unknown") => 1,
+                        Some("conforms") => 2,
+                        _ => 3,
+                    }
+                });
+            }
+        }
+        answer
+    }
+
+    pub fn session(&self) -> Session {
+        self.hooked(Default::default())
     }
 
     /// A session whose relay runs with `--text-results` (#1852).
     pub fn text_session(&self) -> Session {
-        self.open(ToolSet::Default, true, Default::default())
+        self.open(true, Default::default())
     }
 
     /// A session whose calls run on a paused clock, for a test of what an answer holds, not
@@ -340,25 +369,16 @@ impl Checkout {
     /// This freezes the clock of the checkout's shared runtime for good. Calling this again
     /// resets it. Don't use it to test a real deadline or budget, or beside a session on the
     /// real clock of the same checkout.
-    pub async fn paused_session(&self, selection: ToolSet) -> Session {
+    pub async fn paused_session(&self) -> Session {
         let hooks = crate::mcp_protocol::paused_clock_hooks(&self.runtime().await);
-        self.hooked(selection, hooks)
+        self.hooked(hooks)
     }
 
-    pub fn hooked(
-        &self,
-        selection: ToolSet,
-        hooks: trellis::mcp::TransportHooksForTests,
-    ) -> Session {
-        self.open(selection, false, hooks)
+    pub fn hooked(&self, hooks: trellis::mcp::TransportHooksForTests) -> Session {
+        self.open(false, hooks)
     }
 
-    fn open(
-        &self,
-        selection: ToolSet,
-        text_results: bool,
-        hooks: trellis::mcp::TransportHooksForTests,
-    ) -> Session {
+    fn open(&self, text_results: bool, hooks: trellis::mcp::TransportHooksForTests) -> Session {
         let (client, server) = UnixStream::pair().unwrap();
         client
             .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
@@ -372,7 +392,6 @@ impl Checkout {
             .attach_marker()
             .unwrap(),
         )
-        .with_tool_set(selection)
         .with_text_results(text_results)
         .with_transport_hooks_for_tests(hooks)
         .with_call_workers_for_tests(Default::default());
@@ -625,13 +644,6 @@ fn restore_keys(value: &mut Value, defaults: &Value, package: bool) {
     }
 }
 
-/// The labels an envelope or a section's `meta.labels` carries.
-pub(super) fn labels(value: &Value) -> Value {
-    json!({"warnings":value["warnings"],"semanticStatus":value["semanticStatus"],
-        "partial":value["partial"],"truncated":value["truncated"],
-        "truncationReason":value["truncationReason"]})
-}
-
 pub(super) fn section<'a>(answer: &'a Value, aspect: &str) -> &'a Value {
     assert!(answer.get("error").is_none(), "{answer}");
     answer["data"]["sections"]
@@ -650,20 +662,20 @@ pub(super) fn success(answer: &Value) {
 
 /// A session lists Explore first and accepts none of the tools it replaced (#1903).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explore_catalog_lists_explore_and_accepts_no_classic_tool() {
+async fn explore_catalog_lists_explore_and_accepts_no_replaced_tool() {
     use trellis::mcp::catalog::{OutputSchemas, advertised};
     let checkout = Checkout::new().await;
-    let mut explore = checkout.session(ToolSet::Default);
+    let mut explore = checkout.session();
     let listed = explore.request("tools/list", json!({}));
     assert_eq!(
         listed["result"]["tools"],
-        json!(advertised(OutputSchemas::Envelope, ToolSet::Default))
+        json!(advertised(OutputSchemas::Envelope))
     );
     assert_eq!(listed["result"]["tools"][0]["name"], "trellis_explore");
     let detail_schema = json!({"enum":["compact","full"],"default":"compact"});
     for schemas in [OutputSchemas::Envelope, OutputSchemas::Full] {
         assert_eq!(
-            advertised(schemas, ToolSet::Default)[0]["inputSchema"]["properties"]["detail"],
+            advertised(schemas)[0]["inputSchema"]["properties"]["detail"],
             detail_schema
         );
     }
@@ -680,7 +692,7 @@ async fn explore_catalog_lists_explore_and_accepts_no_classic_tool() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_catalog_one_call_answers_a_callers_question() {
     let checkout = Checkout::new().await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let listed = session.request("tools/list", json!({}));
     assert_eq!(listed["result"]["tools"][0]["name"], "trellis_explore");
     let reply = session.request(
@@ -735,10 +747,10 @@ async fn explore_catalog_one_call_answers_a_callers_question() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_catalog_answers_and_failures_validate_against_both_schemas() {
     use trellis::mcp::catalog::{OutputSchemas, advertised};
-    let full = advertised(OutputSchemas::Full, ToolSet::Default)[0]["outputSchema"].clone();
-    let envelope = advertised(OutputSchemas::Envelope, ToolSet::Default)[0]["outputSchema"].clone();
+    let full = advertised(OutputSchemas::Full)[0]["outputSchema"].clone();
+    let envelope = advertised(OutputSchemas::Envelope)[0]["outputSchema"].clone();
     let checkout = Checkout::new().await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let mut pairs = Vec::new();
     for (arguments, code) in [
         // Rejected before admission.

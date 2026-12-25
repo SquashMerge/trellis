@@ -11,7 +11,7 @@ pub const NAME: &str = "trellis_search";
 pub(super) const MODES: [&str; 3] = ["auto", "name", "meaning"];
 pub(super) const QUERY_BYTES: usize = 1024;
 
-/// A malformed `app`, naming the call that lists the apps.
+/// A malformed `app`: #851's message, naming the call that lists the apps.
 pub(super) const APP_FIELD: &str = "`app` must be an app name or manifest path of 1 to 4096 bytes, as trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"declaration\"]} lists them";
 
 /// The call's `match`, `auto` when absent.
@@ -73,12 +73,7 @@ pub(super) fn reader<'a>(
         );
         let files = match app_files(runtime, response, id, app, &mut check)? {
             Ok(files) => files,
-            Err(mut envelope) => {
-                if envelope["error"]["code"] == "not_found" {
-                    envelope["error"]["message"] = json!(crate::rules::UNKNOWN_APP);
-                }
-                return Ok(envelope);
-            }
+            Err(envelope) => return Ok(envelope),
         };
         let files = files.as_deref();
         let unmeasured;
@@ -147,21 +142,15 @@ pub(super) fn reader<'a>(
     }))
 }
 
-/// The catalog entry, with the `trellis_search_symbols` definitions its answers share.
+/// The catalog entry, with the search definitions its answers use.
 pub fn entry() -> Value {
     let object = |properties: Value, required: &[&str]| {
         json!({"type":"object","additionalProperties":false,
             "properties":properties,"required":required})
     };
-    let shared = super::catalog::authored()
-        .into_iter()
-        .find(|entry| entry["name"] == "trellis_search_symbols")
-        .expect("search symbols entry");
-    let shared = shared["outputSchema"]["$defs"]
-        .as_object()
-        .expect("search symbols definitions");
+    let shared = super::catalog::definitions();
     let mut defs = super::catalog::definition_closure(
-        shared,
+        &shared,
         ["Failure", "Kind", "Path", "SyntaxId", "Warning"],
     );
     let input_basis = json!({"$ref":"#/$defs/Basis","type":"object"});

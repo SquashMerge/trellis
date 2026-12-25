@@ -27,7 +27,7 @@ pub mod output;
 mod parse;
 mod patch;
 mod rules_for;
-pub(crate) use explanation_groups::ExplanationGroups;
+pub(crate) use explanation_groups::{ExplanationGroups, GROUP_LIMIT};
 
 pub(crate) use apps::{
     AppAssignment, AppScope, PATH_APPS, UNKNOWN_APP, app_candidates, file_apps, hidden_layer,

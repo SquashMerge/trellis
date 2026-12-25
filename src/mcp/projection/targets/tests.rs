@@ -144,44 +144,10 @@ fn rows_hoist_shared_values_and_keep_null_names_and_lines() {
                 "matchedBy":["lexical"]},
         ])
     );
-    // The model's identity stays with the classic tool.
+    // The model's identity is status's.
     assert_eq!(
         answer["data"]["searchIndex"],
         json!({"state":"partial","declarations":3,"embedded":1,"lexical":"complete",
             "unavailableReason":null})
     );
-}
-
-/// The same rows fit a longer prefix here than in the classic tool, whose own frame binds it.
-#[test]
-fn compact_rows_fit_at_least_the_classic_prefix() {
-    let names: Vec<String> = (0..50).map(|_| "n".repeat(1_500)).collect();
-    let unmeasured = Unmeasured::default();
-    let here = answer(
-        &Page {
-            mode: "name",
-            found: found(&names, false),
-            matched_by: vec![vec!["name"]; 50],
-            evidence: Evidence::Name(&unmeasured),
-        },
-        true,
-    );
-    let classic = super::super::find(
-        &json!("search"),
-        found(&names, false),
-        &unmeasured,
-        &Default::default(),
-        std::path::Path::new("/workspace"),
-        false,
-        true,
-        false,
-    )
-    .unwrap()
-    .unwrap();
-    let hits = here["data"]["hits"].as_array().unwrap().len();
-    let symbols = classic["data"]["symbols"].as_array().unwrap().len();
-    assert!(hits > symbols && symbols > 0, "{hits} {symbols}");
-    for truncated in [&here, &classic] {
-        assert_eq!(truncated["truncationReason"], "response_bytes");
-    }
 }

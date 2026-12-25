@@ -1,6 +1,7 @@
 //! Decision 0013: W2 and the browser/CLI symbol search answer through the
 //! trigram prefilter exactly as through the literal scan.
 use crate::store::Store;
+use crate::store::mcp_read::McpFindSymbol;
 use crate::store::symbol_trigrams::with_literal_scan;
 use serde_json::json;
 use std::sync::Arc;
@@ -50,6 +51,24 @@ fn fixture() -> (
     )
     .unwrap();
     (state, workspace, store, pin)
+}
+
+/// A find result's hits in order, their documents' coverage, its scope and whether it was cut.
+fn answered(found: &crate::store::mcp_read::McpFindWithLines) -> serde_json::Value {
+    let symbols: Vec<_> = found
+        .symbols
+        .iter()
+        .map(|hit| {
+            let McpFindSymbol {
+                declaration,
+                content_hash,
+                coverage,
+            } = &hit.symbol;
+            json!([declaration, content_hash, coverage])
+        })
+        .collect();
+    json!({"symbols":symbols,"scope":found.scope,"provenance":found.provenance,
+        "hasMore":found.has_more})
 }
 
 const HEX_GROUPS: &[&str] = &[
@@ -132,27 +151,16 @@ const QUERIES: &[&str] = &[
 ];
 
 #[test]
-fn w2_output_is_byte_identical_through_the_prefilter_and_the_literal_scan() {
-    let (_state, workspace, store, pin) = fixture();
+fn w2_hits_are_identical_through_the_prefilter_and_the_literal_scan() {
+    let (_state, _workspace, store, pin) = fixture();
     let long = "a".repeat(256);
-    let id = json!(7);
     let mut hits_seen = 0;
     for query in QUERIES.iter().copied().chain([long.as_str()]) {
         for limit in [20, 1, 5, 50] {
             let answer = || {
                 let read = store.evidence_response().unwrap();
                 let found = read.mcp_find_with_lines(query, limit, Some(pin)).unwrap();
-                let envelope = super::projection::find(
-                    &id,
-                    found,
-                    &Default::default(),
-                    &Default::default(),
-                    workspace.path(),
-                    false,
-                    true,
-                    false,
-                )
-                .unwrap();
+                let envelope = answered(&found);
                 read.finish(()).unwrap();
                 serde_json::to_vec(&envelope).unwrap()
             };
@@ -164,9 +172,9 @@ fn w2_output_is_byte_identical_through_the_prefilter_and_the_literal_scan() {
                 "query {query:?} limit {limit}"
             );
             let envelope: serde_json::Value = serde_json::from_slice(&prefiltered).unwrap();
-            hits_seen += envelope["data"]["symbols"].as_array().unwrap().len();
+            hits_seen += envelope["symbols"].as_array().unwrap().len();
             if limit == 5 && ["fill", "sid:v1:"].contains(&query) {
-                assert_eq!(envelope["truncationReason"], "limit", "{query:?}");
+                assert_eq!(envelope["hasMore"], true, "{query:?}");
             }
         }
     }
@@ -306,8 +314,7 @@ fn id_queries(store: &Store, pin: crate::model::IndexPin) -> Vec<String> {
 #[test]
 fn id_shaped_queries_are_identical_with_and_without_the_shortcut() {
     use crate::store::symbol_trigrams::id_scans;
-    let (_state, workspace, store, pin) = fixture();
-    let id = json!(9);
+    let (_state, _workspace, store, pin) = fixture();
     let (mut id_only, mut mixed, mut fired, mut scanned) = (0, 0, 0, 0);
     for query in id_queries(&store, pin) {
         let query = query.as_str();
@@ -329,17 +336,7 @@ fn id_shaped_queries_are_identical_with_and_without_the_shortcut() {
                     by_name
                 })
                 .collect();
-            let envelope = super::projection::find(
-                &id,
-                found,
-                &Default::default(),
-                &Default::default(),
-                workspace.path(),
-                false,
-                true,
-                false,
-            )
-            .unwrap();
+            let envelope = answered(&found);
             read.finish(()).unwrap();
             if query.chars().count() >= 3 {
                 if id_scans() == before {
@@ -353,17 +350,7 @@ fn id_shaped_queries_are_identical_with_and_without_the_shortcut() {
             let literal = with_literal_scan(|| {
                 let read = store.evidence_response().unwrap();
                 let found = read.mcp_find_with_lines(query, limit, Some(pin)).unwrap();
-                let envelope = super::projection::find(
-                    &id,
-                    found,
-                    &Default::default(),
-                    &Default::default(),
-                    workspace.path(),
-                    false,
-                    true,
-                    false,
-                )
-                .unwrap();
+                let envelope = answered(&found);
                 read.finish(()).unwrap();
                 envelope
             });

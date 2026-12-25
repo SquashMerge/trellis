@@ -3,7 +3,6 @@
 //! answers from `complete`, and is named as a candidate. Each case has its own target and its own document.
 use crate::explore_catalog::{Checkout, section};
 use serde_json::{Value, json};
-use trellis::mcp::catalog::ToolSet;
 
 /// `(target, the document that may spell it)`; `NAME` stands for the target.
 type Case = (&'static str, String);
@@ -123,8 +122,7 @@ async fn a_helper_attribute_string_that_spells_the_name_is_not_complete() {
         .map(|(path, text)| (path.as_str(), text.as_str()))
         .collect();
     let checkout = Checkout::with_files(&files).await;
-    let mut session = checkout.session(ToolSet::Classic);
-    let mut explorer = checkout.session(ToolSet::Default);
+    let mut explorer = checkout.session();
 
     for (name, holds) in spelled
         .iter()
@@ -133,19 +131,13 @@ async fn a_helper_attribute_string_that_spells_the_name_is_not_complete() {
         .chain([("codec::serialize", false), ("codec::deserialize", false)])
     {
         let key = format!("src/lib.rs::{name}");
-        let calls = session.ask(
-            "trellis_incoming_calls",
-            json!({"schemaVersion":1,"lookupKey":key}),
-        );
-        let graph = session.ask(
-            "trellis_call_graph",
-            json!({"schemaVersion":1,"lookupKey":key,"direction":"callers","depth":1,
-                "maxNodes":8,"maxCalls":100}),
-        );
-        let explore =
+        let compact =
             explorer.explore(json!({"schemaVersion":1,"target":key,"aspects":["callers"]}));
-        let callers = &section(&explore, "callers")["meta"]["completeness"];
-        let incoming = &calls["data"]["completeness"];
+        let compact = &section(&compact, "callers")["meta"]["completeness"];
+        let full = explorer
+            .explore(json!({"schemaVersion":1,"target":key,"aspects":["callers"],"detail":"full"}));
+        let meta = &section(&full, "callers")["meta"];
+        let full = &meta["native"]["incoming"]["completeness"];
         let status = if holds { "textual" } else { "complete" };
         let candidates = if holds {
             json!([{"path":format!("src/m_{name}.rs"),"line":2,"cause":"literal",
@@ -153,11 +145,11 @@ async fn a_helper_attribute_string_that_spells_the_name_is_not_complete() {
         } else {
             json!([])
         };
-        for answer in [incoming, callers] {
+        for answer in [full, compact] {
             assert_eq!(answer["status"], status, "{name} {answer}");
         }
-        assert_eq!(incoming["gapCandidates"], candidates, "{name} {incoming}");
-        // A compact Explore answer keeps each place and its cause (#1852).
+        assert_eq!(full["gapCandidates"], candidates, "{name} {full}");
+        // A compact answer keeps each place and its cause (#1852).
         let places: Vec<Value> = candidates
             .as_array()
             .unwrap()
@@ -165,34 +157,22 @@ async fn a_helper_attribute_string_that_spells_the_name_is_not_complete() {
             .map(|row| json!({"path":row["path"],"line":row["line"],"cause":row["cause"]}))
             .collect();
         assert_eq!(
-            callers.get("gapCandidates").unwrap_or(&json!([])),
+            compact.get("gapCandidates").unwrap_or(&json!([])),
             &json!(places),
-            "{name} {callers}"
+            "{name} {compact}"
         );
-        assert!(
-            incoming["limits"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("procMacros"))
-        );
-        let graph = &graph["data"]["completeness"];
-        assert_eq!(
-            graph["status"],
-            if holds { "partial" } else { "complete" },
-            "{name} {graph}"
-        );
+        let limits = full["limits"].as_array().unwrap();
+        assert!(limits.contains(&json!("procMacros")), "{name} {full}");
         let gaps = json!({"gapDocuments":u64::from(holds)});
-        assert_eq!(calls["data"]["referenceCoverage"], gaps, "{name}");
+        assert_eq!(meta["referenceCoverage"], gaps, "{name}");
     }
     for (name, _) in &types {
-        let calls = session.ask(
-            "trellis_incoming_calls",
-            json!({"schemaVersion":1,"lookupKey":format!("src/lib.rs::{name}")}),
-        );
+        let answer = explorer.explore(json!({"schemaVersion":1,
+            "target":format!("src/lib.rs::{name}"),"aspects":["callers"],"detail":"full"}));
         assert_eq!(
-            calls["data"]["referenceCoverage"],
+            section(&answer, "callers")["meta"]["referenceCoverage"],
             json!({"gapDocuments":1}),
-            "{name} {calls}"
+            "{name} {answer}"
         );
     }
 }

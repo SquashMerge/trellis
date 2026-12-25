@@ -224,6 +224,7 @@ provenance:Provenance[],semanticBases:SemanticBasisEntry[],semanticDocuments:Doc
 incoming:IncomingMeta|null,outgoing:OutgoingMeta|null}`.
 `IncomingMeta={match:NameMatch,scopeCoverage:LanguageStatus[],bindingMatches:BindingMatches,
 boundElsewhereOmitted?:UInt}`; `OutgoingMeta={externalOmitted?:UInt}`, with inherited presence/count meaning.
+*Amended by [#1744: the 15 older tools are removed](1744-remove-legacy-catalog.md): `externalOmitted` is gone.*
 *Amended by [#1638: incoming calls leave out `pointsElsewhere` callers by default](1638-incoming-omits-points-elsewhere.md): `IncomingMeta` adds `pointsElsewhereOmitted?:UInt`, and `bindingMatches.pointsElsewhere` carries that count, also on an empty page.*
 
 *Amended by [#1674: completeness per answer, not per document](1674-answer-completeness.md).*
@@ -269,6 +270,8 @@ Warnings group by code/provenance, identical messages once, distinct messages jo
 `; ` in fixed aspect order, retaining enum/provenance order. Status union is language order;
 conflicting captured language status is typed corruption. Envelope partial/truncated are
 ORs, with reason priority response_bytes, limit, callee_text.
+
+*Amended by [#1903: external callees stay named, and a rule row's `declarationGroups`](1903-explore-homes.md).*
 
 ## Source scope
 

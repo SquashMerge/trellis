@@ -118,9 +118,6 @@ fn declaration_grouping_uses_complete_indexed_evidence_and_preserves_default() {
             assert_eq!(groups[0]["declaration"]["name"], "busy");
             assert_eq!(groups[0]["referenceCount"], 1);
         }
-        let mut sampled = grouped.clone();
-        crate::mcp::architecture::sample_evidence(&mut sampled, 1);
-        validate_declaration_group_schema(&sampled["instances"][0]);
         // Grouping is additional evidence only. The original public sample, verdicts,
         // counts and selection are byte-for-byte unchanged after standard sampling.
         grouped.as_object_mut().unwrap().remove("groupBy");
@@ -440,149 +437,6 @@ fn declaration_grouping_skips_local_and_field_initializers() {
     assert_eq!(grouped, default);
 }
 
-#[test]
-fn declaration_group_pages_keep_all_default_package_manifest_evidence() {
-    assert_declaration_group_package_parity(false);
-    assert_declaration_group_package_parity(true);
-}
-
-fn assert_declaration_group_package_parity(compact: bool) {
-    use crate::mcp::architecture::{self, Paging};
-    use serde_json::json;
-
-    let state = tempfile::tempdir().unwrap();
-    let root = tempfile::tempdir().unwrap();
-    write(
-        root.path(),
-        "Cargo.toml",
-        "[workspace]\nmembers=['a','b']\nresolver='2'\n",
-    );
-    for member in ["a", "b"] {
-        write(
-            root.path(),
-            &format!("{member}/Cargo.toml"),
-            &format!(
-                "[package]\nname='{member}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nserde_json='1'\n"
-            ),
-        );
-        let source: String = (0..23)
-            .map(|i| {
-                format!("pub fn f{i}() {{ serde_json::from_str::<bool>(\"true\").unwrap(); }}\n")
-            })
-            .collect();
-        write(root.path(), &format!("{member}/src/lib.rs"), &source);
-    }
-    write(
-        root.path(),
-        ".trellis/rules.toml",
-        "version=1\n[external_policy]\ndeny=[{language='rust',package='serde_json',stdlib=false}]\n",
-    );
-    let store = publish(&state, root.path());
-    let response = store.evidence_response().unwrap();
-    let checked = response
-        .architecture_response("check", &json!({}), &mut || Ok(()))
-        .unwrap();
-    let instance = checked["instances"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| {
-            row["rule"] == "$external"
-                && row["target"]["path"] == "a/src/lib.rs"
-                && row["destination"]["package"] == "serde_json"
-        })
-        .expect("fixture must resolve the external package");
-    // Keep sampled reference evidence small so the default wire page can fit its
-    // package descriptor alongside the rule instance. The source still has >20 groups.
-    const PAGE_SIZE: usize = 5;
-    let mut args = json!({"rule":"$external", "target":instance["target"],
-        "destination":instance["destination"], "limit":PAGE_SIZE, "compact":compact});
-    let explain = |args: &serde_json::Value| {
-        let store_args = architecture::store_arguments("trellis_rules_explain", args);
-        let mut payload = response
-            .architecture_response("explain", &store_args, &mut || Ok(()))
-            .unwrap();
-        let semantic = architecture::uses_semantic_evidence(&payload);
-        architecture::sample_evidence(&mut payload, PAGE_SIZE);
-        let id = json!(1);
-        let result = architecture::capped(
-            &id,
-            "trellis_rules_explain",
-            architecture::envelope_with(&id, payload, semantic),
-            Some(Paging::from_arguments("trellis_rules_explain", Some(args))),
-            true,
-        );
-        assert_eq!(result["isError"], false, "{result}");
-        result["structuredContent"].clone()
-    };
-    let mut default = explain(&args);
-    assert!(default["data"]["page"]["nextOffset"].is_null(), "{default}");
-    let witnesses = default["data"]["externalPackages"]
-        .as_array()
-        .and_then(|packages| {
-            packages
-                .iter()
-                .find(|package| package["identity"] == instance["destination"])
-        })
-        .and_then(|package| package["evidence"].as_array())
-        .unwrap_or_else(|| panic!("default explain omitted the package descriptor: {default}"));
-    for path in ["a/Cargo.toml", "b/Cargo.toml"] {
-        let witness = witnesses
-            .iter()
-            .find(|row| row["path"] == path)
-            .unwrap_or_else(|| panic!("missing {path} in {witnesses:?}"));
-        for field in ["contentHash", "dependencyHash", "nativeRevisionId"] {
-            assert_eq!(witness.get(field).is_some(), !compact, "{path}: {field}");
-        }
-    }
-    args["groupBy"] = json!("declaration");
-    args["expectedBasis"] = default["evidenceBasis"].clone();
-    let mut names = Vec::new();
-    let mut count = 0;
-    let reference_count = default["data"]["instances"][0]["referenceCount"]
-        .as_u64()
-        .unwrap();
-    default["data"].as_object_mut().unwrap().remove("page");
-    for offset in (0..23).step_by(PAGE_SIZE) {
-        args["offset"] = json!(offset);
-        let mut page = explain(&args);
-        let end = (offset + PAGE_SIZE).min(23);
-        let size = end - offset;
-        assert_eq!(
-            page["data"]["page"],
-            json!({"offset":offset,"nextOffset":(end < 23).then_some(end),"total":23})
-        );
-        assert_eq!(
-            page["data"]["externalPackages"],
-            default["data"]["externalPackages"]
-        );
-        page["data"].as_object_mut().unwrap().remove("page");
-        page["data"].as_object_mut().unwrap().remove("groupBy");
-        let summary = page["data"]["instances"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("declarationGroups")
-            .unwrap();
-        assert_eq!(summary["totalGroups"], 23);
-        let groups = summary["groups"].as_array().unwrap();
-        assert_eq!(groups.len(), size);
-        assert_eq!(summary["omittedGroups"], 23 - size);
-        let shown: u64 = groups
-            .iter()
-            .map(|group| group["referenceCount"].as_u64().unwrap())
-            .sum();
-        assert_eq!(summary["referenceCount"], reference_count);
-        assert_eq!(summary["omittedReferences"], reference_count - shown);
-        for group in groups {
-            names.push(group["declaration"]["name"].as_str().unwrap().to_owned());
-        }
-        count += shown;
-        assert_eq!(page, default, "compact={compact}, offset={offset}");
-    }
-    assert_eq!(names, (0..23).map(|i| format!("f{i}")).collect::<Vec<_>>());
-    assert_eq!(count, reference_count);
-}
-
 // Exact source selection must not interpret route-directory brackets as globs.
 #[test]
 #[cfg(feature = "test-support")]
@@ -707,47 +561,6 @@ fn declaration_grouping_does_not_read_oversized_source_rows() {
             .explanation_document(pin, "a.js", &mut || Ok(()))
             .unwrap()
             .is_none()
-    );
-}
-
-fn validate_declaration_group_schema(row: &serde_json::Value) {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let entry = crate::mcp::architecture::entries()
-        .into_iter()
-        .find(|entry| entry["name"] == "trellis_rules_explain")
-        .unwrap();
-    let script = r#"
-const {createRequire} = require('node:module');
-const local = createRequire(process.cwd() + '/tests/mcp/package.json');
-const Ajv = local('ajv/dist/2020.js').default;
-const [defs, row] = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
-const validate = new Ajv({strict:false}).compile({$defs:defs,$ref:'#/$defs/RuleInstance'});
-if (!validate(row)) throw Error(JSON.stringify(validate.errors));
-row.declarationGroups.groups[0].unexpected = true;
-if (validate(row)) throw Error('group schema accepted an unknown field');
-"#;
-    let mut child = Command::new("node")
-        .args(["-e", script])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("Node is required by tools/verify");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(
-            &serde_json::to_vec(&serde_json::json!([entry["outputSchema"]["$defs"], row])).unwrap(),
-        )
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
     );
 }
 
@@ -1384,14 +1197,6 @@ fn explore_context_policy_retained_check_bases_and_samples_are_page_local() {
     assert_eq!(sequence[1].1["rule"], "0", "stable order inside a verdict");
     assert_eq!(sequence[21].0, "testOnly");
     assert_eq!(sequence[22].0, "unassigned");
-    let references = serde_json::json!({"counts":{"mappedSites":40}, "production":[{"count":40}], "tests":[], "modules":[], "externalPackages":[], "unresolved":[]});
-    let retained = crate::mcp::architecture::retained_references(&references, &[]);
-    assert_eq!(retained["counts"]["mappedSites"], 40);
-    assert_eq!(retained["production"], serde_json::json!([]));
-    assert_eq!(
-        crate::mcp::architecture::reference_rows(&references).len(),
-        1
-    );
     assert!(!crate::mcp::architecture::retained_semantic_evidence(&[]));
     assert!(crate::mcp::architecture::retained_semantic_evidence(&[(
         "production",
@@ -1549,7 +1354,7 @@ fn one_app_has_empty_interfaces_without_extracting() {
 }
 
 /// #851: without a rules file every detected manifest is an app, so two of them extract the
-/// same interfaces a rules file's core does, for `trellis_endpoints`.
+/// same interfaces a rules file's core does, for an endpoints read.
 #[test]
 fn a_core_without_rules_extracts_the_interfaces_of_two_detected_apps() {
     let (_state, _root, store) = published(false);
@@ -1967,7 +1772,7 @@ fn the_core_keeps_an_app_assignment_and_only_a_repeating_failure() {
 
 /// #1569, slice 3: a proved nested workspace is an app of the effective inventory, so an axum
 /// route in it and a `reqwest` call to it from the outer app are one `interfaces[]` pair, and
-/// `trellis_endpoints` lists the route under the nested app's `app` filter. `rules for` finds
+/// an endpoints read lists the route under the nested app's `app` filter. `rules for` finds
 /// the nested app from the head's manifests alone.
 #[test]
 fn a_nested_app_serves_an_interface_pair_and_its_endpoints() {

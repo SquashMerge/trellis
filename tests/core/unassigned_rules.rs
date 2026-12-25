@@ -1,5 +1,5 @@
 //! #1267: `[layer_policy] unassigned = "forbid"` through a published index, as
-//! `trellis rules check`, `trellis_rules_explain` and the browser's Architecture reads see it.
+//! `trellis rules check`, Explore and the browser's Architecture reads see it.
 #![cfg(feature = "test-support")]
 use serde_json::{Value, json};
 use std::{

@@ -1,5 +1,5 @@
 //! The `structure` aspect (#1783): the outbound reference relation of a target's selected
-//! sources, summed by app and by directory as `trellis_references` groups it (#775, #837).
+//! sources, summed by app and by directory as a references read groups it (#775, #837).
 use super::project::tagged;
 use crate::mcp::architecture::{self, GroupKey, Grouping, NO_APP, ReferenceGroup};
 use serde_json::{Value, json};

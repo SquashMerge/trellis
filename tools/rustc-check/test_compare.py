@@ -78,7 +78,7 @@ class World:
         self.case = {
             "name": "chosen", "ask": "p/a.rs::chosen", "uncompiled": [["gone!(chosen())"]], "implicit": [["a + b"]],
             "calls": [["{ chosen()", "chosen"], ["dup!(run)", "run"], {"at": ["twice!(chosen())", "chosen"], "n": 2}]}
-        self.answer = {"status": "partial", "limits": ["implicitCalls"], "candidates": [], "gaps": [], "left out": 0, "references": [],
+        self.answer = {"status": "partial", "limits": ["implicitCalls"], "candidates": [], "gaps": [], "references": [],
                        "rows": [{"place": p, "binding": "boundHere"} for p in BOUND]}
 
     def first(self, kind, build=0, **match):
@@ -310,9 +310,6 @@ WRONG = {
             literals=[{"file": "p/b.rs", "at": ['"chosen2"'], "region": "macro"}])), "broken: .*no string literal"),
         ("`textual` with a proof of what no build compiled", do(status("textual"), lambda w: w.rows((OFF, "boundHere"))), f"false textual: {off}"),
         ("`textual` without a call that spells the name", do(lambda w: w.without(DIRECT), status("textual")), f"false textual: {direct}"),
-        ("`textual` that leaves out an unproven caller", do(lambda w: w.without(DIRECT), status("textual"), lambda w: w.answer.update({"left out": 1})),
-         f"textual but for callers left out: {direct}"),
-        ("`textual` that leaves one out, over uncompiled code", do(status("textual"), lambda w: w.answer.update({"left out": 1})), f"false textual: {off}"),
         ("`textual` over generated code", generated, "false textual: OUT_DIR/gen.rs:1 `chosen`"),
         ("`textual` that names another include", do(generated, gap("p/a.rs", "unverifiedInclude")), "false textual: OUT_DIR/gen.rs:1 `chosen`"),
         ("a status that was right", lambda w: w.case.update(complete=True), "partial, where it was complete"),
@@ -609,7 +606,7 @@ class Unloaded(unittest.TestCase):
         return compare.truth(self.case, compare.declared(self.case, self.sources), self.led, self.sources, str, repaired)
 
     def test_the_answer_cannot_be_complete(self):
-        answer = {"status": "complete", "limits": [], "candidates": [], "gaps": [], "left out": 0, "references": [], "rows": []}
+        answer = {"status": "complete", "limits": [], "candidates": [], "gaps": [], "references": [], "rows": []}
         found = compare.judge(self.truth(self.repaired), answer, self.led, self.sources, str)
         self.assertEqual(list(found), [f"false complete: {dup}"])
 

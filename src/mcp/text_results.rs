@@ -106,9 +106,9 @@ mod tests {
         let id = json!(1);
         let message = |fill: usize| {
             let envelope = json!({"schemaVersion":1,"requestId":1,
-                "data":{"startLine":1,"endLine":1,"text":"\"\\".repeat(fill)},"truncated":false});
+                "data":{"hits":[],"text":"\"\\".repeat(fill)},"truncated":false});
             json!({"jsonrpc":"2.0","id":id,
-                "result":tools::result("trellis_read_source", envelope, true)})
+                "result":tools::result("trellis_search", envelope, true)})
         };
         let empty = line(&message(0)).len();
         let fill = (wire::RESPONSE_BYTES - empty) / 4;

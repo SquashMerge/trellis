@@ -7,7 +7,6 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use trellis::mcp::catalog::ToolSet;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_build_is_retryable_in_explore_and_show_while_it_may_pass() {
@@ -27,7 +26,7 @@ async fn a_failed_build_is_retryable_in_explore_and_show_while_it_may_pass() {
     let scheduler = checkout.runtime().await.browser_scheduler().unwrap();
     scheduler.architecture_hint();
     tokio::task::block_in_place(|| scheduler.await_architecture_idle_for_tests());
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let mut ask = || {
         [
             (
@@ -99,11 +98,4 @@ async fn a_failed_build_is_retryable_in_explore_and_show_while_it_may_pass() {
     }
     let answers: Vec<(&str, Value)> = repeating.into_iter().chain(passing).collect();
     crate::show::matches_both_schemas(&answers);
-
-    // Every other tool still answers the same failure as final.
-    let other = checkout
-        .session(ToolSet::Classic)
-        .ask("trellis_references", json!({"schemaVersion":1}));
-    assert_eq!(other["error"]["code"], "store_unavailable", "{other}");
-    assert_eq!(other["error"]["retryable"], false, "{other}");
 }
