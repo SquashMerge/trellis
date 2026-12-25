@@ -2,6 +2,20 @@
 
 **Prospective docs-only checks, not an executable decoder/corpus.** [Contract](contract-v1.md#publication-time-rejoin-of-captured-scip-evidence-11a) and [decision](decisions/0002-publication-rejoin.md) control these examples. Raw producer capture is separate from an independently measured native anchor and language-specific semantic proof. These exact digest rows were calculated independently with SHA-256 of the shown #22 one-line UTF-8 canonical bytes and checked against `tools/semantic-contract/json.mjs::canonicalBytes`; the binary examples were decoded with the local pinned `scip = 0.10.0` Rust crate, `protobuf = 3`.
 
+> **Summary (not part of the contract).** Exact hand-checked SCIP bytes, hashes, and rejoin outcomes for verifying semantic import and unchanged-file reuse against [contract-v1.md](contract-v1.md).
+> - Implementations must verify manifests and encodings first and reject unknown fields or bad ranges as a whole.
+> - Never infer calls, references, or type links from raw SCIP flags without independent native measurements.
+> The rules below win.
+
+**Contents**
+- [Complete two-document captured input](#complete-two-document-captured-input)
+- [Exact producer envelopes, canonical bytes and full hashes](#exact-producer-envelopes-canonical-bytes-and-full-hashes)
+- [Index-level context and range-branch controls](#index-level-context-and-range-branch-controls)
+- [Raw-zero encoding and nonempty signature-occurrence controls](#raw-zero-encoding-and-nonempty-signature-occurrence-controls)
+- [Measured native anchors and five destination-family gates](#measured-native-anchors-and-five-destination-family-gates)
+- [Separate source-derived type-relationship positive](#separate-source-derived-type-relationship-positive)
+- [Publication, failure, history and warnings](#publication-failure-history-and-warnings)
+
 ## Complete two-document captured input
 
 The admitted source set is `app` (root `root-app`, language `javascript`, no dependencies), captured revision `r1`, selected semantic producer `scip-test` version `1.0.0`, decoder `scip-0.10.0/CapturedScipFactV1/2`, declared producer position encoding `utf8`. Native r2 is an independently measured revision (`r2 != r1`) with A and B source bytes unchanged. Under [Decision 0003](decisions/0003-per-document-occurrence-ids.md), whether A's occurrence IDs stay equal depends on *what* changed: a native producer version change, or a change to a component the native producer reads (e.g. its config capture), re-identifies them, while a change only to a capture the native producer does not read keeps them equal. The `occ:v2` rows below fix that case explicitly. For a changed-B subcase, use `B2="function g(){return 1;}\n"` (hex `66756e6374696f6e206728297b72657475726e20313b7d0a`, byte length 24, SHA-256 `47ae88cf464c589aaa9adf0441a6d7c63245b417a3e78a975aefab2f4af1c53f`); A bytes stay identical. The r2 source manifest and revision ID must change; the B.g stable descriptor/ID below remains the same when uniquely remeasured. The complete two-document authenticated source manifest is the following #22 canonical array, in language/path order; no other documents are in this admitted fixture:

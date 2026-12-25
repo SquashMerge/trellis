@@ -4,6 +4,25 @@
 > [`docs/amendments/`](amendments/README.md), linked from the rule it changes (#1388).
 > Amendments made before #1388 stay where they are.
 
+> **Summary (not part of the contract).** Contract for the browser Architecture and Deviations tabs, HTTP interface detection, background computation, and rule-authoring endpoints. For writing rules, see [Architecture rules guide](rules-guide.md).
+> - Each index revision is computed once in the background so counts match `trellis rules check`.
+> - Editing `.trellis/rules.toml` from the browser requires a diff preview and explicit confirmation.
+> - Later amendments changed parts of this page; each rule links to its amendment.
+> The rules below win.
+
+**Contents**
+- [Layers and evidence](#layers-and-evidence)
+- [Amendment (#783): apps in the Architecture view](#amendment-783-apps-in-the-architecture-view)
+- [The app switcher in Treemap, Classes and the Files tree (#852)](#the-app-switcher-in-treemap-classes-and-the-files-tree-852)
+- [Apps and HTTP interfaces: data and extraction (#784, #788)](#apps-and-http-interfaces-data-and-extraction-784-788)
+- [Module chips and counts (#424)](#module-chips-and-counts-424)
+- [Deviations tree (#786)](#deviations-tree-786)
+- [One computation per revision (#556)](#one-computation-per-revision-556)
+- [Summary and detail reads (#448)](#summary-and-detail-reads-448)
+- [Review and authoring](#review-and-authoring)
+- [Metrics](#metrics)
+- [Revision and rendering boundaries](#revision-and-rendering-boundaries)
+
 Architecture is a tab in Diagrams for reviewing dependencies and authoring reviewed
 exceptions in the checkout. It shows authored layer bands and directed module references:
 **structural references · syntax evidence**, plus call and type bindings of each

@@ -5,6 +5,21 @@
 - **Scope:** documentation-only Stage 1A contract
 - **Decision target:** `../contract-v1.md`
 
+> **Summary (not part of the contract).** Ratifies [contract-v1.md](../contract-v1.md) as Trellis's baseline static-evidence and call-graph model.
+> - Only fresh, unambiguous, compiler-resolved internal calls expand statically; never claim stronger facts than measured evidence proves.
+> - Occurrence IDs and collision checks were partly replaced by [Decision 0003](0003-per-document-occurrence-ids.md) and [Decision 0015](0015-native-hash-based-identity.md).
+> The rules below win.
+
+**Contents**
+- [Context](#context)
+- [Supplied owner decisions](#supplied-owner-decisions)
+- [Prospective ratification decisions](#prospective-ratification-decisions)
+- [Rejected alternatives](#rejected-alternatives)
+- [Compatibility and non-migration boundary](#compatibility-and-non-migration-boundary)
+- [Deferred proof owners](#deferred-proof-owners)
+- [Risks and consequences](#risks-and-consequences)
+- [Ratification gate](#ratification-gate)
+
 ## Context
 
 Trellis needs a language-neutral description of measured syntax, semantic evidence, durable declaration identity, and bounded rooted graph answers before later implementation and corpus work can be judged consistently. Current Java, Rust, Python, and JavaScript importers and IDs differ. Current production behavior is useful implementation context, but it is not proof of this contract.

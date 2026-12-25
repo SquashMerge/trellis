@@ -2,6 +2,11 @@
 
 **Status:** owner-ratified PR repair for schema 8 / current native extractor.
 
+> **Summary (not part of the contract).** Keeps existing indexes and queues usable when the Trellis binary is rebuilt instead of wiping them.
+> - The original "always re-measure everything on binary change" rule was partly replaced by the extractor-hash amendment below.
+> - If an extractor change alters output without bumping its producer version, publication fails instead of corrupting the index.
+> The rules below win.
+
 `native_producers.executable_hash` is the immutable **generation-origin** descriptor, not a gate against an ordinary executable rebuild. A new executable hash keeps the generation, old pins and `requests.db`. It requires FULL fresh capture, measurement, extraction and validation. New revisions retain their own executable Present SHA and an additive per-revision binding over canonical persisted selector observations, executing producer identity and revision-header hashes. Selected new-pin reads recompute the binding and refuse missing or mismatched fields. Existing validated pins remain readable under their original T00 trust-as-written publication boundary.
 
 Decision 0003 still governs identity: executable SHA belongs to revision provenance, not `extractionContext`, `occ:v2`, `document:v1` or native producer version. Fully remeasured facts matching an existing per-document normalized witness may attach that immutable version under new revision provenance. Different measured facts for equal content/context/producer version **must fail** with an actionable producer-version-bump error and no publication. Real schema/extractor mismatch continues through the separate obsolete-marker ruling; ordinary binary drift does not recreate or rotate the index.

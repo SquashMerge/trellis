@@ -4,6 +4,11 @@
 - **Scope:** how Trellis processes are arranged when many coding-agent sessions run at once, how an MCP call chooses its workspace, and when idle resources are released. Per-checkout indexes, pins, revisions, retention (Decision 0006), the #67 queue and the evidence contracts are unchanged.
 - **Compatibility:** none needed (pre-release).
 
+> **Summary (not part of the contract).** Runs one shared background daemon per user, adds explicit workspace selection to MCP calls, and sets idle timeouts.
+> - Indexes and snapshots stay strictly per checkout and never mix across workspaces; idle checkouts close after 15 minutes and the daemon after 30.
+> - Section 1's standalone CLI fallback was replaced by [Decision 0008](0008-daemon-sole-writer.md) and [Decision 0009](0009-checkout-worker.md).
+> The rules below win.
+
 ## Background
 
 Agent clients start a stdio MCP server per session, and subagents share their parent session's server. With many sessions open across many checkouts, a process per session costs memory and contends for each checkout's leader and watcher (#16). `trellis mcp` also binds one workspace at startup, so a subagent working in its own git worktree gets evidence for the parent's checkout.

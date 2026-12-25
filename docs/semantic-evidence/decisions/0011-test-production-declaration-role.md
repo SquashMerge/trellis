@@ -4,6 +4,12 @@
 - **Amends:** `../contract-v1.md` (#22 `Declaration`) and `../../mcp-readonly-pilot-contract.md` (#24 find, declaration and outgoing hints).
 - **Compatibility:** none needed (pre-release). Recreate the disposable derived index; do not migrate it.
 
+> **Summary (not part of the contract).** Tags every indexed declaration as either `test` or `production` during extraction so queries do not guess from file paths.
+> - Production code ranks before tests in symbol search, and outgoing hints hide test targets for production callers.
+> - Changing role rules requires bumping the native extractor version and rebuilding indexes.
+> - Later amendments changed parts of this page; each rule links to its amendment.
+> The rules below win.
+
 ## Decision
 
 1. Every measured native `Declaration` has a required `role: "test" | "production"`. The role is outside the declaration key, `syntaxId` and `lookupKey`; their values do not change. Change the producer version and rebuild the disposable index.

@@ -5,6 +5,11 @@
 - **Scope:** native producer `trellis.native.syntax@native-v12` and index schema 32. Indexes are disposable and are rebuilt, not migrated.
 - **Evidence:** `trellis-evidence/rust-scip-partial/REPORT.md` (2026-10-31). Native-v11 skipped every Rust `macro_invocation`, `token_tree` and attribute span. On this repository that hid 4,895 internal call sites (17.5%), and it was the only reason 243 of 257 rust-analyzer SCIP documents were `partial`. A SCIP call binding needs a native call site (contract §166), so rust-analyzer could not add those calls either.
 
+> **Summary (not part of the contract).** Lets Trellis's Rust extractor parse arguments inside allowlisted expression macros instead of skipping every macro body.
+> - Arguments are parsed at their original byte offsets so occurrence IDs outside macros stay unchanged; unparseable macro trees stay skipped.
+> - Later amendments added logging macros and `matches!` and let `rust-analyzer` report calls inside skipped macros; each rule links to its amendment.
+> The rules below win.
+
 ## Decision
 
 1. **Allowlist.** The native producer measures the token tree of these Rust macros as Rust expressions: `assert`, `assert_eq`, `assert_ne`, `debug_assert`, `debug_assert_eq`, `debug_assert_ne`, `ensure`, `bail`, `anyhow`, `format`, `format_args`, `write`, `writeln`, `print`, `println`, `eprint`, `eprintln`, `panic`, `unreachable`, `todo`, `vec` and `dbg`. The macro path is a bare name or a `std::`, `core::` or `alloc::` path (`anyhow::` for `ensure`, `bail` and `anyhow`), matched by parsed path segments so whitespace and comments between segments do not matter, with any delimiter.

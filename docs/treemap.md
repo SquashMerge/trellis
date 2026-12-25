@@ -1,5 +1,11 @@
 # Treemap
 
+> **Summary (not part of the contract).** How the read-only Treemap tab sizes tiles, colours complexity heat, and renders interactive charts locally.
+> - Tile area is always physical file lines, including inline tests, never callable-only line counts.
+> - Default heat shows production complexity and hides test files separately from the metrics toggle.
+> - Tiny or empty files stay reachable through an accessible file list, and opening source always uses the pinned snapshot.
+> The rules below win.
+
 Treemap is a read-only Diagrams tab. Patched local Pele renders generated
 `treemap-beta`; it owns the squarified layout. No repository code executes and
 no remote assets load. The displayed checkout and full index pin own every tile.

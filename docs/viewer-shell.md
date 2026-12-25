@@ -1,5 +1,20 @@
 # Viewer shell
 
+> **Summary (not part of the contract).** How Trellis's browser viewer lays out Diagrams and Files, selects checkouts, pins revisions, and recovers from stalls.
+> - Switching tabs or checkouts never starts indexing or reads live disk files.
+> - Every view stays pinned to one index generation and revision, and clears stale state when that pin changes.
+> - Tabs appear only when a checkout has data for them; Explorer heat defaults to production code.
+> The rules below win.
+
+**Contents**
+- [Tabs that earn their place (#450)](#tabs-that-earn-their-place-450)
+- [Checkout observation](#checkout-observation)
+- [Header](#header)
+- [Displayed revision and observed head](#displayed-revision-and-observed-head)
+- [Recovery after a stall (#906)](#recovery-after-a-stall-906)
+- [Metric tree and inspector](#metric-tree-and-inspector)
+- [Treemap](#treemap)
+
 The Viewer has Diagrams and Files sections within one checkout/session frame. Diagrams has
 Architecture, Treemap, Sequence, Classes and Deviations tabs and its collapsible source dock. Deviations is the
 [tree of production deviations](architecture-view.md#deviations-tree-786). Architecture shows

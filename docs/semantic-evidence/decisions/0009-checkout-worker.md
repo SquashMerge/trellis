@@ -14,6 +14,22 @@
   - validated-head admission for other readers, including public `source_at`. W5 has the narrow selected raw-source exception in §3. *(Amended 2026-10-23, #261: selected-document read attestation is removed; readers trust the published index and schedule a re-index on corruption.)*
 - **Compatibility:** none needed (pre-release).
 
+> **Summary (not part of the contract).** Assigns one event-driven worker thread to each active checkout instead of polling timers.
+> - Only a checkout's worker may reconcile, watch, publish, or retire that checkout.
+> - Section 7's no-queue MCP limit was replaced by per-connection queueing in [amendment #1599](../../amendments/mcp-readonly-pilot-contract/1599-queue-concurrent-calls.md).
+> - Later amendments changed parts of this page; each rule links to its amendment.
+> The rules below win.
+
+**Contents**
+- [Background](#background)
+- [Decision](#decision)
+- [Owner rulings (2026-10-14)](#owner-rulings-2026-10-14)
+- [Approval](#approval)
+- [Consequences](#consequences)
+- [Amendment: native completion and bounded derived semantic units (#620)](#amendment-native-completion-and-bounded-derived-semantic-units-620)
+- [Amendment: automatic producer re-runs (#660)](#amendment-automatic-producer-re-runs-660)
+- [Amendment: explicit daemon stop (#1293)](#amendment-explicit-daemon-stop-1293)
+
 ## Background
 
 Inside the daemon, a checkout's work is coordinated by several actors that poll and probe each other's locks:

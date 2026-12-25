@@ -6,6 +6,23 @@
 
 *Amended by [#1599](amendments/mcp-readonly-pilot-contract/1599-queue-concurrent-calls.md): The deadline and capacity wording below is superseded for admitted calls.*
 
+> **Summary (not part of the contract).** Wire contract for `trellis mcp`, the read-only server connecting agents to the daemon. For everyday use, see [MCP tools](mcp-tools.md).
+> - Answers read cached snapshots, never live source files, and never modify the checkout.
+> - The original tool catalog is partly replaced by the Explore surface in [the Explore-first design](design/1744-explore-first-surface.md).
+> - Later amendments changed parts of this page; each rule links to its amendment.
+> The rules below win.
+
+**Contents**
+- [Protocol, negotiation and transport](#protocol-negotiation-and-transport)
+- [Shared schema and limits](#shared-schema-and-limits)
+- [Inline pre-#1388 amendments (#528–#985)](#amendment-528-imported-evidence-and-agent-sized-responses)
+- [Tool catalog](#tool-catalog)
+- [Architecture references and reviewed rules (#129)](#architecture-references-and-reviewed-rules-129)
+- [Result completeness, bounds and failure precedence](#result-completeness-bounds-and-failure-precedence)
+- [Snapshot eligibility (W8)](#snapshot-eligibility-w8)
+- [Hand-reviewed contract checks (not executed tests)](#hand-reviewed-contract-checks-not-executed-tests)
+- [Inline pre-#1388 amendments (#620–#1131)](#amendment-620-native-first-and-labelled-older-basis-semantic-reads)
+
 All code evidence in the twelve tools and proposal prompt comes from cached index state, never live source files. The original six tools retain their cached-only behavior. The only current-file exception is a bounded, once-per-request read of the fixed root `.trellis/rules.toml` as configuration by rules check/explain and prompt get. Its `{path,source:"checkout-config",contentHash}` descriptor is separate from the code pin; `evidenceBasis` does not identify those rules bytes. References read only its `test_features` list ([rules](rules.md#amendment-988-test-features)), through the same bounded read once per request and leniently: a missing or invalid file names no test feature, the read still answers, and its response carries no rules descriptor; rules check/explain and prompt get still fail with typed `invalid_rules`. An admitted evidence read keeps one selected snapshot through response finish; describe can instead report not-ready status with a null basis. They never request indexing, start a producer/build, run repository code, open a terminal, invoke a provider or make a durable write. Search alone may embed the caller’s query using a local, pinned, in-process Candle model within the existing call deadline. This is not repository execution, a hosted-provider call, an indexing request or a durable write. Search reads but never fills the vector cache; the daemon’s separate background embedding owner fills it. No configured/verified/ready model, or no matching resident matrix under the owner’s memory policy, permits lexical-only search with `searchIndex.state:"unavailable"`. The daemon checkout worker alone owns mandatory startup reconciliation (H), watcher capture, publication and FIFO work; `catchingUp` reports pending work without waiving validated-head or root checks. No storage table, class or implementation mechanism is prescribed. The catalog order is `trellis_workspace_describe`, `trellis_find_symbols`, `trellis_search_symbols`, `trellis_declaration`, `trellis_outgoing_calls`, `trellis_incoming_calls`, `trellis_read_source`, `trellis_call_graph`, `trellis_references`, `trellis_rules_check`, `trellis_rules_explain`. Declaration, outgoing calls and incoming calls are separate closed tools, not views of an inspect tool; `trellis_inspect` is not recognized. Source uses the selected stored raw BLOB, verifies its path/version and whole-file hash/length before slicing, then strictly decodes only the requested LF-delimited range. Other selected readers, including public `source_at`, trust the published native, graph and class rows without re-attesting them against source (owner ruling 2026-10-23, #261). Source reads are not a disk fallback.
 *Amended by [#1376: `trellis_rules_diff` checks a proposed change](amendments/mcp-readonly-pilot-contract/1376-proposed-diff.md): a diff with `patch` evaluates caller-supplied text over the pinned revision in memory; it reads no live source file and writes nothing.*
 *Amended by [#1571: whole-catalog wording follows `tools/list`](amendments/mcp-readonly-pilot-contract/1571-whole-catalog-counts.md#whole-catalog-scope): the cached-index evidence rule covers the catalog `tools/list` returns and the proposal prompt.*

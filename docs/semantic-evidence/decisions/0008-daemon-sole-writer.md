@@ -15,6 +15,11 @@
 - **Compatibility:** none needed (pre-release).
 - **Amended by [Decision 0009](0009-checkout-worker.md):** one worker per checkout owns everything §1 assigns to the daemon, and serve registers in place instead of replacing a runtime. **Terminology:** "mandatory H" here is the worker's **startup reconciliation**; the rules are unchanged.
 
+> **Summary (not part of the contract).** Makes the per-user daemon the sole writer and reader of every checkout's index and request queue.
+> - CLI and MCP commands must go through the daemon and fail clearly if it is unavailable, never opening SQLite directly.
+> - Section 1's daemon duties were moved to one worker per checkout in [Decision 0009](0009-checkout-worker.md).
+> The rules below win.
+
 ## Background
 
 #16 was designed before the daemon existed: any Trellis process (CLI, MCP server, `serve`) could index a checkout, and a per-checkout leader lock elected one. Decision 0007 added the user daemon but kept that model. CLI commands still work standalone when the daemon isn't running, and the daemon stays a follower for a checkout whose lock a standalone CLI holds.

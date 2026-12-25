@@ -1,5 +1,11 @@
 # Producer provisioning (#21, AC7e)
 
+> **Summary (not part of the contract).** How Trellis detects, verifies, installs, and runs its four pinned semantic producers (`scip-typescript`, `pyrefly`, `scip-java`, `rust-analyzer`). For setup steps, see [Semantic producers](../producers.md).
+> - Trellis never installs producers automatically; only an explicit `trellis producer install` runs an install command.
+> - Producer binaries must match pinned versions and hashes, with no shell shims.
+> - Later amendments changed parts of this page; each rule links to its amendment.
+> The rules below win.
+
 The real-producer end-to-end tests (`tests/producer_e2e*.rs`) run the four pinned producers through `trellis producer plan` and `trellis producer run`. **Trellis never installs on its own.** Producers stay host-installed and are never bundled. Provisioning a producer is a host action by the owner; `trellis producer install <producer>` runs a pinned install command only on that explicit user command (owner ruling 2026-11-10, #880). The index, the daemon, `producer plan`, `run` and `pickup`, automatic runs and every read install nothing. The default tests only detect and verify what is already there, and they never run a package manager, `rustup component add` or a download; the `producer install` tests use fake launchers and a fake `curl` on an isolated `PATH`. The one exception is the strict, `#[ignore]` scip-java Gradle evidence test (#1510), which runs the real `trellis producer install scip-java` into a temporary `HOME` and lets the fixture's Gradle wrapper download its distribution.
 
 ## Doctor and install (#880)

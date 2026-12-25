@@ -1,5 +1,11 @@
 # File / method / sequence vertical slice
 
+> **Summary (not part of the contract).** How Trellis builds static Sequence diagrams from one snapshot. For everyday use, see [File → method → sequence](file-method-sequence.md).
+> - Sequences show static possible paths, never runtime traces, and never run repository code.
+> - Enriched views use one semantic producer per language or fall back visibly to syntax only.
+> - The final historical notes section is partly replaced by the rules above it.
+> The rules below win.
+
 ## Current resolved sequence contract (#378)
 
 The sequence is a static possible-path view, not an observed runtime trace. Its syntax

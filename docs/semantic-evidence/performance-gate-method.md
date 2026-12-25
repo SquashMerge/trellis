@@ -6,6 +6,22 @@ runner never produces authoritative acceptance: reports always carry
 `benchmark-policy-v1.json` and `cohorts-v1.json`; this document restates none of
 them as constants.
 
+> **Summary (not part of the contract).** Defines how Trellis measures cold end-to-end indexing and semantic-import speed across fixed test cohorts.
+> - Each run starts from a clean Trellis cache and reads pass/fail limits from `benchmark-policy-v1.json` and `cohorts-v1.json`.
+> - Reports from this runner never grant final release acceptance on their own.
+> The rules below win.
+
+**Contents**
+- [What is measured](#what-is-measured)
+- [Cold means virgin Trellis state](#cold-means-virgin-trellis-state)
+- [Header probe](#header-probe)
+- [Artifacts](#artifacts)
+- [Campaign](#campaign)
+- [Resources](#resources)
+- [Qualification](#qualification)
+- [Report schema](#report-schema)
+- [Commands](#commands)
+
 ## What is measured
 
 One contiguous interval per repetition, from the moment the full native

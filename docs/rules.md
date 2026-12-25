@@ -4,6 +4,30 @@
 > [`docs/amendments/`](amendments/README.md), linked from the rule it changes (#1388).
 > Amendments made before #1388 stay where they are.
 
+> **Summary (not part of the contract).** Complete contract for `.trellis/rules.toml` architecture rules, reference resolution, and check, explain, and diff outputs. For everyday rule authoring and CLI commands, see [Architecture rules guide](rules-guide.md).
+> - Rules are read-only in the CLI and MCP and evaluate live config against one pinned code snapshot.
+> - Unverified files and unknown references are surfaced openly instead of guessed.
+> - Later amendments changed parts of this page; each rule links to its amendment.
+> The rules below win.
+
+**Contents**
+- [Start with reviewed layers](#start-with-reviewed-layers)
+- [Amendment (#783): apps and per-app layers](#amendment-783-apps-and-per-app-layers)
+- [Implementation notes (#784)](#implementation-notes-784)
+- [Amendment (#794): authored apps](#amendment-794-authored-apps)
+- [Amendment (#855): interface wrappers](#amendment-855-interface-wrappers)
+- [External package policy](#external-package-policy)
+- [Roles and constraints](#roles-and-constraints)
+- [Path patterns](#path-patterns)
+- [What a reference means](#what-a-reference-means)
+- [Production and test evidence](#production-and-test-evidence)
+- [Reviewed exceptions, not count baselines](#reviewed-exceptions-not-count-baselines)
+- [One code snapshot, separately identified configuration](#one-code-snapshot-separately-identified-configuration)
+- [CLI JSON](#cli-json)
+- [Work bounds and located failures](#work-bounds-and-located-failures)
+- [Public JSON payloads](#public-json-payloads)
+- [Proposal workflow](#proposal-workflow)
+
 Trellis checks human-reviewed architecture in the fixed checkout file
 `.trellis/rules.toml`. Checks do not infer layers or write rules. The
 [Architecture workbench](architecture-view.md#review-and-authoring) can author reviewed

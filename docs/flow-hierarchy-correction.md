@@ -1,5 +1,7 @@
 # Python setup flow and automatic class hierarchy correction
 
+> Outdated: superseded by the shipped Python extraction and class-diagram rules in [Java and Python support](java-python-support.md) and [Class diagrams](class-diagrams.md). Kept as history.
+
 Two user corrections after quiet defaults:
 
 1. A Python factory with a plain name binding and deferred nested async function must not acquire

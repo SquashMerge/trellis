@@ -5,6 +5,23 @@ the slice 0 data that arrived the same day. No product code is in this change.**
 contract text it needs is listed under [Contract amendments](#contract-amendments); each amendment lands as
 its own file with the slice that needs it.
 
+> **Summary (not part of the contract).** Design for running the local Strands diagram decider in Rust to filter Sequence diagrams and build goal-focused method digests.
+> - The local model replaces the withdrawn hosted Jev path and degrades cleanly when unavailable.
+> - Model version, thresholds, and benchmark numbers below were replaced by [amendment #1727](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).
+> The rules below win.
+
+**Contents**
+- [The owner's rulings (2026-12-16)](#the-owners-rulings-2026-12-16)
+- [What the bundle is](#what-the-bundle-is)
+- [How Sequence works today](#how-sequence-works-today)
+- [Method text and candidates](#method-text-and-candidates)
+- [Which facts Trellis can supply](#which-facts-trellis-can-supply)
+- [The Rust runtime](#the-rust-runtime)
+- [Proposed design](#proposed-design)
+- [Contract amendments](#contract-amendments)
+- [Staged implementation plan](#staged-implementation-plan)
+- [Out of scope](#out-of-scope)
+
 ## The owner's rulings (2026-12-16)
 
 1. Trellis uses a locally run model, the **Strands diagram decider 1.0**, for:
