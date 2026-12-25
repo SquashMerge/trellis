@@ -160,6 +160,8 @@ ROW = {"binding", "bindingMatch", "boundaryReason", "callId", "calleeRange", "ca
 BINDING = {"callId", "candidates", "declaredTarget", "dispatch", "join", "possibleDispatch", "possibleDispatchComplete",
            "provenanceId", "resolution", "staleTarget"}
 DISPLAY = {"list"}
+# What a row of either kind says of where its call is written (#1852, #1855): `true`, or the field isn't there.
+MARKS = {"inMacro", "inClosure"}
 # A call that rust-analyzer found in a macro, and Trellis has no call of its own for (#1690). It is listed and never counted.
 CALL = {"calleeText", "callerLookupKey", "callerRole", "document", "evidenceTier", "expansion", "freshness", "lines", "origin",
         "ownerSyntaxId", "projection", "provenanceId", "range", "revisionId", "targetDocument", "targetSyntaxId", "use"}
@@ -216,6 +218,19 @@ def call_end(source, at):
             return i + 1
         depth = max(depth, 0)
     return None
+
+
+def in_macro(source, span):
+    """Whether the call at `span` is written in the arguments of a macro call. The fixtures have no bracket in a string there."""
+    for call in re.finditer(rb"\w!\s*[(\[{]", source[:span["start"]]):
+        depth = 0
+        for i in range(call.end() - 1, len(source)):
+            depth += (source[i] in b"([{") - (source[i] in b")]}")
+            if not depth:
+                break
+        if span["end"] <= i:
+            return True
+    return False
 
 
 # The causes that keep an answer below `textual` (#1795); any cause keeps it below `complete`.
@@ -286,7 +301,7 @@ class Asker:
         denies. A field that isn't in ROW, BINDING or DISPLAY is one nobody has decided about.
         """
         binding, call, doc = row["binding"], row["callId"], data["documents"][row["doc"]]
-        if row.keys() - DISPLAY != ROW or binding is not None and binding.keys() != BINDING:
+        if row.keys() - DISPLAY - MARKS != ROW or binding is not None and binding.keys() != BINDING:
             raise Broken(f"a row with other fields than this check knows: {row}")
         path, source, span, callee = doc["document"]["path"], self.sources[doc["document"]["path"]], row["range"], row["calleeRange"]
         if span["start"] != call_start(source, callee["start"]) or span["end"] != call_end(source, callee["end"]):
@@ -340,6 +355,11 @@ class Asker:
         if odd := {k: (has[k], v) for k, v in want.items() if has[k] != v or type(has[k]) is not type(v)}:
             raise Broken(f"{call}: what a row says doesn't agree with the rest of it, as (is, must be): {odd}")
 
+    def marked(self, call, row, macro, caller):
+        """A row says that its call is in a macro call, or runs in a closure, exactly when it does."""
+        want = {"inMacro": macro, "inClosure": caller["kind"] == "anonymousFunction"}
+        self.agree(call, {k: row.get(k, "absent") for k in want}, {k: is_so or "absent" for k, is_so in want.items()})
+
     def scopes(self):
         """Every declaration of the index that can run code, by ID.
 
@@ -375,6 +395,14 @@ class Asker:
             named["symbolId"]] and named["kind"] in ("function", "method")
         return {"kind": named["kind"], **named["range"], "plain": plain}
 
+    def lookup_key(self, named):
+        """The key a producer call gives its caller: a closure has that of its nearest named function, if one is around it."""
+        if named["kind"] != "anonymousFunction":
+            return named["stableLookupKey"]
+        around = [s for s in self.scopes().values() if s["path"] == named["path"] and s["kind"] in ("function", "method", "constructor")
+                  and s["range"]["start"] <= named["range"]["start"] and named["range"]["end"] <= s["range"]["end"]]
+        return max(around, key=lambda s: s["range"]["start"])["stableLookupKey"] if around else None
+
     def own(self, proof, path):
         """One proof is the checked run's, fresh, and of these bytes."""
         if ({k: proof[k] for k in self.producer} != self.producer or proof["freshness"] != "fresh"
@@ -390,16 +418,18 @@ class Asker:
             tags[row["bindingMatch"]] += 1
             if row["callId"] in rows:
                 raise Broken(f"one row twice: {row}")
+            caller = self.owner(row, path)
+            self.marked(row["callId"], row, in_macro(self.sources[path], row["range"]), caller)
             rows[row["callId"]] = {"place": token(path, row["calleeRange"], row["calleeText"], self.sources),
                                    "binding": row["bindingMatch"], "reason": row["boundaryReason"], "call": row["callId"],
-                                   "caller": self.owner(row, path)}
+                                   "caller": caller}
         return tags
 
     def produced_calls(self, symbol, items, provenance, calls):
         """Adds one page's producer calls: each of this function, by its evidence, and by its innermost caller."""
         for row in items:
             path, source, said = row["document"]["path"], self.sources[row["document"]["path"]], f"a producer call {row['range']}"
-            if row.keys() - DISPLAY != CALL or row["targetSyntaxId"] != symbol:
+            if row.keys() - DISPLAY - MARKS != CALL or row["targetSyntaxId"] != symbol:
                 raise Broken(f"{said}: other fields than this check knows, or another function: {row}")
             proofs = [p for p in provenance if p["id"] == row["provenanceId"]]
             if len(proofs) != 1:
@@ -432,8 +462,9 @@ class Asker:
             of_item = not written and kind != "macroInvocation"
             near = annotated(source, row["range"]["end"]) if of_item else row["range"]
             caller = self.owner({**row, "range": near, "callId": said, "callerDisplayKey": named.get("displayKey")}, path)
-            if named["stableLookupKey"] != row["callerLookupKey"]:
-                raise Broken(f"{said}: the caller {row['callerLookupKey']} isn't {named['stableLookupKey']}")
+            self.marked(said, row, written and kind == "macroInvocation", caller)
+            if row["callerLookupKey"] != (called := self.lookup_key(named)):
+                raise Broken(f"{said}: the caller {row['callerLookupKey']} isn't {called}")
             calls[key] = {"binding": "producerCall", "call": key, "caller": caller, "line": row["lines"]["start"] if written else None}
             if written:
                 calls[key]["place"] = token(path, row["range"], row["calleeText"], self.sources)
