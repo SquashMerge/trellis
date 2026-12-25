@@ -2,6 +2,11 @@
 
 2026-10-26 · #211 · **Capture and search implementation specification.**
 
+> **Summary (not part of the contract).** Exact text format, 1,200-byte source cap, hashing, and stopword list for semantic search cards.
+> - [Decision 0018](semantic-evidence/decisions/0018-semantic-symbol-retrieval.md) owns the search contract; this page supplies the card format and tokenizer rules.
+> - Cards must come strictly from measured native facts and captured source bytes, with no regex fallbacks or read-time parsing.
+> The rules below win.
+
 The owner's 2026-10-26 capture request selects this serializer, the 1,200-source-byte head
 cap and STOP membership. The [pre-code plan](https://github.com/SquashMerge/trellis/issues/211#issuecomment-6411250597)
 records the capture-slice preparation boundary. The subsequent

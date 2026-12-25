@@ -1,5 +1,10 @@
 # Stable syntax-ID and durable-anchor vectors
 
+> **Summary (not part of the contract).** Defines the 64 reference test cases in `stable-ids.json` for syntax IDs and durable anchors across Rust, Java, Python, and JavaScript.
+> - CI does not run `check.mjs`; reviewers must run it directly when vectors change.
+> - The script checks JSON shapes and raw SHA-256 digests only, not the ID or anchor algorithms themselves.
+> The rules below win.
+
 This directory contains the sole normative descriptor vector set for the prospective v1 contract. It contains measured declaration descriptors, not source files, token spans, parser witnesses, or claims that a compiler accepts the illustrated declarations. The command below checks closed JSON shapes and declared raw digests only.
 
 From the repository root, run:

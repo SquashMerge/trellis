@@ -7,18 +7,25 @@ choose it:
 2. adds a short usage block to the client's instruction file, between
    `<!-- trellis:tools begin -->` and `<!-- trellis:tools end -->`;
 3. with `--hooks`, adds hooks (Claude Code and Codex only): the
-   [events prompt hook](quickstart.md#events-in-the-prompt-clients-without-mcp-events) and the
-   [grade hook](quickstart.md#grade-each-turn), which checks each agent turn against the
+   [events prompt hook](#events-in-the-prompt-clients-without-mcp-events) and the
+   [grade hook](#grade-each-turn), which checks each agent turn against the
    rules.
 
+Run this inside your repository, then see [After installing](#after-installing):
+
 ```sh
-trellis install --agents claude,codex          # this checkout (project scope)
-trellis install --agents claude --hooks        # also both hooks
-trellis install --agents claude --hooks grade --fail-on new  # only the grade hook, blocking
-trellis install --agents claude,codex --global # every project (user scope)
-trellis uninstall --agents codex               # remove what install wrote
-trellis doctor                                 # read-only report
+trellis install --agents claude,codex
 ```
+
+Other commands:
+
+| Command | What it does |
+|---|---|
+| `trellis install --agents claude --hooks` | Also adds both hooks |
+| `trellis install --agents claude --hooks grade --fail-on new` | Adds only the grade hook, blocking |
+| `trellis install --agents claude,codex --global` | Sets up every project (user scope) |
+| `trellis uninstall --agents codex` | Removes what install wrote |
+| `trellis doctor` | Prints a read-only report |
 
 ## How it works
 
@@ -77,7 +84,7 @@ Copilot harness reads the workspace-root `.mcp.json` directly (owner ruling, 202
   ending with `# trellis:grade`. The `UserPromptSubmit` one records where the turn started
   (timeout 10 s); the `Stop` one grades the turn (timeout 45 s: its default 30 s wait plus
   15 s). For Claude Code, `SubagentStart` (10 s) and `SubagentStop` (45 s) do the same for
-  each subagent's own turn. See [Grade each turn](quickstart.md#grade-each-turn).
+  each subagent's own turn. See [Grade each turn](#grade-each-turn).
   - `--fail-on new` makes it block a stop, once per distinct result, when the turn added a
     deviation; `--fail-on none` switches back to reporting only. It needs the grade hook in
     `--hooks`. Without `--fail-on`, a rerun keeps the mode the installed hook has.
@@ -165,3 +172,202 @@ running daemon when the events hook last polled this checkout, and how many turn
 hook has recorded here and when a grade last found one of them (a grade attempt, whatever its outcome); it never starts the daemon. Codex hook trust lives in Codex, so doctor can only remind you of it.
 
 It is read-only, needs no daemon, takes `--json` and always exits 0.
+
+## Manual MCP client configuration
+
+Use the examples below when you configure a client by hand or use a client that `trellis install` does not manage (such as Claude Desktop or Antigravity). Replace example paths with the absolute paths to your `trellis` binary and checkout.
+
+### Claude Code
+
+Create `.mcp.json` at the repository root:
+
+```json
+{
+  "mcpServers": {
+    "trellis": {
+      "command": "/absolute/path/to/trellis",
+      "args": ["mcp", "--workspace", "/absolute/path/to/repo"]
+    }
+  }
+}
+```
+
+Start `claude` in the repository and approve the `trellis` server. `claude mcp list` shows its status.
+
+### Claude Desktop
+
+Edit `~/Library/Application Support/Claude/claude_desktop_config.json` (**Settings → Developer → Edit Config**), then restart the app. Desktop does not start in your repository and does not use your shell's `PATH`, so both paths must be absolute:
+
+```json
+{
+  "mcpServers": {
+    "trellis": {
+      "command": "/absolute/path/to/trellis",
+      "args": ["mcp", "--workspace", "/absolute/path/to/repo"]
+    }
+  }
+}
+```
+
+### Antigravity (`agy`) and text-only MCP clients
+
+Some MCP clients, including Google's Antigravity (`agy`), show the model only a tool result's `content[0].text` and ignore `structuredContent`. Pass `--text-results` so the full JSON answer is placed in the text block (`structuredContent` and output schemas are omitted, so the data is still sent once). Without `--text-results`, the agent sees only a short summary line.
+
+Put this in `.agents/mcp_config.json` at the repository root, or in `~/.gemini/config/mcp_config.json` for every project:
+
+```json
+{
+  "mcpServers": {
+    "trellis": {
+      "command": "/absolute/path/to/trellis",
+      "args": ["mcp", "--workspace", "/absolute/path/to/repo", "--text-results"]
+    }
+  }
+}
+```
+
+`--text-results` cannot be combined with `--full-output-schemas`. Leave `--text-results` out for clients that read `structuredContent` (such as Claude Code, Codex, Cursor, Copilot, and OpenCode).
+
+Observed limits in `agy` 1.6.1:
+
+- **Long answers spill to a file:** a 5 KB answer was shown inline, while a 12 KB answer was saved to a file for the agent to read. Compact `trellis_explore` pages under `--text-results` normally stay under 10 KB so they display inline.
+- **File reads stop at 46,080 bytes:** `agy` tells the agent when a read is truncated so it can continue from the offset; no rows are lost.
+- **Timeouts:** documented defaults are 3 minutes per call and 5 minutes to connect.
+
+### MCP skills
+
+Trellis ships four MCP skills inside the binary so they always match its tools: `trellis:explore-checkout`, `trellis:impact-analysis`, `trellis:evidence-freshness`, and `trellis:propose-rules`.
+
+- **Claude Code** versions with MCP skills support load them on demand.
+- **OpenCode** v2.4.3 and later loads them when `"experimental": {"mcp_skills": true}` is set in its config or `OPENCODE_FLAGS=mcp_skills` is set. Skills appear as `<server>:<skill>`.
+- Clients without MCP skills support (such as Claude Desktop) still get all three MCP tools (`trellis_explore`, `trellis_search`, `trellis_show`) and the `trellis_propose_rules` prompt.
+
+## Events in the prompt (clients without MCP Events)
+
+Clients with MCP Events receive pushed notifications when semantic evidence becomes fresh, when rules deviations change, or when a producer needs attention. For clients without MCP Events, a prompt hook runs `trellis events pending` to print unseen events as short sentences (one per line) and mark them delivered.
+
+- **First poll:** registers the session and prints nothing, so older events are not reported.
+- **Limits:** sessions stay in memory for 1 hour after their last poll (at most 32 sessions daemon-wide). At most 16 events are printed per poll. `--format json` prints a JSON array of `{name, timestamp, message}`.
+- **Read-only:** never starts the daemon and never starts a producer. Events arrive only while the checkout is active (for example, through MCP or the web app).
+
+**Claude Code manual setup** (or run `trellis install --agents claude --hooks events`): add to `.claude/settings.local.json` in the repository. Keep that file and the `# trellis:events` ending: `install`, `doctor` and `uninstall` find the hook by them. `--hook-input` reads `session_id` from stdin JSON (at most 64 KiB), and `|| true` ensures a stopped daemon never blocks a prompt:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis events pending --hook-input --workspace /absolute/path/to/repo 2>/dev/null || true # trellis:events",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Example line shown to the agent:
+
+```text
+Trellis: JavaScript semantic evidence is fresh at index revision 42 (it was possibly stale). trellis_explore {target:".",kind:"workspace",aspects:["declaration"]} has the details.
+```
+
+## Grade each turn
+
+`trellis hook grade` checks every agent turn against `.trellis/rules.toml` so the agent learns about new architecture deviations before ending its turn.
+
+- **How it works:** on prompt submit, it records the turn's starting baseline and prints nothing. On stop, it diffs the settled working tree against that baseline and prints only what changed (up to 20 rows, 4,096 bytes). If no deviations changed, it prints nothing.
+- **New deviations:** shown to the agent once per distinct result so it can fix them. Pass `--fail-on new` to block the stop until fixed; the hook still allows the stop if the exact same result repeats.
+- **Fixed-only or unchecked turns:** shown to you only as one line (for example: no daemon running, index catching up, rules building, or invalid rules file). The hook never fails a turn on an error, never starts the daemon, and always exits `0`.
+- **Scope:** grades the entire working tree (committed or uncommitted), including any edits you make in your editor during the turn.
+- **Long turns and bounds:** the daemon keeps up to 32 turn baselines in memory (1-hour idle TTL) and borrows up to 4 full starting rules results so long turns grade reliably. Past 4 borrowed results, a baseline keeps only its starting revision, which Trellis retains for about 15 minutes after the first edit; a longer turn then reports `turn start no longer retained`.
+- **Workspace and timeout:** reads `cwd` from hook stdin JSON (up to 1 MiB) so it follows an agent into a worktree; `--workspace` is a fallback when `cwd` is absent. `--wait-secs` bounds the stop wait (default `30`, range `1`–`120`). Set each hook's client `timeout` above Trellis's bound (`10` s for prompt/start hooks whose bound is 2 s; `45` s for stop hooks with default 30 s wait).
+- **Claude Code subagents:** `SubagentStart` and `SubagentStop` grade each subagent by `agent_id`. Subagents in the same checkout can't be told apart: each one's report covers every edit made in that checkout while it ran, and the main agent's `Stop` report covers them again. A subagent with `isolation: worktree` may still report the main checkout's `cwd` to hooks, so it may be graded there or get `no turn baseline`.
+
+**Claude Code manual setup** (or run `trellis install --agents claude --hooks grade`): add to `.claude/settings.local.json` in the repository. Keep that file and the `# trellis:grade` ending: `install`, `doctor` and `uninstall` find each handler by them:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis hook grade --client claude --workspace /absolute/path/to/repo 2>/dev/null || true # trellis:grade",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis hook grade --client claude --workspace /absolute/path/to/repo 2>/dev/null || true # trellis:grade",
+            "timeout": 45
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis hook grade --client claude --workspace /absolute/path/to/repo 2>/dev/null || true # trellis:grade",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis hook grade --client claude --workspace /absolute/path/to/repo 2>/dev/null || true # trellis:grade",
+            "timeout": 45
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+**Codex manual setup** (or run `trellis install --agents codex --hooks grade`): add to `.codex/hooks.json` with `--client codex` and trust both handlers in Codex's `/hooks`. Because Codex has no non-continuing way to deliver a stop-hook report to the agent, a new deviation continues the turn once per distinct result:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis hook grade --client codex --workspace /absolute/path/to/repo 2>/dev/null || true # trellis:grade",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis hook grade --client codex --workspace /absolute/path/to/repo 2>/dev/null || true # trellis:grade",
+            "timeout": 45
+          }
+        ]
+      }
+    ]
+  }
+}
+```

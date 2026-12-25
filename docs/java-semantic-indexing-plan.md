@@ -1,5 +1,7 @@
 # Java semantic indexing: feasibility and first-slice plan
 
+> Outdated: superseded by shipped `scip-java` support in [Semantic producers](producers.md) and [Producer provisioning](semantic-evidence/producer-provisioning.md). Kept as history.
+
 ## Status and recommendation
 
 Design only. This public version omits private application and environment inventory.

@@ -3,6 +3,12 @@
 Status: implemented, reviewed and deployed. See [usage](class-diagrams.md) and
 [public validation summary](class-diagram-validation.json). Deployment-specific evidence is not included.
 
+> **Summary (not part of the contract).** How Trellis extracts class catalogs and serves the browser Classes tab. For everyday use, see [Class diagrams](class-diagrams.md).
+> - Diagrams currently show class declarations only, with no drawn relationship arrows or related-class chooser.
+> - Class catalog composition was replaced by [Decision 0004](semantic-evidence/decisions/0004-compositional-class-catalog.md), and [amendment #1585](amendments/class-diagram-contract/1585-declarations-only.md) removed rendered edges.
+> - Later amendments apply; they are linked at the rule or written into the page.
+> The rules below win.
+
 User: add working class diagrams with right-click menu that pulls up related classes.
 Inspected workspaces are read-only inputs. Do not write their source, execute their commands,
 imports or builds, install dependencies, or invoke providers. No Git initialization/commit.

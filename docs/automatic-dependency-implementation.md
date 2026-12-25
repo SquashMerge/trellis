@@ -1,5 +1,7 @@
 # Automatic dependency catalog v1 implementation
 
+> Outdated: superseded by [Automatic library catalog (Rust)](automatic-libraries.md) and [Viewer shell](viewer-shell.md). Kept as history.
+
 Scope: automatically build a LOCAL declaration-only catalog for Rust/Cargo at server startup
 and after explicit workspace indexing. Shared DTOs/API are ecosystem-neutral. Source libraries
 stay separate from workspace graphs and model packets. All external diagram participants are

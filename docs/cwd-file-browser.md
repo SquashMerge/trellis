@@ -14,7 +14,7 @@ The running inspector now browses and indexes Trellis itself. A file gets method
 it belongs to the cached index. Unsupported files remain visible with explicit reasons;
 Rust parsing and static sequences are supported; see [Rust support](rust-support.md). The previous sample index, saved views, notes and provider
 allowances remain preserved in their original state directories. They were not reset or
-silently rebound to this different workspace. See [workspace correction](workspace-index-fix.md).
+silently rebound to this different workspace.
 
 The tree endpoint returns filenames and metadata, not file content. It does not execute
 repository code, follow symlinks, start indexing, or make model calls. The existing source
