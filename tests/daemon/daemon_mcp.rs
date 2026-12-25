@@ -735,7 +735,7 @@ fn reconnect_handshake_skips_a_replaced_selection_and_keeps_launch_usable() {
             id: 1,
             operation: "mcp".into(),
             payload: json!({"workspace":launch.root,"device":launch.device,"inode":launch.inode,
-            "relay":true,"classicTools":true,"mcpIdentity":protocol::mcp_identity(),"attachments":[remembered]}),
+            "relay":true,"mcpIdentity":protocol::mcp_identity(),"attachments":[remembered]}),
         },
     )
     .unwrap();
@@ -863,7 +863,7 @@ fn reconnect_restores_a_selection_whose_repository_changed() {
             id: 1,
             operation: "mcp".into(),
             payload: json!({"workspace":launch.root,"device":launch.device,"inode":launch.inode,
-            "relay":true,"classicTools":true,"mcpIdentity":protocol::mcp_identity(),"attachments":[protocol::McpAttachment::from_identity(&changed_identity),
+            "relay":true,"mcpIdentity":protocol::mcp_identity(),"attachments":[protocol::McpAttachment::from_identity(&changed_identity),
                 protocol::McpAttachment::from_identity(&valid_identity)]}),
         },
     )
