@@ -67,6 +67,11 @@ field. So a caller graph through it leaves out calls of the field, and can still
 In `const api = function () { class B { load = () => target(); } return new B(); }`, callers of
 `target` lead to `api` and not to those who call `b.load()`.
 
+A name in an unnamed function that no other name is around counts as a file-level name, as it
+did before. So in `export default function () { const load = () => target(); return load; }`,
+in a function assigned to a prototype and in a top-level callback, callers of `target` can end
+at `load` with `partial: false`, though other code can call the function that `load` holds.
+
 Metrics have a row for such a function, and the function or method around it no longer counts
 its calls, branches and tokens. That is the existing rule for a represented nested callable,
 so the metrics text and `metrics:v1` don't change.
