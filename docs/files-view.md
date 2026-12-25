@@ -1,5 +1,20 @@
 # Files section
 
+> **Summary (not part of the contract).** How the browser's Files section lists indexed files, shows symbol outlines, searches references, and views live Git diffs.
+> - The file tree, outline and source come from the viewer's pinned snapshot, never live files. Browsing them never starts indexing.
+> - Reference results are syntax-only name scans, not compiler-resolved links.
+> - The Working tree diff is the exception: it reads live Git changes and never replaces the indexed source.
+> The rules below win.
+
+**Contents**
+- [One checkout and one indexed basis](#one-checkout-and-one-indexed-basis)
+- [Cached file catalog and all-symbol outline](#cached-file-catalog-and-all-symbol-outline)
+- [Syntax matches for the selected declaration](#syntax-matches-for-the-selected-declaration)
+- [Source navigation and mini-sequences](#source-navigation-and-mini-sequences)
+- [Working tree is separate live Git evidence](#working-tree-is-separate-live-git-evidence)
+- [Layout and safety](#layout-and-safety)
+- [Acceptance evidence](#acceptance-evidence)
+
 This contract implements the scheduled [#311 design note](https://github.com/SquashMerge/trellis/issues/311#issuecomment-6396049897).
 It narrowly extends the [Viewer shell](viewer-shell.md); it does not change historical semantic
 contracts, extraction, schemas, MCP or providers. The updated design board is visual intent,

@@ -5,6 +5,25 @@
 - **Amended by:** [Decision 0003](0003-per-document-occurrence-ids.md) (proposed). Occurrence IDs become per document version and extraction context (`occ:v2`), so a byte-identical document at the same `DocumentKey`, under the same native producer ID, version and extraction context has equal r1 and r2 occurrence IDs; a context or producer change makes them differ. Publication rejoin requires a verified r2 native candidate, subject only to the selected-version witness exception below; it mints new r2 provenance and associations and carries no r1 provenance or binding into r2.
 - **Compatibility:** #22 canonical bytes, #38 native records, #47 declaration history, #52 revision/warnings. Legacy #26 `SemanticCapture` `formatVersion:1` bytes stay immutable **except** where Decision 0003 regenerates occurrence IDs in its frozen normalized records (pre-release, no backward compatibility).
 
+> **Summary (not part of the contract).** How Trellis decodes SCIP artifacts and reuses verified semantic facts for unchanged files after new edits.
+> - Unknown SCIP fields are rejected, and reused facts must still prove their target exists in the new snapshot.
+> - Rejoining inside the native write transaction was replaced by background catch-up in [the #620 addendum](#amendment-native-n-semantic-s-and-labelled-older-basis-620).
+> - Later amendments apply; they are linked at the rule or written into the page.
+> The rules below win.
+
+**Contents**
+- [Owner decisions and the narrow boundary](#owner-decisions-and-the-narrow-boundary)
+- [Retained-run re-admission amendment (#650, owner ruling 2026-11-03)](#retained-run-re-admission-amendment-650-owner-ruling-2026-11-03)
+- [Resolved v1 shape choices](#resolved-v1-shape-choices)
+- [Authenticated proof and transaction](#authenticated-proof-and-transaction)
+- [Amendment: whole-document source-failure scope (2026-10-25)](#amendment-whole-document-source-failure-scope-2026-10-25)
+- [Amendment: several originals per producer (#61, owner ruling 2026-10-26)](#amendment-several-originals-per-producer-61-owner-ruling-2026-10-26)
+- [Amendment: module markers under project and package roots (#443, owner ruling 2026-10-29)](#amendment-module-markers-under-project-and-package-roots-443-owner-ruling-2026-10-29)
+- [Amendment: Cargo target symbol namespaces (#394, owner ruling 2026-10-30)](#amendment-cargo-target-symbol-namespaces-394-owner-ruling-2026-10-30)
+- [Amendment: per-document enforcement and the identical-version restored source (#567, owner ruling 2026-11-01)](#amendment-per-document-enforcement-and-the-identical-version-restored-source-567-owner-ruling-2026-11-01)
+- [Alternatives and review](#alternatives-and-review)
+- [Amendment: native N, semantic S and labelled older basis (#620)](#amendment-native-n-semantic-s-and-labelled-older-basis-620)
+
 ## Owner decisions and the narrow boundary
 
 The owner approved native-publication rejoin of unchanged-document semantic evidence from an authenticated earlier capture, rather than carrying old provenance or bindings into the new revision, or claiming another producer run (under Decision 0003 an unchanged document's occurrence IDs may be numerically equal across revisions). `derivedFrom.recordKind` names **raw** `occurrence|symbolInformation|relationship`, not destination families. Future #27–#30 use a **new** `CapturedScipFactV1` envelope only; this decision does not edit their paused issues. The full fact digest is `SHA-256(UTF8("trellis.semantic-fact.v1\0") || #22 canonicalBytes(envelope))`. Captured provenance has `derivedFrom:null`; minted proof carries `{provenanceId,recordKind,factDigest}`. Only that verified link permits an r2 proof to retain an r1 `SemanticBasis`. Do not infer calls, dispatch, reference resolution or an `extends|implements|overrides` relationship from raw SCIP flags alone.

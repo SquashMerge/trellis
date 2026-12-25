@@ -1,5 +1,7 @@
 # Optional LSP integration — assessment direction
 
+> Outdated: not implemented; semantic evidence uses SCIP and resident drivers documented in [Semantic producers](producers.md) and [SPEC.md](../SPEC.md). Kept as history.
+
 Status: recommendation for a separately gated investigation, **not implemented**. No server
 installation/startup, project import, repository build or provider call is authorized by this doc.
 

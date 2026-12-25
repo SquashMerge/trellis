@@ -17,6 +17,25 @@
   before the merge. Reconcile branch-local schema/producer identifiers onto merged main before
   opening its PR; never change the #90 factory branch or reserve a competing main format.
 
+> **Summary (not part of the contract).** Contract for local hybrid symbol search combining exact matches, full-text search, and local embeddings. For setup, see [Local semantic-search cache](../../semantic-search-local-cache.md).
+> - Exact names rank first, production before test among them. Other hits keep the combined ranking. Neither a hit nor an empty result proves anything.
+> - A missing model or vectors falls back to full lexical search; storage faults still fail.
+> - Later amendments apply; they are linked at the rule or written into the page.
+> The rules below win.
+
+**Contents**
+- [Authority and activation boundary](#authority-and-activation-boundary)
+- [Cards and measured inputs](#cards-and-measured-inputs)
+- [Model identity and runtime](#model-identity-and-runtime)
+- [Lexical query and ranking](#lexical-query-and-ranking)
+- [Optional vector budget (supervisor review direction, 2026-10-26)](#optional-vector-budget-supervisor-review-direction-2026-10-26)
+- [Model availability diagnostics (user-directed #393 amendment, 2026-10-28)](#model-availability-diagnostics-user-directed-393-amendment-2026-10-28)
+- [User model configuration (owner-directed #594 first slice)](#user-model-configuration-owner-directed-594-first-slice)
+- [Retrieval is not evidence](#retrieval-is-not-evidence)
+- [Required observed checks](#required-observed-checks)
+- [Item 8: reviewed tuning evidence (2026-10-26)](#item-8-reviewed-tuning-evidence-2026-10-26)
+- [Item 8: built FTS size observation](#item-8-built-fts-size-observation)
+
 ## Authority and activation boundary
 
 - [D1–D13 and accepted proposal defaults, 2026-10-21](https://github.com/SquashMerge/trellis/issues/211#issuecomment-6324615865).

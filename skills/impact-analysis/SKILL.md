@@ -83,8 +83,8 @@ cross-peer or shared-to-ordered edge deviates by default, unless the rules file'
 
 To see one instance's evidence, make the row's `nextCall`. Don't write an `instance` by hand.
 
-`rules_not_found` means there is no rules file; skip this step. A `building` failure is
-retryable after `retryAfterMs`.
+`rules` left out as `rules_not_found` means there is no rules file; skip this step. A
+`building` failure is retryable after `retryAfterMs`.
 
 ## Partial answers and boundaries
 

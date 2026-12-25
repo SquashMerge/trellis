@@ -4,6 +4,11 @@
 - **Amends:** `../../../SPEC.md` §1 (authoring direction), §3 (renderer choices), §9 (rendering and layout), and §11 (later diagram-to-code workflow). The indexed evidence, source reads, request queue and storage contracts are unchanged.
 - **Compatibility:** no pinned diagram positions. A diagram may move after re-indexing; selected source identity and revision checks must still hold.
 
+> **Summary (not part of the contract).** Sets Trellis's browser diagram rendering strategy: generate Mermaid text from snapshot data and render it with a local pinned Pele bundle.
+> - Never replace an existing view until parity tests pass, and never invent semantics just because Pele can draw them.
+> - Diagram positions are not stable across re-indexes, and source text must stay untrusted.
+> The rules below win.
+
 ## Decision
 
 1. **Rendering target.** Generate Mermaid text from the authoritative, revision-bound structure DTO and render it with a locally served, exact-version-pinned Pele asset. This is the target for structure views, not a claim that all seven proposed types already have measured DTOs or are scheduled. Migrate one view at a time, starting with a read-only sequence slice; class, ERD, event, state, C4 and treemap views need their own scoped acceptance. Mermaid text can also be exported, but rendering does not promote syntax guesses or agent-authored diagrams to measured evidence.

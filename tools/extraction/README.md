@@ -1,5 +1,7 @@
 # Trellis extraction tools
 
+> Outdated: disposable JavaScript spike, superseded by the Rust daemon in [SPEC.md](../../SPEC.md) and [Semantic evidence contract v1](../../docs/semantic-evidence/contract-v1.md). Kept as history, and to regenerate the example data that [Daemon v1](../../docs/daemon-v1.md#use-the-existing-semantic-snapshot) uses.
+
 A disposable JavaScript spike for joining tree-sitter call sites with SCIP symbols,
 viewing bounded static call sequences, and testing SQLite revision publication.
 This is not the Rust application or a production sequence engine.

@@ -4,6 +4,31 @@
 > [`docs/amendments/`](amendments/README.md), linked from the rule it changes (#1388).
 > Amendments made before #1388 stay where they are.
 
+> **Summary (not part of the contract).** Contract for `.trellis/rules.toml` architecture rules and the check, explain and diff outputs. To write rules, see [Architecture rules guide](rules-guide.md).
+> - Checks compare the live rules files with one pinned code snapshot. The CLI and MCP never edit rules.
+> - Production deviations without a reviewed exception fail `trellis rules check`. Test-only ones and `unknown` don't, but `unknown` proves nothing.
+> - Later amendments apply; they are linked at the rule or written into the page.
+> - Text below that names an older MCP tool, such as `trellis_rules_check`, `trellis_references` or `trellis_endpoints`: those tools are removed in 0.3 ([#1744](amendments/mcp-readonly-pilot-contract/1744-remove-legacy-catalog.md)). The rows, verdicts and failures defined there still apply to `trellis_explore` and the CLI.
+> The rules below win.
+
+**Contents**
+- [Start with reviewed layers](#start-with-reviewed-layers)
+- [Amendment (#783): apps and per-app layers](#amendment-783-apps-and-per-app-layers)
+- [Implementation notes (#784)](#implementation-notes-784)
+- [Amendment (#794): authored apps](#amendment-794-authored-apps)
+- [Amendment (#855): interface wrappers](#amendment-855-interface-wrappers)
+- [External package policy](#external-package-policy)
+- [Roles and constraints](#roles-and-constraints)
+- [Path patterns](#path-patterns)
+- [What a reference means](#what-a-reference-means)
+- [Production and test evidence](#production-and-test-evidence)
+- [Reviewed exceptions, not count baselines](#reviewed-exceptions-not-count-baselines)
+- [One code snapshot, separately identified configuration](#one-code-snapshot-separately-identified-configuration)
+- [CLI JSON](#cli-json)
+- [Work bounds and located failures](#work-bounds-and-located-failures)
+- [Public JSON payloads](#public-json-payloads)
+- [Proposal workflow](#proposal-workflow)
+
 Trellis checks human-reviewed architecture in the fixed checkout file
 `.trellis/rules.toml`. Checks do not infer layers or write rules. The
 [Architecture workbench](architecture-view.md#review-and-authoring) can author reviewed
@@ -1487,7 +1512,8 @@ Its descriptor is `{path:".trellis/rules.toml",source:"checkout-config",contentH
 **The code pin does not identify these rules bytes.** Editing only rules can change
 the digest and outcome at an unchanged code pin. Code evidence never falls back
 to live source. Missing config permits a proposal from scratch; check/explain fail
-`rules_not_found`, whose MCP message names the `trellis_propose_rules` prompt (#769).
+`rules_not_found`, whose MCP message names the `trellis_propose_rules` prompt (#769). Explore fails so only for a rule; for any
+other target it leaves its `rules` section out (#1940).
 Malformed config fails all three atomically with a located error.
 *Amended by [#1569: a nested app's own rules file](amendments/rules/1569-nested-rules-files.md): each nested app's `<root>/.trellis/rules.toml` is read the same way, and the descriptor's `contentHash` covers every file read. (Proposed.)*
 

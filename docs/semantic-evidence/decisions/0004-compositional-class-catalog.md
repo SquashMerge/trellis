@@ -4,6 +4,20 @@
 - **Scope:** how the Java/Python class catalog (`Catalog`, `src/classes.rs`) is built and persisted. The class DTOs, IDs, relation kinds, scoped-matching rules, HTTP API and class-diagram behaviour are unchanged.
 - **Compatibility: none.** Pre-release, the owner requires no backward compatibility. Catalog output may differ from the current build **only** when a workspace-wide cap is reached (see [Behaviour change](#behaviour-change)).
 
+> **Summary (not part of the contract).** Splits class-catalog building into per-file extraction and per-revision assembly so unchanged files are not re-parsed.
+> - Below the workspace caps, output is identical to the old one-pass build. At a cap, later files, classes or members are dropped in path order.
+> - Extracting a file may read only that file, its measured symbols and per-file limits, never a workspace-wide budget.
+> The rules below win.
+
+**Contents**
+- [Problem](#problem)
+- [Decision](#decision)
+- [Alternatives rejected](#alternatives-rejected)
+- [Consequences](#consequences)
+- [Behaviour change](#behaviour-change)
+- [Required tests (#67)](#required-tests-67)
+- [Implementation impact](#implementation-impact)
+
 ## Problem
 
 `Catalog::build` is one pass over every Java/Python file in path order. Each file's extraction draws on budgets shared by the whole workspace:

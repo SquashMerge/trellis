@@ -85,6 +85,8 @@ section is structurally partial. Applicable hints use pinned Explore rule
 targets. Missing/invalid rules, building, bounded work, deadlines and revision
 conflicts are typed failures; an attempted failure fails the whole call.
 
+*Amended by [#1940: a missing rules file is an answer](1940-missing-rules-file.md): `rules` is left out, and the other sections answer.*
+
 **Known parity gap, outside N1-N7:** classic `rules_check(paths)`
 can succeed by scoped fallback after whole-core `bounded_work`. Explore
 returns typed `bounded_work` in that case. Where both succeed, rows, order,

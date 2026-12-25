@@ -1,5 +1,7 @@
 # File/method sequence validation
 
+> Outdated: superseded by [File → method → sequence workflow](file-method-sequence.md) and [Sequence slice contract](sequence-slice-contract.md). Kept as history.
+
 ## Outcome
 
 The inspector now opens indexed files as a tree. Expanding a file opens its methods inline;
