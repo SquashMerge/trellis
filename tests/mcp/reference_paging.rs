@@ -29,11 +29,14 @@ fn pages(
         assert_eq!(page["offset"], arguments["offset"], "{section}");
         assert_eq!(page["total"], 1 + REFERENCES, "{section}");
         let next = &page["nextOffset"];
-        assert_eq!(
-            completeness(section)["truncated"] == true,
-            !next.is_null(),
-            "{section}"
-        );
+        // A compact section says so with its cursor alone.
+        if detail == "full" {
+            assert_eq!(
+                completeness(section)["truncated"],
+                !next.is_null(),
+                "{section}"
+            );
+        }
         let rows = typed_rows(section);
         assert!(!rows.is_empty() && rows.len() <= limit, "{section}");
         if let Some(next) = next.as_u64() {

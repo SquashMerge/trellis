@@ -194,6 +194,12 @@ impl Relay {
     }
 }
 
+/// The successor read the workspace: a checkout it has not indexed yet answers its index's state.
+fn answered(reply: &serde_json::Value) {
+    let code = &reply["result"]["structuredContent"]["error"]["code"];
+    assert!(code.is_null() || code == "index_not_ready", "{reply}");
+}
+
 #[test]
 fn an_mcp_launch_during_a_stop_waits_and_attaches_to_the_successor() {
     let fixture = fixture();
@@ -207,10 +213,7 @@ fn an_mcp_launch_during_a_stop_waits_and_attaches_to_the_successor() {
         described["result"]["structuredContent"]["schemaVersion"], 1,
         "{described}"
     );
-    assert!(
-        described["result"]["structuredContent"]["error"].is_null(),
-        "{described}"
-    );
+    answered(&described);
 }
 
 #[test]
@@ -241,10 +244,7 @@ fn an_mcp_tool_call_during_a_stop_answers_the_retryable_daemon_stopping() {
     assert!(daemon.exit("stopped daemon").success());
     // The next call reaches the successor.
     let after = relay.describe(3);
-    assert!(
-        after["result"]["structuredContent"]["error"].is_null(),
-        "{after}"
-    );
+    answered(&after);
 }
 
 #[test]
