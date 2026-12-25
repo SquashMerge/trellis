@@ -275,7 +275,7 @@ async fn explore_workspace_1775_declaration_cursor_and_fit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_workspace_lists_the_largest_apps_first_and_says_what_is_left_out() {
     use crate::explore_catalog::rows;
-    let sizes = [1, 3, 0, 2, 3];
+    let sizes = [1, 3, 1, 2, 3];
     let mut files = Vec::new();
     for (app, size) in sizes.iter().enumerate() {
         files.push((
@@ -303,7 +303,7 @@ async fn explore_workspace_lists_the_largest_apps_first_and_says_what_is_left_ou
     let mut session = checkout.session();
     let mut overview = |detail: &str, offset: u64, limit: u64| {
         let answer = session.explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
-            "detail":detail,"offset":offset,"limit":limit}));
+            "aspects":["declaration"],"detail":detail,"offset":offset,"limit":limit}));
         success(&answer);
         answer
     };
@@ -373,12 +373,14 @@ async fn explore_workspace_lists_the_largest_apps_first_and_says_what_is_left_ou
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_workspace_counts_the_apps_that_bytes_cut() {
     let files: Vec<_> = (0..50)
-        .map(|app| {
+        .flat_map(|app| {
             let name = format!("{app:02}{}", "n".repeat(190));
-            (
-                format!("apps/{name}/package.json"),
-                format!("{{\"name\":\"{name}\"}}\n"),
-            )
+            let root = format!("apps/{name}/{name}");
+            let manifest = format!("{{\"name\":\"{name}\"}}\n");
+            [
+                (format!("{root}/package.json"), manifest),
+                (format!("{root}/a.js"), "export const a = 1;\n".to_owned()),
+            ]
         })
         .collect();
     let files: Vec<_> = files
