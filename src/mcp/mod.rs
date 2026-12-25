@@ -1307,6 +1307,7 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 )>,
             > = std::sync::Mutex::new(None);
             let show_target = &show_target;
+            let ruled = &std::sync::atomic::AtomicBool::new(true);
             let mut pending_show = None;
             let cx = readers::ReadCx {
                 id,
@@ -1316,6 +1317,7 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 deadline,
                 cancel,
                 show_target,
+                ruled,
             };
             let tool_read: Option<EvidenceToolRead> = match (name.as_str(), args) {
                 _ if !tool.valid_arguments || envelope["error"]["code"] != "index_not_ready" => {
@@ -1369,7 +1371,8 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                         if name == explore::NAME
                             && let Some(args) = args
                         {
-                            explore::name_waiting(&mut envelope, args);
+                            let ruled = ruled.load(std::sync::atomic::Ordering::Relaxed);
+                            explore::name_waiting(&mut envelope, args, ruled);
                         }
                         sampled_catching_up = sampled;
                         // Only a finished read's target can be shown; the coordinator

@@ -482,8 +482,11 @@ fn source_globs(args: &serde_json::Map<String, Value>) -> Result<Option<globset:
 
 /// Whether answering `aspect` of a target of this kind reads the published architecture core.
 /// Every kind but a symbol, file, directory or the workspace is itself resolved from it.
-pub(super) fn waits_for_core(kind: &str, literal: &str, aspect: &str) -> bool {
+/// Without a rules file (`ruled` is false) their `rules` is left out, so it waits for nothing
+/// (#1940).
+pub(super) fn waits_for_core(kind: &str, literal: &str, aspect: &str, ruled: bool) -> bool {
     match kind {
+        "file" | "directory" | "workspace" if aspect == "rules" && !ruled => false,
         // A Rust module path resolves through the core's proved module tree (#1671).
         "symbol" => aspect == "endpoints" || rust_module_path(literal).is_some(),
         "file" => matches!(aspect, "declaration" | "references" | "rules" | "endpoints"),
@@ -640,8 +643,7 @@ pub(super) fn attempt(
         // A directory's `structure` takes the core itself, whatever its rules file says.
         (Some(kind), Some(aspects)) => aspects.iter().filter_map(Value::as_str).any(|aspect| {
             !(kind == "directory" && aspect == "structure")
-                && (ruled || aspect != "rules" || !matches!(kind, "file" | "directory"))
-                && waits_for_core(kind, literal, aspect)
+                && waits_for_core(kind, literal, aspect, ruled)
         }),
         (Some("symbol"), None) => rust_module_path(literal).is_some(),
         _ => true,
@@ -649,8 +651,8 @@ pub(super) fn attempt(
     let strict = needs_core(true)
         || explicit.is_some_and(|aspects| aspects.iter().any(|aspect| aspect == "rules"));
     let configuration = response.capture_architecture_configuration(strict)?;
-    // #1940: without a rules file `rules` is left out, so it needs no core either.
     let ruled = configuration.config().is_some();
+    cx.ruled.store(ruled, std::sync::atomic::Ordering::Relaxed);
     let core_needed = needs_core(ruled);
     let descriptor = configuration.descriptor();
     if let Some(route) = route {
@@ -1613,9 +1615,10 @@ fn workspace_attempt(
     let ruled = configuration
         .as_ref()
         .map_or(true, |configuration| configuration.config().is_some());
+    cx.ruled.store(ruled, std::sync::atomic::Ordering::Relaxed);
     let context = if requested
         .iter()
-        .any(|aspect| (ruled || *aspect != "rules") && waits_for_core("workspace", ".", aspect))
+        .any(|aspect| waits_for_core("workspace", ".", aspect, ruled))
     {
         Some(runtime.explore_architecture_context(response, configuration?, check)?)
     } else {
