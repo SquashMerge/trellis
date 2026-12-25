@@ -173,7 +173,12 @@ Trellis publishes native results first and catches semantic evidence up in the b
 
 In a 2026-11-05 loaded-host dogfood run on a copy of Trellis with Rust and JavaScript imported, native results were readable in mostly 1–3 s; median semantic catch-up was ~32 s on the first edit after daemon start, 9–13 s on later edits, and ~113 s on a `Cargo.toml` edit on a fresh daemon (peak RSS 3.6–7.4 GiB, up to 2× run-to-run variance). These are observations, not a benchmark or latency guarantee; see [0.1.0 release notes](release-notes-0.1.md#catch-up-performance).
 
-Witnessed catch-up applies only while an eligible `producer run`'s inputs and witness eligibility hold. Multi-artifact batches, changed producer/source set/toolchain/dependencies/capture options, or missing/released original inputs fall back to a full semantic rejoin.
+After an edit, Trellis can often reuse what the edit didn't touch (*witnessed catch-up*). In these cases it joins everything again, which takes longer:
+
+- **Most Rust edits:** you edit one of the producer's documents while another, unchanged one has a native `reference` gap.
+- **What the import covers:** delta selections and batches with several artifacts.
+- **Changed inputs:** the producer, source set, toolchain, dependencies, or capture options.
+- **The original import is missing or was released.**
 
 ## Platforms and setup
 
