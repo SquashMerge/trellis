@@ -353,9 +353,14 @@ async fn call_paging_compact_rows_are_slim_and_full_rows_unchanged() {
         .iter()
         .find(|section| section["aspect"] == "callers")
         .unwrap();
-    let explored = crate::explore_catalog::rows(section, "incoming_call");
-    assert_eq!(&explored, rows);
-    assert_eq!(&section["meta"]["defaults"], defaults);
+    let explored = crate::explore_catalog::expanded_rows(section);
+    assert_eq!(explored.len(), rows.len());
+    for (explored, row) in explored.iter().zip(rows) {
+        for (field, value) in explored["row"].as_object().unwrap() {
+            let listed = row.get(field).unwrap_or(&defaults[field]);
+            assert_eq!(value, listed, "{field}: {explored}");
+        }
+    }
 
     let outgoing = ask(
         &mut session,

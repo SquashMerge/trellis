@@ -612,9 +612,9 @@ async fn preview_shows_explore_targets_with_the_same_outcomes_and_side_effect() 
     assert_eq!(status["viewRequest"], Value::Null, "{status}");
 
     // Each selector Explore resolves to a symbol or file is recorded as its view's request.
-    let owner_id = session.explore(json!({"schemaVersion":1,"target":"a.js::Owner"}))["data"]
-        ["resolved"]["identity"]["syntaxId"]
-        .clone();
+    // Only a full answer carries the syntax ID (#1852).
+    let explored = json!({"schemaVersion":1,"target":"a.js::Owner","detail":"full"});
+    let owner_id = session.explore(explored)["data"]["resolved"]["identity"]["syntaxId"].clone();
     assert!(owner_id.is_string());
     let mut last = 0;
     for (arguments, view, expected) in [

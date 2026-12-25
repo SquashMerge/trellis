@@ -61,6 +61,8 @@ families retain their existing meaning. There is no completeness claim:
 the section is always structurally `partial:true`, with `syntaxOnly`, even
 when empty.
 
+*Amended by [#1852: compact answers give `observedOnly` too, and leave out a zero `partialFileCount`](1852-short-compact-answers.md#warnings-are-codes).*
+
 ## Paging, admission and failures
 
 Limit defaults to 20, range 1–50. The metrics section uses the inherited

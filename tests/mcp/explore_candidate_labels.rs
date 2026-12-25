@@ -87,7 +87,7 @@ async fn explore_miss_candidates_carry_stable_key_labels() {
     // The label names the same declaration as the target.
     for target in [&candidate["target"], &candidate["label"]] {
         let answer = session.explore(json!({"schemaVersion":1,"target":target,
-            "aspects":["declaration"]}));
+            "aspects":["declaration"],"detail":"full"}));
         success(&answer);
         assert_eq!(
             answer["data"]["resolved"]["identity"]["syntaxId"],
@@ -134,7 +134,7 @@ async fn explore_miss_offers_the_one_type_member_first() {
     let unique: std::collections::BTreeSet<_> = targets.iter().map(|t| t.to_string()).collect();
     assert_eq!(unique.len(), targets.len(), "deduplicated: {failure}");
     let resolved = session.explore(json!({"schemaVersion":1,"target":first["label"],
-        "aspects":["declaration"]}));
+        "aspects":["declaration"],"detail":"full"}));
     success(&resolved);
     assert_eq!(
         resolved["data"]["resolved"]["identity"]["syntaxId"],

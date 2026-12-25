@@ -73,8 +73,11 @@ impl Peer {
         }
         peer
     }
-    /// The raw reply line, without its LF. Every request has one ID, so lines compare.
-    fn ask(&mut self, method: &str, mut params: Value) -> Vec<u8> {
+    /// The raw reply line, without its LF. Every request here has one ID, so lines compare.
+    fn ask(&mut self, method: &str, params: Value) -> Vec<u8> {
+        self.ask_as(7, method, params)
+    }
+    pub(crate) fn ask_as(&mut self, id: u64, method: &str, mut params: Value) -> Vec<u8> {
         if self.modern {
             params["_meta"] = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities":{}});
@@ -82,7 +85,7 @@ impl Peer {
         writeln!(
             self.stdin,
             "{}",
-            json!({"jsonrpc":"2.0","id":7,"method":method,"params":params})
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
         )
         .unwrap();
         self.lines
@@ -93,7 +96,7 @@ impl Peer {
         self.ask("tools/call", json!({"name":name,"arguments":arguments}))
     }
     /// A call's answer once the checkout has settled.
-    pub(crate) fn settled(&mut self, name: &str, arguments: &Value) -> Vec<u8> {
+    fn settled(&mut self, name: &str, arguments: &Value) -> Vec<u8> {
         let deadline = Instant::now() + trellis::testing::HANG_BACKSTOP;
         loop {
             let line = self.call(name, arguments);
@@ -105,7 +108,7 @@ impl Peer {
                     serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
                 }
             };
-            if envelope["error"]["retryable"] != true && envelope["catchingUp"] == false {
+            if envelope["error"]["retryable"] != true && envelope["catchingUp"] != true {
                 return line;
             }
             assert!(Instant::now() < deadline, "never settled: {reply}");
@@ -264,7 +267,7 @@ fn checkout(home: &Path) -> std::path::PathBuf {
 }
 
 /// A describe starts a cold checkout's first index; wait for it.
-fn index(home: &Path, root: &Path) {
+pub(crate) fn index(home: &Path, root: &Path) {
     let mut peer = Peer::start(home, root, &[], true);
     let describe = json!({"schemaVersion":1});
     let deadline = Instant::now() + trellis::testing::HANG_BACKSTOP;
@@ -359,7 +362,7 @@ fn text_results_carry_the_default_data_in_legacy_mode_with_explore() {
     same_catalog(&mut default, &mut text);
     let callers = |offset: Option<u64>| {
         let mut arguments = json!({"schemaVersion":1,"target":"src/lib.rs::target",
-            "aspects":["callers"],"limit":50});
+            "aspects":["callers"],"limit":50,"detail":"full"});
         if let Some(offset) = offset {
             arguments["offset"] = json!(offset);
         }
@@ -376,6 +379,27 @@ fn text_results_carry_the_default_data_in_legacy_mode_with_explore() {
         callers(Some(next)),
     );
     assert_eq!(page(&later)["offset"], next);
+    // A compact page is the one answer the mode changes: it ends where its text still fits the
+    // client (#1852), so it is the start of the default page.
+    let mut compact = callers(None);
+    compact["detail"] = json!("compact");
+    let whole: Value =
+        serde_json::from_slice(&default.settled("trellis_explore", &compact)).unwrap();
+    let whole = &whole["result"]["structuredContent"];
+    let cut: Value = serde_json::from_slice(&text.settled("trellis_explore", &compact)).unwrap();
+    let cut = cut["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(cut.len() <= 10_240, "{} bytes", cut.len());
+    let cut: Value = serde_json::from_str(cut).unwrap();
+    let rows = |answer: &Value| answer["data"]["sections"][0]["rows"].clone();
+    let (whole, cut_rows) = (rows(whole), rows(&cut));
+    let count = cut_rows.as_array().unwrap().len();
+    assert!(count > 1 && count < whole.as_array().unwrap().len());
+    assert_eq!(
+        cut_rows.as_array().unwrap()[..],
+        whole.as_array().unwrap()[..count]
+    );
+    assert_eq!(page(&cut)["nextOffset"], count);
+    assert_eq!(cut["truncationReason"], "response_bytes");
     let (failed, _) = same(
         &mut default,
         &mut text,

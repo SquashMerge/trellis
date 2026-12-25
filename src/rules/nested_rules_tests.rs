@@ -274,6 +274,11 @@ fn a_nested_file_absorbs_a_workspace_below_it() {
         limitations.contains("1 nested rules file was not read"),
         "{limitations}"
     );
+    let codes = data["limitations"].as_array().unwrap().iter();
+    let codes: Vec<_> = codes
+        .flat_map(|text| limitation_codes(text.as_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(codes, [("unreadRulesFiles", 1)], "{limitations}");
     // A nested file with no app at or above `deep` leaves it its own app, and reads its file.
     let deep_rules = "version = 1\n[layers.dig]\norder = 1\npaths = [\"src/**\"]\n";
     let config = bundle(
