@@ -3,6 +3,7 @@
 //! rules check and explain, and names no tool its session does not list.
 use crate::explore_catalog::{Checkout, Session, rows, section, success};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 /// The catalog fixture with an authored rule whose name is also a layer's (`server`), one
 /// that is also an app's (`srv`), and one of its own (`no-calls`).
@@ -441,6 +442,66 @@ async fn explore_rules_instance_equals_explain() {
     assert_eq!(answer["error"]["code"], "not_found", "{answer}");
 }
 
+/// #985: a check row samples one reference. Its hint's `limit` has Explore list them all, past
+/// the five that an explained instance has without a `limit`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_rules_instance_limit_lists_more_than_the_default_sample() {
+    let checkout = Checkout::with_files(&[
+        ("app_main.js", "export const y = 1;\n"),
+        ("lib_000.js", &"import './app_main.js';\n".repeat(8)),
+        (
+            ".trellis/rules.toml",
+            "version = 1\n[layers.app]\norder = 1\npaths = [\"app_main.js\"]\n\
+             [layers.lib]\norder = 2\npaths = [\"lib_*.js\"]\n",
+        ),
+    ])
+    .await;
+    let mut session = checkout.session();
+    let pair = |answer: &Value| {
+        success(answer);
+        rows(section(answer, "rules"), "rule_instance")
+            .into_iter()
+            .find(|row| row["destination"]["path"] == "app_main.js")
+            .unwrap_or_else(|| panic!("no lib to app instance: {answer}"))
+    };
+    let lines = |row: &Value| -> BTreeSet<u64> {
+        let evidence = row["evidence"].as_array().unwrap();
+        let lines: BTreeSet<_> = evidence
+            .iter()
+            .map(|site| site["lines"]["start"].as_u64().unwrap())
+            .collect();
+        // Each entry is a different reference.
+        assert_eq!(lines.len(), evidence.len(), "{row}");
+        lines
+    };
+    let listed = explore(
+        &mut session,
+        json!({"schemaVersion":1,"target":"$layers","detail":"full","limit":50}),
+    );
+    let sampled = pair(&listed);
+    assert_eq!(sampled["referenceCount"], 8, "{sampled}");
+    assert_eq!(lines(&sampled).len(), 1, "{sampled}");
+    assert_eq!(sampled["omittedEvidence"], 7, "{sampled}");
+
+    let hint = sampled["nextCall"]["arguments"].clone();
+    assert_eq!(hint["limit"], 8, "{sampled}");
+    let answer = explore(&mut session, hint.clone());
+    assert_eq!(pair(&answer)["evidence"].as_array().unwrap().len(), 8);
+    for (limit, kept) in [(Some(8), 8), (Some(50), 8), (Some(6), 6), (None, 5)] {
+        let mut arguments = hint.clone();
+        arguments["detail"] = json!("full");
+        match limit {
+            Some(limit) => arguments["limit"] = json!(limit),
+            None => drop(arguments.as_object_mut().unwrap().remove("limit")),
+        }
+        let row = pair(&explore(&mut session, arguments));
+        assert_eq!(row["referenceCount"], 8, "{limit:?}: {row}");
+        assert_eq!(lines(&row).len(), kept, "{limit:?}: {row}");
+        assert_eq!(row["omittedEvidence"], 8 - kept, "{limit:?}: {row}");
+        assert_eq!(row["evidence"][0], sampled["evidence"][0], "{limit:?}");
+    }
+}
+
 /// #1903: `groupBy:"declaration"` in a rule `instance` sums that instance's references by the
 /// declaration that owns them. The section pages the groups.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -574,6 +635,21 @@ async fn explore_rules_instance_sums_references_by_declaration() {
     assert_eq!(answer["error"]["code"], "not_found", "{answer}");
     let message = answer["error"]["message"].as_str().unwrap();
     assert!(message.contains("`destination`"), "{message}");
+    // A page right after the last group has the rows and no group; one further is refused.
+    let answer = explore(
+        &mut session,
+        json!({"schemaVersion":1,"target":"$layers","kind":"rule","instance":instance,
+            "detail":"full","aspects":["rules"],"offset":total,"expectedBasis":basis}),
+    );
+    success(&answer);
+    let rules = section(&answer, "rules");
+    assert_eq!(
+        rules["page"],
+        json!({"offset":total,"nextOffset":null,"total":total})
+    );
+    let row = &rows(rules, "rule_instance")[0];
+    assert_eq!(row["declarationGroups"]["groups"], json!([]), "{answer}");
+    assert_eq!(row["declarationGroups"]["totalGroups"], total);
     let mut past = json!({"schemaVersion":1,"target":"$layers","kind":"rule",
         "instance":instance,"aspects":["rules"],"offset":total + 1});
     let answer = explore(&mut session, past.clone());
