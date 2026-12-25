@@ -1,4 +1,6 @@
 """Unit tests of the resident scip-java harness's comparison and corpus handling (#1547)."""
+import contextlib
+import io
 import json
 from pathlib import Path
 import sys
@@ -139,6 +141,44 @@ class CorpusTest(unittest.TestCase):
                                   repo / "tests/fixtures/resident-java/probe"), dest)
             for step in steps:
                 harness.apply(step, (dest,))
+
+    def printed(self, call, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            call(*args)
+        return out.getvalue().splitlines()
+
+    def test_a_failed_producer_run_prints_the_end_of_its_log(self):
+        script = "for i in range(500): print('line', i)\nraise SystemExit({0})"
+        with tempfile.TemporaryDirectory() as temp:
+            def run(source, timeout=60):
+                harness.run([sys.executable, "-uc", source], temp, {},
+                            Path(temp) / "oracle-00.log", timeout)
+
+            def fails():
+                with self.assertRaises(harness.HarnessError) as raised:
+                    run(script.format(1))
+                self.assertEqual(str(raised.exception), "oracle-00.log: exit 1")
+
+            def times_out():
+                with self.assertRaises(harness.subprocess.TimeoutExpired):
+                    run("import time\nprint('waiting')\ntime.sleep(60)", 3)
+
+            self.assertEqual(self.printed(run, script.format(0)), [])
+            self.assertEqual(self.printed(fails), ["--- the end of oracle-00.log:"]
+                             + [f"line {i}" for i in range(440, 500)])
+            self.assertEqual(self.printed(times_out), ["--- the end of oracle-00.log:", "waiting"])
+
+    def test_a_missing_log_prints_nothing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            self.assertEqual(self.printed(harness.print_tail, Path(temp) / "none.log"), [])
+
+    def test_a_long_log_with_invalid_utf8_is_cut_to_its_end(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "long.log"
+            path.write_bytes(b"start\n" + b"\xff" * 40000 + b"\nend\n")
+            self.assertEqual(self.printed(harness.print_tail, path),
+                             ["--- the end of long.log:", "\ufffd" * (16384 - 5), "end"])
 
 
 if __name__ == "__main__":

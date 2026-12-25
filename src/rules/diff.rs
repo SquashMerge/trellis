@@ -653,9 +653,9 @@ fn next_call(instance: &Value, pin: &Value) -> Value {
         "target":instance["rule"],"kind":"rule","instance":named}})
 }
 
-/// One change: the identity, both sides, and the evidence pointer of the side that has the
-/// instance (`from`). A side Explore cannot read (a proposal, an older revision) points at the
-/// base's instance when Explore can read that one, and otherwise the change has no pointer.
+/// One change: the identity, both sides, and the evidence pointer of the side the change
+/// describes (`from`). When Explore cannot read that side (a proposal, an older revision), the
+/// change points at the base's instance if Explore can read that one, and never at the head's.
 fn change(
     key: &Key,
     base: &SideView<'_>,
