@@ -265,9 +265,9 @@ jobs:
 
           No model weights are bundled. Configure the model path separately; Trellis verifies the pinned model hash.
 
-          macOS binaries are not signed or notarized. After a browser download and extraction, remove quarantine with:
+          macOS binaries are not signed or notarized. After a browser download and extraction, and before installing, remove quarantine with:
           ```sh
-          xattr -d com.apple.quarantine trellis
+          xattr -d com.apple.quarantine trellis trellis-*-driver
           ```
           Downloads via `curl` or `gh release download`, and source builds, are not quarantined.
           NOTES
