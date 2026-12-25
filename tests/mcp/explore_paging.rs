@@ -154,7 +154,6 @@ use serde_json::{Value, json};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_workspace_1775_declaration_cursor_and_fit() {
-    use crate::explore_catalog::rows;
     let checkout = Checkout::new().await;
     let mut session = checkout.session();
     for detail in ["compact", "full"] {
@@ -166,7 +165,10 @@ async fn explore_workspace_1775_declaration_cursor_and_fit() {
         success(&whole);
         let declaration = section(&whole, "declaration");
         let mut fixed = crate::explore_catalog::typed_rows(declaration);
-        let expected = fixed.split_off(6);
+        let paged = |row: &Value| row["type"] == "app" || row["type"] == "no_app";
+        let expected = fixed.split_off(fixed.iter().position(paged).unwrap());
+        // The status, and the languages: only those with files in a compact answer (#1941).
+        assert_eq!(fixed.len(), if detail == "full" { 6 } else { 3 });
         assert_eq!(declaration["page"]["total"], expected.len());
         assert!(expected.len() > 1);
         let mut actual = Vec::new();
@@ -181,10 +183,9 @@ async fn explore_workspace_1775_declaration_cursor_and_fit() {
             success(&page);
             let declaration = section(&page, "declaration");
             let values = crate::explore_catalog::typed_rows(declaration);
-            assert_eq!(&values[..6], fixed.as_slice());
-            assert_eq!(values.len(), 7);
-            assert_eq!(rows(declaration, "language").len(), 5);
-            actual.extend_from_slice(&values[6..]);
+            assert_eq!(&values[..fixed.len()], fixed.as_slice());
+            assert_eq!(values.len(), fixed.len() + 1);
+            actual.extend_from_slice(&values[fixed.len()..]);
             offset = declaration["page"]["nextOffset"].clone();
         }
         assert_eq!(actual, expected);
@@ -267,6 +268,139 @@ async fn explore_workspace_1775_declaration_cursor_and_fit() {
         "target":".","kind":"workspace","detail":"full","limit":1}));
     assert_eq!(failed["error"]["code"], "range_too_large", "{failed}");
     assert!(failed.get("data").is_none());
+}
+
+/// #1941: the largest apps come first, a page says how many it leaves out, and a compact
+/// overview has no configuration and no rows for languages without files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_workspace_lists_the_largest_apps_first_and_says_what_is_left_out() {
+    use crate::explore_catalog::rows;
+    let sizes = [1, 3, 0, 2, 3];
+    let mut files = Vec::new();
+    for (app, size) in sizes.iter().enumerate() {
+        files.push((
+            format!("apps/a{app}/package.json"),
+            format!("{{\"name\":\"a{app}\"}}\n"),
+        ));
+        for file in 0..*size {
+            files.push((
+                format!("apps/a{app}/f{file}.js"),
+                "export function a() {}\n".to_owned(),
+            ));
+        }
+    }
+    for file in 0..5 {
+        files.push((
+            format!("loose/f{file}.js"),
+            "export function a() {}\n".to_owned(),
+        ));
+    }
+    let files: Vec<_> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let checkout = Checkout::with_files(&files).await;
+    let mut session = checkout.session();
+    let mut overview = |detail: &str, offset: u64, limit: u64| {
+        let answer = session.explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
+            "detail":detail,"offset":offset,"limit":limit}));
+        success(&answer);
+        answer
+    };
+    for detail in ["compact", "full"] {
+        // Most files are in no app; equal apps keep the inventory's order.
+        let listed: Vec<_> =
+            crate::explore_catalog::typed_rows(section(&overview(detail, 0, 50), "declaration"))
+                .iter()
+                .filter_map(|row| match row["type"].as_str().unwrap() {
+                    "app" => Some(row["row"]["app"]["name"].clone()),
+                    "no_app" => Some(json!("none")),
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(listed, ["none", "a1", "a4", "a3", "a0", "a2"], "{detail}");
+
+        for (offset, limit, omitted) in [(0, 2, 4), (2, 3, 1), (5, 1, 0), (0, 6, 0), (6, 1, 0)] {
+            let page = overview(detail, offset, limit);
+            assert_eq!(
+                section(&page, "declaration")["meta"]["workspace"]["apps"],
+                json!({"state":"ready","total":5,"omitted":omitted}),
+                "{page}"
+            );
+            assert_eq!(page["truncated"], omitted > 0, "{page}");
+            let reason = page.get("truncationReason").cloned().unwrap_or_default();
+            let expected = if omitted > 0 {
+                json!("limit")
+            } else {
+                Value::Null
+            };
+            assert_eq!(reason, expected, "{page}");
+        }
+    }
+
+    let compact = overview("compact", 0, 1);
+    let declaration = section(&compact, "declaration");
+    let workspace = &declaration["meta"]["workspace"];
+    assert_eq!(
+        workspace["languagesWithoutFiles"],
+        json!(["java", "rust", "python", "typescript"])
+    );
+    assert_eq!(rows(declaration, "language").len(), 1);
+    assert_eq!(rows(declaration, "language")[0]["language"], "javascript");
+    assert!(
+        workspace["next"]
+            .as_str()
+            .unwrap()
+            .contains("`kind:\"symbol\"`")
+    );
+    assert!(workspace.get("limits").is_none());
+    // Whether search works stays.
+    let search = &rows(declaration, "workspace_status")[0]["searchIndex"];
+    assert!(search["state"].is_string(), "{search}");
+    assert!(search.get("configuration").is_none(), "{search}");
+    let full = overview("full", 0, 1);
+    let declaration = section(&full, "declaration");
+    assert!(declaration["meta"]["workspace"]["limits"].is_object());
+    assert!(
+        declaration["meta"]["workspace"]
+            .get("languagesWithoutFiles")
+            .is_none()
+    );
+    assert_eq!(rows(declaration, "language").len(), 5);
+}
+
+/// #1941: a page that bytes cut has that reason, and counts the apps after the cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_workspace_counts_the_apps_that_bytes_cut() {
+    let files: Vec<_> = (0..50)
+        .map(|app| {
+            let name = format!("{app:02}{}", "n".repeat(190));
+            (
+                format!("apps/{name}/package.json"),
+                format!("{{\"name\":\"{name}\"}}\n"),
+            )
+        })
+        .collect();
+    let files: Vec<_> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let checkout = Checkout::with_files(&files).await;
+    let answer = checkout
+        .session()
+        .explore(json!({"schemaVersion":1,"target":".",
+        "kind":"workspace","detail":"full","limit":50}));
+    success(&answer);
+    assert_eq!(answer["truncated"], true, "{answer}");
+    assert_eq!(answer["truncationReason"], "response_bytes", "{answer}");
+    let declaration = section(&answer, "declaration");
+    let shown = crate::explore_catalog::rows(declaration, "app").len();
+    assert!(shown > 0 && shown < 50, "{shown}");
+    assert_eq!(
+        declaration["meta"]["workspace"]["apps"],
+        json!({"state":"ready","total":50,"omitted":50 - shown}),
+        "{answer}"
+    );
 }
 
 /// A page's rows with each section-local document reference replaced by its document, and

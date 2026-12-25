@@ -91,7 +91,12 @@ pub(super) fn compare(
     short["meta"]["labels"] = json!({"warnings":compact["warnings"]});
     explore_restore::same_section(&short, whole);
     let count = short["rows"].as_array().unwrap().len();
-    let detailed = whole["rows"].as_array().unwrap().len();
+    let detailed = whole["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| !explore_restore::without_files(row))
+        .count();
     assert!(count >= detailed, "{arguments}");
     if full["truncated"] == false {
         assert_eq!(count, detailed, "{arguments}");

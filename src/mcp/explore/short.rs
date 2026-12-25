@@ -57,6 +57,9 @@ pub(super) fn section(section: &mut Value, unlisted: &[(&'static str, Option<u64
         return;
     };
     let mut meta = section["meta"].take();
+    if meta["workspace"].is_object() {
+        overview(&mut rows, &mut meta["workspace"]);
+    }
     let mut verdicts = Vec::new();
     for tagged in &mut rows {
         let tag = tagged["type"].as_str().unwrap_or_default().to_owned();
@@ -85,6 +88,35 @@ pub(super) fn section(section: &mut Value, unlisted: &[(&'static str, Option<u64
     meta["labels"] = labels;
     section["rows"] = Value::Array(rows);
     section["meta"] = meta;
+}
+
+/// #1941: the workspace overview names the languages without files once, and leaves the
+/// server's limits and the search model's configuration to full detail.
+fn overview(rows: &mut Vec<Value>, workspace: &mut Value) {
+    let mut without = Vec::new();
+    rows.retain(|tagged| {
+        let row = &tagged["row"];
+        let empty = tagged["type"] == "language"
+            && row["semantic"]["available"] == false
+            && [&row["coverage"], &row["semantic"]["documentStatus"]]
+                .into_iter()
+                .all(|counts| {
+                    counts
+                        .as_object()
+                        .is_some_and(|counts| counts.values().all(|count| count == 0))
+                });
+        if empty {
+            without.push(row["language"].clone());
+        }
+        !empty
+    });
+    for tagged in rows {
+        if tagged["type"] == "workspace_status" {
+            omit(&mut tagged["row"]["searchIndex"], &["configuration"]);
+        }
+    }
+    omit(workspace, &["limits"]);
+    workspace["languagesWithoutFiles"] = Value::Array(without);
 }
 
 /// Drop what an answer has nothing to report on, once its labels are final.

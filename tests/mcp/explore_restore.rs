@@ -12,7 +12,13 @@ pub(super) fn same_section(short: &Value, whole: &Value) {
 }
 
 fn differences(short: &Value, whole: &Value) -> Vec<String> {
-    let rows = whole["rows"].as_array().unwrap();
+    // Languages without files have no row of their own (#1941).
+    let rows: Vec<_> = whole["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| !without_files(row))
+        .collect();
     let mut sets = Vec::new();
     source_sets(&whole["rows"], &mut sets);
     // A full call row has its document in the section's table.
@@ -56,6 +62,17 @@ fn differences(short: &Value, whole: &Value) -> Vec<String> {
         }
     }
     found
+}
+
+/// A full `language` row that has nothing to say but the language's name.
+pub(super) fn without_files(row: &Value) -> bool {
+    row["type"] == "language"
+        && row["row"]["coverage"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|count| count == 0)
+        && row["row"]["semantic"]["available"] == false
 }
 
 struct Check {
@@ -456,7 +473,8 @@ fn expected_row(tag: &str, short: &Value, detail: &Value, whole: &Value) -> Valu
             located(&mut value["source"]);
         }
         "rule_instance" | "rule_test_only" => rule(&mut row, detail),
-        "no_app" | "rule_unassigned" | "workspace_status" => {}
+        "workspace_status" => remove(&mut row["searchIndex"], &["configuration"]),
+        "no_app" | "rule_unassigned" => {}
         _ => panic!("{tag} has no comparison"),
     }
     row
@@ -597,6 +615,16 @@ fn expected_meta(short: &Value, whole: &Value) -> Value {
         if let Some(value) = kept.get(field) {
             meta[field] = value.clone();
         }
+    }
+    if detail["workspace"].is_object() {
+        remove(&mut meta["workspace"], &["limits"]);
+        meta["workspace"]["languagesWithoutFiles"] = whole["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| without_files(row))
+            .map(|row| row["row"]["language"].clone())
+            .collect();
     }
     let native = &detail["native"];
     let direction = ["incoming", "outgoing"]
