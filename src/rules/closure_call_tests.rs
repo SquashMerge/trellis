@@ -188,7 +188,12 @@ fn the_caller_of_a_call_in_an_unnamed_function_is_around_it() {
         );
         let row = instance("forbid", &source("src/a.ts", &text, true));
         let evidence = row["constraints"][0]["evidence"].as_array().unwrap();
-        let call = evidence.iter().find(|e| e["kind"] == "call").unwrap();
+        // The calls of `each` have rows too.
+        let start = text.rfind("forbidden()").unwrap();
+        let call = evidence
+            .iter()
+            .find(|e| e["kind"] == "call" && e["range"]["start"] == start)
+            .unwrap();
         assert_eq!(call["caller"]["name"], json!(name), "{text}");
         let key = name.map(|name| format!("src/a.ts::{name}"));
         assert_eq!(call["caller"]["stableLookupKey"], json!(key), "{text}");
