@@ -7659,13 +7659,17 @@ async fn mcp_find_corrupt_scope_row_fails_only_when_hydrated() {
         let response = store.evidence_response().unwrap();
         assert!(
             response
-                .mcp_find("no_such_name", 20, None)
+                .mcp_find_in("no_such_name", 20, None, None)
                 .unwrap()
                 .symbols
                 .is_empty()
         );
         assert_eq!(
-            response.mcp_find("Alpha", 20, None).unwrap().symbols.len(),
+            response
+                .mcp_find_in("Alpha", 20, None, None)
+                .unwrap()
+                .symbols
+                .len(),
             1
         );
         response.finish(()).unwrap();
@@ -7703,7 +7707,7 @@ async fn mcp_find_corrupt_scope_row_fails_only_when_hydrated() {
         let response = store.evidence_response().unwrap();
         if query != "Beta" {
             let found = response
-                .mcp_find(query, 20, None)
+                .mcp_find_in(query, 20, None, None)
                 .unwrap_or_else(|error| panic!("{query}: {error:#}"));
             assert_eq!(
                 found.symbols.len(),
@@ -7714,7 +7718,10 @@ async fn mcp_find_corrupt_scope_row_fails_only_when_hydrated() {
             response.finish(()).unwrap();
             continue;
         }
-        let error = response.mcp_find(query, 20, None).map(|_| ()).unwrap_err();
+        let error = response
+            .mcp_find_in(query, 20, None, None)
+            .map(|_| ())
+            .unwrap_err();
         let reason = format!("{error:#}");
         assert!(
             reason.contains("store_unavailable: inconsistent native coverage tuple"),
@@ -7789,7 +7796,7 @@ async fn mcp_find_required_rows_and_coverage_fail_closed() {
         drop(writer);
         let response = store.evidence_response().unwrap();
         let valid = response
-            .mcp_find("Alpha", 20, None)
+            .mcp_find_in("Alpha", 20, None, None)
             .unwrap_or_else(|error| panic!("fixture find: {error}"));
         assert!(
             !valid.symbols.is_empty(),
@@ -7808,7 +7815,7 @@ async fn mcp_find_required_rows_and_coverage_fail_closed() {
         drop(writer);
         let response = store.evidence_response().unwrap();
         assert!(
-            response.mcp_find("Alpha", 20, None).is_err(),
+            response.mcp_find_in("Alpha", 20, None, None).is_err(),
             "{fault} must fail as a whole without partial find evidence"
         );
         drop(response);
@@ -8033,7 +8040,7 @@ fn mcp_find_null_name_and_id_byte_ties_are_ranked() {
     drop(writer);
     let response = store.evidence_response().unwrap();
     let result = response
-        .mcp_find("sid:v1:", 50, None)
+        .mcp_find_in("sid:v1:", 50, None, None)
         .unwrap_or_else(|error| panic!("ID find: {error:#}"));
     assert!(result.symbols.len() >= 4);
     assert!(
@@ -8232,7 +8239,7 @@ fn mcp_declaration_body_edit_retains_id_but_changes_selected_hash_and_pin() {
     };
     let first = publish(store.index_baseline().unwrap());
     let selected = store.evidence_response().unwrap();
-    let found = selected.mcp_find("Alpha", 20, None).unwrap();
+    let found = selected.mcp_find_in("Alpha", 20, None, None).unwrap();
     let symbol_id = found.symbols[0].declaration.syntax_id.clone();
     let original = selected.mcp_declaration(&symbol_id, None).unwrap().unwrap();
     assert_eq!(original.declaration.header.parameters.len(), 2);
@@ -8251,7 +8258,7 @@ fn mcp_declaration_body_edit_retains_id_but_changes_selected_hash_and_pin() {
     assert_eq!(original.provenance[0].content_hash, original.content_hash);
     assert_eq!(original.coverage[0].document_path, "a.js");
     let module = selected
-        .mcp_find("sid:v1:", 50, None)
+        .mcp_find_in("sid:v1:", 50, None, None)
         .unwrap()
         .symbols
         .into_iter()
@@ -8328,7 +8335,10 @@ fn mcp_declaration_corrupt_required_proof_refuses_whole_result() {
             .unwrap();
         drop(writer);
         let response = store.evidence_response().unwrap();
-        let id = response.mcp_find("Alpha", 20, None).unwrap().symbols[0]
+        let id = response
+            .mcp_find_in("Alpha", 20, None, None)
+            .unwrap()
+            .symbols[0]
             .declaration
             .syntax_id
             .clone();
@@ -8568,7 +8578,10 @@ async fn mcp_corrupt_reads_omit_current_basis_but_stale_pin_conflicts() {
         .unwrap();
     drop(writer);
     let selected = store.evidence_response().unwrap();
-    let id = selected.mcp_find("Alpha", 20, None).unwrap().symbols[0]
+    let id = selected
+        .mcp_find_in("Alpha", 20, None, None)
+        .unwrap()
+        .symbols[0]
         .declaration
         .syntax_id
         .clone();
@@ -9065,7 +9078,7 @@ async fn mcp_outgoing_corrupt_boundary_fixture(fault: &str) -> Value {
     drop(writer);
     let selected = store.evidence_response().unwrap();
     let owner_id = selected
-        .mcp_find("Owner", 20, None)
+        .mcp_find_in("Owner", 20, None, None)
         .unwrap()
         .symbols
         .into_iter()
@@ -9227,7 +9240,7 @@ async fn mcp_outgoing_prior_revision_target_is_not_a_selected_candidate() {
     let first = publish(store.index_baseline().unwrap());
     let selected = store.evidence_response().unwrap();
     let owner_id = selected
-        .mcp_find("Owner", 20, None)
+        .mcp_find_in("Owner", 20, None, None)
         .unwrap()
         .symbols
         .into_iter()
@@ -9236,17 +9249,18 @@ async fn mcp_outgoing_prior_revision_target_is_not_a_selected_candidate() {
         .declaration
         .syntax_id;
     let first_calls = selected
-        .mcp_outgoing(
+        .mcp_native_outgoing(
             &owner_id,
-            20,
+            None,
             None,
             &|| std::time::Instant::now(),
             std::time::Instant::now() + trellis::testing::HANG_BACKSTOP,
+            &mut || Ok(()),
         )
         .unwrap()
         .unwrap();
     assert_eq!(first_calls.calls.len(), 1);
-    assert_eq!(first_calls.calls[0].candidates.len(), 1);
+    assert_eq!(first_calls.calls[0].selected.candidates.len(), 1);
     selected.finish(()).unwrap();
     drop(selected);
     fs::write(&target, "function Other() {}\n").unwrap();

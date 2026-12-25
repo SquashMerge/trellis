@@ -1496,16 +1496,7 @@ pub struct McpFindSymbol {
 }
 
 impl EvidenceResponse {
-    pub fn mcp_find(
-        &self,
-        query: &str,
-        limit: usize,
-        expected: Option<IndexPin>,
-    ) -> Result<McpFind> {
-        self.mcp_find_in(query, limit, expected, None)
-    }
-
-    /// [`Self::mcp_find`] of only the declarations whose document path is in `files`, when
+    /// The declarations that `query` finds, of only the documents whose path is in `files` when
     /// given (#851): the first [`APP_FIND_SCAN`] ranked names are filtered, so `has_more` also
     /// holds when that scan stopped before the ranked names ran out.
     pub fn mcp_find_in(
@@ -3010,34 +3001,13 @@ impl EvidenceResponse {
         Ok(())
     }
 
-    pub fn mcp_outgoing(
+    /// Every measured call of `symbol_id`, with all its hints: [`Self::mcp_native_outgoing`]'s.
+    fn mcp_outgoing_hinted(
         &self,
         symbol_id: &str,
-        limit: usize,
         expected: Option<IndexPin>,
-        hint_now: &dyn Fn() -> std::time::Instant,
+        now: &dyn Fn() -> std::time::Instant,
         required_deadline: std::time::Instant,
-    ) -> Result<Option<McpOutgoing>> {
-        self.mcp_outgoing_policy(
-            symbol_id,
-            limit,
-            expected,
-            hint_now,
-            required_deadline,
-            false,
-            &mut || Ok(()),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn mcp_outgoing_policy(
-        &self,
-        symbol_id: &str,
-        limit: usize,
-        expected: Option<IndexPin>,
-        hint_now: &dyn Fn() -> std::time::Instant,
-        required_deadline: std::time::Instant,
-        deterministic: bool,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<McpOutgoing>> {
         use crate::native_records::{DocumentKey, Provenance};
@@ -3089,9 +3059,8 @@ impl EvidenceResponse {
                 &b.id,
             ))
         });
-        let has_more = measured.len() > limit;
         let mut calls = Vec::new();
-        for call in measured.into_iter().take(limit) {
+        for call in measured {
             check()?;
             let (callee_text, callee_text_truncated) =
                 mcp_callee_text(&source.text, call.callee_range.as_ref())?;
@@ -3106,18 +3075,9 @@ impl EvidenceResponse {
         }
         #[cfg(feature = "test-support")]
         crate::testing::phase_hook("outgoing_hint_start")?;
-        // Leave time to finish the selected read and serialize/send its mandatory
-        // answer. Optional hints never extend the accepted call's deadline.
-        let required_hint_end = required_deadline
-            .checked_sub(std::time::Duration::from_millis(75))
-            .unwrap_or(required_deadline);
         let progress = OptionalHintProgress {
-            now: hint_now,
-            end: if deterministic {
-                required_deadline
-            } else {
-                (hint_now() + std::time::Duration::from_millis(1000)).min(required_hint_end)
-            },
+            now,
+            end: required_deadline,
         };
         #[cfg(feature = "test-support")]
         crate::testing::phase_hook("outgoing_hint")?;
@@ -3460,10 +3420,10 @@ impl EvidenceResponse {
         }
         check()?;
         ensure!(
-            !deterministic || !progress.expired(),
+            !progress.expired(),
             "deadline_exceeded: native outgoing hints"
         );
-        if deterministic && calls.iter().any(|call| call.omitted.is_none()) {
+        if calls.iter().any(|call| call.omitted.is_none()) {
             return Err(
                 self.corrupt_evidence("store_unavailable: incomplete native hint enumeration")
             );
@@ -3471,28 +3431,12 @@ impl EvidenceResponse {
         Ok(Some(McpOutgoing {
             owner,
             calls,
-            has_more,
+            has_more: false,
         }))
     }
 }
 
 impl EvidenceResponse {
-    pub fn mcp_outgoing_with_lines(
-        &self,
-        symbol_id: &str,
-        limit: usize,
-        expected: Option<IndexPin>,
-        hint_now: &dyn Fn() -> std::time::Instant,
-        required_deadline: std::time::Instant,
-    ) -> Result<Option<McpOutgoingWithLines>> {
-        let Some(outgoing) =
-            self.mcp_outgoing(symbol_id, limit, expected, hint_now, required_deadline)?
-        else {
-            return Ok(None);
-        };
-        self.mcp_outgoing_lines(outgoing, &mut || Ok(()))
-    }
-
     /// Complete outgoing relation, with deterministic finite hint work and source-only scope.
     /// Destination declarations and hints are deliberately not source-filtered.
     /// `required_deadline` is on the clock that `now` reads: the call's own (#1868).
@@ -3533,15 +3477,8 @@ impl EvidenceResponse {
             check()?;
             return Ok(result);
         }
-        let Some(outgoing) = self.mcp_outgoing_policy(
-            symbol_id,
-            usize::MAX - 1,
-            expected,
-            now,
-            required_deadline,
-            true,
-            check,
-        )?
+        let Some(outgoing) =
+            self.mcp_outgoing_hinted(symbol_id, expected, now, required_deadline, check)?
         else {
             return Ok(None);
         };
@@ -3660,14 +3597,13 @@ pub struct McpIncomingWithLines {
     pub scope: [[u64; 5]; 5],
     pub has_more: bool,
     /// #724: name-matched callers left out because their fresh, direct binding targets
-    /// another declaration, counted over the ranked callers scanned: those before the first
-    /// kept caller beyond `limit`, or all of them when `has_more` is false.
+    /// another declaration, counted over every ranked caller.
     pub bound_elsewhere_omitted: u64,
     /// #1638: name-matched callers left out because their binding proves that they call
     /// another target (`pointsElsewhere`, #994, #1783), counted over the same callers.
     pub points_elsewhere_omitted: u64,
     /// #1674: the searched scope's documents whose unmeasured source could hold a call
-    /// spelled with the selected declaration's name, whatever `limit` emitted.
+    /// spelled with the selected declaration's name.
     pub unmeasured: super::unmeasured::Unmeasured,
 }
 
@@ -3810,16 +3746,6 @@ impl EvidenceResponse {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Name-matched incoming calls, every caller kept (no semantic exclusion).
-    pub fn mcp_incoming_with_lines(
-        &self,
-        symbol_id: &str,
-        limit: usize,
-        expected: Option<IndexPin>,
-    ) -> Result<Option<McpIncomingWithLines>> {
-        self.mcp_incoming_scan(symbol_id, limit, expected, None, None, None, &mut || Ok(()))
-    }
-
     /// Complete incoming facts. Source filtering precedes exclusion and paging; name
     /// ambiguity remains checkout-wide. `sources` contains full native document identities.
     /// A `pointsElsewhere` caller is left out only when its binding proves another target
@@ -3836,15 +3762,7 @@ impl EvidenceResponse {
         let mut kept = KeptIncoming::default();
         let pin = self.selected(None)?.pin;
         Ok(self
-            .mcp_incoming_scan(
-                symbol_id,
-                usize::MAX - 1,
-                expected,
-                Some(producer),
-                sources,
-                Some(&mut kept),
-                check,
-            )?
+            .mcp_incoming_scan(symbol_id, expected, producer, sources, &mut kept, check)?
             .map(|relation| McpNativeIncoming {
                 relation,
                 excluded_before: kept.excluded_before,
@@ -3857,17 +3775,15 @@ impl EvidenceResponse {
             }))
     }
 
-    /// `exclude` is `None` to keep every caller, or the explicit producer (itself optional)
-    /// whose selected bindings decide which callers are left out.
-    #[allow(clippy::too_many_arguments)]
+    /// The selected bindings of `producer`, or of the default one, decide which callers are
+    /// left out.
     fn mcp_incoming_scan(
         &self,
         symbol_id: &str,
-        limit: usize,
         expected: Option<IndexPin>,
-        exclude: Option<Option<&str>>,
+        producer: Option<&str>,
         sources: Option<&BTreeSet<crate::native_records::DocumentKey>>,
-        mut kept: Option<&mut KeptIncoming>,
+        kept: &mut KeptIncoming,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<McpIncomingWithLines>> {
         use crate::native_records::{DeclarationRole, DocumentKey, Provenance};
@@ -3985,7 +3901,6 @@ impl EvidenceResponse {
             self.mcp_checked_lookup_key(&selected, &owner.declaration, selected_source)?;
         let mut calls = Vec::new();
         let mut same_name_declarations = 0;
-        let mut has_more = false;
         let mut bound_elsewhere_omitted = 0_u64;
         let mut points_elsewhere_omitted = 0_u64;
         // #1674: every searched document whose unmeasured source could hold a call spelled
@@ -4015,15 +3930,12 @@ impl EvidenceResponse {
         // after the selected declaration is found, so `not_found` keeps its precedence.
         // Without a producer selected for the searched language no caller can be bound
         // elsewhere, so the semantic reader and the open-ended scan are skipped.
-        let mut bindings = exclude
-            .map(|producer| {
-                super::semantic_display::SemanticCalls::new(&self.db, &selected, producer)
-            })
-            .transpose()?
-            .filter(|reader| reader.selection.producer(&selected_key.language).is_some());
+        let mut bindings = Some(super::semantic_display::SemanticCalls::new(
+            &self.db, &selected, producer,
+        )?)
+        .filter(|reader| reader.selection.producer(&selected_key.language).is_some());
         if let Some(lookup) = owner.declaration.lookup_key.as_deref() {
-            // Count declarations across every eligible selected version, not calls
-            // or only the limited response prefix.
+            // Count declarations across every eligible selected version, not calls.
             for (version, scope) in &scopes {
                 if !matches!(coverages[version].state.as_str(), "complete" | "partial") {
                     continue;
@@ -4068,8 +3980,8 @@ impl EvidenceResponse {
                 .path
                 .rsplit_once('/')
                 .map_or("", |(dir, _)| dir);
-            // SQLite orders the indexed matches before returning only the
-            // required prefix. A directory match must not include descendants.
+            // SQLite orders the indexed matches. A directory match must not include
+            // descendants.
             let mut ranked = self.db.prepare(RANKED_INCOMING_CALLS)?;
             let mut rows = ranked.query(params![
                 selected.key,
@@ -4078,19 +3990,11 @@ impl EvidenceResponse {
                 lookup,
                 selected_key.path,
                 directory,
-                // Excluded callers do not fill the page, so an excluding scan reads the
-                // ranked rows until it has `limit + 1` kept callers.
-                if bindings.is_some() || kept.is_some() {
-                    -1
-                } else {
-                    i64::try_from(limit.saturating_add(1)).unwrap_or(-1)
-                },
                 source_paths,
             ])?;
             let mut loaded = BTreeMap::new();
-            // #724 review: rows are fetched one at a time, after the deadline check, and
-            // the scan stops at the first kept caller beyond `limit`. SQLite's own ranking
-            // work before the first row is not interrupted by this check.
+            // #724 review: rows are fetched one at a time, after the deadline check. SQLite's
+            // own ranking work before the first row is not interrupted by this check.
             loop {
                 check()?;
                 let Some(row) = rows.next()? else {
@@ -4222,32 +4126,22 @@ impl EvidenceResponse {
                         self.corrupt_evidence("store_unavailable: incoming callee outside source")
                     })?
                     .to_owned();
-                if calls.len() < limit {
-                    if let Some(kept) = kept.as_mut() {
-                        kept.excluded_before.push(bound_elsewhere_omitted);
-                        kept.elsewhere_before.push(points_elsewhere_omitted);
-                        kept.bindings.push(kept_binding);
-                    }
-                    calls.push(McpIncomingCallWithLines {
-                        call: call.clone(),
-                        caller: caller.clone(),
-                        content_hash: hash.clone(),
-                        source: checked.item(&call.range)?,
-                        callee_text,
-                        coverage: coverages[&version].clone(),
-                        provenance,
-                    });
-                } else {
-                    // The first kept caller beyond `limit`: there are more callers.
-                    has_more = true;
-                    break;
-                }
+                kept.excluded_before.push(bound_elsewhere_omitted);
+                kept.elsewhere_before.push(points_elsewhere_omitted);
+                kept.bindings.push(kept_binding);
+                calls.push(McpIncomingCallWithLines {
+                    call: call.clone(),
+                    caller: caller.clone(),
+                    content_hash: hash.clone(),
+                    source: checked.item(&call.range)?,
+                    callee_text,
+                    coverage: coverages[&version].clone(),
+                    provenance,
+                });
             }
         }
-        if let Some(kept) = kept {
-            kept.excluded_before.push(bound_elsewhere_omitted);
-            kept.elsewhere_before.push(points_elsewhere_omitted);
-        }
+        kept.excluded_before.push(bound_elsewhere_omitted);
+        kept.elsewhere_before.push(points_elsewhere_omitted);
         Ok(Some(McpIncomingWithLines {
             selected: McpDeclarationWithLines {
                 body: None,
@@ -4257,7 +4151,7 @@ impl EvidenceResponse {
             calls,
             same_name_declarations,
             scope: scope_counts,
-            has_more,
+            has_more: false,
             bound_elsewhere_omitted,
             points_elsewhere_omitted,
             unmeasured,
@@ -4265,8 +4159,8 @@ impl EvidenceResponse {
     }
 }
 
-/// The selected same-name candidate relation shared by incoming calls and caller traversal.
-/// `?8` is a JSON array of caller document paths to keep, or null for all of them.
+/// The selected same-name candidate relation of incoming calls, ranked.
+/// `?7` is a JSON array of caller document paths to keep, or null for all of them.
 pub(crate) const RANKED_INCOMING_CALLS: &str = "
     SELECT v.id,c.id,c.owner_syntax_id,m.path,d.role,c.ordinal
     FROM native_version_calls c
@@ -4276,7 +4170,7 @@ pub(crate) const RANKED_INCOMING_CALLS: &str = "
     JOIN native_version_declarations d ON d.vid=c.vid AND d.syntax_id=c.owner_syntax_id
     WHERE c.language=?3 AND c.callee_lookup_key=?4
       AND m.language=c.language
-      AND (?8 IS NULL OR m.path IN (SELECT value FROM json_each(?8)))
+      AND (?7 IS NULL OR m.path IN (SELECT value FROM json_each(?7)))
       AND m.coverage_selected=1 AND m.coverage_state IN ('complete','partial')
     ORDER BY CASE d.role WHEN 'production' THEN 1 WHEN 'test' THEN 2 ELSE 0 END,
       CASE WHEN m.path=?5 THEN 0
@@ -4284,8 +4178,7 @@ pub(crate) const RANKED_INCOMING_CALLS: &str = "
           OR (?6<>'' AND substr(m.path,1,length(?6)+1)=?6||'/'
               AND instr(substr(m.path,length(?6)+2),'/')=0)
         THEN 1 ELSE 2 END,
-      m.path COLLATE BINARY, c.start_byte, c.end_byte, c.id COLLATE BINARY
-    LIMIT ?7";
+      m.path COLLATE BINARY, c.start_byte, c.end_byte, c.id COLLATE BINARY";
 
 /// Hint rank by location relative to the calling document: the same document,
 /// then the same directory, then elsewhere (#167).
@@ -5210,12 +5103,13 @@ pub(crate) mod producer_reference_tests {
         );
         let read = fixture.store.evidence_response().unwrap();
         let native = read
-            .mcp_outgoing(
+            .mcp_native_outgoing(
                 &fixture.caller.syntax_id,
-                10,
                 Some(fixture.pin),
+                None,
                 &std::time::Instant::now,
                 std::time::Instant::now() + crate::testing::HANG_BACKSTOP,
+                &mut || Ok(()),
             )
             .unwrap()
             .unwrap();
@@ -6377,26 +6271,11 @@ pub(crate) mod explore_semantic_tests {
             );
             assert_eq!(default.points_elsewhere_omitted, 0, "{freshness}");
             assert_eq!(default.bound_elsewhere_omitted, 0, "{freshness}");
-            // So does the list of every caller.
-            let listed = read
-                .mcp_incoming_with_lines(&root.syntax_id, 50, Some(fixture.pin))
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                EvidenceResponse::take_incoming_external_fast_for_tests(),
-                0,
-                "{freshness}"
-            );
-            assert_eq!(
-                paths(&listed),
-                ["src/a_keep.rs", "src/b_ext.rs"],
-                "{freshness}"
-            );
             let semantic = read
                 .mcp_native_call_semantics(
                     Some(PRODUCER),
                     &root.document,
-                    listed.calls.iter().map(|call| &call.call),
+                    default.calls.iter().map(|call| &call.call),
                     std::iter::empty(),
                     &mut || Ok(()),
                 )
@@ -6949,37 +6828,30 @@ mod enriched_read_tests {
             .declaration
             .syntax_id;
         let start = std::time::Instant::now();
-        let run = |deterministic| {
-            let ticks = std::cell::Cell::new(0);
-            let clock = || {
-                let tick = ticks.get();
-                ticks.set(tick + 1);
-                start + std::time::Duration::from_secs(if tick < 5 { 0 } else { 2 })
-            };
-            read.mcp_outgoing_policy(
+        let run = || {
+            read.mcp_native_outgoing(
                 &owner,
-                50,
                 Some(pin),
-                &clock,
+                None,
+                &|| start,
                 start + std::time::Duration::from_secs(5),
-                deterministic,
                 &mut || Ok(()),
             )
             .unwrap()
             .unwrap()
         };
-        assert_eq!(run(false).calls[0].omitted, None);
-        let deterministic = run(true);
-        assert_eq!(deterministic.calls[0].candidates.len(), 8);
-        assert_eq!(deterministic.calls[0].omitted, Some(4));
-        let paths = |facts: McpOutgoing| {
+        let all = run();
+        assert_eq!(all.calls[0].selected.candidates.len(), 8);
+        assert_eq!(all.calls[0].selected.omitted, Some(4));
+        let paths = |facts: McpOutgoingWithLines| {
             facts.calls[0]
+                .selected
                 .candidates
                 .iter()
                 .map(|hint| hint.declaration.document.path.clone())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(paths(run(true)), paths(deterministic));
+        assert_eq!(paths(run()), paths(all));
         // #1868: the deadline is on the call's clock alone. The real clock is past the first
         // deadline and far from the second. A caller outside the sources checks it separately.
         let empty = BTreeSet::new();
@@ -7182,7 +7054,7 @@ mod enriched_read_tests {
             .unwrap();
             let read = store.evidence_response().unwrap();
             let id = |name| {
-                read.mcp_find(name, 20, Some(pin))
+                read.mcp_find_in(name, 20, Some(pin), None)
                     .unwrap()
                     .symbols
                     .into_iter()
@@ -7195,25 +7067,28 @@ mod enriched_read_tests {
             let target = id("Target");
             let now = std::time::Instant::now();
             assert_eq!(
-                read.mcp_outgoing(
+                read.mcp_native_outgoing(
                     &owner,
-                    20,
                     Some(pin),
+                    None,
                     &|| now,
-                    now + std::time::Duration::from_secs(5)
+                    now + std::time::Duration::from_secs(5),
+                    &mut || Ok(())
                 )
                 .unwrap()
                 .unwrap()
                 .calls[0]
+                    .selected
                     .candidates
                     .len(),
                 1,
                 "{fault}: fixture needs an optional candidate"
             );
             assert_eq!(
-                read.mcp_incoming_with_lines(&target, 20, Some(pin))
+                read.mcp_native_incoming(&target, Some(pin), None, None, &mut || Ok(()))
                     .unwrap()
                     .unwrap()
+                    .relation
                     .calls
                     .len(),
                 1,
@@ -7244,12 +7119,13 @@ mod enriched_read_tests {
             let read = store.evidence_response().unwrap();
             if fault == "outgoing_hint_sid" {
                 let outgoing = read
-                    .mcp_outgoing_with_lines(
+                    .mcp_native_outgoing(
                         &owner,
-                        20,
                         Some(pin),
+                        None,
                         &|| now,
                         now + std::time::Duration::from_secs(5),
+                        &mut || Ok(()),
                     )
                     .unwrap()
                     .unwrap();
@@ -7259,7 +7135,7 @@ mod enriched_read_tests {
                 read.finish(()).unwrap();
             } else {
                 let error = read
-                    .mcp_incoming_with_lines(&target, 20, Some(pin))
+                    .mcp_native_incoming(&target, Some(pin), None, None, &mut || Ok(()))
                     .map_err(|error| read.store.report_index_failure(error))
                     .err()
                     .expect("corrupt incoming call must fail");
@@ -7316,7 +7192,7 @@ mod enriched_read_tests {
             .unwrap();
             let read = store.evidence_response().unwrap();
             let ids = read
-                .mcp_find("", 20, Some(pin))
+                .mcp_find_in("", 20, Some(pin), None)
                 .unwrap()
                 .symbols
                 .into_iter()
@@ -7346,16 +7222,17 @@ mod enriched_read_tests {
                 }
                 "language_counts" => read.mcp_language_counts().map(|_| ()),
                 "outgoing_range" => read
-                    .mcp_outgoing_with_lines(
+                    .mcp_native_outgoing(
                         &ids["Owner"],
-                        20,
                         Some(pin),
+                        None,
                         &|| now,
                         now + std::time::Duration::from_secs(5),
+                        &mut || Ok(()),
                     )
                     .map(|_| ()),
                 "incoming_callee" => read
-                    .mcp_incoming_with_lines(&ids["Target"], 20, Some(pin))
+                    .mcp_native_incoming(&ids["Target"], Some(pin), None, None, &mut || Ok(()))
                     .map(|_| ()),
                 "source_digest" => read
                     .mcp_source("owner.js", 1, 1, Some(pin), None)
@@ -7392,11 +7269,18 @@ mod enriched_read_tests {
             );
             match fault {
                 "incoming_callee" => assert_eq!(
-                    read.mcp_incoming_with_lines(&ids["Target"], 20, Some(rebuilt))
-                        .unwrap()
-                        .unwrap()
-                        .calls
-                        .len(),
+                    read.mcp_native_incoming(
+                        &ids["Target"],
+                        Some(rebuilt),
+                        None,
+                        None,
+                        &mut || Ok(())
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .relation
+                    .calls
+                    .len(),
                     1
                 ),
                 "source_digest" => assert_eq!(
@@ -7407,12 +7291,13 @@ mod enriched_read_tests {
                     "function Owner() { Target(); }\n"
                 ),
                 "outgoing_range" => assert_eq!(
-                    read.mcp_outgoing_with_lines(
+                    read.mcp_native_outgoing(
                         &ids["Owner"],
-                        20,
                         Some(rebuilt),
+                        None,
                         &|| now,
-                        now + std::time::Duration::from_secs(5)
+                        now + std::time::Duration::from_secs(5),
+                        &mut || Ok(())
                     )
                     .unwrap()
                     .unwrap()
@@ -7534,7 +7419,7 @@ mod enriched_read_tests {
         .unwrap();
         let read = store.evidence_response().unwrap();
         let owner = read
-            .mcp_find("Owner", 20, Some(pin))
+            .mcp_find_in("Owner", 20, Some(pin), None)
             .unwrap()
             .symbols
             .into_iter()
@@ -7608,12 +7493,13 @@ mod enriched_read_tests {
             let owner = find(name);
             assert_eq!(owner.role, role);
             let outgoing = read
-                .mcp_outgoing_with_lines(
+                .mcp_native_outgoing(
                     &owner.syntax_id,
-                    20,
                     Some(pin),
+                    None,
                     &|| base,
                     base + std::time::Duration::from_secs(5),
+                    &mut || Ok(()),
                 )
                 .unwrap()
                 .unwrap();
@@ -7655,12 +7541,13 @@ mod enriched_read_tests {
         let id = owner.symbol.declaration.syntax_id;
         let base = std::time::Instant::now();
         let result = read
-            .mcp_outgoing_with_lines(
+            .mcp_native_outgoing(
                 &id,
-                20,
                 Some(pin),
+                None,
                 &|| base,
                 base + std::time::Duration::from_secs(5),
+                &mut || Ok(()),
             )
             .unwrap()
             .unwrap();
@@ -7702,35 +7589,6 @@ mod enriched_read_tests {
         read.finish(()).unwrap();
         drop(read);
 
-        // Expiry before the first optional lookup cannot remove a mandatory call.
-        let read = store.evidence_response().unwrap();
-        let ticks = std::cell::Cell::new(0);
-        let clock = || {
-            let tick = ticks.get();
-            ticks.set(tick + 1);
-            if tick == 0 {
-                base
-            } else {
-                base + std::time::Duration::from_secs(60)
-            }
-        };
-        let expired = read
-            .mcp_outgoing_with_lines(
-                &id,
-                20,
-                Some(pin),
-                &clock,
-                base + std::time::Duration::from_secs(5),
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(expired.calls.len(), 1);
-        assert_eq!(expired.calls[0].selected.omitted, None);
-        assert!(expired.calls[0].selected.candidates.is_empty());
-        assert!(expired.calls[0].candidate_documents.is_empty());
-        read.finish(()).unwrap();
-        drop(read);
-
         // Malformed optional declaration evidence is omitted, not a partial
         // required answer or an unverified candidate document.
         let db = store.cache_write().unwrap();
@@ -7748,12 +7606,13 @@ mod enriched_read_tests {
         drop(db);
         let read = store.evidence_response().unwrap();
         let after_fault = read
-            .mcp_outgoing_with_lines(
+            .mcp_native_outgoing(
                 &id,
-                20,
                 Some(pin),
+                None,
                 &|| base,
                 base + std::time::Duration::from_secs(5),
+                &mut || Ok(()),
             )
             .unwrap()
             .unwrap();
@@ -7775,7 +7634,7 @@ mod enriched_read_tests {
         .unwrap();
         let read = store.evidence_response().unwrap();
         let repaired_owner = read
-            .mcp_find("Owner", 20, Some(rebuilt))
+            .mcp_find_in("Owner", 20, Some(rebuilt), None)
             .unwrap()
             .symbols
             .into_iter()
@@ -7784,12 +7643,13 @@ mod enriched_read_tests {
             .declaration
             .syntax_id;
         let repaired = read
-            .mcp_outgoing_with_lines(
+            .mcp_native_outgoing(
                 &repaired_owner,
-                20,
                 Some(rebuilt),
+                None,
                 &|| base,
                 base + std::time::Duration::from_secs(5),
+                &mut || Ok(()),
             )
             .unwrap()
             .unwrap();
@@ -7874,12 +7734,13 @@ mod enriched_read_tests {
         assert_eq!(declaration.source.lines, symbol.source.lines);
         let now = || std::time::Instant::now();
         let outgoing = read
-            .mcp_outgoing_with_lines(
+            .mcp_native_outgoing(
                 &id,
-                20,
                 Some(pin),
+                None,
                 &now,
                 now() + std::time::Duration::from_secs(5),
+                &mut || Ok(()),
             )
             .unwrap()
             .unwrap();
@@ -8097,16 +7958,17 @@ mod enriched_read_tests {
                 .find(|symbol| symbol.symbol.declaration.name.as_deref() == Some(name))
                 .unwrap();
             let outgoing = read
-                .mcp_outgoing(
+                .mcp_native_outgoing(
                     &owner.symbol.declaration.syntax_id,
-                    20,
                     Some(pin),
+                    None,
                     &|| base,
                     base + std::time::Duration::from_secs(5),
+                    &mut || Ok(()),
                 )
                 .unwrap()
                 .unwrap();
-            let call = &outgoing.calls[0];
+            let call = &outgoing.calls[0].selected;
             (
                 call.candidates
                     .iter()
@@ -8181,17 +8043,18 @@ mod enriched_read_tests {
                 .find(|symbol| symbol.symbol.declaration.name.as_deref() == Some("Owner"))
                 .unwrap();
             let outgoing = read
-                .mcp_outgoing(
+                .mcp_native_outgoing(
                     &owner.symbol.declaration.syntax_id,
-                    20,
                     Some(pin),
+                    None,
                     &|| base,
                     base + std::time::Duration::from_secs(5),
+                    &mut || Ok(()),
                 )
                 .unwrap()
                 .unwrap();
             read.finish(()).unwrap();
-            let call = &outgoing.calls[0];
+            let call = &outgoing.calls[0].selected;
             (
                 call.candidates
                     .iter()
@@ -8450,8 +8313,9 @@ mod find_scope_tests {
                 read.mcp_find_scope(&selected, &mut || Ok(())).unwrap()
             });
             let documents = scope.scopes.len() as u64;
-            let (found, find_statements) =
-                statements(&read.db, || read.mcp_find("Alpha", 20, Some(pin)).unwrap());
+            let (found, find_statements) = statements(&read.db, || {
+                read.mcp_find_in("Alpha", 20, Some(pin), None).unwrap()
+            });
             assert_eq!(found.symbols.len(), 1);
             read.finish(()).unwrap();
             (documents, scope_statements, find_statements)
@@ -8532,7 +8396,7 @@ mod find_scope_tests {
             let validated = read.mcp_validated_coverage(&scope.scopes[version]).unwrap();
             assert_eq!(&validated, expected);
         }
-        let found = read.mcp_find("Alpha", 20, Some(pin)).unwrap();
+        let found = read.mcp_find_in("Alpha", 20, Some(pin), None).unwrap();
         assert_eq!(found.scope, counts);
         assert_eq!(found.symbols.len(), 1);
         assert_eq!(found.symbols[0].coverage.document_path, "a.js");
@@ -8552,10 +8416,10 @@ mod find_scope_tests {
         set_coverage(&store, "f0.js");
         let read = store.evidence_response().unwrap();
         let found = read
-            .mcp_find("Alpha", 20, Some(pin))
+            .mcp_find_in("Alpha", 20, Some(pin), None)
             .expect("a defect in a document no hit reaches does not fail the call");
         assert_eq!(found.symbols.len(), 1);
-        let error = read.mcp_find("F0", 20, Some(pin)).err().unwrap();
+        let error = read.mcp_find_in("F0", 20, Some(pin), None).err().unwrap();
         assert!(
             error.downcast_ref::<SelectedIntegrity>().is_some(),
             "{error:#}"
@@ -8564,7 +8428,10 @@ mod find_scope_tests {
         drop(read);
         set_coverage(&store, "a.js");
         let read = store.evidence_response().unwrap();
-        let error = read.mcp_find("Alpha", 20, Some(pin)).err().unwrap();
+        let error = read
+            .mcp_find_in("Alpha", 20, Some(pin), None)
+            .err()
+            .unwrap();
         assert!(error.downcast_ref::<SelectedIntegrity>().is_some());
     }
 }

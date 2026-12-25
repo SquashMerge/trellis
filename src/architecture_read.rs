@@ -1863,7 +1863,7 @@ impl EvidenceResponse {
         } else {
             None
         };
-        let mut references = if rows.is_empty() {
+        let references = if rows.is_empty() {
             native_projection(check)?
         } else {
             crate::references::project_display(&snapshot, &display, rows, check)?

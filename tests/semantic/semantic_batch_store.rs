@@ -15563,13 +15563,12 @@ async fn incoming_callers_say_what_their_fresh_or_stale_binding_names() {
 }
 
 /// #724 review: the excluding scan fetches ranked name matches one at a time and stops when the
-/// deadline check fails. A list of every caller stops at the first one beyond its `limit`.
+/// deadline check fails.
 #[test]
 fn incoming_exclusion_scan_fetches_rows_lazily() {
     use trellis::store::EvidenceResponse;
     let world = rust_targets_world();
     drop(world.publish(&rust_targets_batch(&world, None)).unwrap());
-    let library = declaration_in(&world, "run", "src/lib.rs");
     let other = declaration_in(&world, "run", "tests/other.rs");
     let response = world.store.evidence_response().unwrap();
     // `fail_after` fails the first deadline check made once that many ranked rows were
@@ -15601,13 +15600,6 @@ fn incoming_exclusion_scan_fetches_rows_lazily() {
     assert_eq!((found.calls.len(), found.has_more), (1, false));
     assert_eq!(found.bound_elsewhere_omitted, 2);
     assert_eq!(fetched, 3);
-    // Without exclusion the scan reads `limit + 1`, never draining the remaining matches.
-    let found = response
-        .mcp_incoming_with_lines(&library, 1, None)
-        .unwrap()
-        .unwrap();
-    assert_eq!((found.calls.len(), found.has_more), (1, true));
-    assert_eq!(EvidenceResponse::take_incoming_rows_fetched_for_tests(), 2);
 }
 
 /// Asserts that the batch join of `descriptor` leaves out the rows of the shared key `symbol`
