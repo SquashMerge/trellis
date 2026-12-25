@@ -740,7 +740,7 @@
                   "type": "object"
                 },
                 "toolVersion": {
-                  "const": 86
+                  "const": 87
                 },
                 "watcherDegraded": {
                   "type": "boolean"

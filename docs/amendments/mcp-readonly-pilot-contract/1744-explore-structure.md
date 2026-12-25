@@ -67,6 +67,7 @@ The section adds:
   Its `truncated` is always false. The section is `partial` when its `status` is.
   `partialFiles` names only the selected sources; `trellis_references` with `paths` keeps the
   checkout-wide list.
+  *Amended by [#1863: an index without files is `partial`](1863-explore-empty-paths.md#an-index-without-files).*
 
 ## Paging and failures
 

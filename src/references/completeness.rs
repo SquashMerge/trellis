@@ -161,6 +161,11 @@ pub(crate) fn no_relation_file(relation: &str) -> String {
     format!("No indexed file to search for {relation} matches `paths`.")
 }
 
+/// #1863: the same, for an Explore section that reads the target's own files.
+pub(crate) fn no_target_file(aspect: &str) -> String {
+    format!("`{aspect}` is empty: `paths` leave out every file of the target.")
+}
+
 /// Every limit code, closed.
 pub(crate) const LIMIT_CODES: [&str; 5] = [
     "structuralConventions",
