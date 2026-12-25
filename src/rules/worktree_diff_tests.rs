@@ -410,21 +410,53 @@ fn every_declaration_at_a_place_counts() {
     assert_eq!(answer["counts"], counts(1, 1, 0), "{answer}");
 }
 
-/// The header of an `impl` block is compared as written, but for its layout and comments. A
-/// brace in it is not its body.
+/// A plain header of an `impl` block is compared as written, but for its layout and comments.
 #[test]
 fn a_reformatted_impl_header_is_the_same() {
-    let types = "struct A;\ntrait T<const N: usize> { fn run(); }\n";
     let bad = "{ fn run() { bad1() } }\n";
-    let base = format!("{types}impl T<{{ 1 }}> for A where A: Sized {bad}");
+    let base = format!("impl<X, F: Fn(X) -> [u8; 4]> T<X> for G<F> where X: Sized {bad}");
     let head = format!(
-        "{types}impl T<{{1}}> /* one {{ */\n    for A // {{ A\nwhere\n    A: Sized,\n{bad}"
+        "impl<\n    X,\n    F: Fn(X) -> [u8; 4],\n> T<X> /* one {{ */\n    for G<F> // {{ A\nwhere\n    X: Sized,\n{bad}"
     );
     let answer = across_at("src/lib.rs", &base, &head);
     assert_eq!(answer["counts"], counts(0, 0, 1), "{answer}");
-    let head = format!("{types}impl T<{{ 2 }}> for A where A: Sized {bad}");
+    // As written: a renamed parameter makes another header.
+    let head = base.replace('X', "Y");
     let answer = across_at("src/lib.rs", &base, &head);
     assert_eq!(answer["counts"], counts(1, 1, 0), "{answer}");
+}
+
+/// Where a brace, a bracket, a string or a macro makes the end of a header unsure, the whole
+/// text of the block tells it apart, so nothing new is hidden.
+#[test]
+fn an_impl_block_without_a_plain_header_counts_with_its_text() {
+    let run = |body: &str| format!("{{ fn run() {{ {body} }} }}\n");
+    let other = "{ fn other() {} }\n";
+    for (one, two) in [
+        (
+            "impl T for [u8; (2 > 1) as usize + { 1 }]",
+            "impl T for [u8; (2 > 1) as usize + { 2 }]",
+        ),
+        (
+            "impl T for ([u8; { const S: &str = r#\"a\"}]){\"#; 1 }], A)",
+            "impl T for ([u8; { const S: &str = r#\"a\"}]){\"#; 1 }], B)",
+        ),
+        ("impl T for ty! { A }", "impl T for ty! { B }"),
+        ("impl T<{ 1 }> for A", "impl T<{ 2 }> for A"),
+    ] {
+        let base = format!("{one} {}{two} {other}", run("bad1()"));
+        let head = format!("{one} {other}{two} {}", run("bad2()"));
+        let answer = across_at("src/lib.rs", &base, &head);
+        assert_eq!(answer["counts"], counts(1, 1, 0), "{one}: {answer}");
+        // The same block below another one still pairs, and an edited one doesn't.
+        let base = format!("{one} {}", run("bad1()"));
+        let head = format!("{two} {other}{base}");
+        let answer = across_at("src/lib.rs", &base, &head);
+        assert_eq!(answer["counts"], counts(0, 0, 1), "{one}: {answer}");
+        let head = format!("{one} {}", run("let _x = 1; bad1()"));
+        let answer = across_at("src/lib.rs", &base, &head);
+        assert_eq!(answer["counts"], counts(1, 1, 0), "{one}: {answer}");
+    }
 }
 
 /// What the amendment (#1908) says isn't told apart, and what one edit does.
@@ -442,6 +474,12 @@ fn what_a_place_leaves_out_is_not_told_apart() {
     assert_eq!(answer["counts"], counts(1, 0, 1), "{answer}");
     let answer = across_at("src/lib.rs", &base, &variants("let _x = 1; bad1()", ""));
     assert_eq!(answer["counts"], counts(1, 1, 0), "{answer}");
+
+    // Two `impl` blocks that differ in `#[cfg]` only are one place.
+    let base = "#[cfg(unix)]\nimpl A { fn run() { bad1() } }\n#[cfg(windows)]\nimpl A {}\n";
+    let head = "#[cfg(unix)]\nimpl A {}\n#[cfg(windows)]\nimpl A { fn run() { bad2() } }\n";
+    let answer = across_at("src/lib.rs", base, head);
+    assert_eq!(answer["counts"], counts(0, 0, 1), "{answer}");
 
     // Outside Java, parameters are no part of a place.
     let base = "fn run(_a: u8) { bad1() }\n";
