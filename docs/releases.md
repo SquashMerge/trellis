@@ -34,8 +34,8 @@ Only a pushed `v<Cargo package version>` tag can publish to GitHub Releases on
 Publication waits for all three target rows and every `suite` job. A job that
 failed, was cancelled or was skipped blocks it. Publication then attaches the targets'
 archives, per-archive SHA-256 checksums and build provenance. If a job got no hosted
-runner (GitHub cancels it after 15 minutes) or lost its runner, use "Re-run failed jobs"
-on the same tag run: the jobs that passed keep their results. Manual and
+runner (GitHub has cancelled such jobs after about 15 minutes) or lost its runner, use
+"Re-run failed jobs" on the same tag run: the jobs that passed keep their results. Manual and
 pull-request runs remain CI candidates; they cannot publish. See the
 [owner ruling](https://github.com/SquashMerge/trellis/issues/338#issuecomment-6415629491).
 

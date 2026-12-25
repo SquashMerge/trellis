@@ -651,7 +651,7 @@ test("no pull-request workflow runs the ratchet lane", () => {
 // a job when one it needs failed, was cancelled or was skipped, unless its `if` calls a status function.
 test("a release waits for every job of its workflow", () => {
   const text = readFileSync(join(ROOT, ".github/workflows/release-candidates.yml"), "utf8").replace(/^\s*#.*\n/gm, "");
-  const jobs = new Map(text.split(/^jobs:\n/m)[1].split(/^(?=  [\w-]+:\n)/m).map((job) => [job.match(/^  ([\w-]+):/)[1], job]));
+  const jobs = new Map(text.split(/^jobs:\n/m)[1].split(/^(?=  [\w-]+: *(?:#.*)?\n)/m).map((job) => [job.match(/^  ([\w-]+):/)[1], job]));
   const publish = jobs.get("publish");
   const needs = publish.match(/^    needs: \[(.*)\]$/m)[1].split(", ");
   assert.deepEqual(needs.sort(), [...jobs.keys()].filter((name) => name !== "publish").sort());
@@ -666,6 +666,9 @@ test("a release waits for every job of its workflow", () => {
   assert.equal(runners.length, 3);
   assert.deepEqual(suite.match(/^        os: \[(.*)\]$/m)[1].split(", ").sort(), runners.sort());
   assert.deepEqual(suite.match(/^        part: \[(.*)\]$/m)[1].split(", ").sort(), [...suite.matchAll(/- part: (\w+)\n +lanes:/g)].map((match) => match[1]).sort());
+  // The lanes of a part go to every platform: an `os` in the entry would limit them to one.
+  for (const entry of suite.split(/^ {10}- /m).slice(1).filter((entry) => /^ *lanes:/m.test(entry))) assert.doesNotMatch(entry.split("    runs-on:")[0], /\bos:/);
+  assert.match(suite, /^      - name: Native suite lanes\n        if: matrix\.lanes\n        run: \.\/tools\/verify \$\{\{ matrix\.lanes \}\}$/m);
   assert.match(suite, /^ +- os: macos-15\n +part: metal$/m);
   assert.match(suite, /^        if: matrix\.part == 'metal'\n(?: {8,}.*\n)*? {10}cargo nextest run .*--features test-support,metal$/m);
   const lanes = [...suite.matchAll(/--lane (\w+)/g)].map((match) => match[1]);
