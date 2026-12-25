@@ -2,8 +2,8 @@
 //! #1373: `trellis_rules_diff` through the daemon-socket MCP session, each answer validated
 //! against its catalog schema.
 use crate::mcp_protocol::{
-    architecture_built, git_linked_fixture, modern, next_reply, published_inactive_checkout,
-    socket_session, tool, validate_structured_content,
+    architecture_built, classic_session, git_linked_fixture, modern, next_reply,
+    published_inactive_checkout, tool, validate_structured_content,
 };
 use serde_json::{Value, json};
 use std::{fs, io::Write};
@@ -93,7 +93,7 @@ async fn rules_diff_pages_new_deviations_between_two_revisions() {
     registry.attach_launch(1373, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, thread) = socket_session(&identity, &registry, 1373, None);
+    let (mut client, mut reader, thread) = classic_session(&identity, &registry, 1373, None);
     let mut structured = Vec::new();
     let mut next = 0;
     let mut ask = |arguments: Value, code: Option<&str>| -> Value {
@@ -243,7 +243,7 @@ async fn next_calls_of_a_selected_checkout_explain_at_that_checkout() {
         .await
         .unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    let (mut client, mut reader, thread) = socket_session(&launch, &registry, 1374, None);
+    let (mut client, mut reader, thread) = classic_session(&launch, &registry, 1374, None);
     let (mut structured, mut id) = (Vec::new(), 0);
     let workspace = json!(linked.to_str().unwrap());
     let diff = call(
@@ -329,7 +329,7 @@ async fn rules_diff_checks_a_proposed_patch_before_it_is_written() {
     registry.attach_launch(1376, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, thread) = socket_session(&identity, &registry, 1376, None);
+    let (mut client, mut reader, thread) = classic_session(&identity, &registry, 1376, None);
     let (mut structured, mut id) = (Vec::new(), 0);
     let patch = "diff --git a/src/low_a.rs b/src/low_a.rs\n--- a/src/low_a.rs\n+++ b/src/low_a.rs\n@@ -1 +1 @@\n-pub fn run() {}\n+pub fn run() { crate::high::target(); }\n";
     let answer = call(
@@ -497,7 +497,7 @@ async fn an_older_pin_keeps_the_nested_apps_it_had() {
     registry.attach_launch(15694, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, thread) = socket_session(&identity, &registry, 15694, None);
+    let (mut client, mut reader, thread) = classic_session(&identity, &registry, 15694, None);
     let mut structured = Vec::new();
     let mut next = 0;
     let mut ask = |name: &str, arguments: Value| -> Value {

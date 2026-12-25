@@ -7112,7 +7112,7 @@ fn served_session(
 }
 
 /// A [`socket_session`] on the older tools, until #1903 removes them.
-fn classic_session(
+pub(crate) fn classic_session(
     identity: &trellis::store::topology::WorkspaceIdentity,
     registry: &std::sync::Arc<tokio::sync::Mutex<trellis::daemon::registry::CheckoutRegistry>>,
     session: u64,
@@ -7126,7 +7126,7 @@ fn classic_session(
 }
 
 /// A [`hooked_session`] on the older tools, until #1903 removes them.
-fn classic_hooked_session(
+pub(crate) fn classic_hooked_session(
     identity: &trellis::store::topology::WorkspaceIdentity,
     registry: &std::sync::Arc<tokio::sync::Mutex<trellis::daemon::registry::CheckoutRegistry>>,
     session: u64,
@@ -9007,15 +9007,22 @@ fn one_socket_call(
     arguments: Value,
 ) -> Value {
     use std::os::unix::net::UnixStream;
+    use trellis::mcp::catalog::ToolSet;
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     let (mut client, server) = UnixStream::pair().unwrap();
     client
         .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
         .unwrap();
     let daemon_handle = tokio::runtime::Handle::current();
+    let tool_set = if ToolSet::Default.allows(tool_name) {
+        ToolSet::Default
+    } else {
+        ToolSet::Classic
+    };
     let session = std::thread::spawn(move || {
         trellis::mcp::run_socket(
             trellis::mcp::OpenedWorkspace::new(identity)
+                .with_tool_set(tool_set)
                 .with_call_deadline_for_tests(deadline)
                 .with_call_workers_for_tests(Default::default()),
             server,
@@ -19733,7 +19740,14 @@ impl GraphMcp {
 
     /// The same checkout, served with the default tools.
     async fn start_default(session: u64, specs: &[graph_fixtures::Spec]) -> Self {
-        Self::start_with(session, specs, Default::default(), false).await
+        let mcp = Self::start_with(session, specs, Default::default(), false).await;
+        // Startup is held, so nothing else asks for the head's core.
+        let scheduler = mcp.runtime.browser_scheduler().unwrap();
+        scheduler.architecture_hint();
+        tokio::task::spawn_blocking(move || scheduler.await_architecture_idle_for_tests())
+            .await
+            .unwrap();
+        mcp
     }
 
     async fn start_with(

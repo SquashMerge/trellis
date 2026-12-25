@@ -80,12 +80,17 @@ async fn diff(checkout: &Checkout, base: IndexPin) -> Value {
 
 /// Makes the call of a diff row's hint: the one instance it explains, at the hint's basis.
 fn explained(session: &mut Session, change: &Value, basis: IndexPin) -> Value {
-    let hint = &change["nextCall"];
-    assert_eq!(hint["tool"], "trellis_explore", "{change}");
-    assert_eq!(hint["arguments"]["expectedBasis"], json!(basis), "{change}");
-    let mut arguments = hint["arguments"].clone();
-    arguments["detail"] = json!("full");
-    let answer = session.explore(arguments);
+    // The raw answer names the call as the older explain tool took it, until #1903 removes it.
+    let hint = &change["nextCall"]["arguments"];
+    assert_eq!(hint["expectedBasis"], json!(basis), "{change}");
+    let mut instance = json!({"target":hint["target"]});
+    if let Some(destination) = hint.get("destination") {
+        instance["destination"] = destination.clone();
+    }
+    let answer = session.explore(
+        json!({"schemaVersion":1,"target":hint["rule"],"kind":"rule",
+        "instance":instance,"expectedBasis":basis,"detail":"full"}),
+    );
     success(&answer);
     assert_eq!(answer["basis"], json!(basis));
     let mut instances = rows(section(&answer, "rules"), "rule_instance");

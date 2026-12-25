@@ -1,7 +1,7 @@
 #![cfg(feature = "test-support")]
 //! The call graph of a caller tree under the `app` and test filters (#851).
 use crate::mcp_protocol::{
-    architecture_built, modern, next_reply, published_inactive_checkout, socket_session, tool,
+    architecture_built, classic_session, modern, next_reply, published_inactive_checkout, tool,
     validate_structured_content,
 };
 use serde_json::{Value, json};
@@ -80,7 +80,7 @@ impl Checkout {
 
     fn session(&self) -> Session {
         let (client, reader, thread) =
-            socket_session(&self.identity, &self.registry, self.session, None);
+            classic_session(&self.identity, &self.registry, self.session, None);
         Session {
             client,
             reader,

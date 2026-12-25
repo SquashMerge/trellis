@@ -5,7 +5,7 @@
 //! manifest evidence, and `trellis_rules_diff` reports a declaration added since the base as new.
 //! Every answer is validated against its catalog schema.
 use crate::mcp_protocol::{
-    architecture_built, modern, next_reply, published_inactive_checkout, socket_session, tool,
+    architecture_built, classic_session, modern, next_reply, published_inactive_checkout, tool,
     validate_structured_content,
 };
 use crate::rules_diff::republish;
@@ -47,7 +47,7 @@ async fn declarations_check_explain_and_diff_with_their_package_destination() {
     registry.attach_launch(1269, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 1269, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 1269, None);
     let mut structured = Vec::new();
     let mut next = 0;
     let mut ask = |name: &str, arguments: Value| -> Value {

@@ -5,7 +5,7 @@
 //! One test per tool, each on a published
 //! checkout through the daemon-socket MCP session.
 use crate::mcp_protocol::{
-    architecture_built, modern, next_reply, published_inactive_checkout, socket_session,
+    architecture_built, classic_session, modern, next_reply, published_inactive_checkout,
     validate_structured_content,
 };
 use serde_json::{Value, json};
@@ -80,7 +80,7 @@ async fn answers_fit_both_schemas(name: &str, session_id: u64) {
     registry.attach_launch(session_id, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     architecture_built(&registry, &identity).await;
-    let (client, reader, thread) = socket_session(&identity, &registry, session_id, None);
+    let (client, reader, thread) = classic_session(&identity, &registry, session_id, None);
     let mut session = Session {
         client,
         reader,

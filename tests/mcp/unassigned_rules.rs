@@ -4,7 +4,7 @@
 //! destination, and `trellis_rules_diff` reports a new one. Every answer is validated against
 //! its catalog schema.
 use crate::mcp_protocol::{
-    architecture_built, modern, next_reply, published_inactive_checkout, socket_session, tool,
+    architecture_built, classic_session, modern, next_reply, published_inactive_checkout, tool,
     validate_structured_content,
 };
 use serde_json::{Value, json};
@@ -65,7 +65,7 @@ async fn unassigned_files_page_filter_explain_and_diff_as_deviations() {
     registry.attach_launch(1267, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 1267, None);
+    let (mut client, mut reader, session) = classic_session(&identity, &registry, 1267, None);
     let mut structured = Vec::new();
     let mut next = 0;
     let mut ask = |name: &str, arguments: Value| -> Value {

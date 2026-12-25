@@ -2,7 +2,7 @@
 //! #1376: `trellis_rules_for` through the daemon-socket MCP session, each answer validated
 //! against its catalog schema.
 use crate::mcp_protocol::{
-    modern, next_reply, published_inactive_checkout, socket_session, tool,
+    classic_session, modern, next_reply, published_inactive_checkout, tool,
     validate_structured_content,
 };
 use serde_json::{Value, json};
@@ -38,7 +38,7 @@ async fn rules_for_answers_existing_and_new_paths_and_typed_failures() {
     // Activated up front, so the first call does not spend its deadline activating.
     let _runtime = registry.activate(&identity.root_key).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    let (mut client, mut reader, thread) = socket_session(&identity, &registry, 1376, None);
+    let (mut client, mut reader, thread) = classic_session(&identity, &registry, 1376, None);
     let mut structured = Vec::new();
     let mut next = 0;
     let mut ask = |arguments: Value, code: Option<&str>| -> Value {
