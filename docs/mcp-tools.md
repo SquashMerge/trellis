@@ -70,6 +70,7 @@ Inspect one literal entity across independently paged sections. Replaces per-ent
   - callable `symbol` (function/method): `["declaration", "callers", "callees"]`; other symbols: `["declaration"]`
   - `file` (indexed) / `directory`: `["declaration", "references", "rules"]`; prospective `file`: `["rules"]`
   - `layer` / `app`: `["rules"]`
+  - Without a rules file, `rules` is left out and the other sections answer.
   - `endpoint`: `["endpoints"]`
   - `rule`: `["rules"]`
 - **`paths`** (optional): anchored source path globs scoping relation sources (`M ∩ S`). Destinations are never filtered; `workspace` `declaration` ignores `paths`.
@@ -210,7 +211,7 @@ Every error says whether it is `retryable`; follow that field first.
 | `not_found` | Target literal matched zero indexed entities (or unknown rule/endpoint instance). | Inspect `candidates` in the error (at most five suggestions `{kind, target, label?}`, never a match) or run `trellis_search`. |
 | `revision_conflict` | Index moved past `expectedBasis`, or `.trellis/rules.toml` changed for an endpoint `instance`. | Restart the multi-page read from offset `0` using `currentBasis` (or omit `expectedBasis`). |
 | `building` | Architecture core is still building (`retryable: true`, includes `progress` and `retryAfterMs`). | Wait `retryAfterMs` and retry, or request only aspects that do not need the architecture core. (With an explicit `kind`, and `structure` requested beside other aspects, the message names those that are ready.) |
-| `rules_not_found` / `invalid_rules` | `.trellis/rules.toml` is missing or failed validation (`diagnostic` gives location). | Missing: ask the user to run the `trellis_propose_rules` prompt. Invalid: fix the reported TOML error. |
+| `rules_not_found` / `invalid_rules` | `.trellis/rules.toml` is missing or failed validation (`diagnostic` gives location). A missing file fails only `kind: "rule"` targets; other answers list `rules` in `data.omitted` with the reason `rules_not_found` and have their other sections (#1940). | Missing: ask the user to run the `trellis_propose_rules` prompt. Invalid: fix the reported TOML error. |
 | `range_too_large` | `offset` is past the section's `total`, or a required row exceeds the frame cap. | Check `page.total` or reduce `limit`. |
 | `bounded_work` / `response_too_large` | The question needs more work, or a larger answer, than is allowed. Not retryable as asked. | Narrow with `paths` or request a single aspect. |
 | `deadline_exceeded` | The 5 s call deadline passed (`retryable: true`). | Retry; if it repeats, narrow as above. |
