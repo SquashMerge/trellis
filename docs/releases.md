@@ -81,10 +81,10 @@ device; hosted macOS labels do not guarantee one, and CPU fallback is not Metal
 parity evidence.
 
 Unsigned browser downloads may be quarantined. After checking the published
-SHA-256 checksum, remove quarantine with:
+SHA-256 checksum, remove quarantine from the three programs, before installing them:
 
 ```sh
-xattr -d com.apple.quarantine trellis
+xattr -d com.apple.quarantine trellis trellis-*-driver
 ```
 
 `curl`, `gh release download` and source builds are not normally quarantined.
