@@ -171,6 +171,8 @@ class Campaign(unittest.TestCase):
             self.assertGreaterEqual(daemon.rusage["maxRssBytes"], 96 * 2**20)
             if sys.platform == "darwin":
                 self.assertGreaterEqual(daemon.rusage["peakFootprintBytes"], 96 * 2**20)
+                # Not another counter of the same struct, which could be far larger.
+                self.assertLess(daemon.rusage["peakFootprintBytes"], 300 * 2**20)
             else:
                 self.assertIsNone(daemon.rusage["peakFootprintBytes"])
 

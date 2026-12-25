@@ -68,13 +68,20 @@ no warmup, replacement or extra sample. Every original attempt is retained.
   1024 on Linux) is recorded as information. Both are the daemon's lifetime high-water
   including setup and post-run validation, a conservative upper bound. CLI RSS
   is recorded separately.
+
+  *Amended by [#1906: peak footprint for memory, and the rollback journal in the publication peak](../amendments/performance-gate-method/1906-footprint-and-journal.md).*
+
 - SQLite peak: a sampler stats `index.db`, `-journal`, `-wal`, `-shm` and stage directories
   every 50 ms from before the index command to after the import, plus a final stat.
   The peak total is the database, WAL and SHM bytes (`publicationPeakIncludes`) plus the
   rollback journal; stage directory bytes are recorded separately as
-  `stagingPeakBytes`. The owner ratified this method on 2026-10-28
+  `stagingPeakBytes`. On 2026-10-28 the owner ratified this method for `index.db`, `-wal`,
+  `-shm` and the stage directories
   (https://github.com/SquashMerge/trellis/pull/405#issuecomment-6484495019), so
-  `sqlitePeakMethodReviewed` is true.
+  `sqlitePeakMethodReviewed` is true. #1906 adds the journal.
+
+  *Amended by [#1906: peak footprint for memory, and the rollback journal in the publication peak](../amendments/performance-gate-method/1906-footprint-and-journal.md).*
+
 - Steady storage is read after a clean daemon stop. The owner ratified the combined
   canonical-evidence denominator on the same date (`denominatorRatified: true`): the
   raw SCIP artifact bytes plus the native evidence serialization. The runner cannot
@@ -83,8 +90,6 @@ no warmup, replacement or extra sample. Every original attempt is retained.
   `denominator.status` stays `notMeasured`, `ratios.steady` is null and the steady
   ratio criterion is `notMeasured` until the owner defines that serialization. The
   absolute steady limit is evaluated.
-
-*Amended by [#1906: peak footprint for memory, and the rollback journal in the publication peak](../amendments/performance-gate-method/1906-footprint-and-journal.md).*
 
 ## Qualification
 
@@ -99,6 +104,8 @@ reference host with every repetition, denominator and peak value present
 are prefixed `preflight` or `fault`; only `preflight` reasons are read as
 unqualified input by the qualifier, and a repetition with status `fault` also
 makes the report unqualified.
+
+*Amended by [#1906: peak footprint for memory, and the rollback journal in the publication peak](../amendments/performance-gate-method/1906-footprint-and-journal.md).*
 
 The reference host is detected, never assumed: the profile id comes from
 `benchmark-policy-v1.json` `referenceHost.profileId`, the profile file is
@@ -123,8 +130,8 @@ keys, trailing newline) and a deterministic `report.md`. Top level: `status`,
   `finishedAt`, `probe`, `batch`, `interval{wallSeconds, commands[]}` with CLI
   stdout and stderr inline, `daemonLog`, `pins`, `requests`, `nativeFacts`,
   `coverage`, `rss`, `storage`, `cleanup[]`, and `fault` when faulted.
-- In smoke every time, RSS, timestamp and `host.inventory` is null and
-  `host.reference` is false, so smoke reports are byte-identical.
+- In smoke every time, RSS, timestamp and `host.inventory` is null, `host.reference` is
+  false and `trellisEnvironment` is `[]`, so smoke reports are byte-identical.
 
 *Amended by [#1906: peak footprint for memory, and the rollback journal in the publication peak](../amendments/performance-gate-method/1906-footprint-and-journal.md).*
 
