@@ -11612,7 +11612,8 @@ fn assert_gapped_route(excluded: &[(&str, &str)], edits: &[(&str, Option<&str>)]
 }
 
 const UNGAPPED: &str = "pub fn plain() {}\n";
-const GAPPED: &str = "pub fn gapped() { println!(\"gap\"); }\n";
+/// A derive is an unmeasured attribute, so its document has a `reference` gap.
+const GAPPED: &str = "#[derive(Debug)]\npub struct Gapped;\n";
 
 /// Any changed, added or deleted document of the producer's languages, or a changed config,
 /// is bound for FULL while the gapped `src/lib.rs` is unchanged.
@@ -11630,6 +11631,18 @@ fn edits_beside_an_unchanged_gapped_document_go_to_full_early() {
     ] {
         assert_gapped_route(&beside, &edits, false);
     }
+}
+
+/// The passes page through the documents, 64 a step: the gapped `src/lib.rs`, the changed
+/// document and the added one all sort after the first page.
+#[test]
+fn a_change_past_the_first_page_goes_to_full_early() {
+    let paths: Vec<String> = (0..70).map(|n| format!("src/a{n:02}.rs")).collect();
+    let mut beside: Vec<_> = paths.iter().map(|path| (path.as_str(), UNGAPPED)).collect();
+    beside.push(("src/z.rs", UNGAPPED));
+    let edited = "pub fn plain() { let _ = 1; }\n";
+    assert_gapped_route(&beside, &[("src/z.rs", Some(edited))], false);
+    assert_gapped_route(&beside, &[("src/zz.rs", Some(UNGAPPED))], false);
 }
 
 /// Only a certain fallback goes to FULL early. The one admitted gapped document's own edit

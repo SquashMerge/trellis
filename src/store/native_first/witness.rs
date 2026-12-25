@@ -2462,6 +2462,183 @@ mod tests {
         (db, pin, key)
     }
 
+    /// #1907: 70 documents of each producer language, more than one page, with the gapped
+    /// `src/lib.rs` and the changed or added document after the first page. `None` is a witness
+    /// that stays eligible; the steps are the `Progress` ones before the decision.
+    #[test]
+    fn the_certain_fallback_is_decided_a_page_a_step() {
+        let hash = "a".repeat(64);
+        let pin = |revision| IndexPin {
+            index_generation: uuid::Uuid::from_u128(1),
+            index_revision: revision,
+        };
+        let (captured, head) = (pin(1), pin(2));
+        let selection = PendingSemanticSelection {
+            producer_id: "p".into(),
+            batch_id: 1,
+            captured_pin: captured,
+            basis_pin: captured,
+            base: None,
+        };
+        let target = PendingSemanticTarget {
+            pin: head,
+            native_revision_id: "n".into(),
+            root_id: "root".into(),
+            selections: vec![selection.clone()],
+        };
+        let descriptor: Descriptor = serde_json::from_value(serde_json::json!({
+            "formatVersion": 1, "trustOrigin": "t", "profileId": "p", "decoderVersion": "1",
+            "producer": {"name": "p", "version": "1", "identityKind": "executable",
+                "executableHash": hash, "positionEncoding": 1,
+                "languages": ["javascript", "rust"]},
+            "sourceSet": {"id": "sources", "rootId": "root",
+                "languages": ["javascript", "rust"], "dependencies": []},
+            "sourceRevision": "c", "sourceManifestHash": hash,
+            "components": {"toolchainHash": hash, "configHash": hash, "dependencyHash": hash},
+            "metadata": {"protocolVersion": 0, "projectRoot": "file:///", "textDocumentEncoding": 1},
+            "completion": "complete",
+            "totals": {"sourceDocuments": 0, "coveredDocuments": 0, "excludedDocuments": 0,
+                "inheritedDocuments": 0, "pageBytes": 0, "artifactBytes": 0},
+            "pages": [], "artifacts": [], "generation": null, "delta": null
+        }))
+        .unwrap();
+        let fixture = |edit: &str| {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch("CREATE TABLE index_metadata(singleton,index_generation,index_revision);
+                CREATE TABLE native_revisions(id,native_revision_id);
+                CREATE TABLE semantic_pending_target(singleton,revision_id,native_revision_id,root_id);
+                CREATE TABLE semantic_pending_selections(revision_id,producer_id,batch_id,captured_pin,basis_pin,base_batch_id,base_captured_pin);
+                CREATE TABLE semantic_revision_raw_selections(revision_id,producer_id,batch_id,captured_pin,base_batch_id,base_captured_pin);
+                CREATE TABLE semantic_projection_origins(revision_id,producer_id,basis_pin);
+                CREATE TABLE semantic_raw_documents(capture_id,language,path);
+                CREATE TABLE native_version_capability_gaps(vid,kind);
+                CREATE TABLE revision_documents(revision_id,language,path,vid,PRIMARY KEY(revision_id,language,path));").unwrap();
+            let (c, n) = (semantic_pin_key(captured), semantic_pin_key(head));
+            db.execute(
+                "INSERT INTO index_metadata VALUES(1,?1,2)",
+                [head.index_generation.to_string()],
+            )
+            .unwrap();
+            for sql in [
+                "INSERT INTO native_revisions SELECT ?2,'n' WHERE ?1 IS NOT NULL",
+                "INSERT INTO semantic_pending_target SELECT 1,?2,'n','root' WHERE ?1 IS NOT NULL",
+                "INSERT INTO semantic_pending_selections VALUES(?2,'p',1,?1,?1,NULL,NULL)",
+                "INSERT INTO semantic_revision_raw_selections VALUES(?2,'p',1,?1,NULL,NULL)",
+                "INSERT INTO semantic_projection_origins VALUES(?2,'p',?1)",
+            ] {
+                db.execute(sql, [&c, &n]).unwrap();
+            }
+            let mut documents = Vec::new();
+            for language in ["javascript", "rust"] {
+                documents.extend((0..70).map(|i| (language, format!("src/a{i:02}"))));
+            }
+            documents.push(("rust", "src/lib.rs".into()));
+            documents.push(("rust", "src/z.rs".into()));
+            for (vid, (language, path)) in documents.iter().enumerate() {
+                for revision in [&c, &n] {
+                    db.execute(
+                        "INSERT INTO revision_documents VALUES(?1,?2,?3,?4)",
+                        params![revision, language, path, vid as i64],
+                    )
+                    .unwrap();
+                }
+            }
+            db.execute_batch(
+                "INSERT INTO semantic_raw_documents VALUES(5,'rust','src/lib.rs');
+                INSERT INTO native_version_capability_gaps
+                    SELECT vid,'reference' FROM revision_documents WHERE path='src/lib.rs' LIMIT 1;",
+            )
+            .unwrap();
+            db.execute_batch(&edit.replace("HEAD", &format!("'{n}'")))
+                .unwrap();
+            db
+        };
+        let cursor = || OriginalAdmissionCursor {
+            authority: Some(SourceAuthority {
+                batch_id: 1,
+                join_inputs: String::new(),
+                capture_id: 5,
+                artifact_hash: hash.clone(),
+                captured_pin: captured,
+                original_pin: captured,
+                producer: sem::Producer {
+                    id: "p".into(),
+                    version: "1".into(),
+                    executable_hash: hash.clone(),
+                    kind: sem::SemanticKind::Semantic,
+                    languages: vec![sem::Language::Javascript, sem::Language::Rust],
+                    position_encoding: sem::PositionEncoding::Utf8,
+                },
+                source_set_id: "sources".into(),
+                captured_revision_id: "c".into(),
+                source_manifest_hash: hash.clone(),
+                toolchain_hash: hash.clone(),
+                config_hash: hash.clone(),
+                dependency_hash: hash.clone(),
+                descriptor: descriptor.clone(),
+                target: target.clone(),
+                cache: false,
+            }),
+            phase: 4,
+            ..Default::default()
+        };
+        let cancel = CancelFlag::default();
+        let step = |db: &Connection, cursor: &mut OriginalAdmissionCursor| {
+            source_authority(
+                db,
+                &target,
+                &selection,
+                cursor,
+                "",
+                &BatchLimits::PRODUCTION,
+                &cancel,
+            )
+        };
+        let full = Some(PRODUCER_REFERENCE_INPUTS_CHANGED);
+        for (name, edit, steps, decision) in [
+            // A language of 70 takes 3 steps: 64, 6 and the empty page that ends it.
+            ("nothing changed", "", 5 + 7 + 6, None),
+            (
+                "changed: second pass, second page",
+                "UPDATE revision_documents SET vid=-1 WHERE revision_id=HEAD AND path='src/z.rs'",
+                5 + 3 + 1,
+                full,
+            ),
+            (
+                "added: third pass, second page",
+                "INSERT INTO revision_documents VALUES(HEAD,'rust','src/zz.rs',-1)",
+                5 + 7 + 3 + 1,
+                full,
+            ),
+            (
+                "the gapped document is excluded",
+                "DELETE FROM semantic_raw_documents;
+                UPDATE revision_documents SET vid=-1 WHERE revision_id=HEAD AND path='src/z.rs'",
+                6,
+                None,
+            ),
+        ] {
+            let db = fixture(edit);
+            let mut cursor = cursor();
+            let mut progress = 0;
+            let decided = loop {
+                // A cancel between two pages of one pass stops there.
+                if progress == 1 {
+                    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                    assert!(step(&db, &mut cursor).is_err(), "{name}");
+                    cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                match step(&db, &mut cursor).unwrap() {
+                    AuthorityStep::Progress => progress += 1,
+                    AuthorityStep::Eligible(_) => break None,
+                    AuthorityStep::Full(reason) => break Some(reason),
+                    AuthorityStep::Ineligible => panic!("{name}: ineligible"),
+                }
+            };
+            assert_eq!((progress, decided), (steps, decision), "{name}");
+        }
+    }
+
     #[test]
     fn nonderived_original_provenance_requires_full_without_hiding_mixed_links() {
         let db = Connection::open_in_memory().unwrap();
