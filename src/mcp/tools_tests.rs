@@ -884,6 +884,7 @@ fn texts_name_no_unknown_tool() {
 /// #1744: a rejected argument of a listed tool never points to a tool that was removed.
 #[test]
 fn messages_of_the_listed_tools_name_only_listed_tools() {
+    use super::super::catalog;
     let listed = catalog::advertised(catalog::OutputSchemas::Envelope);
     for entry in &listed {
         let name = entry["name"].as_str().unwrap();
