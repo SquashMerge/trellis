@@ -1,17 +1,22 @@
 //! Human lookup keys are separate from native syntax identity and name normalization.
 use crate::{
+    closures::is_unnamed_function,
     files_view::{FILE_INPUT_LIMIT, SYNTAX_HANG_BACKSTOP},
     native_evidence::{Declaration, Key},
     syntax_bounds::{DEPTH, PARSE_TICKS, VISITS, parse_work},
 };
 use anyhow::Result;
-use std::{cell::RefCell, collections::BTreeMap, time::Instant};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    time::Instant,
+};
 use tree_sitter::Node;
 
 /// Every named, recoverable declaration, keyed by its unchanged native SID. Values need not
 /// be unique: overloads, repeated declarations and separate impls intentionally collide.
 /// Anonymous containers other than Rust impls have no stable written name, so their contents
-/// have no lookup key. An incomplete Rust parse refuses the document, never a partial map.
+/// have no lookup key. An unnamed `function` expression is left out of the key (#1886). An incomplete Rust parse refuses the document, never a partial map.
 ///
 /// This is the MCP read's derivation. Like [`keys_checked`], the Rust impl reparse is bounded
 /// by the source size, the parse-work bound and the syntax bounds alone, so the same document
@@ -186,15 +191,21 @@ fn derive(
     mut limit: Limit<'_>,
 ) -> Result<BTreeMap<String, String>, Refused> {
     if limit.charge.is_some() {
-        // Prepay the declaration scans and ancestor walks. Each anonymous impl ancestor
-        // can also require serializing its whole path prefix.
+        // Prepay the declaration scans and ancestor walks. Each anonymous impl ancestor,
+        // and each closure when some are unnamed functions, can also require serializing
+        // its whole path prefix.
+        let unnamed = declarations.iter().any(is_unnamed_function);
         for d in declarations {
             limit.step()?;
             let depth = d.ancestors.len();
             limit.charge(1 + depth)?;
-            if file.language == "rust" {
+            if file.language == "rust" || unnamed {
                 for (i, ancestor) in d.ancestors.iter().enumerate() {
-                    if ancestor.kind == "implementation" && ancestor.name.is_none() {
+                    if matches!(
+                        ancestor.kind.as_str(),
+                        "implementation" | "anonymousFunction"
+                    ) && ancestor.name.is_none()
+                    {
                         limit.charge(i + 1)?;
                     }
                 }
@@ -242,8 +253,17 @@ fn assemble(
     declarations: &[Declaration],
     targets: &BTreeMap<Vec<u8>, Option<String>>,
 ) -> BTreeMap<String, String> {
+    let unnamed: BTreeSet<_> = declarations
+        .iter()
+        .filter(|d| is_unnamed_function(d))
+        .map(|d| {
+            let mut path = d.ancestors.clone();
+            path.push(d.key.clone());
+            path_key(&path)
+        })
+        .collect();
     let mut result = BTreeMap::new();
-    for d in declarations.iter().filter(|d| recoverable(file, d)) {
+    for d in declarations.iter().filter(|d| d.name.is_some()) {
         let mut parts = vec![file.path.to_owned()];
         let mut complete = true;
         for (i, ancestor) in d.ancestors.iter().enumerate() {
@@ -252,15 +272,22 @@ fn assemble(
             }
             if let Some(name) = &ancestor.name {
                 parts.push(name.clone());
-            } else if let Some(Some(name)) = targets.get(&path_key(&d.ancestors[..=i])) {
+            } else if ancestor.kind == "implementation"
+                && let Some(Some(name)) = targets.get(&path_key(&d.ancestors[..=i]))
+            {
                 parts.push(name.clone());
+            } else if ancestor.kind == "anonymousFunction"
+                && !unnamed.is_empty()
+                && unnamed.contains(&path_key(&d.ancestors[..=i]))
+            {
+                continue;
             } else {
                 complete = false;
                 break;
             }
         }
         if complete {
-            parts.push(d.name.clone().expect("recoverable named declaration"));
+            parts.push(d.name.clone().expect("named declaration"));
             result.insert(d.syntax_id.clone(), parts.join("::"));
         }
     }
@@ -543,6 +570,55 @@ mod tests {
                 .unwrap()
                 .clone();
             (file, artifact)
+        }
+    }
+
+    /// #1886: an unnamed `function` is left out, so every name in it has the key it had before
+    /// that `function` was a declaration. A name in an arrow function still has none (#1894).
+    #[test]
+    fn names_in_an_unnamed_function_keep_their_keys() {
+        let text = "(function (root) {
+  const url = 1;
+  function init() { const own = url; }
+  class Panel { open() {} }
+})();
+describe('a', async function () {
+  function helper() {}
+  (function* () { function deep() {} })();
+  each(() => { function hidden() {} });
+});
+const load = function () { function inner() {} };
+export default function () { function last() {} }
+";
+        for path in ["a.js", "a.ts", "a.tsx"] {
+            let (file, native) = Fixture::new().measure(path, text);
+            let found = keys(&file, &native.declarations).unwrap();
+            let named: BTreeMap<_, _> = native
+                .declarations
+                .iter()
+                .filter(|d| d.kind != "parameter")
+                .filter_map(|d| Some((d.name.clone()?, found.get(&d.syntax_id))))
+                .collect();
+            let key = |name: &str| named[name].map(String::as_str);
+            for (name, expected) in [
+                ("url", "url"),
+                ("init", "init"),
+                ("own", "init::own"),
+                ("Panel", "Panel"),
+                ("open", "Panel::open"),
+                ("helper", "helper"),
+                ("deep", "deep"),
+                ("load", "load"),
+                ("inner", "load::inner"),
+                ("last", "last"),
+            ] {
+                assert_eq!(key(name), Some(format!("{path}::{expected}").as_str()));
+            }
+            assert_eq!(key("hidden"), None, "{path}");
+            let same = checked(&file, &native.declarations, &mut || Ok(())).unwrap();
+            assert_eq!(same, Some(found.clone()));
+            let by_name = keys_by_name(path, &file.language, &native.declarations);
+            assert_eq!(by_name, found);
         }
     }
 

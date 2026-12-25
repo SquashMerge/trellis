@@ -13,7 +13,7 @@ The definition of the nearest named function is
 ## Which calls count
 
 - The measured calls of a function, method or constructor are its own and those of every closure whose nearest named function it is, closures in closures included.
-- A JavaScript, TypeScript or Python closure that is the whole value of a file- or class-level name (`const load = () => …`) belongs to that name, as #1855 defines it, with its known limit.
+- A JavaScript, TypeScript or Python closure that is the whole value of a file- or class-level name (`const load = () => …`) belongs to that name, as #1855 defines it, with its known limits.
 - A named function written in a function or in a closure keeps its own calls and those of its closures; they are not the outer function's.
 - So one forbidden call in a closure deviates, and one call there without a fresh binding keeps the constraint `unknown` with `call_binding_incomplete`.
 - The evidence keeps its shape. A closure's `call` row, and the `semanticBinding` row of a projected binding, have the closure's ID in `syntaxId`, so it differs from the instance's target; `range` is the call's own.

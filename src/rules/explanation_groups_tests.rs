@@ -380,3 +380,48 @@ fn declaration_groups_include_unresolved_sites_of_each_role() {
         assert_eq!(summary["groups"][0]["kindCounts"]["call"], total);
     }
 }
+
+/// #1886: a site in an unnamed `function` belongs to what is around that `function`, or to a
+/// name in it, as before the `function` was a declaration.
+#[test]
+fn a_site_in_an_unnamed_function_keeps_its_owner_and_group() {
+    for (source, owner, key) in [
+        (
+            "function run() { each(function () { query(); }); }\n",
+            "run",
+            "a.js::run",
+        ),
+        (
+            "(function () { const view = [query()]; })();\n",
+            "view",
+            "a.js::view",
+        ),
+        (
+            "(function () { each(function () { const view = [query()]; }); })();\n",
+            "view",
+            "a.js::view",
+        ),
+    ] {
+        let shot = snapshot(&[("a.js", source)]);
+        let doc = &shot.documents[0];
+        let start = source.find("query").unwrap();
+        let range = Range {
+            start,
+            end: start + 7,
+        };
+        let around = doc
+            .declarations
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.range.start <= range.start && range.end <= d.range.end)
+            .map(|(index, _)| index)
+            .collect();
+        let site = crate::references::owner(doc, around).unwrap();
+        assert_eq!(doc.declarations[site].name.as_deref(), Some(owner));
+        let counts = tally(doc, &[(Some(range), RelationKind::Call)]);
+        let payload = show(doc, counts, 1, 5_000).unwrap();
+        let group = &payload["instances"][0]["declarationGroups"]["groups"][0];
+        assert_eq!(group["declaration"]["name"], owner, "{source}");
+        assert_eq!(group["declaration"]["stableLookupKey"], key, "{source}");
+    }
+}

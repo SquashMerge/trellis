@@ -14,7 +14,7 @@
   ],
   "producers": [
     {
-      "executableHash": "5a8d954bc7b36b89df5387d98a870fbaa7d9db6d5ae13ff45ae48da1caabf836",
+      "executableHash": "4ce5a7cf43cb3762b92cf74a0b62e5eeb4f31c9a3c0b5504fe0619264c1816f3",
       "id": "trellis.native.syntax",
       "kind": "native",
       "languages": [
@@ -25,7 +25,7 @@
         "typescript"
       ],
       "positionEncoding": "utf8",
-      "version": "native-v21"
+      "version": "native-v22"
     }
   ],
   "revisions": [
@@ -107,7 +107,7 @@
     "revisionId": "r1",
     "producers": [
       {
-        "executableHash": "5a8d954bc7b36b89df5387d98a870fbaa7d9db6d5ae13ff45ae48da1caabf836",
+        "executableHash": "4ce5a7cf43cb3762b92cf74a0b62e5eeb4f31c9a3c0b5504fe0619264c1816f3",
         "id": "trellis.native.syntax",
         "kind": "native",
         "languages": [
@@ -118,7 +118,7 @@
           "typescript"
         ],
         "positionEncoding": "utf8",
-        "version": "native-v21"
+        "version": "native-v22"
       }
     ]
   },
@@ -414,8 +414,8 @@
     {
       "ref": "native-executable",
       "kind": "executable",
-      "pinned": "docs/semantic-evidence/hardware/mac-mini-m5-pro-v1.json#trellis-native-v21-typescript-test-support",
-      "hash": "5a8d954bc7b36b89df5387d98a870fbaa7d9db6d5ae13ff45ae48da1caabf836"
+      "pinned": "docs/semantic-evidence/hardware/mac-mini-m5-pro-v1.json#trellis-native-v22-typescript-test-support",
+      "hash": "4ce5a7cf43cb3762b92cf74a0b62e5eeb4f31c9a3c0b5504fe0619264c1816f3"
     },
     {
       "ref": "rust-toolchain",

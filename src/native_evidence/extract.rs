@@ -344,8 +344,10 @@ fn header_with_witnesses(
                 }
             }
             _ if !child.is_named() => {
+                // #1886: this keyword tells an unnamed function expression from an arrow function.
                 if let Some(value) = from(child)
-                    && modifier_keyword(&value)
+                    && (modifier_keyword(&value)
+                        || (key.kind == "anonymousFunction" && value == "function"))
                 {
                     modifier_tokens.push((child, value));
                 }
