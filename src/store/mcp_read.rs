@@ -33,6 +33,8 @@ pub struct McpProducerCallSite {
     pub lines: Option<McpLines>,
     pub callee_text: Option<String>,
     pub callee_text_truncated: bool,
+    /// #1852: the call runs in a closure, other than one the read is about.
+    pub in_closure: bool,
     /// The calling declaration, for a callers read.
     pub caller: Option<McpProducerCaller>,
 }
@@ -290,7 +292,7 @@ impl EvidenceResponse {
                 groups.iter().map(Vec::len).sum::<usize>() == window.len(),
                 self.corrupt_evidence("store_unavailable: producer reference window changed")
             );
-            self.locate_producer_calls(&selected, direction, &mut groups, check)?;
+            self.locate_producer_calls(&selected, direction, subjects, &mut groups, check)?;
         }
         let unmeasured = self
             .mcp_reference_unmeasured(&selected, &producers, direction, subjects, scope, check)?;
@@ -328,15 +330,18 @@ impl EvidenceResponse {
         &self,
         selected: &ReadRevision,
         direction: GraphDirection,
+        subjects: &[&Declaration],
         groups: &mut [Vec<McpProducerReference>],
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
-        let mut documents = BTreeMap::<DocumentKey, Vec<&mut McpProducerReference>>::new();
-        for row in groups.iter_mut().flatten().filter(|row| row.is_call()) {
-            documents
-                .entry(row.fact.document.clone())
-                .or_default()
-                .push(row);
+        let mut documents = BTreeMap::<DocumentKey, Vec<(&str, &mut McpProducerReference)>>::new();
+        for (subject, rows) in subjects.iter().zip(groups) {
+            for row in rows.iter_mut().filter(|row| row.is_call()) {
+                documents
+                    .entry(row.fact.document.clone())
+                    .or_default()
+                    .push((&subject.syntax_id, row));
+            }
         }
         for (document, rows) in documents {
             check()?;
@@ -349,7 +354,8 @@ impl EvidenceResponse {
                 }
                 GraphDirection::Callees => None,
             };
-            for row in rows {
+            let closures = self.mcp_document_closures(&scope)?;
+            for (subject, row) in rows {
                 // A generated use's callee is written nowhere in its range (#1690 C3).
                 let (callee_text, callee_text_truncated) = if row.fact.names_target() {
                     mcp_callee_text(text, Some(&row.fact.range))?
@@ -362,12 +368,15 @@ impl EvidenceResponse {
                 site.lines = source.range(&row.fact.range)?;
                 site.callee_text = callee_text;
                 site.callee_text_truncated = callee_text_truncated;
+                let owner = row.fact.owner_syntax_id.as_deref();
+                site.in_closure = owner.is_some_and(|id| {
+                    closures.holds(id) && (direction == GraphDirection::Callers || id != subject)
+                });
                 match (&keys, &mut site.caller) {
                     (Some(keys), Some(caller)) => {
-                        caller.lookup_key = row
-                            .fact
-                            .owner_syntax_id
-                            .as_ref()
+                        // #1852: a closure takes the key of its nearest named function.
+                        caller.lookup_key = owner
+                            .map(|id| closures.function(id).unwrap_or(id))
                             .and_then(|id| keys.get(id).cloned());
                     }
                     _ => site.caller = None,
@@ -788,6 +797,7 @@ impl EvidenceResponse {
                 lines: None,
                 callee_text: None,
                 callee_text_truncated: false,
+                in_closure: false,
                 caller: Some(McpProducerCaller {
                     lookup_key: None,
                     role: owner_role,
@@ -1338,11 +1348,14 @@ pub struct McpItemSource {
     pub document: McpDocumentVersion,
     pub lines: Option<McpLines>,
     pub stable_lookup_key: Option<String>,
+    /// #1852: the item is in the token tree of a macro call that the parser measured.
+    pub in_macro: bool,
 }
 
 struct McpCheckedSource {
     document: McpDocumentVersion,
     lines: McpSelectedLines,
+    macro_expansions: Vec<crate::native_records::Range>,
 }
 
 impl McpCheckedSource {
@@ -1351,6 +1364,7 @@ impl McpCheckedSource {
             document: self.document.clone(),
             lines: self.lines.range(range)?,
             stable_lookup_key: None,
+            in_macro: crate::native_evidence::in_macro_expansion(&self.macro_expansions, range),
         })
     }
 }
@@ -1464,6 +1478,7 @@ impl EvidenceResponse {
                 provenance_id: declaration.provenance_id.to_string(),
             },
             lines: McpSelectedLines::new(bytes),
+            macro_expansions: super::read_native_macro_expansions(&self.db, &scope)?,
         })
     }
 }

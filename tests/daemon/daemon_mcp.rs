@@ -603,6 +603,21 @@ fn daemon_death_interrupts_session_and_next_launch_recovers() {
         .spawn()
         .unwrap();
     let socket = socket_ready(home.path());
+    // #1852: the relay's mode is a boolean. Attaches without it, below, mean the default mode.
+    let mut mistyped = UnixStream::connect(&socket).unwrap();
+    protocol::write_frame(
+        &mut mistyped,
+        &protocol::Request {
+            id: 32,
+            operation: "mcp".into(),
+            payload: json!({"workspace":root,"device":0,"inode":0,"textResults":"yes",
+                "mcpIdentity":protocol::mcp_identity()}),
+        },
+    )
+    .unwrap();
+    let refused: protocol::Reply = protocol::read_frame(&mut mistyped).unwrap();
+    let error = refused.payload["error"].as_str().unwrap();
+    assert!(error.contains("textResults"), "{error}");
     let mut stale_launch = UnixStream::connect(&socket).unwrap();
     protocol::write_frame(
         &mut stale_launch,

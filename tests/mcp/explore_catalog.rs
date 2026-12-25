@@ -329,6 +329,11 @@ impl Checkout {
         self.hooked(selection, Default::default())
     }
 
+    /// A session whose relay runs with `--text-results` (#1852).
+    pub fn text_session(&self) -> Session {
+        self.open(ToolSet::Explore, true, Default::default())
+    }
+
     /// A session whose calls run on a paused clock, for a test of what an answer holds, not
     /// of how fast it comes: a busy host cannot pass the call's deadline (#197).
     ///
@@ -345,6 +350,15 @@ impl Checkout {
         selection: ToolSet,
         hooks: trellis::mcp::TransportHooksForTests,
     ) -> Session {
+        self.open(selection, false, hooks)
+    }
+
+    fn open(
+        &self,
+        selection: ToolSet,
+        text_results: bool,
+        hooks: trellis::mcp::TransportHooksForTests,
+    ) -> Session {
         let (client, server) = UnixStream::pair().unwrap();
         client
             .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
@@ -359,6 +373,7 @@ impl Checkout {
             .unwrap(),
         )
         .with_tool_set(selection)
+        .with_text_results(text_results)
         .with_transport_hooks_for_tests(hooks)
         .with_call_workers_for_tests(Default::default());
         let registry = self.registry.clone();
@@ -441,24 +456,55 @@ impl Drop for Session {
     }
 }
 
+/// A section's tagged rows; a compact page's shared type is written back on each (#1852).
+pub(super) fn typed_rows(section: &Value) -> Vec<Value> {
+    let mut rows = section["rows"].as_array().unwrap().clone();
+    for row in &mut rows {
+        if row.get("type").is_none() {
+            row["type"] = section["meta"]["defaults"]["type"].clone();
+        }
+        assert!(row["type"].is_string(), "{section}");
+    }
+    rows
+}
+
 /// A section's rows, untagged, of one row type.
 pub(super) fn rows(section: &Value, tag: &str) -> Vec<Value> {
-    section["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
+    typed_rows(section)
+        .into_iter()
         .filter(|row| row["type"] == tag)
-        .map(|row| row["row"].clone())
+        .map(|mut row| row["row"].take())
         .collect()
 }
 
-/// A compact section's tagged rows with its `meta.defaults` written back into each row
-/// (#1672), as the contract lists them per row type: the row fields, then `sourceSetId` and
-/// `language` of each document or identity key (an object with a `path` or `package` at
-/// the listed places).
+/// The completeness of an Explore callers or callees section, in either detail mode.
+pub(super) fn completeness(section: &Value) -> &Value {
+    let meta = &section["meta"];
+    ["incoming", "outgoing"]
+        .iter()
+        .map(|direction| &meta["native"][*direction]["completeness"])
+        .chain([&meta["completeness"]])
+        .find(|summary| summary.is_object())
+        .unwrap_or(&Value::Null)
+}
+
+/// The warning codes of an envelope or of a section's labels, in either detail mode.
+pub(super) fn codes(labels: &Value) -> Vec<&str> {
+    labels["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|warning| warning["code"].as_str().unwrap())
+        .collect()
+}
+
+/// A compact section's tagged rows with its `meta.defaults` written back, by the rules of
+/// #1852's amendment alone: first the fields each row type shares, then `sourceSetId` and
+/// `language` on every key. A quiet value the page left out is written too. The page names no
+/// source set when it has only one, so that field stays absent then.
 pub(super) fn expanded_rows(section: &Value) -> Vec<Value> {
     let defaults = &section["meta"]["defaults"];
-    let mut rows = section["rows"].as_array().unwrap().clone();
+    let mut rows = typed_rows(section);
     for row in &mut rows {
         let tag = row["type"].as_str().unwrap().to_owned();
         let positions: &[(&str, &[&str])] = match tag.as_str() {
@@ -467,6 +513,7 @@ pub(super) fn expanded_rows(section: &Value) -> Vec<Value> {
                 &[
                     "callerRole",
                     "calleeText",
+                    "bindingMatch",
                     "disposition",
                     "boundaryReason",
                     "evidenceTier",
@@ -478,6 +525,7 @@ pub(super) fn expanded_rows(section: &Value) -> Vec<Value> {
                 &["path", "boundaryReason", "evidenceTier", "freshness"],
             )],
             "declaration" => &[
+                ("/row", &["path"]),
                 ("/row/value", &["evidenceTier", "freshness"]),
                 ("/row/value/declaration", &["kind", "role"]),
             ],
@@ -487,67 +535,94 @@ pub(super) fn expanded_rows(section: &Value) -> Vec<Value> {
             )],
             "reference_unresolved" => &[("/row/value", &["freshness", "source"])],
             "membership" => &[("/row", &["app", "layer", "freshness"])],
+            "metric" => &[("/row", &["path", "kind", "role"])],
+            "reference_group" => &[("/row", &["view"])],
+            "source_line" => &[("/row", &["evidenceTier"])],
+            "rule_instance" | "rule_test_only" => &[(
+                "/row",
+                &[
+                    "rule",
+                    "status",
+                    "sourceLayer",
+                    "destinationLayer",
+                    "target",
+                ],
+            )],
             _ => &[],
         };
+        // These rows share no freshness: only a page without that default leaves out a quiet one.
+        if ["source_line", "rule_instance", "rule_test_only"].contains(&tag.as_str())
+            && defaults.get("freshness").is_none()
+            && row["row"].get("freshness").is_none()
+        {
+            row["row"]["freshness"] = json!("fresh");
+        }
         for (at, fields) in positions {
             let object = row.pointer_mut(at).unwrap().as_object_mut().unwrap();
             for field in *fields {
-                if !object.contains_key(*field)
-                    && let Some(value) = defaults.get(*field)
-                {
+                let quiet = match *field {
+                    "freshness" => json!("fresh"),
+                    "boundaryReason" => json!("none"),
+                    "disposition" => json!("resolved"),
+                    _ => Value::Null,
+                };
+                let value = defaults.get(*field).unwrap_or(&quiet);
+                if !object.contains_key(*field) && !value.is_null() {
                     object.insert((*field).to_owned(), value.clone());
                 }
             }
         }
-        let count = |pointer: &str| {
-            row.pointer(pointer)
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len)
-        };
-        let mut keys: Vec<String> = match tag.as_str() {
-            "incoming_call" | "outgoing_call" => ["/row".to_owned(), "/row/target".to_owned()]
-                .into_iter()
-                .chain(
-                    (0..count("/row/nativeCandidates/items"))
-                        .map(|index| format!("/row/nativeCandidates/items/{index}")),
-                )
-                .collect(),
-            "declaration" | "membership" => vec!["/row".to_owned()],
-            "reference_module" | "reference_external_package" => {
-                vec!["/row/value/identity".to_owned()]
-            }
-            "reference_production" | "reference_test" | "observed_user" => [
-                "/row/value/source".to_owned(),
-                "/row/value/target".to_owned(),
-            ]
-            .into_iter()
-            .chain(
-                (0..count("/row/value/sites"))
-                    .map(|index| format!("/row/value/sites/{index}/target")),
-            )
-            .collect(),
-            "reference_unresolved" => vec![
-                "/row/value/source".to_owned(),
-                "/row/value/site/target".to_owned(),
-            ],
-            _ => Vec::new(),
-        };
-        keys.retain(|pointer| {
-            row.pointer(pointer)
-                .is_some_and(|key| key.get("path").is_some() || key.get("package").is_some())
-        });
-        for pointer in keys {
-            let key = row.pointer_mut(&pointer).unwrap().as_object_mut().unwrap();
-            for field in ["sourceSetId", "language"] {
-                if !key.contains_key(field)
-                    && let Some(value) = defaults.get(field)
-                {
-                    key.insert(field.to_owned(), value.clone());
+        // Each path names its entry in the page's list of verdicts (#1852).
+        if tag == "governance" {
+            let verdicts = &section["meta"]["rules"]["governance"]["verdicts"];
+            for path in row["row"]["paths"].as_array_mut().unwrap() {
+                if let Some(index) = path.get("references").and_then(Value::as_u64) {
+                    path["references"] = verdicts[index as usize].clone();
                 }
             }
         }
+        if !["references", "language", "workspace_status", "app"].contains(&tag.as_str()) {
+            let package = tag.ends_with("external_package");
+            restore_keys(&mut row["row"], defaults, package);
+        }
     }
     rows
+}
+
+/// A key is an object with a `path`, a `package` or a `callerLookupKey`, outside a `nextCall`.
+/// A package's evidence is a manifest, which has no language.
+fn restore_keys(value: &mut Value, defaults: &Value, package: bool) {
+    if let Some(items) = value.as_array_mut() {
+        for item in items {
+            restore_keys(item, defaults, package);
+        }
+        return;
+    }
+    let Some(fields) = value.as_object_mut() else {
+        return;
+    };
+    let key = ["path", "package", "callerLookupKey"]
+        .iter()
+        .any(|name| fields.get(*name).is_some_and(Value::is_string));
+    for (name, value) in fields.iter_mut() {
+        if name == "evidence" && package {
+            let mut defaults = defaults.clone();
+            if let Some(defaults) = defaults.as_object_mut() {
+                defaults.remove("language");
+            }
+            restore_keys(value, &defaults, package);
+        } else if name != "nextCall" {
+            restore_keys(value, defaults, package);
+        }
+    }
+    for field in ["sourceSetId", "language"] {
+        if let Some(value) = defaults
+            .get(field)
+            .filter(|_| key && !fields.contains_key(field))
+        {
+            fields.insert(field.to_owned(), value.clone());
+        }
+    }
 }
 
 /// The labels an envelope or a section's `meta.labels` carries.

@@ -126,6 +126,7 @@ fn incoming(callers: usize) -> (McpIncomingWithLines, crate::store::McpSemantic)
         },
         source: McpItemSource {
             stable_lookup_key: None,
+            in_macro: false,
             document: version(owner_path, 0),
             lines: Some(McpLines { start: 10, end: 40 }),
         },
@@ -184,6 +185,7 @@ fn incoming(callers: usize) -> (McpIncomingWithLines, crate::store::McpSemantic)
             content_hash: hex(file + 7, 64),
             source: McpItemSource {
                 stable_lookup_key: None,
+                in_macro: false,
                 document: version(&path, file),
                 lines: Some(McpLines {
                     start: 40 + i as u64,
@@ -817,6 +819,7 @@ fn graph(fanout: usize, max_nodes: u64, max_calls: u64) -> crate::graph_query::G
                 key: key.clone(),
                 declarations: decls,
                 calls,
+                macro_expansions: Vec::new(),
                 native_coverage: serde_json::from_value(
                     serde_json::to_value(native_coverage(path)).unwrap(),
                 )
@@ -1828,6 +1831,7 @@ fn outgoing_answer(calls: usize) -> crate::store::mcp_read::McpOutgoingWithLines
         },
         source: McpItemSource {
             stable_lookup_key: Some("src/mcp/projection.rs::run_call".into()),
+            in_macro: false,
             document: version(owner_path, 0),
             lines: Some(McpLines {
                 start: 2158,
@@ -1871,6 +1875,7 @@ fn outgoing_answer(calls: usize) -> crate::store::mcp_read::McpOutgoingWithLines
                 },
                 source: McpItemSource {
                     stable_lookup_key: None,
+                    in_macro: false,
                     document: version(owner_path, 0),
                     lines: Some(McpLines {
                         start: 2160 + i as u64,
