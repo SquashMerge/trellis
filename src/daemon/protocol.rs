@@ -11,6 +11,9 @@ pub const MAX_FRAME: usize = 1024 * 1024;
 pub const MCP_RESTART_REQUIRED: &str = "mcp_restart_required";
 pub const MCP_RESTART_MESSAGE: &str =
     "Trellis MCP protocol changed; restart the MCP server to use the installed binary.";
+/// The refusal of a server's first attach. It has just started from the installed binary, so
+/// the running daemon is the older part, and a restart alone would meet it again.
+pub const MCP_DAEMON_RESTART_MESSAGE: &str = "The running Trellis daemon is from another version; run `trellis daemon stop`, then restart the MCP server.";
 
 /// Private MCP compatibility, independent of build diagnostics and index identity.
 /// Bump the domain revision for incompatible relay changes outside what `identity_of`

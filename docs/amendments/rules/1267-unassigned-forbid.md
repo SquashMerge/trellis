@@ -67,6 +67,7 @@ no destination ([#1373](1373-rules-diff.md#identity)): its rule, its source
 unassigned is `new`, and one that gains a layer or is removed is `fixed`; a renamed
 unassigned file is fixed under the old path and new under the new one. Its `nextCall`
 carries no destination.
+*Amended by [#1744: usage text for Explore, search and show](../mcp-readonly-pilot-contract/1744-usage-text.md): the `nextCall` is Explore's.*
 
 A `$unassigned` change is never unconfirmed (supervisor ruling, 2026-12-02, within owner
 item 6). The instance is definite: whether a file is assigned depends only on the layer path

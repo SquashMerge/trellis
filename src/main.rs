@@ -455,9 +455,10 @@ struct McpArgs {
     #[command(flatten)]
     workspace: WorkspaceArgs,
     /// Removed (#1744): there is one tool set. An entry that still has it gets a usage error.
-    #[arg(long, hide = true, value_name = "SET", value_parser = removed_tools)]
+    #[arg(long, hide = true, value_name = "SET", num_args = 0..=1,
+        default_missing_value = "", value_parser = removed_tools)]
     tools: Option<String>,
-    /// List and accept the 16 older tools instead, for the tests they share with Explore.
+    /// List and accept the older tools instead, for the tests they share with Explore.
     #[cfg(feature = "test-support")]
     #[arg(long, hide = true)]
     classic_tools: bool,

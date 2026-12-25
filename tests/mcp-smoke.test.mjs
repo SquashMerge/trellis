@@ -39,7 +39,11 @@ function response(name, args = {}) {
   if (step === 'meaning') data = {hits: [], searchIndex: {state: 'complete', unavailableReason: null}};
   // `kind` and `symbolKind` are shared, so only `defaults` holds them.
   if (step === 'name') data = {defaults: {kind: 'symbol', symbolKind: 'function'}, hits: [{target: sid, path: 'src/main.rs'}]};
-  if (step === 'rules') data = section([{type: 'rule_instance', row: {rule: '$layers', nextCall}}]);
+  // The compact form: the rows share their type, and only a row with evidence left out has a call.
+  if (step === 'rules') {
+    data = section([{row: {target: {path: 'src/a.rs'}}}, {row: {target: {path: 'src/b.rs'}, nextCall}}]);
+    data.sections[0].meta = {defaults: {type: 'rule_instance', rule: '$layers'}};
+  }
   if (step === 'show') data = {outcome: 'not_found', candidates: []};
   const evidence = name === 'trellis_explore' ? {basis} : {evidenceBasis: basis};
   return structuredClone({content: [{type: 'text', text: 'SECRET content must never be printed'}],
@@ -135,6 +139,7 @@ test('rules discovery pages until a row has its next call', async () => {
     if (step === 'rules') {
       const [only] = result.structuredContent.data.sections;
       only.page.nextOffset = args.offset ? null : 5;
+      delete only.meta;
       only.rows = args.offset ? [{type: 'rule_test_only', row: {nextCall}}] : [{type: 'rule_unassigned', row: {}}];
     }
     return result;

@@ -114,6 +114,9 @@ pub(super) fn architecture_read<'a>(
                 if kind == "check" {
                     architecture::next_calls(&mut payload);
                 }
+                if kind == "diff" {
+                    architecture::older_diff_hints(&mut payload);
+                }
                 // #1373 review: a hint answers from the checkout and pin this call read.
                 architecture::next_call_context(&mut payload, args);
                 Ok(architecture::envelope_with(id, payload, semantic))

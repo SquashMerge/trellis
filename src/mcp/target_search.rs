@@ -11,9 +11,7 @@ pub const NAME: &str = "trellis_search";
 pub(super) const MODES: [&str; 3] = ["auto", "name", "meaning"];
 pub(super) const QUERY_BYTES: usize = 1024;
 
-/// An unknown and a malformed `app`: #851's messages, naming the call that lists the apps in
-/// the set that serves this tool.
-const UNKNOWN_APP: &str = "No app of this checkout has that name or manifest path; trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"declaration\"]} lists them";
+/// A malformed `app`, naming the call that lists the apps.
 pub(super) const APP_FIELD: &str = "`app` must be an app name or manifest path of 1 to 4096 bytes, as trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"declaration\"]} lists them";
 
 /// The call's `match`, `auto` when absent.
@@ -77,7 +75,7 @@ pub(super) fn reader<'a>(
             Ok(files) => files,
             Err(mut envelope) => {
                 if envelope["error"]["code"] == "not_found" {
-                    envelope["error"]["message"] = json!(UNKNOWN_APP);
+                    envelope["error"]["message"] = json!(crate::rules::UNKNOWN_APP);
                 }
                 return Ok(envelope);
             }
@@ -166,7 +164,7 @@ pub fn entry() -> Value {
         shared,
         ["Failure", "Kind", "Path", "SyntaxId", "Warning"],
     );
-    let input_basis = json!({"$ref":"#/$defs/Basis"});
+    let input_basis = json!({"$ref":"#/$defs/Basis","type":"object"});
     let mut input = object(
         json!({"schemaVersion":{"const":1},
             "query":{"type":"string","minLength":1,"maxLength":QUERY_BYTES,

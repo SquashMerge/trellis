@@ -151,7 +151,10 @@ fn a_deviation_at_head_only_is_new_and_names_its_reference() {
         new["nextCall"]["arguments"]["expectedBasis"]["indexRevision"],
         2
     );
-    assert_eq!(new["nextCall"]["arguments"]["target"], module("src/low.rs"));
+    assert_eq!(
+        new["nextCall"]["arguments"]["instance"]["target"],
+        module("src/low.rs")
+    );
     assert_eq!(diff["indexRevision"], 2);
     assert_eq!(diff["base"]["indexRevision"], 1);
     assert_eq!(diff["rulesDiffVersion"], "rules-diff:v1");
@@ -566,7 +569,7 @@ fn a_proposal_side_is_conservative_and_its_hints_point_at_the_base() {
     assert_eq!(answer["counts"]["fixed"], 1);
     assert_eq!(answer["fixed"][0]["source"]["path"], "src/gone.rs");
     assert_eq!(
-        answer["fixed"][0]["nextCall"]["arguments"]["target"]["path"],
+        answer["fixed"][0]["nextCall"]["arguments"]["instance"]["target"]["path"],
         "src/gone.rs"
     );
     assert_eq!(answer["counts"]["unconfirmed"], 1);

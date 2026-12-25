@@ -1395,7 +1395,11 @@ impl<W: std::io::Write> Relay<'_, W> {
         } else {
             "daemon_unavailable"
         };
-        mcp_failure(value, code, self.workspace, self.tool_set)
+        let mut failure = mcp_failure(value, code, self.workspace, self.tool_set);
+        if self.restart_required && self.generation == 0 {
+            failure["error"]["message"] = protocol::MCP_DAEMON_RESTART_MESSAGE.into();
+        }
+        failure
     }
 
     fn next_frame(&mut self) -> Option<(crate::mcp::wire::Frame, u64, Instant)> {
