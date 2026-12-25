@@ -579,7 +579,9 @@ async fn endpoints_after_the_rules_file_is_removed_answer_the_unruled_core() {
         }
     }));
     fs::remove_file(checkout.identity.root.join(".trellis/rules.toml")).unwrap();
-    // The ruled core is still published, and must not answer for the missing rules file.
+    // The ruled core is still published, and must not answer for the missing rules file. Two
+    // checks see to that, the lookup in `explore_architecture_context` and
+    // `ArchitectureContext::from_published`: this fails only when both are gone.
     let early = session.explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
         "aspects":["endpoints"],"detail":"full"}));
     assert_eq!(early["error"]["code"], "building", "{early}");
