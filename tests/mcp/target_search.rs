@@ -24,6 +24,14 @@ fn search(session: &mut Session, arguments: Value) -> Value {
     let answer = session.ask("trellis_search", call);
     // A session lacks every other tool, so no hint or error may name one (#1744 §5).
     crate::explore_rules::names_only_explore(&answer);
+    if answer.get("error").is_none() {
+        // #1935: in every mode, complete or not.
+        assert_eq!(
+            answer["data"]["note"],
+            "Declarations only. For callers, pass `target` to trellis_explore with \
+             `kind:\"symbol\"`, `aspects:[\"callers\"]`."
+        );
+    }
     answer
 }
 
@@ -431,6 +439,11 @@ async fn hits_round_trip_through_explore_and_bases_work_in_both_tools() {
             "{answer}"
         );
         assert_eq!(answer["basis"], every["evidenceBasis"]);
+        // The call that the answer's note names.
+        success(
+            &session.explore(json!({"schemaVersion":1,"target":hit["target"],
+            "kind":"symbol","aspects":["callers"]})),
+        );
         // Explore's `basis` pins a search too.
         let again = search(
             &mut session,

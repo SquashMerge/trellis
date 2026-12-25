@@ -39,6 +39,8 @@ For equal arguments and an equal explicit `limit`, before fitting to the frame, 
 
 ## Data
 
+*Amended by [#1935: a note in every search answer](1935-search-answer-note.md): `data` also has `note`.*
+
 `{match, hits, completeness?, searchIndex?, exactName?, defaults?}`, closed. `match` is the
 mode the call asked for.
 

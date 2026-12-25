@@ -192,7 +192,7 @@ pub fn entry() -> Value {
         json!("A field a hit leaves out, except `label`, has its value in `defaults`.");
     defs.insert("Hit".into(), hit);
     let mut data = object(
-        json!({"match":{"enum":MODES},
+        json!({"match":{"enum":MODES},"note":{"type":"string"},
             "hits":{"type":"array","maxItems":50,"items":{"$ref":"#/$defs/Hit"}},
             "completeness":object(
                 json!({"status":{"enum":["complete","partial"]},"truncated":{"type":"boolean"},
@@ -215,7 +215,7 @@ pub fn entry() -> Value {
                 json!({"kind":kind,"symbolKind":symbol_kind,"role":role,"path":path,
                     "matchedBy":matched_by}),
                 &[])}),
-        &["match", "hits"],
+        &["match", "note", "hits"],
     );
     data["if"] = json!({"properties":{"match":{"const":"name"}}});
     data["then"] = json!({"required":["completeness"],
