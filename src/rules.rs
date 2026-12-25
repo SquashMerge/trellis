@@ -50,7 +50,8 @@ pub(crate) use diff::{DiffSide, diff};
 pub use evaluate::evaluate_with_workers;
 pub(crate) use evaluate::{
     UNJUDGED_CALLS, UNRESOLVED_ENDPOINT_CALLS, evaluate_prepared, evaluate_prepared_with_groups,
-    evaluate_with_groups, evaluate_with_layers, prepare, project_for_rules_with_groups,
+    evaluate_with_groups, evaluate_with_layers, limitation_codes, prepare,
+    project_for_rules_with_groups,
 };
 pub use evaluate::{evaluate, explain, project_for_rules};
 #[cfg(test)]

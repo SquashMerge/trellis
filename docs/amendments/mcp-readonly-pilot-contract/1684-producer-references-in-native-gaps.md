@@ -60,6 +60,8 @@ reference-only continuation does not signal call truncation.
 *Amended by [#1744: it does, as in the call tools](1744-explore-parity.md#callers-and-callees).*
 *Amended by [#1690: reference rows follow the segment order, and a section reads only its page's rows](1690-producer-calls-and-paging.md#explore).*
 
+*Amended by [#1852: compact Explore keeps `referenceCoverage` only when it counts a gap, and proofs in full detail only](1852-short-compact-answers.md#metadata).*
+
 The MCP and CLI architecture reference views, Explore inbound/outbound references and
 observed users opt into the same display-only merge after structural site matching.
 A structural overlap, unresolved native site or same-span different target cannot

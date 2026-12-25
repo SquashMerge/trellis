@@ -31,6 +31,29 @@ pub const PRIVATE_SOCKET_ROOT: &str = "/tmp";
 pub const PRIVATE_LOCK_WAIT: Duration = Duration::from_secs(2 * socket_sweep::BUDGET.as_secs());
 const PRIVATE_LOCK_RETRY: Duration = Duration::from_millis(10);
 
+/// A file whose `flock` this process holds, released when dropped. It unlocks explicitly:
+/// closing is not enough while a child is being started, because until its exec the child
+/// shares the open file, close-on-exec or not, and with it the lock (#1879). The close that
+/// follows is the fallback if the unlock fails.
+pub(crate) struct HeldLock(File);
+
+impl HeldLock {
+    /// Takes the exclusive lock, or fails at once with `WouldBlock` when another holds it.
+    pub(crate) fn acquire(file: File) -> io::Result<Self> {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            Ok(Self(file))
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SocketPaths {
     pub run: PathBuf,
@@ -134,7 +157,7 @@ impl SocketPaths {
     fn prepare_private(
         &self,
         mut hook: Option<&mut dyn FnMut(&'static str)>,
-    ) -> io::Result<Option<(PathBuf, File)>> {
+    ) -> io::Result<Option<(PathBuf, HeldLock)>> {
         let Some(private) = self.private_dir() else {
             return Ok(None);
         };
@@ -183,14 +206,20 @@ impl SocketPaths {
                 }
                 Err(error) => return Err(error),
             };
-            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-                let error = io::Error::last_os_error();
-                if !matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) {
-                    return Err(error);
+            let locked = lock.metadata()?;
+            let lock = match HeldLock::acquire(lock) {
+                Ok(lock) => Some(lock),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    None
                 }
+                Err(error) => return Err(error),
+            };
+            let Some(lock) = lock else {
                 if let Some(hook) = hook.as_mut() {
                     hook("private_lock_busy");
                 }
@@ -209,8 +238,7 @@ impl SocketPaths {
                 }
                 std::thread::sleep(PRIVATE_LOCK_RETRY);
                 continue;
-            }
-            let locked = lock.metadata()?;
+            };
             match fs::symlink_metadata(private) {
                 Ok(named) if (named.dev(), named.ino()) == (locked.dev(), locked.ino()) => {
                     return Ok(Some((private.to_path_buf(), lock)));
@@ -227,13 +255,15 @@ impl SocketPaths {
 }
 
 pub struct SocketOwner {
-    _lock: File,
     listener: UnixListener,
     socket: PathBuf,
     inode: u64,
+    // Dropped after the cleanup in `Drop`, in this order: once the election lock is
+    // released, a successor can win, so it goes last.
     /// The long-data-root socket directory, removed with the socket (#1338),
-    /// and the descriptor holding its lock until after that removal (#1422).
-    private_dir: Option<(PathBuf, File)>,
+    /// and the lock on it, held until after that removal (#1422).
+    private_dir: Option<(PathBuf, HeldLock)>,
+    _lock: HeldLock,
 }
 
 impl SocketOwner {
@@ -270,15 +300,11 @@ impl SocketOwner {
                 "unsafe daemon lock",
             ));
         }
-        let result = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if result != 0 {
-            let error = io::Error::last_os_error();
-            return if error.kind() == io::ErrorKind::WouldBlock {
-                Ok(None)
-            } else {
-                Err(error)
-            };
-        }
+        let lock = match HeldLock::acquire(lock) {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            Err(error) => return Err(error),
+        };
         let private_dir = paths.prepare_private(hook)?;
         match fs::symlink_metadata(&paths.socket) {
             Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(&paths.socket)?,
@@ -295,11 +321,11 @@ impl SocketOwner {
         fs::set_permissions(&paths.socket, fs::Permissions::from_mode(0o600))?;
         let inode = fs::symlink_metadata(&paths.socket)?.ino();
         Ok(Some(Self {
-            _lock: lock,
             listener,
             socket: paths.socket.clone(),
             inode,
             private_dir,
+            _lock: lock,
         }))
     }
 
@@ -315,7 +341,7 @@ impl Drop for SocketOwner {
         {
             let _ = fs::remove_file(&self.socket);
         }
-        // Still under the election lock, which drops after this body. Only an
+        // Still under both locks, which drop after this body. Only an
         // empty directory is removed: one holding another socket stays.
         if let Some((private_dir, _lock)) = &self.private_dir {
             let _ = fs::remove_dir(private_dir);

@@ -524,37 +524,10 @@ async fn explore_rules_routing_is_deterministic() {
         );
         success(&answer);
         assert_eq!(answer["data"]["resolved"]["kind"], "rule", "{answer}");
-        let omitted: Vec<_> = answer["data"]["omitted"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|omission| omission["aspect"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            omitted,
-            [
-                "declaration",
-                "callers",
-                "callees",
-                "references",
-                "endpoints",
-                "source",
-                "metrics",
-                "structure"
-            ]
-        );
         assert_eq!(
             answer["data"]["omitted"],
-            json!([
-                {"aspect":"declaration","reason":"not_requested"},
-                {"aspect":"callers","reason":"not_requested"},
-                {"aspect":"callees","reason":"not_requested"},
-                {"aspect":"references","reason":"not_requested"},
-                {"aspect":"endpoints","reason":"not_requested"},
-                {"aspect":"source","reason":"not_requested"},
-                {"aspect":"metrics","reason":"not_requested"},
-                {"aspect":"structure","reason":"not_requested"}
-            ])
+            json!([{"reason":"not_requested","aspects":["declaration","callers","callees",
+                "references","endpoints","source","metrics","structure"]}])
         );
         let metrics = explore(
             &mut session,
@@ -565,17 +538,9 @@ async fn explore_rules_routing_is_deterministic() {
         assert_eq!(metrics["data"]["sections"], json!([]));
         assert_eq!(
             metrics["data"]["omitted"],
-            json!([
-                {"aspect":"declaration","reason":"not_requested"},
-                {"aspect":"callers","reason":"not_requested"},
-                {"aspect":"callees","reason":"not_requested"},
-                {"aspect":"references","reason":"not_requested"},
-                {"aspect":"rules","reason":"not_requested"},
-                {"aspect":"endpoints","reason":"not_requested"},
-                {"aspect":"source","reason":"not_requested"},
-                {"aspect":"metrics","reason":"not_applicable"},
-                {"aspect":"structure","reason":"not_requested"}
-            ])
+            json!([{"aspect":"metrics","reason":"not_applicable"},
+                {"reason":"not_requested","aspects":["declaration","callers","callees",
+                    "references","rules","endpoints","source","structure"]}])
         );
     }
     for (arguments, candidates) in [

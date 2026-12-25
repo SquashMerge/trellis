@@ -221,6 +221,10 @@ pub struct GraphNode {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GraphEdge {
     pub call_site_count: u64,
+    /// #1852: how many of those sites are in measured macro calls. The MCP projection marks an
+    /// edge whose every site is in one; the contract result does not carry the count.
+    #[serde(skip)]
+    pub macro_call_sites: u64,
     pub call: native::Call,
     pub from: String,
     #[serde(deserialize_with = "nullable")]
@@ -1203,6 +1207,7 @@ impl Expansion {
                     && candidate.group == group
             }) {
                 existing.edge.call_site_count += 1;
+                existing.edge.macro_call_sites += macro_site(&doc, call);
                 continue;
             }
             let rank = rank(&class, call, source)?;
@@ -1226,6 +1231,7 @@ impl Expansion {
                         .map(|(id, key)| (id.clone(), key.clone())),
                     edge: GraphEdge {
                         call_site_count: 1,
+                        macro_call_sites: macro_site(&doc, call),
                         call: call.clone(),
                         from: call.owner_syntax_id.clone(),
                         to: None,
@@ -1393,6 +1399,7 @@ impl Expansion {
                     && candidate.group == group
             }) {
                 existing.edge.call_site_count += 1;
+                existing.edge.macro_call_sites += macro_site(&doc, call);
                 return Ok(());
             }
             self.offer(
@@ -1406,6 +1413,7 @@ impl Expansion {
                     target: Some((caller.syntax_id.clone(), (*caller.document).clone())),
                     edge: GraphEdge {
                         call_site_count: 1,
+                        macro_call_sites: macro_site(&doc, call),
                         call: call.clone(),
                         from: caller.syntax_id.clone(),
                         to: Some(target_id.clone()),
@@ -1628,6 +1636,14 @@ fn classify<'a>(
         test,
         outside_app,
     })
+}
+
+/// #1852: one when the parser read `call` from the token tree of a macro call, else zero.
+fn macro_site(doc: &DocumentFacts, call: &native::Call) -> u64 {
+    u64::from(crate::native_evidence::in_macro_expansion(
+        &doc.macro_expansions,
+        &call.range,
+    ))
 }
 
 /// The grouping identity of a call with an exact target: calls of one owner with the same key

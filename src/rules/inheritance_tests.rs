@@ -217,6 +217,9 @@ fn unproven(data: &Value) -> usize {
     let total = words[at + 1].parse().unwrap();
     let by_source: usize = unjudged(data).iter().map(|(_, calls)| calls).sum();
     assert_eq!(by_source, total, "{}", data["unjudgedCalls"]);
+    // #1852: a compact answer has the same counts as codes.
+    let codes = super::limitation_codes(line).unwrap();
+    assert_eq!(codes[1], ("unjudgedCalls", total as u64), "{line}");
     total
 }
 

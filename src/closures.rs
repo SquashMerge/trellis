@@ -197,6 +197,11 @@ impl Closures {
         Ok((closure, holders))
     }
 
+    /// Whether `id` is one of the document's closures.
+    pub(crate) fn holds(&self, id: &str) -> bool {
+        self.closures.contains_key(id)
+    }
+
     /// The nearest named function around the closure `id`, if one holds it.
     pub(crate) fn function(&self, id: &str) -> Option<&str> {
         self.closures.get(id)?.function.as_deref()

@@ -73,7 +73,12 @@ pub(super) fn check_paths(text: &str, snapshot: &Snapshot, paths: &[String]) -> 
         Ok(())
     })
     .unwrap();
-    evaluate(&config, snapshot, &refs, paths, &mut || Ok(())).unwrap()
+    let data = evaluate(&config, snapshot, &refs, paths, &mut || Ok(())).unwrap();
+    // #1852: a compact Explore answer has a code for each text, or knows it is fixed.
+    for text in data["limitations"].as_array().unwrap() {
+        assert!(limitation_codes(text.as_str().unwrap()).is_some(), "{text}");
+    }
+    data
 }
 
 pub(super) fn check(text: &str, snapshot: &Snapshot) -> Value {

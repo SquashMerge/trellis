@@ -294,8 +294,13 @@ impl Sites<'_> {
                 ));
                 // The last page counts the whole relation only when every page was read at
                 // one basis.
-                if self.more == More::None {
-                    clauses.push("pass expectedBasis to prove the whole set".into());
+                match self.more {
+                    More::None => clauses.push("pass expectedBasis to prove the whole set".into()),
+                    // #1852: the set stays unproved, but its sites can all be counted.
+                    More::LeftOut(_) => {
+                        clauses.push("pass expectedBasis to count every listed site".into())
+                    }
+                    _ => {}
                 }
             }
             match self.more {
