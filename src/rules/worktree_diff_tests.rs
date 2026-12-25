@@ -410,6 +410,37 @@ fn every_declaration_at_a_place_counts() {
     assert_eq!(answer["counts"], counts(1, 1, 0), "{answer}");
 }
 
+/// The blocks of a function aren't recorded, so equal headers in it can be of two types.
+#[test]
+fn impl_blocks_of_one_header_in_a_function_are_several() {
+    let run = |bad: &str| format!("impl A {{ fn run() {{ {bad}() }} }}");
+    let other = "impl A { fn other() {} }";
+    let siblings = |one: &str, two: &str| {
+        format!("fn f() {{\n {{ struct A; {one} }}\n {{ struct A; {two} }}\n}}\n")
+    };
+    let base = siblings(&run("bad1"), other);
+    let answer = across_at("src/lib.rs", &base, &siblings(other, &run("bad2")));
+    assert_eq!(answer["counts"], counts(1, 1, 0), "{answer}");
+    let answer = across_at("src/lib.rs", &base, &siblings(&run("bad1"), ""));
+    assert_eq!(answer["counts"], counts(0, 0, 1), "{answer}");
+
+    // In a module they are of one type, also when a function has the module.
+    let module = |items: &str| format!("fn f() {{\n mod m {{ struct A; {items} }}\n}}\n");
+    let base = module(&run("bad1"));
+    let head = module(&format!("{other} {}", run("let _x = 1; bad1")));
+    let answer = across_at("src/lib.rs", &base, &head);
+    assert_eq!(answer["counts"], counts(0, 0, 1), "{answer}");
+    // Two modules of one name in one function are two.
+    let modules = |one: &str, two: &str| {
+        format!(
+            "fn f() {{\n {{ mod m {{ struct A; {one} }} }}\n {{ mod m {{ struct A; {two} }} }}\n}}\n"
+        )
+    };
+    let base = modules(&run("bad1"), other);
+    let answer = across_at("src/lib.rs", &base, &modules(other, &run("bad2")));
+    assert_eq!(answer["counts"], counts(1, 1, 0), "{answer}");
+}
+
 /// A plain header of an `impl` block is compared as written, but for its layout and comments.
 #[test]
 fn a_reformatted_impl_header_is_the_same() {
