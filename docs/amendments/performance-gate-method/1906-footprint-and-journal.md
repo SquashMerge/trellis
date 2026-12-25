@@ -1,0 +1,25 @@
+# Amendment (#1906): peak footprint for memory, and the rollback journal in the publication peak
+
+- **Issue:** [#1906](https://github.com/SquashMerge/trellis/issues/1906)
+- **Owner ruling:** on the macOS reference host the worker-memory criterion is the daemon's lifetime peak physical footprint, and `ru_maxrss` stays recorded as information ([2026-10-31](https://github.com/SquashMerge/trellis/issues/61#issuecomment-6543241975)). The journal is not in that ruling; it comes from the scope of [#1551](https://github.com/SquashMerge/trellis/issues/1551), which measures the publication peak as "database plus journal and staged files".
+- **Date:** 2026-10-31
+- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Amends:** [Resources](../../semantic-evidence/performance-gate-method.md#resources), [Report schema](../../semantic-evidence/performance-gate-method.md#report-schema)
+
+**Worker memory.** The `rss` criterion reads `rss.workerPeakFootprintBytes`: the daemon's
+`ri_lifetime_max_phys_footprint` from `proc_pid_rusage`, read until the process is reaped.
+Like `ru_maxrss`, it covers setup, post-run validation and shutdown. `rss.workerMaxRssBytes`
+stays in the report and decides nothing. Without a footprint, as on Linux, the criterion is
+`notMeasured`; `ru_maxrss` never stands in for it. The limits do not change.
+
+**Publication peak.** `storage.peak.total` counts `index.db-journal` beside the database, WAL
+and SHM. The index publishes through SQLite's rollback journal, so the three files that
+`publicationPeakIncludes` names leave out most of what a publication adds. The policy file is
+unchanged. The steady size counts a leftover journal too, but SQLite removes it when a
+publication ends, so in practice only the peak grows and the criterion gets stricter.
+`storage.peak.withStagedFiles` records the highest sampled sum of these files and the stage
+directories, for #1551's record; no criterion reads it.
+
+**Environment.** The measured processes get no `TRELLIS_SEARCH_*` variable, so a search model
+set in the caller's shell can't add to the daemon's memory. `campaign.trellisEnvironment` lists
+the names of the `TRELLIS_*` variables they do see.

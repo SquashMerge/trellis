@@ -63,14 +63,16 @@ no warmup, replacement or extra sample. Every original attempt is retained.
 
 ## Resources
 
-- Worker RSS: `os.wait4` `ru_maxrss` of the daemon process (bytes on Darwin, KiB
-  times 1024 on Linux). It is the daemon's lifetime high-water including setup and
-  post-run validation, a conservative upper bound. CLI RSS is recorded separately.
-- SQLite peak: a sampler stats `index.db`, `-wal`, `-shm` and stage directories
+- Worker memory: the peak physical footprint of the daemon process
+  (`proc_pid_rusage`, macOS only). `os.wait4` `ru_maxrss` (bytes on Darwin, KiB times
+  1024 on Linux) is recorded as information. Both are the daemon's lifetime high-water
+  including setup and post-run validation, a conservative upper bound. CLI RSS
+  is recorded separately.
+- SQLite peak: a sampler stats `index.db`, `-journal`, `-wal`, `-shm` and stage directories
   every 50 ms from before the index command to after the import, plus a final stat.
-  The peak total is the database, WAL and SHM bytes (`publicationPeakIncludes`);
-  stage directory bytes are recorded separately as `stagingPeakBytes`. The owner
-  ratified this method on 2026-10-28
+  The peak total is the database, WAL and SHM bytes (`publicationPeakIncludes`) plus the
+  rollback journal; stage directory bytes are recorded separately as
+  `stagingPeakBytes`. The owner ratified this method on 2026-10-28
   (https://github.com/SquashMerge/trellis/pull/405#issuecomment-6484495019), so
   `sqlitePeakMethodReviewed` is true.
 - Steady storage is read after a clean daemon stop. The owner ratified the combined
@@ -82,12 +84,14 @@ no warmup, replacement or extra sample. Every original attempt is retained.
   ratio criterion is `notMeasured` until the owner defines that serialization. The
   absolute steady limit is evaluated.
 
+*Amended by [#1906: peak footprint for memory, and the rollback journal in the publication peak](../amendments/performance-gate-method/1906-footprint-and-journal.md).*
+
 ## Qualification
 
 `tools/semantic-contract/qualify-performance.py` `qualify(report, policy, cohorts)`.
 A criterion is `notMeasured` in smoke, off the reference host, with a missing
 repetition or with its instrumentation flag false. Wall uses the median of the
-three raw samples; RSS requires every sample within the limit; the steady ratio and
+three raw samples; `rss` (the peak footprint) requires every sample within the limit; the steady ratio and
 peak rows apply to medium and large only. Status precedence is `unqualified` >
 `failed` > `notMeasured` > `passed`; `passed` needs a full qualified report from the
 reference host with every repetition, denominator and peak value present
@@ -109,10 +113,11 @@ keys, trailing newline) and a deterministic `report.md`. Top level: `status`,
 `inclusion`, `campaign`, `policy`, `qualification`, `preparation`, `sizes`.
 
 - `campaign`: argv, source (git HEAD, clean tree), binary path, SHA-256 and
-  version, toolchain, hashes, `decoderVersion`, `schemaVersion`, and `host`
+  version, toolchain, hashes, `decoderVersion`, `schemaVersion`,
+  `trellisEnvironment` (names of the `TRELLIS_*` variables the measured processes see), and `host`
   (`profileId`, `profilePath`, `profileSha256`, `modelIdentifier`, `reference`,
   `inventory`).
-- `sizes[]`: `size`, `repetitions[]`, `median.wallSeconds`, `peakWorkerRssBytes`,
+- `sizes[]`: `size`, `repetitions[]`, `median.wallSeconds`, `peakWorkerFootprintBytes`,
   `evaluations{wall, rss, steadyAbsolute, steadyRatio, peakRatio}`.
 - repetition: `ordinal`, `status` (`completed|fault|notAttempted`), `startedAt`,
   `finishedAt`, `probe`, `batch`, `interval{wallSeconds, commands[]}` with CLI
@@ -120,6 +125,8 @@ keys, trailing newline) and a deterministic `report.md`. Top level: `status`,
   `coverage`, `rss`, `storage`, `cleanup[]`, and `fault` when faulted.
 - In smoke every time, RSS, timestamp and `host.inventory` is null and
   `host.reference` is false, so smoke reports are byte-identical.
+
+*Amended by [#1906: peak footprint for memory, and the rollback journal in the publication peak](../amendments/performance-gate-method/1906-footprint-and-journal.md).*
 
 ## Commands
 

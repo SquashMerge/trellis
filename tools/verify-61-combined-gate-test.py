@@ -74,7 +74,7 @@ class Smoke(unittest.TestCase):
                 self.assertIsNone(rep["startedAt"])
                 self.assertIsNone(rep["finishedAt"])
             self.assertIsNone(entry["median"]["wallSeconds"])
-            self.assertIsNone(entry["peakWorkerRssBytes"])
+            self.assertIsNone(entry["peakWorkerFootprintBytes"])
         self.assertTrue(all(v is None for v in report["preparation"]["seconds"].values()))
         self.assertEqual(report["statements"], GATE.STATEMENTS)
 
@@ -131,7 +131,7 @@ class Campaign(unittest.TestCase):
         self.assertEqual(len(interval["commands"]), 2)
 
     def completed(self, wall, rss=1, steady=1, peak=1):
-        return {"status": "completed", "interval": {"wallSeconds": wall}, "rss": {"workerMaxRssBytes": rss},
+        return {"status": "completed", "interval": {"wallSeconds": wall}, "rss": {"workerPeakFootprintBytes": rss},
                 "storage": {"steady": {"total": steady}, "peak": {"total": peak},
                             "denominator": {"bytes": None}}}
 
@@ -147,16 +147,16 @@ class Campaign(unittest.TestCase):
 
     def test_median_and_peak_use_all_raw_samples(self):
         sizes = self.sizes({"small": (1, 9, 1.5), "medium": (1, 2, 3), "large": (1, 2, 3)})
-        sizes[0]["repetitions"][1]["rss"]["workerMaxRssBytes"] = 600 * 2**20
+        sizes[0]["repetitions"][1]["rss"]["workerPeakFootprintBytes"] = 600 * 2**20
         result = self.qualified_report(sizes)
         small = result["sizes"][0]
         self.assertEqual(small["median"]["wallSeconds"], 1.5)
         self.assertEqual(small["evaluations"]["wall"]["status"], "passed")
-        self.assertEqual(small["peakWorkerRssBytes"], 600 * 2**20)
+        self.assertEqual(small["peakWorkerFootprintBytes"], 600 * 2**20)
         self.assertEqual(small["evaluations"]["rss"]["status"], "failed")
         self.assertEqual(result["status"], "failed")
 
-    def test_worker_rss_comes_from_wait4_of_the_process(self):
+    def test_worker_memory_comes_from_the_process_itself(self):
         with tempfile.TemporaryDirectory() as temp:
             M.EVIDENCE = Path(temp)
             code = ("import sys,time\nb=bytearray(96<<20)\nfor i in range(0,len(b),4096): b[i]=1\n"
@@ -169,8 +169,12 @@ class Campaign(unittest.TestCase):
                 daemon.stop()
             daemon.proc.stdout.close()
             self.assertGreaterEqual(daemon.rusage["maxRssBytes"], 96 * 2**20)
+            if sys.platform == "darwin":
+                self.assertGreaterEqual(daemon.rusage["peakFootprintBytes"], 96 * 2**20)
+            else:
+                self.assertIsNone(daemon.rusage["peakFootprintBytes"])
 
-    def test_sqlite_peak_sampler_records_database_wal_shm_high_water(self):
+    def test_sqlite_peak_sampler_records_database_journal_wal_shm_high_water(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "idx").mkdir()
@@ -179,6 +183,7 @@ class Campaign(unittest.TestCase):
             (root / "idx/index.db").write_bytes(b"x" * 100)
             (root / "idx/index.db-wal").write_bytes(b"x" * 50)
             (root / "idx/index.db-shm").write_bytes(b"x" * 10)
+            (root / "idx/index.db-journal").write_bytes(b"x" * 30)
             (root / "idx/semantic-stage-req1-inc1/rows").write_bytes(b"x" * 70)
             (root / "idx/stage-1/rows").write_bytes(b"x" * 888)
             (root / "idx/other").write_bytes(b"x" * 999)
@@ -188,7 +193,7 @@ class Campaign(unittest.TestCase):
 
             def observed_sample():
                 sample()
-                if sampler.sqlite_peak == 610 and sampler.stage_peak == 70:
+                if sampler.sqlite_peak == 640 and sampler.stage_peak == 70:
                     sampled_high_water.set()
 
             sampler.sample = observed_sample
@@ -199,8 +204,9 @@ class Campaign(unittest.TestCase):
                 (root / "idx/index.db-wal").write_bytes(b"x")
             finally:
                 peak = sampler.stop()
-            self.assertEqual(peak["total"], 610)
+            self.assertEqual(peak["total"], 640)
             self.assertEqual(sampler.stage_peak, 70)
+            self.assertEqual(peak["withStagedFiles"], 710)
             self.assertEqual(peak["method"], "poll 50 ms plus final stat")
 
     def test_sqlite_steady_reports_sizes_before_runner_opens_database(self):
@@ -386,7 +392,7 @@ class FreshState(unittest.TestCase):
             def __init__(self, home, label):
                 self.home, self.label = home, label
                 self.path = home.parent / f"{label}-daemon.log"
-                self.rusage = {"maxRssBytes": 7}
+                self.rusage = {"maxRssBytes": 7, "peakFootprintBytes": 9}
                 self.started = 0
 
             def start(self):
@@ -459,6 +465,7 @@ class FreshState(unittest.TestCase):
                 self.assertEqual(content, [], f"{label} home {home} was not virgin")
             for ordinal, rep in enumerate(reps, 1):
                 self.assertEqual(rep["status"], "completed")
+                self.assertEqual((rep["rss"]["workerPeakFootprintBytes"], rep["rss"]["workerMaxRssBytes"]), (9, 7))
                 self.assertTrue(all(home.parent.name == f"rep{ordinal}" for _l, home, _c in homes[(ordinal - 1) * 2:ordinal * 2]))
                 self.assertEqual([c["outcome"] for c in rep["cleanup"]], ["removed"] * 3)
                 self.assertEqual([c["path"] for c in rep["cleanup"]], ["probe-home", "home", "workspace"])
@@ -466,7 +473,11 @@ class FreshState(unittest.TestCase):
 
     def test_isolated_environment_points_home_and_xdg_at_the_repetition_home(self):
         home = Path("/tmp/rep-home")
-        env = GATE.Gate90Adapter.env_for(home)
+        with patch.dict(M.os.environ, {"TRELLIS_SEARCH_MODEL": "/models/x", "TRELLIS_SEARCH_BACKEND": "metal",
+                                       "TRELLIS_OTHER": "kept"}):
+            env = GATE.Gate90Adapter.env_for(home)
+        self.assertEqual([name for name in env if name.startswith("TRELLIS_SEARCH_")], [])
+        self.assertEqual(env["TRELLIS_OTHER"], "kept")
         self.assertEqual(env["HOME"], str(home))
         self.assertEqual(env["XDG_CACHE_HOME"], str(home / ".cache"))
         self.assertEqual(env["XDG_DATA_HOME"], str(home / ".local/share"))
