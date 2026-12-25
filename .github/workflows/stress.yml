@@ -50,7 +50,8 @@ jobs:
       matrix:
         os: ${{ fromJSON(inputs.os == 'macos-latest' && '["macos-latest"]' || inputs.os == 'ubuntu-latest' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 300
+    # Just under GitHub's limit of 6 hours: the run of 2026-12-20 took 289 minutes.
+    timeout-minutes: 350
     steps:
       # The setup below is rust.yml's, for its tests job: the same toolchain,
       # linker, nextest and cache, so this builds exactly what CI builds.
@@ -73,6 +74,16 @@ jobs:
           key: tests
           workspaces: . -> target-test-support
           save-if: false
+      # The same extra swap as rust.yml's tests job: the build needs more than the runner has (#1675).
+      - name: Add swap for the tests
+        id: swap
+        if: runner.os == 'Linux'
+        run: |
+          sudo fallocate -l 16G /swapfile-tests || sudo dd if=/dev/zero of=/swapfile-tests bs=1M count=16384 status=none
+          sudo chmod 600 /swapfile-tests
+          sudo mkswap /swapfile-tests
+          sudo swapon /swapfile-tests
+          free -m
       # Builds first, then runs the suite under load REPEAT times and writes a
       # per-test, per-repetition failure summary to the job summary.
       - name: Run the tests under load
@@ -102,7 +113,7 @@ jobs:
       # run ID, so a failure can be replayed with PROPTEST_RNG_SEED.
       - name: Deep property pass
         id: deep
-        if: ${{ !cancelled() && steps.cache.outcome == 'success' && (inputs.proptest_cases || '1024') != '0' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' && steps.swap.outcome != 'failure' && (inputs.proptest_cases || '1024') != '0' }}
         env:
           PROPTEST_CASES: ${{ inputs.proptest_cases || '1024' }}
           TEST_THREADS: ${{ inputs.test_threads }}

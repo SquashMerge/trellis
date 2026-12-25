@@ -103,6 +103,8 @@ pub(crate) struct OriginalAdmissionCursor {
     source_count: u64,
     /// The last symbol whose shared key the restore check has decided (#1611).
     shared_symbol: String,
+    /// Whether the destination's config differs from the capture's (#1907).
+    config_changed: bool,
     phase: u8,
 }
 
@@ -1774,6 +1776,7 @@ pub(crate) fn source_authority(
             captures.next()?.is_some() && captures.next()?.is_none(),
             "witness artifact count mismatch"
         );
+        cursor.config_changed = captured.revision.config_hash != current.revision.config_hash;
         cursor.manifest = Some(SourceManifestHasher::new(&descriptor.source_set.id));
         cursor.authority = Some(SourceAuthority {
             batch_id: selection.batch_id,
@@ -1872,10 +1875,9 @@ pub(crate) fn source_authority(
             .query_row(params![authority.capture_id, cursor.shared_symbol], |r| r.get(0))
             .optional()?;
         let Some(symbol) = next else {
+            cursor.inventory = Default::default();
             cursor.phase = 4;
-            return Ok(AuthorityStep::Eligible(Box::new(
-                cursor.authority.take().unwrap(),
-            )));
+            return Ok(AuthorityStep::Progress);
         };
         match shared_key_restorable(db, authority, target.pin, &symbol, cancel)? {
             Some(true) => return Ok(AuthorityStep::Full(SHARED_KEY_RESTORABLE)),
@@ -1883,6 +1885,49 @@ pub(crate) fn source_authority(
             None => return Ok(AuthorityStep::Full(SHARED_KEY_CHECK_BOUND)),
         }
         cursor.shared_symbol = symbol;
+        return Ok(AuthorityStep::Progress);
+    }
+    if let Some(query) = usize::from(cursor.phase)
+        .checked_sub(4)
+        .and_then(|pass| BOUND_FOR_FULL.get(pass))
+    {
+        let Some(language) = authority.producer.languages.get(cursor.inventory.0) else {
+            cursor.inventory = Default::default();
+            if cursor.phase == 5 {
+                cursor.phase = 6;
+                return Ok(AuthorityStep::Progress);
+            }
+            // No gapped document settles, or nothing it depends on changed.
+            cursor.phase = 7;
+            return Ok(AuthorityStep::Eligible(Box::new(
+                cursor.authority.take().unwrap(),
+            )));
+        };
+        let page: Vec<(String, bool)> = db
+            .prepare_cached(query)?
+            .query_map(
+                params![
+                    semantic_pin_key(authority.captured_pin),
+                    semantic_pin_key(target.pin),
+                    language.as_str(),
+                    cursor.inventory.1,
+                    authority.capture_id,
+                    BOUND_FOR_FULL_PAGE
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        if page.iter().any(|(_, hit)| *hit) {
+            if cursor.phase > 4 || cursor.config_changed {
+                return Ok(AuthorityStep::Full(PRODUCER_REFERENCE_INPUTS_CHANGED));
+            }
+            cursor.inventory = Default::default();
+            cursor.phase = 5;
+        } else if let Some((path, _)) = page.into_iter().next_back() {
+            cursor.inventory.1 = path;
+        } else {
+            cursor.inventory = (cursor.inventory.0 + 1, String::new());
+        }
         return Ok(AuthorityStep::Progress);
     }
     if let Some(language) = authority
@@ -1927,6 +1972,33 @@ pub(crate) const SHARED_KEY_RESTORABLE: &str = "shared_key_restorable";
 /// The fallback reason of a witness that declines because one shared symbol has more retained
 /// claims than one bounded step decides (#620): FULL decides it instead.
 pub(crate) const SHARED_KEY_CHECK_BOUND: &str = "shared_key_check_bound";
+
+/// The fallback reason of a witness whose settlement would certainly decline (#1907): a
+/// document it has to settle has a `reference` gap, and settling that needs every document of
+/// the producer's languages and the config to be as captured (#1684). Deciding it here saves
+/// the witness work.
+pub(crate) const PRODUCER_REFERENCE_INPUTS_CHANGED: &str = "producer_reference_inputs_changed";
+
+/// The passes that decide [`PRODUCER_REFERENCE_INPUTS_CHANGED`], each a page of one language's
+/// documents a step, with whether a document is a hit:
+/// - an admitted document with a `reference` gap that is unchanged since the capture. S never
+///   copies it (`copy_source`), so it settles. A changed one fails on its own bytes and never
+///   settles, and without a hit nothing else is read;
+/// - a captured document that is changed or deleted;
+/// - a document the capture lacks.
+const BOUND_FOR_FULL: [&str; 3] = [
+    "SELECT c.path,EXISTS(SELECT 1 FROM native_version_capability_gaps g WHERE g.vid=c.vid AND g.kind='reference') \
+     AND EXISTS(SELECT 1 FROM semantic_raw_documents r WHERE r.capture_id=?5 AND r.language=c.language AND r.path=c.path) \
+     AND EXISTS(SELECT 1 FROM revision_documents n WHERE n.revision_id=?2 AND n.language=c.language AND n.path=c.path AND n.vid=c.vid) \
+     FROM revision_documents c WHERE c.revision_id=?1 AND c.language=?3 AND c.path>?4 ORDER BY c.path LIMIT ?6",
+    "SELECT c.path,NOT EXISTS(SELECT 1 FROM revision_documents n WHERE n.revision_id=?2 AND n.language=c.language AND n.path=c.path AND n.vid=c.vid) \
+     FROM revision_documents c WHERE c.revision_id=?1 AND c.language=?3 AND c.path>?4 AND ?5 IS NOT NULL ORDER BY c.path LIMIT ?6",
+    "SELECT n.path,NOT EXISTS(SELECT 1 FROM revision_documents c WHERE c.revision_id=?1 AND c.language=n.language AND c.path=n.path) \
+     FROM revision_documents n WHERE n.revision_id=?2 AND n.language=?3 AND n.path>?4 AND ?5 IS NOT NULL ORDER BY n.path LIMIT ?6",
+];
+
+/// The documents one step of a [`BOUND_FOR_FULL`] pass reads.
+const BOUND_FOR_FULL_PAGE: i64 = 64;
 
 /// The most retained claims of one shared symbol that one authority step reads, each with two
 /// keyed version reads.
@@ -2388,6 +2460,183 @@ mod tests {
         )
         .unwrap();
         (db, pin, key)
+    }
+
+    /// #1907: 70 documents of each producer language, more than one page, with the gapped
+    /// `src/lib.rs` and the changed or added document after the first page. `None` is a witness
+    /// that stays eligible; the steps are the `Progress` ones before the decision.
+    #[test]
+    fn the_certain_fallback_is_decided_a_page_a_step() {
+        let hash = "a".repeat(64);
+        let pin = |revision| IndexPin {
+            index_generation: uuid::Uuid::from_u128(1),
+            index_revision: revision,
+        };
+        let (captured, head) = (pin(1), pin(2));
+        let selection = PendingSemanticSelection {
+            producer_id: "p".into(),
+            batch_id: 1,
+            captured_pin: captured,
+            basis_pin: captured,
+            base: None,
+        };
+        let target = PendingSemanticTarget {
+            pin: head,
+            native_revision_id: "n".into(),
+            root_id: "root".into(),
+            selections: vec![selection.clone()],
+        };
+        let descriptor: Descriptor = serde_json::from_value(serde_json::json!({
+            "formatVersion": 1, "trustOrigin": "t", "profileId": "p", "decoderVersion": "1",
+            "producer": {"name": "p", "version": "1", "identityKind": "executable",
+                "executableHash": hash, "positionEncoding": 1,
+                "languages": ["javascript", "rust"]},
+            "sourceSet": {"id": "sources", "rootId": "root",
+                "languages": ["javascript", "rust"], "dependencies": []},
+            "sourceRevision": "c", "sourceManifestHash": hash,
+            "components": {"toolchainHash": hash, "configHash": hash, "dependencyHash": hash},
+            "metadata": {"protocolVersion": 0, "projectRoot": "file:///", "textDocumentEncoding": 1},
+            "completion": "complete",
+            "totals": {"sourceDocuments": 0, "coveredDocuments": 0, "excludedDocuments": 0,
+                "inheritedDocuments": 0, "pageBytes": 0, "artifactBytes": 0},
+            "pages": [], "artifacts": [], "generation": null, "delta": null
+        }))
+        .unwrap();
+        let fixture = |edit: &str| {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch("CREATE TABLE index_metadata(singleton,index_generation,index_revision);
+                CREATE TABLE native_revisions(id,native_revision_id);
+                CREATE TABLE semantic_pending_target(singleton,revision_id,native_revision_id,root_id);
+                CREATE TABLE semantic_pending_selections(revision_id,producer_id,batch_id,captured_pin,basis_pin,base_batch_id,base_captured_pin);
+                CREATE TABLE semantic_revision_raw_selections(revision_id,producer_id,batch_id,captured_pin,base_batch_id,base_captured_pin);
+                CREATE TABLE semantic_projection_origins(revision_id,producer_id,basis_pin);
+                CREATE TABLE semantic_raw_documents(capture_id,language,path);
+                CREATE TABLE native_version_capability_gaps(vid,kind);
+                CREATE TABLE revision_documents(revision_id,language,path,vid,PRIMARY KEY(revision_id,language,path));").unwrap();
+            let (c, n) = (semantic_pin_key(captured), semantic_pin_key(head));
+            db.execute(
+                "INSERT INTO index_metadata VALUES(1,?1,2)",
+                [head.index_generation.to_string()],
+            )
+            .unwrap();
+            for sql in [
+                "INSERT INTO native_revisions SELECT ?2,'n' WHERE ?1 IS NOT NULL",
+                "INSERT INTO semantic_pending_target SELECT 1,?2,'n','root' WHERE ?1 IS NOT NULL",
+                "INSERT INTO semantic_pending_selections VALUES(?2,'p',1,?1,?1,NULL,NULL)",
+                "INSERT INTO semantic_revision_raw_selections VALUES(?2,'p',1,?1,NULL,NULL)",
+                "INSERT INTO semantic_projection_origins VALUES(?2,'p',?1)",
+            ] {
+                db.execute(sql, [&c, &n]).unwrap();
+            }
+            let mut documents = Vec::new();
+            for language in ["javascript", "rust"] {
+                documents.extend((0..70).map(|i| (language, format!("src/a{i:02}"))));
+            }
+            documents.push(("rust", "src/lib.rs".into()));
+            documents.push(("rust", "src/z.rs".into()));
+            for (vid, (language, path)) in documents.iter().enumerate() {
+                for revision in [&c, &n] {
+                    db.execute(
+                        "INSERT INTO revision_documents VALUES(?1,?2,?3,?4)",
+                        params![revision, language, path, vid as i64],
+                    )
+                    .unwrap();
+                }
+            }
+            db.execute_batch(
+                "INSERT INTO semantic_raw_documents VALUES(5,'rust','src/lib.rs');
+                INSERT INTO native_version_capability_gaps
+                    SELECT vid,'reference' FROM revision_documents WHERE path='src/lib.rs' LIMIT 1;",
+            )
+            .unwrap();
+            db.execute_batch(&edit.replace("HEAD", &format!("'{n}'")))
+                .unwrap();
+            db
+        };
+        let cursor = || OriginalAdmissionCursor {
+            authority: Some(SourceAuthority {
+                batch_id: 1,
+                join_inputs: String::new(),
+                capture_id: 5,
+                artifact_hash: hash.clone(),
+                captured_pin: captured,
+                original_pin: captured,
+                producer: sem::Producer {
+                    id: "p".into(),
+                    version: "1".into(),
+                    executable_hash: hash.clone(),
+                    kind: sem::SemanticKind::Semantic,
+                    languages: vec![sem::Language::Javascript, sem::Language::Rust],
+                    position_encoding: sem::PositionEncoding::Utf8,
+                },
+                source_set_id: "sources".into(),
+                captured_revision_id: "c".into(),
+                source_manifest_hash: hash.clone(),
+                toolchain_hash: hash.clone(),
+                config_hash: hash.clone(),
+                dependency_hash: hash.clone(),
+                descriptor: descriptor.clone(),
+                target: target.clone(),
+                cache: false,
+            }),
+            phase: 4,
+            ..Default::default()
+        };
+        let cancel = CancelFlag::default();
+        let step = |db: &Connection, cursor: &mut OriginalAdmissionCursor| {
+            source_authority(
+                db,
+                &target,
+                &selection,
+                cursor,
+                "",
+                &BatchLimits::PRODUCTION,
+                &cancel,
+            )
+        };
+        let full = Some(PRODUCER_REFERENCE_INPUTS_CHANGED);
+        for (name, edit, steps, decision) in [
+            // A language of 70 takes 3 steps: 64, 6 and the empty page that ends it.
+            ("nothing changed", "", 5 + 7 + 6, None),
+            (
+                "changed: second pass, second page",
+                "UPDATE revision_documents SET vid=-1 WHERE revision_id=HEAD AND path='src/z.rs'",
+                5 + 3 + 1,
+                full,
+            ),
+            (
+                "added: third pass, second page",
+                "INSERT INTO revision_documents VALUES(HEAD,'rust','src/zz.rs',-1)",
+                5 + 7 + 3 + 1,
+                full,
+            ),
+            (
+                "the gapped document is excluded",
+                "DELETE FROM semantic_raw_documents;
+                UPDATE revision_documents SET vid=-1 WHERE revision_id=HEAD AND path='src/z.rs'",
+                6,
+                None,
+            ),
+        ] {
+            let db = fixture(edit);
+            let mut cursor = cursor();
+            let mut progress = 0;
+            let decided = loop {
+                // A cancel between two pages of one pass stops there.
+                if progress == 1 {
+                    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                    assert!(step(&db, &mut cursor).is_err(), "{name}");
+                    cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                match step(&db, &mut cursor).unwrap() {
+                    AuthorityStep::Progress => progress += 1,
+                    AuthorityStep::Eligible(_) => break None,
+                    AuthorityStep::Full(reason) => break Some(reason),
+                    AuthorityStep::Ineligible => panic!("{name}: ineligible"),
+                }
+            };
+            assert_eq!((progress, decided), (steps, decision), "{name}");
+        }
     }
 
     #[test]
