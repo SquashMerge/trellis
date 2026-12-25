@@ -186,6 +186,7 @@ fn explore_native_closure_published_hint_statuses_are_captured_and_retained() {
             &owner.syntax_id,
             Some(fixture.pin),
             None,
+            &std::time::Instant::now,
             std::time::Instant::now() + crate::testing::HANG_BACKSTOP,
             &mut || Ok(()),
         )
