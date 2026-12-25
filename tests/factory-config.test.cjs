@@ -664,13 +664,20 @@ test("a release waits for every job of its workflow", () => {
   const suite = jobs.get("suite");
   const runners = [...jobs.get("candidate").matchAll(/- os: (\S+)/g)].map((match) => match[1]);
   assert.equal(runners.length, 3);
+  assert.match(suite, /^    runs-on: \$\{\{ matrix\.os \}\}$/m);
   assert.deepEqual(suite.match(/^        os: \[(.*)\]$/m)[1].split(", ").sort(), runners.sort());
   assert.deepEqual(suite.match(/^        part: \[(.*)\]$/m)[1].split(", ").sort(), [...suite.matchAll(/- part: (\w+)\n +lanes:/g)].map((match) => match[1]).sort());
   // The lanes of a part go to every platform: an `os` in the entry would limit them to one.
   for (const entry of suite.split(/^ {10}- /m).slice(1).filter((entry) => /^ *lanes:/m.test(entry))) assert.doesNotMatch(entry.split("    runs-on:")[0], /\bos:/);
   assert.match(suite, /^      - name: Native suite lanes\n        if: matrix\.lanes\n        run: \.\/tools\/verify \$\{\{ matrix\.lanes \}\}$/m);
   assert.match(suite, /^ +- os: macos-15\n +part: metal$/m);
-  assert.match(suite, /^        if: matrix\.part == 'metal'\n(?: {8,}.*\n)*? {10}cargo nextest run .*--features test-support,metal$/m);
+  const metal = suite.match(/^        if: matrix\.part == 'metal'\n(?: {8,}.*\n)*? {8}run: \|\n((?: {10}.*\n?)+)/m)[1];
+  assert.deepEqual(metal.split("\n").map((line) => line.trim()).filter((line) => line.startsWith("cargo ")), [
+    "cargo clippy --locked --all-targets --no-default-features --features metal -- -D warnings",
+    "cargo nextest run --locked --all-targets --no-fail-fast --no-default-features --features test-support,metal",
+  ]);
+  // Each `lanes:` line holds nothing but lanes: a comment at its end would hide one that no longer runs.
+  for (const [line] of suite.matchAll(/^ *lanes:.*$/gm)) assert.match(line, /^ *lanes:(?: --lane \w+)+$/);
   const lanes = [...suite.matchAll(/--lane (\w+)/g)].map((match) => match[1]);
   const defaults = readFileSync(join(ROOT, "tools/verify"), "utf8").match(/^default_lanes="(.*)"$/m)[1];
   assert.deepEqual(lanes.sort(), defaults.split(" ").sort());
