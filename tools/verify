@@ -250,6 +250,8 @@ checks() {
   # The re-import identity harness's artifact rewrite and row digests (#1415).
   python3 tools/semantic-identity-test.py
   python3 -m unittest discover -s tools/semantic-contract/test -p 'test_*.py'
+  # The declaration IDs of the semantic-search parity reference corpus (#1904).
+  python3 tools/semantic-search/rebuild-reference-test.py
   python3 -m unittest discover -s tools/release -p 'test_*.py'
   python3 -m unittest discover -s tools/resident-ra -p 'test_*.py'
   python3 -m unittest discover -s tools/resident-pyrefly -p 'test_*.py'

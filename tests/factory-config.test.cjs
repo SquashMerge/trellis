@@ -458,6 +458,7 @@ if [ "\${FAKE_VERIFY_FAIL_SEMANTIC:-0}" = 1 ] && [ "$1" = tools/semantic-contrac
         ["python3", "tools/verify-61-combined-gate-test.py"],
         ["python3", "tools/semantic-identity-test.py"],
         ["python3", "-m", "unittest", "discover", "-s", "tools/semantic-contract/test", "-p", "test_*.py"],
+        ["python3", "tools/semantic-search/rebuild-reference-test.py"],
         ["python3", "-m", "unittest", "discover", "-s", "tools/release", "-p", "test_*.py"],
         ["python3", "-m", "unittest", "discover", "-s", "tools/resident-ra", "-p", "test_*.py"],
         ["python3", "-m", "unittest", "discover", "-s", "tools/resident-pyrefly", "-p", "test_*.py"],
