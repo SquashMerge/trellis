@@ -496,6 +496,11 @@ pub(super) fn waits_for_core(kind: &str, literal: &str, aspect: &str) -> bool {
     }
 }
 
+/// #1940: how an answer leaves out `rules` when the checkout has no rules file.
+fn no_rules_file() -> Value {
+    json!({"aspect":"rules","reason":"rules_not_found"})
+}
+
 /// Whether the call gave a `paths` filter.
 fn filtered(args: &serde_json::Map<String, Value>) -> bool {
     args.get("paths")
@@ -631,17 +636,22 @@ pub(super) fn attempt(
     if kind == Some("file") && !documents.iter().any(|document| document.path == literal) {
         return prospective_attempt(cx, args, response, sampled, pin, literal, check);
     }
-    let core_needed = match (kind, explicit) {
+    let needs_core = |ruled: bool| match (kind, explicit) {
         // A directory's `structure` takes the core itself, whatever its rules file says.
         (Some(kind), Some(aspects)) => aspects.iter().filter_map(Value::as_str).any(|aspect| {
-            !(kind == "directory" && aspect == "structure") && waits_for_core(kind, literal, aspect)
+            !(kind == "directory" && aspect == "structure")
+                && (ruled || aspect != "rules" || !matches!(kind, "file" | "directory"))
+                && waits_for_core(kind, literal, aspect)
         }),
         (Some("symbol"), None) => rust_module_path(literal).is_some(),
         _ => true,
     };
-    let strict = core_needed
+    let strict = needs_core(true)
         || explicit.is_some_and(|aspects| aspects.iter().any(|aspect| aspect == "rules"));
     let configuration = response.capture_architecture_configuration(strict)?;
+    // #1940: without a rules file `rules` is left out, so it needs no core either.
+    let ruled = configuration.config().is_some();
+    let core_needed = needs_core(ruled);
     let descriptor = configuration.descriptor();
     if let Some(route) = route {
         let hash = |configuration: &Value| configuration["contentHash"].clone();
@@ -843,6 +853,10 @@ pub(super) fn attempt(
         }
         if !applicable(kind, aspect, has_handler) {
             omitted.push(json!({"aspect":aspect,"reason":"not_applicable"}));
+            continue;
+        }
+        if aspect == "rules" && !ruled && kind != "rule" {
+            omitted.push(no_rules_file());
             continue;
         }
         // #1705: an explained instance's `limit` is its evidence sample, as explain's; it bounds
@@ -1501,7 +1515,10 @@ fn prospective_attempt(
         }
         let configuration = response.capture_architecture_configuration(true)?;
         // As for an indexed file, also when `paths` leaves this one out.
-        configuration.config().context("rules_not_found")?;
+        if configuration.config().is_none() {
+            omitted.push(no_rules_file());
+            continue;
+        }
         let mut meta = project::meta();
         meta["rules"] = configured_meta(configuration.descriptor());
         let mut rows = Vec::new();
@@ -1593,9 +1610,12 @@ fn workspace_attempt(
     } else {
         None
     };
+    let ruled = configuration
+        .as_ref()
+        .map_or(true, |configuration| configuration.config().is_some());
     let context = if requested
         .iter()
-        .any(|aspect| waits_for_core("workspace", ".", aspect))
+        .any(|aspect| (ruled || *aspect != "rules") && waits_for_core("workspace", ".", aspect))
     {
         Some(runtime.explore_architecture_context(response, configuration?, check)?)
     } else {
@@ -1641,6 +1661,10 @@ fn workspace_attempt(
         }
         if !applicable("workspace", aspect, false) {
             omitted.push(json!({"aspect":aspect,"reason":"not_applicable"}));
+            continue;
+        }
+        if aspect == "rules" && !ruled {
+            omitted.push(no_rules_file());
             continue;
         }
         let mut meta = project::meta();

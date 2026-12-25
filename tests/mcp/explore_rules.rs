@@ -115,24 +115,15 @@ async fn explore_workspace_1775_rules_parity_and_atomicity() {
         "aspects":["declaration","rules","endpoints"]}));
     assert_eq!(failed["error"]["code"], "deadline_exceeded", "{failed}");
     assert!(failed.get("data").is_none());
-    for (text, code) in [
-        (None, "rules_not_found"),
-        (Some("version=["), "invalid_rules"),
-    ] {
-        let mut files = crate::explore_catalog::files();
-        files.retain(|(path, _)| *path != ".trellis/rules.toml");
-        if let Some(text) = text {
-            files.push((".trellis/rules.toml", text));
-        }
-        let checkout = Checkout::with_files(&files).await;
-        let failed = checkout.session().explore(json!({"schemaVersion":1,
-            "target":".","kind":"workspace","aspects":["declaration","rules","endpoints"]}));
-        assert_eq!(failed["error"]["code"], code, "{failed}");
-        assert!(failed.get("data").is_none());
-        if code == "invalid_rules" {
-            assert!(failed["error"]["diagnostic"].is_object());
-        }
-    }
+    let mut files = crate::explore_catalog::files();
+    files.retain(|(path, _)| *path != ".trellis/rules.toml");
+    files.push((".trellis/rules.toml", "version=["));
+    let checkout = Checkout::with_files(&files).await;
+    let failed = checkout.session().explore(json!({"schemaVersion":1,
+        "target":".","kind":"workspace","aspects":["declaration","rules","endpoints"]}));
+    assert_eq!(failed["error"]["code"], "invalid_rules", "{failed}");
+    assert!(failed.get("data").is_none());
+    assert!(failed["error"]["diagnostic"].is_object());
 }
 
 /// Explore builds no core of its own when the published whole core is over budget

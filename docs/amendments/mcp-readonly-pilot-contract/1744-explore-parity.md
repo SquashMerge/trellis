@@ -53,6 +53,7 @@ passes the `trellis_rules_for` path validator (#1376). Any other such literal is
 - A path outside `paths` gives an empty section with total 0.
 - It fails `rules_not_found`, `invalid_rules`, `bounded_work` or `invalid_request`. Without a
   valid rules file it fails also when `paths` leaves the file out, as an indexed file does.
+  *Amended by [#1940: a missing rules file is an answer](1940-missing-rules-file.md): `rules` is left out as `rules_not_found`.*
 - With `kind:"file"`, this replaces the lookup failures of #1639 and #1705: a rule name, a tool
   name, the rules file's path or a mistyped path is a prospective file too. Every other kind,
   and no kind, keeps them.

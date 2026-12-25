@@ -367,28 +367,178 @@ async fn explore_prospective_file_answers_its_rules() {
     std::fs::remove_file(&rules).unwrap();
     for fields in &either {
         let answer = prospective(&mut session, fields.clone());
-        assert_eq!(answer["error"]["code"], "rules_not_found", "{answer}");
-        // #769: the message names the prompt that drafts the missing file.
-        let message = answer["error"]["message"].as_str().unwrap();
-        for hint in [
-            ".trellis/rules.toml",
-            "`trellis_propose_rules`",
-            "/mcp__trellis__trellis_propose_rules",
-        ] {
-            assert!(message.contains(hint), "{message}");
+        assert_eq!(left_out(&answer), RULES_NOT_FOUND, "{answer}");
+        assert_eq!(answer["data"]["sections"], json!([]));
+        assert_eq!(answer["data"]["resolved"]["identity"]["indexed"], false);
+    }
+}
+
+const RULES_NOT_FOUND: [(&str, &str); 1] = [("rules", "rules_not_found")];
+
+/// What a successful answer leaves out although it was asked for, with the reasons.
+fn left_out(answer: &Value) -> Vec<(&str, &str)> {
+    success(answer);
+    answer["data"]["omitted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["reason"] != "not_requested")
+        .map(|entry| {
+            (
+                entry["aspect"].as_str().unwrap(),
+                entry["reason"].as_str().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn sections(answer: &Value) -> Vec<&str> {
+    answer["data"]["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|section| section["aspect"].as_str().unwrap())
+        .collect()
+}
+
+/// #1940: without a rules file a plain call for a file or directory answers, although `rules`
+/// is among its defaults. So does every other call that asks for `rules`, except for a rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_rules_file_leaves_out_the_rules_and_nothing_else() {
+    let mut files = files();
+    files.retain(|(path, _)| *path != ".trellis/rules.toml");
+    let checkout = Checkout::with_files(&files).await;
+    let mut session = checkout.session();
+    for (target, kind, aspects, answered) in [
+        ("src/lib.rs", None, None, &["declaration", "references"][..]),
+        ("src", None, None, &["declaration", "references"]),
+        ("web", Some("app"), None, &[]),
+        (
+            ".",
+            Some("workspace"),
+            Some(&["rules", "structure"][..]),
+            &["structure"],
+        ),
+        (".", Some("workspace"), Some(&["rules"]), &[]),
+        (
+            "src/lib.rs::caller",
+            Some("symbol"),
+            Some(&["declaration", "rules"]),
+            &["declaration"],
+        ),
+        (
+            "src/lib.rs",
+            Some("file"),
+            Some(&["source", "rules"]),
+            &["source"],
+        ),
+        (
+            "GET /health",
+            Some("endpoint"),
+            Some(&["rules", "endpoints"]),
+            &["endpoints"],
+        ),
+        ("src/new.rs", Some("file"), None, &[]),
+    ] {
+        for detail in ["compact", "full"] {
+            let mut call = json!({"schemaVersion":1,"target":target,"detail":detail});
+            if let Some(kind) = kind {
+                call["kind"] = json!(kind);
+            }
+            if let Some(aspects) = aspects {
+                call["aspects"] = json!(aspects);
+            }
+            let answer = session.explore(call);
+            assert_eq!(left_out(&answer), RULES_NOT_FOUND, "{target}: {answer}");
+            assert_eq!(sections(&answer), answered, "{target}: {answer}");
         }
     }
-
-    // An indexed file fails the same way.
-    let unruled = Checkout::with_files(&[("src/lib.rs", "pub fn f() {}\n")]).await;
-    let mut session = unruled.session();
-    for target in ["src/lib.rs", "src/new.rs"] {
-        let answer = prospective(
-            &mut session,
-            json!({"target":target,"paths":["web/**"],"aspects":["rules"]}),
-        );
-        assert_eq!(answer["error"]["code"], "rules_not_found", "{answer}");
+    // Asked about a rule, there is nothing else to answer.
+    let rule = session.explore(json!({"schemaVersion":1,"target":"$layers","kind":"rule"}));
+    assert_eq!(rule["error"]["code"], "rules_not_found", "{rule}");
+    // #769: the message names the prompt that drafts the missing file.
+    let message = rule["error"]["message"].as_str().unwrap();
+    for hint in [
+        ".trellis/rules.toml",
+        "`trellis_propose_rules`",
+        "/mcp__trellis__trellis_propose_rules",
+    ] {
+        assert!(message.contains(hint), "{message}");
     }
+    // A file that can't be parsed is no missing one.
+    let rules = checkout.identity.root.join(".trellis/rules.toml");
+    std::fs::create_dir_all(rules.parent().unwrap()).unwrap();
+    std::fs::write(rules, "version = [").unwrap();
+    for call in [
+        json!({"schemaVersion":1,"target":"src/lib.rs"}),
+        json!({"schemaVersion":1,"target":"src"}),
+        json!({"schemaVersion":1,"target":".","kind":"workspace","aspects":["rules","structure"]}),
+        json!({"schemaVersion":1,"target":"src/lib.rs::caller","kind":"symbol",
+            "aspects":["declaration","rules"]}),
+    ] {
+        let answer = session.explore(call);
+        assert_eq!(answer["error"]["code"], "invalid_rules", "{answer}");
+    }
+}
+
+/// #1940: that there is no rules file is known before the architecture is built.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_rules_file_waits_for_no_build() {
+    use std::sync::{Arc, Mutex, mpsc};
+    let checkout = Checkout::new().await;
+    let runtime = checkout.runtime().await;
+    let scheduler = runtime.browser_scheduler().unwrap();
+    let (entered, reached) = mpsc::channel();
+    let (release, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    scheduler.set_architecture_hook_for_tests(Arc::new(move |point| {
+        if point == "architecture_apps" {
+            let _ = entered.send(());
+            let _ = held
+                .lock()
+                .unwrap()
+                .recv_timeout(trellis::testing::HANG_BACKSTOP);
+        }
+    }));
+    // Without its rules file the checkout needs another core, which stays in its last step.
+    std::fs::remove_file(checkout.identity.root.join(".trellis/rules.toml")).unwrap();
+    scheduler.architecture_hint();
+    reached
+        .recv_timeout(trellis::testing::HANG_BACKSTOP)
+        .unwrap();
+    // A call that finds the core building spends its wait at once, but not its answer reserve.
+    let clock = Arc::downgrade(&runtime);
+    runtime.set_mcp_building_gate_for_tests(Arc::new(move || {
+        clock
+            .upgrade()
+            .unwrap()
+            .advance_mcp_clock_for_tests(std::time::Duration::from_secs(4));
+    }));
+    let clock = runtime.clone();
+    let mut session = checkout.hooked(trellis::mcp::TransportHooksForTests {
+        paused_clock_for_tests: Some(Arc::new(move || clock.mcp_call_clock_now_for_tests())),
+        ..Default::default()
+    });
+    for (target, kind, aspects, answered) in [
+        (
+            ".",
+            "workspace",
+            &["declaration", "rules"][..],
+            &["declaration"][..],
+        ),
+        ("src/lib.rs", "file", &["rules"], &[]),
+        ("src", "directory", &["rules", "metrics"], &["metrics"]),
+        ("src/new.rs", "file", &["rules"], &[]),
+    ] {
+        let answer = session
+            .explore(json!({"schemaVersion":1,"target":target,"kind":kind,"aspects":aspects}));
+        assert_eq!(left_out(&answer), RULES_NOT_FOUND, "{target}: {answer}");
+        assert_eq!(sections(&answer), answered, "{target}: {answer}");
+    }
+    let building = session.explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
+        "aspects":["rules","structure"]}));
+    assert_eq!(building["error"]["code"], "building", "{building}");
+    release.send(()).unwrap();
 }
 
 /// #1569: the head's manifests decide which nested Cargo workspaces are apps, and a nested
