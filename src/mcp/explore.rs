@@ -106,6 +106,17 @@ pub(super) fn failed(id: &Value, error: anyhow::Error) -> anyhow::Result<Value> 
     {
         return Err(error);
     }
+    // #1877: the owner tries this build again by itself.
+    if error
+        .downcast_ref::<crate::http::architecture::BuildMayPass>()
+        .is_some()
+    {
+        let mut failure = super::tools::failure(id, "store_unavailable");
+        failure["error"]["retryable"] = json!(true);
+        failure["error"]["message"] =
+            json!("The architecture build failed and will be tried again; retry later");
+        return Ok(failure);
+    }
     let failure = super::architecture::failure(id, &error);
     if matches!(
         failure["error"]["code"].as_str(),

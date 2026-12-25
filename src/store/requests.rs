@@ -1463,6 +1463,8 @@ impl Store {
     ) -> Result<Request> {
         // In flight from before the transaction until after the wake.
         let _in_flight = self.enqueue_in_flight();
+        #[cfg(feature = "test-support")]
+        self.publication_gate.test_before_enqueue.run();
         self.identity.verify()?;
         let selected = std::fs::symlink_metadata(root)?;
         ensure!(
@@ -2103,6 +2105,19 @@ impl Store {
     /// not a terminal COMMIT: callers must re-read and report the queue failure.
     pub(crate) fn notify_request_queue_unavailable(&self) {
         self.publication_gate.notify_terminal();
+    }
+
+    /// Wake request waiters after their runtime closed: no worker is left to finish what
+    /// they wait for, so they re-read and end (#1889).
+    pub(crate) fn wake_request_waiters(&self) {
+        self.publication_gate.notify_terminal();
+    }
+
+    /// Pause the next enqueue on this queue before its root checks and transaction.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_before_enqueue_hook_for_tests(&self, hook: impl FnOnce() + Send + 'static) {
+        self.publication_gate.test_before_enqueue.set(hook);
     }
 
     /// Run once while a request waiter holds the generation lock, just before

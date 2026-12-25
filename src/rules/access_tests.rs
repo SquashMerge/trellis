@@ -5,7 +5,12 @@ use std::sync::atomic::AtomicBool;
 
 /// The admitted snapshot of `files`, indexed with no producer evidence.
 pub(super) fn snapshot(files: &[(&str, &str)]) -> Snapshot {
-    let root = tempfile::tempdir().unwrap();
+    snapshot_in(&tempfile::tempdir().unwrap(), files)
+}
+
+/// `files` in the checkout `root`. Declaration IDs hold the checkout's source set, so the
+/// revisions that a diff compares must share one.
+pub(super) fn snapshot_in(root: &tempfile::TempDir, files: &[(&str, &str)]) -> Snapshot {
     for (path, text) in files {
         let path = root.path().join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

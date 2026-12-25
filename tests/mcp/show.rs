@@ -840,7 +840,7 @@ async fn show_plain_targets_with_an_invalid_rules_file() {
 }
 
 /// Each answer satisfies its full and its advertised output schema.
-fn matches_both_schemas(answers: &[(&str, Value)]) {
+pub(crate) fn matches_both_schemas(answers: &[(&str, Value)]) {
     use trellis::mcp::catalog::{OutputSchemas, ToolSet, advertised};
     let schema = |schemas, name: &str| {
         advertised(schemas, ToolSet::Default)
