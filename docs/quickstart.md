@@ -9,7 +9,7 @@ See [known limitations](known-limitations.md) before you rely on it.
 Check the [GitHub Releases page](https://github.com/SquashMerge/trellis/releases) for published
 archives. The commands below use `0.3.0` as an example; they do not mean that version has
 been published. Set `VERSION` to an available release. Archives up to 0.2.4 hold only `trellis`,
-so leave the two drivers out of the `install` line for those. Manual and pull-request workflow
+so leave the two drivers out of the `install` and `xattr` lines for those. Manual and pull-request workflow
 artifacts are candidates, not published releases; see [Release builds](releases.md).
 
 | Platform | Target name |
@@ -30,7 +30,7 @@ curl -fLO "$BASE/trellis-$VERSION-$TARGET.tar.gz.sha256"
 shasum -a 256 -c "trellis-$VERSION-$TARGET.tar.gz.sha256"   # Linux: sha256sum -c
 tar xzf "trellis-$VERSION-$TARGET.tar.gz"
 # Only for a browser download on macOS, and before installing, because install copies the flag:
-# xattr -d com.apple.quarantine trellis trellis-*-driver
+# xattr -d com.apple.quarantine trellis trellis-rust-analyzer-driver trellis-pyrefly-driver
 mkdir -p ~/.local/bin
 install -m 755 trellis trellis-rust-analyzer-driver trellis-pyrefly-driver ~/.local/bin/
 export PATH="$HOME/.local/bin:$PATH"
@@ -606,7 +606,7 @@ trellis status | jq '.semanticLanguages[] | {language, semanticState, semanticPr
 
 - **MCP answers** about calls and references say it for that answer, in `completeness.status`. For calls, a file with a gap that can't matter to your question doesn't make the answer partial. For references it still does ([#1789](https://github.com/SquashMerge/trellis/issues/1789)).
   - `complete`: every site that Trellis can see by name is accounted for. `completeness.limits` names what it can't see that way, such as aliases, function values, re-exports and dynamic dispatch. A function that is only passed as a callback can be `complete` with 0 callers. See [what `complete` leaves out](known-limitations.md#what-complete-leaves-out).
-  - `textual` (callers only): Trellis can't prove the list is complete, but a text search of the code it couldn't measure doesn't find the name either, apart from the places listed in `gapCandidates`.
+  - `textual` (callers only): Trellis can't prove the list is complete, but a text search of the code it couldn't measure doesn't find the name either, apart from the places listed in `gapCandidates`. That search can't see names that a macro puts together, or files that a build generates and Rust includes from `OUT_DIR`; `unverifiedIncludes` counts the files with such an include.
   - `partial`: something may be missing, or the answer was cut off. `completeness` and `warnings` say what.
 - **`trellis status`** counts each language's files as complete, partial or failed under `coverage`. `coverage.summary` gives the common reasons, failed first, such as `partial: 1 · native macro/attribute gaps only` or `failed: 2 · not in producer output; partial: 1 · native macro/attribute gaps only`.
 - **`failed` under `coverage`** means the imported evidence doesn't cover a file. Usually the file wasn't compiled, as with Rust behind a feature that no target requires (see [Project settings](#project-settings)), or it changed after the import.

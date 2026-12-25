@@ -35,7 +35,13 @@ A `complete` answer about calls accounts for every call that Trellis can see by 
 - **For callers:** aliases, function values, re-exports, dynamic dispatch, implicit calls and procedural macros.
 - **For callees:** function values, dynamic dispatch, implicit calls and procedural macros.
 
-So a function that is only passed as a callback, or reached only through an interface, can have 0 callers in a `complete` answer. Search for its references before you treat it as unused. A `complete` answer about references has limits of its own, by language, and also lists them.
+**0 callers in a `complete` answer doesn't prove that a function is unused.** Search the repository's text for its name. That also finds calls that Trellis misses in a [Rust file that several modules load](#rust-files-that-several-modules-load). Trellis's own reference answers don't replace that search: they are about files, not single functions, and leave out uses within the same file, such as a callback passed on where it is defined.
+
+A function can be in use even if its name appears nowhere else:
+
+- it is reached through a trait or an interface, or the language calls it, such as Rust's `Drop` and `Display` or Python's `__iter__`;
+- an attribute or a macro uses it, or builds its name;
+- it is public or exported, and called from outside the repository.
 
 ### Rust macros
 
@@ -50,7 +56,7 @@ Everything else stays opaque, including `json!`, your own macros, macro definiti
 
 **With rust-analyzer's [resident server](quickstart.md#keep-evidence-fresh-with-a-resident-server),** the lists of a function's callers and callees also include calls inside other macros and calls that a macro writes itself. These limits remain:
 
-- **Only the server finds them.** A manual `producer run` doesn't, and neither does an automatic run that couldn't use the server; after such an automatic run, Trellis says that calls written by macros may be missing. With the server set up, Trellis follows each manual run with an automatic one that adds them.
+- **Only the server finds them.** A manual `producer run` doesn't, and neither does an automatic run that couldn't use the server; after such an automatic run, Trellis says that calls written by macros may be missing. With the server set up, Trellis follows a manual run with an automatic one that adds them, unless the manual run used other settings, such as `--cargo-features`.
 - **Functions that a macro creates aren't listed as declarations,** so calls to them have no target ([#1690](https://github.com/SquashMerge/trellis/issues/1690)).
 - **Large repositories can pass a size limit.** The list of macro-written calls may take 128 MiB per run. Past that, the run falls back to the normal command and has none of them ([#1849](https://github.com/SquashMerge/trellis/issues/1849)).
 - **Reference answers for Rust are rarely `complete`,** because any file with an opaque macro counts as a possible gap, whatever you asked about ([#1789](https://github.com/SquashMerge/trellis/issues/1789)).
