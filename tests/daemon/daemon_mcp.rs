@@ -1707,7 +1707,11 @@ fn check_legacy_synthetic_reattach_cancel(cancel_id: u64, fail_setup: bool) {
         }),
     );
     assert_eq!(call["id"], 6, "{call}");
-    assert!(described(&call), "{call}");
+    if fake.is_some() {
+        assert_eq!(call["result"]["isError"], false, "{call}");
+    } else {
+        assert!(described(&call), "{call}");
+    }
     if let Some(fake) = fake {
         fake.join().unwrap();
     }
