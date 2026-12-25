@@ -127,12 +127,13 @@ fn remove_if_dead(
     else {
         return false;
     };
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    let locked = lock.metadata();
+    let Ok(lock) = super::HeldLock::acquire(lock) else {
         return false;
-    }
+    };
     // The locked directory must still be the one at this name: a sweep that
     // removed it first lets an owner create a new one in its place.
-    let (Ok(locked), Ok(named)) = (lock.metadata(), fs::symlink_metadata(dir)) else {
+    let (Ok(locked), Ok(named)) = (locked, fs::symlink_metadata(dir)) else {
         return false;
     };
     if (locked.dev(), locked.ino()) != (named.dev(), named.ino()) || !stale(&named, now) {

@@ -38,6 +38,8 @@ underlying relation. Compact sections retain:
 
 *Proposed amendment [#1672: slim compact rows](1672-slim-compact-rows.md) replaces the Declaration, Calls, Membership and References rows and adds section `meta.defaults`.*
 
+*Amended by [#1852: shorter rows, the checker's and governance's included](1852-short-compact-answers.md#rows).*
+
 Structural locations are `fresh` at the admitted index, not necessarily in the
 working tree, and do not imply semantic proof. Calls retain their effective
 freshness unchanged. Reference and checker rows that aggregate evidence retain
@@ -56,6 +58,8 @@ are full-only.
 *Amended by [#1684: retain separate reference coverage and proof metadata in compact and full detail](1684-producer-references-in-native-gaps.md#explore-and-architecture-display).*
 
 *Proposed amendment [#1672: compact metadata](1672-slim-compact-rows.md#compact-metadata) gives compact reference limitations as codes.*
+
+*Amended by [#1852: warnings are codes, and metadata is one status with its counts](1852-short-compact-answers.md#warnings-are-codes).*
 
 ## Failures, partial results, paging and bounds
 

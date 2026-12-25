@@ -137,6 +137,7 @@ pub(super) fn fixture(
                 McpFindSymbolWithLines {
                     source: McpItemSource {
                         stable_lookup_key: None,
+                        in_macro: false,
                         document: McpDocumentVersion {
                             document: (*symbol.declaration.document).clone(),
                             revision_id: symbol.declaration.revision_id.to_string(),
@@ -181,6 +182,7 @@ pub(super) fn with_lines(result: McpOutgoing) -> McpOutgoingWithLines {
                 selected,
                 source: McpItemSource {
                     stable_lookup_key: None,
+                    in_macro: false,
                     document: owner_doc.clone(),
                     lines: Some(McpLines { start: 1, end: 1 }),
                 },
@@ -194,6 +196,7 @@ pub(super) fn with_lines(result: McpOutgoing) -> McpOutgoingWithLines {
             selected: result.owner,
             source: McpItemSource {
                 stable_lookup_key: None,
+                in_macro: false,
                 document: owner_doc,
                 lines: Some(McpLines { start: 1, end: 1 }),
             },

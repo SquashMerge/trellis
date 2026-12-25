@@ -210,7 +210,7 @@ async fn explore_caller_rows_carry_keys_that_round_trip() {
     for (row, detailed) in callers.iter().zip(&detailed) {
         assert!(row.get("ownerSyntaxId").is_none(), "{row}");
         let resolved = session.explore(json!({"schemaVersion":1,
-            "target":row["callerLookupKey"],"aspects":["declaration"]}));
+            "target":row["callerLookupKey"],"aspects":["declaration"],"detail":"full"}));
         success(&resolved);
         assert_eq!(
             resolved["data"]["resolved"]["identity"]["syntaxId"], detailed["ownerSyntaxId"],

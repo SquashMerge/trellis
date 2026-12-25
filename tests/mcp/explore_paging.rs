@@ -181,8 +181,8 @@ async fn explore_workspace_1775_declaration_cursor_and_fit() {
         );
         success(&whole);
         let declaration = section(&whole, "declaration");
-        let fixed = declaration["rows"].as_array().unwrap()[..6].to_vec();
-        let expected = declaration["rows"].as_array().unwrap()[6..].to_vec();
+        let mut fixed = crate::explore_catalog::typed_rows(declaration);
+        let expected = fixed.split_off(6);
         assert_eq!(declaration["page"]["total"], expected.len());
         assert!(expected.len() > 1);
         let mut actual = Vec::new();
@@ -196,7 +196,7 @@ async fn explore_workspace_1775_declaration_cursor_and_fit() {
             );
             success(&page);
             let declaration = section(&page, "declaration");
-            let values = declaration["rows"].as_array().unwrap();
+            let values = crate::explore_catalog::typed_rows(declaration);
             assert_eq!(&values[..6], fixed.as_slice());
             assert_eq!(values.len(), 7);
             assert_eq!(rows(declaration, "language").len(), 5);
@@ -207,7 +207,10 @@ async fn explore_workspace_1775_declaration_cursor_and_fit() {
         let end = session.explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
             "detail":detail,"aspects":["declaration"],"offset":expected.len()}));
         success(&end);
-        assert_eq!(section(&end, "declaration")["rows"], json!(fixed));
+        assert_eq!(
+            crate::explore_catalog::typed_rows(section(&end, "declaration")),
+            fixed
+        );
         assert_eq!(
             section(&end, "declaration")["page"]["nextOffset"],
             Value::Null
@@ -533,7 +536,7 @@ async fn explore_paging_shared_layer_policy_rows_page_compactly() {
     let rules = section(&first, "rules");
     let total = rules["page"]["total"].as_u64().unwrap();
     assert!(serde_json::to_vec(rules).unwrap().len() <= 24_576);
-    let mut rows = rules["rows"].as_array().unwrap().clone();
+    let mut rows = crate::explore_catalog::typed_rows(rules);
     let mut next = rules["page"]["nextOffset"].as_u64();
     assert!(next.is_some(), "{APPS}² policy rows fit one page");
     assert_eq!(first["truncated"], false);
@@ -553,7 +556,7 @@ async fn explore_paging_shared_layer_policy_rows_page_compactly() {
         success(&page);
         let rules = section(&page, "rules");
         assert_eq!(rules["page"]["total"], total);
-        rows.extend(rules["rows"].as_array().unwrap().iter().cloned());
+        rows.extend(crate::explore_catalog::typed_rows(rules));
         next = rules["page"]["nextOffset"].as_u64();
     }
     assert_eq!(rows.len() as u64, total);
@@ -567,22 +570,20 @@ async fn explore_paging_shared_layer_policy_rows_page_compactly() {
         .iter()
         .map(|row| {
             (
-                row["sourceApp"]["ordinal"].as_u64().unwrap(),
-                row["destinationApp"]["ordinal"].as_u64().unwrap(),
+                row["sourceApp"].as_u64().unwrap(),
+                row["destinationApp"].as_u64().unwrap(),
             )
         })
         .collect();
     assert_eq!(pairs.len(), APPS * APPS);
     for row in dependencies {
-        assert_eq!(row["source"]["name"], "shared");
-        // A layer is named by identity and name; its app list is not copied into each row.
-        assert!(row["source"].get("apps").is_none(), "{row}");
-        assert!(row["destination"].get("apps").is_none(), "{row}");
+        assert_eq!(row["source"], "shared");
+        assert_eq!(row["destination"], "shared");
     }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_call_page_continues_after_native_rows() {
-    use crate::explore_catalog::{Checkout, section, success};
+    use crate::explore_catalog::{Checkout, codes, completeness, section, success, typed_rows};
     use crate::graph_query_store::ReferenceCheckout;
     use serde_json::json;
     use trellis::mcp::catalog::ToolSet;
@@ -598,42 +599,48 @@ async fn explore_call_page_continues_after_native_rows() {
     for detail in ["compact", "full"] {
         let mut arguments = json!({"schemaVersion":1,"kind":"symbol","target":"src/lib.rs::caller",
             "aspects":["callees"],"limit":1,"detail":detail});
-        let first = session.explore(arguments.clone());
-        success(&first);
-        let first = section(&first, "callees");
-        assert_eq!(first["rows"][0]["type"], "outgoing_call");
+        let first_answer = session.explore(arguments.clone());
+        success(&first_answer);
+        let first = section(&first_answer, "callees");
+        assert_eq!(typed_rows(first)[0]["type"], "outgoing_call");
         // #1790: the native call carries the native status, scoped to native calls.
         assert_eq!(first["rows"][0]["row"]["list"]["scope"], "nativeCalls");
         assert_eq!(
             crate::list_status::section_cursor(first),
             json!({"offset":0,"nextOffset":1,"total":2})
         );
-        assert_eq!(
-            first["meta"]["native"]["outgoing"]["completeness"]["truncated"], true,
-            "#1783: a page with a next offset is never the whole section"
-        );
-        // #1783: the labels say so too, as the classic call tools' do.
-        assert_eq!(first["meta"]["labels"]["truncated"], true);
-        assert_eq!(first["meta"]["labels"]["truncationReason"], "limit");
-        assert_eq!(first["meta"]["referenceProvenance"], json!([]));
+        // #1783: a page with a next offset is never the whole section, and the labels say so
+        // too, as the classic call tools' do. A compact answer's are the envelope's (#1852).
+        assert_eq!(first_answer["truncated"], true);
+        assert_eq!(first_answer["truncationReason"], "limit");
+        if detail == "full" {
+            assert_eq!(completeness(first)["truncated"], true, "{first}");
+            assert_eq!(first["meta"]["labels"]["truncated"], true);
+            assert_eq!(first["meta"]["labels"]["truncationReason"], "limit");
+            assert_eq!(first["meta"]["referenceProvenance"], json!([]));
+        }
         arguments["offset"] = first["page"]["nextOffset"].clone();
-        let next = session.explore(arguments.clone());
-        success(&next);
+        let next_answer = session.explore(arguments.clone());
+        success(&next_answer);
         let mut pinned = arguments.clone();
-        pinned["expectedBasis"] = next["basis"].clone();
+        pinned["expectedBasis"] = next_answer["basis"].clone();
         let pinned = session.explore(pinned);
         success(&pinned);
-        let pinned = &section(&pinned, "callees")["meta"]["native"]["outgoing"]["completeness"];
-        let next = section(&next, "callees");
-        let unpinned = &next["meta"]["native"]["outgoing"]["completeness"];
+        let pinned = completeness(section(&pinned, "callees"));
+        let next = section(&next_answer, "callees");
+        assert_eq!(typed_rows(next)[0]["type"], "references");
+        let unpinned = completeness(next);
         assert_eq!(unpinned["status"], "partial");
-        assert_eq!(unpinned["truncated"], false);
-        let note = unpinned["note"].as_str().unwrap();
-        assert!(note.contains("pass expectedBasis"), "{note}");
+        assert!(!codes(&next_answer).is_empty(), "{next_answer}");
+        assert_eq!(next_answer["truncated"], false);
         // The same last page, pinned, counts the whole relation.
         assert_eq!(pinned["boundSites"], 1, "{pinned}");
-        assert_ne!(pinned["note"], unpinned["note"]);
-        assert_eq!(next["rows"][0]["type"], "references");
+        if detail == "full" {
+            assert_eq!(unpinned["truncated"], false);
+            let note = unpinned["note"].as_str().unwrap();
+            assert!(note.contains("pass expectedBasis"), "{note}");
+            assert_ne!(pinned["note"], unpinned["note"]);
+        }
         // #1790: a page that starts in the producer segment has no native call to mark, and a
         // producer reference never carries the native status.
         assert!(next["rows"][0]["row"].get("list").is_none(), "{next}");
@@ -642,13 +649,13 @@ async fn explore_call_page_continues_after_native_rows() {
             json!({"offset":1,"nextOffset":null,"total":2})
         );
         assert_eq!(
-            next["meta"]["native"]["outgoing"]["completeness"]["boundSites"], 0,
+            unpinned["boundSites"], 0,
             "#1700: an unpinned later page counts its own native calls"
         );
-        assert_eq!(next["meta"]["labels"]["truncated"], false);
+        // A compact row has no proof (#1852).
         assert_eq!(
-            next["rows"][0]["row"]["provenanceId"],
-            next["meta"]["referenceProvenance"][0]["id"]
+            next["rows"][0]["row"].get("provenanceId"),
+            next["meta"]["referenceProvenance"][0].get("id")
         );
         arguments["offset"] = json!(2);
         let end = session.explore(arguments.clone());
@@ -659,7 +666,9 @@ async fn explore_call_page_continues_after_native_rows() {
             crate::list_status::section_cursor(end),
             json!({"offset":2,"nextOffset":null,"total":2})
         );
-        assert_eq!(end["meta"]["referenceProvenance"], json!([]));
+        if detail == "full" {
+            assert_eq!(end["meta"]["referenceProvenance"], json!([]));
+        }
 
         arguments["offset"] = json!(3);
         assert_eq!(
@@ -731,17 +740,17 @@ async fn explore_reference_byte_cut_resumes_the_first_unreturned_row() {
             let page = section(&answer, "callees");
             assert_eq!(page["page"]["total"], REFERENCES + 1);
             assert_eq!(page["page"]["offset"], offset);
-            let rows = page["rows"].as_array().unwrap();
+            let rows = crate::explore_catalog::typed_rows(page);
             let proof_ids = page["meta"]["referenceProvenance"]
                 .as_array()
-                .unwrap()
-                .iter()
+                .into_iter()
+                .flatten()
                 .map(|proof| proof["id"].as_str().unwrap())
                 .collect::<BTreeSet<_>>();
             let mut used = BTreeSet::new();
-            for row in rows {
+            for row in &rows {
                 if row["type"] == "references" {
-                    used.insert(row["row"]["provenanceId"].as_str().unwrap());
+                    used.extend(row["row"]["provenanceId"].as_str());
                     emitted.push(row["row"].clone());
                 } else {
                     assert_eq!(offset, 0, "native row appeared after a reference");
@@ -749,17 +758,20 @@ async fn explore_reference_byte_cut_resumes_the_first_unreturned_row() {
                 }
             }
             assert_eq!(used, proof_ids);
-            assert_eq!(
-                page["meta"]["labels"]["truncated"],
-                page["page"]["nextOffset"].is_number(),
-                "{page}"
-            );
+            if detail == "full" {
+                assert_eq!(
+                    page["meta"]["labels"]["truncated"],
+                    page["page"]["nextOffset"].is_number(),
+                    "{page}"
+                );
+            }
             let Some(next) = page["page"]["nextOffset"].as_u64() else {
                 break;
             };
             assert_eq!(next, offset + rows.len() as u64);
             assert!(next > offset);
-            if offset == 0 {
+            // Fifty compact rows fit one page (#1852).
+            if offset == 0 && detail == "full" {
                 assert!(
                     next < 50,
                     "the first page must cut on bytes, not just limit"
@@ -768,6 +780,14 @@ async fn explore_reference_byte_cut_resumes_the_first_unreturned_row() {
             offset = next;
         }
         assert_eq!(emitted.len(), usize::from(REFERENCES));
-        assert_eq!(&emitted[..sample_items.len()], sample_items);
+        // A compact Explore row leaves out what the tool's row proves it with (#1852).
+        for (row, item) in emitted.iter().zip(sample_items) {
+            if detail == "full" {
+                assert_eq!(row, item);
+            }
+            for (field, value) in row.as_object().unwrap() {
+                assert_eq!(value, &item[field], "{field}: {row}");
+            }
+        }
     }
 }
