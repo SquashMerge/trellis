@@ -89,10 +89,11 @@ jobs:
         run: |
           echo "TRELLIS_BUILD_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
-      # Compiling the trellis crate's tests can pass a Linux runner's 16 GB of memory and its
-      # built-in swap; the runner is then shut down mid-step (#1675).
-      - name: Add swap for the native suite
-        if: runner.os == 'Linux'
+      # Compiling the trellis crate's tests can pass a Linux runner's 16 GB of memory and its 3 GB
+      # of built-in swap; the runner is then shut down mid-step (#1675). On 2026-12-25 the tests
+      # job swapped out 4 GB on x86_64 and 8 GB on arm64, and the checks job nothing.
+      - name: Add swap for the tests
+        if: runner.os == 'Linux' && matrix.part == 'tests'
         run: |
           sudo fallocate -l 16G /swapfile-native-suite || sudo dd if=/dev/zero of=/swapfile-native-suite bs=1M count=16384 status=none
           sudo chmod 600 /swapfile-native-suite
@@ -105,9 +106,6 @@ jobs:
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pw-browsers
           TRELLIS_BROWSER_SYSTEM_DEPS: ${{ runner.os == 'Linux' && '1' || '' }}
-      - name: Report swap use
-        if: always() && runner.os == 'Linux'
-        run: grep -E '^pswp(in|out) ' /proc/vmstat
       - name: Metal feature tests
         if: matrix.part == 'metal'
         env:
