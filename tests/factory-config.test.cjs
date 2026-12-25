@@ -654,9 +654,9 @@ test("a release waits for every job of its workflow", () => {
   const publish = jobs.get("publish");
   const needs = publish.match(/^    needs: \[(.*)\]$/m)[1].split(", ");
   assert.deepEqual(needs.sort(), [...jobs.keys()].filter((name) => name !== "publish").sort());
-  assert.doesNotMatch(publish.match(/^    if: (.*)$/m)[1], /\b(always|failure|cancelled|success)\(/);
+  assert.equal(publish.match(/^    if: (.*)$/m)[1], "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')");
   for (const [name, job] of jobs) {
-    assert.doesNotMatch(job, /continue-on-error/, name);
+    assert.doesNotMatch(job, /continue-on-error|\|\| true|^ +exclude:/m, name);
     if (name !== "publish") assert.doesNotMatch(job, /^    if:/m, name);
   }
   // Each candidate's platform runs the suite, whose parts are ./tools/verify's default lanes.
@@ -665,6 +665,8 @@ test("a release waits for every job of its workflow", () => {
   assert.equal(runners.length, 3);
   assert.deepEqual(suite.match(/^        os: \[(.*)\]$/m)[1].split(", ").sort(), runners.sort());
   assert.deepEqual(suite.match(/^        part: \[(.*)\]$/m)[1].split(", ").sort(), [...suite.matchAll(/- part: (\w+)\n +lanes:/g)].map((match) => match[1]).sort());
+  assert.match(suite, /^ +- os: macos-15\n +part: metal$/m);
+  assert.match(suite, /^        if: matrix\.part == 'metal'\n(?: {8,}.*\n)*? {10}cargo nextest run .*--features test-support,metal$/m);
   const lanes = [...suite.matchAll(/--lane (\w+)/g)].map((match) => match[1]);
   const defaults = readFileSync(join(ROOT, "tools/verify"), "utf8").match(/^default_lanes="(.*)"$/m)[1];
   assert.deepEqual(lanes.sort(), defaults.split(" ").sort());
