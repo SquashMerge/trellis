@@ -59,9 +59,8 @@ same-name/trait: unproven: dispatch/src/lib.rs:61:35 `act`
 same-name/trait: unproven: dispatch/src/lib.rs:61:59 `act`
 
 # One token is `Left`'s method in the library and `Right`'s in the test build. The producer sees one of
-# them, so the answer for the other leaves the caller out, and says that it leaves out one it can't prove.
-trait-by-build/left-implementation: missing: relations/src/lib.rs:97 `side`
-trait-by-build/left-implementation: textual but for callers left out: relations/src/lib.rs:97 `side`
+# them, so the answer for the other lists the call as one that points elsewhere, without proof.
+trait-by-build/left-implementation: points elsewhere: relations/src/lib.rs:97 `side`
 
 # Two builds, or a nested or shadowing name: Trellis leaves the call it lists unbound.
 library-and-binary/binary: missing: twice/src/shared.rs:7:18 `selected`

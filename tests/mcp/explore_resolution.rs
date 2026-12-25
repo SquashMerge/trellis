@@ -115,6 +115,20 @@ async fn explore_resolution_same_name_symbols_return_candidates() {
     }
 }
 
+/// A file's path can itself have `::`. Its symbols' lookup keys still resolve, and name it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_resolution_keeps_delimiters_in_a_files_path() {
+    let checkout =
+        Checkout::with_files(&[("src::lib.rs", "struct Store;\nimpl Store { fn run() {} }\n")])
+            .await;
+    let key = "src::lib.rs::Store::run";
+    let answer = checkout
+        .session()
+        .explore(json!({"schemaVersion":1,"target":key}));
+    success(&answer);
+    assert_eq!(answer["data"]["resolved"]["lookupKey"], key, "{answer}");
+}
+
 /// An unknown target, and a known one asked for as another kind, fail `not_found` with
 /// no data; an invalid kind or aspect fails validation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -234,6 +248,12 @@ async fn explore_lookup_unsupported_targets_do_not_override_exact_resolution() {
         assert_eq!(answer["error"]["retryable"], false);
         assert!(answer.get("data").is_none());
         assert!(answer["error"].get("tool").is_none(), "{answer}");
+        if target == "trellis_read_source" {
+            assert_eq!(
+                answer["error"]["message"],
+                "This tool was removed; use trellis_explore or trellis_search"
+            );
+        }
     }
     for target in ["trellis_show", "caller"] {
         let answer = session.explore(json!({"schemaVersion":1,"target":target}));

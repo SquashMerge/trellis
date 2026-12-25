@@ -368,6 +368,15 @@ async fn explore_prospective_file_answers_its_rules() {
     for fields in &either {
         let answer = prospective(&mut session, fields.clone());
         assert_eq!(answer["error"]["code"], "rules_not_found", "{answer}");
+        // #769: the message names the prompt that drafts the missing file.
+        let message = answer["error"]["message"].as_str().unwrap();
+        for hint in [
+            ".trellis/rules.toml",
+            "`trellis_propose_rules`",
+            "/mcp__trellis__trellis_propose_rules",
+        ] {
+            assert!(message.contains(hint), "{message}");
+        }
     }
 
     // An indexed file fails the same way.

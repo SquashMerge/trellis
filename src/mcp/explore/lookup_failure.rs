@@ -44,6 +44,26 @@ pub(super) fn answer(
     Ok(result)
 }
 
+/// The tools 0.3 removed (#1744). They stay here as data: an older instruction or transcript
+/// can still name one.
+const REMOVED_TOOLS: [&str; 15] = [
+    "trellis_workspace_describe",
+    "trellis_find_symbols",
+    "trellis_search_symbols",
+    "trellis_declaration",
+    "trellis_outgoing_calls",
+    "trellis_incoming_calls",
+    "trellis_read_source",
+    "trellis_call_graph",
+    "trellis_references",
+    "trellis_rules_check",
+    "trellis_rules_explain",
+    "trellis_endpoints",
+    "trellis_rules_diff",
+    "trellis_rules_for",
+    "trellis_metrics",
+];
+
 fn unsupported(
     id: &Value,
     literal: &str,
@@ -60,8 +80,10 @@ fn unsupported(
         // Only an explicit other kind misses a rule's name.
         error["alternative"] = json!({"kind":"rule","target":literal});
         "For a rule, pass kind \"rule\""
+    } else if REMOVED_TOOLS.contains(&literal) {
+        "This tool was removed; use trellis_explore or trellis_search"
     } else if catalog::known(literal) {
-        "This is an MCP tool name; call it by name in a session that lists it"
+        "This is an MCP tool name, not a target; call the tool itself"
     } else if directory != literal
         && !directory.is_empty()
         && documents

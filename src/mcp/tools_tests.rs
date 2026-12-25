@@ -844,7 +844,9 @@ fn texts_name_no_unknown_tool() {
     let clean = |text: &str| {
         for word in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
             assert!(
-                !word.starts_with("trellis_") || NAMES.contains(&word),
+                !word.starts_with("trellis_")
+                    || NAMES.contains(&word)
+                    || word == super::super::architecture::PROMPT_NAME,
                 "{word}: {text}"
             );
         }
@@ -875,6 +877,29 @@ fn texts_name_no_unknown_tool() {
             codes(&entry["outputSchema"], &mut failures);
             assert!(schemas == OutputSchemas::Envelope || !failures.is_empty());
             failures.iter().for_each(|code| clean(details(code).0));
+        }
+    }
+}
+
+/// #1744: a rejected argument of a listed tool never points to a tool that was removed.
+#[test]
+fn messages_of_the_listed_tools_name_only_listed_tools() {
+    use super::super::catalog;
+    let listed = catalog::advertised(catalog::OutputSchemas::Envelope);
+    for entry in &listed {
+        let name = entry["name"].as_str().unwrap();
+        for field in entry["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+        {
+            for word in field_message(name, field).split(|c: char| c != '_' && !c.is_alphanumeric())
+            {
+                assert!(
+                    !word.starts_with("trellis_") || catalog::known(word),
+                    "{name}.{field} names {word}"
+                );
+            }
         }
     }
 }

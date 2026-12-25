@@ -1802,6 +1802,29 @@ impl McpSourceLines {
     }
 }
 
+/// A file's declarations without its module, all (`?2=0`) or the top-level ones. #1886: what is
+/// in an unnamed `function` around top-level code is top level, and the `function` itself isn't.
+/// The recursion starts from each such function and reads the owner index for those in it.
+const DECLARATIONS_SQL: &str = "WITH RECURSIVE
+     file(id) AS (SELECT syntax_id FROM native_version_declarations
+       WHERE vid=?1 AND kind='module' AND name IS NULL AND owner_syntax_id IS NULL),
+     wrapper(id) AS (SELECT d.syntax_id FROM native_version_declarations d
+         WHERE d.vid=?1 AND d.kind='anonymousFunction'
+           AND (d.owner_syntax_id IS NULL OR d.owner_syntax_id IN (SELECT id FROM file))
+           AND EXISTS (SELECT 1 FROM native_version_header_items h WHERE h.vid=d.vid
+             AND h.syntax_id=d.syntax_id AND h.item_kind='modifier' AND h.value='function')
+       UNION SELECT d.syntax_id FROM wrapper w CROSS JOIN native_version_declarations d
+           ON d.vid=?1 AND d.owner_syntax_id=w.id
+         WHERE d.kind='anonymousFunction'
+           AND EXISTS (SELECT 1 FROM native_version_header_items h WHERE h.vid=d.vid
+             AND h.syntax_id=d.syntax_id AND h.item_kind='modifier' AND h.value='function'))
+     SELECT syntax_id FROM native_version_declarations
+     WHERE vid=?1 AND syntax_id NOT IN (SELECT id FROM file)
+     AND (?2=0 OR (syntax_id NOT IN (SELECT id FROM wrapper)
+       AND (owner_syntax_id IS NULL OR owner_syntax_id IN (SELECT id FROM file)
+         OR owner_syntax_id IN (SELECT id FROM wrapper))))
+     ORDER BY start_byte,end_byte,syntax_id";
+
 impl EvidenceResponse {
     /// Freeze aligned call semantics and own-document statuses for all potentially shown
     /// evidence (including native hints). Retained projectors subsequently close this
@@ -2269,14 +2292,7 @@ impl EvidenceResponse {
         selected_documents.sort_by(|a, b| a.1.key.cmp(&b.1.key));
         for (version, native) in selected_documents {
             check()?;
-            let mut statement = self.db.prepare(
-                "SELECT syntax_id FROM native_version_declarations
-                 WHERE vid=?1 AND NOT(kind='module' AND name IS NULL AND owner_syntax_id IS NULL)
-                 AND (?2=0 OR owner_syntax_id IS NULL OR
-                   owner_syntax_id IN (SELECT syntax_id FROM native_version_declarations
-                     WHERE vid=?1 AND kind='module' AND name IS NULL AND owner_syntax_id IS NULL))
-                 ORDER BY start_byte,end_byte,syntax_id",
-            )?;
+            let mut statement = self.db.prepare(DECLARATIONS_SQL)?;
             let mut rows = statement.query(params![native.vid, top_level])?;
             while let Some(row) = rows.next()? {
                 check()?;
@@ -6305,13 +6321,12 @@ pub(crate) mod explore_semantic_tests {
         }
     }
 
-    /// #1638: freshness never changes an external binding's tag, so a stale or possibly stale
-    /// one is left out by the shortcut exactly as the per-call reader labels it:
-    /// `pointsElsewhere`, not proven bound elsewhere. The reader's own decision is read
-    /// from the list of every caller, independently of the test-support re-read.
+    /// #1783 (owner answer 6): a stale or possibly stale external binding proves nothing, so
+    /// the shortcut doesn't leave its caller out: the caller is listed, and the per-call reader
+    /// labels it `pointsElsewhere`, not proven bound elsewhere.
     #[cfg(feature = "test-support")]
     #[test]
-    fn incoming_external_shortcut_matches_the_reader_for_stale_bindings() {
+    fn incoming_external_shortcut_leaves_stale_bindings_to_the_reader() {
         use super::super::semantic_display::BindingMatch;
         for freshness in ["stale", "possiblyStale"] {
             let fixture = PublishedFixture::new(
@@ -6352,13 +6367,17 @@ pub(crate) mod explore_semantic_tests {
                 .relation;
             assert_eq!(
                 EvidenceResponse::take_incoming_external_fast_for_tests(),
-                1,
-                "{freshness}: the shortcut decides the external caller"
+                0,
+                "{freshness}: the shortcut decides only a proven external caller"
             );
-            assert_eq!(paths(&default), ["src/a_keep.rs"], "{freshness}");
-            assert_eq!(default.points_elsewhere_omitted, 1, "{freshness}");
+            assert_eq!(
+                paths(&default),
+                ["src/a_keep.rs", "src/b_ext.rs"],
+                "{freshness}"
+            );
+            assert_eq!(default.points_elsewhere_omitted, 0, "{freshness}");
             assert_eq!(default.bound_elsewhere_omitted, 0, "{freshness}");
-            // The per-call reader, of every caller, labels it the same way.
+            // So does the list of every caller.
             let listed = read
                 .mcp_incoming_with_lines(&root.syntax_id, 50, Some(fixture.pin))
                 .unwrap()
@@ -6539,6 +6558,55 @@ mod enriched_read_tests {
             assert_eq!(hits[0].0, "Target");
             assert!(!hits[0].2.is_empty());
         });
+    }
+
+    /// #1886: test files have an unnamed `function` for each case, side by side or in one
+    /// `describe`. Both list the same names, and each `function` reads only what is in it.
+    #[test]
+    fn top_level_declarations_read_the_owner_index_for_each_unnamed_function() {
+        let cases: String = (0..20)
+            .map(|i| format!("it(function () {{ function case{i}() {{}} }});\n"))
+            .collect();
+        let nested = format!("describe(function () {{\n{cases}}});\n");
+        let (_state, _workspace, store, pin) =
+            explore_fixture(&[("flat.js", &cases), ("nested.js", &nested)]);
+        let read = store.evidence_response().unwrap();
+        let expected: Vec<_> = (0..20).map(|i| Some(format!("case{i}"))).collect();
+        for document in read
+            .mcp_native_documents(Some(pin), &mut || Ok(()))
+            .unwrap()
+        {
+            let found = read
+                .mcp_native_declarations(&document, true, Some(pin), &mut || Ok(()))
+                .unwrap();
+            let names: Vec<_> = found
+                .symbols
+                .into_iter()
+                .map(|found| found.symbol.declaration.name)
+                .collect();
+            assert_eq!(names, expected, "{}", document.path);
+        }
+        let db = Connection::open(store.index_db_path_for_tests()).unwrap();
+        let mut statement = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {DECLARATIONS_SQL}"))
+            .unwrap();
+        let plan = statement
+            .query_map(params![1, true], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let recursion = plan
+            .iter()
+            .skip_while(|step| *step != "RECURSIVE STEP")
+            .collect::<Vec<_>>();
+        assert!(
+            recursion.len() > 2
+                && recursion[1] == "SCAN w"
+                && recursion[2].starts_with("SEARCH d USING ")
+                && recursion[2]
+                    .ends_with("native_version_declarations_owner (vid=? AND owner_syntax_id=?)"),
+            "{plan:#?}"
+        );
     }
 
     #[test]

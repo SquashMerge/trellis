@@ -54,10 +54,12 @@ REFERENCES = [{"document": KEY, "range": {"start": s, "end": s + 1}, "provenance
 
 
 # A call that only rust-analyzer found, inside a macro (#1690).
-MADE = {"document": KEY, "revisionId": "r", "range": {"start": 30, "end": 31}, "lines": {"start": 1, "end": 1}, "calleeText": "a", "use": "call",
+MADE = {"document": KEY, "revisionId": "r", "range": {"start": 30, "end": 31}, "lines": {"start": 1, "end": 1}, "calleeText": "a", "use": "call", "inMacro": True,
         "ownerSyntaxId": "s", "targetSyntaxId": "s", "targetDocument": KEY, "callerLookupKey": "a.rs::a", "callerRole": "production",
         "evidenceTier": "producer", "freshness": "fresh", "origin": "trellisRun", "projection": None, "provenanceId": "p",
         "expansion": {"origin": "source", "trigger": {"kind": "macroInvocation", "range": {"start": 27, "end": 32}}}}
+# One that the source doesn't write: it is in no macro call's arguments.
+GENERATED = {field: value for field, value in MADE.items() if field != "inMacro"}
 
 
 def expanded(text):
@@ -68,100 +70,104 @@ def expanded(text):
 
 
 def scope(symbol, name, start, end, kind="function"):
-    """A declaration, as a search gives it."""
-    return {"symbolId": symbol, "displayKey": f"a.rs#{name}", "kind": kind, "role": "production", "doc": 0, "stableLookupKey": f"a.rs::{name}", "range": {"start": start, "end": end}}
+    """A declaration of the file, named at the start of it, or after `fn `."""
+    at = start + 3 if kind == "function" else start
+    return {"displayKey": f"a.rs#{name}", "stableLookupKey": f"a.rs::{name}", "declaration": {
+        "syntaxId": symbol, "kind": kind, "role": "production", "range": {"start": start, "end": end}, "nameRange": {"start": at, "end": at + 1}}}
 
 
 class Fake:
-    """Serves ROWS and REFERENCES, `limit` at a time, as both tools; `change` edits an answer.
+    """Serves ROWS and REFERENCES, `limit` at a time, as Explore's callers section, and `scopes` as a file's declarations.
+    `change` edits an answer of the section that `aspect` names.
 
     It writes only what the reader reads, so `test_each_field_can_break_it` covers all of that.
     """
 
-    def __init__(self, change=lambda offset, answer: None, made=()):
-        self.made = list(made)
-        self.change, self.scopes, self.most = change, [scope("s", "a", 0, END), {**scope("d", "x", 9, 20), "kind": "variable"}], 50
+    def __init__(self, change=lambda offset, answer: None, made=(), aspect="callers"):
+        self.made, self.change, self.aspect, self.most = list(made), change, aspect, 50
+        self.scopes = [scope("s", "a", 0, END), scope("d", "x", 9, 20, "variable")]
 
-    def call(self, tool, limit=0, offset=0, query="", **_):
-        if tool == "trellis_find_symbols" and query.startswith("sid:v1:"):
-            hits = [s for s in self.scopes if ("sid:v1:" + s["symbolId"]).startswith(query)]
-            return {"evidenceBasis": BASIS, "catchingUp": False, "truncated": len(hits) > self.most,
-                    "data": {"documents": [DOCUMENT], "symbols": hits[:self.most]}}
-        if tool == "trellis_find_symbols":
-            answer = {"evidenceBasis": BASIS, "catchingUp": False, "data": {"documents": [DOCUMENT], "symbols": [
-                {"symbolId": "s", "stableLookupKey": "a.rs::a", "doc": 0, "nameRange": {"start": 3, "end": 4}}]}}
-            answer = json.loads(json.dumps(answer))  # no part is shared
-            self.change(0, answer)
-            return answer
-        stream = [("incoming_call", r) for r in ROWS] + [("producerCalls", r) for r in self.made] + [("references", r) for r in REFERENCES]
+    def call(self, tool, target, aspects, limit, offset, **_):
+        assert tool == "trellis_explore"
+        [aspect] = aspects
+        if aspect == "declaration":
+            limit = min(limit, self.most)
+            stream = [("membership", {})] + [("declaration", {"document": KEY, "value": s}) for s in self.scopes]
+        else:
+            stream = [("incoming_call", r) for r in ROWS] + [("producerCalls", r) for r in self.made] + [("references", r) for r in REFERENCES]
         page = stream[offset:offset + limit]
         after = offset + limit if offset + limit < len(stream) else None
-        calls, made, items = ([r for t, r in page if t == kind] for kind in ("incoming_call", "producerCalls", "references"))
-        tags = collections.Counter(r["bindingMatch"] for r in calls)
-        more = after is not None
-        completeness = {
-            "status": "partial", "truncated": more, "boundSites": 2, "unprovenSites": 1, "limits": ["aliases"],
-            "gapDocuments": 2, "causes": [{"cause": "name", "count": 1}, {"cause": "unverifiedInclude", "count": 1}],
-            "unverifiedIncludes": 1, "gaps": [{"path": "a.rs", "line": 1, "cause": "unverifiedInclude"}],
-            "gapCandidates": [{"path": "a.rs", "line": 1, "cause": "name", "region": "macro"}]}
-        counts = {"bindingMatches": {t: tags[t] for t in ("boundHere", "pointsHere", "noTarget")} | {"pointsElsewhere": 1},
-                  "pointsElsewhereOmitted": 1, "completeness": completeness}
-        bound = [r["callId"] for r in calls if r["binding"]]
-        # A page holds the evidence of its own rows, and none when it has no such row.
-        shared = {"documents": [DOCUMENT], "semanticBases": [BASE] if bound else [], "semanticDocuments": [],
-                  "provenance": [proof(f"of {call}", 0) for call in bound]}
-        cited = [{**proof("p", None), "basis": IMPORTED}] if items or made else []
-        if tool == "trellis_explore":
-            answer = {"basis": BASIS, "catchingUp": False, "data": {"sections": [{
-                "rows": [{"type": t, "row": r} for t, r in page],
-                "page": {"offset": offset, "nextOffset": after, "total": len(stream)},
-                "meta": {"referenceProvenance": cited, "native": {**shared, "root": {"symbolId": "s"}, "incoming": counts}}}]}}
-        else:
-            answer = {"evidenceBasis": BASIS, "catchingUp": False, "data": {
-                "symbolId": "s", **shared, "callers": calls + made,
-                "producerCalls": {"total": len(self.made), "omitted": len(self.made) - len(made), "provenance": cited if made else []}, "references": {"items": items, "total": len(REFERENCES), "provenance": cited},
-                "page": {"offset": offset, "nextOffset": after}, **counts}}
+        meta = {"referenceProvenance": None, "native": {"documents": [DOCUMENT]}}
+        if aspect == "callers":
+            calls, made, items = ([r for t, r in page if t == kind] for kind in ("incoming_call", "producerCalls", "references"))
+            tags = collections.Counter(r["bindingMatch"] for r in calls)
+            completeness = {
+                "status": "partial", "truncated": after is not None, "boundSites": 2, "unprovenSites": 1, "limits": ["aliases"],
+                "gapDocuments": 2, "causes": [{"cause": "name", "count": 1}, {"cause": "unverifiedInclude", "count": 1}],
+                "unverifiedIncludes": 1, "gaps": [{"path": "a.rs", "line": 1, "cause": "unverifiedInclude"}],
+                "gapCandidates": [{"path": "a.rs", "line": 1, "cause": "name", "region": "macro"}]}
+            bound = [r["callId"] for r in calls if r["binding"]]
+            # A page holds the evidence of its own rows, and none when it has no such row.
+            meta["native"] |= {
+                "root": {"symbolId": "s"}, "semanticBases": [BASE] if bound else [], "semanticDocuments": [],
+                "provenance": [proof(f"of {call}", 0) for call in bound], "incoming": {
+                    "bindingMatches": {t: tags[t] for t in ("boundHere", "pointsHere", "noTarget")} | {"pointsElsewhere": 1},
+                    "pointsElsewhereOmitted": 1, "completeness": completeness}}
+            meta["referenceProvenance"] = [{**proof("p", None), "basis": IMPORTED}] if items or made else None
+        answer = {"basis": BASIS, "catchingUp": False, "data": {"sections": [{
+            "rows": [{"type": t, "row": r} for t, r in page], "page": {"offset": offset, "nextOffset": after, "total": len(stream)}, "meta": meta}]}}
         answer = json.loads(json.dumps(answer))  # no part is shared
-        self.change(offset, answer)
+        if aspect == self.aspect:
+            self.change(offset, answer)
         return answer
 
 
-def asker(change=lambda offset, answer: None, made=(), by_hand=("by hand",)):
-    fake = Fake(change, made)
-    reader = check.Asker(fake, fake, BASIS, {"a.rs": TEXT}, PRODUCER, set(by_hand), expanded(TEXT))
+def asker(change=lambda offset, answer: None, made=(), by_hand=("by hand",), aspect="callers"):
+    reader = check.Asker(Fake(change, made, aspect), BASIS, {"a.rs": TEXT}, PRODUCER, set(by_hand), expanded(TEXT))
     reader.asked["s"] = "a.rs"
     return reader
 
 
+class Page:
+    """The parts of a page, by name, for a change."""
+
+    def __init__(self, answer):
+        [section] = answer["data"]["sections"]
+        self.rows, self.page, self.meta, self.native = section["rows"], section["page"], section["meta"], section["meta"]["native"]
+        self.counts = self.native.get("incoming")
+        self.completeness = self.counts and self.counts["completeness"]
+        self.cited = section["meta"]["referenceProvenance"]
+
+
 def on(offset, change):
-    """Changes the `data` of the page that starts at `offset`."""
-    return lambda here, answer: change(answer["data"]) if here == offset else None
+    """Changes the page that starts at `offset`."""
+    return lambda here, answer: change(Page(answer)) if here == offset else None
 
 
 def count(**change):
-    return lambda here, answer: answer["data"]["completeness"].update(change)
+    return lambda here, answer: Page(answer).completeness.update(change)
 
 
 # way: [(what is wrong, the change, the message it must give)]
 WRONG = {
     "wrong page": [
-        ("a caller cut", on(0, lambda d: d["callers"].pop()), "a page counts"),
-        ("a caller that proves nothing cut", on(2, lambda d: d["callers"].pop()), "a page counts"),
-        ("a caller and its count cut", on(2, lambda d: (d["callers"].pop(), d["bindingMatches"].update(noTarget=0))), "a page of 1 rows"),
-        ("a reference cut", on(4, lambda d: d["references"].update(items=[])), "its pages hold 0 and 1"),
-        ("a jump over a row", on(0, lambda d: d["page"].update(nextOffset=3)), "a page of 2 rows"),
-        ("a step back", on(2, lambda d: d["page"].update(nextOffset=3)), "a page of 2 rows"),
-        ("no progress", on(0, lambda d: d["page"].update(nextOffset=0)), "a page of 2 rows"),
-        ("another page than was asked for", on(2, lambda d: d["page"].update(offset=0)), "asked for 2"),
-        ("an early end", on(2, lambda d: d["page"].update(nextOffset=None)), "says there are more"),
-        ("a page that hides the next one", on(0, lambda d: d["completeness"].update(truncated=False)), "says nothing follows"),
-        ("an early end that says so", on(2, lambda d: (d["page"].update(nextOffset=None), d["completeness"].update(truncated=False))),
-         "its pages hold 0 and 1"),
-        ("a caller twice", on(2, lambda d: (d["callers"].append(ROWS[0]), d.update(semanticBases=[BASE], provenance=[proof("of one", 0)]))),
+        ("a caller cut", on(0, lambda d: d.rows.pop()), "a page counts"),
+        ("a caller that proves nothing cut", on(2, lambda d: d.rows.pop(0)), "a page counts"),
+        ("a caller and its count cut", on(2, lambda d: (d.rows.pop(0), d.counts["bindingMatches"].update(noTarget=0))), "a page of 1 rows"),
+        ("a reference cut", on(4, lambda d: d.rows.clear()), "counts 5 rows"),
+        ("a jump over a row", on(0, lambda d: d.page.update(nextOffset=3)), "a page of 2 rows"),
+        ("a step back", on(2, lambda d: d.page.update(nextOffset=3)), "a page of 2 rows"),
+        ("no progress", on(0, lambda d: d.page.update(nextOffset=0)), "a page of 2 rows"),
+        ("another page than was asked for", on(2, lambda d: d.page.update(offset=0)), "asked for 2"),
+        ("an early end", on(2, lambda d: d.page.update(nextOffset=None)), "says there are more"),
+        ("a page that hides the next one", on(0, lambda d: d.completeness.update(truncated=False)), "says nothing follows"),
+        ("an early end that says so", on(2, lambda d: (d.page.update(nextOffset=None), d.completeness.update(truncated=False))),
+         "counts 5 rows"),
+        ("a caller twice", on(2, lambda d: (d.rows.insert(1, {"type": "incoming_call", "row": ROWS[0]}), d.native.update(semanticBases=[BASE], provenance=[proof("of one", 0)]))),
          "one row twice"),
-        ("a reference twice", on(4, lambda d: d["references"]["items"].append(REFERENCES[0])), "one reference twice"),
-        ("an unknown binding", on(2, lambda d: d["callers"][0].update(bindingMatch="settled")), "doesn't agree"),
-        ("another symbol's", on(0, lambda d: d.update(symbolId="t")), "answered for t"),
+        ("a reference twice", on(4, lambda d: d.rows.append({"type": "references", "row": REFERENCES[0]})), "one reference twice"),
+        ("an unknown binding", on(2, lambda d: d.rows[0]["row"].update(bindingMatch="settled")), "doesn't agree"),
+        ("another symbol's", on(0, lambda d: d.native["root"].update(symbolId="t")), "answered for t"),
         ("fewer bound calls counted", count(boundSites=1), "counts 1 bound"),
         ("fewer unproven calls counted", count(unprovenSites=0), "unproven"),
         ("more than it leaves out", count(unprovenSites=3), "unproven"),
@@ -174,29 +180,24 @@ WRONG = {
         ("a cause nobody knows", count(causes=[{"cause": "tired", "count": 2}]), "documents with gaps"),
     ],
     "wrong pin": [
-        ("another index", lambda o, a: a.update(evidenceBasis={"indexRevision": 2}), "not from the checked"),
+        ("another index", lambda o, a: a.update(basis={"indexRevision": 2}), "not from the checked"),
         ("one that is catching up", lambda o, a: a.update(catchingUp=True), "not from the checked"),
-        ("other bytes", lambda o, a: a["data"]["documents"][0].update(contentHash="0"), "other bytes"),
-        ("a file that isn't there", lambda o, a: a["data"]["documents"][0].update(document={"path": "b.rs"}), "doesn't have"),
-        ("another run", lambda o, a: a["data"]["semanticBases"][0].update(revisionId="old"), "checked run"),
-        ("another producer", lambda o, a: a["data"]["semanticBases"][0].update(producerId="x"), "checked run"),
-        ("the batch of the run by hand", lambda o, a: a["data"]["semanticBases"][0].update(artifactHash="by hand"), "run by hand"),
-        ("a reference from that batch", on(4, lambda d: d["references"]["provenance"][0]["basis"].update(artifactHash="by hand")), "run by hand"),
-        ("two batches", on(4, lambda d: d["references"]["provenance"][0]["basis"].update(artifactHash="x")), "two artifacts"),
-        ("evidence carried over", lambda o, a: a["data"]["semanticDocuments"].append({"path": "a.rs"}), "older basis"),
-        ("a range that isn't the callee's", on(0, lambda d: d["callers"][0]["calleeRange"].update(end=12)), "doesn't agree"),
+        ("other bytes", lambda o, a: Page(a).native["documents"][0].update(contentHash="0"), "other bytes"),
+        ("a file that isn't there", lambda o, a: Page(a).native["documents"][0].update(document={"path": "b.rs"}), "doesn't have"),
+        ("another run", lambda o, a: Page(a).native["semanticBases"][0].update(revisionId="old"), "checked run"),
+        ("another producer", lambda o, a: Page(a).native["semanticBases"][0].update(producerId="x"), "checked run"),
+        ("the batch of the run by hand", lambda o, a: Page(a).native["semanticBases"][0].update(artifactHash="by hand"), "run by hand"),
+        ("a reference from that batch", on(4, lambda d: d.cited[0]["basis"].update(artifactHash="by hand")), "run by hand"),
+        ("two batches", on(4, lambda d: d.cited[0]["basis"].update(artifactHash="x")), "two artifacts"),
+        ("evidence carried over", lambda o, a: Page(a).native["semanticDocuments"].append({"path": "a.rs"}), "older basis"),
+        ("a range that isn't the callee's", on(0, lambda d: d.rows[0]["row"]["calleeRange"].update(end=12)), "doesn't agree"),
     ],
 }
 
 
 def first(change):
-    """Changes the first row, which claims a proof, in either form of the answer."""
-    def both(offset, answer):
-        if offset == 0 and "callers" in answer["data"]:
-            change(answer["data"]["callers"][0])
-        elif offset == 0 and "sections" in answer["data"]:
-            change(answer["data"]["sections"][0]["rows"][0]["row"])
-    return both
+    """Changes the first row, which claims a proof."""
+    return on(0, lambda d: change(d.rows[0]["row"]))
 
 
 def put(path, value):
@@ -212,7 +213,7 @@ def put(path, value):
 NEXT = ROWS[1]
 ANCHOR = NEXT["binding"]["join"]["anchor"]
 # Every field of a proven row and of its binding: [(what is wrong, the change, the message)].
-# Each control runs on both forms. The README has the same fields, with what each is held to.
+# The README has the same fields, with what each is held to.
 FIELDS = {
     "bindingMatch": [("proof called a hint", put("bindingMatch", "pointsHere"), "doesn't agree"), ("a name nobody knows", put("bindingMatch", "settled"), "doesn't agree")],
     "boundaryReason": [(r, put("boundaryReason", r), "doesn't agree") for r in ("dispatch", "external", "stale", "missingEvidence")],
@@ -231,6 +232,8 @@ FIELDS = {
                     ("the next call's, with its extent", first(lambda r: r.update({k: NEXT[k] for k in ("calleeRange", "calleeText", "range")})), "doesn't agree"),
                     ("a shorter one", put("calleeRange", {"start": 9, "end": 12}), "doesn't agree")],
     "calleeText": [("another name", put("calleeText", "x::g"), "isn't at its range")],
+    "inMacro": [("a call outside any macro", put("inMacro", True), "doesn't agree"), ("not a mark", put("inMacro", False), "doesn't agree")],
+    "inClosure": [("a call of a named function", put("inClosure", True), "doesn't agree"), ("not a mark", put("inClosure", False), "doesn't agree")],
     "range": [("the next call's", put("range", NEXT["range"]), "isn't the extent"), ("both calls", put("range", {"start": 9, "end": 20}), "isn't the extent")],
     "lines": [("another line", put("lines", {"start": 1, "end": 2}), "doesn't agree"), ("a line before it", put("lines", {"start": 0, "end": 1}), "doesn't agree")],
     "callerDisplayKey": [("another caller", put("callerDisplayKey", "a.rs#b"), "the caller")],
@@ -272,58 +275,52 @@ FIELDS = {
 
 
 WRONG["missing evidence"] = [
-    ("no basis", on(0, lambda d: d.update(semanticBases=[])), "without its evidence"),
-    ("no proof", on(0, lambda d: d.update(provenance=[])), "without its evidence"),
-    ("a proof of another basis", on(0, lambda d: d["provenance"][0].update(basisRef=1)), "without its evidence"),
-    ("another producer's proof", on(0, lambda d: d["provenance"][0].update(producerId="trellis.native.syntax")), "isn't the checked run's"),
-    ("an older proof", on(0, lambda d: d["provenance"][0].update(freshness="stale")), "isn't the checked run's"),
-    ("a proof of other bytes", on(0, lambda d: d["provenance"][0].update(contentHash="0")), "isn't the checked run's"),
-    ("a proof of another kind", on(0, lambda d: d["provenance"][0].update(evidenceKind="measuredSyntax")), "doesn't agree"),
-    ("a row without a binding that names a basis", on(2, lambda d: d["callers"][0].update(semanticBasisRef=0)), "doesn't agree"),
-    ("a proof in another language", on(0, lambda d: d["provenance"][0].update(document={**KEY, "language": "c"})), "doesn't agree"),
-    ("a proof in another source set", on(0, lambda d: d["provenance"][0].update(document={**KEY, "sourceSetId": "p"})), "doesn't agree"),
-    ("a reference without its proof", on(2, lambda d: d["references"].update(provenance=[])), "without its evidence"),
-    ("a reference from an older run", on(4, lambda d: d["references"]["provenance"][0].update(basis={**IMPORTED, "revisionId": "old"})), "isn't the checked run's"),
-    ("a reference to another function", on(4, lambda d: d["references"]["items"][0].update(targetSyntaxId="t")), "another function"),
+    ("no basis", on(0, lambda d: d.native.update(semanticBases=[])), "without its evidence"),
+    ("no proof", on(0, lambda d: d.native.update(provenance=[])), "without its evidence"),
+    ("a proof of another basis", on(0, lambda d: d.native["provenance"][0].update(basisRef=1)), "without its evidence"),
+    ("another producer's proof", on(0, lambda d: d.native["provenance"][0].update(producerId="trellis.native.syntax")), "isn't the checked run's"),
+    ("an older proof", on(0, lambda d: d.native["provenance"][0].update(freshness="stale")), "isn't the checked run's"),
+    ("a proof of other bytes", on(0, lambda d: d.native["provenance"][0].update(contentHash="0")), "isn't the checked run's"),
+    ("a proof of another kind", on(0, lambda d: d.native["provenance"][0].update(evidenceKind="measuredSyntax")), "doesn't agree"),
+    ("a row without a binding that names a basis", on(2, lambda d: d.rows[0]["row"].update(semanticBasisRef=0)), "doesn't agree"),
+    ("a proof in another language", on(0, lambda d: d.native["provenance"][0].update(document={**KEY, "language": "c"})), "doesn't agree"),
+    ("a proof in another source set", on(0, lambda d: d.native["provenance"][0].update(document={**KEY, "sourceSetId": "p"})), "doesn't agree"),
+    ("a reference without its proof", on(2, lambda d: d.meta.update(referenceProvenance=[])), "without its evidence"),
+    ("a reference from an older run", on(4, lambda d: d.cited[0].update(basis={**IMPORTED, "revisionId": "old"})), "isn't the checked run's"),
+    ("a reference to another function", on(4, lambda d: d.rows[0]["row"].update(targetSyntaxId="t")), "another function"),
 ]
 
 # As in test_compare.py: each step that folds several values into one.
 FOLDS = {
     "pages, as the last one's summary": [
-        ("a gap that only the first page has", on(0, lambda d: d["completeness"].update(gapDocuments=3)), "two pages of one answer"),
-        ("a cause", on(0, lambda d: d["completeness"].update(causes=[{"cause": "literal", "count": 2}])), "two pages of one answer"),
-        ("a candidate", on(2, lambda d: d["completeness"].update(gapCandidates=[])), "two pages of one answer"),
-        ("a limit", on(2, lambda d: d["completeness"].update(limits=[])), "two pages of one answer"),
-        ("the references' total", on(0, lambda d: d["references"].update(total=3)), "two pages of one answer")],
+        ("a gap that only the first page has", on(0, lambda d: d.completeness.update(gapDocuments=3)), "two pages of one answer"),
+        ("a cause", on(0, lambda d: d.completeness.update(causes=[{"cause": "literal", "count": 2}])), "two pages of one answer"),
+        ("a candidate", on(2, lambda d: d.completeness.update(gapCandidates=[])), "two pages of one answer"),
+        ("a limit", on(2, lambda d: d.completeness.update(limits=[])), "two pages of one answer"),
+        ("the references' total", on(0, lambda d: d.page.update(total=6)), "two pages of one answer")],
     "causes, as a count for each": [
         ("one cause twice", count(causes=[{"cause": "name", "count": 1}, {"cause": "unverifiedInclude", "count": 1}, {"cause": "name", "count": 1}]),
          "documents with gaps")],
     "bases of one page": [
-        ("a checked one and an older one", on(0, lambda d: d["semanticBases"].append({**BASE, "ref": 1, "revisionId": "old"})), "checked run"),
-        ("two with one number", on(0, lambda d: d["semanticBases"].append(BASE)), "without its evidence"),
-        ("two proofs with one ID", on(0, lambda d: d["provenance"].append(d["provenance"][0])), "without its evidence"),
-        ("one row with its evidence and one without", on(0, lambda d: d["provenance"].pop()), "without its evidence")],
+        ("a checked one and an older one", on(0, lambda d: d.native["semanticBases"].append({**BASE, "ref": 1, "revisionId": "old"})), "checked run"),
+        ("two with one number", on(0, lambda d: d.native["semanticBases"].append(BASE)), "without its evidence"),
+        ("two proofs with one ID", on(0, lambda d: d.native["provenance"].append(d.native["provenance"][0])), "without its evidence"),
+        ("one row with its evidence and one without", on(0, lambda d: d.native["provenance"].pop()), "without its evidence")],
 }
 
 
 def made(change):
-    """Changes the producer call, in either form of the answer."""
-    def both(offset, answer):
-        rows = answer["data"].get("callers") or [r["row"] for s in answer["data"].get("sections", []) for r in s["rows"]]
-        for row in rows:
-            if row.get("use") == "call":
-                change(row)
-    return both
+    """Changes the producer call."""
+    return lambda offset, answer: [change(r["row"]) for r in Page(answer).rows if r["row"].get("use") == "call"]
 
 
 class Batches(unittest.TestCase):
     """The run by hand has the driver's producer and revision, so only the artifact tells their batches apart."""
 
     def test_answers_that_stay_on_the_batch_of_the_run_by_hand(self):
-        for method in ("standalone", "explore"):
-            for made in ((), [MADE]):
-                with self.subTest(method, made=len(made)), self.assertRaisesRegex(Broken, "run by hand"):
-                    getattr(asker(made=made, by_hand=[IMPORTED["artifactHash"]]), method)("s")
+        for made in ((), [MADE]):
+            with self.subTest(made=len(made)), self.assertRaisesRegex(Broken, "run by hand"):
+                asker(made=made, by_hand=[IMPORTED["artifactHash"]]).callers("s")
         # A page with only references, or only a producer call, has its evidence elsewhere.
         reader = asker(by_hand=[IMPORTED["artifactHash"]])
         for read in (lambda: reader.references("s", REFERENCES, [{**proof("p", None), "basis": IMPORTED}], {}),
@@ -334,7 +331,7 @@ class Batches(unittest.TestCase):
     def test_the_artifact_is_known_once_an_answer_has_evidence(self):
         reader = asker()
         self.assertIsNone(reader.artifact)
-        reader.standalone("s")
+        reader.callers("s")
         self.assertEqual(reader.artifact, IMPORTED["artifactHash"])
 
 
@@ -342,8 +339,7 @@ class ProducerCalls(unittest.TestCase):
     """#1690: a call that only rust-analyzer found is listed, and proves nothing."""
 
     def test_it_is_a_row_of_its_own_kind(self):
-        good, plain = asker(made=[MADE]).standalone("s"), asker().standalone("s")
-        self.assertEqual(asker(made=[MADE]).explore("s"), good)
+        good, plain = asker(made=[MADE]).callers("s"), asker().callers("s")
         [row] = [r for r in good["rows"] if r["binding"] == "producerCall"]
         self.assertEqual((row["place"], row["caller"]["kind"]), (Place("a.rs", 30, 31), "function"))
         self.assertEqual({**good, "rows": [r for r in good["rows"] if r != row]}, plain)
@@ -353,31 +349,45 @@ class ProducerCalls(unittest.TestCase):
             "document": {**KEY, "path": "b.rs"}, "revisionId": "old", "range": {"start": 4, "end": 5}, "lines": {"start": 1, "end": 2},
             "calleeText": "b", "use": "reference", "ownerSyntaxId": "t", "targetSyntaxId": "t", "targetDocument": {**KEY, "path": "b.rs"},
             "callerLookupKey": "a.rs::b", "callerRole": "test", "evidenceTier": "semantic", "freshness": "stale", "origin": "external",
-            "projection": {}, "provenanceId": "x", "expansion": {"trigger": {"range": {"start": 5, "end": 9}}}, "callId": "one"}
-        self.assertEqual(ways.keys() - {"callId"}, check.CALL)
+            "projection": {}, "provenanceId": "x", "inMacro": False, "inClosure": True, "expansion": {"trigger": {"range": {"start": 5, "end": 9}}}, "callId": "one"}
+        self.assertEqual(ways.keys() - {"callId"}, check.CALL | check.MARKS)
         for field, value in ways.items():
-            for form in ("standalone", "explore"):
-                with self.subTest(field=field, form=form), self.assertRaises((Broken, LookupError)):
-                    getattr(asker(made(lambda row: row.update({field: value})), [MADE]), form)("s")
+            with self.subTest(field=field), self.assertRaises((Broken, LookupError)):
+                asker(made(lambda row: row.update({field: value})), [MADE]).callers("s")
 
     def test_a_nearer_caller(self):
-        for form in ("standalone", "explore"):
-            reader = asker(made=[MADE])
-            reader.mcp.scopes = [*reader.mcp.scopes, scope("c", "a.inner", 29, 33, "anonymousFunction")]
-            with self.subTest(form), self.assertRaisesRegex(Broken, "nearer to the call"):
-                getattr(reader, form)("s")
+        reader = asker(made=[MADE])
+        reader.mcp.scopes = [*reader.mcp.scopes, scope("c", "a.inner", 29, 33, "anonymousFunction")]
+        with self.assertRaisesRegex(Broken, "nearer to the call"):
+            reader.callers("s")
+
+    def test_a_caller_that_is_a_closure(self):
+        """The call has the mark, and the key of the named function around the closure."""
+        for scopes, key in (([scope("s", "a", 0, END)], "a.rs::a"), ([], None)):
+            closure = {**scope("c", "a.inner", 29, 33, "anonymousFunction"), "stableLookupKey": None}
+            row = {**MADE, "ownerSyntaxId": "c", "callerLookupKey": key, "inClosure": True}
+            for change, message in ({}, None), ({"callerLookupKey": "a.rs::b"}, "isn't"), ({"inClosure": False}, "doesn't agree"):
+                reader, calls = asker(), {}
+                reader.mcp.scopes = [*scopes, closure]
+                read = lambda: reader.produced_calls("s", [{**row, **change}], [{**proof("p", None), "basis": IMPORTED}], calls)
+                with self.subTest(key=key, change=change):
+                    if message:
+                        self.assertRaisesRegex(Broken, message, read)
+                        continue
+                    read()
+                    self.assertEqual([c["caller"]["kind"] for c in calls.values()], ["anonymousFunction"])
 
     def test_the_page_around_it(self):
         for what, change, message in (
-                ("one missing", on(2, lambda d: d["callers"].pop()), "miscounted"),
-                ("before a call of its own", on(2, lambda d: d["callers"].reverse()), "producer calls before"),
-                ("without its proof", on(2, lambda d: d["producerCalls"].update(provenance=[])), "without its evidence"),
-                ("an older run's", on(2, lambda d: d["producerCalls"]["provenance"][0].update(revisionId="old")), "isn't the checked run's"),
-                ("another total", on(0, lambda d: d["producerCalls"].update(total=2, omitted=2)), "two pages of one answer")):
+                ("one missing", on(2, lambda d: d.rows.pop()), "a page of 1 rows"),
+                ("before a call of its own", on(2, lambda d: d.rows.reverse()), "out of order"),
+                ("without its proof", on(2, lambda d: d.meta.update(referenceProvenance=[])), "without its evidence"),
+                ("an older run's", on(2, lambda d: d.cited[0].update(revisionId="old")), "isn't the checked run's"),
+                ("another total", on(0, lambda d: d.page.update(total=7)), "two pages of one answer")):
             with self.subTest(what), self.assertRaisesRegex(Broken, message):
-                asker(change, [MADE]).standalone("s")
+                asker(change, [MADE]).callers("s")
         with self.assertRaisesRegex(Broken, "twice"):
-            asker(made=[MADE, MADE]).standalone("s")
+            asker(made=[MADE, MADE]).callers("s")
 
     def test_a_call_the_source_does_not_write(self):
         """It is at the whole macro, attribute or derive. An attribute's caller is the item it stands on."""
@@ -387,51 +397,50 @@ class ProducerCalls(unittest.TestCase):
 
         def row(kind, at, trigger, owner, **change):
             line = TEXT.count(b"\n", 0, at.start) + 1
-            return {**MADE, "range": {"start": at.start, "end": at.end}, "calleeText": None, "lines": {"start": line, "end": line},
+            return {**GENERATED, "range": {"start": at.start, "end": at.end}, "calleeText": None, "lines": {"start": line, "end": line},
                     "ownerSyntaxId": owner, "callerLookupKey": f"a.rs::{owner}", **change,
                     "expansion": {"origin": "generated", "trigger": {"kind": kind, "range": {"start": trigger.start, "end": trigger.end}}}}
 
         attribute, name, item, macro, function = (place(t) for t in (b"#[derive(D)]", b"D", b"pub struct T { }", b"m!()", b"fn b() { m!(); }"))
         scopes = [scope("T", "T", item.start, item.end, "type"), scope("b", "b", function.start, function.end)]
 
-        def read(made, form):
+        def read(made):
             reader = asker(made=[made])
             reader.mcp.scopes = [*reader.mcp.scopes, *scopes]
-            [found] = [r for r in getattr(reader, form)("s")["rows"] if r["binding"] == "producerCall"]
+            [found] = [r for r in reader.callers("s")["rows"] if r["binding"] == "producerCall"]
             return found
 
-        for form in ("standalone", "explore"):
-            derived, called = read(row("derive", attribute, name, "T"), form), read(row("macroInvocation", macro, macro, "b"), form)
-            self.assertEqual((derived["place"], derived["made"], derived["caller"]["plain"]), (attribute, {"at": name, "for": item}, True))
-            self.assertEqual((called["place"], called["made"], called["caller"]["plain"]), (macro, {"at": macro, "for": None}, True))
-            other = place(b'#[h("]", x = [1])]')
-            self.assertEqual(read(row("attribute", other, other, "T"), form)["made"], {"at": other, "for": None})
-            plain = Place("a.rs", 12, 13)
-            wide = Place("a.rs", macro.start - 1, macro.end)
-            for what, wrong in {
-                    "a text": row("derive", attribute, name, "T", calleeText="#[derive(D)]"),
-                    "another item's": row("derive", attribute, name, "b"),
-                    "the file's": row("derive", attribute, name, "s"),
-                    "at the name in the derive": row("derive", name, name, "T"),
-                    "not around what expanded": row("derive", attribute, macro, "T"),
-                    "at another attribute of the item": row("derive", other, name, "T"),
-                    "a derive as an attribute": row("attribute", attribute, attribute, "T"),
-                    "an attribute as a derive": row("derive", other, other, "T"),
-                    "a plain call": row("macroInvocation", plain, plain, "s"),
-                    "a plain call, as a name in the macro": {**row("macroInvocation", plain, plain, "s", calleeText="f"), "expansion": {
-                        "origin": "source", "trigger": {"kind": "macroInvocation", "range": {"start": 9, "end": 15}}}},
-                    "wider than the macro": row("macroInvocation", wide, macro, "b"),
-                    "a kind": row("include", macro, macro, "b"),
-                    "an origin": {**(r := row("macroInvocation", macro, macro, "b")), "expansion": {**r["expansion"], "origin": "x"}},
-                    "a name the source writes, without a text": {**r, "expansion": {**r["expansion"], "origin": "source"}}}.items():
-                with self.subTest(what, form=form), self.assertRaises((Broken, LookupError, TypeError)):
-                    read(wrong, form)
+        derived, called = read(row("derive", attribute, name, "T")), read(row("macroInvocation", macro, macro, "b"))
+        self.assertEqual((derived["place"], derived["made"], derived["caller"]["plain"]), (attribute, {"at": name, "for": item}, True))
+        self.assertEqual((called["place"], called["made"], called["caller"]["plain"]), (macro, {"at": macro, "for": None}, True))
+        other = place(b'#[h("]", x = [1])]')
+        self.assertEqual(read(row("attribute", other, other, "T"))["made"], {"at": other, "for": None})
+        plain = Place("a.rs", 12, 13)
+        wide = Place("a.rs", macro.start - 1, macro.end)
+        for what, wrong in {
+                "a text": row("derive", attribute, name, "T", calleeText="#[derive(D)]"),
+                "another item's": row("derive", attribute, name, "b"),
+                "the file's": row("derive", attribute, name, "s"),
+                "at the name in the derive": row("derive", name, name, "T"),
+                "not around what expanded": row("derive", attribute, macro, "T"),
+                "at another attribute of the item": row("derive", other, name, "T"),
+                "a derive as an attribute": row("attribute", attribute, attribute, "T"),
+                "an attribute as a derive": row("derive", other, other, "T"),
+                "a plain call": row("macroInvocation", plain, plain, "s"),
+                "a plain call, as a name in the macro": {**row("macroInvocation", plain, plain, "s", calleeText="f"), "expansion": {
+                    "origin": "source", "trigger": {"kind": "macroInvocation", "range": {"start": 9, "end": 15}}}},
+                "wider than the macro": row("macroInvocation", wide, macro, "b"),
+                "a kind": row("include", macro, macro, "b"),
+                "an origin": {**(r := row("macroInvocation", macro, macro, "b")), "expansion": {**r["expansion"], "origin": "x"}},
+                "a name the source writes, without a text": {**r, "inMacro": True, "expansion": {**r["expansion"], "origin": "source"}}}.items():
+            with self.subTest(what), self.assertRaises((Broken, LookupError, TypeError)):
+                read(wrong)
 
     def test_a_cfg_is_no_derive(self):
         """The compiler has no expansion for it, though it is an attribute of the same item."""
         at = TEXT.index(b"#[h(")
         text = TEXT.replace(b'#[h("]", x = [1])]', b"#[cfg(all())]     ")
-        row = {**MADE, "range": {"start": at, "end": at + 13}, "calleeText": None, "lines": {"start": 3, "end": 3},
+        row = {**GENERATED, "range": {"start": at, "end": at + 13}, "calleeText": None, "lines": {"start": 3, "end": 3},
                "expansion": {"origin": "generated", "trigger": {"kind": "derive", "range": {"start": at + 2, "end": at + 5}}}}
         for kind in ("derive", "attribute"):
             row["expansion"]["trigger"]["kind"] = kind
@@ -443,46 +452,57 @@ class ProducerCalls(unittest.TestCase):
                 with self.subTest(kind=kind, trigger=trigger), self.assertRaisesRegex(Broken, "not where the compiler expanded"):
                     reader.produced_calls("s", [row], [own], {})
 
-    def test_each_total_is_of_its_own_rows(self):
-        def shift(offset, answer):
-            answer["data"]["producerCalls"]["total"] += 1
-            answer["data"]["producerCalls"]["omitted"] += 1
-            answer["data"]["references"]["total"] -= 1
-        with self.assertRaisesRegex(Broken, "its pages hold 1 and 2"):
-            asker(lambda offset, answer: "producerCalls" in answer["data"] and shift(offset, answer), [MADE]).standalone("s")
+    def test_the_total_is_of_the_rows(self):
+        with self.assertRaisesRegex(Broken, "counts 5 rows, but its pages hold 6"):
+            asker(lambda offset, answer: Page(answer).page.update(total=5), [MADE]).callers("s")
 
     def test_a_marked_candidate_has_its_call(self):
-        mark = lambda line: lambda _, answer: [g.update(producerCall=True, line=line) for g in answer["data"]["completeness"]["gapCandidates"]]
-        asker(mark(1), [MADE]).standalone("s")
+        mark = lambda line: lambda _, answer: [g.update(producerCall=True, line=line) for g in Page(answer).completeness["gapCandidates"]]
+        asker(mark(1), [MADE]).callers("s")
         for line, rows in ((2, [MADE]), (1, [])):
             with self.assertRaisesRegex(Broken, "marked as a producer call"):
-                asker(mark(line), rows).standalone("s")
+                asker(mark(line), rows).callers("s")
 
 
 class Pages(unittest.TestCase):
-    def test_both_forms_agree(self):
-        answer = asker().standalone("s")
+    def test_an_answer(self):
+        answer = asker().callers("s")
         self.assertEqual([r["place"] for r in answer["rows"]], [Place("a.rs", 12, 13), Place("a.rs", 17, 18), Place("a.rs", 22, 23)])
         self.assertEqual(answer["references"], [Place("a.rs", 9, 10), Place("a.rs", 12, 13)])
         self.assertEqual(answer["candidates"], [("a.rs", 1, "name", "macro")])
-        self.assertEqual(asker().explore("s"), answer)
 
     def test_each_way_shows(self):
         for way, cases in {**WRONG, **FOLDS}.items():
             for what, change, message in cases:
                 with self.subTest(way=way, what=what), self.assertRaisesRegex(Broken, message):
-                    asker(change).standalone("s")
+                    asker(change).callers("s")
 
     def test_each_field_of_a_proven_row(self):
         for field, cases in FIELDS.items():
             for what, change, message in cases:
-                for form in ("standalone", "explore"):
-                    with self.subTest(field=field, what=what, form=form):
-                        if message == "IndexError":
-                            self.assertRaises(IndexError, getattr(asker(change), form), "s")
-                            continue
-                        with self.assertRaisesRegex(Broken, message):
-                            getattr(asker(change), form)("s")
+                with self.subTest(field=field, what=what):
+                    if message == "IndexError":
+                        self.assertRaises(IndexError, asker(change).callers, "s")
+                        continue
+                    with self.assertRaisesRegex(Broken, message):
+                        asker(change).callers("s")
+
+    def test_a_mark_that_is_missing(self):
+        reader = asker()
+        for macro, kind, marks in ((False, "function", {}), (True, "function", {"inMacro": True}), (False, "anonymousFunction", {"inClosure": True}),
+                                   (True, "anonymousFunction", {"inMacro": True, "inClosure": True})):
+            with self.subTest(macro=macro, kind=kind):
+                reader.marked("one", marks, macro, {"kind": kind})
+                for mark in marks:
+                    with self.assertRaisesRegex(Broken, "doesn't agree"):
+                        reader.marked("one", {k: v for k, v in marks.items() if k != mark}, macro, {"kind": kind})
+
+    def test_what_is_in_a_macro_call(self):
+        """Only its arguments are, to the bracket that closes them; a macro's definition is no call of it."""
+        source = b"f(); m!(f(), [f()]); f(); n! { f() } f(); macro_rules! d { () => { f() }; } if a != (f()) { }"
+        here = [check.in_macro(source, {"start": m.start(), "end": m.end()}) for m in re.finditer(rb"f\(\)", source)]
+        self.assertEqual(here, [False, True, True, False, True, False, False, False])
+        self.assertFalse(check.in_macro(source, {"start": source.index(b"m!"), "end": source.index(b";", 5)}))
 
     def test_every_field_has_a_control(self):
         """The fields of the wire, of the check, of the controls and of the README are the same."""
@@ -491,8 +511,8 @@ class Pages(unittest.TestCase):
                 yield path + key
                 if isinstance(inner, dict) and key in ("binding", "declaredTarget", "join", "anchor"):
                     yield from fields(inner, f"{path}{key}.")
-        wire = set(fields(ROWS[0]))
-        self.assertEqual(check.ROW | check.DISPLAY, {f for f in wire if "." not in f})
+        wire = set(fields(ROWS[0])) | check.MARKS
+        self.assertEqual(check.ROW | check.MARKS | check.DISPLAY, {f for f in wire if "." not in f})
         self.assertEqual({f"binding.{f}" for f in check.BINDING}, {f for f in wire if f.count(".") == 1})
         # An object whose parts are all listed is changed as a whole by those.
         self.assertEqual(wire - check.DISPLAY - {"binding.join", "binding.join.anchor"}, set(FIELDS))
@@ -500,44 +520,36 @@ class Pages(unittest.TestCase):
         self.assertEqual(sorted(re.findall(r"^\| `(\S+)` \| ", text.split("## Every field of a caller row")[1].split("\n## ")[0], re.M)), sorted({*FIELDS, *check.DISPLAY}))
 
     def test_a_caller_that_is_elsewhere(self):
-        for scopes in ([scope("s", "a", 0, 12)], [scope("s", "a", 10, END)], [{**scope("s", "a", 0, END), "role": "test"}], [scope("t", "a", 0, END)], []):
+        test = scope("s", "a", 0, END)
+        test["declaration"]["role"] = "test"
+        for scopes in ([scope("s", "a", 0, 12)], [scope("s", "a", 10, END)], [test], [scope("t", "a", 0, END)], []):
             reader = asker()
             reader.mcp.scopes = scopes
             with self.subTest(scopes), self.assertRaisesRegex(Broken, "the caller"):
-                reader.standalone("s")
+                reader.callers("s")
 
     def test_a_caller_with_a_nearer_one(self):
-        """The function around a closure is not the caller of what the closure calls, also when both forms say so."""
+        """The function around a closure is not the caller of what the closure calls."""
         for kind in sorted(compare.CONTAINERS):
-            for form in ("standalone", "explore"):
-                reader = asker()
-                reader.mcp.scopes = [*reader.mcp.scopes, scope("c", "a.inner", 8, 16, kind)]
-                with self.subTest(kind=kind, form=form), self.assertRaisesRegex(Broken, "nearer to the call"):
-                    getattr(reader, form)("s")
-        named = lambda offset, answer: first(lambda r: r.update(ownerSyntaxId="c", callerDisplayKey="a.rs#a.inner"))(offset, answer)
-        for form in ("standalone", "explore"):
-            reader = asker(named)
-            reader.mcp.scopes = [*reader.mcp.scopes, scope("c", "a.inner", 8, 16, "anonymousFunction")]
-            rows = {r["call"]: r["caller"] for r in getattr(reader, form)("s")["rows"]}
-            self.assertEqual(rows["one"], {"kind": "anonymousFunction", "start": 8, "end": 16, "plain": False})
-            self.assertEqual(rows["two"], {"kind": "function", "start": 0, "end": END, "plain": True})
-
-    def test_every_declaration_is_found_when_answers_are_cut(self):
-        reader = asker()
-        reader.mcp.scopes, reader.mcp.most = [scope(f"{i:032x}"[::-1], f"f{i}", 0, END) for i in range(40)], 3
-        self.assertEqual(len(reader.scopes()), 40)
+            reader = asker()
+            reader.mcp.scopes = [*reader.mcp.scopes, scope("c", "a.inner", 8, 16, kind)]
+            with self.subTest(kind=kind), self.assertRaisesRegex(Broken, "nearer to the call"):
+                reader.callers("s")
+        named = lambda offset, answer: first(lambda r: r.update(ownerSyntaxId="c", callerDisplayKey="a.rs#a.inner", inClosure=True))(offset, answer)
+        reader = asker(named)
+        reader.mcp.scopes = [*reader.mcp.scopes, scope("c", "a.inner", 8, 16, "anonymousFunction")]
+        rows = {r["call"]: r["caller"] for r in reader.callers("s")["rows"]}
+        self.assertEqual(rows["one"], {"kind": "anonymousFunction", "start": 8, "end": 16, "plain": False})
+        self.assertEqual(rows["two"], {"kind": "function", "start": 0, "end": END, "plain": True})
 
     def test_a_call_that_takes_in_the_one_before_it(self):
         """The whole call as the anchor, widened together with the row: `x::f(); f()` for the second `f()`."""
-        def widen(offset, answer):
-            data = answer["data"]
-            if offset == 0 and ("callers" in data or "sections" in data):
-                r = data["callers"][1] if "callers" in data else data["sections"][0]["rows"][1]["row"]
-                r["range"]["start"] = 9
-                r["binding"]["join"]["anchor"].update(kind="invocation", range=dict(r["range"]))
-        for form in ("standalone", "explore"):
-            with self.subTest(form), self.assertRaisesRegex(Broken, "isn't the extent"):
-                getattr(asker(widen), form)("s")
+        def widen(page):
+            r = page.rows[1]["row"]
+            r["range"]["start"] = 9
+            r["binding"]["join"]["anchor"].update(kind="invocation", range=dict(r["range"]))
+        with self.assertRaisesRegex(Broken, "isn't the extent"):
+            asker(on(0, widen)).callers("s")
 
     def test_a_whole_call_that_starts_before_its_callee(self):
         """`x .f()`, joined by the whole call: its receiver is part of it, and no less and no more. A keyword isn't."""
@@ -557,11 +569,10 @@ class Pages(unittest.TestCase):
             reader.mcp.call = lambda tool, **how: json.loads(json.dumps(search(tool, **how)).replace(old, new))
             return reader
         for text in (TEXT.replace(b"x::f()", b"x .f()"), TEXT.replace(b"fn a() { x::f()", b"fn a(){if[].f()")):
-            for form in ("standalone", "explore"):
-                self.assertEqual(getattr(world(text, 9), form)("s"), asker().standalone("s"))
-                for start in (7, 8, 10, 11, 12):
-                    with self.subTest(text=text[:15], form=form, start=start), self.assertRaisesRegex(Broken, "isn't the extent"):
-                        getattr(world(text, start), form)("s")
+            self.assertEqual(world(text, 9).callers("s"), asker().callers("s"))
+            for start in (7, 8, 10, 11, 12):
+                with self.subTest(text=text[:15], start=start), self.assertRaisesRegex(Broken, "isn't the extent"):
+                    world(text, start).callers("s")
 
     def test_where_a_call_starts(self):
         """`^` is where the call of `f` starts, in the ways that the fixtures write one."""
@@ -584,59 +595,50 @@ class Pages(unittest.TestCase):
         def hint(r):
             r.update(bindingMatch="pointsHere", boundaryReason="dispatch")
             r["binding"].update(dispatch="dynamic", possibleDispatch=[{"kind": "internal", "syntaxId": "t"}])
-        good = asker().standalone("s")
+        good = asker().callers("s")
         for change in (whole, lambda r: r["binding"].update(dispatch="constructor"), lambda r: r.pop("list")):
-            for form in ("standalone", "explore"):
-                self.assertEqual(getattr(asker(first(change)), form)("s"), good)
+            self.assertEqual(asker(first(change)).callers("s"), good)
         # A dispatch is a hint, and the page's counts must say so too.
         with self.assertRaisesRegex(Broken, "a page counts"):
-            asker(first(hint)).standalone("s")
+            asker(first(hint)).callers("s")
 
     def test_a_status_must_follow_from_the_counts(self):
         none = dict(gapDocuments=0, causes=[], unverifiedIncludes=0, gaps=[])
         for status, change in (("partial", {}), ("textual", dict(causes=[{"cause": "literal", "count": 2}])), ("textual", none)):
-            self.assertEqual(asker(count(status=status, **change)).standalone("s")["status"], status)
+            self.assertEqual(asker(count(status=status, **change)).callers("s")["status"], status)
         with self.assertRaisesRegex(Broken, "make it textual"):
-            asker(count(status="complete", **none)).standalone("s")
+            asker(count(status="complete", **none)).callers("s")
 
-    def test_two_forms_that_differ(self):
-        change = lambda _, answer: [s["meta"]["native"]["incoming"]["completeness"].update(limits=[]) for s in answer["data"]["sections"]]
-        good = asker().standalone("s")
-        self.assertTrue(check.same_relation(good, asker().explore("s")))
-        self.assertFalse(check.same_relation(good, asker(change).explore("s")))
-
-    def test_the_callers_that_only_explore_lists(self):
-        """#1783: exactly the unproven ones that point elsewhere, which the other form counts and leaves out."""
-        full = asker().standalone("s")
-        other = {**full["rows"][0], "call": "four", "binding": "pointsElsewhere", "reason": "dispatch"}
-        classic, listed = {**full, "left out": 1}, lambda *rows, **more: {**full, "rows": [*full["rows"], *rows], **more}
-        self.assertTrue(check.same_relation(classic, listed(other)))
-        for what, explored in {
-                "left out by both": {**full, "left out": 1}, "lost by Explore": full, "one more": listed(other, {**other, "call": "five"}),
-                "listed and still left out": listed(other, **{"left out": 1}),
-                "proven, direct": listed({**other, "reason": "none"}), "proven, external": listed({**other, "reason": "external"}),
-                "without a target": listed({**other, "binding": "noTarget"}), "a proven caller": listed({**other, "binding": "boundHere"}),
-                "instead of another row": {**full, "rows": [*full["rows"][1:], other]}, "another status": listed(other, status="complete")}.items():
-            with self.subTest(what):
-                self.assertFalse(check.same_relation(classic, explored))
-        with self.subTest("a caller the other form doesn't count"):
-            self.assertFalse(check.same_relation(full, listed(other)))
+    def test_a_caller_of_another_function(self):
+        """#1783: it is listed while its binding proves nothing, and left out once that is proven."""
+        def elsewhere(reason, dispatch):
+            def change(page):
+                r = page.rows[0]["row"]
+                r.update(bindingMatch="pointsElsewhere", boundaryReason=reason, targetId="t")
+                r["binding"].update(dispatch=dispatch)
+                r["binding"]["declaredTarget"].update(syntaxId="t")
+                page.counts["bindingMatches"].update(boundHere=1, pointsElsewhere=2)
+            return lambda offset, answer: (offset == 0 and change(Page(answer)), count(boundSites=1, unprovenSites=2)(offset, answer))
+        rows = asker(elsewhere("dispatch", "dynamic")).callers("s")["rows"]
+        self.assertEqual(sorted(r["binding"] for r in rows), ["boundHere", "noTarget", "pointsElsewhere"])
+        with self.assertRaisesRegex(Broken, "should be left out"):
+            asker(elsewhere("none", "direct")).callers("s")
 
     def test_a_section_that_hides_the_rows_that_follow(self):
         """After the first page a call follows; after the second, only references do."""
         for offset in (0, 2):
-            change = on(offset, lambda d: d["sections"][0]["meta"]["native"]["incoming"]["completeness"].update(truncated=False))
+            change = on(offset, lambda d: d.completeness.update(truncated=False))
             with self.subTest(offset), self.assertRaisesRegex(Broken, "says nothing follows"):
-                asker(change).explore("s")
+                asker(change).callers("s")
 
     def test_a_row_type_nobody_knows(self):
         with self.assertRaisesRegex(Broken, "unknown type"):
-            asker(on(0, lambda d: d["sections"][0]["rows"][0].update(type="producer_call"))).explore("s")
+            asker(on(0, lambda d: d.rows[0].update(type="producer_call"))).callers("s")
 
-    def test_every_page_of_explore_is_of_the_function_asked_about(self):
+    def test_every_page_is_of_the_function_asked_about(self):
         for offset in (0, 2, 4):
             with self.subTest(offset), self.assertRaisesRegex(Broken, "Explore answered for t"):
-                asker(on(offset, lambda d: d["sections"][0]["meta"]["native"]["root"].update(symbolId="t"))).explore("s")
+                asker(on(offset, lambda d: d.native["root"].update(symbolId="t"))).callers("s")
 
     def test_each_field_can_break_it(self):
         """Every field the reader reads, on every page: a wrong value fails it or changes the answer."""
@@ -654,20 +656,18 @@ class Pages(unittest.TestCase):
             value[path[-1]] = {bool: lambda: not old, int: lambda: old + 1, str: lambda: old + "x", list: lambda: [{"path": "x"}],
                                type(None): lambda: 1}[type(old)]()
 
-        reads = {"standalone": ("trellis_incoming_calls", [0, 2, 4]), "explore": ("trellis_explore", [0, 2, 4]),
-                 "declaration": ("trellis_find_symbols", [0])}
-        case = {"name": "a", "ask": "a.rs::a"}
+        reads = {"callers": [0, 2, 4], "declarations": [0]}
         ignored = set()
-        for method, (tool, offsets) in reads.items():
-            argument = case if method == "declaration" else "s"
+        for method, offsets in reads.items():
+            aspect, limit, argument = ("declaration", 50, "a.rs") if method == "declarations" else ("callers", 2, "s")
             good = getattr(asker(), method)(argument)
             for offset in offsets:
-                for path in leaves(Fake().call(tool, limit=2, offset=offset)):
+                for path in leaves(Fake().call("trellis_explore", "", [aspect], limit, offset)):
                     def change(here, answer):
                         if here == offset:
                             put(answer, path)
                     try:
-                        same = getattr(asker(change), method)(argument) == good
+                        same = getattr(asker(change, aspect=aspect), method)(argument) == good
                     except (Broken, AttributeError, LookupError, TypeError, ValueError):
                         same = False
                     if same:
@@ -687,22 +687,31 @@ class Declarations(unittest.TestCase):
         self.assertEqual(asker().declaration(self.case), ("s", Place("a.rs", 3, 4)))
 
     def test_another_one(self):
-        for change in (dict(nameRange={"start": 9, "end": 10}), dict(stableLookupKey="a.rs::b")):
+        for change in (lambda s: s["declaration"].update(nameRange={"start": 9, "end": 10}), lambda s: s["declaration"].update(nameRange=None),
+                       lambda s: s.update(stableLookupKey="a.rs::b")):
             with self.subTest(change), self.assertRaisesRegex(Broken, "0 functions"):
-                asker(on(0, lambda d: d["symbols"][0].update(change))).declaration(self.case)
+                asker(on(0, lambda d: change(d.rows[1]["row"]["value"])), aspect="declaration").declaration(self.case)
 
     def test_two(self):
+        reader = asker()
+        reader.mcp.scopes = [*reader.mcp.scopes, scope("t", "a", 0, END)]
         with self.assertRaisesRegex(Broken, "2 functions"):
-            asker(on(0, lambda d: d["symbols"].append(d["symbols"][0]))).declaration(self.case)
-
-    def test_the_answer_s_own_document(self):
-        def change(offset, answer):
-            answer["data"]["documents"].append({"document": {"path": "b.rs"}, "contentHash": hashlib.sha256(b"").hexdigest()})
-            answer["data"]["symbols"][0]["doc"] = 1
-        reader = asker(change)
-        reader.sources["b.rs"] = b""
-        with self.assertRaisesRegex(Broken, "0 functions"):
             reader.declaration(self.case)
+
+    def test_every_page_of_a_file(self):
+        reader = asker()
+        reader.mcp.scopes, reader.mcp.most = [scope(f"{i:032x}", f"f{i}", 0, END) for i in range(40)], 3
+        self.assertEqual(len(reader.scopes("a.rs")), 40)
+        for what, change, message in (
+                ("one cut", lambda d: d.rows.pop(), "a page of"), ("another total", lambda d: d.page.update(total=9), "its pages hold others"),
+                ("one twice", lambda d: d.rows.__setitem__(1, d.rows[2]), "its pages hold others"),
+                ("another file's", lambda d: d.rows[1]["row"]["document"].update(path="b.rs"), "not a declaration of it"),
+                ("another kind of row", lambda d: d.rows[1].update(type="reference"), "not a declaration of it")):
+            reader = asker(on(0, change), aspect="declaration")
+            reader.mcp.most = 3 if what == "one cut" else 50
+            reader.mcp.scopes = [*reader.mcp.scopes, scope("e", "e", 20, 30)]
+            with self.subTest(what), self.assertRaisesRegex(Broken, message):
+                reader.declarations("a.rs")
 
 
 class Sessions(unittest.TestCase):

@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {createRequire} from 'node:module';
-import {dependencies, exercise, parseArgs} from '../tools/mcp-smoke.mjs';
+import {dependencies, exercise, parseArgs, ready} from '../tools/mcp-smoke.mjs';
 
 const require = createRequire(new URL('./mcp/package.json', import.meta.url));
 const tools = JSON.parse(readFileSync(new URL('./fixtures/mcp/default-catalog-full.json', import.meta.url)));
@@ -39,7 +39,11 @@ function response(name, args = {}) {
   if (step === 'meaning') data = {hits: [], searchIndex: {state: 'complete', unavailableReason: null}};
   // `kind` and `symbolKind` are shared, so only `defaults` holds them.
   if (step === 'name') data = {defaults: {kind: 'symbol', symbolKind: 'function'}, hits: [{target: sid, path: 'src/main.rs'}]};
-  if (step === 'rules') data = section([{type: 'rule_instance', row: {rule: '$layers', nextCall}}]);
+  // The compact form: the rows share their type, and only a row with evidence left out has a call.
+  if (step === 'rules') {
+    data = section([{row: {target: {path: 'src/a.rs'}}}, {row: {target: {path: 'src/b.rs'}, nextCall}}]);
+    data.sections[0].meta = {defaults: {type: 'rule_instance', rule: '$layers'}};
+  }
   if (step === 'show') data = {outcome: 'not_found', candidates: []};
   const evidence = name === 'trellis_explore' ? {basis} : {evidenceBasis: basis};
   return structuredClone({content: [{type: 'text', text: 'SECRET content must never be printed'}],
@@ -130,11 +134,56 @@ test('live schema mismatches, thrown transport errors and lexical-only search fa
   }
 });
 
+test('the smoke waits for the index and its vectors, and reports how long and for what', async () => {
+  const index = (state, embedded, unavailableReason = null) =>
+    ({data: section([{type: 'workspace_status', row: {searchIndex: {state, embedded, declarations: 9, unavailableReason}}}])});
+  const failed = (code, retryable = true) => ({error: {code, retryable}});
+  // A clock that each call moves by 5 s, and each wait by its length.
+  const run = async (answers, options = {}) => {
+    let time = 0;
+    const said = [];
+    const client = {callTool: async ({name}) => {
+      // A search here would hide a slow first one from the smoke.
+      assert.equal(name, 'trellis_explore');
+      time += 5_000;
+      const answer = answers.length > 1 ? answers.shift() : answers[0];
+      if (answer instanceof Error) throw answer;
+      return {structuredContent: answer};
+    }};
+    const wait = await ready(client, '/fixture', {now: () => time, log: line => said.push(line),
+      sleep: async ms => { time += ms; }, ...options});
+    return {said, ...wait};
+  };
+  const passing = ['deadline_exceeded', 'rebuild_in_progress', 'storage_busy'];
+  assert.deepEqual(await run([failed('index_not_ready'), ...passing.map(code => failed(code)),
+    index('unavailable', 0, 'matrix_not_resident'), index('building', null), index('building', 4), index('complete', 9)]), {
+    said: ['index_not_ready', ...passing, 'matrix_not_resident', 'search_coverage_building, ? of 9',
+      'search_coverage_building, 4 of 9'].map(reason => `waiting: ${reason}`),
+    elapsedMs: 110_000, reasons: ['index_not_ready', ...passing, 'matrix_not_resident', 'search_coverage_building'],
+  });
+  // Nothing to wait for: ready, a failure that stays, no model, and a client that gives up.
+  const ends = {elapsedMs: 5_000, said: []};
+  assert.deepEqual(await run([index('complete', 9)]), {...ends, reasons: []});
+  assert.deepEqual(await run([failed('invalid_request', false)]), {...ends, reasons: []});
+  assert.deepEqual(await run([index('unavailable', 0, 'model_not_configured')]), {...ends, reasons: []});
+  assert.deepEqual(await run([Object.assign(new Error('SECRET'), {code: -32001})]), {...ends, reasons: ['client_timeout']});
+  // Vectors that stay unloaded or missing get three polls in a row, not the whole budget.
+  for (const [answer, reason] of [[index('unavailable', 0, 'matrix_not_resident'), 'matrix_not_resident'],
+    [index('partial', 4), 'search_coverage_partial']]) {
+    assert.deepEqual(await run([answer]), {said: [`waiting: ${reason}`, `waiting: ${reason}`], elapsedMs: 35_000, reasons: [reason]});
+    assert.equal((await run([answer, answer, index('building', 4), answer, answer, index('complete', 9)])).elapsedMs, 80_000);
+  }
+  // The calls count against the budget: three of them and two waits fill 35 s.
+  const never = await run([failed('SECRET')], {budgetMs: 40_000});
+  assert.deepEqual(never, {said: ['waiting: tool_error', 'waiting: tool_error'], elapsedMs: 35_000, reasons: ['tool_error']});
+});
+
 test('rules discovery pages until a row has its next call', async () => {
   const client = clientFor((step, result, args) => {
     if (step === 'rules') {
       const [only] = result.structuredContent.data.sections;
       only.page.nextOffset = args.offset ? null : 5;
+      delete only.meta;
       only.rows = args.offset ? [{type: 'rule_test_only', row: {nextCall}}] : [{type: 'rule_unassigned', row: {}}];
     }
     return result;
@@ -164,12 +213,13 @@ test('missing symbols, empty rules, a next call to an unlisted tool and unknown 
 });
 
 test('installed-binary stdio entry point suppresses child stderr, tool text and exception text', () => {
-  // The recipe's order is fixed, so the fixture answers the calls one after another.
+  // The recipe's order is fixed, so the fixture answers the calls one after another, after the
+  // Explore call that asks whether the index is ready.
   const temporary = mkdtempSync(join(tmpdir(), 'trellis-mcp-smoke-test-'));
   try {
     const binary = join(temporary, 'installed-trellis');
     const fixture = join(temporary, 'responses.json');
-    writeFileSync(fixture, JSON.stringify({tools: liveTools, prompt: promptResult, responses: Object.fromEntries(steps.map((step, index) => [index, responses[step]]))}));
+    writeFileSync(fixture, JSON.stringify({tools: liveTools, prompt: promptResult, responses: ['workspace', ...steps].map(step => responses[step])}));
     writeFileSync(binary, `#!/usr/bin/env node
 const {createInterface} = require('node:readline');
 const fixture = JSON.parse(require('node:fs').readFileSync(${JSON.stringify(fixture)}));
@@ -192,6 +242,8 @@ createInterface({input: process.stdin}).on('line', line => {
     assert.equal(result.status, 0, result.stdout + result.stderr);
     const report = JSON.parse(result.stdout);
     assert.equal(report.ok, true);
+    assert.deepEqual(report.wait.reasons, []);
+    assert.ok(report.wait.elapsedMs >= 0);
     assert.equal(report.results.length, steps.length + 1);
     assert.equal(report.results.at(-1).tool, promptName);
     assert.equal(report.results.at(-1).status, 'pass');

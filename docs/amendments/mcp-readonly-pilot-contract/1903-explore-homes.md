@@ -3,7 +3,7 @@
 - **Issue:** [#1903](https://github.com/SquashMerge/trellis/issues/1903)
 - **Owner ruling:** on 2026-12-24 the owner decided to keep two answers of the removed tools: the names of external callees, which Explore already gives in compact and in full answers, and a rule's references summed by declaration, with an optional `groupBy` in `instance` ([ruling](https://github.com/SquashMerge/trellis/issues/1744#issuecomment-8052587092))
 - **Date:** 2026-12-24
-- **Ratification:** ratified by the supervisor under the owner's delegation, 2026-12-24; the owner decided to [keep both answers](https://github.com/SquashMerge/trellis/issues/1744#issuecomment-8052587092) and approved [one destination per grouped call, as today](https://github.com/SquashMerge/trellis/issues/1744#issuecomment-8052728976). External callees needed no change ([correction](https://github.com/SquashMerge/trellis/issues/1744#issuecomment-8054874567)).
+- **Ratification:** ratified by the supervisor under the owner's delegation, 2026-12-24; clarified 2026-12-25: `groups` is absent when empty; the owner decided to [keep both answers](https://github.com/SquashMerge/trellis/issues/1744#issuecomment-8052587092) and approved [one destination per grouped call, as today](https://github.com/SquashMerge/trellis/issues/1744#issuecomment-8052728976). External callees needed no change ([correction](https://github.com/SquashMerge/trellis/issues/1744#issuecomment-8054874567)).
 - **Amends:** [#1584 metadata](1584-explore.md#exact-metadata-and-closure), [#1705 rule targets](1705-explore-rule-targets.md#rule-targets), [#990 grouping](990-explain-group-by-declaration.md#group-explanation-references-by-declaration)
 
 ## External callees
@@ -31,7 +31,8 @@ takes none. The advertised schema is unchanged.
 - **Compact groups.** With `detail:"full"` a group is #990's. A compact one is
   `{owner,referenceCount,kindCounts}`: `owner` is the declaration's stable lookup key, or its
   syntax ID without one, and is absent for references that no declaration owns. `kindCounts`
-  leaves out zeros. `declarationGroups` then has `groups`, `totalGroups` and, when it isn't
-  zero, `omittedReferences`.
+  leaves out zeros. `declarationGroups` then has `totalGroups`, `groups` when the page lists
+  any, as compact answers leave out every empty list, and `omittedReferences` when it isn't
+  zero.
 
 Without `groupBy`, answers are unchanged.

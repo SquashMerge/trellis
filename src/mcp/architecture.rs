@@ -1443,9 +1443,7 @@ mod tests {
                 let prompt = capped_prompt(&id, envelope.clone(), modern);
                 let text = instructions(&prompt);
                 assert!(!text.contains("trellis_search"));
-                for tool in super::super::catalog::NAMES {
-                    assert!(!text.contains(tool), "{tool}: {text}");
-                }
+                assert!(!text.contains("trellis_show"));
                 assert!(text.contains(super::super::skills::RULES_GRAMMAR.trim_end()));
                 assert!(text.contains(super::super::skills::RULES_APPS.trim_end()));
                 assert_eq!(

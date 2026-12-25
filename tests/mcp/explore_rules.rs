@@ -3,6 +3,7 @@
 //! rules check and explain, and names no tool its session does not list.
 use crate::explore_catalog::{Checkout, Session, rows, section, success};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 /// The catalog fixture with an authored rule whose name is also a layer's (`server`), one
 /// that is also an app's (`srv`), and one of its own (`no-calls`).
@@ -239,15 +240,18 @@ fn take_hint(row: &mut Value, basis: Option<&Value>) {
     if !row["destination"].is_null() {
         instance["destination"] = row["destination"].clone();
     }
+    // The limit that lists every reference, up to the most a call can have.
+    let references =
+        row["evidence"].as_array().unwrap().len() as u64 + row["omittedEvidence"].as_u64().unwrap();
     let mut expected = json!({"schemaVersion":1,"target":row["rule"],"kind":"rule",
-        "instance":instance,"limit":call["arguments"]["limit"]});
+        "instance":instance,"limit":references.min(50)});
     if let Some(basis) = basis {
         expected["expectedBasis"] = basis.clone();
     }
     assert_eq!(call["arguments"], expected, "{row}");
 }
 
-/// Every tool name an answer carries, as a `tool` field or in any text, is Explore's.
+/// Every `tool` field an answer carries is Explore's, and its texts name no removed tool.
 pub(crate) fn names_only_explore(answer: &Value) {
     fn walk(value: &Value, answer: &Value) {
         match value {
@@ -264,7 +268,11 @@ pub(crate) fn names_only_explore(answer: &Value) {
                         .chars()
                         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                         .collect();
-                    assert_eq!(name, "trellis_explore", "{text}: {answer}");
+                    // The message for a removed tool's name offers search as well.
+                    assert!(
+                        ["trellis_explore", "trellis_search"].contains(&name.as_str()),
+                        "{text}: {answer}"
+                    );
                 }
             }
             _ => {}
@@ -437,6 +445,66 @@ async fn explore_rules_instance_equals_explain() {
     assert_eq!(answer["error"]["code"], "not_found", "{answer}");
 }
 
+/// #985: a check row samples one reference. Its hint's `limit` has Explore list them all, past
+/// the five that an explained instance has without a `limit`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_rules_instance_limit_lists_more_than_the_default_sample() {
+    let checkout = Checkout::with_files(&[
+        ("app_main.js", "export const y = 1;\n"),
+        ("lib_000.js", &"import './app_main.js';\n".repeat(8)),
+        (
+            ".trellis/rules.toml",
+            "version = 1\n[layers.app]\norder = 1\npaths = [\"app_main.js\"]\n\
+             [layers.lib]\norder = 2\npaths = [\"lib_*.js\"]\n",
+        ),
+    ])
+    .await;
+    let mut session = checkout.session();
+    let pair = |answer: &Value| {
+        success(answer);
+        rows(section(answer, "rules"), "rule_instance")
+            .into_iter()
+            .find(|row| row["destination"]["path"] == "app_main.js")
+            .unwrap_or_else(|| panic!("no lib to app instance: {answer}"))
+    };
+    let lines = |row: &Value| -> BTreeSet<u64> {
+        let evidence = row["evidence"].as_array().unwrap();
+        let lines: BTreeSet<_> = evidence
+            .iter()
+            .map(|site| site["lines"]["start"].as_u64().unwrap())
+            .collect();
+        // Each entry is a different reference.
+        assert_eq!(lines.len(), evidence.len(), "{row}");
+        lines
+    };
+    let listed = explore(
+        &mut session,
+        json!({"schemaVersion":1,"target":"$layers","detail":"full","limit":50}),
+    );
+    let sampled = pair(&listed);
+    assert_eq!(sampled["referenceCount"], 8, "{sampled}");
+    assert_eq!(lines(&sampled).len(), 1, "{sampled}");
+    assert_eq!(sampled["omittedEvidence"], 7, "{sampled}");
+
+    let hint = sampled["nextCall"]["arguments"].clone();
+    assert_eq!(hint["limit"], 8, "{sampled}");
+    let answer = explore(&mut session, hint.clone());
+    assert_eq!(pair(&answer)["evidence"].as_array().unwrap().len(), 8);
+    for (limit, kept) in [(Some(8), 8), (Some(50), 8), (Some(6), 6), (None, 5)] {
+        let mut arguments = hint.clone();
+        arguments["detail"] = json!("full");
+        match limit {
+            Some(limit) => arguments["limit"] = json!(limit),
+            None => drop(arguments.as_object_mut().unwrap().remove("limit")),
+        }
+        let row = pair(&explore(&mut session, arguments));
+        assert_eq!(row["referenceCount"], 8, "{limit:?}: {row}");
+        assert_eq!(lines(&row).len(), kept, "{limit:?}: {row}");
+        assert_eq!(row["omittedEvidence"], 8 - kept, "{limit:?}: {row}");
+        assert_eq!(row["evidence"][0], sampled["evidence"][0], "{limit:?}");
+    }
+}
+
 /// #1903: `groupBy:"declaration"` in a rule `instance` sums that instance's references by the
 /// declaration that owns them. The section pages the groups.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -537,11 +605,82 @@ async fn explore_rules_instance_sums_references_by_declaration() {
         }
     };
     let (full, full_tests) = walk("full", None);
-    assert_eq!(walk("full", Some(5)), (full.clone(), full_tests.clone()));
+    // Pages of 6 end exactly at the last group, and a page never has more than 20 of them.
+    for limit in [5, 6, 50] {
+        assert_eq!(
+            walk("full", Some(limit)),
+            (full.clone(), full_tests.clone()),
+            "{limit}"
+        );
+    }
     let (compact, compact_tests) = walk("compact", None);
     assert_eq!(
-        walk("compact", Some(5)),
+        walk("compact", Some(6)),
         (compact.clone(), compact_tests.clone())
+    );
+    let mut summaries = |detail: &str, limit: usize, offset: usize| {
+        let answer = explore(
+            &mut session,
+            json!({"schemaVersion":1,"target":"$layers","kind":"rule","instance":instance,
+                "detail":detail,"aspects":["rules"],"limit":limit,"offset":offset,
+                "expectedBasis":basis}),
+        );
+        success(&answer);
+        let rules = section(&answer, "rules");
+        ["rule_instance", "rule_test_only"].map(|tag| {
+            let row = rows(rules, tag).remove(0);
+            let evidence = row["evidence"].as_array().unwrap().len();
+            let mut summary = row["declarationGroups"].clone();
+            let groups = summary.as_object_mut().unwrap().remove("groups");
+            let groups = groups.map(|groups| groups.as_array().unwrap().len());
+            (evidence, groups, summary)
+        })
+    };
+    let paged = |(offset, next, omitted): (usize, Option<usize>, usize),
+                 (total, references, left): (usize, usize, usize)| {
+        json!({"groupLimit":20,"offset":offset,"nextOffset":next,"totalGroups":total,
+            "omittedGroups":omitted,"referenceCount":references,"omittedReferences":left})
+    };
+    // Each row counts its own groups; the test row's one group is on the first page.
+    assert_eq!(
+        summaries("full", 6, 0),
+        [
+            (6, Some(6), paged((0, Some(6), 18), (total, 26, 18))),
+            (1, Some(1), paged((0, None, 0), (1, 1, 0))),
+        ]
+    );
+    assert_eq!(
+        summaries("full", 6, 18),
+        [
+            (6, Some(6), paged((18, None, 18), (total, 26, 20))),
+            (1, Some(0), paged((18, None, 1), (1, 1, 1))),
+        ]
+    );
+    // The page right after the last group has the rows, and no group.
+    assert_eq!(
+        summaries("full", 6, total),
+        [
+            (6, Some(0), paged((total, None, total), (total, 26, 26))),
+            (1, Some(0), paged((total, None, 1), (1, 1, 1))),
+        ]
+    );
+    // A compact row leaves out an empty list and a zero. A limit above 20 lists all 26
+    // references, and still 20 groups a page.
+    let slim = |total: usize, left: usize| match left {
+        0 => json!({"totalGroups":total}),
+        left => json!({"totalGroups":total,"omittedReferences":left}),
+    };
+    assert_eq!(
+        summaries("compact", 50, 0),
+        [(26, Some(20), slim(total, 4)), (1, Some(1), slim(1, 0)),]
+    );
+    assert_eq!(
+        summaries("compact", 6, 0),
+        [(6, Some(6), slim(total, 18)), (1, Some(1), slim(1, 0)),]
+    );
+    assert_eq!(
+        summaries("compact", 6, total),
+        [(6, None, slim(total, 26)), (1, None, slim(1, 1))]
     );
 
     let named: Vec<_> = full
@@ -578,6 +717,89 @@ async fn explore_rules_instance_sums_references_by_declaration() {
     past["instance"]["groupBy"] = json!("file");
     let answer = explore(&mut session, past);
     assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
+    // An endpoint's `instance` takes no `groupBy`. Without it this one is valid, and is of no
+    // rules file that the checkout has.
+    let mut endpoint = json!({"schemaVersion":1,"target":"GET /health","kind":"endpoint",
+        "instance":{"ordinal":0,"configuration":null},"expectedBasis":basis});
+    let answer = explore(&mut session, endpoint.clone());
+    assert_eq!(answer["error"]["code"], "revision_conflict", "{answer}");
+    endpoint["instance"]["groupBy"] = json!("declaration");
+    let answer = explore(&mut session, endpoint);
+    assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
+}
+
+/// Groups too long for one page end it early. The next page starts with the first group left
+/// out, and the counts are those of the groups that the page lists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_rules_declaration_groups_cut_by_bytes_resume_where_they_ended() {
+    let names: Vec<String> = (0..20)
+        .map(|index| format!("caller_{index:02}_{}", "x".repeat(900)))
+        .collect();
+    let source: String = names
+        .iter()
+        .map(|name| format!("pub fn {name}() {{ crate::db::save(); }}\n"))
+        .collect();
+    let checkout = Checkout::with_files(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"srv\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/lib.rs", "mod app;\nmod db;\n"),
+        ("src/db.rs", "pub fn save() {}\n"),
+        ("src/app.rs", &source),
+        (
+            ".trellis/rules.toml",
+            "version = 1\n[layers.db]\norder = 1\npaths = [\"src/db.rs\"]\n\
+             [layers.app]\norder = 2\npaths = [\"src/app.rs\"]\n",
+        ),
+    ])
+    .await;
+    let mut session = checkout.session();
+    let listed = explore(
+        &mut session,
+        json!({"schemaVersion":1,"target":"$layers","detail":"full","limit":50}),
+    );
+    let row = rows(section(&listed, "rules"), "rule_instance")
+        .into_iter()
+        .find(|row| row["target"]["path"] == "src/app.rs")
+        .unwrap_or_else(|| panic!("no app to db instance: {listed}"));
+    let mut arguments = json!({"schemaVersion":1,"target":"$layers","kind":"rule",
+        "instance":{"target":row["target"],"destination":row["destination"],
+            "groupBy":"declaration"},
+        "detail":"full","aspects":["rules"],"offset":0,"expectedBasis":listed["basis"]});
+    let mut found = Vec::new();
+    let mut pages = 0;
+    loop {
+        let answer = explore(&mut session, arguments.clone());
+        success(&answer);
+        let rules = section(&answer, "rules");
+        let summary = &rows(rules, "rule_instance")[0]["declarationGroups"];
+        let groups = summary["groups"].as_array().unwrap();
+        let start = found.len();
+        found.extend(
+            groups
+                .iter()
+                .map(|group| group["declaration"]["name"].as_str().unwrap().to_owned()),
+        );
+        pages += 1;
+        let more = found.len() < names.len();
+        let next = more.then_some(found.len());
+        assert!(!groups.is_empty(), "{answer}");
+        assert_eq!(
+            rules["page"],
+            json!({"offset":start,"nextOffset":next,"total":20})
+        );
+        assert_eq!(summary["offset"], start);
+        assert_eq!(summary["nextOffset"], json!(next));
+        assert_eq!(summary["omittedGroups"], 20 - groups.len());
+        assert_eq!(summary["omittedReferences"], 20 - groups.len());
+        if !more {
+            break;
+        }
+        arguments["offset"] = json!(found.len());
+    }
+    assert!(pages > 1, "the bytes cut a page of 20");
+    assert_eq!(found, names);
 }
 
 /// A layer or app sharing a rule's name resolves as itself unless `kind:"rule"` is given;

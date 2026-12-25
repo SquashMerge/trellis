@@ -275,7 +275,7 @@ diff --git a/src/low_moved.rs b/src/low_renamed.rs\nsimilarity index 100%\nrenam
     assert_eq!(changes(&diff), changes(&expected));
     assert_eq!(diff["counts"]["new"], 2, "{diff}");
     assert_eq!(diff["counts"]["fixed"], 2, "{diff}");
-    // A fixed deviation's instance is the head's: it points at explain there.
+    // A fixed deviation's instance is the head's: its hint reads it there.
     assert_eq!(
         diff["fixed"][0]["nextCall"]["arguments"]["expectedBasis"]["indexRevision"],
         diff["base"]["indexRevision"]

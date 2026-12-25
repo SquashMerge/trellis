@@ -212,7 +212,11 @@ fn the_diff_identifies_an_unassigned_instance_by_rule_and_source() {
             row["destination"].is_null() && row["sid"].is_null(),
             "{row}"
         );
-        assert!(row["nextCall"]["arguments"].get("destination").is_none());
+        assert!(
+            row["nextCall"]["arguments"]["instance"]
+                .get("destination")
+                .is_none()
+        );
     }
     // The same file on both sides is one unchanged identity, whatever its module SID.
     let mut moved = head.clone();

@@ -127,6 +127,22 @@ function admittedClaims(scip, file) {
   return out;
 }
 
+/** The end of a failed run's log. Never throws: the failure it explains must be the one reported. */
+function printTail(file) {
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r');
+    const buffer = Buffer.alloc(16384);
+    const start = Math.max(0, fs.fstatSync(fd).size - buffer.length);
+    const text = buffer.toString('utf8', 0, fs.readSync(fd, buffer, 0, buffer.length, start));
+    if (text) console.error(`--- the end of ${path.basename(file)}:\n${text.trimEnd().split('\n').slice(-60).join('\n')}`);
+  } catch {
+    // The log is a help, not a result.
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
 async function runCorpus(args, corpus, scip) {
   const scratch = path.resolve(args.scratch, corpus.name);
   fs.rmSync(scratch, { recursive: true, force: true });
@@ -170,7 +186,16 @@ async function runCorpus(args, corpus, scip) {
   };
   const cli = (name) => {
     const output = path.join(scratch, `${name}.scip`);
-    execFileSync(process.execPath, ['--max-old-space-size=6553', path.join(args.package, 'dist/src/main.js'), 'index', '--output', output, '--no-progress-bar'], { cwd: root, stdio: 'ignore' });
+    const log = path.join(scratch, `${name}.log`);
+    const fd = fs.openSync(log, 'w');
+    try {
+      execFileSync(process.execPath, ['--max-old-space-size=6553', path.join(args.package, 'dist/src/main.js'), 'index', '--output', output, '--no-progress-bar'], { cwd: root, stdio: ['ignore', fd, fd] });
+    } catch (error) {
+      printTail(log);
+      throw error;
+    } finally {
+      fs.closeSync(fd);
+    }
     return output;
   };
   const rss = () => {

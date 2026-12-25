@@ -1066,17 +1066,19 @@ impl CheckoutRuntime {
         )?;
         let head_core =
             self.architecture_core_for_read(response, head_pin, Some(&config), needs, &mut *check)?;
-        let side = |response, config, core, workspace| crate::architecture_read::DiffInput {
-            response,
-            config,
-            core,
-            workspace: Some(workspace),
-            explain: true,
-        };
+        let later_is_head = head_pin == response.selected_pin(None)?;
+        let side =
+            |response, config, core, workspace, explain| crate::architecture_read::DiffInput {
+                response,
+                config,
+                core,
+                workspace: Some(workspace),
+                explain,
+            };
         let mut payload = crate::store::EvidenceResponse::rules_diff_of(
             &parsed,
-            side(base_response, &base_config, &base_core, base_root),
-            side(response, &config, &head_core, root),
+            side(base_response, &base_config, &base_core, base_root, true),
+            side(response, &config, &head_core, root, later_is_head),
             check,
         )?;
         crate::mcp::architecture::retain_valid_next_calls(&mut payload);

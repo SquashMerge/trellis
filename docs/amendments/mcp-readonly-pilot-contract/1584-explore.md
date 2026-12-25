@@ -93,6 +93,8 @@ canonical identity JSON; arrays keep their order. Duplicate lookup keys are allo
 | layer | member membership/top-level | — | — | out/in | policy/users/check | either side | — |
 | app | member membership/top-level | — | — | out/in | policy/users/check | either side | — |
 
+*Amended by [#1886: an unnamed function expression is an anonymous function](../contract-v1/1886-unnamed-function-expressions.md#what-stays-as-it-was): what is directly in an unnamed `function` expression around top-level code is top level.*
+
 `*` requires actual indexed handler identity/range; no inferred callable.
 Defaults: function/method symbols declaration/callers/callees; other symbols declaration;
 files/directories declaration/references/rules; layers/apps rules; endpoints endpoints.
@@ -222,7 +224,7 @@ provenance:Provenance[],semanticBases:SemanticBasisEntry[],semanticDocuments:Doc
 incoming:IncomingMeta|null,outgoing:OutgoingMeta|null}`.
 `IncomingMeta={match:NameMatch,scopeCoverage:LanguageStatus[],bindingMatches:BindingMatches,
 boundElsewhereOmitted?:UInt}`; `OutgoingMeta={externalOmitted?:UInt}`, with inherited presence/count meaning.
-*Amended by [#1744: the 16 older tools are removed](1744-remove-legacy-catalog.md): `externalOmitted` is gone.*
+*Amended by [#1744: the 15 older tools are removed](1744-remove-legacy-catalog.md): `externalOmitted` is gone.*
 *Amended by [#1638: incoming calls leave out `pointsElsewhere` callers by default](1638-incoming-omits-points-elsewhere.md): `IncomingMeta` adds `pointsElsewhereOmitted?:UInt`, and `bindingMatches.pointsElsewhere` carries that count, also on an empty page.*
 
 *Amended by [#1674: completeness per answer, not per document](1674-answer-completeness.md).*

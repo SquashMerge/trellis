@@ -25,10 +25,17 @@ userspace. The ARM64 macOS build sets deployment target 14.0 and includes Metal 
 automatic CPU fallback. Hosted native smoke runs on the workflow's macOS runner;
 it is not a claim of a separate macOS 14 execution test.
 
+The native suite runs beside the build, in the `suite` jobs. Each target's platform has two,
+`tests` and `checks`, which together run every default lane of `./tools/verify`. macOS has a third,
+`metal`, which runs clippy and the tests with the Metal feature.
+
 Only a pushed `v<Cargo package version>` tag can publish to GitHub Releases on
 `SquashMerge/trellis`. The tag must match the checked-out package version exactly.
-Publication waits for all three target rows to succeed and attaches their
-archives, per-archive SHA-256 checksums and build provenance. Manual and
+Publication waits for all three target rows and every `suite` job. A job that
+failed, was cancelled or was skipped blocks it. Publication then attaches the targets'
+archives, per-archive SHA-256 checksums and build provenance. If a job got no hosted
+runner (GitHub has cancelled such jobs after about 15 minutes) or lost its runner, use
+"Re-run failed jobs" on the same tag run: the jobs that passed keep their results. Manual and
 pull-request runs remain CI candidates; they cannot publish. See the
 [owner ruling](https://github.com/SquashMerge/trellis/issues/338#issuecomment-6415629491).
 
@@ -138,9 +145,15 @@ candidate qualification, explicitly stop your old daemon using the
 then index/import with the candidate. The runner never stops a daemon, and leaves
 an auto-started daemon running. Its report does not attest the daemon's binary.
 
-A search index still being embedded reports `search_coverage_building`, distinct
-from `missing_search_capability`. It remains a qualification failure until coverage
-is complete; wait for background embedding to finish before rerunning the smoke.
+The smoke needs a finished index with all its search vectors. It waits up to 60
+minutes for both, and says on stderr what it is waiting for. The report's `wait` has
+how long it waited and every reason it met. After that, a search index
+still being embedded reports `search_coverage_building`, distinct from
+`missing_search_capability`, and remains a qualification failure.
+
+Run it on a quiet machine. The calls keep Trellis's normal 5 s deadline, and a rules
+answer on the Trellis checkout takes about 2 s of CPU, so builds running beside it can
+fail the smoke with `deadline_exceeded`.
 
 The script discovers the live catalog, validates inputs and every returned
 `structuredContent` against its live JSON Schemas, and records per-call timings

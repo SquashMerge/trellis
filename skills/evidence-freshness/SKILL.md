@@ -10,8 +10,8 @@ Trellis answers from a published, validated snapshot of the checkout, named by
 `indexRevision`), never from the live disk. It has two
 kinds of evidence:
 
-- **Syntax** (`evidenceTier:"syntax"`): measured from the source text. Declarations,
-  search hits are always syntax. A syntax call's target is a name match.
+- **Syntax** (`evidenceTier:"syntax"`): measured from the source text. Declarations
+  and search hits are always syntax. A syntax call's target is a name match.
 - **Semantic** (`evidenceTier:"semantic"`): a call or type target resolved by an imported
   producer (rust-analyzer, scip-typescript, pyrefly, scip-java) for a matching
   version of the code.

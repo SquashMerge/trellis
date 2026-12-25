@@ -776,7 +776,8 @@ fn failure_envelope(id: &Value, code: &str, root: &Value, progress: bool) -> Val
     }
     envelope
 }
-/// The whole response line: a failure's envelope exactly, a success's envelope by its fields.
+/// The whole response line: a failure's envelope exactly, and of a success which fields its
+/// envelope has. `the_workspace_answer_is_exact` holds what a success says.
 fn exact_tool(v: &Value, code: Option<&str>, modern: bool) {
     let actual = &v["result"]["structuredContent"];
     let envelope = match code {
@@ -1157,26 +1158,18 @@ fn both_modes_default_catalog_tools_and_lifecycle() {
                 !legacy,
             );
         }
-        let old = json!({"name":"trellis_inspect","arguments":{"schemaVersion":1}});
-        error(
-            &peer.ask(if legacy {
-                request(json!(47), "tools/call", old)
-            } else {
-                modern(json!(47), "tools/call", old)
-            }),
-            -32602,
-            json!(47),
-        );
-        let wrong = json!({"name":"unknown","arguments":{}});
-        error(
-            &peer.ask(if legacy {
-                request(json!(41), "tools/call", wrong)
-            } else {
-                modern(json!(41), "tools/call", wrong)
-            }),
-            -32602,
-            json!(41),
-        );
+        for (index, name) in crate::removed_tool_names::REMOVED
+            .into_iter()
+            .chain(["trellis_inspect", "unknown"])
+            .enumerate()
+        {
+            let id = json!(100 + index);
+            error(
+                &peer.ask(call(legacy, id.clone(), name, json!({"schemaVersion":1}))),
+                -32602,
+                id,
+            );
+        }
         let opposite = if legacy {
             modern(json!(42), "server/discover", json!({}))
         } else {
@@ -2726,6 +2719,129 @@ fn unusable_index_sentinels_do_not_change_unavailable_projection_or_get_repaired
         assert!(!index.with_extension("db-shm").exists());
     }
     assert!(!root.join(".git/trellis/requests.db").exists());
+    peer.assert_success("trellis mcp");
+}
+
+/// Everything Explore answers in full for the workspace, on a checkout whose files make every
+/// number known: one complete Rust file with one call, and a JavaScript file that doesn't parse.
+#[test]
+fn the_workspace_answer_is_exact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = checkout(tmp.path());
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "fn helper() {}\nfn run() { helper(); }\n",
+    )
+    .unwrap();
+    fs::write(root.join("broken.js"), "function broken( {\n").unwrap();
+    let mut peer = Peer::start(Some(&root));
+    let mut arguments = workspace_arguments();
+    arguments["detail"] = json!("full");
+    let deadline = std::time::Instant::now() + trellis::testing::HANG_BACKSTOP;
+    // The apps are listed once the daemon has built the checkout's architecture.
+    let answer = loop {
+        let reply = peer.ask(call(
+            false,
+            json!("exact"),
+            "trellis_explore",
+            arguments.clone(),
+        ));
+        let answer = reply["result"]["structuredContent"].clone();
+        let apps = &answer["data"]["sections"][0]["meta"]["workspace"]["apps"];
+        if apps["state"] == "ready" && answer["catchingUp"] == false {
+            break answer;
+        }
+        assert!(
+            answer["error"].is_null() || answer["error"]["code"] == "index_not_ready",
+            "{answer}"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never settled: {answer}"
+        );
+        std::thread::yield_now();
+    };
+
+    let home = peer._home.path();
+    let models_dir = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/dev.squashmerge.trellis/models")
+    } else {
+        home.join("data/trellis/models")
+    };
+    let configuration = json!({
+        "configFile":home.join(".config/trellis/config.toml"),
+        "modelsDir":models_dir,
+        "modelName":REVIEWED_MODEL_NAME,
+        "modelRevision":REVIEWED_MODEL_REVISION,
+        "modelPath":models_dir.join(REVIEWED_MODEL_NAME).join(REVIEWED_MODEL_REVISION),
+        "backend":"cpu",
+        "sources":{"modelsDir":"default","model":"default","backend":"environment"}});
+    let mut rows = vec![json!({"type":"workspace_status","row":{
+        "indexState":"ready","progress":null,"watcherDegraded":false,
+        "toolVersion":trellis::mcp::catalog::TOOL_VERSION,
+        "searchIndex":{"state":"unavailable","unavailableReason":"model_not_configured",
+            "declarations":2,"embedded":0,"backend":"cpu","configuration":configuration}}})];
+    // (language, complete files, partial files, calls)
+    for (language, complete, partial, calls) in [
+        ("java", 0, 0, 0),
+        ("rust", 1, 0, 1),
+        ("python", 0, 0, 0),
+        ("javascript", 0, 1, 0),
+        ("typescript", 0, 0, 0),
+    ] {
+        rows.push(json!({"type":"language","row":{
+            "language":language,"nativeCoverageTier":"syntax",
+            "coverage":{"selected":complete + partial,"complete":complete,"partial":partial,
+                "failed":0,"unselected":0},
+            "semantic":{"available":false,"producerId":null,"freshness":"unavailable",
+                "coverage":{"selected":0,"complete":0,"partial":0,"failed":0,"unselected":0},
+                "documentStatus":{"olderBasis":0,"catchingUp":0,"needsReimport":0},
+                "note":"no semantic producer published; showing syntax",
+                "partialReasons":null,"reimport":null,
+                // #1637: with no producer, every call that was measured has no evidence.
+                "sites":{"bound":0,"unresolved":0,"noEvidence":calls,"producerCalls":0,
+                    "opaqueSkips":{"macroInvocation":0,"attributeItem":0,
+                        "macroDefinition":0,"other":0}}}}}));
+    }
+    rows.push(json!({"type":"no_app","row":{"fileCount":2}}));
+    let omitted: Vec<_> = [
+        "callers",
+        "callees",
+        "references",
+        "rules",
+        "endpoints",
+        "source",
+        "metrics",
+        "structure",
+    ]
+    .iter()
+    .map(|aspect| json!({"aspect":aspect,"reason":"not_requested"}))
+    .collect();
+    let label = root.file_name().unwrap().to_str().unwrap();
+    let page = json!({"offset":0,"nextOffset":null,"total":1});
+    let limits = json!({"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,
+        "sourceLines":200,"defaultLimit":20,"maxLimit":50,
+        "pageBytes":24576,"calleeTextBytes":1024,"hintWorkMs":1000,"deadlineMs":5000,
+        "concurrency":8});
+    let labels = json!({"partial":true,"semanticStatus":[],"truncated":false,
+        "truncationReason":null,"warnings":[]});
+    let meta = json!({"endpoints":null,"native":null,"references":null,"rules":null,
+        "source":null,"labels":labels,
+        "workspace":{"workspaceLabel":label,"apps":{"state":"ready"},"limits":limits}});
+    let data = json!({
+        "resolved":{"kind":"workspace","lookupKey":".","path":".",
+            "identity":{"workspace":{"label":label}}},
+        "candidates":[],"omitted":omitted,"page":page,
+        "sections":[{"aspect":"declaration","page":page,"rows":rows,"meta":meta}]});
+    assert!(answer["basis"]["indexRevision"].as_u64().unwrap() > 0);
+    assert_eq!(
+        answer,
+        json!({"schemaVersion":1,"requestId":"exact",
+            "workspace":root.canonicalize().unwrap(),"basis":answer["basis"],
+            "catchingUp":false,"partial":true,"truncated":false,"truncationReason":null,
+            "semanticStatus":[],"warnings":[],"data":data})
+    );
     peer.assert_success("trellis mcp");
 }
 
@@ -6661,6 +6777,19 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
         "{oversized}"
     );
     assert!(envelope.get("data").is_none());
+    // `--text-results` carries the same failure, whole, in the text.
+    let mut line = Vec::new();
+    writeln!(
+        trellis::mcp::text_results::TextResults::new(&mut line),
+        "{oversized}"
+    )
+    .unwrap();
+    let carried: Value = serde_json::from_slice(&line).unwrap();
+    assert_eq!(
+        carried["result"],
+        json!({"resultType":"complete","isError":true,
+            "content":[{"type":"text","text":envelope.to_string()}]})
+    );
     for reply in [&replies[1], &{
         writeln!(client, "{}", workspace_call(3)).unwrap();
         next_reply(&mut reader)
@@ -10846,6 +10975,58 @@ async fn app_filtered_reads_during_an_architecture_build_answer_building() {
     // No read started another build.
     assert_eq!(scheduler.architecture_builds_for_tests(), builds);
     drop(release);
+}
+
+/// Each input property that refers to an object-valued definition, all of which say so (#769).
+fn object_valued_input_refs(list: &Value) -> Vec<String> {
+    let mut checked = Vec::new();
+    for tool in list["result"]["tools"].as_array().unwrap() {
+        let schema = &tool["inputSchema"];
+        for (field, property) in schema["properties"].as_object().unwrap() {
+            let Some(reference) = property.get("$ref").and_then(Value::as_str) else {
+                continue;
+            };
+            let definition = &schema["$defs"][reference.strip_prefix("#/$defs/").unwrap()];
+            // #1682: the advertised input spells a `oneOf` as `anyOf`.
+            let object = definition["type"] == "object"
+                || definition["anyOf"].as_array().is_some_and(|branches| {
+                    branches.iter().all(|branch| {
+                        let name = branch["$ref"].as_str().unwrap_or_default();
+                        schema["$defs"][name.strip_prefix("#/$defs/").unwrap_or_default()]["type"]
+                            == "object"
+                    })
+                });
+            if object {
+                assert_eq!(property["type"], "object", "{} {field}", tool["name"]);
+                checked.push(format!("{}.{field}", tool["name"].as_str().unwrap()));
+            } else {
+                assert!(property.get("type").is_none(), "{} {field}", tool["name"]);
+            }
+        }
+    }
+    checked
+}
+
+/// #769: every input property whose `$ref` names an object-valued definition also says
+/// `"type":"object"`, so a client serializes it as an object rather than a string.
+#[test]
+fn object_valued_input_refs_declare_type_object() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = checkout(temp.path());
+    let listed = |args: &[&str]| {
+        let mut peer = Peer::start_with_args(Some(&root), args);
+        let list = peer.ask(modern(json!(1), "tools/list", json!({})));
+        peer.assert_success("trellis mcp");
+        list
+    };
+    // The served tools, in both schema forms.
+    for args in [&[][..], &["--full-output-schemas"]] {
+        assert_eq!(
+            object_valued_input_refs(&listed(args)),
+            ["trellis_search.expectedBasis", "trellis_show.expectedBasis"],
+            "{args:?}"
+        );
+    }
 }
 
 #[test]

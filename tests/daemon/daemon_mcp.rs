@@ -580,7 +580,16 @@ fn check_daemon_catalog_mismatch(initial: bool) {
         );
         assert_eq!(response["error"]["data"]["retryable"], false);
         assert_eq!(response["error"]["code"], -32603);
-        assert_eq!(response["error"]["message"], protocol::MCP_RESTART_MESSAGE);
+        // A server that has just started meets an older daemon; one that ran before meets a
+        // newer one.
+        assert_eq!(
+            response["error"]["message"],
+            if initial {
+                protocol::MCP_DAEMON_RESTART_MESSAGE
+            } else {
+                protocol::MCP_RESTART_MESSAGE
+            }
+        );
         assert!(response.get("result").is_none());
     }
     release.send(()).unwrap();
@@ -1707,7 +1716,11 @@ fn check_legacy_synthetic_reattach_cancel(cancel_id: u64, fail_setup: bool) {
         }),
     );
     assert_eq!(call["id"], 6, "{call}");
-    assert!(described(&call), "{call}");
+    if fake.is_some() {
+        assert_eq!(call["result"]["isError"], false, "{call}");
+    } else {
+        assert!(described(&call), "{call}");
+    }
     if let Some(fake) = fake {
         fake.join().unwrap();
     }
