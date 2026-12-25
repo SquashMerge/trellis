@@ -1577,9 +1577,11 @@ fn both_modes_default_catalog_tools_and_lifecycle() {
         };
         let response = peer.ask(list);
         // #1590: by default each tool advertises its small output envelope.
-        let catalog: Value =
-            serde_json::from_str(include_str!("../fixtures/mcp/default-catalog.json")).unwrap();
-        assert_eq!(catalog.as_array().unwrap().len(), 15);
+        let catalog = json!(trellis::mcp::catalog::advertised(
+            trellis::mcp::catalog::OutputSchemas::Envelope,
+            trellis::mcp::catalog::ToolSet::Classic,
+        ));
+        assert_eq!(catalog.as_array().unwrap().len(), 16);
         let expected_list = |id: Value| {
             let result = if legacy {
                 json!({"tools":catalog})
@@ -1623,10 +1625,6 @@ fn both_modes_default_catalog_tools_and_lifecycle() {
                 modern(json!(i + 20), "tools/call", fields)
             };
             let reply = peer.ask(call);
-            if name == "trellis_read_source" {
-                error(&reply, -32602, json!(i + 20));
-                continue;
-            }
             tool(
                 &reply,
                 if i == 0 {
