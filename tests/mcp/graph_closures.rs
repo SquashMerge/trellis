@@ -624,6 +624,24 @@ fn a_named_function_in_a_closure_keeps_its_calls() {
     assert_eq!(listed(&published.callees("inner")), ["target"]);
 }
 
+/// A closure's own callees hold the calls of the closures in it, at any depth.
+#[test]
+fn a_closures_callees_hold_those_of_the_closures_in_it() {
+    let published = publish(&Spec::new(&[(
+        "a.rs",
+        "fn each(_: impl Fn()) {}\nfn deep() {}\nfn outer() { each(|| each(|| each(|| deep()))); }\n",
+    )]));
+    for (closure, calls) in [
+        ("anonymous#0", &["each", "each", "deep"][..]),
+        ("anonymous#1", &["each", "deep"]),
+        ("anonymous#2", &["deep"]),
+    ] {
+        let callees = published.callees(closure);
+        assert_eq!(listed(&callees), calls, "{closure}");
+        assert_eq!(callees.left_out, 0, "{closure}");
+    }
+}
+
 async fn checkout(spec: &Spec) -> Checkout {
     checkout_and(spec, |_| ()).await.0
 }
@@ -793,6 +811,28 @@ async fn callees_that_leave_out_closure_calls_are_never_complete() {
                 "{answer}"
             );
         }
+    }
+}
+
+/// A failed semantic refresh of a document leaves its calls unproven, and says nothing of a
+/// function in it that has none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_semantic_tuple_leaves_a_function_without_calls_complete() {
+    let path = "src/a.rs";
+    let mut spec = Spec::new(&[(path, "fn calls() { target(); }\nfn target() {}\n")]);
+    spec.states.insert(path.into(), s::CoverageState::Failed);
+    let checkout = checkout(&spec).await;
+    let mut session = checkout.session();
+    for (target, status) in [("calls", "partial"), ("target", "complete")] {
+        let (answer, callees) = explore(
+            &mut session,
+            &format!("{path}::{target}"),
+            "callees",
+            "full",
+            json!({}),
+        );
+        let completeness = crate::explore_catalog::completeness(&callees);
+        assert_eq!(completeness["status"], status, "{answer}");
     }
 }
 

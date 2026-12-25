@@ -446,6 +446,48 @@ fn an_older_basis_is_checked_at_every_target() {
     assert_eq!(judge(&pending, &[]), (BoundaryReason::CatchingUp, None));
 }
 
+/// At an older basis a possibly stale row keeps the reason that a fresh one has; a stored stale
+/// proof or stale target is still a stale boundary.
+#[test]
+fn an_older_basis_keeps_every_reason_but_a_stored_stale_one() {
+    let dispatched = Row {
+        dispatch: Dispatch::Virtual,
+        possible: vec![internal(3, HERE)],
+        ..direct(2)
+    };
+    let stale_target = Row {
+        stale_target: Some(true),
+        ..direct(2)
+    };
+    let judged = |row: &Row, freshness| {
+        let row = Row {
+            freshness,
+            ..row.clone()
+        };
+        let semantic = at_basis(SemanticStatus::OlderBasis, row);
+        judge_in(Some(&semantic), &mut source()).unwrap().0
+    };
+    let rows = [
+        (direct(2), BoundaryReason::None),
+        (ambiguous(), BoundaryReason::Ambiguous),
+        (unresolved(), BoundaryReason::Unresolved),
+        (external(), BoundaryReason::External),
+        (dispatched, BoundaryReason::Dispatch),
+        (stale_target, BoundaryReason::Stale),
+    ];
+    let seen: Vec<_> = rows
+        .iter()
+        .map(|(row, _)| {
+            [Freshness::PossiblyStale, Freshness::Stale].map(|freshness| judged(row, freshness))
+        })
+        .collect();
+    let expected: Vec<_> = rows
+        .iter()
+        .map(|(_, reason)| [*reason, BoundaryReason::Stale])
+        .collect();
+    assert_eq!(seen, expected);
+}
+
 /// #483: a language takes the only published producer that covers it, and otherwise says why it
 /// shows syntax.
 #[test]

@@ -127,6 +127,13 @@ fn sequence_steps(
     out
 }
 
+fn warning_keys(view: &trellis::behavior::SequenceView) -> Vec<(WarningCode, Option<&str>)> {
+    view.semantic_warnings
+        .iter()
+        .map(|w| (w.code, w.provenance_id.as_deref()))
+        .collect()
+}
+
 #[test]
 fn sequence_enriches_every_occurrence_without_graph_grouping() {
     let (state, root) = workspace();
@@ -281,7 +288,72 @@ fn sequence_uses_engine_boundary_precedence_and_warnings() {
                 && step.call_evidence.as_ref().unwrap().boundary_reason == reason),
             "{mode}"
         );
+        // Both calls share one proof, so an ambiguous one warns once.
+        let ambiguous = [(WarningCode::BindingAmbiguous, Some("shared"))];
+        assert_eq!(
+            warning_keys(&view),
+            &ambiguous[..usize::from(mode == "ambiguous")],
+            "{mode}"
+        );
     }
+}
+
+/// A view whose seed has a fresh binding warns of the evidence that is not current: possibly
+/// stale proofs once and without an ID, and each binding with a stale target by its proof.
+#[test]
+fn sequence_warns_of_possibly_stale_proofs_and_stale_targets() {
+    let (state, root) = workspace();
+    let (pin, seed) = {
+        let mut publisher = Publisher::open(state.path(), root.path());
+        let mut spec = Spec::new(&[
+            ("a.rs", "fn a() { b(); c(); }\nfn c() {}\n"),
+            ("b.rs", "fn b() { d(); d(); }\nfn d() {}\n"),
+        ]);
+        spec.bindings = vec![
+            bind("a", 0, "b"),
+            bind("a", 1, "c"),
+            bind("b", 0, "d"),
+            bind("b", 1, "d"),
+        ];
+        let pin = publisher.publish(&spec);
+        (pin, syntax_id(publisher.native(), "a"))
+    };
+    let warnings = || {
+        let store = Store::open_for_tests(state.path(), root.path()).unwrap();
+        let view = store.sequence_at(&seed, pin, false).unwrap().unwrap();
+        assert_eq!(
+            view.semantic.tier,
+            trellis::behavior::EvidenceTier::Semantic
+        );
+        warning_keys(&view)
+            .into_iter()
+            .map(|(code, id)| (code, id.map(str::to_owned)))
+            .collect::<Vec<_>>()
+    };
+    let fresh = warnings();
+    // The two calls of `b`, which the view shows beneath the seed's first call.
+    sql(
+        state.path(),
+        "UPDATE semantic_coverage_freshness SET freshness='possiblyStale' WHERE tuple_id IN \
+           (SELECT tuple_id FROM semantic_coverage WHERE path='b.rs')",
+    );
+    let stale_evidence = warnings();
+    sql(
+        state.path(),
+        "PRAGMA ignore_check_constraints=ON; UPDATE semantic_call_bindings SET stale_target=1 \
+           WHERE (payload_id,provenance_ordinal) IN \
+             (SELECT payload_id,ordinal FROM semantic_provenance WHERE provenance_id='call-a-1')",
+    );
+    let possibly_stale = (WarningCode::StaleEvidence, None);
+    let stale_target = (WarningCode::StaleTarget, Some("call-a-1".to_owned()));
+    assert_eq!(
+        [fresh, stale_evidence, warnings()],
+        [
+            vec![],
+            vec![possibly_stale.clone()],
+            vec![possibly_stale, stale_target]
+        ]
+    );
 }
 
 /// #522: a seed whose calls have no fresh selected binding keeps the syntax view (its
@@ -1343,12 +1415,10 @@ fn failed_refresh_returns_labelled_history_and_no_old_bindings() {
             .iter()
             .any(|lane| lane.id == syntax_id(native, "b"))
     );
-    let warnings: Vec<_> = view
-        .semantic_warnings
-        .iter()
-        .map(|w| (w.code, w.provenance_id.as_deref()))
-        .collect();
-    assert_eq!(warnings, [(WarningCode::StaleEvidence, Some("decl-b"))]);
+    assert_eq!(
+        warning_keys(&view),
+        [(WarningCode::StaleEvidence, Some("decl-b"))]
+    );
 }
 
 #[test]
