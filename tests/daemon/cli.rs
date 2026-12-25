@@ -4043,6 +4043,10 @@ paths = ["src/low.rs"]
         basis["indexGeneration"].as_str().unwrap(),
         basis["indexRevision"].as_u64().unwrap()
     );
+    // Two whole answers are compared below, `catchingUp` included (#1879).
+    let mut settle = isolated_command(&home);
+    settle.env("TRELLIS_TEST_DAEMON_PID_FILE", home.join("auto-daemon.pid"));
+    crate::child::settled(settle, &root, Some(basis));
     let checked = isolated_command(&home)
         .args(["rules", "check", "--format", "json", "--workspace"])
         .arg(&root)

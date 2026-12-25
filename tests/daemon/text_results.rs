@@ -105,7 +105,7 @@ impl Peer {
                     serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
                 }
             };
-            if envelope["error"]["retryable"] != true && envelope["catchingUp"] == false {
+            if envelope["error"]["retryable"] != true && envelope["catchingUp"] != true {
                 return line;
             }
             assert!(Instant::now() < deadline, "never settled: {reply}");
@@ -359,7 +359,7 @@ fn text_results_carry_the_default_data_in_legacy_mode_with_explore() {
     same_catalog(&mut default, &mut text);
     let callers = |offset: Option<u64>| {
         let mut arguments = json!({"schemaVersion":1,"target":"src/lib.rs::target",
-            "aspects":["callers"],"limit":50});
+            "aspects":["callers"],"limit":50,"detail":"full"});
         if let Some(offset) = offset {
             arguments["offset"] = json!(offset);
         }
@@ -376,6 +376,27 @@ fn text_results_carry_the_default_data_in_legacy_mode_with_explore() {
         callers(Some(next)),
     );
     assert_eq!(page(&later)["offset"], next);
+    // A compact page is the one answer the mode changes: it ends where its text still fits the
+    // client (#1852), so it is the start of the default page.
+    let mut compact = callers(None);
+    compact["detail"] = json!("compact");
+    let whole: Value =
+        serde_json::from_slice(&default.settled("trellis_explore", &compact)).unwrap();
+    let whole = &whole["result"]["structuredContent"];
+    let cut: Value = serde_json::from_slice(&text.settled("trellis_explore", &compact)).unwrap();
+    let cut = cut["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(cut.len() <= 10_240, "{} bytes", cut.len());
+    let cut: Value = serde_json::from_str(cut).unwrap();
+    let rows = |answer: &Value| answer["data"]["sections"][0]["rows"].clone();
+    let (whole, cut_rows) = (rows(whole), rows(&cut));
+    let count = cut_rows.as_array().unwrap().len();
+    assert!(count > 1 && count < whole.as_array().unwrap().len());
+    assert_eq!(
+        cut_rows.as_array().unwrap()[..],
+        whole.as_array().unwrap()[..count]
+    );
+    assert_eq!(page(&cut)["nextOffset"], count);
+    assert_eq!(cut["truncationReason"], "response_bytes");
     let (failed, _) = same(
         &mut default,
         &mut text,

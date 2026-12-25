@@ -451,7 +451,12 @@ fn an_opaque_gap_with_a_call_shape_in_the_body_makes_outgoing_partial() {
         );
         assert_eq!(
             completeness["limits"],
-            json!(["dynamicDispatch", "implicitCalls", "procMacros"])
+            json!([
+                "functionValues",
+                "dynamicDispatch",
+                "implicitCalls",
+                "procMacros"
+            ])
         );
         assert_eq!(page["partial"], true, "{page}");
         assert_eq!(page["warnings"][0]["code"], "coverageIncomplete", "{page}");
@@ -675,7 +680,12 @@ fn a_callee_graph_lists_an_opaque_gap_with_a_call_shape_in_an_expanded_body() {
         assert_eq!(page["partial"], partial, "{root} {page}");
         assert_eq!(
             completeness["limits"],
-            json!(["dynamicDispatch", "implicitCalls", "procMacros"])
+            json!([
+                "functionValues",
+                "dynamicDispatch",
+                "implicitCalls",
+                "procMacros"
+            ])
         );
     }
 }

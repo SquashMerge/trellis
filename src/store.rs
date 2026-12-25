@@ -1712,6 +1712,10 @@ pub struct EvidenceResponse {
     stable_lookup_keys: std::cell::RefCell<
         BTreeMap<crate::native_records::DocumentKey, Arc<BTreeMap<String, String>>>,
     >,
+    /// #1855: each document's closures and their nearest named functions.
+    closures: std::cell::RefCell<
+        BTreeMap<crate::native_records::DocumentKey, Arc<crate::closures::Closures>>,
+    >,
     /// #1820: the whole-document facts this response's probes share.
     pub(crate) facts: unmeasured::facts::Facts,
     /// Runtime labels for automatic producer re-runs (#660); empty unless the daemon sets them.
@@ -2840,6 +2844,7 @@ impl EvidenceResponse {
             fence,
             optional_recovery,
             stable_lookup_keys: _,
+            closures: _,
             auto_run: _,
             facts: _,
         } = self;
@@ -12743,20 +12748,30 @@ fn read_native_capability_report(
         selected_ensure!(family.available && start >= 0 && end > start && !diagnostic.is_empty(), "invalid native capability gap");
         family.gaps.push(MeasurementGap { range: Range { start: start as usize, end: end as usize }, diagnostic });
     }
-    let mut macro_expansions = vec![];
-    for row in db.prepare("SELECT ordinal,start_byte,end_byte FROM native_version_macro_expansions WHERE vid=?1 ORDER BY ordinal")?
-        .query_map([scope.vid], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))? {
-        let (ordinal, start, end) = row?;
-        contiguous(ordinal, macro_expansions.len(), "macro expansion")?;
-        selected_ensure!(start >= 0 && end > start, "invalid native macro expansion");
-        macro_expansions.push(Range { start: start as usize, end: end as usize });
-    }
     Ok(CapabilityReport {
         document: scope.key.clone(),
         revision_id: scope.native_revision_id.clone(),
         families,
-        macro_expansions,
+        macro_expansions: read_native_macro_expansions(db, scope)?,
     })
+}
+
+/// A document's measured macro calls (Decision 0019), sorted and disjoint: the calls inside
+/// one are read from its token tree.
+pub(crate) fn read_native_macro_expansions(
+    db: &Connection,
+    scope: &V8NativeScope,
+) -> Result<Vec<crate::native_records::Range>> {
+    use crate::native_records::Range;
+    let mut expansions = vec![];
+    for row in db.prepare_cached("SELECT ordinal,start_byte,end_byte FROM native_version_macro_expansions WHERE vid=?1 ORDER BY ordinal")?
+        .query_map([scope.vid], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))? {
+        let (ordinal, start, end) = row?;
+        contiguous(ordinal, expansions.len(), "macro expansion")?;
+        selected_ensure!(start >= 0 && end > start, "invalid native macro expansion");
+        expansions.push(Range { start: start as usize, end: end as usize });
+    }
+    Ok(expansions)
 }
 
 impl Store {
@@ -15102,6 +15117,7 @@ impl Store {
             fence: ReadFence(selected.pin),
             optional_recovery,
             stable_lookup_keys: std::cell::RefCell::new(BTreeMap::new()),
+            closures: std::cell::RefCell::new(BTreeMap::new()),
             auto_run: AutoRunLabels::default(),
         })
     }

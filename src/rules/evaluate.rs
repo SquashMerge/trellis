@@ -1491,20 +1491,58 @@ fn select_unassigned(
     }
     Ok(())
 }
+const OBSERVED_LIMITATION: &str =
+    "Layer results describe observed mapped references, not absence of dependencies.";
+const BINDINGS_LIMITATION: &str = "Call and type constraints use selected producer bindings with their proof basis. Historical results are basis-P claims beside native N, never fresh or current absence proofs. Pending endpoints, unbound or dispatched calls and missing relationships remain unknown.";
+const NO_BINDINGS_LIMITATION: &str =
+    "Calls and type relationships have no admitted bindings and remain unknown.";
+const TEST_LIMITATION: &str =
+    "testOnly policy statuses are hypothetical and never production violations.";
+const PROVENANCE_LIMITATION: &str = "Structural reference provenance attests captured source bytes, not a semantic target association; semantic sites carry their binding's provenance.";
+
 /// The evaluation's limitations: the bindings note says whether any were admitted (#523).
 fn limitations(semantic: bool) -> Vec<String> {
     [
-        "Layer results describe observed mapped references, not absence of dependencies.",
+        OBSERVED_LIMITATION,
         if semantic {
-            "Call and type constraints use selected producer bindings with their proof basis. Historical results are basis-P claims beside native N, never fresh or current absence proofs. Pending endpoints, unbound or dispatched calls and missing relationships remain unknown."
+            BINDINGS_LIMITATION
         } else {
-            "Calls and type relationships have no admitted bindings and remain unknown."
+            NO_BINDINGS_LIMITATION
         },
-        "testOnly policy statuses are hypothetical and never production violations.",
-        "Structural reference provenance attests captured source bytes, not a semantic target association; semantic sites carry their binding's provenance.",
+        TEST_LIMITATION,
+        PROVENANCE_LIMITATION,
     ]
     .map(str::to_owned)
     .to_vec()
+}
+
+/// What a limitation of the evaluation counts, as the codes a compact Explore answer gives in
+/// place of its text (#1852): none for a fixed text, and for the partial files, which the
+/// answer counts itself. `None` for a text this module does not write.
+pub(crate) fn limitation_codes(text: &str) -> Option<Vec<(&'static str, u64)>> {
+    let codes: &[&str] = match text {
+        OBSERVED_LIMITATION
+        | BINDINGS_LIMITATION
+        | NO_BINDINGS_LIMITATION
+        | TEST_LIMITATION
+        | PROVENANCE_LIMITATION => return Some(Vec::new()),
+        _ if crate::syntax_bounds::is_limitation(text) => return Some(Vec::new()),
+        _ if text.contains(" unresolved endpoint call") => &[
+            "unjudgedReferences",
+            "unjudgedEndpointCalls",
+            "unjudgedCalls",
+        ],
+        _ if text.starts_with("Access rules: ") => &["unjudgedReferences", "unjudgedCalls"],
+        _ if text.starts_with("Declaration rules: ") => &["unprovedManifests"],
+        _ if text.contains(" build manifest") => &["unreadManifests"],
+        _ if text.contains(" nested rules file") => &["unreadRulesFiles"],
+        _ => return None,
+    };
+    let counts: Vec<u64> = text
+        .split(|character: char| !character.is_ascii_digit())
+        .filter_map(|digits| digits.parse().ok())
+        .collect();
+    (counts.len() == codes.len()).then(|| codes.iter().copied().zip(counts).collect())
 }
 
 pub fn explain(

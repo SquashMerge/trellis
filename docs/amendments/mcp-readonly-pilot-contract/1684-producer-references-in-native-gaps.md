@@ -20,6 +20,8 @@ authenticated `generation.origin` is projected as `origin` (`trellisRun` or
 The reference provenance table closes over emitted references independently of any
 native proof table.
 
+*Amended by [#1855: outgoing also selects by the closures a declaration contains](1855-graph-through-closures.md#call-lists-and-explore).*
+
 Reserve the encoded mandatory sidecar fields, empty arrays, and worst-case digits
 for the three wire-safe counters before fitting native rows. This qualifies the
 earlier fit rule: the reservation can move the native byte cut, but the native
@@ -57,6 +59,8 @@ projection. Native labels still describe the native subset and native scope; a
 reference-only continuation does not signal call truncation.
 *Amended by [#1744: it does, as in the call tools](1744-explore-parity.md#callers-and-callees).*
 *Amended by [#1690: reference rows follow the segment order, and a section reads only its page's rows](1690-producer-calls-and-paging.md#explore).*
+
+*Amended by [#1852: compact Explore keeps `referenceCoverage` only when it counts a gap, and proofs in full detail only](1852-short-compact-answers.md#metadata).*
 
 The MCP and CLI architecture reference views, Explore inbound/outbound references and
 observed users opt into the same display-only merge after structural site matching.

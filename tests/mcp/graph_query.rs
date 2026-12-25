@@ -160,6 +160,7 @@ impl World {
                 key: key.clone(),
                 declarations: BTreeMap::new(),
                 calls: BTreeMap::new(),
+                macro_expansions: Vec::new(),
                 native_coverage: coverage("native", &key, REV, true, CoverageState::Complete),
                 native_provenance: sem::Provenance {
                     evidence_kind: sem::EvidenceKind::MeasuredSyntax,
@@ -2026,6 +2027,11 @@ fn trimmed_groups_exact_targets_and_proofs_not_occurrence_anchors() {
             ..direct(B)
         },
     );
+    // #1852: one of the first edge's sites is in a macro call, and the second's only one.
+    let document = w.doc("src/lib.rs");
+    let sites = &document.calls[&sid(A)];
+    let ranges = [&sites[0], &sites[501]].map(|call| call.range.clone());
+    document.macro_expansions = ranges.to_vec();
     let mut facts = w.build();
     let req = GraphRequest {
         max_calls: 2,
@@ -2034,7 +2040,9 @@ fn trimmed_groups_exact_targets_and_proofs_not_occurrence_anchors() {
     let r = run(&mut facts, &req);
     assert_eq!(r.edges.len(), 2);
     assert_eq!(r.edges[0].call_site_count, 501);
+    assert_eq!(r.edges[0].macro_call_sites, 1);
     assert_eq!(r.edges[1].call_site_count, 1);
+    assert_eq!(r.edges[1].macro_call_sites, 1);
     assert_eq!(r.edges[0].call.id, occ(1));
     assert!(!r.partial && !r.truncated);
 }
