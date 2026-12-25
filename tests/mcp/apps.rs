@@ -567,6 +567,7 @@ async fn endpoints_after_the_rules_file_is_removed_answer_the_unruled_core() {
     assert_eq!(ruled["meta"]["endpoints"]["query"]["extracted"], true);
     assert!(!rows(&ruled, "endpoint").is_empty());
     fs::remove_file(checkout.identity.root.join(".trellis/rules.toml")).unwrap();
+    checkout.built().await;
     let removed = endpoints(&mut session, ".", "workspace", (0, 50));
     let meta = &removed["meta"]["endpoints"]["query"];
     assert_eq!(meta["extracted"], false, "{removed}");
