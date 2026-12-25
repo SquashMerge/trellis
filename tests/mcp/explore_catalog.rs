@@ -319,6 +319,20 @@ impl Checkout {
         registry.runtime(&self.identity.root_key).unwrap()
     }
 
+    /// The whole architecture answer that Explore's sections page (`references` or `check`).
+    pub async fn whole(&self, kind: &str, arguments: Value) -> Value {
+        let mut answer = self
+            .runtime()
+            .await
+            .architecture_answer_for_tests(kind, arguments)
+            .unwrap();
+        // A check row keeps one evidence entry (#725).
+        if kind == "check" {
+            trellis::mcp::architecture::sample_evidence(&mut answer, 1);
+        }
+        answer
+    }
+
     pub fn session(&self, selection: ToolSet) -> Session {
         self.hooked(selection, Default::default())
     }

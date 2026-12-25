@@ -52,18 +52,12 @@ fn explore(session: &mut Session, fields: Value) -> Value {
     answer
 }
 
-fn classic(session: &mut Session, fields: Value) -> Value {
-    let mut arguments = json!({"schemaVersion":1,"limit":50});
-    arguments
-        .as_object_mut()
-        .unwrap()
-        .extend(fields.as_object().unwrap().clone());
-    let answer = session.ask("trellis_references", arguments);
-    assert!(answer.get("error").is_none(), "{answer}");
-    answer
+/// The whole grouped references of `fields`, which one view of a section pages.
+async fn grouped(checkout: &Checkout, fields: Value) -> Value {
+    checkout.whole("references", fields).await
 }
 
-/// One view's rows as the classic tool writes them: the group texts, not their selectors.
+/// One view's rows as the grouped references: the group texts, not their selectors.
 fn view(answer: &Value, view: &str) -> Vec<Value> {
     let section = section(answer, "structure");
     rows(section, "reference_group")
@@ -82,7 +76,7 @@ fn view(answer: &Value, view: &str) -> Vec<Value> {
 }
 
 fn groups(answer: &Value) -> Vec<Value> {
-    let mut groups = answer["data"]["groups"].as_array().unwrap().clone();
+    let mut groups = answer["groups"].as_array().unwrap().clone();
     for group in &mut groups {
         group.as_object_mut().unwrap().remove("list");
     }
@@ -93,13 +87,12 @@ fn sites(rows: &[Value]) -> u64 {
     rows.iter().map(|row| row["sites"].as_u64().unwrap()).sum()
 }
 
-/// Every target kind's views equal the classic groupings, in the classic order, and every
+/// Every target kind's views equal the grouped references, in their order, and every
 /// view of one answer sums the same relation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explore_structure_equals_the_classic_groupings() {
+async fn explore_structure_equals_the_grouped_references() {
     let checkout = Checkout::with_files(&files()).await;
     let mut session = checkout.session(ToolSet::Default);
-    let mut direct = checkout.session(ToolSet::Classic);
 
     // The workspace: the app view only. Two apps of one name stay apart, by manifest.
     let whole = explore(
@@ -107,8 +100,7 @@ async fn explore_structure_equals_the_classic_groupings() {
         json!({"target":".","kind":"workspace","detail":"full"}),
     );
     success(&whole);
-    let package = classic(&mut direct, json!({"groupBy":"package"}));
-    assert_eq!(whole["basis"], package["evidenceBasis"]);
+    let package = grouped(&checkout, json!({"groupBy":"package"})).await;
     let apps = view(&whole, "app");
     assert_eq!(apps, groups(&package));
     assert!(view(&whole, "directory").is_empty());
@@ -135,8 +127,8 @@ async fn explore_structure_equals_the_classic_groupings() {
     assert!(apps.iter().any(|row| row["target"].is_null()), "{apps:?}");
     // #1688: one completeness, the grouped answer's own.
     let header = &meta["references"]["out"];
-    assert_eq!(header["counts"], package["data"]["counts"]);
-    assert_eq!(header["completeness"], package["data"]["completeness"]);
+    assert_eq!(header["counts"], package["counts"]);
+    assert_eq!(header["completeness"], package["completeness"]);
     assert!(header.get("groupBy").is_none());
     assert_eq!(whole["truncated"], false);
     assert_eq!(
@@ -158,7 +150,7 @@ async fn explore_structure_equals_the_classic_groupings() {
             .as_object_mut()
             .unwrap()
             .extend(depth.as_object().unwrap().clone());
-        let expected = classic(&mut direct, fields);
+        let expected = grouped(&checkout, fields).await;
         assert_eq!(view(&answer, "directory"), groups(&expected), "{depth}");
         assert!(view(&answer, "app").is_empty());
         assert!(
@@ -177,10 +169,7 @@ async fn explore_structure_equals_the_classic_groupings() {
     );
     assert_eq!(
         view(&root, "directory"),
-        groups(&classic(
-            &mut direct,
-            json!({"groupBy":"directory","depth":1})
-        ))
+        groups(&grouped(&checkout, json!({"groupBy":"directory","depth":1})).await)
     );
 
     // An app: both views over its files, with equal totals.
@@ -193,17 +182,23 @@ async fn explore_structure_equals_the_classic_groupings() {
     let directories = view(&app, "directory");
     assert_eq!(
         app_rows,
-        groups(&classic(
-            &mut direct,
-            json!({"groupBy":"package","app":"web/package.json"})
-        ))
+        groups(
+            &grouped(
+                &checkout,
+                json!({"groupBy":"package","app":"web/package.json"})
+            )
+            .await
+        )
     );
     assert_eq!(
         directories,
-        groups(&classic(
-            &mut direct,
-            json!({"groupBy":"directory","app":"web/package.json","depth":2})
-        ))
+        groups(
+            &grouped(
+                &checkout,
+                json!({"groupBy":"directory","app":"web/package.json","depth":2})
+            )
+            .await
+        )
     );
     assert_eq!(sites(&app_rows), sites(&directories));
 
@@ -214,10 +209,7 @@ async fn explore_structure_equals_the_classic_groupings() {
     );
     assert_eq!(
         view(&under, "app"),
-        groups(&classic(
-            &mut direct,
-            json!({"groupBy":"package","prefix":"web"})
-        ))
+        groups(&grouped(&checkout, json!({"groupBy":"package","prefix":"web"})).await)
     );
     let both = explore(
         &mut session,
@@ -226,10 +218,13 @@ async fn explore_structure_equals_the_classic_groupings() {
     );
     assert_eq!(
         view(&both, "directory"),
-        groups(&classic(
-            &mut direct,
-            json!({"groupBy":"directory","app":"web/package.json","prefix":"web/src","depth":1})
-        ))
+        groups(
+            &grouped(
+                &checkout,
+                json!({"groupBy":"directory","app":"web/package.json","prefix":"web/src","depth":1})
+            )
+            .await
+        )
     );
 }
 
@@ -442,15 +437,11 @@ async fn explore_structure_applicability_and_invalid_rules() {
         sites(&view(&layer, "directory"))
     );
     assert!(!view(&layer, "directory").is_empty());
-    // The classic tool has no layer filter: the layer's own paths select the same sources.
-    let mut direct = checkout.session(ToolSet::Classic);
+    // The layer's own paths select the same sources.
     for (name, by) in [("app", "package"), ("directory", "directory")] {
         assert_eq!(
             view(&layer, name),
-            groups(&classic(
-                &mut direct,
-                json!({"groupBy":by,"paths":["web/**"]})
-            )),
+            groups(&grouped(&checkout, json!({"groupBy":by,"paths":["web/**"]})).await),
             "{name}"
         );
     }
@@ -508,10 +499,7 @@ async fn explore_structure_authored_apps_and_no_apps() {
     success(&answer);
     assert_eq!(
         view(&answer, "app"),
-        groups(&classic(
-            &mut checkout.session(ToolSet::Classic),
-            json!({"groupBy":"package"})
-        ))
+        groups(&grouped(&checkout, json!({"groupBy":"package"})).await)
     );
     let rows_of = rows(section(&answer, "structure"), "reference_group");
     let console = rows_of
