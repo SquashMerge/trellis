@@ -765,9 +765,10 @@ def check(fixture, tools, work):
     try:
         latest, by_hand = index(tools, env, workspace, work)
         indexed = time.monotonic()
-        session = lambda which: Mcp([tools["trellis"], "mcp", "--tools", which, "--workspace", str(workspace)], env, workspace,
-                                    work / "mcp.log")
-        with session("all") as mcp, session("explore") as explorer:
+        session = lambda *extra: Mcp([tools["trellis"], "mcp", *extra, "--workspace", str(workspace)], env, workspace,
+                                     work / "mcp.log")
+        # Only a `test-support` build still answers `trellis_incoming_calls` (#1903).
+        with session("--classic-tools") as mcp, session() as explorer:
             basis = mcp.call("trellis_workspace_describe")["evidenceBasis"]
             asker = Asker(mcp, explorer, basis, sources, {"producerId": PRODUCER, "revisionId": latest["sourceRevision"]},
                           by_hand, compare.expansions([*by_build.values(), *repaired.values()], name))

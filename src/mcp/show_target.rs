@@ -163,14 +163,14 @@ pub fn entry() -> Value {
             "view":{"enum":VIEWS},
             "line":{"type":"integer","minimum":1,"maximum":crate::metrics_ranked::MAX_UINT},
             "workspace":{"type":"string","maxLength":4096},
-            "expectedBasis":{"$ref":"#/$defs/Basis"}},
+            "expectedBasis":{"$ref":"#/$defs/Basis","type":"object"}},
         "required":["schemaVersion","target"],
         "if":{"required":["line"]},
         "then":{"properties":{"kind":{"const":"file"},"view":{"const":"source"}}},
         "else":{"properties":{"kind":{"const":"symbol"},
             "view":{"enum":["sequence","class"]}}}});
     entry["description"] = json!(
-        "Show the user an Explore target in open Trellis viewers: a symbol's `sequence` (default) or `class`, or a file's `source` at `line`. Changes only what viewers display."
+        "Show the user an Explore target in open Trellis viewers: a symbol's `sequence` (default) or `class`, or a file's `source` at `line`. Changes only the display."
     );
     entry["outputSchema"] = json!({"type":"object","$defs":defs,
         "oneOf":[success,{"$ref":"#/$defs/Failure"}]});

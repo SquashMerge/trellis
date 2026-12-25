@@ -108,7 +108,7 @@ fn candidate_keys(answer: &Value) -> Vec<&str> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_module_path_follows_pub_glob_reexports() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     for (target, key) in [
         ("prelude::Widget", "src/types.rs::Widget"),
         ("crate::prelude::make", "src/types.rs::make"),
@@ -144,7 +144,7 @@ async fn explore_module_path_follows_pub_glob_reexports() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_module_path_through_cfg_globs_returns_the_variants() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     let answer = session.explore(json!({"schemaVersion":1,"target":"sys::Handle"}));
     success(&answer);
     assert!(answer["data"]["resolved"].is_null(), "{answer}");
@@ -159,7 +159,7 @@ async fn explore_module_path_through_cfg_globs_returns_the_variants() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_module_path_named_item_shadows_glob_item() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     let answer = session
         .explore(json!({"schemaVersion":1,"target":"shadow::Thing","aspects":["declaration"]}));
     success(&answer);
@@ -171,7 +171,7 @@ async fn explore_module_path_named_item_shadows_glob_item() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_module_path_past_the_glob_bound_refuses() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     let answer = session.explore(json!({"schemaVersion":1,"target":"chain::Deep"}));
     assert_eq!(answer["error"]["code"], "bounded_work", "{answer}");
     // One hop fewer from `g1` is within the bound.
@@ -187,7 +187,7 @@ async fn explore_module_path_past_the_glob_bound_refuses() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_module_path_does_not_follow_hidden_glob_items() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     for target in [
         "prelude::secret",
         "hidden::Hid",
@@ -253,7 +253,7 @@ fn hold_files() -> Vec<(&'static str, &'static str)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_module_path_does_not_follow_a_glob_into_a_cfg_attr_module() {
     let checkout = Checkout::with_files(&hold_files()).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     for target in ["sys::Fake", "sys::Real"] {
         let answer = session.explore(json!({"schemaVersion":1,"target":target}));
         assert_eq!(answer["error"]["code"], "not_found", "{target}: {answer}");
@@ -265,7 +265,7 @@ async fn explore_module_path_does_not_follow_a_glob_into_a_cfg_attr_module() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_module_path_does_not_follow_an_open_modules_bounded_glob() {
     let checkout = Checkout::with_files(&hold_files()).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     let answer = session.explore(json!({"schemaVersion":1,"target":"pathcut::Absent"}));
     assert_eq!(answer["error"]["code"], "bounded_work", "{answer}");
     let answer = session.explore(json!({"schemaVersion":1,"target":"opaque::Absent"}));
@@ -277,7 +277,7 @@ async fn explore_module_path_does_not_follow_an_open_modules_bounded_glob() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_module_path_through_a_glob_cycle() {
     let checkout = Checkout::with_files(&hold_files()).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     for (target, key) in [
         ("cycle::a::A", "src/cycle/a.rs::A"),
         ("cycle::a::B", "src/cycle/b.rs::B"),

@@ -931,9 +931,9 @@ fn the_diff_keys_resources_by_endpoint_and_guards_every_owner() {
         row["destination"],
         json!({"kind":"endpoint","method":"GET","pathTemplate":"/api/items/{id}"})
     );
-    // Its hint is an explain call explain accepts.
+    // Its hint is a call Explore accepts.
     assert_eq!(
-        crate::mcp::tools::validate("trellis_rules_explain", Some(&row["nextCall"]["arguments"])),
+        crate::mcp::tools::validate("trellis_explore", Some(&row["nextCall"]["arguments"])),
         Ok(())
     );
     // b.js's call became unresolved: a.js's deviation may not look fixed.
@@ -1132,6 +1132,8 @@ for (const name of ['trellis_rules_check','trellis_rules_explain']) {
 const defs = tool('trellis_rules_diff').outputSchema.$defs;
 const validate = ajv.compile({...defs.Changes.items, $defs:defs});
 for (const change of changes) {
+  // The older tool's rows name the older explain call.
+  delete change.nextCall;
   if (!validate(change)) throw Error('diff: ' + JSON.stringify(validate.errors) + JSON.stringify(change));
 }
 const input = ajv.compile(tool('trellis_rules_explain').inputSchema);

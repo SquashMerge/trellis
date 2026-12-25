@@ -13,8 +13,8 @@ async fn explore_workspace_1775_declaration_states() {
         &crate::explore_catalog::files(),
     );
     let (checkout, _release) = Checkout::held(temp, identity, topology).await;
-    let mut explore = checkout.session(ToolSet::Explore);
-    let mut classic = checkout.session(ToolSet::Default);
+    let mut explore = checkout.session(ToolSet::Default);
+    let mut classic = checkout.session(ToolSet::Classic);
     for expected in ["building", "ready", "invalidRules"] {
         if expected == "ready" {
             let runtime = checkout
@@ -121,9 +121,9 @@ async fn explore_workspace_1775_endpoints_scope_and_witnesses() {
             .map(|(path, source)| (path.as_str(), source.as_str())),
     );
     let checkout = Checkout::with_files(&files).await;
-    let mut explore = checkout.session(ToolSet::Explore);
+    let mut explore = checkout.session(ToolSet::Default);
     let direct = checkout
-        .session(ToolSet::Default)
+        .session(ToolSet::Classic)
         .ask("trellis_endpoints", json!({"schemaVersion":1,"limit":50}));
     assert!(direct.get("error").is_none(), "{direct}");
     let expected = direct["data"]["endpoints"].as_array().unwrap();
@@ -173,7 +173,7 @@ async fn explore_workspace_1775_endpoints_scope_and_witnesses() {
     assert!(rows(section(&empty, "endpoints"), "endpoint").is_empty());
     let checkout = Checkout::with_files(&[("only.js", "export function only() {}\n")]).await;
     let not_extracted = checkout
-        .session(ToolSet::Explore)
+        .session(ToolSet::Default)
         .explore(json!({"schemaVersion":1,
         "target":".","kind":"workspace","aspects":["endpoints"]}));
     success(&not_extracted);
@@ -188,9 +188,9 @@ async fn explore_workspace_1775_endpoints_scope_and_witnesses() {
 async fn pair(mut explore: Value, aspect: &str, tool: &str, arguments: Value) -> (Value, Value) {
     let checkout = Checkout::new().await;
     explore["detail"] = json!("full");
-    let answer = checkout.session(ToolSet::Explore).explore(explore);
+    let answer = checkout.session(ToolSet::Default).explore(explore);
     success(&answer);
-    let direct = checkout.session(ToolSet::All).ask(tool, arguments);
+    let direct = checkout.session(ToolSet::Classic).ask(tool, arguments);
     assert!(direct.get("error").is_none(), "{direct}");
     assert_eq!(answer["basis"], direct["evidenceBasis"]);
     (section(&answer, aspect).clone(), direct)
@@ -295,12 +295,12 @@ async fn explore_parity_callees() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_parity_references() {
     let checkout = Checkout::new().await;
-    let answer = checkout.session(ToolSet::Explore).explore(
+    let answer = checkout.session(ToolSet::Default).explore(
         json!({"schemaVersion":1,"target":"src/lib.rs","aspects":["references"],"detail":"full"}),
     );
     success(&answer);
     let section = section(&answer, "references");
-    let mut all = checkout.session(ToolSet::All);
+    let mut all = checkout.session(ToolSet::Classic);
     let mut out = all.ask(
         "trellis_references",
         json!({"schemaVersion":1,"paths":["src/lib.rs"]}),
@@ -391,8 +391,8 @@ async fn explore_parity_references() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_parity_rules() {
     let checkout = Checkout::new().await;
-    let mut explore = checkout.session(ToolSet::Explore);
-    let mut all = checkout.session(ToolSet::All);
+    let mut explore = checkout.session(ToolSet::Default);
+    let mut all = checkout.session(ToolSet::Classic);
     let file = explore.explore(
         json!({"schemaVersion":1,"target":"src/lib.rs","aspects":["rules"],"detail":"full"}),
     );
@@ -501,7 +501,7 @@ async fn explore_parity_endpoints() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_parity_source() {
     let checkout = Checkout::new().await;
-    let answer = checkout.session(ToolSet::Explore).explore(
+    let answer = checkout.session(ToolSet::Default).explore(
         json!({"schemaVersion":1,"target":"src/lib.rs","aspects":["source"],"detail":"full"}),
     );
     success(&answer);
@@ -509,7 +509,7 @@ async fn explore_parity_source() {
     let lines = rows(section, "source_line");
     assert_eq!(lines.len(), 5);
     assert_eq!(section["page"]["total"], 5);
-    let mut all = checkout.session(ToolSet::All);
+    let mut all = checkout.session(ToolSet::Classic);
     for line in &lines {
         let number = line["startLine"].as_u64().unwrap();
         let direct = all.ask(
@@ -547,8 +547,8 @@ async fn explore_parity_implicit_nested_layer() {
             (".trellis/rules.toml", &rules),
         ])
         .await;
-        let mut explore = checkout.session(ToolSet::Explore);
-        let mut all = checkout.session(ToolSet::All);
+        let mut explore = checkout.session(ToolSet::Default);
+        let mut all = checkout.session(ToolSet::Classic);
         let layer = explore.explore(
             json!({"schemaVersion":1,"target":"inner","kind":"layer","aspects":["rules"]}),
         );

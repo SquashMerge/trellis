@@ -55,7 +55,7 @@ async fn explore_workspace_1775_startup_failure_schemas() {
     let topology =
         TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
     let (checkout, _release) = Checkout::held(temp, identity, topology).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     let failed = session.explore(json!({"schemaVersion":1,"target":".","kind":"workspace"}));
     assert_eq!(failed["error"]["code"], "index_not_ready", "{failed}");
     assert_eq!(failed["error"]["retryable"], true);
@@ -69,7 +69,7 @@ async fn explore_workspace_1775_startup_failure_schemas() {
     assert_eq!(failed["workspace"], json!(checkout.identity.root));
     assert!(failed.get("data").is_none());
     let described = checkout
-        .session(ToolSet::Default)
+        .session(ToolSet::Classic)
         .ask("trellis_workspace_describe", json!({"schemaVersion":1}));
     for field in ["indexState", "progress"] {
         assert_eq!(failed["error"][field], described["data"][field]);
@@ -83,8 +83,8 @@ async fn explore_workspace_1775_startup_failure_schemas() {
         session.explore(json!({"schemaVersion":1,"target":".","kind":"workspace","limit":0}));
     assert!(invalid["error"].get("indexState").is_none());
     assert!(invalid["error"].get("progress").is_none());
-    let full = advertised(OutputSchemas::Full, ToolSet::Explore)[0]["outputSchema"].clone();
-    let envelope = advertised(OutputSchemas::Envelope, ToolSet::Explore)[0]["outputSchema"].clone();
+    let full = advertised(OutputSchemas::Full, ToolSet::Default)[0]["outputSchema"].clone();
+    let envelope = advertised(OutputSchemas::Envelope, ToolSet::Default)[0]["outputSchema"].clone();
     let mut pairs = [failed, native, invalid]
         .into_iter()
         .map(|answer| {
@@ -109,7 +109,7 @@ async fn explore_workspace_1775_startup_failure_schemas() {
         clock.advance_mcp_clock_for_tests(std::time::Duration::from_secs(60));
     }));
     let building = checkout
-        .session(ToolSet::Explore)
+        .session(ToolSet::Default)
         .explore(json!({"schemaVersion":1,
         "target":".","kind":"workspace","aspects":["declaration","rules"]}));
     assert_eq!(building["error"]["code"], "building", "{building}");
@@ -129,7 +129,7 @@ async fn explore_workspace_1775_startup_failure_schemas() {
     }));
     let clock = runtime.clone();
     let mut session = checkout.hooked(
-        ToolSet::Explore,
+        ToolSet::Default,
         trellis::mcp::TransportHooksForTests {
             paused_clock_for_tests: Some(Arc::new(move || clock.mcp_call_clock_now_for_tests())),
             ..Default::default()
@@ -331,7 +331,7 @@ impl Checkout {
 
     /// A session whose relay runs with `--text-results` (#1852).
     pub fn text_session(&self) -> Session {
-        self.open(ToolSet::Explore, true, Default::default())
+        self.open(ToolSet::Default, true, Default::default())
     }
 
     /// A session whose calls run on a paused clock, for a test of what an answer holds, not
@@ -648,23 +648,22 @@ pub(super) fn success(answer: &Value) {
     assert!(answer.get("evidenceBasis").is_none(), "{answer}");
 }
 
-/// `--tools explore` lists and accepts only `trellis_explore`; other sets never list it.
+/// A session lists Explore first and accepts none of the tools it replaced (#1903).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explore_catalog_lists_and_accepts_only_explore() {
+async fn explore_catalog_lists_explore_and_accepts_no_classic_tool() {
     use trellis::mcp::catalog::{OutputSchemas, advertised};
     let checkout = Checkout::new().await;
-    let mut explore = checkout.session(ToolSet::Explore);
+    let mut explore = checkout.session(ToolSet::Default);
     let listed = explore.request("tools/list", json!({}));
     assert_eq!(
         listed["result"]["tools"],
-        json!(advertised(OutputSchemas::Envelope, ToolSet::Explore))
+        json!(advertised(OutputSchemas::Envelope, ToolSet::Default))
     );
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 1);
     assert_eq!(listed["result"]["tools"][0]["name"], "trellis_explore");
     let detail_schema = json!({"enum":["compact","full"],"default":"compact"});
     for schemas in [OutputSchemas::Envelope, OutputSchemas::Full] {
         assert_eq!(
-            advertised(schemas, ToolSet::Explore)[0]["inputSchema"]["properties"]["detail"],
+            advertised(schemas, ToolSet::Default)[0]["inputSchema"]["properties"]["detail"],
             detail_schema
         );
     }
@@ -675,29 +674,13 @@ async fn explore_catalog_lists_and_accepts_only_explore() {
         );
         assert_eq!(refused["error"]["code"], -32602, "{refused}");
     }
-    for set in [ToolSet::Default, ToolSet::All] {
-        let mut session = checkout.session(set);
-        let listed = session.request("tools/list", json!({}));
-        assert!(
-            !listed["result"]["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|entry| entry["name"] == "trellis_explore")
-        );
-        let refused = session.request(
-            "tools/call",
-            json!({"name":"trellis_explore","arguments":{"schemaVersion":1,"target":"target"}}),
-        );
-        assert_eq!(refused["error"]["code"], -32602, "{refused}");
-    }
 }
 
 /// After discovery, one call answers "who calls `target`?": the callers are in the answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_catalog_one_call_answers_a_callers_question() {
     let checkout = Checkout::new().await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     let listed = session.request("tools/list", json!({}));
     assert_eq!(listed["result"]["tools"][0]["name"], "trellis_explore");
     let reply = session.request(
@@ -752,10 +735,10 @@ async fn explore_catalog_one_call_answers_a_callers_question() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_catalog_answers_and_failures_validate_against_both_schemas() {
     use trellis::mcp::catalog::{OutputSchemas, advertised};
-    let full = advertised(OutputSchemas::Full, ToolSet::Explore)[0]["outputSchema"].clone();
-    let envelope = advertised(OutputSchemas::Envelope, ToolSet::Explore)[0]["outputSchema"].clone();
+    let full = advertised(OutputSchemas::Full, ToolSet::Default)[0]["outputSchema"].clone();
+    let envelope = advertised(OutputSchemas::Envelope, ToolSet::Default)[0]["outputSchema"].clone();
     let checkout = Checkout::new().await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     let mut pairs = Vec::new();
     for (arguments, code) in [
         // Rejected before admission.

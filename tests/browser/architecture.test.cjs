@@ -1225,25 +1225,25 @@ async function mcpRulesCheck(selected) {
     send({jsonrpc:"2.0",id:1,method:"initialize",params:{protocolVersion:"2025-11-25",capabilities:{},clientInfo:{name:"architecture-count-test",version:"1"}}});
     await reply(1);
     send({jsonrpc:"2.0",method:"notifications/initialized"});
-    send({jsonrpc:"2.0",id:2,method:"tools/call",params:{name:"trellis_rules_check",arguments:{schemaVersion:1,expectedBasis:pin}}});
+    send({jsonrpc:"2.0",id:2,method:"tools/call",params:{name:"trellis_explore",arguments:{schemaVersion:1,target:".",kind:"workspace",aspects:["rules"],detail:"full",expectedBasis:pin}}});
     const result = await reply(2);
     assert.notEqual(result.isError, true, JSON.stringify(result));
     const envelope = result.structuredContent;
-    assert.deepEqual(envelope.evidenceBasis, pin);
-    return envelope.data;
+    assert.deepEqual(envelope.basis, pin);
+    return envelope.data.sections[0].meta.rules;
   } finally {
     lines.close(); child.stdin.end(); child.kill("SIGTERM"); await closed;
   }
 }
 
-test("Architecture unassigned files match rules_check without counting external package identities", {timeout:240000}, async () => published(rules, async selected => {
+test("Architecture unassigned files match the rules check without counting external package identities", {timeout:240000}, async () => published(rules, async selected => {
   const {page} = selected;
   await ready(page);
   const asset = await page.request.get(`${selected.server.base}/architecture.js`);
   assert.equal(asset.status(), 200);
   assert.equal(await asset.text(), readFileSync(join(__dirname, "../../web/architecture.js"), "utf8"), "the running binary embeds this worktree's Architecture controller");
   const checked = rulesCheck(selected), mcp = await mcpRulesCheck(selected);
-  assert.equal(mcp.unassignedFileCount, checked.unassignedFileCount, "the MCP and CLI share the checkout-wide count");
+  assert.equal(mcp.check.unassignedFileCount, checked.unassignedFileCount, "the MCP and CLI share the checkout-wide count");
   assert.deepEqual(mcp.rulesFile, checked.rulesFile);
   assert.ok(checked.unassigned.some(identity => identity.kind === "externalPackage"), "the rule catalog includes an unassigned dependency");
   assert.ok(checked.unassigned.length > checked.unassignedFileCount, "identity and file totals genuinely differ");
@@ -1253,10 +1253,10 @@ test("Architecture unassigned files match rules_check without counting external 
       await page.locator("#architecture-metric-tests").check();
     });
     const dto = (await architecture(selected, "max", role)).data.payload;
-    assert.equal(dto.indexGeneration, mcp.indexGeneration); assert.equal(dto.indexRevision, mcp.indexRevision);
+    assert.equal(dto.indexGeneration, selected.pin.indexGeneration); assert.equal(dto.indexRevision, selected.pin.indexRevision);
     assert.deepEqual(dto.rulesFile, mcp.rulesFile);
     const files = dto.modules.filter(module => module.layer === null).map(module => module.identity.path).sort();
-    assert.equal(files.length, mcp.unassignedFileCount, "the full native inventory agrees with the checkout-wide rules count");
+    assert.equal(files.length, mcp.check.unassignedFileCount, "the full native inventory agrees with the checkout-wide rules count");
     assert.ok(files.includes("src/only.rs"), "test-only files still belong to the file inventory");
     assert.ok(files.includes("src/isolated.rs"), "files without references still belong to the file inventory");
     assert.ok(files.includes("src/latin.rs"), "a module-only file without references still belongs to the file inventory");

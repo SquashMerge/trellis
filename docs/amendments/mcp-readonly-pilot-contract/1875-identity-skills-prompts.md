@@ -16,6 +16,8 @@ relay protocol revision; it is independent of build diagnostics and index identi
 > incompatible change to those results bumps the relay protocol revision. It is independent
 > of build diagnostics and index identity.
 
+*Amended by [#1744: one tool set, Explore, search and show](1744-tool-profiles.md#the-set): there is one tool set, so the identity binds that one's entries.*
+
 So a release that changes any of those texts, even for one tool set only, refuses an older
 session with `mcp_restart_required`. Without this, the old relay would refuse a skill, a
 skill file or a prompt that only the new daemon knows. The error and everything else in

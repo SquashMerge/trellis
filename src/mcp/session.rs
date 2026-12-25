@@ -48,7 +48,6 @@ pub enum Event {
 }
 pub struct Session {
     mode: Mode,
-    tool_set: super::catalog::ToolSet,
     next_token: u64,
     pending: HashMap<IdKey, Admission>,
 }
@@ -61,14 +60,9 @@ impl Session {
     pub fn new() -> Self {
         Self {
             mode: Mode::Unselected,
-            tool_set: super::catalog::ToolSet::default(),
             next_token: 0,
             pending: HashMap::new(),
         }
-    }
-    pub fn with_tool_set(mut self, tool_set: super::catalog::ToolSet) -> Self {
-        self.tool_set = tool_set;
-        self
     }
     pub fn mode(&self) -> Mode {
         self.mode
@@ -192,17 +186,12 @@ impl Session {
             // The skills extension (#1437) is declared only by modern discovery, so a
             // legacy connection keeps answering its methods as unknown. No list pages:
             // a cursor was never issued, so any cursor is invalid.
-            "skills/list" if modern && only_meta => {
-                Action::Skills(super::skills::list_for(self.tool_set))
-            }
+            "skills/list" if modern && only_meta => Action::Skills(Method::List),
             "resources/list" if modern && only_meta => Action::Skills(Method::ListResources),
             "resources/templates/list" if modern && only_meta => {
                 Action::Skills(Method::ListTemplates)
             }
             "skills/get" | "resources/read" if modern => {
-                if self.tool_set.explore_text() {
-                    return Err(bad(-32602));
-                }
                 let uri = obj
                     .filter(|p| only(p, &["uri", "_meta"]))
                     .and_then(|p| p.get("uri"))

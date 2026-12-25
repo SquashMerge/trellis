@@ -55,8 +55,8 @@ async fn callers_through_another_module_path_are_listed_and_never_complete() {
         .map(|(path, text)| (path.as_str(), text.as_str()))
         .collect();
     let (checkout, _startup) = semantic_checkout(&files, documents).await;
-    let mut session = checkout.session(ToolSet::All);
-    let mut explore = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Classic);
+    let mut explore = checkout.session(ToolSet::Default);
     // The calls of each function, and those through a path rust-analyzer didn't define. The
     // `old` package's `same` is another function: its call stays external.
     for (key, bound, unbound, elsewhere) in [

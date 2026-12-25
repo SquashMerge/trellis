@@ -68,7 +68,7 @@ fn labels(failure: &Value) -> Vec<&str> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_miss_candidates_carry_stable_key_labels() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     let (failure, text) = miss(
         &mut session,
         "trellis_explore",
@@ -112,7 +112,7 @@ async fn explore_miss_candidates_carry_stable_key_labels() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_miss_offers_the_one_type_member_first() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     let (failure, text) = miss(
         &mut session,
         "trellis_explore",
@@ -162,7 +162,7 @@ async fn explore_miss_offers_the_one_type_member_first() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_reexported_module_path_miss_labels_the_defining_key() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     let followed = session.explore(json!({"schemaVersion":1,
         "target":"crate::DestinationMutations","aspects":["declaration"]}));
     success(&followed);
@@ -194,7 +194,7 @@ async fn explore_reexported_module_path_miss_labels_the_defining_key() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn classic_lookup_key_miss_carries_labelled_candidates() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut session = checkout.session(ToolSet::All);
+    let mut session = checkout.session(ToolSet::Classic);
     let mut expected = None;
     for name in [
         "trellis_declaration",
@@ -249,8 +249,8 @@ async fn type_member_lookup_runs_past_the_fuzzy_cutoff() {
         "pub struct Long;\nimpl Long { pub fn open_long() {} }\n",
     ));
     let checkout = Checkout::with_files(&files).await;
-    let mut explore = checkout.session(ToolSet::Explore);
-    let mut all = checkout.session(ToolSet::All);
+    let mut explore = checkout.session(ToolSet::Default);
+    let mut all = checkout.session(ToolSet::Classic);
 
     let key = format!("{path}::open_long");
     assert!(key.len() > 256, "{}", key.len());

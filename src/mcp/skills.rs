@@ -64,8 +64,6 @@ static SKILLS: [Skill; 4] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     List,
-    /// Explore has no skills, including direct URI access.
-    ListEmpty,
     /// A skill, by its index.
     Get(usize),
     /// A skill file, by skill and file index.
@@ -73,15 +71,6 @@ pub enum Method {
     /// `resources/list`: skill files are reached through `skills/list`, so it is empty.
     ListResources,
     ListTemplates,
-}
-
-/// The skill list a session of `tools` gets.
-pub fn list_for(tools: super::catalog::ToolSet) -> Method {
-    if tools.explore_text() {
-        Method::ListEmpty
-    } else {
-        Method::List
-    }
 }
 
 fn uri(skill: &Skill, path: &str) -> String {
@@ -141,7 +130,6 @@ fn entry(skill: &Skill) -> Value {
 pub fn answer(method: Method) -> Value {
     let mut result = match method {
         Method::List => json!({"skills":SKILLS.iter().map(entry).collect::<Vec<_>>()}),
-        Method::ListEmpty => json!({"skills":[]}),
         Method::Get(index) => json!({"skill":entry(&SKILLS[index])}),
         Method::Read(index, file) => {
             let skill = &SKILLS[index];
@@ -326,7 +314,7 @@ mod tests {
         }
     }
 
-    /// #1597: a skill names only tools of the default catalog, or the proposal prompt.
+    /// #1744: a skill names only tools `trellis mcp` lists, or the proposal prompt.
     #[test]
     fn skills_name_only_default_catalog_tools() {
         for skill in &SKILLS {

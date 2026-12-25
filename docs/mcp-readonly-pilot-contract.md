@@ -39,6 +39,7 @@ In modern mode, `tools/list` takes only protocol metadata and returns `{resultTy
 
 *Amended by [#1571: whole-catalog wording follows `tools/list`](amendments/mcp-readonly-pilot-contract/1571-whole-catalog-counts.md#whole-catalog-scope): modern and legacy `tools/list` both return the complete ordered catalog.*
 *Amended by [#1597: make cached range reads opt-in](amendments/mcp-readonly-pilot-contract/1597-default-catalog-without-read-source.md#tool-catalog): `trellis mcp --tools default|all` selects the listed and accepted tools; the default leaves out `trellis_read_source`.*
+*Amended by [#1744: one tool set, Explore, search and show](amendments/mcp-readonly-pilot-contract/1744-tool-profiles.md#the-set): `trellis mcp` has no `--tools`, and lists `trellis_explore`, `trellis_search` and `trellis_show`.*
 *Amended by [#1682: advertised input schemas without bounds](amendments/mcp-readonly-pilot-contract/1682-input-envelope.md): by default each advertised input schema leaves out patterns and length and range bounds, a superset of the validating schema below; the server still validates every call in full.*
 *Amended by [#1825: whole results in the text, opt-in](amendments/mcp-readonly-pilot-contract/1825-text-results.md): with `trellis mcp --text-results`, no tool advertises an output schema.*
 
@@ -67,7 +68,9 @@ JSON-RPC error (not a tool result) with `error.data.code:"mcp_restart_required"`
 `error.data.retryable:false`, and an instruction to restart the MCP server. That
 relay stops reconnecting after a mismatch. Tool output schemas are unchanged.
 
-*Amended by [#1875: the restart check covers skills and prompts](amendments/mcp-readonly-pilot-contract/1875-identity-skills-prompts.md): the identity also binds the skills, prompts and events of every tool set.*
+*Amended by [#1744: one tool set, Explore, search and show](amendments/mcp-readonly-pilot-contract/1744-tool-profiles.md#the-set): a refusal of the server's first attach also says to run `trellis daemon stop`.*
+
+*Amended by [#1875: the restart check covers skills and prompts](amendments/mcp-readonly-pilot-contract/1875-identity-skills-prompts.md): the identity also binds the skills, prompts and events of every tool set. [#1744](amendments/mcp-readonly-pilot-contract/1744-tool-profiles.md#the-set) leaves one tool set.*
 
 For `-32022`, include required JSON-RPC `error.data:{supported:["2026-07-28","2025-11-25"],requested:<requested-version>}` so the client can negotiate; the requested value is the unsupported revision received. `-32021` is reserved for genuinely required missing client capability (none here); `-32020` HeaderMismatch does not apply to stdio. Bad **application** arguments to a known tool instead return the typed error envelope. Oversized wire input is discarded through its line delimiter and receives bounded `-32600`; malformed parsing has `-32700` precedence when no valid request was obtained.
 
@@ -1426,6 +1429,8 @@ interactive-display certification.
 *Amended by [#1371: the proposal prompt proposes a rules summary block](amendments/mcp-readonly-pilot-contract/1371-rules-summary-block.md): the output also asks for a summary block of the proposed rules for the agent instruction file, as a second diff for human review.*
 
 ### `trellis_show` (#818)
+
+*Amended by [#1744: one tool set, Explore, search and show](amendments/mcp-readonly-pilot-contract/1744-tool-profiles.md): only the form on Explore targets is served.*
 
 *Amended by [#1744: `trellis_show` on Explore targets](amendments/mcp-readonly-pilot-contract/1744-show-targets.md): the `preview` set's form takes an Explore target, with these checks, outcomes and side effect.*
 

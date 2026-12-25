@@ -1,6 +1,6 @@
 #![cfg(feature = "test-support")]
-//! #1877: an architecture build that failed, as Explore and the `preview` set's `trellis_show`
-//! answer it: retryable when the daemon will try the build again by itself, and only then.
+//! #1877: an architecture build that failed, as Explore and `trellis_show` answer
+//! it: retryable when the daemon will try the build again by itself, and only then.
 use crate::explore_catalog::Checkout;
 use serde_json::{Value, json};
 use std::sync::{
@@ -10,7 +10,7 @@ use std::sync::{
 use trellis::mcp::catalog::ToolSet;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failed_build_is_retryable_in_explore_and_preview_show_while_it_may_pass() {
+async fn a_failed_build_is_retryable_in_explore_and_show_while_it_may_pass() {
     let checkout = Checkout::with_files(&[
         (
             "Cargo.toml",
@@ -27,7 +27,7 @@ async fn a_failed_build_is_retryable_in_explore_and_preview_show_while_it_may_pa
     let scheduler = checkout.runtime().await.browser_scheduler().unwrap();
     scheduler.architecture_hint();
     tokio::task::block_in_place(|| scheduler.await_architecture_idle_for_tests());
-    let mut preview = checkout.session(ToolSet::Preview);
+    let mut session = checkout.session(ToolSet::Default);
     let mut ask = || {
         [
             (
@@ -45,7 +45,7 @@ async fn a_failed_build_is_retryable_in_explore_and_preview_show_while_it_may_pa
                 json!({"schemaVersion":1,"target":"outside::outside"}),
             ),
         ]
-        .map(|(name, arguments)| (name, preview.ask(name, arguments)))
+        .map(|(name, arguments)| (name, session.ask(name, arguments)))
     };
     for (_, answer) in ask() {
         assert!(answer.get("error").is_none(), "{answer}");
@@ -102,7 +102,7 @@ async fn a_failed_build_is_retryable_in_explore_and_preview_show_while_it_may_pa
 
     // Every other tool still answers the same failure as final.
     let other = checkout
-        .session(ToolSet::All)
+        .session(ToolSet::Classic)
         .ask("trellis_references", json!({"schemaVersion":1}));
     assert_eq!(other["error"]["code"], "store_unavailable", "{other}");
     assert_eq!(other["error"]["retryable"], false, "{other}");

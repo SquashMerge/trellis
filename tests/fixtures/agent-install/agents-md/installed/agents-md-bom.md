@@ -5,10 +5,10 @@
 
 Trellis indexes this checkout and serves it read-only through the `trellis` MCP server. Use it for structural questions about the code.
 
-- Start with `trellis_workspace_describe`: it says what evidence each language has.
-- Find code with `trellis_find_symbols` (names) or `trellis_search_symbols` (meaning), instead of grep.
-- Locate it with `trellis_declaration`; read the file with your own file-reading tool.
-- Follow it with `trellis_references`, `trellis_outgoing_calls`, `trellis_incoming_calls` and `trellis_call_graph`.
-- Before finishing a change that crosses directories, run `trellis_rules_check`.
+- Start with `trellis_explore` on `target:"."`, `kind:"workspace"`: the languages, the apps and what evidence each language has.
+- Find code with `trellis_search`, by name or by meaning, instead of grep. Pass a hit's `kind` and `target` to `trellis_explore`.
+- A function's answer has its declaration, callers and callees. Page a section with its `nextOffset` as `offset` and the answer's basis as `expectedBasis`. A list with status `complete` needs no grep.
+- Read files with your own file-reading tool.
+- Before finishing a change that crosses directories, read the workspace's rules: `target:"."`, `kind:"workspace"`, `aspects:["rules"]`.
 - The skills `trellis:explore-checkout`, `trellis:impact-analysis`, `trellis:evidence-freshness` and `trellis:propose-rules` have the details.
 <!-- trellis:tools end -->

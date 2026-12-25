@@ -8428,7 +8428,12 @@ struct McpSession {
 
 impl McpSession {
     fn start(world: &World, session: u64) -> Self {
-        Self::start_with_readiness(world, session, false, Default::default())
+        Self::start_with_readiness(
+            world,
+            session,
+            false,
+            trellis::mcp::catalog::ToolSet::Classic,
+        )
     }
 
     fn start_with_readiness(
@@ -12544,7 +12549,7 @@ forbid = [{{ calls = "helper" }}]
             &world,
             599,
             true,
-            trellis::mcp::catalog::ToolSet::All,
+            trellis::mcp::catalog::ToolSet::Classic,
         );
         let catalog = mcp.catalog();
         // Startup may republish/rejoin. Use its settled head, and prove the real import

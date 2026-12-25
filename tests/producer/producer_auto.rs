@@ -581,6 +581,7 @@ impl Mcp {
             .cli()
             .envs(env.iter().map(|(name, value)| (name, value)))
             .arg("mcp")
+            .arg("--classic-tools")
             .arg("--workspace")
             .arg(&checkout.root)
             .current_dir(&checkout.root)

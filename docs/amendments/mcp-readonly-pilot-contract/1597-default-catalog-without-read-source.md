@@ -16,6 +16,8 @@ navigation and evidence, and your own file reader to open the paths and lines it
 
 ## Tool catalog
 
+*Amended by [#1744: one tool set, Explore, search and show](1744-tool-profiles.md): there is no `--tools`, and no other set.*
+
 `trellis mcp` takes `--tools <set>`, which selects the tools a connection lists and
 accepts:
 

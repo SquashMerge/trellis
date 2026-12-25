@@ -8,14 +8,15 @@ changed; it is not the gate for settling macro gaps (see [the last section](#bef
 ```
 rustup component add --toolchain "$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')" \
   rustc-dev llvm-tools rust-analyzer
-cargo build --bin trellis
+cargo build --features test-support --bin trellis
 python3 -I tools/rustc-check/check.py --trellis target/debug/trellis \
   --driver <the pinned trellis-rust-analyzer-driver>
 ```
 
 `python3 tools/resident-ra/build.py pinned --target <triple>` names the pinned driver's release.
-A `trellis` built with `--features test-support` also takes a driver the pin doesn't name. The run
-prints the SHA-256 of both binaries, and whether the driver is the pinned one.
+The check needs a `trellis` built with `--features test-support`: only that build still answers
+`trellis_incoming_calls` (#1903). It also takes a driver the pin doesn't name.
+The run prints the SHA-256 of both binaries, and whether the driver is the pinned one.
 `--fixture` checks one fixture, `--probe-target DIR` keeps the probe's build, and `--keep` keeps the
 work directory. It exits 0 when the findings are exactly the known ones, 1 when they
 differ, and 2 when the run proves nothing.
