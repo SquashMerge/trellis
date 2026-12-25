@@ -8426,7 +8426,8 @@
             "type": "string"
           },
           "expectedBasis": {
-            "$ref": "#/$defs/Basis"
+            "$ref": "#/$defs/Basis",
+            "type": "object"
           },
           "limit": {
             "default": 10,
@@ -8518,7 +8519,8 @@
             "type": "string"
           },
           "expectedBasis": {
-            "$ref": "#/$defs/Basis"
+            "$ref": "#/$defs/Basis",
+            "type": "object"
           },
           "limit": {
             "default": 10,
@@ -9089,7 +9091,8 @@
         },
         "properties": {
           "expectedBasis": {
-            "$ref": "#/$defs/Basis"
+            "$ref": "#/$defs/Basis",
+            "type": "object"
           },
           "kind": {
             "enum": [
@@ -9179,7 +9182,8 @@
         },
         "properties": {
           "expectedBasis": {
-            "$ref": "#/$defs/Basis"
+            "$ref": "#/$defs/Basis",
+            "type": "object"
           },
           "kind": {
             "enum": [

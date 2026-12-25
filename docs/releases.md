@@ -138,9 +138,14 @@ candidate qualification, explicitly stop your old daemon using the
 then index/import with the candidate. The runner never stops a daemon, and leaves
 an auto-started daemon running. Its report does not attest the daemon's binary.
 
-A search index still being embedded reports `search_coverage_building`, distinct
-from `missing_search_capability`. It remains a qualification failure until coverage
-is complete; wait for background embedding to finish before rerunning the smoke.
+The smoke needs a finished index with all its search vectors. It waits up to 30
+minutes for both, and says on stderr which one is missing. After that, a search index
+still being embedded reports `search_coverage_building`, distinct from
+`missing_search_capability`, and remains a qualification failure.
+
+Run it on a quiet machine. The calls keep Trellis's normal 5 s deadline, and a rules
+answer on the Trellis checkout takes about 2 s of CPU, so builds running beside it can
+fail the smoke with `deadline_exceeded`.
 
 The script discovers the live catalog, validates inputs and every returned
 `structuredContent` against its live JSON Schemas, and records per-call timings

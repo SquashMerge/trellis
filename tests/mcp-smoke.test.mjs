@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {createRequire} from 'node:module';
-import {dependencies, exercise, parseArgs} from '../tools/mcp-smoke.mjs';
+import {dependencies, exercise, parseArgs, ready} from '../tools/mcp-smoke.mjs';
 
 const require = createRequire(new URL('./mcp/package.json', import.meta.url));
 const tools = JSON.parse(readFileSync(new URL('./fixtures/mcp/default-catalog-full.json', import.meta.url)));
@@ -134,6 +134,25 @@ test('live schema mismatches, thrown transport errors and lexical-only search fa
   }
 });
 
+test('the smoke waits for the index and its vectors, and says which is missing', async () => {
+  const index = (state, embedded, unavailableReason = null) =>
+    ({data: {searchIndex: {state, embedded, declarations: 9, unavailableReason}}});
+  const answers = [{error: {code: 'index_not_ready'}}, index('unavailable', 0, 'vector_budget_exceeded'),
+    index('building', 4), index('complete', 9)];
+  const client = {callTool: async () => ({structuredContent: answers.shift()})};
+  const said = [];
+  await ready(client, '/fixture', {sleep: async () => {}, log: line => said.push(line)});
+  assert.deepEqual(said, ['waiting for the index', 'waiting for the search vectors: the search was too slow',
+    'waiting for the search vectors: 4 of 9']);
+  // A checkout without a model, and one that is never ready, go on to the smoke's own report.
+  const without = index('unavailable', 0, 'model_not_configured');
+  await ready({callTool: async () => ({structuredContent: without})}, '/fixture', {sleep: () => assert.fail()});
+  let calls = 0;
+  const never = {callTool: async () => { calls += 1; return {structuredContent: index('building', 1)}; }};
+  await ready(never, '/fixture', {sleep: async () => {}, log: () => {}, budgetMs: 30_000});
+  assert.equal(calls, 3);
+});
+
 test('rules discovery pages until a row has its next call', async () => {
   const client = clientFor((step, result, args) => {
     if (step === 'rules') {
@@ -169,12 +188,13 @@ test('missing symbols, empty rules, a next call to an unlisted tool and unknown 
 });
 
 test('installed-binary stdio entry point suppresses child stderr, tool text and exception text', () => {
-  // The recipe's order is fixed, so the fixture answers the calls one after another.
+  // The recipe's order is fixed, so the fixture answers the calls one after another, after the
+  // search that asks whether the index is ready.
   const temporary = mkdtempSync(join(tmpdir(), 'trellis-mcp-smoke-test-'));
   try {
     const binary = join(temporary, 'installed-trellis');
     const fixture = join(temporary, 'responses.json');
-    writeFileSync(fixture, JSON.stringify({tools: liveTools, prompt: promptResult, responses: Object.fromEntries(steps.map((step, index) => [index, responses[step]]))}));
+    writeFileSync(fixture, JSON.stringify({tools: liveTools, prompt: promptResult, responses: ['meaning', ...steps].map(step => responses[step])}));
     writeFileSync(binary, `#!/usr/bin/env node
 const {createInterface} = require('node:readline');
 const fixture = JSON.parse(require('node:fs').readFileSync(${JSON.stringify(fixture)}));

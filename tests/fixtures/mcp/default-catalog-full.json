@@ -1247,7 +1247,8 @@
           "type": "string"
         },
         "expectedBasis": {
-          "$ref": "#/$defs/Basis"
+          "$ref": "#/$defs/Basis",
+          "type": "object"
         },
         "limit": {
           "default": 10,
@@ -1950,7 +1951,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Show the user an Explore target in open Trellis viewers: a symbol's `sequence` (default) or `class`, or a file's `source` at `line`. Changes only what viewers display.",
+    "description": "Show the user an Explore target in open Trellis viewers: a symbol's `sequence` (default) or `class`, or a file's `source` at `line`. Changes only the display.",
     "inputSchema": {
       "$defs": {
         "Basis": {
@@ -1997,7 +1998,8 @@
       },
       "properties": {
         "expectedBasis": {
-          "$ref": "#/$defs/Basis"
+          "$ref": "#/$defs/Basis",
+          "type": "object"
         },
         "kind": {
           "enum": [
