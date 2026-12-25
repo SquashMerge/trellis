@@ -257,7 +257,7 @@ fn every_declaration_has_a_place_in_each_worktree() {
     for (path, body, alone) in [
         (
             "src/a.ts",
-            "function outer() { return () => () => bad1(); }\nfunction run() { [1].map(function () { bad2(); }); }\nclass A { only() {} run() {} run() {} static { bad3(); } }\n",
+            "function outer() { return () => () => bad1(); }\nfunction other() { [1].map(function () { bad2(); }); }\nclass A { only() {} run() {} run() {} static { bad3(); } }\n",
             "only",
         ),
         (

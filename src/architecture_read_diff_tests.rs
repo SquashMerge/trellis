@@ -601,17 +601,31 @@ fn a_scoped_diff_pairs_declarations_across_worktrees() {
         let core = response
             .architecture_core_at(pin, Some(&config), false, &mut || Ok(()), &|_| {})
             .unwrap();
-        let places = core.rules(&config).unwrap().places(&mut || Ok(())).unwrap();
-        places[0].keys().next().unwrap().clone()
+        let parsed =
+            EvidenceResponse::architecture_arguments("diff", &serde_json::json!({ "base": pin }))
+                .unwrap();
+        let side = EvidenceResponse::rules_diff_side(&parsed, pin);
+        let checked =
+            EvidenceResponse::rules_diff_check_at(&side, &config, &core, &mut || Ok(())).unwrap();
+        checked["instances"][0]["target"].clone()
     };
     let (there, here) = (target(&base), target(&head));
-    assert_ne!(there, here);
-    let source_set = base.root_id();
+    assert_ne!(there["sid"], here["sid"]);
+    let (source_set, sid) = (&there["sourceSetId"], &there["sid"]);
     let rules = format!(
-        "{rules}[[exceptions]]\nrule='r'\ntarget={{source_set='{source_set}',language='javascript',path='src/a.js',sid='{there}'}}\nreason='Reviewed.'\n"
+        "{rules}[[exceptions]]\nrule='r'\ntarget={{source_set={source_set},language='javascript',path='src/a.js',sid={sid}}}\nreason='Reviewed.'\n"
     );
     for paths in [&["src/a.js"][..], &[]] {
         let diff = diff_between(&rules, &base, &head, paths, true);
-        assert_eq!(diff["exceptions"][0]["sid"], here, "{paths:?}: {diff}");
+        assert_eq!(
+            diff["exceptions"][0]["sid"], here["sid"],
+            "{paths:?}: {diff}"
+        );
+        // Two revisions don't pair these two SIDs.
+        let diff = diff_between(&rules, &base, &head, paths, false);
+        assert_eq!(
+            diff["exceptions"][0]["sid"], there["sid"],
+            "{paths:?}: {diff}"
+        );
     }
 }
