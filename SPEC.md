@@ -30,13 +30,13 @@ Start with the [quickstart](docs/quickstart.md) and the
 | Daemon and stores | One per-user daemon is the only writer of each checkout's index and request queue. A checkout worker reconciles at startup, watches, publishes, and runs retention and cleanup. Indexes are per checkout (every Git worktree has its own), outside the checkout, and disposable. | [Local topology](docs/local-topology.md) T01–T08; Decisions [0006](docs/semantic-evidence/decisions/0006-revision-retention-and-index-gc.md)–[0009](docs/semantic-evidence/decisions/0009-checkout-worker.md) |
 | Native (syntax) evidence | tree-sitter extraction for JavaScript, TypeScript, Rust, Java and Python: declarations, call sites, control regions and structural references. It never runs repository code. | [Contract v1](docs/semantic-evidence/contract-v1.md); [Decision 0020](docs/semantic-evidence/decisions/0020-typescript-language.md) |
 | Semantic evidence | SCIP import for the same five languages from pinned producers, run through `trellis producer`; optional automatic re-runs and resident delta producers; freshness labels on every answer. See §6. | [Contract v1](docs/semantic-evidence/contract-v1.md); [local topology T09](docs/local-topology.md#t09--semantic-producer-orchestration-21); [Decision 0017](docs/semantic-evidence/decisions/0017-conformance-corpus-storage-and-producers.md) |
-| MCP server | `trellis mcp`, a stdio client of the daemon, with tools for symbols, source, calls, references, endpoints, rules and the viewer. See §8. | [MCP contract](docs/mcp-readonly-pilot-contract.md) |
+| MCP server | `trellis mcp`, a stdio client of the daemon, with three tools: explore a target, search for symbols, and show a target in the viewer. See §8. | [MCP contract](docs/mcp-readonly-pilot-contract.md) |
 | Agent setup | `trellis install`, `uninstall` and `doctor` register the MCP server, a usage block and, on request, the events prompt hook for the supported clients. | [Set up coding agents](docs/agent-install.md); [amendment #1378](docs/amendments/local-topology/1378-agent-install.md) |
 | Web app | An authenticated loopback browser app. Diagrams has Architecture, Treemap, Sequence, Classes and Deviations; Files is a tree with a read-only source view; the Inspector shows the evidence for the selection. See §9. | [Viewer shell](docs/viewer-shell.md); [Files](docs/files-view.md); [workbench design packet](docs/design/workbench/README.md) |
 | Architecture rules | Human-reviewed layers, access rules and exceptions in `.trellis/rules.toml`, checked by the CLI, MCP and the Architecture view. Only the Architecture view writes the file, after a diff preview and confirmation. | [Rules](docs/rules.md) |
 | Apps and endpoints | Detected and authored apps inside a checkout, and HTTP endpoints matched between them from structural evidence. | [Architecture view](docs/architecture-view.md) |
 | Metrics | Size and complexity metrics computed at view time from pinned source and native facts; they drive the Treemap and the heat colors. | [Metrics](docs/metrics.md); [Treemap](docs/treemap.md) |
-| Symbol search | `trellis_search_symbols` ranks declarations by lexical match and, when the local model is installed, by embedding similarity. There is no literal text search over source. | Decisions [0013](docs/semantic-evidence/decisions/0013-symbol-search-trigram-prefilter.md) and [0018](docs/semantic-evidence/decisions/0018-semantic-symbol-retrieval.md); [local model and cache](docs/semantic-search-local-cache.md) |
+| Symbol search | `trellis_search` ranks declarations by lexical match and, when the local model is installed, by embedding similarity. There is no literal text search over source. | Decisions [0013](docs/semantic-evidence/decisions/0013-symbol-search-trigram-prefilter.md) and [0018](docs/semantic-evidence/decisions/0018-semantic-symbol-retrieval.md); [local model and cache](docs/semantic-search-local-cache.md) |
 | Herdr mod | A Herdr app mod that shows Architecture, Sequence and Deviations in a pane beside the agents. It reads the daemon through `trellis api`. | [`herdr-mod/`](herdr-mod/README.md) |
 | Telemetry | Opt-in export of OpenTelemetry spans to an OTLP collector. Off unless an endpoint is set. | [Telemetry](docs/telemetry.md) |
 | Releases | Versioned binaries for ARM64 macOS and for x86-64 and ARM64 Linux. | [Release builds](docs/releases.md) and the release notes beside it |
@@ -351,21 +351,17 @@ Agents reach Trellis through `trellis mcp`, a stdio MCP server that the agent cl
 `trellis install` writes that configuration for the supported clients; the
 [quickstart](docs/quickstart.md#4-connect-a-coding-agent-with-mcp) shows it by hand.
 
-The default catalog, in `src/mcp/`, is:
+The catalog, in `src/mcp/`, is (#1744):
 
-- **Workspace and symbols:** `trellis_workspace_describe`, `trellis_find_symbols`,
-  `trellis_search_symbols`, `trellis_declaration`.
-- **Calls and references:** `trellis_outgoing_calls`, `trellis_incoming_calls`,
-  `trellis_call_graph`, `trellis_references`, `trellis_endpoints`.
-- **Architecture rules:** `trellis_rules_check`, `trellis_rules_explain`,
-  `trellis_rules_diff`, `trellis_rules_for`, and the `trellis_propose_rules` prompt.
-- **Viewer:** `trellis_show` asks the open viewers of a checkout to display a sequence, class
+- **`trellis_explore`** answers about one target: a symbol, file, directory, endpoint, layer, app,
+  rule or the whole workspace. Its sections are the declaration, callers, callees, references,
+  rules, endpoints, source, metrics and structure.
+- **`trellis_search`** finds declarations by name and by meaning. Explore takes its hits.
+- **`trellis_show`** asks the open viewers of a checkout to display a sequence, class
   or source line. It changes only what they display.
+- **The `trellis_propose_rules` prompt** and four skills.
 
 Use Trellis for navigation and evidence and the agent's own file reader to open paths and lines.
-`trellis_declaration` can also return a bounded snapshot excerpt with `includeBody:true`.
-Clients without file access can enable explicit cached range reads (`trellis_read_source`)
-with `trellis mcp --tools all`.
 
 Every tool reads one selected, validated snapshot and reports its basis, and each item
 reports its tier and freshness. Results carry semantic evidence where it is fresh. No tool

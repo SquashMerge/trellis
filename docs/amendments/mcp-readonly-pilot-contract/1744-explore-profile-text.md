@@ -20,6 +20,8 @@ No `preview` or `full` profile is introduced here.
 
 ## Skills and proposal prompt
 
+*Amended by [#1744: usage text for Explore, search and show](1744-usage-text.md): every connection gets the four skills, rewritten.*
+
 On a modern Explore connection, `skills/list` returns `skills:[]` with the
 existing complete/private/zero-TTL result metadata. All four known skill
 `SKILL.md` URIs fail `skills/get` with protocol `-32602`. All seven known
@@ -38,6 +40,8 @@ Explore's proposed instruction-block pointer names `trellis rules check`.
 Classic prompt composition and the neutral `prompts/list` text are unchanged.
 
 ## Events and hook rendering
+
+*Amended by [#1744: usage text for Explore, search and show](1744-usage-text.md): this is the only text, and the hook command has no `--tools`.*
 
 *Amended by [#1744: the `preview` rendering selection](1744-trellis-search.md#the-preview-set).*
 

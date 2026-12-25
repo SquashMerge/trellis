@@ -501,7 +501,7 @@ fn reports_use_each_clients_envelope() {
         "Trellis: this turn added 1 architecture deviation (rules at index revision 1012, turn start 1007).\n\
          - new: `src/domain/order.rs` (layer `domain`) -> `src/ui/view.rs` (layer `ui`), rule `$layers`, at `src/domain/order.rs:12` `crate::ui::view::render`\n\
          2 changes unconfirmed (evidence is catching up).\n\
-         Fix the reference, or ask for a reviewed exception in .trellis/rules.toml. trellis_rules_explain explains a row."
+         Fix the reference, or ask for a reviewed exception in .trellis/rules.toml. Trellis's MCP tools explain a row."
     );
     let outcome = checked(&added, false);
     assert_eq!(

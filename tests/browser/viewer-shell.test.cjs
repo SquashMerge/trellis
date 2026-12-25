@@ -1512,7 +1512,7 @@ test("#913: after an agent show and Back, the selected tab is the view on screen
   await page.locator("#architecture-panel").waitFor({state:"visible"});
   await only("architecture", "arrival");
   const id = await H.seedId(server, paths.token, "measured");
-  const outcome = await agentShow(paths, {view:"sequence", symbolId:id});
+  const outcome = await agentShow(paths, {target:id, view:"sequence"});
   assert.equal(outcome?.data?.outcome, "recorded", JSON.stringify(outcome));
   await page.locator("#agent-shown:not([hidden])").waitFor({timeout:30000});
   await page.locator("#sequence-panel").waitFor({state:"visible"});

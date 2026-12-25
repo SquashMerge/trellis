@@ -497,8 +497,8 @@ fn spec(name: &str) -> Option<&'static ToolSpec> {
         .chain([&EXPLORE_SPEC, &TARGET_SEARCH_SPEC])
         .find(|spec| spec.name == name)
 }
-/// The spec a connection of `tool_set` validates `name` against: `trellis_show` has a contract
-/// per set (#1869).
+/// The spec a connection of `tool_set` validates `name` against: the older `trellis_show`
+/// (#818) has its own (#1869).
 fn spec_in(name: &str, tool_set: super::catalog::ToolSet) -> Option<&'static ToolSpec> {
     if name == super::show::NAME && tool_set.shows_targets() {
         Some(&SHOW_TARGET_SPEC)
@@ -1003,7 +1003,7 @@ impl Reject<'_> {
 /// [`validate`], with the failing field's message (#769). The order is the contract:
 /// unknown field, missing field, the shared fields, the tool's own, then `workspace`.
 pub fn check(name: &str, args: Option<&Value>) -> Result<(), Rejection> {
-    check_in(name, args, super::catalog::ToolSet::All)
+    check_in(name, args, super::catalog::ToolSet::Classic)
 }
 /// [`check`] on a connection of `tool_set`, whose `trellis_show` contract applies (#1869).
 pub fn check_in(

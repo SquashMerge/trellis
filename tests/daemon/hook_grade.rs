@@ -217,7 +217,7 @@ fn the_hook_reports_exactly_the_deviation_a_turn_added() {
     );
     assert!(rows(text, "fixed").is_empty(), "{text}");
     assert!(
-        text.ends_with("trellis_rules_explain explains a row."),
+        text.ends_with("Trellis's MCP tools explain a row."),
         "{text}"
     );
 

@@ -94,6 +94,7 @@ async fn show_checks_targets_records_one_latest_request_and_answers_typed_outcom
     let phase = temp.path().join("phase.sock");
     let barrier = trellis::testing::PhaseBarrier::new("", &phase);
     let workspace = trellis::mcp::OpenedWorkspace::new(identity)
+        .with_tool_set(trellis::mcp::catalog::ToolSet::Classic)
         .with_transport_hooks_for_tests(trellis::mcp::TransportHooksForTests {
             scope: trellis::testing::FixtureScope {
                 phase: Some(barrier.clone()),
@@ -404,6 +405,7 @@ async fn show_records_only_at_a_successful_send_decision() {
         ..Default::default()
     };
     let workspace = trellis::mcp::OpenedWorkspace::new(identity)
+        .with_tool_set(trellis::mcp::catalog::ToolSet::Classic)
         .with_transport_hooks_for_tests(hooks)
         .with_call_workers_for_tests(Default::default());
     let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -530,11 +532,11 @@ async fn show_records_only_at_a_successful_send_decision() {
     served.await.unwrap().unwrap();
 }
 
-/// #1869: `preview`'s show takes an Explore target, with #818's outcomes and side effect. A
+/// #1869: `trellis_show` takes an Explore target, with #818's outcomes and side effect. A
 /// missed or ambiguous target carries candidates that a call can pass back, and records
 /// nothing; so does a file that is not indexed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn preview_shows_explore_targets_with_the_same_outcomes_and_side_effect() {
+async fn show_explore_targets_with_the_same_outcomes_and_side_effect() {
     use crate::explore_catalog::Checkout;
     use trellis::mcp::catalog::{OutputSchemas, ToolSet, advertised};
     let mut files = vec![
@@ -561,7 +563,7 @@ async fn preview_shows_explore_targets_with_the_same_outcomes_and_side_effect() 
     let phase = phases.path().join("phase.sock");
     let barrier = trellis::testing::PhaseBarrier::new("", &phase);
     let mut session = checkout.hooked(
-        ToolSet::Preview,
+        ToolSet::Default,
         trellis::mcp::TransportHooksForTests {
             scope: trellis::testing::FixtureScope {
                 phase: Some(barrier.clone()),
@@ -579,7 +581,7 @@ async fn preview_shows_explore_targets_with_the_same_outcomes_and_side_effect() 
     .router();
     let status_path = format!("/api/checkouts/{}/status", checkout.identity.root_key);
     let schema = |schemas| {
-        advertised(schemas, ToolSet::Preview)
+        advertised(schemas, ToolSet::Default)
             .into_iter()
             .find(|entry| entry["name"] == "trellis_show")
             .unwrap()["outputSchema"]
@@ -593,7 +595,7 @@ async fn preview_shows_explore_targets_with_the_same_outcomes_and_side_effect() 
             arguments[key] = value.clone();
         }
         let answer = session.ask("trellis_show", arguments);
-        // `preview` lacks every classic tool, so no message may name one (#1744 §5).
+        // A session lacks every classic tool, so no message may name one (#1744 §5).
         crate::explore_rules::names_only_explore(&answer);
         pairs.push(
             json!({"name":"trellis_show","structuredContent":answer.clone(),
@@ -784,23 +786,21 @@ async fn preview_shows_explore_targets_with_the_same_outcomes_and_side_effect() 
     assert_eq!(refused["error"]["code"], "invalid_request", "{refused}");
     let mut classic = classic;
     classic["schemaVersion"] = json!(1);
-    for set in [ToolSet::Default, ToolSet::All] {
-        let mut session = checkout.session(set);
-        let shown = session.ask("trellis_show", classic.clone());
-        assert_eq!(shown["data"]["outcome"], "recorded", "{set:?}: {shown}");
-        let refused = session.ask(
-            "trellis_show",
-            json!({"schemaVersion":1,"target":"a.js","line":2}),
-        );
-        assert_eq!(refused["error"]["code"], "invalid_request", "{set:?}");
-    }
+    let mut session = checkout.session(ToolSet::Classic);
+    let shown = session.ask("trellis_show", classic.clone());
+    assert_eq!(shown["data"]["outcome"], "recorded", "{shown}");
+    let refused = session.ask(
+        "trellis_show",
+        json!({"schemaVersion":1,"target":"a.js","line":2}),
+    );
+    assert_eq!(refused["error"]["code"], "invalid_request", "{refused}");
     crate::mcp_protocol::validate_structured_content(&pairs);
 }
 
 /// #1869: only a module path needs the architecture core, so an invalid rules file fails it as
 /// it fails Explore, and leaves every other target showable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn preview_shows_plain_targets_with_an_invalid_rules_file() {
+async fn show_plain_targets_with_an_invalid_rules_file() {
     use crate::explore_catalog::Checkout;
     use trellis::mcp::catalog::ToolSet;
     let checkout = Checkout::with_files(&[
@@ -813,7 +813,7 @@ async fn preview_shows_plain_targets_with_an_invalid_rules_file() {
         (".trellis/rules.toml", "version = 1\n[layers.\n"),
     ])
     .await;
-    let mut session = checkout.session(ToolSet::Preview);
+    let mut session = checkout.session(ToolSet::Default);
     let mut ask = |name: &str, arguments: Value| session.ask(name, arguments);
     let plain = ask(
         "trellis_show",
@@ -839,11 +839,11 @@ async fn preview_shows_plain_targets_with_an_invalid_rules_file() {
     matches_both_schemas(&failed);
 }
 
-/// Each answer of a `preview` tool satisfies its full and its advertised output schema.
+/// Each answer satisfies its full and its advertised output schema.
 fn matches_both_schemas(answers: &[(&str, Value)]) {
     use trellis::mcp::catalog::{OutputSchemas, ToolSet, advertised};
     let schema = |schemas, name: &str| {
-        advertised(schemas, ToolSet::Preview)
+        advertised(schemas, ToolSet::Default)
             .into_iter()
             .find(|entry| entry["name"] == name)
             .unwrap()["outputSchema"]
@@ -863,7 +863,7 @@ fn matches_both_schemas(answers: &[(&str, Value)]) {
 /// #1869: while the head's core is not built, a module path answers `building`, and a target
 /// that needs no core is shown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn preview_shows_plain_targets_while_the_core_is_building() {
+async fn show_plain_targets_while_the_core_is_building() {
     use crate::explore_catalog::Checkout;
     use trellis::mcp::catalog::ToolSet;
     let temp = tempfile::tempdir().unwrap();
@@ -890,7 +890,7 @@ async fn preview_shows_plain_targets_while_the_core_is_building() {
     }));
     let clock = runtime.clone();
     let mut session = checkout.hooked(
-        ToolSet::Preview,
+        ToolSet::Default,
         trellis::mcp::TransportHooksForTests {
             paused_clock_for_tests: Some(Arc::new(move || clock.mcp_call_clock_now_for_tests())),
             ..Default::default()
@@ -906,9 +906,9 @@ async fn preview_shows_plain_targets_while_the_core_is_building() {
     matches_both_schemas(&[("trellis_show", building), ("trellis_show", plain)]);
 }
 
-/// #1869: a `preview` call that selects a checkout with `workspace` keeps its connection's
+/// #1869: a call that selects a checkout with `workspace` keeps its connection's
 /// contract, and its request goes to the selected checkout only.
-async fn preview_shows_in(other: bool) {
+async fn show_in(other: bool) {
     use crate::explore_catalog::Checkout;
     use trellis::mcp::catalog::ToolSet;
     let checkout = Checkout::with_files(&[("a.js", "function Owner() {}\n")]).await;
@@ -955,7 +955,7 @@ async fn preview_shows_in(other: bool) {
     } else {
         ("a.js", launch, &selected)
     };
-    let answer = checkout.session(ToolSet::Preview).ask(
+    let answer = checkout.session(ToolSet::Default).ask(
         "trellis_show",
         json!({"schemaVersion":1,"target":target,"line":1,"workspace":shown.root}),
     );
@@ -969,11 +969,11 @@ async fn preview_shows_in(other: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn preview_shows_targets_with_the_launch_root_as_workspace() {
-    preview_shows_in(false).await;
+async fn show_targets_with_the_launch_root_as_workspace() {
+    show_in(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn preview_shows_targets_in_another_selected_workspace() {
-    preview_shows_in(true).await;
+async fn show_targets_in_another_selected_workspace() {
+    show_in(true).await;
 }

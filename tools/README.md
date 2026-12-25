@@ -104,11 +104,11 @@ changes. Only its usage message still says `scripts/heavy_run.sh`.
 
 ## MCP catalog fixture
 
-`tests/fixtures/mcp/catalog.json` is the reviewed golden of the opt-in catalog with its full
-input and output schemas (`entries()` in `src/mcp/catalog.rs`, advertised by
-`trellis mcp --tools all --full-output-schemas`). `tests/fixtures/mcp/catalog-envelope.json`
-is the golden of the default catalog,
-where each output schema is its small envelope (#1590) and each input schema leaves out its
+`tests/fixtures/mcp/default-catalog.json` is the reviewed golden of the catalog that
+`trellis mcp` lists (#1744). `tests/fixtures/mcp/catalog.json` is the golden of the 16 older tools
+with their full input and output schemas (`entries()` in `src/mcp/catalog.rs`), which only
+test-support builds serve until #1744's slice 9 removes them.
+`tests/fixtures/mcp/catalog-envelope.json` holds the same tools, where each output schema is its small envelope (#1590) and each input schema leaves out its
 bounds (#1682). `tests/fixtures/mcp/input-cases.json` holds the generated valid and
 bound-breaking calls, with the server's answers, that the #1682 tests check. Don't edit them by hand or patch code
 to print them. After a catalog change, or to settle a merge conflict in a fixture, take either
@@ -119,7 +119,7 @@ tools/bless-mcp-fixtures
 ```
 
 It runs only `exact_full_catalog_and_bounds`, with `TRELLIS_BLESS_MCP_CATALOG=1`. The test
-rewrites both fixtures (pretty-printed, keys sorted, trailing newline) and still checks the tool
+rewrites the fixtures (pretty-printed, keys sorted, trailing newline) and still checks the tool
 names and frame bounds. Review the diff and commit it.
 `tests/fixtures/mcp/protocol.json` is hand-maintained: it holds request inputs and expected
 responses with placeholders, so it isn't blessed; edit it directly (for example its

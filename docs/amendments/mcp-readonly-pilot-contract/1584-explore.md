@@ -22,6 +22,8 @@ annotations are unchanged. The relay carries the set to the daemon in its attach
 as it does for `all`, and the set is fixed for the life of the connection. Tool selection
 stays independent of `--full-output-schemas`.
 
+*Amended by [#1744: one tool set, Explore, search and show](1744-tool-profiles.md): every connection lists `trellis_explore`, and there is no `--tools`.*
+
 The closed input is `{schemaVersion:1,target:string,workspace?:string,kind?:Kind,
 aspects?:Aspect[],paths?:string[],limit?:UInt,offset?:UInt,expectedBasis?:Basis}`.
 Kind order is `symbol,file,directory,endpoint,layer,app`; Aspect order is

@@ -202,7 +202,7 @@ test("an agent show that a stall stopped is shown once the daemon answers again"
   const mcp = mcpSession(paths);
   try {
     await mcp.open();
-    const answer = await mcp.show({view:"sequence", symbolId:helper});
+    const answer = await mcp.show({target:helper, view:"sequence"});
     assert.equal(answer?.data?.outcome, "recorded", JSON.stringify(answer));
     await page.waitForFunction(() => /Request (failed|timed out)|Failed to fetch/.test(document.querySelector("#error")?.textContent || ""), null, {timeout:RECOVERED_MS});
     assert.ok(stall.failed.includes("sequence"), stall.failed.join());

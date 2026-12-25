@@ -92,7 +92,7 @@ fn assert_no_file(answer: &Value, note: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reference_completeness_scopes_outbound_answers() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut all = checkout.session(ToolSet::All);
+    let mut all = checkout.session(ToolSet::Classic);
 
     // #1856: filters that select no file prove nothing: a glob or directory that isn't there,
     // a file given as `prefix`, and `paths` outside `prefix`. The note names the filters given.
@@ -177,7 +177,7 @@ async fn reference_completeness_scopes_outbound_answers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reference_completeness_scopes_inbound_answers() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut explore = checkout.session(ToolSet::Explore);
+    let mut explore = checkout.session(ToolSet::Default);
     let answer = explore.explore(
         json!({"schemaVersion":1,"target":"src/provider.rs","aspects":["references"],"detail":"full"}),
     );
@@ -241,7 +241,7 @@ async fn reference_completeness_scopes_inbound_answers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reference_completeness_covers_observed_users() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut explore = checkout.session(ToolSet::Explore);
+    let mut explore = checkout.session(ToolSet::Default);
     let answer = explore.explore(
         json!({"schemaVersion":1,"target":"core","kind":"layer","aspects":["rules"],
             "detail":"full"}),
@@ -271,7 +271,7 @@ async fn reference_completeness_covers_observed_users() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reference_completeness_is_whole_on_every_mode_and_page() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut all = checkout.session(ToolSet::All);
+    let mut all = checkout.session(ToolSet::Classic);
     let file = references(&mut all, json!({}));
     let whole = file["data"]["completeness"].clone();
     assert_eq!(whole["status"], "partial", "{file}");
@@ -309,7 +309,7 @@ async fn reference_completeness_counts_an_unread_source_as_a_gap() {
     let (identity, topology) =
         crate::mcp_protocol::published_inactive_checkout_bytes(temp.path(), &files);
     let checkout = Checkout::published(temp, identity, topology).await;
-    let mut all = checkout.session(ToolSet::All);
+    let mut all = checkout.session(ToolSet::Classic);
     let unread = references(&mut all, json!({"paths":["src/unread.rs"]}));
     let completeness = &unread["data"]["completeness"];
     assert_eq!(
@@ -359,7 +359,7 @@ async fn reference_completeness_keeps_unresolved_sites_inside_the_destinations()
             (".trellis/rules.toml", rules),
         ])
         .await;
-        let mut explore = checkout.session(ToolSet::Explore);
+        let mut explore = checkout.session(ToolSet::Default);
         let answer = explore.explore(json!({"schemaVersion":1,"target":"core","kind":"layer",
             "aspects":["rules"],"paths":["src/consumer.rs"],"detail":"full"}));
         success(&answer);
@@ -388,7 +388,7 @@ async fn reference_completeness_keeps_unresolved_sites_inside_the_destinations()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reference_completeness_first_rows_keep_partial_and_complete() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut all = checkout.session(ToolSet::All);
+    let mut all = checkout.session(ToolSet::Classic);
     // The first row of the first non-empty paged array, as a rows-only projection keeps it.
     let kept = |answer: &Value| {
         [
@@ -459,7 +459,7 @@ async fn reference_completeness_first_rows_keep_partial_and_complete() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reference_completeness_without_a_file_covers_apps_and_an_empty_index() {
     let checkout = Checkout::new().await;
-    let mut all = checkout.session(ToolSet::All);
+    let mut all = checkout.session(ToolSet::Classic);
     let web = references(&mut all, json!({"app":"web","paths":["web/**"]}));
     assert!(!codes(&web).contains(&"noFileSelected"), "{web}");
     let none = references(&mut all, json!({"app":"web","paths":["src/**"]}));
@@ -474,7 +474,7 @@ async fn reference_completeness_without_a_file_covers_apps_and_an_empty_index() 
     );
 
     let empty = Checkout::with_files(&[("README.md", "nothing to index\n")]).await;
-    let mut all = empty.session(ToolSet::All);
+    let mut all = empty.session(ToolSet::Classic);
     assert_no_file(&references(&mut all, json!({})), "The index has no files.");
 }
 
@@ -483,7 +483,7 @@ async fn reference_completeness_without_a_file_covers_apps_and_an_empty_index() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_sections_without_a_selected_file_are_not_complete() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut explore = checkout.session(ToolSet::Explore);
+    let mut explore = checkout.session(ToolSet::Default);
     // A compact header (#1852) has no note: its `limits` say it.
     let none = |completeness: &Value| match completeness["note"].as_str() {
         Some(note) => note.starts_with("No indexed file"),
@@ -607,7 +607,7 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
         ("src/other.rs", "pub fn other() {}\n"),
     ])
     .await;
-    let mut explore = checkout.session(ToolSet::Explore);
+    let mut explore = checkout.session(ToolSet::Default);
     for (paths, searched) in [("src/other.rs", false), ("src/gap.rs", true)] {
         let answer = explore.explore(json!({"schemaVersion":1,"target":"src/gap.rs::opaque",
             "aspects":["callers","callees"],"paths":[paths]}));
@@ -640,7 +640,7 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
 
     // Files of another language can't hold a caller, so they are no file to search either.
     let checkout = Checkout::new().await;
-    let mut explore = checkout.session(ToolSet::Explore);
+    let mut explore = checkout.session(ToolSet::Default);
     let answer = explore.explore(json!({"schemaVersion":1,"target":"src/lib.rs::target",
         "aspects":["callers"],"paths":["web/**"]}));
     success(&answer);
@@ -656,7 +656,7 @@ async fn explore_sections_that_paths_leave_empty_say_so() {
     let mut files = crate::explore_catalog::files();
     files.push(("web/empty.js", ""));
     let checkout = Checkout::with_files(&files).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     for detail in ["compact", "full"] {
         for (target, kind, aspect) in [
             ("src/main.rs::health", "symbol", "source"),
@@ -753,10 +753,10 @@ async fn explore_relations_over_an_empty_index_are_not_complete() {
     ])
     .await;
     let classic = references(
-        &mut empty.session(ToolSet::All),
+        &mut empty.session(ToolSet::Classic),
         json!({"groupBy":"package"}),
     );
-    let mut session = empty.session(ToolSet::Explore);
+    let mut session = empty.session(ToolSet::Default);
     for (target, kind, aspect, views) in [
         (".", "workspace", "structure", &["out"][..]),
         ("core", "layer", "structure", &["out"][..]),

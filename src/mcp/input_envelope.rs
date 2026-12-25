@@ -267,7 +267,7 @@ pub(crate) mod tests {
     fn every_catalog_input_is_supported() {
         for entry in crate::mcp::catalog::advertised(
             crate::mcp::catalog::OutputSchemas::Full,
-            crate::mcp::catalog::ToolSet::All,
+            crate::mcp::catalog::ToolSet::Classic,
         )
         .into_iter()
         .chain([

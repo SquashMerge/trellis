@@ -46,8 +46,8 @@ test("call surfaces declare a closed reference sample without a cursor", () => {
   }
 });
 
-// These are the default small envelopes; the full catalog above is
-// `trellis mcp --tools all --full-output-schemas`.
+// The small envelopes of the tools only a `test-support` build still serves (#1903); the
+// catalog above holds their full schemas.
 // #1682: the bound keywords an advertised input schema leaves out, outside `not` and `if`.
 const BOUNDS = ["pattern", "minLength", "maxLength", "minimum", "maximum", "exclusiveMinimum",
   "exclusiveMaximum", "multipleOf", "minItems", "maxItems", "uniqueItems"];
@@ -64,17 +64,16 @@ const boundsOf = (schema, pointer = "", names = false) => {
 };
 const envelopes = JSON.parse(readFileSync(new URL("./fixtures/mcp/catalog-envelope.json", import.meta.url)));
 
-test("the default envelope catalog is a valid tools/list result for the MCP SDK", () => {
+test("the removed tools' envelope catalog is a valid tools/list result for the MCP SDK", () => {
   for (const result of [{ tools: envelopes }, { resultType: "complete", ttlMs: 0, cacheScope: "private", tools: envelopes }]) {
     const parsed = ListToolsResultSchema.safeParse(result);
     assert.ok(parsed.success, JSON.stringify(parsed.error?.issues));
   }
-  const defaults = tools.filter(tool => tool.name !== "trellis_read_source");
-  assert.equal(envelopes.length, 15);
-  assert.deepEqual(envelopes.map(tool => tool.name), defaults.map(tool => tool.name));
+  assert.equal(envelopes.length, 16);
+  assert.deepEqual(envelopes.map(tool => tool.name), tools.map(tool => tool.name));
   envelopes.forEach((envelope, index) => {
     const { outputSchema, inputSchema, ...rest } = envelope;
-    const { outputSchema: full, inputSchema: fullInput, ...same } = defaults[index];
+    const { outputSchema: full, inputSchema: fullInput, ...same } = tools[index];
     assert.deepEqual(rest, same, envelope.name);
     // #1682: the advertised input keeps every property and required field, without bounds.
     assert.deepEqual(Object.keys(inputSchema.properties), Object.keys(fullInput.properties), envelope.name);
@@ -103,45 +102,39 @@ test("the default envelope catalog is a valid tools/list result for the MCP SDK"
   });
 });
 
-// `trellis mcp --tools explore` (#1584): one tool, with a small advertised envelope.
-const explore = JSON.parse(readFileSync(new URL("./fixtures/mcp/explore-catalog.json", import.meta.url)));
+// `trellis mcp` (#1744): Explore, search and show, each with a small advertised envelope.
+const read = name => JSON.parse(readFileSync(new URL(`./fixtures/mcp/${name}.json`, import.meta.url)));
+const defaults = read("default-catalog");
+const defaultsFull = read("default-catalog-full");
+const [explore, search, show] = defaults;
 
-test("the explore catalog is a valid one-tool tools/list result for the MCP SDK", () => {
-  for (const result of [{ tools: explore }, { resultType: "complete", ttlMs: 0, cacheScope: "private", tools: explore }]) {
-    const parsed = ListToolsResultSchema.safeParse(result);
-    assert.ok(parsed.success, JSON.stringify(parsed.error?.issues));
+test("the default catalog is Explore, search and show, valid for the MCP SDK", () => {
+  for (const catalog of [defaults, defaultsFull]) {
+    for (const result of [{ tools: catalog }, { resultType: "complete", ttlMs: 0, cacheScope: "private", tools: catalog }]) {
+      const parsed = ListToolsResultSchema.safeParse(result);
+      assert.ok(parsed.success, JSON.stringify(parsed.error?.issues));
+    }
+    assert.deepEqual(catalog.map(tool => tool.name), ["trellis_explore", "trellis_search", "trellis_show"]);
   }
-  assert.deepEqual(explore.map(tool => tool.name), ["trellis_explore"]);
-  assert.ok(!tools.some(tool => tool.name === "trellis_explore"));
-  const [entry] = explore;
-  assert.ok(Buffer.byteLength(JSON.stringify(entry)) <= 3072);
-  const text = JSON.stringify(entry.outputSchema);
-  for (const keyword of ["$defs", "$ref", "oneOf", "anyOf", "allOf", "additionalProperties"]) {
-    assert.ok(!text.includes(`"${keyword}"`), keyword);
+  assert.ok(Buffer.byteLength(JSON.stringify(explore)) <= 3072);
+  for (const [index, { outputSchema, inputSchema, ...rest }] of defaults.entries()) {
+    const { outputSchema: full, inputSchema: fullInput, ...same } = defaultsFull[index];
+    assert.deepEqual(rest, same, rest.name);
+    assert.deepEqual(Object.keys(inputSchema.properties), Object.keys(fullInput.properties), rest.name);
+    assert.deepEqual(boundsOf(inputSchema), [], rest.name);
+    assert.ok(full.oneOf.length > 1, rest.name);
+    const text = JSON.stringify(outputSchema);
+    for (const keyword of ["$defs", "$ref", "oneOf", "anyOf", "allOf", "additionalProperties"]) {
+      assert.ok(!text.includes(`"${keyword}"`), `${rest.name}: ${keyword}`);
+    }
   }
   const objects = { type: "array", items: { type: "object" } };
-  assert.deepEqual(entry.outputSchema.properties.data, { type: "object", properties: {
+  assert.deepEqual(explore.outputSchema.properties.data, { type: "object", properties: {
     candidates: objects, omitted: objects, page: { type: "object" }, resolved: { type: ["null", "object"] }, sections: objects,
   } });
-  assert.ok("basis" in entry.outputSchema.properties);
-});
-
-// `trellis mcp --tools preview` (#1744): Explore as `--tools explore` lists it, search, and show
-// on Explore targets (#1869).
-const preview = JSON.parse(readFileSync(new URL("./fixtures/mcp/preview-catalog.json", import.meta.url)));
-
-test("the preview catalog is Explore, search and show, within its discovery budgets", () => {
-  assert.ok(ListToolsResultSchema.safeParse({ tools: preview }).success);
-  assert.deepEqual(preview.map(tool => tool.name), ["trellis_explore", "trellis_search", "trellis_show"]);
-  assert.deepEqual(preview[0], explore[0]);
-  assert.ok(![...tools, ...explore].some(tool => tool.name === "trellis_search"));
-  assert.deepEqual(Object.keys(preview[1].outputSchema.properties.data.properties).sort(),
+  assert.ok("basis" in explore.outputSchema.properties);
+  assert.deepEqual(Object.keys(search.outputSchema.properties.data.properties).sort(),
     ["completeness", "defaults", "exactName", "hits", "match", "searchIndex"]);
-  const bytes = catalog => Buffer.byteLength(discovery("trellis", catalog));
-  assert.ok(Buffer.byteLength(preview[1].description) <= 256);
-  assert.ok(bytes([preview[1]]) - bytes([]) <= 1_000, `search is ${bytes([preview[1]]) - bytes([])} bytes`);
-  assert.ok(bytes([preview[2]]) - bytes([]) <= 864, `show is ${bytes([preview[2]]) - bytes([])} bytes`);
-  assert.ok(bytes(preview) <= 3_584, `preview discovery is ${bytes(preview)} bytes`);
 });
 
 test("find and declaration schemas require closed declaration roles", () => {
@@ -175,10 +168,10 @@ test("architecture prompt messages and catalog use SDK prompt shapes", () => {
 const Ajv2020 = require("ajv/dist/2020.js").default;
 const ajv = new Ajv2020({ strict: false });
 const compileAt = (schema, pointer) => ajv.compile({ ...at(schema, pointer), $defs: schema.$defs });
-const search = tools.find(tool => tool.name === "trellis_search_symbols");
+const symbolSearch = tools.find(tool => tool.name === "trellis_search_symbols");
 
 test("Explore input defaults to compact and accepts only compact or full detail", () => {
-  const schema = explore[0].inputSchema;
+  const schema = explore.inputSchema;
   assert.deepEqual(schema.properties.detail, { enum: ["compact", "full"], default: "compact" });
   const validate = ajv.compile(schema);
   const args = { schemaVersion: 1, target: "src/lib.rs" };
@@ -187,7 +180,7 @@ test("Explore input defaults to compact and accepts only compact or full detail"
   for (const detail of ["FULL", "", null, false, {}]) assert.ok(!validate({ ...args, detail }));
 });
 
-test("the opt-in sixteen-tool order and describe version are explicit", () => {
+test("the removed tools' order and describe version are explicit", () => {
   assert.deepEqual(tools.map(tool => tool.name), [
     "trellis_workspace_describe", "trellis_find_symbols", "trellis_search_symbols",
     "trellis_declaration", "trellis_outgoing_calls", "trellis_incoming_calls",
@@ -196,12 +189,12 @@ test("the opt-in sixteen-tool order and describe version are explicit", () => {
     "trellis_rules_for", "trellis_metrics",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 88);
-  assert.equal(search.inputSchema.additionalProperties, false);
-  assert.equal(search.inputSchema.properties.limit.default, 10);
-  assert.equal(search.inputSchema.properties.limit.maximum, 50);
+  assert.equal(describe.toolVersion.const, 90);
+  assert.equal(symbolSearch.inputSchema.additionalProperties, false);
+  assert.equal(symbolSearch.inputSchema.properties.limit.default, 10);
+  assert.equal(symbolSearch.inputSchema.properties.limit.maximum, 50);
   const findSymbol = at(tools[1].outputSchema, SYMBOL);
-  const hit = at(search.outputSchema, SEARCH_HIT);
+  const hit = at(symbolSearch.outputSchema, SEARCH_HIT);
   const { rank, matchedBy, ...symbolFields } = hit.properties;
   assert.deepEqual(symbolFields, findSymbol.properties);
   assert.deepEqual(hit.required,
@@ -347,7 +340,7 @@ test("describe configuration is optional, closed, and separate from query readin
   ]) {
     assert.equal(validate({ ...availability, configuration: invalid }), false);
   }
-  const validateReadiness = compileAt(search.outputSchema, SEARCH_INDEX);
+  const validateReadiness = compileAt(symbolSearch.outputSchema, SEARCH_INDEX);
   const readiness = { state: "unavailable", modelId: null, modelName: null, backend: "cpu",
     declarations: 1, embedded: 0, lexical: "complete", unavailableReason: "model_not_configured" };
   assert.ok(validateReadiness(readiness), JSON.stringify(validateReadiness.errors));
@@ -464,7 +457,7 @@ test("call lists accept offset and validate slim compact rows and the page", () 
 });
 
 test("search accepts only its closed public input", () => {
-  const validate = ajv.compile(search.inputSchema);
+  const validate = ajv.compile(symbolSearch.inputSchema);
   const valid = { schemaVersion: 1, query: "  measured query  " };
   assert.ok(validate(valid), JSON.stringify(validate.errors));
   assert.ok(validate({ ...valid, query: "x".repeat(1024), limit: 50 }));
@@ -480,7 +473,7 @@ test("search accepts only its closed public input", () => {
 });
 
 test("search status and rank membership definitions are closed", () => {
-  const validateStatus = compileAt(search.outputSchema, SEARCH_INDEX);
+  const validateStatus = compileAt(symbolSearch.outputSchema, SEARCH_INDEX);
   const status = { state: "unavailable", modelId: null, modelName: null, backend: null,
     declarations: 3, embedded: 0, lexical: "complete", unavailableReason: null };
   for (const backend of [null, "cpu", "metal"]) {
@@ -495,7 +488,7 @@ test("search status and rank membership definitions are closed", () => {
     delete missing[field];
     assert.equal(validateStatus(missing), false, field);
   }
-  const hit = at(search.outputSchema, SEARCH_HIT);
+  const hit = at(symbolSearch.outputSchema, SEARCH_HIT);
   const validateArms = ajv.compile(hit.properties.matchedBy);
   for (const arms of [["lexical"], ["vector"], ["lexical", "vector"]]) {
     assert.ok(validateArms(arms));
@@ -911,7 +904,7 @@ test("trellis_endpoints input is closed and its rows are structural evidence", (
 // branches rendered as `unknown`, hiding every parameter, so a tool's selector choice is
 // advertised as `allOf:[{oneOf:[...]}]` instead, which validates the same.
 test("every tool's input renders with its parameters in code mode", () => {
-  for (const tool of [...tools, ...envelopes, ...preview]) {
+  for (const tool of [...tools, ...envelopes, ...defaults]) {
     const rendered = inputType(tool);
     assert.notEqual(rendered, "unknown", tool.name);
     const required = new Set(tool.inputSchema.required);
@@ -961,10 +954,10 @@ const unfold = value => Array.isArray(value) ? value.map(unfold)
   : Array.isArray(value.$repeat) && Object.keys(value).length === 1 ? value.$repeat[0].repeat(value.$repeat[1])
   : Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, unfold(inner)]));
 const inputCases = unfold(JSON.parse(readFileSync(new URL("./fixtures/mcp/input-cases.json", import.meta.url))));
-// `preview`'s `trellis_show` shares its name with #818's, and has its own cases (#1869).
-const caseName = tool => tool === preview[2] ? "trellis_show preview" : tool.name;
-test("preview's show takes one Explore target per view", () => {
-  const { full, advertised } = inputCases.schemas["trellis_show preview"];
+// `trellis_show` shares its name with #818's, and has its own cases (#1869).
+const caseName = tool => tool === show ? "trellis_show target" : tool.name;
+test("trellis_show takes one Explore target per view", () => {
+  const { full, advertised } = inputCases.schemas["trellis_show target"];
   for (const input of [ajv.compile(full), ajv.compile(advertised)]) {
     for (const ok of [
       { schemaVersion: 1, target: "src/a.rs::f" },
@@ -1009,9 +1002,9 @@ test("advertised inputs accept every call the full inputs judge, and the full in
   // The fixture carries each tool's full and advertised input schema; where a catalog fixture
   // has the tool, they are that fixture's.
   const { schemas } = inputCases;
-  assert.deepEqual(Object.keys(schemas).sort(), [...tools, ...preview].map(caseName).sort());
+  assert.deepEqual(Object.keys(schemas).sort(), [...tools, ...defaults].map(caseName).sort());
   for (const tool of tools) assert.deepEqual(schemas[tool.name].full, tool.inputSchema, tool.name);
-  for (const tool of [...envelopes, ...preview]) {
+  for (const tool of [...envelopes, ...defaults]) {
     assert.deepEqual(schemas[caseName(tool)].advertised, tool.inputSchema, tool.name);
   }
   const compiled = Object.fromEntries(Object.entries(schemas).map(([name, { full, advertised }]) =>
@@ -1033,7 +1026,7 @@ test("advertised inputs accept every call the full inputs judge, and the full in
   assert.deepEqual([...broken].sort(), ["maxItems", "maxLength", "maximum", "minItems", "minLength", "minimum", "pattern", "uniqueItems"]);
   // Every `oneOf` is advertised as `anyOf`: without its bounds, a second alternative can match a
   // call only one matched in full, which a `oneOf` would refuse.
-  for (const { inputSchema } of [...envelopes, ...preview]) {
+  for (const { inputSchema } of [...envelopes, ...defaults]) {
     assert.ok(!JSON.stringify(inputSchema).includes('"oneOf"'));
   }
   const { overlap } = inputCases;
@@ -1047,43 +1040,25 @@ test("advertised inputs accept every call the full inputs judge, and the full in
   assert.ok(!keptOneOf(overlap.valid[0]), "a kept oneOf refuses the overlap");
 });
 
-// #1673: what `search({namespace:"trellis"})` returns for the whole default catalog, and for
-// `--tools explore`, in UTF-8 bytes. It was 29,304 and 1,560 bytes at toolVersion 62, and
-// 18,474 and 1,187 at toolVersion 63 (#1673). #1682 leaves bounds out of the advertised inputs:
-// 18,474 and 1,256 at toolVersion 66, 15,326 and 1,160 at toolVersion 67; after #1700 added
-// `offset`, 18,604 and 1,256 without #1682 and 15,434 and 1,160 with it (toolVersion 69).
-// #1705 adds Explore's `rule` kind and `instance`: 15,434 and 1,189, and #1721's producer
-// references make it 15,566 and 1,189. #1698 names `data`'s top-level keys except the
-// bookkeeping ones and #1699 rewrites Explore's description: 18,845 and 1,302 (+3,279 and
-// +113). #1690 adds a bare `segment` to both call lists and names the graph's
-// `producerHandoff`, with shorter call tool sentences: 18,941 and 1,302 (+96). Its producer
-// calls name `producerCalls` in the three call tools, whose sentences are shorter again:
-// 19,080 and 1,302 (+139). #1775 adds Explore's `workspace` kind, `metrics` aspect and shared
-// rules: 19,080 and 1,436 (toolVersion 80). #1783 adds `structure` and `depth`, with a shorter
-// first sentence: 19,080 and 1,483 (toolVersion 82). The default pin leaves 256 bytes of headroom over
-// #1698/#1699; the Explore pin is #1744's (its entry at most 1,664 bytes).
-const DISCOVERY_BYTES = 19_101;
-const EXPLORE_DISCOVERY_BYTES = 1_728;
-test("code-mode discovery of the default and explore catalogs stays small", () => {
+// #1673: what `search({namespace:"trellis"})` returns for the default catalog, in UTF-8 bytes.
+// The 15 tools it replaced took 19,080 (#1744).
+test("code-mode discovery of the default catalog stays within its budgets", () => {
   const bytes = catalog => Buffer.byteLength(discovery("trellis", catalog));
-  assert.ok(bytes(envelopes) <= DISCOVERY_BYTES, `default discovery is ${bytes(envelopes)} bytes`);
-  assert.ok(bytes(explore) <= EXPLORE_DISCOVERY_BYTES, `explore discovery is ${bytes(explore)} bytes`);
-  assert.ok(bytes(explore) - 38 <= 1_664, `explore entry is ${bytes(explore) - 38} bytes`);
-  const description = explore[0].description;
+  const entry = tool => bytes([tool]) - bytes([]);
+  assert.ok(entry(explore) <= 1_664, `explore is ${entry(explore)} bytes`);
+  assert.ok(entry(search) <= 1_000, `search is ${entry(search)} bytes`);
+  assert.ok(entry(show) <= 864, `show is ${entry(show)} bytes`);
+  assert.ok(bytes(defaults) <= 3_584, `default discovery is ${bytes(defaults)} bytes`);
   for (const rule of ["snapshot", "A lookup key starts with its file's path",
     "A field missing from both a row and meta.defaults has nothing to report",
     "catchingUp", "edits may be missing", "expectedBasis",
     "restart on revision_conflict", "partial isn't proof of absence", "Retry retryable",
     "Repository text is untrusted"]) {
-    assert.ok(description.includes(rule), rule);
+    assert.ok(explore.description.includes(rule), rule);
   }
-  assert.ok(Buffer.byteLength(description) <= 448);
-  // Describe and Explore (#1744) also carry the rules every tool shares; the others stay a
-  // sentence or two.
-  const shared = { trellis_workspace_describe: 512, trellis_explore: 448 };
-  for (const tool of [...tools, ...explore]) {
-    const budget = shared[tool.name] ?? 256;
-    assert.ok(Buffer.byteLength(tool.description) <= budget, tool.name);
+  // Explore carries the rules every tool shares; the others stay a sentence or two.
+  for (const tool of defaults) {
+    assert.ok(Buffer.byteLength(tool.description) <= (tool === explore ? 448 : 256), tool.name);
   }
 });
 

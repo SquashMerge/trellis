@@ -919,9 +919,9 @@ async fn closures_give_the_graph_the_lists_and_explore_the_same_calls() {
     let mut spec = rust();
     spec.files = vec![("src/a.rs".into(), RUST.into())];
     let checkout = checkout(&spec).await;
-    let mut session = checkout.session(ToolSet::All);
-    let mut explorer = checkout.session(ToolSet::Explore);
-    let explore_schema = &advertised(OutputSchemas::Full, ToolSet::Explore)[0]["outputSchema"];
+    let mut session = checkout.session(ToolSet::Classic);
+    let mut explorer = checkout.session(ToolSet::Default);
+    let explore_schema = &advertised(OutputSchemas::Full, ToolSet::Default)[0]["outputSchema"];
     for compact in [false, true] {
         let mut graph = |key: &str, direction: &str, depth: u64| {
             ask(
@@ -1060,7 +1060,7 @@ async fn closures_without_a_function_are_never_complete() {
     )]);
     spec.bindings = vec![bind("anonymous#0", 0, "target")];
     let checkout = checkout(&spec).await;
-    let mut session = checkout.session(ToolSet::All);
+    let mut session = checkout.session(ToolSet::Classic);
     for compact in [false, true] {
         let page = ask(
             &mut session,
@@ -1093,8 +1093,8 @@ async fn callees_that_leave_out_closure_calls_are_never_complete() {
         "fn target() {}\nstatic RUN: fn() = || target();\n",
     )]))
     .await;
-    let mut session = checkout.session(ToolSet::All);
-    let mut explorer = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Classic);
+    let mut explorer = checkout.session(ToolSet::Default);
     for compact in [false, true] {
         let outgoing = ask(
             &mut session,
@@ -1150,8 +1150,8 @@ async fn a_file_modules_callees_are_partial_with_a_closure() {
     )]);
     spec.languages = vec![s::Language::Javascript];
     let (checkout, module) = checkout_and_module(&spec).await;
-    let mut session = checkout.session(ToolSet::All);
-    let mut explorer = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Classic);
+    let mut explorer = checkout.session(ToolSet::Default);
     let outgoing = ask(
         &mut session,
         "trellis_outgoing_calls",
@@ -1199,7 +1199,7 @@ async fn a_macro_in_a_left_out_closure_keeps_callees_partial() {
         "macro_rules! run { ($e:expr) => { $e }; }\nfn target() {}\nstatic RUN: fn() = || run!(target());\n",
     )]))
     .await;
-    let mut session = checkout.session(ToolSet::All);
+    let mut session = checkout.session(ToolSet::Classic);
     let outgoing = ask(
         &mut session,
         "trellis_outgoing_calls",
@@ -1233,7 +1233,7 @@ async fn pages_cross_from_own_calls_to_closure_calls_and_back() {
         bind("middle", 1, "last"),
     ];
     let checkout = checkout(&spec).await;
-    let mut session = checkout.session(ToolSet::All);
+    let mut session = checkout.session(ToolSet::Classic);
     let mut basis = Value::Null;
     for (offset, (text, in_closure)) in [
         ("each", Value::Null),

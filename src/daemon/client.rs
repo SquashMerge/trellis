@@ -627,7 +627,8 @@ fn attach_mcp(
     attachments: &[protocol::McpAttachment],
     deadline: Instant,
 ) -> io::Result<UnixStream> {
-    let request = Request {
+    #[cfg_attr(not(feature = "test-support"), expect(unused_mut))]
+    let mut request = Request {
         id: 1,
         operation: "mcp".into(),
         payload: serde_json::json!({
@@ -640,11 +641,17 @@ fn attach_mcp(
             "attachments": attachments,
             // `trellis mcp --full-output-schemas` (#1590).
             "fullOutputSchemas": schemas == crate::mcp::catalog::OutputSchemas::Full,
-            "toolSet": tool_set,
             // `trellis mcp --text-results`: compact Explore pages fit its text (#1852).
             "textResults": text_results,
         }),
     };
+    // Only a test-support build can ask for the older tools (#1744).
+    #[cfg(feature = "test-support")]
+    if tool_set == crate::mcp::catalog::ToolSet::Classic {
+        request.payload["classicTools"] = serde_json::Value::Bool(true);
+    }
+    #[cfg(not(feature = "test-support"))]
+    let _ = tool_set;
     // One absolute deadline for the request and its reply (#1293).
     protocol::write_frame_until(&mut stream, &request, deadline)?;
     let reply: Reply = protocol::read_frame_until(&mut stream, deadline)?;
@@ -780,7 +787,7 @@ fn protocol_event(
 ) -> (crate::mcp::session::Event, crate::mcp::session::Mode) {
     use crate::mcp::{session, wire};
     use serde_json::json;
-    let mut session = session::Session::new().with_tool_set(tool_set);
+    let mut session = session::Session::new();
     let allows = |name: &str| tool_set.allows(name);
     let bootstrap = match mode {
         session::Mode::Unselected => None,
@@ -2590,7 +2597,8 @@ mod reply_gate_tests {
         fn relay_on<'a>(&'a self, frames: &'a FrameReceiver) -> Relay<'a, Vec<u8>> {
             Relay {
                 workspace: &self.workspace,
-                tool_set: Default::default(),
+                // These tests call the removed tools (#1903).
+                tool_set: crate::mcp::catalog::ToolSet::Classic,
                 receiver: frames,
                 stdin: self.fence.clone(),
                 held: None,
@@ -2771,7 +2779,7 @@ mod reply_gate_tests {
                 let request: Request = protocol::read_frame(&mut daemon).unwrap();
                 assert_eq!(request.payload["mcpIdentity"], protocol::mcp_identity());
                 assert_eq!(request.payload["fullOutputSchemas"], false);
-                assert_eq!(request.payload["toolSet"], "default");
+                assert!(request.payload.get("classicTools").is_none());
                 assert_eq!(request.payload["textResults"], true);
                 let mut payload = json!({"result":true});
                 if let Some(identity) = identity {
@@ -3807,9 +3815,8 @@ mod relay_failure_tests {
             "workspace":root}),
         );
         for (set, valid, invalid) in [
-            (ToolSet::Preview, &target, &classic),
-            (ToolSet::Default, &classic, &target),
-            (ToolSet::All, &classic, &target),
+            (ToolSet::Default, &target, &classic),
+            (ToolSet::Classic, &classic, &target),
         ] {
             assert!(explicit_selection(valid, set).is_some(), "{set:?}");
             assert!(explicit_selection(invalid, set).is_none(), "{set:?}");
@@ -3829,40 +3836,6 @@ mod relay_failure_tests {
                 admission::Failure::Deadline.code(),
                 "{reply}"
             );
-        }
-    }
-    /// #1861: while disconnected, the relay admits a skill request exactly when the daemon
-    /// would, so a tool set without skills gets the daemon's `-32602`.
-    #[test]
-    fn a_disconnected_relay_refuses_skills_its_tool_set_lacks() {
-        use crate::mcp::{catalog::ToolSet, session, wire};
-        for (tool_set, skills) in [
-            (ToolSet::Default, true),
-            (ToolSet::All, true),
-            (ToolSet::Explore, false),
-            (ToolSet::Preview, false),
-        ] {
-            for method in ["skills/get", "resources/read"] {
-                for mode in [session::Mode::Unselected, session::Mode::Modern] {
-                    let request = wire::Request {
-                        id: Some(json!("skill")),
-                        key: Some(wire::IdKey::String("skill".into())),
-                        method: method.into(),
-                        params: Some(json!({"uri":"skill://explore-checkout/SKILL.md",
-                            "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
-                                "io.modelcontextprotocol/clientCapabilities":{}}})),
-                    };
-                    let (event, _) = protocol_event(request, mode, tool_set);
-                    match event {
-                        session::Event::Admitted(_) => assert!(skills, "{tool_set:?} {method}"),
-                        session::Event::Error(error) => {
-                            assert!(!skills, "{tool_set:?} {method}");
-                            assert_eq!(error.response()["error"]["code"], -32602);
-                        }
-                        session::Event::Ignore => panic!("{tool_set:?} {method} was ignored"),
-                    }
-                }
-            }
         }
     }
     #[test]

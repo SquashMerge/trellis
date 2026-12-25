@@ -6,7 +6,8 @@ fn context() -> (tempfile::TempDir, OpenedWorkspace) {
     let root = dir.path().join("selected");
     std::fs::create_dir(&root).unwrap();
     let opened =
-        OpenedWorkspace::new(WorkspaceIdentity::discover(Some(&root), dir.path()).unwrap());
+        OpenedWorkspace::new(WorkspaceIdentity::discover(Some(&root), dir.path()).unwrap())
+            .with_tool_set(crate::mcp::catalog::ToolSet::Classic);
     (dir, opened)
 }
 fn pin() -> Value {
@@ -738,7 +739,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         json!(-9007199254740991_i64),
     ];
     let describe_expected = json!({"schemaVersion":1,"requestId":7,"evidenceBasis":null,"data":{
-        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":88,"schemaVersion":1,
+        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":90,"schemaVersion":1,
         "searchIndex":{"backend":null,"unavailableReason":null},
         "apps":{"state":"unavailable","items":[],"noApp":null},
         "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,"sourceLines":200,"defaultLimit":20,"callDefaultLimit":6,"maxLimit":50,"pageBytes":24576,"calleeTextBytes":1024,"hintWorkMs":1000,"deadlineMs":5000,"concurrency":8}},
@@ -890,7 +891,8 @@ fn marker_verification_error_is_sanitized_and_does_not_repair() {
     std::fs::create_dir(&root).unwrap();
     std::fs::create_dir(root.join(".git")).unwrap();
     let workspace =
-        OpenedWorkspace::new(WorkspaceIdentity::discover(Some(&root), temp.path()).unwrap());
+        OpenedWorkspace::new(WorkspaceIdentity::discover(Some(&root), temp.path()).unwrap())
+            .with_tool_set(crate::mcp::catalog::ToolSet::Classic);
     let mut prepared = prepare(
         "trellis_workspace_describe",
         Some(&good("trellis_workspace_describe")),
@@ -1369,12 +1371,12 @@ fn show_arguments_are_closed_per_view() {
     );
 }
 
-/// #1869: `preview`'s show takes an Explore target, and the other sets keep #818's fields.
+/// #1869: show takes an Explore target, and the older one keeps #818's fields.
 #[test]
-fn show_takes_an_explore_target_in_preview_only() {
-    use super::super::catalog::ToolSet;
+fn show_takes_an_explore_target_in_the_default_set() {
+    use crate::mcp::catalog::ToolSet;
     let n = "trellis_show";
-    let targets = |v: &Value| validate_in(n, Some(v), ToolSet::Preview);
+    let targets = |v: &Value| validate_in(n, Some(v), ToolSet::Default);
     let classic = json!({"schemaVersion":1,"view":"sequence","symbolId":sid()});
     assert_eq!(targets(&classic), Err("invalid_request"));
     for v in [
@@ -1386,12 +1388,14 @@ fn show_takes_an_explore_target_in_preview_only() {
         json!({"schemaVersion":1,"target":"src/a.rs","kind":"file","view":"source","line":9}),
     ] {
         assert_eq!(targets(&v), Ok(()), "{v}");
-        for set in [ToolSet::Default, ToolSet::All] {
-            assert_eq!(validate_in(n, Some(&v), set), Err("invalid_request"), "{v}");
-        }
+        assert_eq!(
+            validate_in(n, Some(&v), ToolSet::Classic),
+            Err("invalid_request"),
+            "{v}"
+        );
     }
     let targeted = |v: Value| {
-        let rejected = check_in(n, Some(&v), ToolSet::Preview).unwrap_err();
+        let rejected = check_in(n, Some(&v), ToolSet::Default).unwrap_err();
         assert_eq!(rejected.code, "invalid_request", "{v}");
         rejected.message
     };
@@ -1608,31 +1612,19 @@ fn bounded_work_names_its_bound() {
         "Store is unavailable"
     );
 }
+/// #1744: the default set lists and accepts Explore, search and show, and none of the older
+/// tools, each of which the relay still knows.
 #[test]
-fn explore_tool_set_lists_and_accepts_only_explore() {
+fn the_default_set_lists_and_accepts_only_its_three_tools() {
     use super::super::catalog::{self, OutputSchemas, ToolSet};
-
+    let default = ["trellis_explore", "trellis_search", "trellis_show"];
     for schemas in [OutputSchemas::Envelope, OutputSchemas::Full] {
-        let names: Vec<_> = catalog::advertised(schemas, ToolSet::Explore)
+        let names: Vec<_> = catalog::advertised(schemas, ToolSet::Default)
             .iter()
             .map(|entry| entry["name"].clone())
             .collect();
-        assert_eq!(names, [json!("trellis_explore")]);
-        for set in [ToolSet::Default, ToolSet::All] {
-            assert!(
-                !catalog::advertised(schemas, set)
-                    .iter()
-                    .any(|entry| entry["name"] == "trellis_explore")
-            );
-        }
+        assert_eq!(names, default);
     }
-    assert!(ToolSet::Explore.allows("trellis_explore"));
-    assert!(!ToolSet::Default.allows("trellis_explore"));
-    assert!(!ToolSet::All.allows("trellis_explore"));
-    for name in catalog::NAMES {
-        assert!(!ToolSet::Explore.allows(name), "{name}");
-    }
-    // Every implemented tool is known to the relay; each connection accepts only its set.
     let implemented: Vec<_> = SPECS
         .iter()
         .chain([&EXPLORE_SPEC, &TARGET_SEARCH_SPEC])
@@ -1640,40 +1632,36 @@ fn explore_tool_set_lists_and_accepts_only_explore() {
         .collect();
     assert!(implemented.iter().all(|name| catalog::known(name)));
     assert_eq!(implemented.len(), catalog::NAMES.len() + 2);
-    for set in [ToolSet::Default, ToolSet::All, ToolSet::Explore] {
-        assert!(!set.allows("trellis_search"), "{set:?}");
+    for name in implemented {
+        assert_eq!(
+            ToolSet::Default.allows(name),
+            default.contains(&name),
+            "{name}"
+        );
     }
-    let preview: Vec<_> = implemented
-        .iter()
-        .filter(|name| ToolSet::Preview.allows(name))
-        .collect();
-    assert_eq!(
-        preview,
-        [&"trellis_show", &"trellis_explore", &"trellis_search"]
-    );
 }
 
-/// #1584: the single-tool catalog is a small fraction of the default one. The advertised
+/// #1584: Explore's entry is a small fraction of the older catalog. The advertised
 /// entry (name, description, annotations, input schema and envelope) is at most 3 KiB, and
 /// names the envelope the issue asks for with each section typed loosely.
 #[test]
 fn explore_entry_stays_within_its_budget() {
     use super::super::catalog::{self, OutputSchemas, ToolSet};
     let size = |value: &Value| serde_json::to_vec(value).unwrap().len();
-    let advertised = catalog::advertised(OutputSchemas::Envelope, ToolSet::Explore);
-    let full = catalog::advertised(OutputSchemas::Full, ToolSet::Explore);
-    let default = catalog::advertised(OutputSchemas::Envelope, ToolSet::Default);
+    let advertised = catalog::advertised(OutputSchemas::Envelope, ToolSet::Default);
+    let full = catalog::advertised(OutputSchemas::Full, ToolSet::Default);
+    let classic = catalog::advertised(OutputSchemas::Envelope, ToolSet::Classic);
     eprintln!(
-        "explore advertised {} full {} default catalog {}",
+        "explore advertised {} full {} older catalog {}",
         size(&advertised[0]),
         size(&full[0]),
-        size(&json!(default))
+        size(&json!(classic))
     );
     assert!(size(&advertised[0]) <= 3072, "{}", size(&advertised[0]));
     // The full schema carries the shared Failure schema, as every full entry does, and
     // #1684's closed producer-reference DTOs: 12,288 bytes since #1684 (8,192 before).
     assert!(size(&full[0]) <= 12_288, "{}", size(&full[0]));
-    assert!(size(&advertised[0]) * 10 <= size(&json!(default)));
+    assert!(size(&advertised[0]) * 10 <= size(&json!(classic)));
     let output = &advertised[0]["outputSchema"];
     let text = output.to_string();
     assert!(!text.contains("$ref") && !text.contains("$defs"), "{text}");
@@ -2052,10 +2040,10 @@ fn failure_text_keeps_the_bound_with_long_candidate_labels() {
     }
 }
 
-/// #1744 §5: nothing the `explore` and `preview` sets' tools publish or refuse with names a
-/// tool those sets lack: their catalog entries, each field's message, each code's message.
+/// #1744 §5: nothing the default set's tools publish or refuse with names a tool it lacks:
+/// their catalog entries, each field's message, each code's message.
 #[test]
-fn explore_and_preview_texts_name_no_tool_they_lack() {
+fn default_texts_name_no_tool_the_set_lacks() {
     use super::super::catalog::{NAMES, OutputSchemas, ToolSet, advertised};
     fn codes(value: &Value, found: &mut Vec<String>) {
         if let Some(listed) = value["properties"]["code"]["enum"].as_array() {
@@ -2067,13 +2055,11 @@ fn explore_and_preview_texts_name_no_tool_they_lack() {
             _ => {}
         }
     }
-    for set in [ToolSet::Explore, ToolSet::Preview] {
+    let set = ToolSet::Default;
+    {
         let clean = |text: &str| {
-            for name in NAMES.iter().chain(&["trellis_explore", "trellis_search"]) {
-                assert!(
-                    set.allows(name) || !text.contains(name),
-                    "{set:?} {name}: {text}"
-                );
+            for name in NAMES {
+                assert!(set.allows(name) || !text.contains(name), "{name}: {text}");
             }
         };
         for schemas in [OutputSchemas::Envelope, OutputSchemas::Full] {

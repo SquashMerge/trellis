@@ -243,7 +243,7 @@ complete `expectedBasis`, or `expectedContentHash` for a source read, and a stal
 Find, declaration and outgoing results use `doc` references into their per-result `documents` table;
 symbols, declaration data and calls include 1-based inclusive source `lines` where selectable.
 Use Trellis for navigation and evidence, and your own file reader to open those paths and lines.
-The explicit cached range reader is available with `trellis mcp --tools all`. Every tool's
+Every tool's
 deterministic `content[0].text` summary is at most 512 UTF-8 bytes; the
 full schema-valid result is `structuredContent`. These tools serve syntax-tier evidence; any
 future semantic extension needs its own ratified contract. Incoming calls and richer navigation

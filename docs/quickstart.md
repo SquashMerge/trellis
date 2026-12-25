@@ -211,20 +211,20 @@ Claude Code versions with MCP skills support also get four Trellis skills from t
 }
 ```
 
-With `--text-results`, each result's text is the whole answer as JSON, `structuredContent` is left out and tools advertise no output schemas. The answers hold the same data. Use it for any other client that forwards only the text, and leave it out for the clients above. It works with `--tools explore` and `--tools all`, but not with `--full-output-schemas`.
+With `--text-results`, each result's text is the whole answer as JSON, `structuredContent` is left out and tools advertise no output schemas. The answers hold the same data. Use it for any other client that forwards only the text, and leave it out for the clients above. It doesn't work with `--full-output-schemas`.
 
 Limits seen with `agy` 1.6.1:
 
 - **Long answers go to a file.** Antigravity showed the agent a 5 KB answer directly, and saved one of 12 KB to a file for the agent to read. The file holds the whole answer.
 - **One file read stops at 46,080 bytes.** Antigravity tells the agent so, and the agent reads on from there. An answer of 57 KB took two reads, and no rows were lost.
-- **Smaller answers save these extra steps.** Ask for `compact: true` where a tool has it, or use `--tools explore`, which is compact by default.
+- **Smaller answers save these extra steps.** Answers are compact by default, so leave out `detail:"full"`.
 - **Timeouts.** Antigravity's documented defaults are 3 minutes for a call and 5 minutes to connect, far longer than Trellis takes to answer.
 
-**In use.** The first call on a new checkout can return `index_not_ready` while it indexes. It's safe to retry after a few seconds. A CLI read (`trellis symbols`, `query`, `references`, `rules check`, `metrics` or `status`) on a new checkout instead starts indexing and waits for it, printing progress to stderr; you never need to run `trellis index` first (owner ruling 2026-11-09, #842). Use Trellis to find symbols, follow calls and references, and check architecture rules. Start with `trellis_workspace_describe` to see what evidence each language has, and open returned paths and lines with your own file reader.
+**In use.** The first call on a new checkout can return `index_not_ready` while it indexes. It's safe to retry after a few seconds. A CLI read (`trellis symbols`, `query`, `references`, `rules check`, `metrics` or `status`) on a new checkout instead starts indexing and waits for it, printing progress to stderr; you never need to run `trellis index` first (owner ruling 2026-11-09, #842). Use Trellis to find symbols, follow calls and references, and check architecture rules. Start with `trellis_explore` on `target:"."`, `kind:"workspace"` to see what evidence each language has, find code with `trellis_search`, and open returned paths and lines with your own file reader.
 
-For an excerpt from the indexed snapshot, call `trellis_declaration` with `includeBody:true`.
-Clients without a file reader can add `"--tools", "all"` to their MCP server arguments to
-enable `trellis_read_source` for bounded cached line ranges.
+For the exact text of the indexed snapshot, or for a client without a file reader, ask Explore for `aspects:["source"]` on a symbol or file.
+
+**Upgrading from 0.2.** The 15 earlier tools, such as `trellis_workspace_describe` and `trellis_incoming_calls`, and the option `trellis mcp --tools` are gone. Run `trellis install` again: it updates each client's entry and the Trellis block in `AGENTS.md`, which still names the old tools. If you wrote an entry by hand, remove `--tools` and its value from it.
 
 **Telemetry (optional).** To see where time goes inside Trellis, it can export OpenTelemetry spans for each tool call and its daemon work to Glasshouse or any OTLP collector. It's off unless you set an endpoint; see [Telemetry](telemetry.md).
 
@@ -252,7 +252,7 @@ Clients with MCP Events get Trellis's events pushed: evidence that became fresh,
 }
 ```
 
-The agent then sees lines such as `Trellis: JavaScript semantic evidence is fresh at index revision 42 (it was possibly stale). trellis_workspace_describe has the details.` with your next prompt. `--format json` prints a JSON array of `{name, timestamp, message}` instead. Events arrive while Trellis has the checkout active, for example while the MCP server or the web app uses it.
+The agent then sees lines such as `Trellis: JavaScript semantic evidence is fresh at index revision 42 (it was possibly stale). trellis_explore {target:".",kind:"workspace",aspects:["declaration"]} has the details.` with your next prompt. `--format json` prints a JSON array of `{name, timestamp, message}` instead. Events arrive while Trellis has the checkout active, for example while the MCP server or the web app uses it.
 
 ## 5. Add semantic evidence
 
@@ -520,7 +520,7 @@ The agent then sees, after a turn that crossed a layer boundary:
 ```text
 Trellis: this turn added 1 architecture deviation (rules at index revision 1012, turn start 1007).
 - new: `src/domain/order.rs` (layer `domain`) -> `src/ui/view.rs` (layer `ui`), rule `$layers`, at `src/domain/order.rs:12` `crate::ui::view::render`
-Fix the reference, or ask for a reviewed exception in .trellis/rules.toml. trellis_rules_explain explains a row.
+Fix the reference, or ask for a reviewed exception in .trellis/rules.toml. Trellis's MCP tools explain a row.
 ```
 
 **Codex by hand.** Add the same two hooks to `.codex/hooks.json` with `--client codex`, and trust them in Codex's `/hooks`. Codex has no way to give a stop hook's report to the agent without continuing the turn, so a new deviation always continues the turn with the report as its prompt, once per distinct result:
@@ -556,7 +556,7 @@ Fix the reference, or ask for a reviewed exception in .trellis/rules.toml. trell
 
 Keep each hook's `timeout` above the hook's own bound: 2 seconds for the prompt and subagent-start hooks, and `--wait-secs` for the stop hooks, plus some margin. `trellis install` writes 10 and 45 seconds.
 
-Agents can use `trellis_rules_check` and `trellis_rules_explain`, and the `trellis_propose_rules` MCP prompt drafts apps and layers for you to review. See the [rules reference](rules.md) for exceptions and external package rules.
+Agents read the rules with `trellis_explore`'s `rules` aspect, and the `trellis_propose_rules` MCP prompt drafts apps and layers for you to review. See the [rules reference](rules.md) for exceptions and external package rules.
 
 ## 7. Read the results
 

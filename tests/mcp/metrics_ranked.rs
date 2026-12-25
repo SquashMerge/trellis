@@ -14,7 +14,7 @@ async fn explore_metrics_1775_validation_and_cursors() {
     use crate::explore_catalog::{section, success};
     use trellis::mcp::catalog::ToolSet;
     let checkout = crate::metrics_ranked_parity::explore_checkout().await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     let args = json!({"schemaVersion":1,"target":".","kind":"workspace","aspects":["metrics"],
         "metric":"parameters","limit":1});
     let first = session.explore(args.clone());
@@ -89,7 +89,7 @@ async fn explore_metrics_1775_basis_and_rules_restart() {
         .await
         .runtime(&checkout.identity.root_key)
         .unwrap();
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     let args = json!({"schemaVersion":1,"target":"local","kind":"layer","aspects":["metrics"],
         "metric":"parameters","detail":"full","limit":1});
     let before = session.explore(args.clone());
@@ -189,7 +189,7 @@ async fn explore_metrics_1775_bounded_assignment_is_atomic() {
         .await
         .unwrap();
     let builds = scheduler.architecture_builds_for_tests();
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     for (target, kind) in [("srv", "app"), ("server", "layer")] {
         let failed = session.explore(json!({"schemaVersion":1,"target":target,"kind":kind,
             "aspects":["declaration","metrics"]}));

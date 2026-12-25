@@ -36,7 +36,7 @@ async fn explore_answers_after_each_rules_file_change_without_timed_work() {
     let scheduler = checkout.runtime().await.browser_scheduler().unwrap();
     assert!(scheduler.delay_timed_work_for_tests());
     let root = checkout.identity.root.clone();
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     // `references` needs the core of exactly the current rules files, or of none.
     // A slow build can outlast one call, and the call asks for none: the test asks again.
     let mut explore = || {

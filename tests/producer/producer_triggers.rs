@@ -273,7 +273,7 @@ impl Mcp {
         let mut child = fixture
             .cli()
             .arg("mcp")
-            .args(["--tools", "all"])
+            .arg("--classic-tools")
             .arg("--workspace")
             .arg(&fixture.checkout.root)
             .current_dir(&fixture.checkout.root)

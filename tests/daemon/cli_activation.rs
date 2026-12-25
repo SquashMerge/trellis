@@ -409,7 +409,7 @@ fn mcp_call(home: &Path, root: &Path, name: &str, arguments: Value) -> Value {
     use std::io::BufRead;
     let mut child = isolated_command(home)
         .env("TRELLIS_TEST_DAEMON_PID_FILE", home.join("auto-daemon.pid"))
-        .args(["mcp", "--workspace"])
+        .args(["mcp", "--classic-tools", "--workspace"])
         .arg(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

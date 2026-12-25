@@ -19,6 +19,8 @@ unchanged, and so is everything an MCP session sees.
   `workspace` (#1456): no marker, attachment, activation or Git, and only a Git checkout.
 
   *Proposed amendment [#1744: explicit optional rendering profile](1744-explore-profile-text.md#events-and-hook-rendering).*
+
+  *Amended by [#1744: usage text for Explore, search and show](1744-usage-text.md): the rendering option is gone.*
 - **Session identity.** The client's own session ID, passed explicitly; Trellis never
   generates one. It is 1 to 128 bytes of printable ASCII (0x20–0x7E), checked by the CLI before
   it connects and again by the daemon; anything else is `invalid_request`. In Claude Code the

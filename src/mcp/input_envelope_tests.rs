@@ -396,15 +396,15 @@ fn valid_calls(tool: &str) -> Vec<Value> {
     }
 }
 
-/// `preview`'s `trellis_show` (#1869), which shares its name with #818's.
-const SHOW_TARGETS: &str = "trellis_show preview";
+/// The default set's `trellis_show` (#1869), which shares its name with #818's.
+const SHOW_TARGETS: &str = "trellis_show target";
 
 /// The valid and broken calls of every tool, each with the server's answer.
 fn cases() -> Value {
     let mut schemas = serde_json::Map::new();
     let mut valid = Vec::new();
     let mut invalid = Vec::new();
-    let listed = [ToolSet::All, ToolSet::Preview]
+    let listed = [ToolSet::Classic, ToolSet::Default]
         .into_iter()
         .flat_map(|set| {
             advertised(OutputSchemas::Full, set)
@@ -507,10 +507,10 @@ fn every_dropped_bound_is_still_enforced() {
         assert_eq!(cases, golden, "rebless with tools/bless-mcp-fixtures");
     }
     // The advertised schemas leave every one of these bounds out.
-    let envelopes = advertised(OutputSchemas::Envelope, ToolSet::All);
+    let envelopes = advertised(OutputSchemas::Envelope, ToolSet::Classic);
     for entry in envelopes
         .into_iter()
-        .chain(advertised(OutputSchemas::Envelope, ToolSet::Preview))
+        .chain(advertised(OutputSchemas::Envelope, ToolSet::Default))
     {
         let mut left = BTreeSet::new();
         bound_pointers(&entry["inputSchema"], "", &mut left);

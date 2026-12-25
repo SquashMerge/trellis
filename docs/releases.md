@@ -128,8 +128,8 @@ npm ci --prefix tests/mcp --ignore-scripts
 ```
 
 `--binary` is required: the runner never builds, installs, or substitutes a Cargo
-binary. It starts `mcp --tools all --full-output-schemas` on that executable with the given
-checkout and your normal environment, covering the opt-in cached range reader too. Each answer
+binary. It starts `mcp --full-output-schemas` on that executable with the given
+checkout and your normal environment. Each answer
 is validated against its tool's full, closed output schema rather than the small default
 envelope (#1590). An existing daemon may still be running older bytes. Before
 candidate qualification, explicitly stop your old daemon using the
@@ -145,7 +145,7 @@ The script discovers the live catalog, validates inputs and every returned
 `structuredContent` against its live JSON Schemas, and records per-call timings
 and result sizes, plus host load averages (1, 5 and 15 minutes) before and after
 the run. It prefers a matching callable from a language with a selected semantic
-producer, then discovers its source location and a real rules instance for explanation. All advertised tools must be exercised;
+producer, then explores it, its file and the workspace, and follows a real rule row's `nextCall`. Each row of the report names its `step`. All advertised tools must be exercised;
 missing recipes, symbols or rules instances are failures, not skips. Rules
 pagination stops after finding an instance. This is a smoke, not exhaustive graph
 or source verification. Native partial coverage, rule deviations and `unknown`

@@ -9,8 +9,8 @@ const KEYS: [&str; 4] = ["plain", "in_macro", "in_attribute", "included"];
 
 /// Every answer that probes unmeasured source, for each function. An answer names no time.
 fn answers(checkout: &Checkout) -> Vec<Value> {
-    let mut session = checkout.session(ToolSet::All);
-    let mut explorer = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Classic);
+    let mut explorer = checkout.session(ToolSet::Default);
     let mut answers = Vec::new();
     for name in KEYS {
         let key = format!("src/lib.rs::{name}");
@@ -94,7 +94,7 @@ async fn a_document_is_lexed_once_and_a_full_memo_changes_no_answer() {
     // and every answer is the same.
     for limit in [0, 1500] {
         runtime.limit_probe_memo_for_tests(limit).unwrap();
-        let mut session = checkout.session(ToolSet::All);
+        let mut session = checkout.session(ToolSet::Classic);
         let before = reads();
         session.ask(
             "trellis_incoming_calls",
@@ -131,9 +131,9 @@ async fn shortened_source_fails_with_a_warm_memo() {
         let checkout = Checkout::published(temp, identity, topology).await;
         let runtime = checkout.runtime().await;
         let mut session = checkout.session(if explore {
-            ToolSet::Explore
+            ToolSet::Default
         } else {
-            ToolSet::All
+            ToolSet::Classic
         });
         let mut ask = || {
             if explore {

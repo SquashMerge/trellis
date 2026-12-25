@@ -31,8 +31,10 @@ rules for that file.
     exist but none lists it, it deviates; if no app of the source layer declares
     `may_use` of any app of the destination layer, it is unknown (`cross_app`), not a
     deviation.
-  - **Pointer:** one line saying `.trellis/rules.toml` is the source of truth and
+  - <a id="pointer"></a>**Pointer:** one line saying `.trellis/rules.toml` is the source of truth and
     `trellis_rules_check` checks a change against it.
+    *Amended by [#1744: usage text for Explore, search and show](1744-usage-text.md): the line
+    names `trellis rules check`.*
 - **Markers.** The block is the lines from `<!-- trellis:rules begin -->` to
   `<!-- trellis:rules end -->`, the `rules` name that
   [#1378 reserved](../../agent-install.md#the-managed-block) beside `trellis install`'s

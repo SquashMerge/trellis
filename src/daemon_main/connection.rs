@@ -259,14 +259,14 @@ fn open_mcp_workspace(
         Some(serde_json::Value::Bool(true)) => mcp::catalog::OutputSchemas::Full,
         Some(_) => anyhow::bail!("invalid MCP attach: fullOutputSchemas is not a boolean"),
     };
-    let tool_set = request
-        .payload
-        .get("toolSet")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .context("invalid MCP attach: toolSet")?
-        .unwrap_or_default();
+    #[cfg(feature = "test-support")]
+    let tool_set = if request.payload.get("classicTools").is_some() {
+        mcp::catalog::ToolSet::Classic
+    } else {
+        mcp::catalog::ToolSet::Default
+    };
+    #[cfg(not(feature = "test-support"))]
+    let tool_set = mcp::catalog::ToolSet::Default;
     // `trellis mcp --text-results` (#1852); absent means the default mode.
     let text_results = match request.payload.get("textResults") {
         None | Some(serde_json::Value::Bool(false)) => false,
@@ -374,7 +374,7 @@ fn cli_api_result(
 }
 
 /// `trellis events pending` (#1463): one poll of a client prompt hook's session. The payload
-/// is closed: `{session, workspace, toolSet?}`. The checkout is resolved read-only, as an MCP event
+/// is closed: `{session, workspace}`. The checkout is resolved read-only, as an MCP event
 /// stream resolves it: no marker, attachment, activation or Git. The reply lists the pending
 /// events as fixed sentences, now delivered, and `ready`: whether every one of the session's
 /// subscriptions has a baseline (adopted at registration when its kind was already observed,
@@ -390,19 +390,9 @@ fn events_pending_result(
         .filter(|payload| {
             payload
                 .keys()
-                .all(|key| matches!(key.as_str(), "session" | "workspace" | "toolSet"))
+                .all(|key| matches!(key.as_str(), "session" | "workspace"))
         })
-        .context(
-            "invalid_request: events_pending takes only session, workspace and optional toolSet",
-        )?;
-    let tool_set = payload
-        .get("toolSet")
-        .map(|value| serde_json::from_value::<mcp::catalog::ToolSet>(value.clone()))
-        .transpose()
-        .map_err(|_| {
-            anyhow::anyhow!("invalid_request: toolSet must be default, all, explore or preview")
-        })?
-        .unwrap_or_default();
+        .context("invalid_request: events_pending takes only session and workspace")?;
     let session = payload
         .get("session")
         .and_then(serde_json::Value::as_str)
@@ -421,7 +411,7 @@ fn events_pending_result(
             .hook_events_pending(session, &identity)
     });
     Ok(serde_json::json!({
-        "events": mcp::event_prompt::render_for(&poll.events, tool_set),
+        "events": mcp::event_prompt::render(&poll.events),
         "registered": poll.registered,
         "ready": poll.ready,
     }))

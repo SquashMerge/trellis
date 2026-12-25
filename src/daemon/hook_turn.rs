@@ -920,7 +920,7 @@ pub fn report_text(report: &Value) -> String {
     }
     if new > 0 {
         tail.push(
-            "Fix the reference, or ask for a reviewed exception in .trellis/rules.toml. trellis_rules_explain explains a row."
+            "Fix the reference, or ask for a reviewed exception in .trellis/rules.toml. Trellis's MCP tools explain a row."
                 .into(),
         );
     }

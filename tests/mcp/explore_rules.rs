@@ -34,8 +34,8 @@ const TAGS: [(&str, &str); 4] = [
 async fn explore_workspace_1775_rules_parity_and_atomicity() {
     let rules = rules_text();
     let checkout = Checkout::with_files(&rules_files(&rules)).await;
-    let mut classic = checkout.session(ToolSet::Default);
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut classic = checkout.session(ToolSet::Classic);
+    let mut session = checkout.session(ToolSet::Default);
     let described = classic.ask("trellis_workspace_describe", json!({"schemaVersion":1}));
     let basis = described["evidenceBasis"].clone();
     for paths in [json!([]), json!(["src/lib.rs"]), json!(["absent/**"])] {
@@ -118,7 +118,7 @@ async fn explore_workspace_1775_rules_parity_and_atomicity() {
         .unwrap();
     let clock = runtime.clone();
     let mut deadline = checkout.hooked(
-        ToolSet::Explore,
+        ToolSet::Default,
         trellis::mcp::TransportHooksForTests {
             explore: Some(std::sync::Arc::new(move |stage| {
                 if stage == trellis::mcp::explore::Stage::Materialized {
@@ -143,7 +143,7 @@ async fn explore_workspace_1775_rules_parity_and_atomicity() {
         }
         let checkout = Checkout::with_files(&files).await;
         let failed = checkout
-            .session(ToolSet::Explore)
+            .session(ToolSet::Default)
             .explore(json!({"schemaVersion":1,
             "target":".","kind":"workspace","aspects":["declaration","rules","endpoints"]}));
         assert_eq!(failed["error"]["code"], code, "{failed}");
@@ -181,7 +181,7 @@ async fn explore_workspace_1775_bounded_core() {
         .await
         .unwrap();
     let builds = scheduler.architecture_builds_for_tests();
-    let mut classic = checkout.session(ToolSet::Default);
+    let mut classic = checkout.session(ToolSet::Classic);
     let described = classic.ask("trellis_workspace_describe", json!({"schemaVersion":1}));
     let basis = described["evidenceBasis"].clone();
     let direct = classic.ask(
@@ -196,7 +196,7 @@ async fn explore_workspace_1775_bounded_core() {
         "{direct}"
     );
     let failed = checkout
-        .session(ToolSet::Explore)
+        .session(ToolSet::Default)
         .explore(json!({"schemaVersion":1,
         "target":".","kind":"workspace","aspects":["rules"],"paths":["web/app.js"],
         "expectedBasis":basis,"limit":50}));
@@ -204,8 +204,8 @@ async fn explore_workspace_1775_bounded_core() {
     assert_eq!(failed["error"]["currentBasis"], basis);
     assert!(failed.get("data").is_none());
     // #1783's known parity gaps: an app target's check, and `structure`.
-    let mut all = checkout.session(ToolSet::All);
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut all = checkout.session(ToolSet::Classic);
+    let mut session = checkout.session(ToolSet::Default);
     for (tool, arguments, target, kind, aspect, paths) in [
         (
             "trellis_rules_check",
@@ -345,9 +345,9 @@ fn explore(session: &mut Session, arguments: Value) -> Value {
 async fn explore_rules_rule_target_equals_check_rows() {
     let rules = rules_text();
     let checkout = Checkout::with_files(&rules_files(&rules)).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     // Every page of the standalone check, each row with its page's bases.
-    let mut all = checkout.session(ToolSet::All);
+    let mut all = checkout.session(ToolSet::Classic);
     let mut check: Vec<(&str, Value)> = Vec::new();
     let mut offset = json!(0);
     while !offset.is_null() {
@@ -430,8 +430,8 @@ async fn explore_rules_rule_target_equals_check_rows() {
 async fn explore_rules_instance_equals_explain() {
     let rules = rules_text();
     let checkout = Checkout::with_files(&rules_files(&rules)).await;
-    let mut session = checkout.session(ToolSet::Explore);
-    let mut all = checkout.session(ToolSet::All);
+    let mut session = checkout.session(ToolSet::Default);
+    let mut all = checkout.session(ToolSet::Classic);
     for rule in ["$layers", "no-calls"] {
         let answer = explore(
             &mut session,
@@ -513,7 +513,7 @@ async fn explore_rules_instance_equals_explain() {
 async fn explore_rules_routing_is_deterministic() {
     let rules = rules_text();
     let checkout = Checkout::with_files(&rules_files(&rules)).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     for (target, kind) in [("server", "layer"), ("srv", "app")] {
         let answer = explore(&mut session, json!({"schemaVersion":1,"target":target}));
         success(&answer);
@@ -625,7 +625,7 @@ async fn explore_rules_routing_is_deterministic() {
 async fn explore_rules_answers_name_only_explore() {
     let rules = rules_text();
     let checkout = Checkout::with_files(&rules_files(&rules)).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     let mut hints = 0;
     for target in [
         "src/lib.rs::target",
@@ -677,7 +677,7 @@ async fn explore_rules_answers_name_only_explore() {
         ),
     ])
     .await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     for target in ["lib", "app", "lib_000.js", "$layers", "$external"] {
         for detail in ["compact", "full"] {
             let answer = explore(
@@ -712,7 +712,7 @@ async fn explore_rules_instance_reads_only_the_captured_rules_file() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let rules = rules_text();
     let checkout = Checkout::with_files(&rules_files(&rules)).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     let instance = first_instance(&mut session);
     let arguments =
         json!({"schemaVersion":1,"target":"no-calls","instance":instance,"detail":"full"});
@@ -731,7 +731,7 @@ async fn explore_rules_instance_reads_only_the_captured_rules_file() {
         }
     });
     let mut hooked = checkout.hooked(
-        ToolSet::Explore,
+        ToolSet::Default,
         trellis::mcp::TransportHooksForTests {
             explore: Some(hook),
             ..Default::default()
@@ -764,7 +764,7 @@ async fn explore_rules_instance_never_requests_a_core() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let rules = rules_text();
     let checkout = Checkout::with_files(&rules_files(&rules)).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     let instance = first_instance(&mut session);
     let runtime = checkout
         .registry

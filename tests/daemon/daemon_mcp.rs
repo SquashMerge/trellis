@@ -48,8 +48,7 @@ impl Peer {
     fn start_with_env(home: &Path, root: &Path, extra: &[(&str, &std::ffi::OsStr)]) -> Self {
         let stderr = home.join(format!("stderr-{}.log", rand::random::<u64>()));
         let mut child = trellis::testing::owned(Command::new(env!("CARGO_BIN_EXE_trellis")))
-            .arg("mcp")
-            .arg("--workspace")
+            .args(["mcp", "--classic-tools", "--workspace"])
             .arg(root)
             .envs(extra.iter().copied())
             .env("HOME", home)
@@ -735,7 +734,7 @@ fn reconnect_handshake_skips_a_replaced_selection_and_keeps_launch_usable() {
             id: 1,
             operation: "mcp".into(),
             payload: json!({"workspace":launch.root,"device":launch.device,"inode":launch.inode,
-            "relay":true,"mcpIdentity":protocol::mcp_identity(),"attachments":[remembered]}),
+            "relay":true,"classicTools":true,"mcpIdentity":protocol::mcp_identity(),"attachments":[remembered]}),
         },
     )
     .unwrap();
@@ -863,7 +862,7 @@ fn reconnect_restores_a_selection_whose_repository_changed() {
             id: 1,
             operation: "mcp".into(),
             payload: json!({"workspace":launch.root,"device":launch.device,"inode":launch.inode,
-            "relay":true,"mcpIdentity":protocol::mcp_identity(),"attachments":[protocol::McpAttachment::from_identity(&changed_identity),
+            "relay":true,"classicTools":true,"mcpIdentity":protocol::mcp_identity(),"attachments":[protocol::McpAttachment::from_identity(&changed_identity),
                 protocol::McpAttachment::from_identity(&valid_identity)]}),
         },
     )
@@ -1970,8 +1969,7 @@ fn partial_daemon_reply_is_typed_and_never_reaches_stdout() {
         stream.shutdown(std::net::Shutdown::Write).unwrap();
     });
     let mut child = trellis::testing::owned(Command::new(env!("CARGO_BIN_EXE_trellis")))
-        .arg("mcp")
-        .arg("--workspace")
+        .args(["mcp", "--classic-tools", "--workspace"])
         .arg(&root)
         .env("HOME", home.path())
         .env("XDG_CACHE_HOME", home.path().join("cache"))

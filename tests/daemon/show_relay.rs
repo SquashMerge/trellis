@@ -1,5 +1,5 @@
 #![cfg(feature = "test-support")]
-//! `trellis_show` on the `preview` set (#1869) through the real relay and daemon.
+//! `trellis_show` (#1869) through the real relay and daemon.
 use crate::daemon_mcp::stop_fixture_daemon;
 use crate::text_results::{Cleanup, Peer, index};
 use serde_json::{Value, json};
@@ -8,7 +8,7 @@ use std::fs;
 /// The relay passes its tool set on, and again when it reconnects, so a call that selects a
 /// checkout keeps the retargeted contract.
 #[test]
-fn preview_shows_a_selected_workspace_through_the_relay_and_after_a_reconnect() {
+fn show_takes_a_selected_workspace_through_the_relay_and_after_a_reconnect() {
     let home = tempfile::tempdir().unwrap();
     let _cleanup = Cleanup(home.path());
     let [launch, selected] = ["launch", "selected"].map(|name| {
@@ -23,7 +23,7 @@ fn preview_shows_a_selected_workspace_through_the_relay_and_after_a_reconnect() 
         root.canonicalize().unwrap()
     });
     index(home.path(), &selected);
-    let mut peer = Peer::start(home.path(), &launch, &["--tools", "preview"], false);
+    let mut peer = Peer::start(home.path(), &launch, &[], false);
     // MCP forbids reusing an ID. After a reconnect the relay replays `initialize` right before
     // the call, so the daemon would refuse a call that has the same ID.
     let mut ids = 100..;

@@ -5,15 +5,17 @@ import {access, constants} from 'node:fs/promises';
 import {loadavg} from 'node:os';
 
 const require = createRequire(new URL('../tests/mcp/package.json', import.meta.url));
-const names = [
-  'trellis_workspace_describe', 'trellis_find_symbols', 'trellis_search_symbols',
-  'trellis_declaration', 'trellis_outgoing_calls', 'trellis_incoming_calls',
-  'trellis_read_source', 'trellis_call_graph', 'trellis_references',
-  'trellis_rules_check', 'trellis_rules_explain', 'trellis_show', 'trellis_endpoints',
-  'trellis_rules_diff', 'trellis_rules_for', 'trellis_metrics',
-];
+const explore = 'trellis_explore';
+const search = 'trellis_search';
+const show = 'trellis_show';
+const names = [explore, search, show];
+// The proposal prompt keeps its name (#770).
 const promptName = 'trellis_propose_rules';
 const callableKinds = new Set(['function', 'method', 'constructor']);
+// A search hit has a path and no language (#1744), so its file name decides which language a
+// probe reads. An unknown extension only loses its preference.
+const extensions = {java: 'java', rs: 'rust', py: 'python', js: 'javascript', mjs: 'javascript',
+  cjs: 'javascript', jsx: 'javascript', ts: 'typescript', tsx: 'typescript'};
 const failureCodes = new Set(['invalid_request', 'range_too_large', 'unsupported_encoding',
   'revision_conflict', 'index_not_ready', 'not_found', 'too_many_requests', 'deadline_exceeded',
   'rebuild_in_progress', 'root_changed', 'store_unavailable', 'workspace_selection_failed',
@@ -22,13 +24,19 @@ const failureCodes = new Set(['invalid_request', 'range_too_large', 'unsupported
   'invalid_rules',
   'rules_not_found', 'bounded_work', 'response_too_large', 'storage_busy', 'building']);
 const modelReasons = new Set(['model_not_configured', 'model_load_failed', 'vector_budget_exceeded']);
-// #798: an architecture tool answers the typed `building` while the daemon computes the
+// #798: an architecture section answers the typed `building` while the daemon computes the
 // revision. The smoke reads again after `retryAfterMs`, for at most this long per call.
 const buildingBudgetMs = 60_000;
 const defaultSleep = ms => new Promise(done => setTimeout(done, ms));
 function retryAfter(error) {
   const ms = error?.retryAfterMs;
   return Number.isSafeInteger(ms) && ms >= 0 ? Math.min(ms, 5_000) : 250;
+}
+
+// One section's rows of a type, without the section's shared defaults.
+function rowsOf(answer, type) {
+  return (answer?.data?.sections ?? []).flatMap(section => section.rows ?? [])
+    .filter(item => item.type === type).map(item => item.row);
 }
 
 export function dependencies() {
@@ -82,15 +90,16 @@ export async function exercise(client, tools, workspace, query, deps = dependenc
   for (const name of names) {
     if (!catalog.has(name)) results.push({tool: name, status: 'fail', reason: 'missing_catalog_tool'});
   }
-  function missing(name, reason) {
-    if (catalog.get(name)) results.push({tool: name, status: 'fail', reason, elapsedMs: 0});
+  function missing(step, reason) {
+    if (catalog.get(explore)) results.push({tool: explore, step, status: 'fail', reason, elapsedMs: 0});
   }
-  async function call(name, args) {
+  // `step` is a closed local label: which of the recipe's calls the row reports.
+  async function call(name, step, args) {
     const schema = catalog.get(name);
     if (!schema) return null;
     const input = {schemaVersion: 1, workspace, ...args};
     const started = now();
-    const row = {tool: name, status: 'fail', reason: 'transport_error', elapsedMs: 0};
+    const row = {tool: name, step, status: 'fail', reason: 'transport_error', elapsedMs: 0};
     results.push(row);
     try {
       if (!schema.input(input)) {
@@ -136,20 +145,23 @@ export async function exercise(client, tools, workspace, query, deps = dependenc
       }
       row.status = 'pass';
       delete row.reason;
-      const reason = value.data?.searchIndex?.unavailableReason;
-      if (modelReasons.has(reason) || name === 'trellis_search_symbols' && value.data.searchIndex.state !== 'complete') {
-        row.status = 'fail';
-        row.reason = value.data.searchIndex.state === 'building' || value.data.searchIndex.state === 'partial'
-          ? 'search_coverage_building' : 'missing_search_capability';
-        if (modelReasons.has(reason)) {
-          row.reason = 'missing_search_capability';
-          row.code = reason;
+      if (step === 'workspace') {
+        const status = rowsOf(value, 'workspace_status')[0];
+        row.watcherDegraded = status?.watcherDegraded === true;
+        if (status?.indexState !== 'ready') {
+          row.status = 'fail';
+          row.reason = 'workspace_not_ready';
         }
       }
-      if (name === 'trellis_workspace_describe') row.watcherDegraded = value.data.watcherDegraded === true;
-      if (name === 'trellis_workspace_describe' && value.data.indexState !== 'ready') {
+      const index = name === search ? value.data.searchIndex : undefined;
+      if (step === 'meaning' && index?.state !== 'complete' || modelReasons.has(index?.unavailableReason)) {
         row.status = 'fail';
-        row.reason = 'workspace_not_ready';
+        row.reason = index?.state === 'building' || index?.state === 'partial'
+          ? 'search_coverage_building' : 'missing_search_capability';
+        if (modelReasons.has(index?.unavailableReason)) {
+          row.reason = 'missing_search_capability';
+          row.code = index.unavailableReason;
+        }
       }
       return value;
     } catch (error) {
@@ -200,101 +212,66 @@ export async function exercise(client, tools, workspace, query, deps = dependenc
       row.elapsedMs = Math.round((now() - started) * 100) / 100;
     }
   }
-  const describe = await call('trellis_workspace_describe', {});
-  const basis = describe?.evidenceBasis;
-  const pin = basis ? {expectedBasis: basis} : {};
-  const found = await call('trellis_find_symbols', {...pin, query, limit: 20});
-  const describedLanguages = describe?.data?.languages ?? [];
-  const scopeLanguages = found?.data?.scopeCoverage ?? [];
-  const configuredLanguages = new Set([...describedLanguages, ...scopeLanguages]
-    .filter(row => row.semantic?.producerId).map(row => row.language));
+  const workspaceTarget = {target: '.', kind: 'workspace'};
+  // Full detail: a compact language row leaves out its `producerId` (#1852).
+  const described = await call(explore, 'workspace', {...workspaceTarget, detail: 'full'});
+  const pin = described?.basis ? {expectedBasis: described.basis} : {};
+  const languages = rowsOf(described, 'language');
   const semanticCapabilities = ['java', 'rust', 'python', 'javascript', 'typescript'].map(language => {
-    // #715: find's `scopeCoverage` lists only the returned languages; describe covers the rest.
-    const semantic = (scopeLanguages.find(row => row.language === language)
-      ?? describedLanguages.find(row => row.language === language))?.semantic;
-    const configured = configuredLanguages.has(language);
-    const ready = semantic?.producerId && semantic.available && semantic.freshness === 'fresh';
-    return {language, status: !configured ? 'not_configured' : ready ? 'ready' : 'unavailable'};
+    const semantic = languages.find(row => row.language === language)?.semantic;
+    const ready = semantic?.available && semantic.freshness === 'fresh';
+    return {language, status: !semantic?.producerId ? 'not_configured' : ready ? 'ready' : 'unavailable'};
   });
   if (semanticCapabilities.some(row => row.status === 'unavailable')) {
-    results.push({tool: 'trellis_workspace_describe', status: 'fail', reason: 'missing_semantic_capability', elapsedMs: 0});
+    results.push({tool: explore, step: 'workspace', status: 'fail', reason: 'missing_semantic_capability', elapsedMs: 0});
   }
-  const documents = found?.data?.documents ?? [];
-  const callables = (found?.data?.symbols ?? []).filter(item => callableKinds.has(item.kind));
-  const symbol = callables.find(item => configuredLanguages.has(
-    documents.find(document => document.ref === item.doc)?.document.language)) ?? callables[0];
-  const symbolBasis = found?.evidenceBasis;
-  const symbolPin = symbolBasis ? {expectedBasis: symbolBasis} : pin;
-  const document = documents.find(item => item.ref === symbol?.doc);
-  await call('trellis_search_symbols', {...symbolPin, query, limit: 1});
+  await call(search, 'meaning', {...pin, query, match: 'meaning', limit: 1});
+  const found = await call(search, 'name', {...pin, query, match: 'name', limit: 20});
+  const callables = (found?.data?.hits ?? []).map(hit => ({...found.data.defaults, ...hit}))
+    .filter(hit => callableKinds.has(hit.symbolKind));
+  const configured = hit => semanticCapabilities.some(row => row.status !== 'not_configured'
+    && row.language === extensions[hit.path?.split('.').at(-1)]);
+  const symbol = callables.find(configured) ?? callables[0];
   if (symbol) {
-    const selected = {...symbolPin, symbolId: symbol.symbolId};
-    const declaration = await call('trellis_declaration', selected);
-    const sourceDocument = declaration?.data?.documents?.find(item => item.ref === declaration.data.doc);
-    if (sourceDocument && declaration.data.lines) {
-      const lines = declaration.data.lines;
-      await call('trellis_read_source', {
-        expectedBasis: declaration.evidenceBasis, path: sourceDocument.document.path,
-        expectedContentHash: sourceDocument.contentHash,
-        startLine: lines.start, endLine: Math.min(lines.end, lines.start + 4),
-      });
-    } else {
-      missing('trellis_read_source', 'missing_source_location');
-    }
-    await call('trellis_outgoing_calls', {...selected, limit: 1});
-    await call('trellis_incoming_calls', {...selected, limit: 1});
-    await call('trellis_call_graph', {...selected, depth: 1, maxNodes: 10, maxCalls: 10});
+    const selected = {...pin, target: symbol.target, kind: symbol.kind};
+    await call(explore, 'symbol', {...selected, limit: 1});
+    await call(explore, 'source', {...selected, aspects: ['source'], limit: 5});
+    const file = {...pin, target: symbol.path, kind: 'file'};
+    await call(explore, 'references', {...file, aspects: ['references'], limit: 1});
+    await call(explore, 'governance', {...file, aspects: ['rules'], limit: 1});
   } else {
-    for (const name of ['trellis_declaration', 'trellis_read_source', 'trellis_outgoing_calls', 'trellis_incoming_calls', 'trellis_call_graph']) {
-      missing(name, 'missing_callable_symbol');
-    }
+    for (const step of ['symbol', 'source', 'references', 'governance']) missing(step, 'missing_callable_symbol');
   }
-  await call('trellis_references', {...symbolPin, ...(document ? {paths: [document.document.path]} : {}), limit: 1});
-  let checked = await call('trellis_rules_check', {...symbolPin, limit: 5});
-  let instance;
+  const rules = {...pin, ...workspaceTarget, aspects: ['rules'], limit: 5};
+  let checked = await call(explore, 'rules', rules);
+  let next;
   let offset = 0;
   while (checked) {
-    instance = [...checked.data.instances, ...checked.data.testOnly][0];
-    if (instance) break;
-    const next = checked.data.page.nextOffset;
-    if (next === null) break;
-    if (!Number.isSafeInteger(next) || next <= offset) {
-      missing('trellis_rules_explain', 'invalid_page_progress');
+    next = [...rowsOf(checked, 'rule_instance'), ...rowsOf(checked, 'rule_test_only')]
+      .find(row => row.nextCall)?.nextCall;
+    if (next) break;
+    const nextOffset = checked.data.sections?.[0]?.page?.nextOffset ?? null;
+    if (nextOffset === null) break;
+    if (!Number.isSafeInteger(nextOffset) || nextOffset <= offset) {
+      missing('rule', 'invalid_page_progress');
       return {ok: false, results};
     }
-    offset = next;
-    checked = await call('trellis_rules_check', {...symbolPin, limit: 5, offset});
+    offset = nextOffset;
+    checked = await call(explore, 'rules', {...rules, offset});
   }
-  if (instance) {
-    await call('trellis_rules_explain', {
-      expectedBasis: checked.evidenceBasis, rule: instance.rule, target: instance.target,
-      ...(instance.destination ? {destination: instance.destination} : {}), limit: 1,
-    });
-  } else {
-    missing('trellis_rules_explain', 'missing_rule_instance');
-  }
+  // The answer's own next call, unchanged: it must be one this server lists.
+  if (!next) missing('rule', 'missing_rule_instance');
+  else if (next.tool !== explore) missing('rule', 'next_call_tool_unknown');
+  else await call(explore, 'rule', next.arguments);
+  // #1376: a file that does not exist yet has its rules too.
+  await call(explore, 'new_file', {target: '.trellis-smoke/new.rs', kind: 'file', aspects: ['rules']});
+  // #851: one page of endpoints; a checkout with fewer than two apps answers none.
+  await call(explore, 'endpoints', {...pin, ...workspaceTarget, aspects: ['endpoints'], limit: 5});
+  await call(explore, 'metrics', {...pin, ...workspaceTarget, aspects: ['metrics'], metric: 'cognitive', limit: 5});
+  await call(explore, 'structure', {...pin, target: '.', kind: 'directory', aspects: ['structure'], limit: 5});
   // #818: a path no checkout indexes, so the live smoke never moves the user's open viewers;
   // `not_found` is a typed answer, so the call still passes.
-  await call('trellis_show', {...symbolPin, view: 'source', path: '.trellis-smoke/absent', line: 1});
-  // #851: one page of endpoints; a checkout with fewer than two apps answers none.
-  await call('trellis_endpoints', {...symbolPin, limit: 5});
-  // #1373: the rules check's revision against itself, so the live smoke needs no second
-  // revision; an empty diff is a typed answer.
-  const rulesPin = checked?.evidenceBasis ?? symbolPin.expectedBasis;
-  if (rulesPin) {
-    await call('trellis_rules_diff', {base: rulesPin, expectedBasis: rulesPin, limit: 5});
-  } else {
-    missing('trellis_rules_diff', 'missing_basis');
-  }
-  await call('trellis_metrics', {...symbolPin, metric: 'cognitive', limit: 5});
-  // #1376: a proposed change of one path indexing ignores, so the live smoke builds nothing;
-  // the answer is the head against itself, with the patch's one ignored file.
-  await call('trellis_rules_diff', {limit: 5, patch: 'diff --git a/.trellis-smoke/proposal.md '
-    + 'b/.trellis-smoke/proposal.md\nnew file mode 100644\n--- /dev/null\n'
-    + '+++ b/.trellis-smoke/proposal.md\n@@ -0,0 +1 @@\n+smoke\n'});
-  // #1376: what governs the found symbol's file, and a file that does not exist yet.
-  const newPath = '.trellis-smoke/new.rs';
-  await call('trellis_rules_for', {paths: document ? [document.document.path, newPath] : [newPath]});
+  await call(show, 'show', {...pin, target: '.trellis-smoke/absent', kind: 'file', line: 1});
   await prompt();
   return {ok: results.length > 0 && results.every(row => row.status === 'pass'),
     catalogTools: tools.length, calls, distinctToolsCalled: called.size, semanticCapabilities,
@@ -332,7 +309,7 @@ export async function main(args) {
   const client = new deps.Client({name: 'trellis-installed-smoke', version: '1.0.0'}, {capabilities: {}});
   const transport = new deps.StdioClientTransport({
     // #1590: validate answers against the full, closed schemas, not the default envelopes.
-    command: options.binary, args: ['mcp', '--workspace', options.workspace, '--tools', 'all', '--full-output-schemas'],
+    command: options.binary, args: ['mcp', '--workspace', options.workspace, '--full-output-schemas'],
     cwd: options.workspace, env: {...process.env}, stderr: 'ignore',
   });
   let report;
