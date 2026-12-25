@@ -51,6 +51,17 @@ fn scoped_diff(base: &Store, head: &Store, paths: &[&str]) -> serde_json::Value 
 
 /// [`scoped_diff`] under the rules `text`.
 fn diff_under(text: &str, base: &Store, head: &Store, paths: &[&str]) -> serde_json::Value {
+    diff_between(text, base, head, paths, false)
+}
+
+/// [`diff_under`], of two worktrees when `worktrees`.
+fn diff_between(
+    text: &str,
+    base: &Store,
+    head: &Store,
+    paths: &[&str],
+    worktrees: bool,
+) -> serde_json::Value {
     let config = crate::rules::parse(text).unwrap();
     let (base, head) = (
         base.evidence_response().unwrap(),
@@ -66,17 +77,17 @@ fn diff_under(text: &str, base: &Store, head: &Store, paths: &[&str]) -> serde_j
     let parsed =
         EvidenceResponse::architecture_arguments("check", &serde_json::json!({"paths": paths}))
             .unwrap();
-    let input = |response, core| DiffInput {
+    let input = |response, core, workspace| DiffInput {
         response,
         config: &config,
         core,
-        workspace: None,
+        workspace: worktrees.then_some(workspace),
         explain: true,
     };
     EvidenceResponse::rules_diff_of(
         &parsed,
-        input(&base, &base_core),
-        input(&head, &head_core),
+        input(&base, &base_core, "/base"),
+        input(&head, &head_core, "/head"),
         &mut || Ok(()),
     )
     .unwrap()
@@ -605,4 +616,33 @@ fn a_kept_diff_evaluation_has_the_identities_across_worktrees() {
     let portable = core.rules(&config).unwrap().portable();
     assert!(!portable.is_empty());
     assert_eq!(*kept, bare.with_portable(portable));
+}
+
+/// #1908: a diff scoped to some sources pairs declarations across worktrees too. The base's
+/// exception shows it: the later side has the declaration, so the answer names it there.
+#[test]
+fn a_scoped_diff_pairs_declarations_across_worktrees() {
+    let files = [("src/a.js", "function run() {}\n")];
+    let ((_a, _b, base), (_c, _d, head)) = (side(&files), side(&files));
+    let rules = "version=1\n[roles.any]\nselect={name='run'}\n[[rules]]\nid='r'\nfor_each='any'\nforbid=[{calls='any'}]\n";
+    let target = |store: &Store| {
+        let config = crate::rules::parse(rules).unwrap();
+        let response = store.evidence_response().unwrap();
+        let pin = response.selected_pin(None).unwrap();
+        let core = response
+            .architecture_core_at(pin, Some(&config), false, &mut || Ok(()), &|_| {})
+            .unwrap();
+        let portable = core.rules(&config).unwrap().portable();
+        portable.into_keys().next().unwrap()
+    };
+    let (there, here) = (target(&base), target(&head));
+    assert_ne!(there, here);
+    let source_set = base.root_id();
+    let rules = format!(
+        "{rules}[[exceptions]]\nrule='r'\ntarget={{source_set='{source_set}',language='javascript',path='src/a.js',sid='{there}'}}\nreason='Reviewed.'\n"
+    );
+    for paths in [&["src/a.js"][..], &[]] {
+        let diff = diff_between(&rules, &base, &head, paths, true);
+        assert_eq!(diff["exceptions"][0]["sid"], here, "{paths:?}: {diff}");
+    }
 }
