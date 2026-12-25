@@ -53,18 +53,26 @@ export function dependencies() {
 // What a wait can end, or null: a retryable error, or vectors still being built or loaded.
 function notReady(error, index) {
   if (error) return error.retryable === true ? (failureCodes.has(error.code) ? error.code : 'tool_error') : null;
+  if (index?.state === 'building') return 'search_coverage_building';
+  return stuck(index);
+}
+
+// Vectors that aren't loaded, or missing with no job running. Either can pass, and either can
+// stay, for example at a memory limit, so the wait gives them three polls in a row.
+function stuck(index) {
   if (index?.unavailableReason === 'matrix_not_resident') return index.unavailableReason;
-  return index?.state === 'building' ? 'search_coverage_building' : null;
+  return index?.state === 'partial' ? 'search_coverage_partial' : null;
 }
 
 // Waits until the checkout has its index and all its search vectors, or for `budgetMs`, calls
-// included. Says on stderr what it waits for; the report has the wait's length and last reason.
+// included. Says on stderr what it waits for; the report has the wait's length and every reason once.
 // It asks Explore, which counts the vectors, and never search: a first search would load the
 // model, and one that is too slow is a failure that the smoke has to see.
 export async function ready(client, workspace, {sleep = defaultSleep, log = console.error,
   now = () => performance.now(), budgetMs = 3_600_000} = {}) {
   const started = now();
-  let reason = null;
+  const reasons = new Set();
+  let stuckPolls = 0;
   for (;;) {
     let next = null;
     let index;
@@ -73,13 +81,14 @@ export async function ready(client, workspace, {sleep = defaultSleep, log = cons
         target: '.', kind: 'workspace', aspects: ['declaration'], detail: 'full'}})).structuredContent;
       index = rowsOf(answer, 'workspace_status')[0]?.searchIndex;
       next = notReady(answer?.error, index);
-    } catch (error) { reason = error?.code === -32001 ? 'client_timeout' : 'tool_error'; }
-    reason = next ?? reason;
-    if (!next || now() - started + 10_000 > budgetMs) break;
+    } catch (error) { reasons.add(error?.code === -32001 ? 'client_timeout' : 'tool_error'); }
+    if (next) reasons.add(next);
+    stuckPolls = stuck(index) ? stuckPolls + 1 : 0;
+    if (!next || stuckPolls === 3 || now() - started + 10_000 > budgetMs) break;
     log(`waiting: ${next}${next === 'search_coverage_building' ? `, ${index.embedded ?? '?'} of ${index.declarations}` : ''}`);
     await sleep(10_000);
   }
-  return {elapsedMs: Math.round(now() - started), lastReason: reason};
+  return {elapsedMs: Math.round(now() - started), reasons: [...reasons]};
 }
 
 // Only closed local labels reach the report. Never print repository values,
