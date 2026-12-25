@@ -2428,7 +2428,11 @@ mod tests {
             store
                 .enqueue_request(&crate::indexer::IndexOptions::new(root.clone()), None)
                 .unwrap();
-            state.worker_step().unwrap();
+            // A step takes one queued request, and each may publish a head. With the queue
+            // empty, the steps of a test compare rules at one head.
+            while store.earliest_unfinished_request().unwrap().is_some() {
+                state.worker_step().unwrap();
+            }
             state.await_architecture_idle_for_tests();
             let edits = Self {
                 _tmp: tmp,
@@ -2943,7 +2947,7 @@ mod tests {
     #[test]
     fn a_panic_after_the_rules_changed_is_not_published() {
         let edits = RulesEdits::new();
-        let builds = edits.builds();
+        let (pin, builds) = (head(&edits.state), edits.builds());
         // The first build is held, then panics; the second is held before it reads anything.
         let (entered, reached) = mpsc::channel();
         let (release_first, first) = mpsc::channel::<()>();
@@ -2974,12 +2978,12 @@ mod tests {
         edits.step();
         drop(release_first);
         reached.recv_timeout(crate::testing::HANG_BACKSTOP).unwrap();
-        let kept = edits.state.architecture_published(
-            head(&edits.state),
-            CoreRules::Exactly(None),
-            &mut || Ok(()),
-        );
-        assert!(kept.is_ok(), "the first head's core: {:?}", kept.err());
+        assert_eq!(head(&edits.state), pin, "only the rules changed");
+        let kept =
+            edits
+                .state
+                .architecture_published(pin, CoreRules::Exactly(None), &mut || Ok(()));
+        assert!(kept.is_ok(), "the head's core: {:?}", kept.err());
         drop(release_second);
         edits.answered(builds + 2);
     }
