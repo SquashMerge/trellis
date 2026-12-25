@@ -3690,11 +3690,13 @@ impl EvidenceResponse {
 
     /// Complete outgoing relation, with deterministic finite hint work and source-only scope.
     /// Destination declarations and hints are deliberately not source-filtered.
+    /// `required_deadline` is on the clock that `now` reads: the call's own (#1868).
     pub fn mcp_native_outgoing(
         &self,
         symbol_id: &str,
         expected: Option<IndexPin>,
         sources: Option<&BTreeSet<crate::native_records::DocumentKey>>,
+        now: &dyn Fn() -> std::time::Instant,
         required_deadline: std::time::Instant,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<McpOutgoingWithLines>> {
@@ -3705,7 +3707,7 @@ impl EvidenceResponse {
         let included = sources.is_none_or(|sources| sources.contains(&owner.declaration.document));
         if !included {
             ensure!(
-                std::time::Instant::now() < required_deadline,
+                now() < required_deadline,
                 "deadline_exceeded: native outgoing calls"
             );
             // Root closure needs raw line bounds, not decoded callee text or hint work.
@@ -3735,7 +3737,7 @@ impl EvidenceResponse {
             None,
             None,
             expected,
-            &std::time::Instant::now,
+            now,
             required_deadline,
             true,
             check,
@@ -7187,7 +7189,14 @@ mod enriched_read_tests {
         );
         let deadline = std::time::Instant::now() + crate::testing::HANG_BACKSTOP;
         let outgoing = read
-            .mcp_native_outgoing(&caller, Some(pin), Some(&sources), deadline, &mut || Ok(()))
+            .mcp_native_outgoing(
+                &caller,
+                Some(pin),
+                Some(&sources),
+                &std::time::Instant::now,
+                deadline,
+                &mut || Ok(()),
+            )
             .unwrap()
             .unwrap();
         assert_eq!(outgoing.calls.len(), 2);
@@ -7213,11 +7222,18 @@ mod enriched_read_tests {
             }));
         }
         assert!(
-            read.mcp_native_outgoing(&target, Some(pin), Some(&sources), deadline, &mut || Ok(()))
-                .unwrap()
-                .unwrap()
-                .calls
-                .is_empty()
+            read.mcp_native_outgoing(
+                &target,
+                Some(pin),
+                Some(&sources),
+                &std::time::Instant::now,
+                deadline,
+                &mut || Ok(())
+            )
+            .unwrap()
+            .unwrap()
+            .calls
+            .is_empty()
         );
         let empty = BTreeSet::new();
         let empty = read
@@ -7302,13 +7318,32 @@ mod enriched_read_tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(paths(run(true)), paths(deterministic));
-        assert!(
-            read.mcp_native_outgoing(&owner, Some(pin), None, start, &mut || Ok(()))
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("deadline_exceeded")
+        // #1868: the deadline is on the call's clock alone. The real clock is past the first
+        // deadline and far from the second. A caller outside the sources checks it separately.
+        let empty = BTreeSet::new();
+        let at = |clock: std::time::Duration, deadline: std::time::Duration, sources| {
+            let now = || start + clock;
+            read.mcp_native_outgoing(
+                &owner,
+                Some(pin),
+                sources,
+                &now,
+                start + deadline,
+                &mut || Ok(()),
+            )
+        };
+        let (instant, hour) = (
+            std::time::Duration::from_nanos(1),
+            std::time::Duration::from_secs(3600),
         );
+        for sources in [None, Some(&empty)] {
+            assert!(at(std::time::Duration::ZERO, instant, sources).is_ok());
+            let error = at(hour * 2, hour, sources).err().unwrap();
+            assert!(
+                error.to_string().starts_with("deadline_exceeded"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -7410,6 +7445,7 @@ mod enriched_read_tests {
                 &owner.syntax_id,
                 Some(pin),
                 Some(&empty),
+                &std::time::Instant::now,
                 std::time::Instant::now() + crate::testing::HANG_BACKSTOP,
                 &mut || Ok(()),
             )
