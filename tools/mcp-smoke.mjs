@@ -50,35 +50,33 @@ export function dependencies() {
   };
 }
 
-// What a wait can end: no index yet, vectors still being built or loaded, or a busy machine.
-const passingReasons = new Set(['vector_budget_exceeded', 'matrix_not_resident', 'model_not_ready']);
-function notReady(answer) {
-  const {error} = answer ?? {};
+// What a wait can end, or null: a retryable error, or vectors still being built or loaded.
+function notReady(error, index) {
   if (error) return error.retryable === true ? (failureCodes.has(error.code) ? error.code : 'tool_error') : null;
-  const index = answer?.data?.searchIndex;
-  if (passingReasons.has(index?.unavailableReason)) return index.unavailableReason;
+  if (index?.unavailableReason === 'matrix_not_resident') return index.unavailableReason;
   return index?.state === 'building' ? 'search_coverage_building' : null;
 }
 
 // Waits until the checkout has its index and all its search vectors, or for `budgetMs`, calls
 // included. Says on stderr what it waits for; the report has the wait's length and last reason.
-// Whatever it finds, the smoke's own calls judge it.
+// It asks Explore, which counts the vectors, and never search: a first search would load the
+// model, and one that is too slow is a failure that the smoke has to see.
 export async function ready(client, workspace, {sleep = defaultSleep, log = console.error,
   now = () => performance.now(), budgetMs = 1_800_000} = {}) {
   const started = now();
   let reason = null;
   for (;;) {
-    let next;
+    let next = null;
     let index;
     try {
-      const answer = (await client.callTool({name: search, arguments: {schemaVersion: 1, workspace,
-        query: 'main', match: 'meaning', limit: 1}})).structuredContent;
-      next = notReady(answer);
-      index = answer?.data?.searchIndex;
-    } catch (error) { next = null; reason = error?.code === -32001 ? 'client_timeout' : 'tool_error'; }
+      const answer = (await client.callTool({name: explore, arguments: {schemaVersion: 1, workspace,
+        target: '.', kind: 'workspace', aspects: ['declaration'], detail: 'full'}})).structuredContent;
+      index = rowsOf(answer, 'workspace_status')[0]?.searchIndex;
+      next = notReady(answer?.error, index);
+    } catch (error) { reason = error?.code === -32001 ? 'client_timeout' : 'tool_error'; }
     reason = next ?? reason;
     if (!next || now() - started + 10_000 > budgetMs) break;
-    log(`waiting: ${next}${next === 'search_coverage_building' ? `, ${index.embedded} of ${index.declarations}` : ''}`);
+    log(`waiting: ${next}${next === 'search_coverage_building' ? `, ${index.embedded ?? '?'} of ${index.declarations}` : ''}`);
     await sleep(10_000);
   }
   return {elapsedMs: Math.round(now() - started), lastReason: reason};

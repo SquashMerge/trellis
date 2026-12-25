@@ -136,13 +136,15 @@ test('live schema mismatches, thrown transport errors and lexical-only search fa
 
 test('the smoke waits for the index and its vectors, and reports how long and for what', async () => {
   const index = (state, embedded, unavailableReason = null) =>
-    ({data: {searchIndex: {state, embedded, declarations: 9, unavailableReason}}});
+    ({data: section([{type: 'workspace_status', row: {searchIndex: {state, embedded, declarations: 9, unavailableReason}}}])});
   const failed = (code, retryable = true) => ({error: {code, retryable}});
   // A clock that each call moves by 5 s, and each wait by its length.
   const run = async (answers, options = {}) => {
     let time = 0;
     const said = [];
-    const client = {callTool: async () => {
+    const client = {callTool: async ({name}) => {
+      // A search here would hide a slow first one from the smoke.
+      assert.equal(name, 'trellis_explore');
       time += 5_000;
       const answer = answers.length > 1 ? answers.shift() : answers[0];
       if (answer instanceof Error) throw answer;
@@ -154,11 +156,10 @@ test('the smoke waits for the index and its vectors, and reports how long and fo
   };
   const passing = ['deadline_exceeded', 'rebuild_in_progress', 'storage_busy'];
   assert.deepEqual(await run([failed('index_not_ready'), ...passing.map(code => failed(code)),
-    index('unavailable', 0, 'vector_budget_exceeded'), index('unavailable', 0, 'matrix_not_resident'),
-    index('unavailable', 0, 'model_not_ready'), index('building', 4), index('complete', 9)]), {
-    said: ['index_not_ready', ...passing, 'vector_budget_exceeded', 'matrix_not_resident', 'model_not_ready',
+    index('unavailable', 0, 'matrix_not_resident'), index('building', null), index('building', 4), index('complete', 9)]), {
+    said: ['index_not_ready', ...passing, 'matrix_not_resident', 'search_coverage_building, ? of 9',
       'search_coverage_building, 4 of 9'].map(reason => `waiting: ${reason}`),
-    elapsedMs: 125_000, lastReason: 'search_coverage_building',
+    elapsedMs: 110_000, lastReason: 'search_coverage_building',
   });
   // Nothing to wait for: ready, a failure that stays, no model, and a client that gives up.
   const ends = {elapsedMs: 5_000, said: []};
@@ -207,12 +208,12 @@ test('missing symbols, empty rules, a next call to an unlisted tool and unknown 
 
 test('installed-binary stdio entry point suppresses child stderr, tool text and exception text', () => {
   // The recipe's order is fixed, so the fixture answers the calls one after another, after the
-  // search that asks whether the index is ready.
+  // Explore call that asks whether the index is ready.
   const temporary = mkdtempSync(join(tmpdir(), 'trellis-mcp-smoke-test-'));
   try {
     const binary = join(temporary, 'installed-trellis');
     const fixture = join(temporary, 'responses.json');
-    writeFileSync(fixture, JSON.stringify({tools: liveTools, prompt: promptResult, responses: ['meaning', ...steps].map(step => responses[step])}));
+    writeFileSync(fixture, JSON.stringify({tools: liveTools, prompt: promptResult, responses: ['workspace', ...steps].map(step => responses[step])}));
     writeFileSync(binary, `#!/usr/bin/env node
 const {createInterface} = require('node:readline');
 const fixture = JSON.parse(require('node:fs').readFileSync(${JSON.stringify(fixture)}));
