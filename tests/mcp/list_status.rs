@@ -286,7 +286,7 @@ fn standalone_pages(session: &mut Session, tool: &str, first: Value, whole: u64)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_status_call_lists_keep_partial_and_complete_on_their_first_row() {
     let checkout = checkout().await;
-    let mut session = checkout.session(ToolSet::All);
+    let mut session = checkout.session(ToolSet::Classic);
     for compact in [false, true] {
         standalone_pages(
             &mut session,
@@ -345,7 +345,7 @@ fn section_pages(session: &mut Session, arguments: Value, whole: u64) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_status_explore_sections_keep_partial_and_complete_on_their_first_row() {
     let checkout = checkout().await;
-    let mut session = checkout.paused_session(ToolSet::Explore).await;
+    let mut session = checkout.paused_session(ToolSet::Default).await;
     for detail in ["compact", "full"] {
         // Callers: sixty bound sites, so a fifty-row page is cut and its last page is whole.
         section_pages(
@@ -382,7 +382,7 @@ async fn list_status_explore_sections_keep_partial_and_complete_on_their_first_r
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_status_call_graph_carries_no_marker() {
     let checkout = checkout().await;
-    let mut session = checkout.session(ToolSet::All);
+    let mut session = checkout.session(ToolSet::Classic);
     // Sixty callers overrun eight nodes; one caller's fifty sites fit a hundred calls, in a
     // compact answer (a full one is cut by its response bytes).
     for compact in [false, true] {

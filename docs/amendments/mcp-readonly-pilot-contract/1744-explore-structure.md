@@ -67,6 +67,7 @@ The section adds:
   Its `truncated` is always false. The section is `partial` when its `status` is.
   `partialFiles` names only the selected sources; `trellis_references` with `paths` keeps the
   checkout-wide list.
+  *Amended by [#1863: an index without files is `partial`](1863-explore-empty-paths.md#an-index-without-files).*
 
 ## Paging and failures
 
@@ -75,7 +76,9 @@ page (default 20, 1–50), within the 24,576-byte page target. Offsets, `expecte
 `over_budget` and the frame bounds are Explore's own.
 
 The section reads the published architecture core and never builds one. `invalid_rules` fails
-only the `app` view, so a directory target answers under a missing or invalid rules file.
+only the `app` view, so a directory target asked for with its `kind` and `aspects:["structure"]`
+answers under a missing or invalid rules file. Without a `kind`, or without `aspects`, an
+invalid one fails the whole call, which reads the rules for more than the view.
 `building`, `bounded_work` and `deadline_exceeded` are typed failures of the whole call.
 
 Interpretation of design §2.3, which names `building` for the app view: the failure follows

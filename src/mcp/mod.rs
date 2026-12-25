@@ -19,6 +19,7 @@ mod schema_form;
 pub mod search;
 pub mod session;
 pub mod show;
+pub mod show_target;
 pub mod skills;
 pub mod target_search;
 pub mod text_results;
@@ -1481,7 +1482,14 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 Ok(selected_workspace) => selected_workspace,
             };
             let answering = selected_workspace.as_ref().unwrap_or(&workspace);
-            let mut tool = tools::prepare(&name, arguments.as_ref(), &id, modern, answering);
+            let mut tool = tools::prepare(
+                &name,
+                arguments.as_ref(),
+                &id,
+                modern,
+                workspace.tool_set,
+                answering,
+            );
             let mut sampled_catching_up = catching_up;
             let mut envelope = tool.response["structuredContent"].clone();
             let mut pending_coverage = None;
@@ -1549,6 +1557,9 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 ("trellis_outgoing_calls", Some(args)) => readers::outgoing_read(cx, args),
                 ("trellis_incoming_calls", Some(args)) => readers::incoming_read(cx, args),
                 ("trellis_call_graph", Some(args)) => readers::call_graph_read(cx, args),
+                (show::NAME, Some(args)) if workspace.tool_set.shows_targets() => {
+                    show_target::reader(cx, args)
+                }
                 (show::NAME, Some(args)) => readers::show_read(cx, args),
                 ("trellis_read_source", Some(args)) => readers::source_read(cx, args),
                 (explore::NAME, Some(args)) => explore::reader(
@@ -1565,8 +1576,11 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 // An architecture read waits for the owner, leaving its deadline's last
                 // second for the `building` answer. A find, search or call graph `app` filter
                 // reads the head's core too (#851), and answers alike (#1278).
+                // Explore, and a show of an Explore target (#1869), resolve from the published core.
+                let explores = name == explore::NAME
+                    || (name == show::NAME && workspace.tool_set.shows_targets());
                 let architecture_read = architecture::is_tool(&name)
-                    || name == explore::NAME
+                    || explores
                     || name == architecture::PROMPT_NAME
                     || args.is_some_and(|args| args.contains_key("app"));
                 let publish = |sampled: bool| {
@@ -1594,7 +1608,7 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                         _ => None,
                     },
                     architecture_read,
-                    name == explore::NAME,
+                    explores,
                     name == explore::NAME
                         && args.is_some_and(|args| {
                             args.get("kind").and_then(serde_json::Value::as_str)
@@ -1653,7 +1667,6 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 &arguments,
                 id,
                 modern,
-                workspace.tool_set,
                 envelope,
                 sampled_catching_up,
                 pending_coverage,
@@ -1703,7 +1716,6 @@ fn finish_envelope(
     arguments: &Option<serde_json::Value>,
     id: &serde_json::Value,
     modern: bool,
-    tool_set: catalog::ToolSet,
     mut envelope: serde_json::Value,
     sampled_catching_up: bool,
     pending_coverage: PendingCoverage<'_>,
@@ -1742,11 +1754,7 @@ fn finish_envelope(
         // Tools page their arrays into the response cap; the prompt never pages.
         let paging = architecture::is_tool(name)
             .then(|| architecture::Paging::from_arguments(name, arguments.as_ref()));
-        if name == architecture::PROMPT_NAME {
-            architecture::capped_prompt(id, envelope, modern, tool_set)
-        } else {
-            architecture::capped(id, name, envelope, paging, modern)
-        }
+        architecture::capped(id, name, envelope, paging, modern)
     } else {
         tools::result(name, envelope, modern)
     }
@@ -2346,7 +2354,7 @@ impl<W: std::io::Write> Connection<W> {
             #[cfg(feature = "test-support")]
             waiting_hook: workspace.hooks.settle_waiting.clone(),
         };
-        let session = session::Session::new().with_tool_set(workspace.tool_set);
+        let session = session::Session::new();
         let admission = workspace.call_admission();
         let admission_wake =
             std::task::Waker::from(std::sync::Arc::new(AdmissionWake(sender.clone())));
@@ -3007,7 +3015,8 @@ impl<W: std::io::Write> Connection<W> {
                 session::Action::Unknown => None,
                 session::Action::Call { name, arguments } => {
                     if name != architecture::PROMPT_NAME
-                        && tools::validate(&name, arguments.as_ref()).is_err()
+                        && tools::validate_in(&name, arguments.as_ref(), self.workspace.tool_set)
+                            .is_err()
                     {
                         // Invalid calls never enter the FIFO. Their immediate
                         // outcome retains the original acceptance deadline.
@@ -3031,6 +3040,7 @@ impl<W: std::io::Write> Connection<W> {
                                 arguments.as_ref(),
                                 &admission.id,
                                 modern,
+                                self.workspace.tool_set,
                                 &self.workspace,
                             )
                             .response
@@ -3111,7 +3121,7 @@ impl<W: std::io::Write> Connection<W> {
                         session::Action::Discover => catalog::discover(),
                         session::Action::Initialize => catalog::initialize(),
                         session::Action::PromptList => architecture::list(modern),
-                        session::Action::EventsList => events::list_for(self.workspace.tool_set),
+                        session::Action::EventsList => events::list(),
                         session::Action::Skills(method) => skills::answer(method),
                         _ => catalog::list(
                             modern,
@@ -3392,7 +3402,7 @@ mod tool_set_tests {
     use serde_json::json;
 
     #[test]
-    fn default_daemon_refuses_source_call_before_dispatch() {
+    fn an_older_tool_is_refused_before_dispatch() {
         let mut session = session::Session::new();
         let mut outcomes = std::collections::VecDeque::new();
         let frame = wire::Frame::Line(
@@ -3414,7 +3424,7 @@ mod tool_set_tests {
             &mut outcomes,
         );
         let Some(impl_receive::Outcome::Error(error, None)) = outcomes.pop_front() else {
-            panic!("disabled source tool reached dispatch");
+            panic!("an older tool reached dispatch");
         };
         assert_eq!(error.response()["error"]["code"], -32602);
     }

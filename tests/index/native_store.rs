@@ -688,8 +688,14 @@ fn index_from_another_native_producer_version_is_rebuilt_not_served() {
         "native-v8",
         "native-v8.1",
         "native-v9",
+        "native-v21",
     ] {
         let (state, root, store, cancel) = fixture();
+        fs::write(
+            root.path().join("unnamed.js"),
+            "run(function () { go(); });\n",
+        )
+        .unwrap();
         let leader = store.publication_for_tests().unwrap();
         let first = publish(
             &store,
@@ -759,7 +765,17 @@ fn index_from_another_native_producer_version_is_rebuilt_not_served() {
         let version: String = db
             .query_row("SELECT version FROM native_producers", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, "native-v21");
+        assert_eq!(version, "native-v22");
+        // The refusals above and the new generation prove the rebuild. This only shows that the
+        // rebuilt index has the declaration, which a v21 index lacks (#1886).
+        let unnamed: u32 = db
+            .query_row(
+                "SELECT count(*) FROM native_version_declarations WHERE kind='anonymousFunction'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unnamed, 1);
         let calls: Vec<String> = db
             .prepare("SELECT 'occ:v2:'||lower(hex(id)) FROM native_version_calls")
             .unwrap()
@@ -867,7 +883,7 @@ fn physical_v8_native_v4_index_recreates_before_role_column_read() {
     let version: String = rebuilt
         .query_row("SELECT version FROM native_producers", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, "native-v21");
+    assert_eq!(version, "native-v22");
     let roles = store
         .native_declarations_at(pin, "javascript", "hello")
         .unwrap();

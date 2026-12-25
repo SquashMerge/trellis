@@ -19,6 +19,8 @@ unchanged, and so is everything an MCP session sees.
   `workspace` (#1456): no marker, attachment, activation or Git, and only a Git checkout.
 
   *Proposed amendment [#1744: explicit optional rendering profile](1744-explore-profile-text.md#events-and-hook-rendering).*
+
+  *Amended by [#1744: usage text for Explore, search and show](1744-usage-text.md): the rendering option is gone.*
 - **Session identity.** The client's own session ID, passed explicitly; Trellis never
   generates one. It is 1 to 128 bytes of printable ASCII (0x20–0x7E), checked by the CLI before
   it connects and again by the daemon; anything else is `invalid_request`. In Claude Code the
@@ -47,6 +49,8 @@ unchanged, and so is everything an MCP session sees.
   bounds keep a poll below it).
 
   *Proposed amendment [#1744: profile-safe hook sentences](1744-explore-profile-text.md#events-and-hook-rendering).*
+
+  *Amended by [#1744: usage text for Explore, search and show](1744-usage-text.md): the sentences name Explore.*
 - **Failures.** The command never starts the daemon. It connects once, and one 2 s deadline
   covers the whole exchange: the connect, the request write and every reply read. The connect
   is a single non-blocking attempt, so a listener with a full accept queue fails it at once;
@@ -70,6 +74,8 @@ unchanged, and so is everything an MCP session sees.
   ended before the next poll is not reported.
 
   *Proposed amendment [#1744: optional toolSet without a session change](1744-explore-profile-text.md#events-and-hook-rendering).*
+
+  *Amended by [#1744: one tool set, Explore, search and show](1744-tool-profiles.md#the-set): the payload is `{session,workspace}` again, without `toolSet`.*
 - **Not here.** `trellis install` (#1378) will register the hook later; the other agent
   hooks (#1375, #1379) are separate. This amendment documents the hook snippet only
   ([quickstart](../../quickstart.md#events-in-the-prompt-clients-without-mcp-events)).

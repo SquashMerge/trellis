@@ -7,7 +7,7 @@ Contributor scripts for running verification under a shared machine lease, runni
 | `./tools/verify` | Full verification suite: the `rust`, `tests`, `semantic`, `cohorts` and `checks` lanes. `lint` and `browser` are the two halves of `rust` and can be named alone; `ratchet` runs only when named. |
 | `tools/heavy_run.sh`, `tools/heavy_run.py` | Shared machine lease used automatically by `./tools/verify` when `MIMIR_HEAVY_LOCK_FILE` is set. |
 | `tools/test-selected` | Run only the tests mapped to specific source or test files. |
-| `tools/bless-mcp-fixtures` | Regenerate the five reviewed MCP catalog and input-case fixtures. |
+| `tools/bless-mcp-fixtures` | Regenerate the three reviewed MCP catalog and input-case fixtures. |
 | `tools/semantic-identity.py` | Compare `index.db` tables row for row across two semantic-import runs. |
 | `tools/rustc-check/check.py` | Compare Trellis's Rust caller answers against `rustc` on adversarial fixtures. |
 
@@ -109,12 +109,10 @@ Do not hand-edit generated MCP fixtures or patch code to dump them. After a cata
 tools/bless-mcp-fixtures
 ```
 
-This runs two tests with `TRELLIS_BLESS_MCP_CATALOG=1` (`mcp::catalog::tests::exact_full_catalog_and_bounds` and `mcp::input_envelope_tests::every_dropped_bound_is_still_enforced`), rewrites all five generated fixtures in canonical sorted JSON with a trailing newline, and still enforces tool names and frame bounds:
+This runs two tests with `TRELLIS_BLESS_MCP_CATALOG=1` (`mcp::catalog::tests::exact_full_catalog_and_bounds` and `mcp::input_envelope_tests::every_dropped_bound_is_still_enforced`), rewrites the three generated fixtures in canonical sorted JSON with a trailing newline, and still enforces tool names and frame bounds:
 
-- `tests/fixtures/mcp/catalog.json` — full opt-in catalog (`--tools all --full-output-schemas`)
-- `tests/fixtures/mcp/catalog-envelope.json` — default catalog with small output envelopes and bound-free input schemas
-- `tests/fixtures/mcp/explore-catalog.json` — `--tools explore` catalog
-- `tests/fixtures/mcp/preview-catalog.json` — `--tools preview` catalog
+- `tests/fixtures/mcp/default-catalog.json` — the catalog `trellis mcp` lists, with small output envelopes and bound-free input schemas
+- `tests/fixtures/mcp/default-catalog-full.json` — the same tools with `--full-output-schemas`
 - `tests/fixtures/mcp/input-cases.json` — generated valid and bound-breaking input cases and answers
 
 Review the diff and commit it. `tests/fixtures/mcp/protocol.json` is hand-maintained (it holds request inputs and placeholder responses such as `toolVersion`) and is not rewritten by `bless-mcp-fixtures`.

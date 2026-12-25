@@ -126,6 +126,27 @@ fn explained(answer: &Value) {
     }
 }
 
+/// #1863: so does an answer over an index without files, whose code is `indexEmpty`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_restores_an_answer_over_an_empty_index() {
+    let rules = "version = 1\n[layers.core]\norder = 1\npaths = [\"src/**\"]\n";
+    let checkout = Checkout::with_files(&[(".trellis/rules.toml", rules)]).await;
+    let mut session = checkout.session(ToolSet::Default);
+    for (kind, target, aspect) in [
+        ("workspace", ".", "structure"),
+        ("layer", "core", "structure"),
+        ("layer", "core", "references"),
+        ("layer", "core", "rules"),
+    ] {
+        let answer = compare(
+            &mut session,
+            json!({"kind":kind,"target":target,"aspects":[aspect]}),
+            &mut BTreeSet::new(),
+        );
+        assert!(codes(&answer).contains(&"indexEmpty"), "{answer}");
+    }
+}
+
 /// Restoring the defaults of a compact answer gives back what full detail says, for every row
 /// type and every section.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -157,7 +178,7 @@ async fn explore_short_restores_every_section_from_its_defaults() {
         ),
     ]);
     let checkout = Checkout::with_files(&sources).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     for (kind, target, aspects) in [
         (
             "workspace",
@@ -233,7 +254,7 @@ async fn explore_short_restores_every_section_from_its_defaults() {
         ..
     } = ReferenceCheckout::publish_expanded(true, 5, 3);
     let checkout = Checkout::published(temp, identity, topology).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     for (target, aspect) in [
         ("src/endpoint.rs::target", "callers"),
         ("src/lib.rs::caller", "callees"),
@@ -306,7 +327,7 @@ async fn explore_short_every_partial_answer_says_why() {
         }
         let checkout = published(&spec).await;
         let answer = compare(
-            &mut checkout.session(ToolSet::Explore),
+            &mut checkout.session(ToolSet::Default),
             json!({"kind":"symbol","target":"a.rs::helper","aspects":["callers"]}),
             &mut BTreeSet::new(),
         );
@@ -321,7 +342,7 @@ async fn explore_short_every_partial_answer_says_why() {
     ]))
     .await;
     let answer = compare(
-        &mut checkout.session(ToolSet::Explore),
+        &mut checkout.session(ToolSet::Default),
         json!({"kind":"symbol","target":"src/a.rs::helper","aspects":["callers"]}),
         &mut BTreeSet::new(),
     );
@@ -343,9 +364,9 @@ async fn explore_short_every_partial_answer_says_why() {
         ),
     ];
     let checkout = Checkout::with_files(&sources).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     let routes = Checkout::with_files(&files()).await;
-    let mut routes = routes.session(ToolSet::Explore);
+    let mut routes = routes.session(ToolSet::Default);
     let mut missing = Vec::new();
     for (kind, target, aspect, code) in [
         ("symbol", "src/lib.rs::hides", "callees", "unmeasuredSource"),
@@ -422,7 +443,7 @@ async fn explore_short_counts_what_the_rules_did_not_judge() {
     ])
     .await;
     let answer = compare(
-        &mut checkout.session(ToolSet::Explore),
+        &mut checkout.session(ToolSet::Default),
         json!({"kind":"workspace","target":".","aspects":["rules"]}),
         &mut BTreeSet::new(),
     );
@@ -453,7 +474,7 @@ async fn explore_short_says_how_many_places_it_does_not_list() {
     spec.bindings = vec![bind("run", 0, "helper")];
     let checkout = published(&spec).await;
     let answer = compare(
-        &mut checkout.session(ToolSet::Explore),
+        &mut checkout.session(ToolSet::Default),
         json!({"kind":"symbol","target":"a.rs::helper","aspects":["callers"]}),
         &mut BTreeSet::new(),
     );
@@ -471,7 +492,7 @@ async fn explore_short_shows_stale_and_truncated_answers() {
     spec.bindings = vec![bind("run", 0, "helper"), bind("run", 1, "helper")];
     spec.requested_version = "v2".into();
     let checkout = published(&spec).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     for (target, aspect) in [("a.rs::helper", "callers"), ("a.rs::run", "callees")] {
         let answer = compare(
             &mut session,
@@ -514,7 +535,7 @@ async fn explore_short_endpoint_calls_say_that_the_handler_was_observed() {
         ),
     ] {
         let checkout = Checkout::with_files(&sources).await;
-        let mut session = checkout.session(ToolSet::Explore);
+        let mut session = checkout.session(ToolSet::Default);
         let mut ask = |aspect: &str| {
             compare(
                 &mut session,
@@ -535,16 +556,16 @@ async fn explore_short_endpoint_calls_say_that_the_handler_was_observed() {
     }
 }
 
-/// The `source` of a file that `paths` leave out is not that of an empty file.
+/// The `source` of a file that `paths` leave out is not that of an empty file: its code says so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_short_tells_a_file_left_out_from_an_empty_one() {
     let checkout = Checkout::with_files(&[("a.rs", "fn run() {}\n"), ("empty.rs", "")]).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     for (target, paths, expected) in [
         (
             "a.rs",
             json!(["nowhere/**"]),
-            json!({"path":"a.rs","totalLines":0,"contentHash":null}),
+            json!({"path":"a.rs","totalLines":0}),
         ),
         (
             "empty.rs",
@@ -557,6 +578,11 @@ async fn explore_short_tells_a_file_left_out_from_an_empty_one() {
             &mut session,
             json!({"kind":"file","target":target,"aspects":["source"],"paths":paths}),
             &mut BTreeSet::new(),
+        );
+        assert_eq!(
+            codes(&answer).contains(&"noFileSelected"),
+            paths != json!([]),
+            "{answer}"
         );
         assert_eq!(
             section(&answer, "source")["meta"]["source"],
@@ -577,7 +603,7 @@ async fn explore_short_last_page_says_when_it_does_not_count_earlier_sites() {
     let mut spec = Spec::new(&sources);
     spec.bindings = vec![bind("run", 0, "helper"), bind("run", 1, "helper")];
     let checkout = published(&spec).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     for (target, aspect, other) in [
         ("a.rs::helper", "callers", vec!["macroText"]),
         ("a.rs::run", "callees", vec![]),
@@ -614,7 +640,7 @@ async fn explore_short_last_page_says_when_it_does_not_count_earlier_sites() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_short_labels_name_the_section_they_are_about() {
     let checkout = Checkout::new().await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol",
         "target":"src/lib.rs::target","aspects":["declaration","callers"]}));
     success(&answer);
@@ -643,7 +669,7 @@ async fn explore_short_keeps_unindexed_files_and_unresolved_groups_visible() {
     let mut sources = files();
     sources.push(("web/lost.js", "import './missing.js';\n"));
     let checkout = Checkout::with_files(&sources).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     let answer = compare(
         &mut session,
         json!({"kind":"file","target":"src/new.rs","aspects":["rules"]}),
@@ -701,8 +727,8 @@ async fn explore_short_calls_in_macros_and_closures_are_marked() {
         call.provenance = format!("call-{}", call.caller);
     }
     let checkout = published(&spec).await;
-    let mut session = checkout.session(ToolSet::Explore);
-    let mut tools = checkout.session(ToolSet::Default);
+    let mut session = checkout.session(ToolSet::Default);
+    let mut tools = checkout.session(ToolSet::Classic);
     let marks = |rows: Vec<Value>| -> Vec<(String, &str)> {
         rows.into_iter()
             .map(|row| {
@@ -813,7 +839,7 @@ async fn explore_short_says_that_closure_calls_are_left_out() {
     )]);
     spec.languages = vec![trellis::semantic_evidence::Language::Java];
     let checkout = published(&spec).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     for (offset, limit, unproven, left_out, uncounted) in [
         (0, 20, 2, true, false),
         // A first page counts the whole list.
@@ -879,7 +905,7 @@ fn follow(session: &mut Session, mut arguments: Value) -> Vec<Value> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_short_text_pages_fit_and_reach_every_row() {
     let checkout = crate::explore_row_bytes::checkout().await;
-    let mut wide = checkout.session(ToolSet::Explore);
+    let mut wide = checkout.session(ToolSet::Default);
     let mut narrow = checkout.text_session();
     // The marker, a value only one page's rows share and a next call's pin are facts of the
     // page.

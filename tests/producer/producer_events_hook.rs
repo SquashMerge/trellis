@@ -206,62 +206,45 @@ fn no_daemon() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
 }
 
 fn pending(home: &Path, root: &Path, session: &str) -> Output {
-    pending_with_tools(home, root, session, None)
-}
-
-fn pending_with_tools(home: &Path, root: &Path, session: &str, tools: Option<&str>) -> Output {
-    let mut command = support::cli(home);
-    command
+    support::cli(home)
         .args(["events", "pending", "--session", session, "--workspace"])
-        .arg(root);
-    if let Some(tools) = tools {
-        command.args(["--tools", tools]);
-    }
-    command.output().unwrap()
+        .arg(root)
+        .output()
+        .unwrap()
 }
 
+/// #1744: the poll's payload is `{session, workspace}` and nothing else, a refused payload
+/// delivers nothing, and the sentence names the Explore call.
 #[test]
-fn explore_profile_1775_events_pending_wire_and_delivery() {
+fn events_pending_wire_and_delivery() {
     use trellis::daemon::{client, protocol};
 
-    for tools in [
-        None,
-        Some("explore"),
-        Some("preview"),
-        Some("default"),
-        Some("all"),
-    ] {
-        let (_temp, home, root) = no_daemon();
-        let listener = std::os::unix::net::UnixListener::bind(daemon_socket(&home)).unwrap();
-        let served = std::thread::spawn(move || {
-            let mut stream = trellis::testing::accept_within_backstop(&listener);
-            stream
-                .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
-                .unwrap();
-            let request: protocol::Request = protocol::read_frame(&mut stream).unwrap();
-            protocol::write_frame(
-                &mut stream,
-                &protocol::Reply {
-                    id: request.id,
-                    payload: json!({"result":{"events":[{
+    let (_temp, home, root) = no_daemon();
+    let listener = std::os::unix::net::UnixListener::bind(daemon_socket(&home)).unwrap();
+    let served = std::thread::spawn(move || {
+        let mut stream = trellis::testing::accept_within_backstop(&listener);
+        stream
+            .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
+            .unwrap();
+        let request: protocol::Request = protocol::read_frame(&mut stream).unwrap();
+        protocol::write_frame(
+            &mut stream,
+            &protocol::Reply {
+                id: request.id,
+                payload: json!({"result":{"events":[{
                     "name":"evidence.fresh","timestamp":"t","message":"Trellis: fixture."
                 }],"registered":false,"ready":true}}),
-                },
-            )
-            .unwrap();
-            request
-        });
-        let output = pending_with_tools(&home, &root, SESSION, tools);
-        assert!(output.status.success(), "{}", stderr(&output));
-        assert_eq!(output.stdout, b"Trellis: fixture.\n");
-        let request = served.join().unwrap();
-        assert_eq!(request.operation, "events_pending");
-        let mut expected = json!({"session":SESSION,"workspace":root});
-        if let Some(tools) = tools {
-            expected["toolSet"] = json!(tools);
-        }
-        assert_eq!(request.payload, expected, "{tools:?}");
-    }
+            },
+        )
+        .unwrap();
+        request
+    });
+    let output = pending(&home, &root, SESSION);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(output.stdout, b"Trellis: fixture.\n");
+    let request = served.join().unwrap();
+    assert_eq!(request.operation, "events_pending");
+    assert_eq!(request.payload, json!({"session":SESSION,"workspace":root}));
 
     let world = git_auto_world();
     let socket = trellis::daemon::SocketPaths::new(&support::data_dir(&world.checkout.home)).socket;
@@ -278,30 +261,19 @@ fn explore_profile_1775_events_pending_wire_and_delivery() {
         .unwrap()
         .payload
     };
-    let selections = [
-        ("omitted", None),
-        ("explore", Some("explore")),
-        ("preview", Some("preview")),
-        ("default", Some("default")),
-        ("all", Some("all")),
-    ];
-    for (session, tools) in selections {
-        let first = pending_with_tools(&world.checkout.home, &world.checkout.root, session, tools);
-        assert!(
-            first.status.success() && first.stdout.is_empty(),
-            "{}",
-            stderr(&first)
-        );
-    }
-    trellis::testing::wait_until("all rendering selections have a baseline", || {
-        selections.iter().all(|(session, _)| {
-            let reply = raw(json!({"session":session,"workspace":world.checkout.root}));
-            assert_eq!(reply["result"]["registered"], false, "{reply}");
-            assert_eq!(reply["result"]["events"], json!([]), "{reply}");
-            reply["result"]["ready"] == true
-        })
+    let poll = || pending(&world.checkout.home, &world.checkout.root, SESSION);
+    let first = poll();
+    assert!(
+        first.status.success() && first.stdout.is_empty(),
+        "{}",
+        stderr(&first)
+    );
+    trellis::testing::wait_until("the session has a baseline", || {
+        let reply = raw(json!({"session":SESSION,"workspace":world.checkout.root}));
+        assert_eq!(reply["result"]["registered"], false, "{reply}");
+        assert_eq!(reply["result"]["events"], json!([]), "{reply}");
+        reply["result"]["ready"] == true
     });
-    assert_eq!(hook_status(&world)["hookSessions"], 5);
     world.emitting();
     let imported = world.run(&[]);
     assert_eq!(
@@ -311,80 +283,39 @@ fn explore_profile_1775_events_pending_wire_and_delivery() {
         stderr(&imported)
     );
 
-    // Refused selections must not consume this session's pending event.
-    for invalid in [
-        Value::Null,
-        json!(7),
-        json!([]),
-        json!({}),
-        json!("full"),
-        json!("unknown"),
-    ] {
-        let refused =
-            raw(json!({"session":"omitted","workspace":world.checkout.root,"toolSet":invalid}));
-        assert!(
-            refused["error"]
-                .as_str()
-                .unwrap()
-                .starts_with("invalid_request: toolSet must be default, all, explore or preview"),
-            "{refused}"
-        );
-    }
-    let refused = raw(
-        json!({"session":"omitted","workspace":world.checkout.root,"toolSet":"explore","extra":true}),
-    );
-    assert!(
-        refused["error"]
-            .as_str()
-            .unwrap()
-            .starts_with("invalid_request"),
-        "{refused}"
+    // A refused payload must not consume this session's pending event.
+    let refused =
+        raw(json!({"session":SESSION,"workspace":world.checkout.root,"toolSet":"default"}));
+    assert_eq!(
+        refused["error"],
+        "invalid_request: events_pending takes only session and workspace"
     );
 
-    for (session, tools) in selections {
-        let mut lines = String::new();
-        trellis::testing::wait_until("the selected guidance delivers fresh evidence", || {
-            let output =
-                pending_with_tools(&world.checkout.home, &world.checkout.root, session, tools);
-            assert!(output.status.success(), "{}", stderr(&output));
-            lines.push_str(std::str::from_utf8(&output.stdout).unwrap());
-            !lines.is_empty()
-        });
-        assert_eq!(lines.lines().count(), 1, "{lines}");
-        assert!(
-            lines.starts_with("Trellis: JavaScript semantic evidence is fresh at index revision "),
-            "{lines}"
-        );
-        let guidance = if matches!(tools, Some("explore" | "preview")) {
-            "trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"declaration\"]}"
-        } else {
-            "trellis_workspace_describe"
-        };
-        assert!(
-            lines.ends_with(&format!("{guidance} has the details.\n")),
-            "{lines}"
-        );
-        // A rendering selection is not session identity: none registers or redelivers.
-        for next_tools in [
-            None,
-            Some("explore"),
-            Some("preview"),
-            Some("default"),
-            Some("all"),
-        ] {
-            let mut payload = json!({"session":session,"workspace":world.checkout.root});
-            if let Some(tools) = next_tools {
-                payload["toolSet"] = json!(tools);
-            }
-            let next = raw(payload);
-            assert_eq!(
-                next["result"],
-                json!({"events":[],"registered":false,"ready":true}),
-                "{next}"
-            );
-        }
-    }
-    assert_eq!(hook_status(&world)["hookSessions"], 5);
+    let mut lines = String::new();
+    trellis::testing::wait_until("the poll delivers fresh evidence", || {
+        let output = poll();
+        assert!(output.status.success(), "{}", stderr(&output));
+        lines.push_str(std::str::from_utf8(&output.stdout).unwrap());
+        !lines.is_empty()
+    });
+    assert_eq!(lines.lines().count(), 1, "{lines}");
+    assert!(
+        lines.starts_with("Trellis: JavaScript semantic evidence is fresh at index revision "),
+        "{lines}"
+    );
+    assert!(
+        lines.ends_with(
+            "trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"declaration\"]} has the details.\n"
+        ),
+        "{lines}"
+    );
+    let next = raw(json!({"session":SESSION,"workspace":world.checkout.root}));
+    assert_eq!(
+        next["result"],
+        json!({"events":[],"registered":false,"ready":true}),
+        "{next}"
+    );
+    assert_eq!(hook_status(&world)["hookSessions"], 1);
     assert_eq!(world.run_ids().len(), 1, "only the owner's manual run");
     assert!(auto_records(&world).is_empty());
 }

@@ -811,6 +811,10 @@ pub(crate) fn native_js_kind(n: Node<'_>) -> Option<&'static str> {
     Some(match n.kind() {
         "class_declaration" | "class" => "type",
         "method_definition" => "method",
+        // #1886: with no name, a function expression is what an arrow function is.
+        "function_expression" | "generator_function" if n.child_by_field_name("name").is_none() => {
+            "anonymousFunction"
+        }
         "function_declaration"
         | "function_expression"
         | "generator_function_declaration"

@@ -16,7 +16,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use trellis::daemon::hook_turn::{BASELINE_IDLE, Phase, TurnArgs};
+use trellis::daemon::hook_turn::{BASELINE_IDLE, BORROW_RESERVE, DIFF_RESERVE, Phase, TurnArgs};
 use trellis::daemon::registry::{CheckoutOptions, CheckoutRegistry, CheckoutRuntime};
 use trellis::model::IndexPin;
 use trellis::store::{
@@ -217,7 +217,7 @@ fn the_hook_reports_exactly_the_deviation_a_turn_added() {
     );
     assert!(rows(text, "fixed").is_empty(), "{text}");
     assert!(
-        text.ends_with("trellis_rules_explain explains a row."),
+        text.ends_with("Trellis's MCP tools explain a row."),
         "{text}"
     );
 
@@ -396,6 +396,12 @@ fn a_result_reaches_the_agent_once_and_fail_on_new_blocks_once() {
     silent(&continued(&["--client", "codex"]));
 }
 
+/// A bound no turn here reaches, however busy the host is.
+const LONG: Duration = Duration::from_secs(60);
+
+/// A turn's clock: the real one until a test sets the instant it stops at.
+type StoppedAt = Arc<std::sync::OnceLock<Instant>>;
+
 /// A checkout served by an in-process registry, settled with its head's core built.
 struct InProcess {
     _base: tempfile::TempDir,
@@ -490,12 +496,25 @@ impl InProcess {
         turn: Option<&str>,
         wait: Duration,
     ) -> tokio::task::JoinHandle<(Value, Duration)> {
+        let deadline = Instant::now() + TurnArgs::daemon_budget(wait);
+        self.spawn_turn_on(session, phase, turn, deadline, StoppedAt::default())
+    }
+
+    /// [`Self::spawn_turn_as`] by `deadline`, on a clock that a test can stop.
+    fn spawn_turn_on(
+        &self,
+        session: &str,
+        phase: Phase,
+        turn: Option<&str>,
+        deadline: Instant,
+        clock: StoppedAt,
+    ) -> tokio::task::JoinHandle<(Value, Duration)> {
         let args = TurnArgs {
             phase,
             session: session.into(),
             turn: turn.map(str::to_owned),
             agent: None,
-            wait,
+            wait: LONG,
         };
         let (registry, runtime, key) = (
             self.registry.clone(),
@@ -505,13 +524,42 @@ impl InProcess {
         let handle = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             let started = Instant::now();
-            let deadline = started + TurnArgs::daemon_budget(wait);
+            let now = || clock.get().copied().unwrap_or_else(Instant::now);
             let outcome = trellis::daemon::registry::hook_turn(
-                &registry, &handle, &runtime, &key, &args, deadline,
+                &registry, &handle, &runtime, &key, &args, &now, deadline,
             )
             .unwrap();
             (outcome, started.elapsed())
         })
+    }
+
+    /// One `hook_turn` whose clock stops `reserve` before its deadline once it reached `point`,
+    /// where its wait for the Architecture owner ends: it then answers without the owner, and
+    /// no real time, on however busy a host, passes the deadline (#1887).
+    async fn turn_out_of_owner_time(
+        &self,
+        phase: Phase,
+        turn: &str,
+        point: &'static str,
+        reserve: Duration,
+    ) -> Value {
+        let deadline = Instant::now() + LONG;
+        let clock = StoppedAt::default();
+        let stop = clock.clone();
+        self.registry
+            .lock()
+            .await
+            .set_turn_hook_for_tests(Arc::new(move |seen| {
+                if seen == point {
+                    let _ = stop.set(deadline - reserve);
+                }
+            }));
+        let (outcome, _) = self
+            .spawn_turn_on("s", phase, Some(turn), deadline, clock.clone())
+            .await
+            .unwrap();
+        assert!(clock.get().is_some(), "{point} was not reached: {outcome}");
+        outcome
     }
 
     /// Pause `hook_turn` once at `point`: the returned receiver hears it arrive, and the
@@ -546,9 +594,12 @@ impl InProcess {
     /// `session`'s begin of turn `turn`: the turn start, and whether its baseline borrowed the
     /// start's result (part 3).
     async fn begin_as(&self, session: &str, turn: &str) -> (IndexPin, bool) {
-        let outcome = self
-            .turn_as(session, Phase::Begin, turn, Duration::from_secs(2))
-            .await;
+        let outcome = self.turn_as(session, Phase::Begin, turn, LONG).await;
+        Self::recorded(&outcome)
+    }
+
+    /// What a begin that recorded its baseline answered, as [`Self::begin_as`].
+    fn recorded(outcome: &Value) -> (IndexPin, bool) {
         assert_eq!(outcome["outcome"], "recorded", "{outcome}");
         let pin = serde_json::from_value(json!({"indexGeneration": outcome["indexGeneration"],
             "indexRevision": outcome["indexRevision"]}))
@@ -557,9 +608,7 @@ impl InProcess {
     }
 
     async fn begin_of(&self, turn: Option<&str>) -> IndexPin {
-        let (outcome, _) = self
-            .turn_of(Phase::Begin, turn, Duration::from_secs(2))
-            .await;
+        let (outcome, _) = self.turn_of(Phase::Begin, turn, LONG).await;
         assert_eq!(outcome["outcome"], "recorded", "{outcome}");
         serde_json::from_value(json!({"indexGeneration": outcome["indexGeneration"],
             "indexRevision": outcome["indexRevision"]}))
@@ -567,7 +616,7 @@ impl InProcess {
     }
 
     /// Begin turn `turn` at a new head whose result the Architecture owner is held building:
-    /// begin waits for it within its bound, then records the pin only. The owner is released
+    /// begin runs out of time to wait for it, and records the pin only. The owner is released
     /// once begin returns.
     async fn begin_pin_only(&self, turn: &str) -> IndexPin {
         let hold = OwnerHold::at(&self.runtime, "architecture_build_started");
@@ -578,7 +627,11 @@ impl InProcess {
             .await
             .unwrap()
             .expect("the owner builds the new head");
-        let (start, borrowed) = self.begin_as("s", turn).await;
+        let outcome = self
+            .turn_out_of_owner_time(Phase::Begin, turn, "begin_settled", BORROW_RESERVE)
+            .await;
+        assert_no_read_waited(&hold.waits);
+        let (start, borrowed) = Self::recorded(&outcome);
         assert!(!borrowed, "the start's result was still being built");
         self.runtime
             .browser_scheduler()
@@ -684,6 +737,8 @@ impl InProcess {
 struct OwnerHold {
     reached: std::sync::mpsc::Receiver<()>,
     release: std::sync::mpsc::Sender<()>,
+    /// How many reads began to wait for the owner.
+    waits: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl OwnerHold {
@@ -691,10 +746,15 @@ impl OwnerHold {
         let (reached_tx, reached) = std::sync::mpsc::channel();
         let (release, release_rx) = std::sync::mpsc::channel::<()>();
         let release_rx = std::sync::Mutex::new(release_rx);
+        let waits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = waits.clone();
         runtime
             .browser_scheduler()
             .unwrap()
             .set_architecture_hook_for_tests(Arc::new(move |seen| {
+                if seen == "architecture_read_waiting" {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
                 if seen == point {
                     let _ = reached_tx.send(());
                     let _ = release_rx
@@ -703,13 +763,27 @@ impl OwnerHold {
                         .recv_timeout(trellis::testing::HANG_BACKSTOP);
                 }
             }));
-        Self { reached, release }
+        Self {
+            reached,
+            release,
+            waits,
+        }
     }
 }
 
-/// Test 6 (A3): with the Architecture owner held mid-build, grade answers `building` within
-/// its bound; with the worker held on a watcher hint, `catching_up`. Once released, the same
-/// turn is graded.
+/// A turn whose time for the owner has ended must not wait for it: that would spend the reserve
+/// it keeps for its answer (#1887). `waits` is [`OwnerHold::waits`].
+fn assert_no_read_waited(waits: &std::sync::atomic::AtomicUsize) {
+    assert_eq!(
+        waits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the turn waited for the owner in its reserve"
+    );
+}
+
+/// Test 6 (A3): with the Architecture owner held mid-build, grade answers `building` when its
+/// time to wait for the owner ends; with the worker held on a watcher hint, `catching_up`. Once
+/// released, the same turn is graded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_owner_or_watcher_is_not_checked_within_the_bound() {
     let fixture = InProcess::new(CLEAN).await;
@@ -721,24 +795,28 @@ async fn a_held_owner_or_watcher_is_not_checked_within_the_bound() {
         .await
         .unwrap()
         .expect("the owner builds the new head");
-    let wait = Duration::from_secs(1);
-    // A fixed margin over the bound: the hook's wait never stretches past it.
-    let bound = wait + Duration::from_secs(5);
-    let (outcome, took) = fixture.turn(Phase::Grade, "p1", wait).await;
+    // The owner is still held when this returns.
+    let outcome = fixture
+        .turn_out_of_owner_time(Phase::Grade, "p1", "grade_settled", DIFF_RESERVE)
+        .await;
+    assert_no_read_waited(&hold.waits);
     assert_eq!(
         outcome,
         json!({"outcome": "not_checked", "reason": "building"}),
         "{outcome}"
     );
-    assert!(took < bound, "{took:?}");
     hold.release.send(()).unwrap();
     let (outcome, _) = fixture
         .turn(Phase::Grade, "p1", Duration::from_secs(60))
         .await;
     assert_eq!(outcome["report"]["counts"]["new"], 1, "{outcome}");
 
-    // The worker holds a watcher hint: the checkout has not captured the disk.
+    // The worker holds a watcher hint: the checkout has not captured the disk. Real time does
+    // no harm here: past the deadline, a held worker is always `catching_up`.
     let (resume, worker) = hold_watcher(&fixture).await;
+    let wait = Duration::from_secs(1);
+    // A fixed margin over the bound: the hook's wait never stretches past it.
+    let bound = wait + Duration::from_secs(5);
     let (outcome, took) = fixture.turn(Phase::Grade, "p1", wait).await;
     assert_eq!(
         outcome,
@@ -997,9 +1075,7 @@ async fn turn_baselines_expire_at_the_lifecycle_tick() {
         1
     );
     assert_eq!(tick(start + BASELINE_IDLE).await, 0);
-    let (outcome, _) = fixture
-        .turn(Phase::Grade, "p1", Duration::from_secs(2))
-        .await;
+    let (outcome, _) = fixture.turn(Phase::Grade, "p1", LONG).await;
     assert_eq!(outcome["reason"], "no_baseline", "{outcome}");
 }
 
@@ -1054,6 +1130,8 @@ async fn a_failed_begin_leaves_no_baseline_from_the_previous_turn() {
 /// The Architecture owner's waits for the base and the head draw from one cutoff, which keeps
 /// the diff's reserve: with the owner held and neither core built, grade answers `building`
 /// before its own deadline rather than spending the reserve on the second wait and timing out.
+/// This one runs in real time, with the 1 s reserve as its margin: on a stopped clock, two
+/// waits that each took the whole time would look the same as two that share it (#1887).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_base_and_head_waits_share_one_cutoff() {
     let fixture = InProcess::new(CLEAN).await;
@@ -1204,11 +1282,12 @@ async fn a_begin_past_its_deadline_records_nothing() {
     let fixture = InProcess::new(CLEAN).await;
     fixture.begin_of(None).await;
     let (reached, release) = fixture.pause_at("begin_committing").await;
-    let wait = Duration::from_secs(1);
-    let begin = fixture.spawn_turn(Phase::Begin, None, wait);
+    let deadline = Instant::now() + LONG;
+    let clock = StoppedAt::default();
+    let begin = fixture.spawn_turn_on("s", Phase::Begin, None, deadline, clock.clone());
     arrived(reached).await;
-    // Hold the begin until its whole bound has passed.
-    tokio::time::sleep(wait).await;
+    // The begin is held here until its deadline has come.
+    clock.set(deadline).unwrap();
     release.send(()).unwrap();
     let (outcome, _) = begin.await.unwrap();
     assert_eq!(

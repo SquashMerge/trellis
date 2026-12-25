@@ -61,12 +61,22 @@ impl Request {
 }
 
 /// One outcome's envelope at the admitted basis. Messages are static server text.
-fn envelope(id: &Value, pin: IndexPin, view: &str, outcome: &str, message: &str) -> Value {
+pub(super) fn envelope(
+    id: &Value,
+    pin: IndexPin,
+    view: &str,
+    outcome: &str,
+    message: &str,
+) -> Value {
     json!({"schemaVersion":1,"requestId":id,
         "evidenceBasis":{"indexGeneration":pin.index_generation.to_string(),"indexRevision":pin.index_revision},
         "data":{"outcome":outcome,"view":view,"generation":null,"message":message},
         "warnings":[],"partial":false,"truncated":false,"truncationReason":null})
 }
+
+/// The first check's refusal, in both contracts.
+pub(super) const STALE: &str = "expectedBasis is not the current index snapshot. Read the target \
+     again at the evidenceBasis of this answer.";
 
 /// What the read decided: an answer, or a target to record once the read has finished.
 pub enum Checked {
@@ -89,43 +99,10 @@ pub fn check(
     };
     // The deep link's first check: a target read at another snapshot is refused.
     if expected.is_some_and(|expected| expected != pin) {
-        return answer(
-            "stale",
-            "expectedBasis is not the current index snapshot. Read the target again at the \
-             evidenceBasis of this answer.",
-        );
+        return answer("stale", STALE);
     }
-    let target = match request {
-        Request::Source { path, line } => {
-            match response.mcp_source(path, *line, *line, Some(pin), None) {
-                Ok(Some(_)) => ViewTarget::Source {
-                    path: path.clone(),
-                    line: *line,
-                },
-                Ok(None) => return answer("not_found", "No indexed file at that path."),
-                // Every typed reason the cached line cannot be read is a target that
-                // cannot be shown (#818), never a failure.
-                Err(error) => match error.downcast_ref::<SourceRangeRejected>() {
-                    Some(reason) => {
-                        return answer(
-                            "invalid",
-                            match reason {
-                                SourceRangeRejected::LineAbsent => {
-                                    "The line is past the end of the indexed file."
-                                }
-                                SourceRangeRejected::ByteCap | SourceRangeRejected::LineCap => {
-                                    "The line is longer than 16 KiB, so it cannot be shown."
-                                }
-                                SourceRangeRejected::NotUtf8 => {
-                                    "The indexed line is not UTF-8 text."
-                                }
-                            },
-                        );
-                    }
-                    None => return Err(error),
-                },
-            }
-        }
+    let checked = match request {
+        Request::Source { path, line } => check_source(response, pin, path, *line)?,
         Request::Symbol {
             class,
             symbol_id,
@@ -154,47 +131,105 @@ pub fn check(
                 }
                 (None, None) => unreachable!("validated selector"),
             };
-            let Some((_, symbol)) = response.symbol_at(&symbol_id, Some(pin))? else {
-                return answer("not_found", "No indexed declaration has that symbol ID.");
-            };
-            if *class {
-                let request = crate::class_diagram::ClassDiagramRequest {
-                    seed: symbol_id.clone(),
-                    expected_revision: pin,
-                    expanded: vec![],
-                    include_unmatched: false,
-                    include_hierarchy: false,
-                };
-                match response.class_diagram_at(&request) {
-                    Ok(_) => {}
-                    Err(error) => {
-                        match error.downcast_ref::<crate::class_diagram::InvalidRequest>() {
-                            Some(crate::class_diagram::InvalidRequest(message)) => {
-                                return answer("invalid", message);
-                            }
-                            None => return Err(error),
-                        }
-                    }
-                }
-                ViewTarget::Class { symbol_id }
-            } else {
-                if !matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method) {
-                    return answer("invalid", "A sequence starts at a function or method.");
-                }
-                // The deep link's own read: the sequence must be admitted for this exact seed.
-                match response.sequence_at(&symbol_id, pin, false)? {
-                    Some(sequence) if sequence.seed.id == symbol_id => {}
-                    _ => return answer("not_found", "No indexed sequence for that symbol ID."),
-                }
-                ViewTarget::Sequence { symbol_id }
-            }
+            check_symbol(response, pin, *class, symbol_id)?
         }
     };
-    Ok(Checked::Show(
-        envelope(id, pin, view, "recorded", "Recorded."),
-        target,
-        pin,
-    ))
+    Ok(checked_answer(id, pin, view, checked))
+}
+
+/// Why a target cannot be shown: the outcome, and its static message.
+pub(super) type Refusal = (&'static str, &'static str);
+
+/// The answer for one checked target: recorded once the read has finished, or refused.
+pub(super) fn checked_answer(
+    id: &Value,
+    pin: IndexPin,
+    view: &str,
+    checked: Result<ViewTarget, Refusal>,
+) -> Checked {
+    match checked {
+        Ok(target) => Checked::Show(
+            envelope(id, pin, view, "recorded", "Recorded."),
+            target,
+            pin,
+        ),
+        Err((outcome, message)) => Checked::Answer(envelope(id, pin, view, outcome, message)),
+    }
+}
+
+/// One line of an indexed file, read as the browser's source view reads it.
+pub(super) fn check_source(
+    response: &CheckoutEvidence,
+    pin: IndexPin,
+    path: &str,
+    line: u64,
+) -> anyhow::Result<Result<ViewTarget, Refusal>> {
+    let message = match response.mcp_source(path, line, line, Some(pin), None) {
+        Ok(Some(_)) => {
+            return Ok(Ok(ViewTarget::Source {
+                path: path.to_owned(),
+                line,
+            }));
+        }
+        Ok(None) => return Ok(Err(("not_found", "No indexed file at that path."))),
+        // Every typed reason the cached line cannot be read is a target that
+        // cannot be shown (#818), never a failure.
+        Err(error) => match error.downcast_ref::<SourceRangeRejected>() {
+            Some(SourceRangeRejected::LineAbsent) => {
+                "The line is past the end of the indexed file."
+            }
+            Some(SourceRangeRejected::ByteCap | SourceRangeRejected::LineCap) => {
+                "The line is longer than 16 KiB, so it cannot be shown."
+            }
+            Some(SourceRangeRejected::NotUtf8) => "The indexed line is not UTF-8 text.",
+            None => return Err(error),
+        },
+    };
+    Ok(Err(("invalid", message)))
+}
+
+/// One declaration's Sequence or Class diagram, admitted by the browser's own read of it.
+pub(super) fn check_symbol(
+    response: &CheckoutEvidence,
+    pin: IndexPin,
+    class: bool,
+    symbol_id: String,
+) -> anyhow::Result<Result<ViewTarget, Refusal>> {
+    let Some((_, symbol)) = response.symbol_at(&symbol_id, Some(pin))? else {
+        return Ok(Err((
+            "not_found",
+            "No indexed declaration has that symbol ID.",
+        )));
+    };
+    if class {
+        let request = crate::class_diagram::ClassDiagramRequest {
+            seed: symbol_id.clone(),
+            expected_revision: pin,
+            expanded: vec![],
+            include_unmatched: false,
+            include_hierarchy: false,
+        };
+        if let Err(error) = response.class_diagram_at(&request) {
+            return match error.downcast_ref::<crate::class_diagram::InvalidRequest>() {
+                Some(crate::class_diagram::InvalidRequest(message)) => {
+                    Ok(Err(("invalid", *message)))
+                }
+                None => Err(error),
+            };
+        }
+        return Ok(Ok(ViewTarget::Class { symbol_id }));
+    }
+    if !matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method) {
+        return Ok(Err((
+            "invalid",
+            "A sequence starts at a function or method.",
+        )));
+    }
+    // The deep link's own read: the sequence must be admitted for this exact seed.
+    Ok(match response.sequence_at(&symbol_id, pin, false)? {
+        Some(sequence) if sequence.seed.id == symbol_id => Ok(ViewTarget::Sequence { symbol_id }),
+        _ => Err(("not_found", "No indexed sequence for that symbol ID.")),
+    })
 }
 
 /// A checked target waiting for its call's final successful send decision.

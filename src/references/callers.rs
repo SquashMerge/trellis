@@ -30,7 +30,7 @@ impl<'a> Callers<'a> {
         Ok(Self::with_keys(doc, &keys))
     }
     pub(crate) fn with_keys(doc: &'a DocumentInput, keys: &BTreeMap<String, String>) -> Self {
-        let owners = doc
+        let mut owners: BTreeMap<_, _> = doc
             .declarations
             .iter()
             .filter(|d| crate::metrics::callable(&d.kind))
@@ -46,6 +46,15 @@ impl<'a> Callers<'a> {
                 ))
             })
             .collect();
+        // The caller of a call in an unnamed `function` is what is around it (#1886).
+        for (id, holder) in crate::closures::around_unnamed_functions(
+            &doc.declarations,
+            crate::closures::is_executable,
+        ) {
+            if let Some(caller) = owners.get(holder.syntax_id.as_str()).cloned() {
+                owners.insert(id, caller);
+            }
+        }
         Self {
             calls: doc
                 .calls

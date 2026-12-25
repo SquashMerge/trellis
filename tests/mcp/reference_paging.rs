@@ -140,7 +140,7 @@ async fn reference_paging_pinned_pages_list_calls_then_every_reference_once() {
         ..
     } = ReferenceCheckout::publish_repeated(true, REFERENCES);
     let checkout = Checkout::published(temp, identity, topology).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session(ToolSet::Classic);
     for (tool, root) in [
         ("trellis_incoming_calls", &target),
         ("trellis_outgoing_calls", &caller),
@@ -244,7 +244,7 @@ async fn reference_paging_producer_segment_ends_and_basis() {
         .await
         .runtime(&checkout.identity.root_key)
         .unwrap();
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session(ToolSet::Classic);
     let end = usize::from(REFERENCES);
     for (tool, root) in [
         ("trellis_incoming_calls", &target),
@@ -503,7 +503,7 @@ async fn reference_paging_graph_handoff_reaches_every_retained_subject() {
         ..
     } = ReferenceFanout::publish();
     let checkout = Checkout::published(temp, identity, topology).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session(ToolSet::Classic);
     for compact in [false, true] {
         for (direction, root, tool) in [
             ("callees", &entry, "trellis_outgoing_calls"),

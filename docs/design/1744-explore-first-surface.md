@@ -18,6 +18,17 @@ One thing is still open: **how `trellis_show` fits with Combine**, which is deci
 No product code and no contract text are in this change. Section 6 lists the amendments, each
 written and ratified with its slice.
 
+**Changed by the owner on 2026-12-24** ([ruling](https://github.com/SquashMerge/trellis/issues/1744#issuecomment-8052241351)).
+Slices 7 to 9 below read differently now, and the ruling wins:
+
+- **Slice 7:** Explore, `trellis_search` and the retargeted `trellis_show` become the only tool
+  set. There is no `full` set, no `install --tools full`, and no frozen copy of the old text.
+- **Slice 9,** the removal, follows right after slice 7 in its own PR. It waits for neither the
+  benchmark nor a review of its report.
+- **Slice 8,** the benchmark, runs on the new set before 0.3 is released. Its arm with the old
+  tools uses a build from before the removal. If the new set does worse, Explore gets fixed.
+- A loss beyond N1 to N7 (section 8) needs the owner's approval before the removal.
+
 ## The direction (owner, 2026-12-17)
 
 [#1744](https://github.com/SquashMerge/trellis/issues/1744): the agent-facing MCP surface
@@ -116,7 +127,7 @@ The `trellis_propose_rules` MCP prompt stays. Its text changes per profile (§5)
   `trellis query` keeps `--semantic-producer-id`.
 - `compact`. Explore uses `detail`, and search rows are always compact.
 - rules check `status`.
-- `includeExternal`. Explore callees keep their `externalOmitted` count.
+- `includeExternal`. Explore callees always name external calls, in both forms.
 - `includeElsewhere`. §2.4 replaces it.
 
 ### 1.1 Filter parity

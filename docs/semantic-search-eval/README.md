@@ -19,58 +19,33 @@ The Candle parity check ([semantic-search-candle.md](../semantic-search-candle.m
 
 - `results/cards.jsonl`, `results/emb/`, `results/eval.json`, `eval/queries.json`
 - `scripts/`, `venv/`, `models/voyage-4-nano/`
-- `verified-download-manifest.json` and `local-manifest.json` (which keeps literal local inputs such as the original workspace path that [`reference-corpus.json`](reference-corpus.json) stores only as hashes)
+- `verified-download-manifest.json` and `KEEP.md`
+
+Keep it in a permanent folder, outside any one issue's evidence: it has been lost twice.
 
 [`reference-corpus.json`](reference-corpus.json) and `tools/semantic-search/check-parity.py` pin identical SHA-256 digests for the source commit, cards, queries, ordered IDs, harness scripts, Python packages, `.npy` vectors, `eval.json`, and model pin manifest.
 
-**Restoration history (#1323):** The original #214 evidence root was lost in November 2026 with no backup. #1323 rebuilt it by the original method, using the four harness scripts committed in [`tools/semantic-search/reference/`](../../tools/semantic-search/reference/) and the original package resolution timestamp. `scripts/evaluate.py`, `results/cards.jsonl`, and all four `voyage-4-nano` `.npy` arrays match the original pins byte for byte; `results/eval.json` was regenerated for `voyage-4-nano` alone, without the other models' entries, which the checker never reads.
+**Restoration history (#1323):** The original #214 evidence root was lost in November 2026 with no backup. #1323 rebuilt it by the original method, using the four harness scripts committed in [`tools/semantic-search/reference/`](../../tools/semantic-search/reference/) and the original package resolution timestamp. `scripts/evaluate.py`, `results/cards.jsonl`, and all four `voyage-4-nano` `.npy` arrays match the original pins byte for byte; `results/eval.json` was regenerated for `voyage-4-nano` alone, without the other models' entries, which the checker never reads. That copy was deleted in December 2026, and #1904 made the rebuild independent of the folder.
 
 ### Rebuilding the reference corpus
 
-Run every step from the evidence root `<root>`, and run build and embedding steps under the shared heavy-run lease. Never run the `693c32c` `trellis` binary under your real `HOME`, and never substitute an installed `trellis` (its extractor and IDs differ).
+One command rebuilds the corpus in any folder. It needs an ARM64 Mac with `git`, `cargo` from [`rustup`](https://rustup.rs) (the snapshot pins its own toolchain) and [`uv`](https://docs.astral.sh/uv/). Run it under the shared heavy-run lease:
 
-1. **Copy harness scripts:** Copy all four files from `tools/semantic-search/reference/` into `<root>/scripts/` unchanged (their exact SHA-256s are pinned in `reference-corpus.json` and `SOURCE_HASHES`).
-2. **Create the venv:** Run `uv venv --python 3.12 <root>/venv`, then `uv pip install --python <root>/venv/bin/python --exclude-newer 2026-10-19T19:33:00Z` with the package list in `environment.resolution`. Verify resolved versions against `environment.packages`. Run every later Python step with `<root>/venv/bin/python -I`.
-3. **Build the `693c32c` indexer binary** outside any checkout (`rust-toolchain.toml` in the archive selects Rust `1.99.1`):
+```sh
+python3 tools/semantic-search/rebuild-reference.py --root <root>
+```
 
-   ```sh
-   mkdir <scratch>/src-693c32c
-   git -C <trellis checkout> archive 693c32cb2d47a16cf69c8265ae7a1291b71fbd93 | tar -x -C <scratch>/src-693c32c
-   (cd <scratch>/src-693c32c && CARGO_TARGET_DIR=<scratch>/target cargo build --locked --release --bin trellis)
-   cp <scratch>/target/release/trellis <root>/trellis-693c32c
-   ```
+- **What it does:** it builds the `693c32c` `trellis`, indexes that commit's snapshot in a private `HOME`, and makes the cards, the vectors (on the Mac's GPU) and the evaluation with the pinned scripts, Python packages and model.
+- **What it checks:** every result against [`reference-corpus.json`](reference-corpus.json). It stops at the first difference, before the vectors if the cards differ.
+- **After an interruption:** start it again. A step whose result is already right is skipped.
+- **Downloads first:** `--downloads-only` fetches the packages and the model; that part needs no lease.
+- **Time:** about 10 minutes from nothing on the reference Mac, downloads included (2026-12-24).
 
-4. **Index at the recorded canonical workspace path:** Because the archive has no `.git`, every `sid:v1` ID hashes the canonical workspace path (`workspaceRoot` in `local-manifest.json`). That path may belong to someone's real directory, so the script refuses if the path already exists, claims the highest missing directory with an exclusive `mkdir`, and removes only what it created. Run it as one script; it stops at the first error:
+The release-gate check above covers the cards, queries, vectors, evaluation, scripts and model pin manifest. It doesn't check `models/` or `venv/`; the rebuild command does, and repeats only what is missing or wrong.
 
-   ```sh
-   set -e
-   W='<workspaceRoot from local-manifest.json>'
-   exists() { [ -e "$1" ] || [ -L "$1" ]; }
-   top=$W
-   while ! exists "$(dirname "$top")"; do top=$(dirname "$top"); done
-   created=
-   mkdir "$top" || { echo "refusing: $top already exists or cannot be created" >&2; exit 1; }
-   created=$top
-   [ "$top" = "$W" ] || mkdir -p "$W"
-   git -C <trellis checkout> archive 693c32cb2d47a16cf69c8265ae7a1291b71fbd93 | tar -x -C "$W"
-   HOME=<root>/home XDG_CACHE_HOME= <root>/trellis-693c32c index --workspace "$W"
-   ```
+**The folder can be anywhere.** The snapshot has no `.git`, so its source-set ID is a hash of its folder's path, and every `sid:v1` declaration ID hashes that ID. The IDs are in the cards and the query answers, and their order shapes the cards. The corpus therefore uses the recorded `inputs.sourceSetId` as a **fixed name**: after indexing, the command copies what the cards need out of the index and recomputes each ID with that name. `source-set:v1:path-79e73f12…` was once the hash of a real folder's path; that folder isn't needed and no step uses it.
 
-   (`exists` checks `-L` to catch dangling symlinks; `top` finds the highest non-existent ancestor; `created` is set only after the exclusive `mkdir` succeeds.)
-
-   Then stop only that run's daemon (verify `<root>/trellis-693c32c daemon` with `ps -axo pid,command` before signaling its PID) and clean up only what this run created (`if [ -n "$created" ]; then rm -rf "$created"; fi`). The index key must equal `inputs.indexKey` (`79e73f12…`), and the index's source set must equal `inputs.sourceSetId`.
-5. **Generate cards:** Run `python scripts/cards.py <index.db> results/cards.jsonl` where `<index.db>` is `<root>/home/Library/Caches/dev.squashmerge.trellis/indexes/<index key>/index.db`. The output must match `cards.sha256` byte for byte; stop if it differs.
-6. **Fetch pinned model:** Run `HF_HOME=<root>/hf-home python scripts/download.py <root>/models voyage-4-nano` (fetches evaluation pin `433ece5e`). Verify the weight SHA-256 matches the pin and every Candle runtime file is byte-identical to the snapshot; record both in `verified-download-manifest.json`.
-7. **Embed and evaluate:** Copy `docs/semantic-search-eval/queries.json` to `eval/queries.json`, then run:
-
-   ```sh
-   <root>/venv/bin/python -I scripts/embed.py voyage-4-nano <root>/models results/cards.jsonl eval/queries.json results/emb a,b,c 512
-   <root>/venv/bin/python -I scripts/evaluate.py results/cards.jsonl eval/queries.json results/emb results/eval.json voyage-4-nano
-   ```
-
-   The reference was made on `mps`.
-
-8. **Update pins if changed:** A rebuild that does not reproduce the pinned vector hashes is a new reference, not a restore, and replaces the reference only with a recorded complete CPU and Metal parity re-run. Update `reference-corpus.json` and `check-parity.py`'s `SOURCE_HASHES` together.
+**Changing the reference:** a rebuild that doesn't reproduce the pinned vector hashes is a new reference, not a restore. It replaces the reference only with a recorded complete CPU and Metal parity re-run. Update `reference-corpus.json` and `check-parity.py`'s `SOURCE_HASHES` together.
 
 ## Historical 50-query evaluation set (`queries.json`)
 

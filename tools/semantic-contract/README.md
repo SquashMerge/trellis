@@ -96,7 +96,7 @@ Tests pass `{id, baseline, mutate, expectedAssertion, expectedCode, expectedFiel
 
 ## Production native capture (`native-capture`)
 
-`native-inventory.mjs` currently admits `trellis.native.syntax@native-v21` with `EXTRACTION_INPUTS = []` for Java, Rust, Python, JavaScript, and TypeScript (older descriptors are rejected, and a Rust test checks exact table parity).
+`native-inventory.mjs` currently admits `trellis.native.syntax@native-v22` with `EXTRACTION_INPUTS = []` for Java, Rust, Python, JavaScript, and TypeScript (older descriptors are rejected, and a Rust test checks exact table parity).
 
 Build once with `test-support` in an isolated target directory:
 
@@ -139,7 +139,7 @@ python3 tools/semantic-contract/qualify-performance.py --report /path/to/report.
 python3 -m unittest discover -s tools/semantic-contract/test -p test_performance_qualification.py
 ```
 
-`qualify-performance.py` reads thresholds from `docs/semantic-evidence/benchmark-policy-v1.json` and `docs/semantic-evidence/cohorts-v1.json`, computes the `qualification` object (median wall time over `3` repetitions; every sample must satisfy RSS and storage limits; steady/peak storage ratios apply to `medium` and `large`, while `small` storage is `notApplicable`), and prints qualified JSON to stdout.
+`qualify-performance.py` reads thresholds from `docs/semantic-evidence/benchmark-policy-v1.json` and `docs/semantic-evidence/cohorts-v1.json`, computes the `qualification` object (median wall time over `3` repetitions; every sample must satisfy the storage limit and `rss`, the peak physical footprint; steady/peak storage ratios apply to `medium` and `large`, while `small` storage is `notApplicable`), and prints qualified JSON to stdout.
 
 - **Exit codes:** `0` when qualified (`passed`, `failed`, or `notMeasured`), `1` when `unqualified`, `2` on unreadable/malformed report or policy.
 - **Status precedence:** `unqualified` > `failed` > `notMeasured` > `passed`. Output always carries `authoritativeAcceptance: false` and `issue11: "open"`.

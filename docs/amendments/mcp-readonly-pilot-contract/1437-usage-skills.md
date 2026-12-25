@@ -45,6 +45,8 @@ After legacy initialization the five methods stay unknown methods (`-32601`).
 
 *Proposed amendment [#1744: Explore skills and URI admission](1744-explore-profile-text.md#skills-and-proposal-prompt).*
 
+*Amended by [#1744: usage text for Explore, search and show](1744-usage-text.md).*
+
 **The skills.** `explore-checkout`, `impact-analysis`, `evidence-freshness` and
 `propose-rules`, from the repository's `skills/` directory. They describe how to use the
 tools and read their answers; they carry no repository data and do not depend on the
@@ -54,6 +56,8 @@ ordinary 65,536-byte response cap. Skills requests are non-call requests: they c
 toward the 16 outstanding non-call requests (Decision 0009), not toward call capacity.
 
 <a id="composed-proposal-prompt"></a>
+
+*Amended by [#1744: usage text for Explore, search and show](1744-usage-text.md): the prompt names Explore calls.*
 
 **The proposal prompt is unchanged.** Its closed grammar, apps and per-app text are now
 the `propose-rules` reference files, and `prompts/get` composes the same instructions

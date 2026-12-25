@@ -65,6 +65,7 @@ impl Fixture {
         let stderr = fs::File::create(fixture.home.path().join("mcp.log")).unwrap();
         let mut mcp = fixture
             .command("mcp")
+            .arg("--classic-tools")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(stderr)
@@ -277,7 +278,7 @@ fn scan_metrics(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_metrics_1775_rankings_and_scopes() {
     let checkout = explore_checkout().await;
-    let mut explore = checkout.session(trellis::mcp::catalog::ToolSet::Explore);
+    let mut explore = checkout.session(trellis::mcp::catalog::ToolSet::Default);
     let answer = explore.explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
         "aspects":["metrics"]}));
     crate::explore_catalog::success(&answer);
@@ -286,7 +287,7 @@ async fn explore_metrics_1775_rankings_and_scopes() {
         "cognitive"
     );
     let basis = answer["basis"].clone();
-    let mut classic = checkout.session(trellis::mcp::catalog::ToolSet::Default);
+    let mut classic = checkout.session(trellis::mcp::catalog::ToolSet::Classic);
     for (metric, winner) in [
         ("cognitive", "nested"),
         ("cyclomatic", "branches"),
@@ -394,8 +395,8 @@ async fn explore_metrics_1775_rankings_and_scopes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_metrics_1775_file_and_layer_populations() {
     let checkout = explore_checkout().await;
-    let mut classic = checkout.session(trellis::mcp::catalog::ToolSet::Default);
-    let mut explore = checkout.session(trellis::mcp::catalog::ToolSet::Explore);
+    let mut classic = checkout.session(trellis::mcp::catalog::ToolSet::Classic);
+    let mut explore = checkout.session(trellis::mcp::catalog::ToolSet::Default);
     let pin =
         classic.ask("trellis_workspace_describe", json!({"schemaVersion":1}))["evidenceBasis"]
             .clone();
@@ -439,8 +440,8 @@ async fn explore_metrics_1775_file_and_layer_populations() {
 async fn explore_metrics_1775_details_counts_and_partial_files() {
     use trellis::mcp::catalog::{OutputSchemas, ToolSet, advertised};
     let checkout = explore_checkout().await;
-    let mut classic = checkout.session(ToolSet::Default);
-    let mut explore = checkout.session(ToolSet::Explore);
+    let mut classic = checkout.session(ToolSet::Classic);
+    let mut explore = checkout.session(ToolSet::Default);
     let mut rankings = std::collections::BTreeMap::new();
     for metric in ["cognitive", "cyclomatic", "loc", "parameters"] {
         let answer = classic.ask(
@@ -459,9 +460,9 @@ async fn explore_metrics_1775_details_counts_and_partial_files() {
     );
     let partial = &rankings["cognitive"]["data"]["partialFiles"];
     assert_eq!(partial.as_array().unwrap().len(), 2, "{partial}");
-    let full_schema = &advertised(OutputSchemas::Full, ToolSet::Explore)[0]["outputSchema"];
+    let full_schema = &advertised(OutputSchemas::Full, ToolSet::Default)[0]["outputSchema"];
     let advertised_schema =
-        &advertised(OutputSchemas::Envelope, ToolSet::Explore)[0]["outputSchema"];
+        &advertised(OutputSchemas::Envelope, ToolSet::Default)[0]["outputSchema"];
     let mut envelopes = Vec::new();
     for metric in ["cognitive", "cyclomatic", "loc", "parameters"] {
         let args = json!({"schemaVersion":1,"target":".","kind":"workspace","aspects":["metrics"],

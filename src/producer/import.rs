@@ -199,7 +199,8 @@ const POLL: Duration = Duration::from_millis(100);
 /// Block until request `id`, accepted for `options`, is terminal. A failed import is an
 /// `ImportOutcome` with its typed code. Transient queue contention is retried for a bounded
 /// time and then reported as `storage_busy`; a runtime that closes before the row settles
-/// ends the wait as `root_changed`, because only a replacement runtime would settle it.
+/// ends the wait as `root_changed`, because only a newer runtime would settle it, and it may
+/// have claimed the row already (#1889).
 pub fn wait(
     store: &Store,
     scheduler: &dyn ImportScheduler,
@@ -216,6 +217,8 @@ pub fn wait(
         )
     };
     loop {
+        // Before the row: a request that settled just before the close is then read settled.
+        let closed = scheduler.phase() == SchedulerPhase::Stopped;
         let row = match read_request(store, &id) {
             Ok(row) => row,
             Err(_) if scheduler.stopping() => return Err(stopped(&id)),
@@ -252,16 +255,11 @@ pub fn wait(
                 });
             }
             "queued" | "running" if scheduler.stopping() => return Err(stopped(&id)),
-            "queued" | "running" => {
-                // A running request is the closing worker's to finish; a queued one is
-                // never started by a closing runtime.
-                ensure!(
-                    row.state == "running" || scheduler.phase() != SchedulerPhase::Stopped,
-                    "{}: captured root lost",
-                    super::ROOT_CHANGED
-                );
-                std::thread::sleep(POLL);
-            }
+            "queued" | "running" if closed => anyhow::bail!(
+                "{}: the checkout closed before the import finished; request {id} stays accepted",
+                super::ROOT_CHANGED
+            ),
+            "queued" | "running" => std::thread::sleep(POLL),
             _ => anyhow::bail!("store_unavailable: invalid request state"),
         }
     }

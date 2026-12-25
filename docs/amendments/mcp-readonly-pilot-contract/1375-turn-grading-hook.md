@@ -75,6 +75,8 @@ nothing when nothing changed. It adds no MCP tool and changes no `toolVersion`; 
   and spellings, as MCP answers already do: they are untrusted repository content (T00), so
   control characters are removed, a backtick becomes `'`, a spelling is cut to 120 bytes and any
   other string to 200, and each is quoted in backticks.
+
+  *Amended by [#1744: usage text for Explore, search and show](1744-usage-text.md): the report's last line names no tool that is gone.*
 - **Envelopes.** By client and case:
 
   | Case | Claude Code `Stop` | Codex `Stop` |

@@ -16,14 +16,14 @@ Follow every step below in order. Any blocking condition stops the release until
      --evidence-root <root> --model-pin-manifest <root>/verified-download-manifest.json
    ```
 
-   A missing or modified corpus blocks the release until it is restored or rebuilt, so that the next model, Candle, or embedding change can still be checked.
+   A missing or modified corpus blocks the release until it is restored or rebuilt (`python3 tools/semantic-search/rebuild-reference.py --root <root>`), so that the next model, Candle, or embedding change can still be checked.
 
 2. **Re-run full CPU and Metal parity only if model, Candle, or embedding code changed (change-triggered — blocking when triggered).**
    There is no per-release parity gate. When the model, Candle version, or embedding code changed since the last release, run the full form-`c` CPU and Metal check across all `6,722` cards and `50` queries in [semantic-search-candle.md](semantic-search-candle.md). The seven-row fixture, a missing model/corpus, or CPU fallback cannot satisfy this gate; explicit Metal parity runs must fail if Metal is unavailable.
 
 3. **Verify candidate builds pass on all three targets (blocking).**
-   Run `release-candidates.yml` (by manual dispatch, or by a PR that touches its release paths) and confirm all three native rows pass:
-   - Native test suite on each target.
+   Run `release-candidates.yml` (by manual dispatch, or by a PR that touches its release paths) and confirm all three native rows and every `suite` job pass:
+   - Native test suite on each target. It runs beside the build: `tests` and `checks` together run every default lane of `./tools/verify`, and macOS also has `metal` (clippy and the tests with the Metal feature).
    - Archived-binary indexing, status, and browser smoke on the exact packaged bytes.
    - Linux ELF architecture, interpreter, dynamic dependency, and imported GLIBC `<= 2.31` audit, plus clean glibc `2.31` userspace execution smoke.
    - Every archive packages `trellis`, `LICENSE`, and the target's pinned resident drivers (`trellis-rust-analyzer-driver`, `trellis-pyrefly-driver`).
@@ -37,7 +37,8 @@ Follow every step below in order. Any blocking condition stops the release until
 6. **Tag and publish (blocking rules).**
    Push a tag named `v<Cargo package version>` matching `Cargo.toml` exactly to `SquashMerge/trellis`:
    - Only a pushed `v<Cargo package version>` tag can publish to GitHub Releases; manual and PR runs remain CI candidates (see [owner ruling](https://github.com/SquashMerge/trellis/issues/338#issuecomment-6415629491)).
-   - Publication waits for all three target rows to pass, validates all three targets' archives, checksums, and provenance from that run, creates a draft release, uploads all `9` required assets (`3` per target: `.tar.gz`, `.tar.gz.sha256`, `.tar.gz.provenance.json`), and only then publishes the release.
+   - Publication waits for all three target rows and every `suite` job; a failed, cancelled, or skipped job blocks it. It then validates all three targets' archives, checksums, and provenance from that run, creates a draft release, uploads all `9` required assets (`3` per target: `.tar.gz`, `.tar.gz.sha256`, `.tar.gz.provenance.json`), and only then publishes the release.
+   - If a job got no hosted runner (GitHub has cancelled such jobs after about 15 minutes) or lost its runner, use "Re-run failed jobs" on the same tag run. Jobs that passed keep their results.
    - A Cargo prerelease version (for example `0.1.0-rc.1`) publishes as a GitHub prerelease.
    - **Never overwrite or delete a public release.** An existing release or draft causes publication to fail. If publication fails partway, inspect the unpublished draft, delete that draft explicitly, and rerun.
    - Verify the live GitHub Release and its `9` assets directly after the tagged workflow finishes.
@@ -97,9 +98,11 @@ npm ci --prefix tests/mcp --ignore-scripts
 ### What `./tools/mcp-smoke` checks and what blocks qualification
 
 - `--binary` and `--workspace` are required absolute paths; the runner never builds, installs, or substitutes a Cargo binary.
-- It launches `<binary> mcp --workspace <workspace> --tools all --full-output-schemas` with your normal environment, validates inputs and every returned `structuredContent` against its live closed JSON Schema, prefers a matching callable from a language with a selected semantic producer, exercises every advertised tool (missing recipes, symbols, or rules instances fail rather than skip; rules pagination stops after finding an instance), and records per-call timings, sizes, and host 1/5/15-minute load averages.
+- It launches `<binary> mcp --workspace <workspace> --full-output-schemas` with your normal environment, validates inputs and every returned `structuredContent` against its live closed JSON Schema, prefers a matching callable from a language with a selected semantic producer, explores it, its file and the workspace, follows a real rule row's `nextCall`, exercises every advertised tool (missing recipes, symbols, or rules instances fail rather than skip; rules pagination stops after finding an instance), and records per-call timings, sizes, and host 1/5/15-minute load averages.
+- It waits up to 60 minutes for a finished index with all its search vectors and says on stderr what it is waiting for. The report's `wait` has how long it waited and every reason it met; each row names its `step`.
+- Run it on a quiet machine. Calls keep Trellis's normal 5 s deadline, and a rules answer on the Trellis checkout takes about 2 s of CPU, so builds running beside it can fail the smoke with `deadline_exceeded`.
 - The JSON report stores only closed labels, codes, counts, sizes, and timings—never tokens, source text, raw tool responses, or subprocess stderr.
-- **Blocking failures (exit code `1`; usage/missing deps exit `2`):** any tool error (including `deadline_exceeded`), schema mismatch, missing or stale evidence for a selected semantic producer, unavailable or incomplete search index (`search_coverage_building` until embedding finishes, `missing_search_capability` when search has no usable model; a lexical answer without the model fails), unready workspace, or missing capability.
+- **Blocking failures (exit code `1`; usage/missing deps exit `2`):** any tool error (including `deadline_exceeded`), schema mismatch, missing or stale evidence for a selected semantic producer, unavailable or incomplete search index (`search_coverage_building` if embedding is still running after that wait, `missing_search_capability` when search has no usable model; a lexical answer without the model fails), unready workspace, or missing capability.
 - **Non-blocking observations:** languages with no selected producer report `not_configured` (not failed, though that does not qualify semantic support for them); watcher degradation reports separately; native partial coverage, rule deviations, and `unknown` conformance are not tool errors. This is a smoke check, not exhaustive graph or source verification.
 
 ## Stress lane

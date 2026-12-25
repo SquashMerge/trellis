@@ -519,7 +519,7 @@ fn the_rules_diff_sees_declarations_as_definite_pairs() {
     assert!(change["sid"].is_null());
     assert_eq!(change["head"]["referenceCount"], 0);
     assert_eq!(
-        change["nextCall"]["arguments"]["destination"]["package"],
+        change["nextCall"]["arguments"]["instance"]["destination"]["package"],
         "axum"
     );
     // Reversed, it is fixed.

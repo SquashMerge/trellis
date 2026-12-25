@@ -31,10 +31,10 @@ fn callers(rows: &[Value], documents: Option<&Value>) -> Vec<(Value, Value, Valu
 async fn caller_check(target: &str) {
     let checkout = Checkout::new().await;
     let answer = checkout
-        .session(ToolSet::Explore)
+        .session(ToolSet::Default)
         .explore(json!({"schemaVersion":1,"target":target,"aspects":["callers"],"limit":50}));
     success(&answer);
-    let direct = checkout.session(ToolSet::All).ask(
+    let direct = checkout.session(ToolSet::Classic).ask(
         "trellis_incoming_calls",
         json!({"schemaVersion":1,"lookupKey":target,"limit":50,"compact":true}),
     );
@@ -72,10 +72,10 @@ async fn explore_oracle_impact() {
 async fn explore_oracle_rules() {
     let checkout = Checkout::new().await;
     let answer = checkout
-        .session(ToolSet::Explore)
+        .session(ToolSet::Default)
         .explore(json!({"schemaVersion":1,"target":"src/lib.rs","aspects":["rules"]}));
     success(&answer);
-    let direct = checkout.session(ToolSet::All).ask(
+    let direct = checkout.session(ToolSet::Classic).ask(
         "trellis_rules_for",
         json!({"schemaVersion":1,"paths":["src/lib.rs"]}),
     );
@@ -110,11 +110,11 @@ async fn explore_oracle_rules() {
 async fn explore_oracle_endpoints() {
     let checkout = Checkout::new().await;
     let answer = checkout
-        .session(ToolSet::Explore)
+        .session(ToolSet::Default)
         .explore(json!({"schemaVersion":1,"target":"src/main.rs","aspects":["endpoints"]}));
     success(&answer);
     let direct = checkout
-        .session(ToolSet::All)
+        .session(ToolSet::Classic)
         .ask("trellis_endpoints", json!({"schemaVersion":1,"limit":50}));
     let collect = |endpoints: &[Value]| -> Vec<String> {
         endpoints

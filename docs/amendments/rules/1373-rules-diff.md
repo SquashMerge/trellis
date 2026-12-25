@@ -121,6 +121,7 @@ Side = {status:"conforms"|"deviates"|"unknown",excepted:boolean,referenceCount:U
   `trellis_rules_explain` cannot take, such as a native path with `:`, leaves the change
   reported with no `nextCall`, as a check instance's hint is left out (#769). A base pin can
   be released later, and then the call fails as any stale pin does.
+  *Amended by [#1744: usage text for Explore, search and show](../mcp-readonly-pilot-contract/1744-usage-text.md): the call is `trellis_explore` on the rule, and only an instance at a checkout's current head has one.*
 - Every array is sorted by source path, language, rule, destination and SID, so the same two
   revisions and rules file always give the same answer.
 - Before the evidence conditions split off `unconfirmed`, the identities of `new`, `fixed`

@@ -123,8 +123,8 @@ async fn a_helper_attribute_string_that_spells_the_name_is_not_complete() {
         .map(|(path, text)| (path.as_str(), text.as_str()))
         .collect();
     let checkout = Checkout::with_files(&files).await;
-    let mut session = checkout.session(ToolSet::All);
-    let mut explorer = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Classic);
+    let mut explorer = checkout.session(ToolSet::Default);
 
     for (name, holds) in spelled
         .iter()

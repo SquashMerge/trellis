@@ -413,6 +413,42 @@ fn resolve(
     Ok(targets)
 }
 
+/// The indexed symbols and files `literal` names, as Explore resolves and orders them, each as
+/// Explore's candidate (#1869). `documents` is the index's; a file outside it is no target.
+pub(in crate::mcp) fn showable(
+    literal: &str,
+    kind: Option<&str>,
+    runtime: &CheckoutRuntime,
+    response: &CheckoutEvidence,
+    documents: &[DocumentKey],
+    check: &mut (impl FnMut() -> Result<()> + Send),
+) -> Result<Vec<Value>> {
+    let mut found = Vec::new();
+    for wanted in ["symbol", "file"] {
+        if kind.is_some_and(|kind| kind != wanted) {
+            continue;
+        }
+        // Only a crate-relative Rust module path resolves through the architecture core.
+        let context = if wanted == "symbol" && rust_module_path(literal).is_some() {
+            let configuration = response.capture_architecture_configuration(true)?;
+            Some(runtime.explore_architecture_context(response, configuration, check)?)
+        } else {
+            None
+        };
+        let targets = resolve(
+            literal,
+            Some(wanted),
+            response,
+            documents,
+            context.as_ref(),
+            None,
+            check,
+        )?;
+        found.extend(targets.into_iter().map(|target| target.candidate));
+    }
+    Ok(found)
+}
+
 fn source_set(
     documents: &[DocumentKey],
     args: &serde_json::Map<String, Value>,
@@ -467,16 +503,55 @@ fn filtered(args: &serde_json::Map<String, Value>) -> bool {
         .is_some_and(|paths| !paths.is_empty())
 }
 
-/// #1856: each of a section's relations, with its completeness's pointer, that `sources`, which the caller's
-/// `paths` selected, leave no document to search. Callers are searched in the declaration's
-/// language, callees in its own document, outbound references in the target's files and inbound
-/// ones in every source. A target without files has an empty relation, whatever the filter.
+/// #1856: each of a section's relations that had no document to search, as its message and its
+/// completeness's pointer. An index without `documents` has none for any (#1863). Otherwise
+/// `sources`, which the caller's `paths` selected when `filtered`, may leave none: callers are
+/// searched in the declaration's language, callees in its own document, outbound references in
+/// the target's files (`members`) and inbound ones in every source. A target without files has
+/// an empty relation, whatever the filter.
 fn unsearched(
     rows: &Rows,
     meta: &Value,
+    filtered: bool,
+    documents: &[DocumentKey],
     sources: &BTreeSet<DocumentKey>,
     members: &BTreeSet<DocumentKey>,
-) -> Vec<(&'static str, &'static str)> {
+) -> Vec<project::NoFile> {
+    use crate::references::completeness::{no_file, no_relation_file};
+    let relations = [
+        (
+            "out",
+            "outbound references",
+            "/references/out/completeness",
+            members.is_disjoint(sources),
+        ),
+        (
+            "in",
+            "inbound references",
+            "/references/in/completeness",
+            sources.is_empty(),
+        ),
+        (
+            "users",
+            "observed users",
+            "/references/users/completeness",
+            sources.is_empty(),
+        ),
+    ]
+    .into_iter()
+    .filter(|(view, ..)| !meta["references"][*view].is_null());
+    if documents.is_empty() {
+        return relations
+            .map(|(_, _, pointer, _)| project::NoFile {
+                pointer: Some(pointer),
+                code: "indexEmpty",
+                message: no_file(&json!({})),
+            })
+            .collect();
+    }
+    if !filtered {
+        return Vec::new();
+    }
     let mut unsearched = Vec::new();
     match rows {
         Rows::Incoming { facts, .. } => {
@@ -494,32 +569,19 @@ fn unsearched(
         }
         _ => {}
     }
-    let no_source = sources.is_empty();
-    for (view, relation, pointer, unselected) in [
-        (
-            "out",
-            "outbound references",
-            "/references/out/completeness",
-            members.is_disjoint(sources),
-        ),
-        (
-            "in",
-            "inbound references",
-            "/references/in/completeness",
-            no_source,
-        ),
-        (
-            "users",
-            "observed users",
-            "/references/users/completeness",
-            no_source,
-        ),
-    ] {
-        if !members.is_empty() && unselected && !meta["references"][view].is_null() {
-            unsearched.push((relation, pointer));
-        }
-    }
+    unsearched.extend(
+        relations
+            .filter(|(.., unselected)| *unselected && !members.is_empty())
+            .map(|(_, relation, pointer, _)| (relation, pointer)),
+    );
     unsearched
+        .into_iter()
+        .map(|(relation, pointer)| project::NoFile {
+            pointer: Some(pointer),
+            code: "noFileSelected",
+            message: no_relation_file(relation),
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -961,9 +1023,8 @@ pub(super) fn attempt(
                         symbol.context("not_found")?,
                         None,
                         Some(&sources),
-                        std::time::Instant::now()
-                            + cx.deadline
-                                .saturating_duration_since(runtime.mcp_clock_now()),
+                        &|| runtime.mcp_clock_now(),
+                        cx.deadline,
                         check,
                     )?
                     .context("not_found")?;
@@ -1323,11 +1384,22 @@ pub(super) fn attempt(
             }
             _ => unreachable!("closed aspect"),
         };
-        let no_file = if filtered {
-            unsearched(&rows, &meta, &sources, &members)
-        } else {
-            Vec::new()
+        let mut no_file = unsearched(&rows, &meta, filtered, &documents, &sources, &members);
+        // #1863: a section that reads the target's files, and says nothing else of why it is
+        // empty.
+        let reads_target = match aspect {
+            "source" => true,
+            "declaration" => kind != "endpoint",
+            "rules" => kind == "symbol",
+            _ => false,
         };
+        if filtered && reads_target && included.is_empty() && !members.is_empty() {
+            no_file.push(project::NoFile {
+                pointer: None,
+                code: "noFileSelected",
+                message: crate::references::completeness::no_target_file(aspect),
+            });
+        }
         sections.push(Section {
             aspect,
             rows,
@@ -1644,10 +1716,8 @@ fn workspace_attempt(
                 let relation = context.structure_references(response, &files, check)?;
                 let rows =
                     structure_section(relation, Some(structure_apps(context)), None, &mut meta);
-                if filtered(args) {
-                    let all = documents.iter().cloned().collect();
-                    no_file = unsearched(&rows, &meta, &sources, &all);
-                }
+                let all = documents.iter().cloned().collect();
+                no_file = unsearched(&rows, &meta, filtered(args), &documents, &sources, &all);
                 rows
             }
             _ => unreachable!("workspace applicability"),

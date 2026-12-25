@@ -73,6 +73,8 @@ it adds is read from the same selected snapshot.
   then keep their own `stale` or `missingEvidence` boundaries. A seed with no measured calls has nothing
   to fall back from: it reports `tier=semantic` with the producer, and none of its steps
   carries call evidence.
+
+  *Amended by [#1881: a binding in the seed's closures counts](amendments/sequence-slice-contract/1881-closure-bindings.md): a fresh binding of a call in one of the seed's closures is enough too.*
 - Each exact direct/constructor target (contract-v1 dispatch, #470) is a participant. The
   first call to each function/method target has the target's own measured body expanded as
   that call step's `children`. Expanded steps carry `lane` (the participant whose body they

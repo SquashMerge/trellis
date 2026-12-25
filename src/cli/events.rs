@@ -51,10 +51,7 @@ pub(crate) fn events_pending(args: &EventsPendingArgs) -> Result<()> {
         event_prompt::SESSION_INVALID
     );
     let (_roots, identity) = args.workspace.resolve_unattached()?;
-    let mut payload = serde_json::json!({"session": session, "workspace": identity.root});
-    if let Some(tool_set) = args.tools {
-        payload["toolSet"] = serde_json::to_value(tool_set)?;
-    }
+    let payload = serde_json::json!({"session": session, "workspace": identity.root});
     let request = daemon_request("events_pending", payload);
     let socket = socket_path()?;
     // One deadline bounds the whole exchange: the one connect (a single non-blocking attempt,

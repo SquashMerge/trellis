@@ -79,16 +79,26 @@ no warmup, replacement or extra sample. Every original attempt is retained.
 
 ## Resources
 
-- Worker RSS: `os.wait4` `ru_maxrss` of the daemon process (bytes on Darwin, KiB
-  times 1024 on Linux). It is the daemon's lifetime high-water including setup and
-  post-run validation, a conservative upper bound. CLI RSS is recorded separately.
-- SQLite peak: a sampler stats `index.db`, `-wal`, `-shm` and stage directories
+- Worker memory: the peak physical footprint of the daemon process
+  (`proc_pid_rusage`, macOS only). `os.wait4` `ru_maxrss` (bytes on Darwin, KiB times
+  1024 on Linux) is recorded as information. Both are the daemon's lifetime high-water
+  including setup and post-run validation, a conservative upper bound. CLI RSS
+  is recorded separately.
+
+  *Amended by [#1906: peak footprint for memory, and the rollback journal in the publication peak](../amendments/performance-gate-method/1906-footprint-and-journal.md).*
+
+- SQLite peak: a sampler stats `index.db`, `-journal`, `-wal`, `-shm` and stage directories
   every 50 ms from before the index command to after the import, plus a final stat.
-  The peak total is the database, WAL and SHM bytes (`publicationPeakIncludes`);
-  stage directory bytes are recorded separately as `stagingPeakBytes`. The owner
-  ratified this method on 2026-10-28
+  The peak total is the database, WAL and SHM bytes (`publicationPeakIncludes`) plus the
+  rollback journal; stage directory bytes are recorded separately as
+  `stagingPeakBytes`. On 2026-10-28 the owner ratified this method for `index.db`, `-wal`,
+  `-shm` and the stage directories
   (https://github.com/SquashMerge/trellis/pull/405#issuecomment-6484495019), so
-  `sqlitePeakMethodReviewed` is true.
+  `sqlitePeakMethodReviewed` is true. #1906 adds the journal. SQLite removes it at commit, so a sample can miss it:
+  `peak.journal` is the largest one seen and `peak.samples` counts the samples.
+
+  *Amended by [#1906: peak footprint for memory, and the rollback journal in the publication peak](../amendments/performance-gate-method/1906-footprint-and-journal.md).*
+
 - Steady storage is read after a clean daemon stop. The owner ratified the combined
   canonical-evidence denominator on the same date (`denominatorRatified: true`): the
   raw SCIP artifact bytes plus the native evidence serialization. The runner cannot
@@ -103,7 +113,7 @@ no warmup, replacement or extra sample. Every original attempt is retained.
 `tools/semantic-contract/qualify-performance.py` `qualify(report, policy, cohorts)`.
 A criterion is `notMeasured` in smoke, off the reference host, with a missing
 repetition or with its instrumentation flag false. Wall uses the median of the
-three raw samples; RSS requires every sample within the limit; the steady ratio and
+three raw samples; `rss` (the peak footprint) requires every sample within the limit; the steady ratio and
 peak rows apply to medium and large only. Status precedence is `unqualified` >
 `failed` > `notMeasured` > `passed`; `passed` needs a full qualified report from the
 reference host with every repetition, denominator and peak value present
@@ -111,6 +121,8 @@ reference host with every repetition, denominator and peak value present
 are prefixed `preflight` or `fault`; only `preflight` reasons are read as
 unqualified input by the qualifier, and a repetition with status `fault` also
 makes the report unqualified.
+
+*Amended by [#1906: peak footprint for memory, and the rollback journal in the publication peak](../amendments/performance-gate-method/1906-footprint-and-journal.md).*
 
 The reference host is detected, never assumed: the profile id comes from
 `benchmark-policy-v1.json` `referenceHost.profileId`, the profile file is
@@ -125,17 +137,20 @@ keys, trailing newline) and a deterministic `report.md`. Top level: `status`,
 `inclusion`, `campaign`, `policy`, `qualification`, `preparation`, `sizes`.
 
 - `campaign`: argv, source (git HEAD, clean tree), binary path, SHA-256 and
-  version, toolchain, hashes, `decoderVersion`, `schemaVersion`, and `host`
+  version, toolchain, hashes, `decoderVersion`, `schemaVersion`,
+  `trellisEnvironment` (names of the `TRELLIS_*` variables the measured processes see), and `host`
   (`profileId`, `profilePath`, `profileSha256`, `modelIdentifier`, `reference`,
   `inventory`).
-- `sizes[]`: `size`, `repetitions[]`, `median.wallSeconds`, `peakWorkerRssBytes`,
+- `sizes[]`: `size`, `repetitions[]`, `median.wallSeconds`, `peakWorkerFootprintBytes`,
   `evaluations{wall, rss, steadyAbsolute, steadyRatio, peakRatio}`.
 - repetition: `ordinal`, `status` (`completed|fault|notAttempted`), `startedAt`,
   `finishedAt`, `probe`, `batch`, `interval{wallSeconds, commands[]}` with CLI
   stdout and stderr inline, `daemonLog`, `pins`, `requests`, `nativeFacts`,
   `coverage`, `rss`, `storage`, `cleanup[]`, and `fault` when faulted.
-- In smoke every time, RSS, timestamp and `host.inventory` is null and
-  `host.reference` is false, so smoke reports are byte-identical.
+- In smoke every time, RSS, timestamp and `host.inventory` is null, `host.reference` is
+  false and `trellisEnvironment` is `[]`, so smoke reports are byte-identical.
+
+*Amended by [#1906: peak footprint for memory, and the rollback journal in the publication peak](../amendments/performance-gate-method/1906-footprint-and-journal.md).*
 
 ## Commands
 

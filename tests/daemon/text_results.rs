@@ -22,7 +22,7 @@ use trellis::{
     mcp::wire::RESPONSE_BYTES,
 };
 
-struct Peer {
+pub(crate) struct Peer {
     child: Child,
     stdin: ChildStdin,
     lines: Receiver<Vec<u8>>,
@@ -30,7 +30,7 @@ struct Peer {
 }
 
 impl Peer {
-    fn start(home: &Path, root: &Path, args: &[&str], modern: bool) -> Self {
+    pub(crate) fn start(home: &Path, root: &Path, args: &[&str], modern: bool) -> Self {
         let mut child = trellis::testing::owned(Command::new(env!("CARGO_BIN_EXE_trellis")))
             .args(["mcp", "--workspace"])
             .arg(root)
@@ -73,8 +73,11 @@ impl Peer {
         }
         peer
     }
-    /// The raw reply line, without its LF. Every request has one ID, so lines compare.
-    fn ask(&mut self, method: &str, mut params: Value) -> Vec<u8> {
+    /// The raw reply line, without its LF. Every request here has one ID, so lines compare.
+    fn ask(&mut self, method: &str, params: Value) -> Vec<u8> {
+        self.ask_as(7, method, params)
+    }
+    pub(crate) fn ask_as(&mut self, id: u64, method: &str, mut params: Value) -> Vec<u8> {
         if self.modern {
             params["_meta"] = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities":{}});
@@ -82,7 +85,7 @@ impl Peer {
         writeln!(
             self.stdin,
             "{}",
-            json!({"jsonrpc":"2.0","id":7,"method":method,"params":params})
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
         )
         .unwrap();
         self.lines
@@ -115,7 +118,7 @@ impl Peer {
 }
 
 /// The client goes first, then the daemon it started.
-struct Cleanup<'a>(&'a Path);
+pub(crate) struct Cleanup<'a>(pub(crate) &'a Path);
 impl Drop for Cleanup<'_> {
     fn drop(&mut self) {
         stop_fixture_daemon(self.0);
@@ -223,10 +226,10 @@ fn same_line(default_line: &[u8], text_line: &[u8], modern: bool) -> Value {
 
 /// A default and a `--text-results` client with every tool.
 fn both(home: &Path, root: &Path, modern: bool) -> (Peer, Peer) {
-    let mut default = Peer::start(home, root, &["--tools", "all"], modern);
+    let mut default = Peer::start(home, root, &["--classic-tools"], modern);
     // Its daemon answers first, so the second client starts none.
     default.ask("tools/list", json!({}));
-    let text = Peer::start(home, root, &["--tools", "all", "--text-results"], modern);
+    let text = Peer::start(home, root, &["--classic-tools", "--text-results"], modern);
     (default, text)
 }
 
@@ -263,20 +266,15 @@ fn checkout(home: &Path) -> std::path::PathBuf {
     root
 }
 
-/// A describe starts a cold checkout's first index; wait for it.
-fn index(home: &Path, root: &Path) {
+/// A read starts a cold checkout's first index; wait for it.
+pub(crate) fn index(home: &Path, root: &Path) {
     let mut peer = Peer::start(home, root, &[], true);
-    let describe = json!({"schemaVersion":1});
-    let deadline = Instant::now() + trellis::testing::HANG_BACKSTOP;
-    loop {
-        let line = peer.settled("trellis_workspace_describe", &describe);
-        let reply: Value = serde_json::from_slice(&line).unwrap();
-        if reply["result"]["structuredContent"]["data"]["indexState"] == "ready" {
-            return;
-        }
-        assert!(Instant::now() < deadline, "never indexed: {reply}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let line = peer.settled(
+        "trellis_explore",
+        &json!({"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]}),
+    );
+    let reply: Value = serde_json::from_slice(&line).unwrap();
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
 }
 
 #[test]
@@ -285,12 +283,12 @@ fn text_results_carry_the_default_data_in_modern_mode_with_all_tools() {
     let root = checkout(home.path());
     let _cleanup = Cleanup(home.path());
     index(home.path(), &root);
-    let tools = ["--tools", "all"];
+    let tools = ["--classic-tools"];
     let mut default = Peer::start(home.path(), &root, &tools, true);
     let mut text = Peer::start(
         home.path(),
         &root,
-        &["--tools", "all", "--text-results"],
+        &["--classic-tools", "--text-results"],
         true,
     );
     same_catalog(&mut default, &mut text);
@@ -349,13 +347,8 @@ fn text_results_carry_the_default_data_in_legacy_mode_with_explore() {
     let root = checkout(home.path());
     let _cleanup = Cleanup(home.path());
     index(home.path(), &root);
-    let mut default = Peer::start(home.path(), &root, &["--tools", "explore"], false);
-    let mut text = Peer::start(
-        home.path(),
-        &root,
-        &["--tools", "explore", "--text-results"],
-        false,
-    );
+    let mut default = Peer::start(home.path(), &root, &[], false);
+    let mut text = Peer::start(home.path(), &root, &["--text-results"], false);
     same_catalog(&mut default, &mut text);
     let callers = |offset: Option<u64>| {
         let mut arguments = json!({"schemaVersion":1,"target":"src/lib.rs::target",

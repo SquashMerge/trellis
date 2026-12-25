@@ -433,7 +433,7 @@ if [ "\${FAKE_VERIFY_FAIL_SEMANTIC:-0}" = 1 ] && [ "$1" = tools/semantic-contrac
         ["cargo", "clippy", "--locked", "--all-targets", "--features", "test-support", "--", "-D", "warnings"],
         ["cargo", "build", "--locked", "--features", "test-support", "--bin", "trellis", "--target-dir", join(resolvePath(ROOT, process.env.CARGO_TARGET_DIR || "target"), "navigation-fixture")],
         ["cargo", "build", "--locked", "--bin", "trellis"],
-        ["python3", "tools/verify-40-query-performance.py", "--smoke", "--binary", join(resolvePath(ROOT, process.env.CARGO_TARGET_DIR || "target"), "debug", "trellis")],
+        ["python3", "tools/verify-40-query-performance.py", "--smoke", "--binary", join(resolvePath(ROOT, process.env.CARGO_TARGET_DIR || "target"), "navigation-fixture", "debug", "trellis")],
         ["node", "--test", "--test-concurrency=1", "tests/browser/sequence-harness.test.cjs", "tests/browser/pele-block-labels.test.cjs", "tests/browser/sequence-pele.test.cjs", "tests/browser/sequence-readable.test.cjs", "tests/browser/sequence-interactions.test.cjs", "tests/browser/sequence-hops.test.cjs", "tests/browser/sequence-hops-app.test.cjs", "tests/browser/sequence-callbacks.test.cjs", "tests/browser/sequence-callbacks-app.test.cjs", "tests/browser/sequence.test.cjs", "tests/browser/sequence-cost.test.cjs", "tests/browser/brand.test.cjs", "tests/browser/connect.test.cjs", "tests/browser/stall-recovery.test.cjs", "tests/browser/viewer-shell.test.cjs", "tests/browser/files.test.cjs", "tests/browser/architecture-pele.test.cjs", "tests/browser/architecture.test.cjs", "tests/browser/architecture-apps.test.cjs", "tests/browser/architecture-routing.test.cjs", "tests/browser/app-switcher.test.cjs", "tests/browser/treemap.test.cjs", "tests/browser/classes-pele.test.cjs", "tests/browser/classes-app.test.cjs", "tests/browser/classes-languages.test.cjs", "tests/browser/navigation-resolved.test.cjs"],
       ],
       tests: [
@@ -458,6 +458,7 @@ if [ "\${FAKE_VERIFY_FAIL_SEMANTIC:-0}" = 1 ] && [ "$1" = tools/semantic-contrac
         ["python3", "tools/verify-61-combined-gate-test.py"],
         ["python3", "tools/semantic-identity-test.py"],
         ["python3", "-m", "unittest", "discover", "-s", "tools/semantic-contract/test", "-p", "test_*.py"],
+        ["python3", "tools/semantic-search/rebuild-reference-test.py"],
         ["python3", "-m", "unittest", "discover", "-s", "tools/release", "-p", "test_*.py"],
         ["python3", "-m", "unittest", "discover", "-s", "tools/resident-ra", "-p", "test_*.py"],
         ["python3", "-m", "unittest", "discover", "-s", "tools/resident-pyrefly", "-p", "test_*.py"],
@@ -644,6 +645,59 @@ test("no pull-request workflow runs the ratchet lane", () => {
     assert.ok(!lines.some((line) => /\bratchet\b/.test(line)), `${name} names the ratchet lane`);
   }
   assert.deepEqual(triggered, ["pyrefly-driver.yml", "release-candidates.yml", "resident-driver-qualify.yml", "rust-analyzer-driver.yml", "rust.yml", "rustc-check.yml"]);
+});
+
+// A tag publishes only after every other job of the release workflow has passed (#1905). GitHub skips
+// a job when one it needs failed, was cancelled or was skipped, unless its `if` calls a status function.
+test("a release waits for every job of its workflow", () => {
+  const text = readFileSync(join(ROOT, ".github/workflows/release-candidates.yml"), "utf8").replace(/^\s*#.*\n/gm, "");
+  const jobs = new Map(text.split(/^jobs:\n/m)[1].split(/^(?=  [\w-]+: *(?:#.*)?\n)/m).map((job) => [job.match(/^  ([\w-]+):/)[1], job]));
+  const publish = jobs.get("publish");
+  const needs = publish.match(/^    needs: \[(.*)\]$/m)[1].split(", ");
+  assert.deepEqual(needs.sort(), [...jobs.keys()].filter((name) => name !== "publish").sort());
+  assert.equal(publish.match(/^    if: (.*)$/m)[1], "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')");
+  for (const [name, job] of jobs) {
+    assert.doesNotMatch(job, /continue-on-error|\|\| true|^ +exclude:/m, name);
+    if (name !== "publish") assert.doesNotMatch(job, /^    if:/m, name);
+  }
+  // Each candidate's platform runs the suite, whose parts are ./tools/verify's default lanes.
+  const suite = jobs.get("suite");
+  const runners = [...jobs.get("candidate").matchAll(/- os: (\S+)/g)].map((match) => match[1]);
+  assert.equal(runners.length, 3);
+  // The suite tests the commit that the candidate is built from.
+  for (const name of ["suite", "candidate"]) {
+    assert.match(jobs.get(name), /^      - uses: actions\/checkout@\S+\n        with:\n(?: {10}.*\n)*? {10}ref: \$\{\{ github\.sha \}\}$/m, name);
+  }
+  // The archives keep running on the oldest supported systems: macOS 14 and glibc 2.31.
+  const steps = jobs.get("candidate").split(/^      - /m);
+  const step = (name) => steps.find((step) => step.startsWith(`name: ${name}\n`)) ?? "";
+  assert.match(step("Build macOS release candidate (Metal enabled)"), /^          MACOSX_DEPLOYMENT_TARGET: '14\.0'$/m);
+  const baseline = step("Audit ELF and execute archived bytes on baseline userspace");
+  assert.match(baseline, /^        if: runner\.os == 'Linux'$/m);
+  assert.match(baseline, /^          docker run .* trellis-release-glibc231 .* audit-elf --binary extracted\/trellis /m);
+  assert.match(baseline, /^          docker run .* trellis-release-glibc231 .*release-smoke\.py --binary extracted\/trellis /m);
+  assert.match(suite, /^    runs-on: \$\{\{ matrix\.os \}\}$/m);
+  assert.deepEqual(suite.match(/^        os: \[(.*)\]$/m)[1].split(", ").sort(), runners.sort());
+  assert.deepEqual(suite.match(/^        part: \[(.*)\]$/m)[1].split(", ").sort(), [...suite.matchAll(/- part: (\w+)\n +lanes:/g)].map((match) => match[1]).sort());
+  // The lanes of a part go to every platform: an `os` in the entry would limit them to one.
+  for (const entry of suite.split(/^ {10}- /m).slice(1).filter((entry) => /^ *lanes:/m.test(entry))) assert.doesNotMatch(entry.split("    runs-on:")[0], /\bos:/);
+  assert.match(suite, /^      - name: Native suite lanes\n        if: matrix\.lanes\n        run: \.\/tools\/verify \$\{\{ matrix\.lanes \}\}$/m);
+  assert.match(suite, /^ +- os: macos-15\n +part: metal$/m);
+  const metal = suite.match(/^        if: matrix\.part == 'metal'\n(?: {8,}.*\n)*? {8}run: \|\n((?:(?: {10}.*)?\n)+)/m)[1];
+  assert.deepEqual(metal.split("\n").map((line) => line.trim()).filter(Boolean), [
+    "node tools/verify-env.mjs",
+    "cargo clippy --locked --all-targets --no-default-features --features metal -- -D warnings",
+    "cargo nextest run --locked --all-targets --no-fail-fast --no-default-features --features test-support,metal",
+  ]);
+  // Each `lanes:` line holds nothing but lanes, and no line continues it: a comment at its end would
+  // hide a lane that no longer runs.
+  const lanes = [...suite.matchAll(/^( *)lanes:(.*)\n( *)/gm)].flatMap(([, indent, line, next]) => {
+    assert.match(line, /^(?: --lane \w+)+$/);
+    assert.ok(next.length <= indent.length, line);
+    return line.split(" --lane ").slice(1);
+  });
+  const defaults = readFileSync(join(ROOT, "tools/verify"), "utf8").match(/^default_lanes="(.*)"$/m)[1];
+  assert.deepEqual(lanes.sort(), defaults.split(" ").sort());
 });
 
 // A pull request that changes an input of the resident-driver qualification must re-run it

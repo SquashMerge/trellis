@@ -22,6 +22,8 @@ annotations are unchanged. The relay carries the set to the daemon in its attach
 as it does for `all`, and the set is fixed for the life of the connection. Tool selection
 stays independent of `--full-output-schemas`.
 
+*Amended by [#1744: one tool set, Explore, search and show](1744-tool-profiles.md): every connection lists `trellis_explore`, and there is no `--tools`.*
+
 The closed input is `{schemaVersion:1,target:string,workspace?:string,kind?:Kind,
 aspects?:Aspect[],paths?:string[],limit?:UInt,offset?:UInt,expectedBasis?:Basis}`.
 Kind order is `symbol,file,directory,endpoint,layer,app`; Aspect order is
@@ -90,6 +92,8 @@ canonical identity JSON; arrays keep their order. Duplicate lookup keys are allo
 | endpoint | actual handler/declaration | actual sites | handler* | — | resource/check/governance | exact | handler* |
 | layer | member membership/top-level | — | — | out/in | policy/users/check | either side | — |
 | app | member membership/top-level | — | — | out/in | policy/users/check | either side | — |
+
+*Amended by [#1886: an unnamed function expression is an anonymous function](../contract-v1/1886-unnamed-function-expressions.md#what-stays-as-it-was): what is directly in an unnamed `function` expression around top-level code is top level.*
 
 `*` requires actual indexed handler identity/range; no inferred callable.
 Defaults: function/method symbols declaration/callers/callees; other symbols declaration;

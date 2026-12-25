@@ -249,6 +249,66 @@ fn install_rerun_and_uninstall_converge_and_restore_the_files() {
     assert_eq!(after, before, "uninstall restores every file");
 }
 
+/// #1744: what an older version left, an entry with `--tools` and an instruction block that
+/// names removed tools, is reported by doctor, replaced by install and removed by uninstall, for
+/// every client.
+#[test]
+fn an_older_versions_entries_and_block_are_replaced_and_removed() {
+    let world = World::new();
+    fs::write(world.checkout.join("AGENTS.md"), "# Agents\n").unwrap();
+    let before = world.tree();
+    let all = "claude,codex,cursor,copilot,opencode";
+    let output = world.run(&["install", "--agents", all, "--yes"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let current = world.tree();
+    let age = || {
+        let mut entries = 0;
+        for (path, bytes) in &current {
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                continue;
+            };
+            let older = text
+                .replace(
+                    "\"--workspace\"",
+                    "\"--tools\", \"explore\", \"--workspace\"",
+                )
+                .replace("trellis_explore", "trellis_workspace_describe");
+            if older != text {
+                entries += usize::from(older.contains("--tools"));
+                fs::write(path, older).unwrap();
+            }
+        }
+        // Claude Code and Copilot share `.mcp.json`; Codex, Cursor and OpenCode have their own.
+        assert_eq!(entries, 4);
+        assert!(
+            world
+                .read("AGENTS.md")
+                .contains("trellis_workspace_describe")
+        );
+    };
+    age();
+    let doctor = world.json(&["doctor", "--json"]);
+    assert_eq!(doctor["clean"], false, "{doctor:#}");
+    let plan = world.json(&["install", "--agents", all, "--dry-run", "--json"]);
+    let items = plan["items"].as_array().unwrap();
+    assert!(!items.is_empty());
+    assert!(
+        items.iter().all(|item| item["state"] == "different"),
+        "{plan:#}"
+    );
+    let output = world.run(&["install", "--agents", all, "--yes"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        world.tree(),
+        current,
+        "install writes today's entries and block"
+    );
+    age();
+    let output = world.run(&["uninstall", "--agents", all, "--yes"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(world.tree(), before, "uninstall removes the older ones too");
+}
+
 #[test]
 fn doctor_reports_an_entry_install_would_change() {
     let world = World::new();

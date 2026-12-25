@@ -205,7 +205,7 @@ async fn explore_rust_items_require_current_semantic_evidence() {
         ),
     ])
     .await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     misses(
         &mut session,
         &["Trait::required", "S::inherent", "crate::S::inherent"],
@@ -233,7 +233,7 @@ async fn crate_relative_impls_resolve_by_their_canonical_keys() {
         ),
     ])
     .await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     for key in [
         "src/store.rs::Store::upward",
         "src/store.rs::Local::nearby",
@@ -311,7 +311,7 @@ async fn explore_rust_items_follow_only_proved_types_and_direct_members() {
         ],
     )
     .await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     for (target, key) in [
         ("crate::a::S::inherent", "src/backing.rs::Renamed::inherent"),
         ("a::S::inherent", "src/backing.rs::Renamed::inherent"),
@@ -423,7 +423,7 @@ async fn explore_rust_items_resolve_hard_trace_targets() {
         "../fixtures/explore-replay/hard-20261210-explore-calls.json"
     ))
     .unwrap();
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     let mut targets = BTreeSet::new();
     let mut count = 0;
     for call in fixture["calls"].as_array().unwrap() {

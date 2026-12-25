@@ -30,6 +30,8 @@ subscriptions that register interest only, deviation counts summed per publicati
   `workspace` (omitted: the launch checkout), and a closed `payloadSchema`.
 
   *Proposed amendment [#1744: profile-safe event descriptions](1744-explore-profile-text.md#events-and-hook-rendering).*
+
+  *Amended by [#1744: usage text for Explore, search and show](1744-usage-text.md): every connection gets those descriptions.*
 - **Admission.** `events/stream` takes `{name, arguments?, cursor?, maxAgeMs?,
   heartbeatMs?, _meta}`. Errors, in this order:
   - malformed params: `-32602`;

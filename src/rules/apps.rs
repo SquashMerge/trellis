@@ -1219,8 +1219,7 @@ impl<'a> AppAssignment<'a> {
 }
 
 /// The message of an `app` argument that names no app of the effective inventory (#851).
-pub(crate) const UNKNOWN_APP: &str =
-    "No app of this checkout has that name or manifest path; trellis_workspace_describe lists them";
+pub(crate) const UNKNOWN_APP: &str = "No app of this checkout has that name or manifest path; trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"declaration\"]} lists them";
 
 /// Check every layer's `app` and `apps` against the effective apps (#794); the first layer in
 /// name order with a problem wins. Then each `[[interfaces.wrappers]]` `app`, in written

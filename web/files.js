@@ -46,7 +46,9 @@
       const seen = new Set();
       for (let parent = byId.get(item.symbol.parent); parent && !seen.has(parent.symbol.id); parent = byId.get(parent.symbol.parent)) {
         seen.add(parent.symbol.id);
-        if (callable(parent) || parent.nativeKind === "anonymousFunction") return false;
+        // An unnamed `function` around code is walked through (#1886); an arrow function isn't.
+        const unnamed = parent.nativeKind === "anonymousFunction";
+        if (callable(parent) || (unnamed && !parent.header.modifiers?.includes("function"))) return false;
         if (CONTAINERS.has(parent.nativeKind) || parent.nativeKind === "variant") return node(parent);
         if (parent.nativeKind === "implementation") return implOwner.get(parent.symbol.id) || null;
       }

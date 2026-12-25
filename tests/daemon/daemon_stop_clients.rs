@@ -133,6 +133,7 @@ fn relay(fixture: &Fixture) -> Relay {
     let mut command = fixture.cli();
     command
         .arg("mcp")
+        .arg("--classic-tools")
         .arg("--workspace")
         .arg(&fixture.root)
         .stdin(Stdio::piped())

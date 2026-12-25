@@ -15,6 +15,7 @@ mod semantic_batch_support;
 
 mod apps_endpoints;
 mod attribute_strings;
+mod build_failure;
 mod call_paging;
 mod declaration_rules;
 mod explore_candidate_labels;
@@ -51,6 +52,7 @@ mod probe_memo;
 mod producer_calls;
 mod reference_completeness;
 mod reference_paging;
+mod removed_tool_names;
 mod rules_diff;
 mod rules_for;
 mod rust_module_paths;

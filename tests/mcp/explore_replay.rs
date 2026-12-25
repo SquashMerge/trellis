@@ -155,7 +155,7 @@ fn replay(
         .unwrap();
     let mut reader = BufReader::new(client.try_clone().unwrap());
     let opened = OpenedWorkspace::new(identity)
-        .with_tool_set(ToolSet::Explore)
+        .with_tool_set(ToolSet::Default)
         .with_text_results(run.text_results)
         .with_call_workers_for_tests(Default::default());
     let handle = tokio::runtime::Handle::current();

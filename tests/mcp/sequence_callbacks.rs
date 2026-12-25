@@ -2,7 +2,7 @@
 //! #888 (option C): a callback's body is shown, as a block under the call it is passed to,
 //! only when it holds an interaction: a call whose exact target is drawn in another column.
 //! Any other callback stays the boundary it always was.
-use trellis::behavior::{CALLBACK_KIND, SequenceLimit, SequenceStep, SequenceView};
+use trellis::behavior::{CALLBACK_KIND, EvidenceTier, SequenceLimit, SequenceStep, SequenceView};
 use trellis::semantic_evidence as s;
 
 use crate::graph_fixtures::{Bind, Publisher, Spec, bind, syntax_id};
@@ -13,13 +13,17 @@ fn publish_with(
     bindings: Vec<Bind>,
     interactions: bool,
 ) -> SequenceView {
-    let state = tempfile::tempdir().unwrap();
-    let root = tempfile::tempdir().unwrap();
-    let mut publisher = Publisher::open(state.path(), root.path());
     let mut spec = Spec::new(files);
     spec.languages = vec![language];
     spec.bindings = bindings;
-    let pin = publisher.publish(&spec);
+    publish_spec(&spec, interactions)
+}
+
+fn publish_spec(spec: &Spec, interactions: bool) -> SequenceView {
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut publisher = Publisher::open(state.path(), root.path());
+    let pin = publisher.publish(spec);
     let seed = syntax_id(publisher.native(), "run");
     let store = &publisher.store;
     if interactions {
@@ -123,6 +127,58 @@ fn a_javascript_or_typescript_callback_with_an_interaction_is_shown_under_its_ca
         assert_eq!(json["kind"], "callback");
         assert!(json.get("callback").is_none());
     }
+}
+
+/// #1881: a bound call in one of the seed's closures is enough to use semantic evidence. One
+/// in a named function written in the seed isn't.
+#[test]
+fn a_binding_only_in_a_closure_of_the_seed_uses_semantic_evidence() {
+    let wrap = |body: &str| format!("function run() {{ {body} }}\nfunction wrap(f) {{ f(); }}\n");
+    for (body, caller) in [
+        ("wrap(() => { other.thing(); });", "anonymous#0"),
+        (
+            "wrap(() => { wrap(() => { other.thing(); }); });",
+            "anonymous#1",
+        ),
+    ] {
+        let text = wrap(body);
+        let files = [("a.js", text.as_str()), ("b.js", JS_OTHER)];
+        let view = publish(
+            &files,
+            s::Language::Javascript,
+            vec![bind(caller, 0, "thing")],
+        );
+        assert_eq!(view.semantic.tier, EvidenceTier::Semantic, "{body}");
+        let (_, targets) = shown_under(&view, "wrap");
+        assert_eq!(targets, ["thing"], "{body}");
+    }
+    let text = wrap("function inner() { other.thing(); } wrap(() => inner());");
+    let files = [("a.js", text.as_str()), ("b.js", JS_OTHER)];
+    for bindings in [vec![], vec![bind("inner", 0, "thing")]] {
+        let view = publish(&files, s::Language::Javascript, bindings);
+        assert_eq!(view.semantic.tier, EvidenceTier::Syntax);
+        assert_eq!(
+            view.semantic.reason.as_deref(),
+            Some("No semantic binding covers this method's calls; showing syntax.")
+        );
+    }
+}
+
+/// #1881: with no fresh binding, a stale one in a closure of the seed gives the stale reason.
+#[test]
+fn a_stale_binding_in_a_closure_of_the_seed_gives_the_stale_reason() {
+    let mut spec = Spec::new(&[("a.js", JS_WRAP), ("b.js", JS_OTHER)]);
+    spec.languages = vec![s::Language::Javascript];
+    spec.bindings = vec![bind("anonymous#0", 0, "thing")];
+    spec.requested_version = "v2".into();
+    let view = publish_spec(&spec, false);
+    assert_eq!(view.semantic.tier, EvidenceTier::Syntax);
+    assert_eq!(
+        view.semantic.reason.as_deref(),
+        Some(
+            "Semantic evidence for a.js is stale: it was imported for an earlier version of the file. Showing syntax."
+        )
+    );
 }
 
 /// Negative control: a callback whose calls stay in the seed's own column draws no

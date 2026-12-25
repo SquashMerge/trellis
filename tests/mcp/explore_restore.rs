@@ -678,15 +678,6 @@ fn expected_meta(short: &Value, whole: &Value) -> Value {
         let source = &detail["source"];
         meta["source"] =
             json!({"path":source["document"]["path"],"totalLines":source["totalLines"]});
-        // A file that `paths` left out was not read, unlike an empty one.
-        if source["contentHash"].is_null() {
-            assert_eq!(
-                kept["source"].get("contentHash"),
-                Some(&Value::Null),
-                "{kept}"
-            );
-            meta["source"]["contentHash"] = Value::Null;
-        }
     }
     if detail["metrics"].is_object() {
         let metrics = &mut meta["metrics"];
@@ -770,15 +761,24 @@ fn reference_header(detail: &Value, limits: &Value) -> Value {
     header
 }
 
-/// A relation that had no file to search says so in its note, and here in its limits (#1856).
+/// A relation that had no file to search says so in its note, and here in its limits (#1856,
+/// #1863).
 fn no_file(summary: &mut Value) {
     let note = summary["note"].as_str().unwrap_or_default();
-    if note.starts_with("No indexed file") {
+    let code = if note == EMPTY_INDEX {
+        "indexEmpty"
+    } else {
+        "noFileSelected"
+    };
+    if note == EMPTY_INDEX || note.starts_with("No indexed file") {
         let mut limits = summary["limits"].as_array().cloned().unwrap_or_default();
-        limits.push(json!("noFileSelected"));
+        limits.push(json!(code));
         summary["limits"] = Value::Array(limits);
     }
 }
+
+/// The note, and the warning, of a relation over an index without files.
+const EMPTY_INDEX: &str = "The index has no files.";
 
 /// The partial files by their number, and only the states that some document is in.
 fn counted(header: &mut Value) {
@@ -822,7 +822,11 @@ fn warnings(short: &Value, whole: &Value, found: &mut Vec<String>) {
         found.push("rules that nothing was checked for have observedOnly".to_owned());
     }
     for warning in detail["labels"]["warnings"].as_array().unwrap() {
-        let code = warning["code"].as_str().unwrap();
+        let code = if warning["message"] == EMPTY_INDEX {
+            "indexEmpty"
+        } else {
+            warning["code"].as_str().unwrap()
+        };
         if code != "coverageIncomplete" && !given.contains_key(code) {
             found.push(format!("the warning {code} is missing"));
         }

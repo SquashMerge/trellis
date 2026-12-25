@@ -66,7 +66,7 @@ fn caller_key(row: &Value) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn call_paging_incoming_pages_reach_every_caller_once_in_order() {
     let checkout = checkout().await;
-    let mut session = checkout.session(ToolSet::All);
+    let mut session = checkout.session(ToolSet::Classic);
     for compact in [false, true] {
         let mut orders = Vec::new();
         for limit in [50, 7] {
@@ -106,7 +106,7 @@ async fn call_paging_incoming_pages_reach_every_caller_once_in_order() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn call_paging_note_points_to_offset_at_the_maximum_limit() {
     let checkout = checkout().await;
-    let mut session = checkout.session(ToolSet::All);
+    let mut session = checkout.session(ToolSet::Classic);
     let note = |answer: &Value| {
         answer["data"]["completeness"]["note"]
             .as_str()
@@ -176,7 +176,7 @@ async fn call_paging_note_points_to_offset_at_the_maximum_limit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn call_paging_last_page_is_complete_only_at_a_pinned_basis() {
     let checkout = checkout().await;
-    let mut session = checkout.session(ToolSet::All);
+    let mut session = checkout.session(ToolSet::Classic);
     let all = pages(
         &mut session,
         "trellis_incoming_calls",
@@ -238,7 +238,7 @@ async fn call_paging_last_page_is_complete_only_at_a_pinned_basis() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn call_paging_outgoing_pages_and_offsets_past_the_end() {
     let checkout = checkout().await;
-    let mut session = checkout.session(ToolSet::All);
+    let mut session = checkout.session(ToolSet::Classic);
     for compact in [false, true] {
         let all = pages(
             &mut session,
@@ -292,7 +292,7 @@ async fn call_paging_outgoing_pages_and_offsets_past_the_end() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn call_paging_compact_rows_are_slim_and_full_rows_unchanged() {
     let checkout = checkout().await;
-    let mut session = checkout.paused_session(ToolSet::All).await;
+    let mut session = checkout.paused_session(ToolSet::Classic).await;
     let args = json!({"schemaVersion":1,"lookupKey":CALLEE,"limit":50,"compact":true});
     let compact = ask(&mut session, "trellis_incoming_calls", args.clone());
     let rows = compact["data"]["callers"].as_array().unwrap();
@@ -343,7 +343,7 @@ async fn call_paging_compact_rows_are_slim_and_full_rows_unchanged() {
     }
     // The same rows as an Explore callers section's.
     let explore = checkout
-        .paused_session(ToolSet::Explore)
+        .paused_session(ToolSet::Default)
         .await
         .explore(json!({"schemaVersion":1,"kind":"symbol","target":CALLEE,
             "aspects":["callers"],"limit":50}));
@@ -466,7 +466,7 @@ async fn call_paging_next_call_is_left_out_when_it_would_not_fit_a_request() {
     let base = frame(&args(""));
     let name = format!("f{}", "a".repeat(REQUEST_BYTES - 40 - base - 1));
     let checkout = long_key_checkout(&name).await;
-    let mut session = checkout.session(ToolSet::All);
+    let mut session = checkout.session(ToolSet::Classic);
     let first = args(&name);
     assert!(frame(&first) <= REQUEST_BYTES);
     let answer = ask(&mut session, "trellis_outgoing_calls", first.clone());
@@ -485,7 +485,7 @@ async fn call_paging_next_call_is_left_out_when_it_would_not_fit_a_request() {
     );
     assert_eq!(refused["error"]["code"], -32600, "{refused}");
     // The same request by `symbolId` continues it, at the same basis, to the last page.
-    let mut session = checkout.session(ToolSet::All);
+    let mut session = checkout.session(ToolSet::Classic);
     let last = ask(
         &mut session,
         "trellis_outgoing_calls",
@@ -496,7 +496,7 @@ async fn call_paging_next_call_is_left_out_when_it_would_not_fit_a_request() {
     assert!(last["data"]["page"]["nextOffset"].is_null(), "{last}");
     // A short key's hint is present and goes through the transport as given.
     let checkout = long_key_checkout("short_caller").await;
-    let mut session = checkout.session(ToolSet::All);
+    let mut session = checkout.session(ToolSet::Classic);
     let answer = ask(&mut session, "trellis_outgoing_calls", args("short_caller"));
     let call = &answer["data"]["page"]["nextCall"];
     assert!(frame(&call["arguments"]) <= REQUEST_BYTES);

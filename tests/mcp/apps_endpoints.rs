@@ -883,7 +883,7 @@ async fn the_app_filter_follows_the_rules_check_assignment() {
         let failed = session.ask(name, arguments, Some("not_found"));
         assert_eq!(
             failed["error"]["message"],
-            "No app of this checkout has that name or manifest path; trellis_workspace_describe lists them",
+            "No app of this checkout has that name or manifest path; trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"declaration\"]} lists them",
             "{name}"
         );
     }

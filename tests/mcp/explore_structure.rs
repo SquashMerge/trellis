@@ -45,8 +45,8 @@ fn explore(session: &mut Session, fields: Value) -> Value {
         .unwrap()
         .extend(fields.as_object().unwrap().clone());
     let answer = session.explore(arguments);
-    let full = advertised(OutputSchemas::Full, ToolSet::Explore)[0]["outputSchema"].clone();
-    let envelope = advertised(OutputSchemas::Envelope, ToolSet::Explore)[0]["outputSchema"].clone();
+    let full = advertised(OutputSchemas::Full, ToolSet::Default)[0]["outputSchema"].clone();
+    let envelope = advertised(OutputSchemas::Envelope, ToolSet::Default)[0]["outputSchema"].clone();
     validate_structured_content(&[json!({"name":"trellis_explore",
         "structuredContent":answer,"fullSchema":full,"advertisedSchema":envelope})]);
     answer
@@ -98,8 +98,8 @@ fn sites(rows: &[Value]) -> u64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_structure_equals_the_classic_groupings() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut session = checkout.session(ToolSet::Explore);
-    let mut direct = checkout.session(ToolSet::Default);
+    let mut session = checkout.session(ToolSet::Default);
+    let mut direct = checkout.session(ToolSet::Classic);
 
     // The workspace: the app view only. Two apps of one name stay apart, by manifest.
     let whole = explore(
@@ -238,7 +238,7 @@ async fn explore_structure_equals_the_classic_groupings() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_structure_pages_across_views() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     let target = json!({"target":"web/package.json","kind":"app","detail":"full"});
     let whole = explore(&mut session, target.clone());
     let whole_section = section(&whole, "structure").clone();
@@ -331,7 +331,7 @@ async fn explore_structure_charges_descriptors_to_the_page() {
         .collect();
     let checkout =
         Checkout::with_files(&[("web/package.json", &manifest), ("web/main.js", &source)]).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     let bytes = |value: &Value| serde_json::to_vec(value).unwrap().len();
     let mut fields = json!({"target":".","kind":"workspace","detail":"full"});
     let mut pages = Vec::new();
@@ -375,7 +375,7 @@ async fn explore_structure_charges_descriptors_to_the_page() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_structure_selectors_round_trip() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     for target in [
         json!({"target":".","kind":"workspace"}),
         json!({"target":"web/package.json","kind":"app"}),
@@ -431,7 +431,7 @@ async fn explore_structure_applicability_and_invalid_rules() {
         "version = 1\n[layers.web]\napp = \"web\"\norder = 1\npaths = [\"web/**\"]\n",
     ));
     let checkout = Checkout::with_files(&with_rules).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     let layer = explore(
         &mut session,
         json!({"target":"web","kind":"layer","detail":"full"}),
@@ -443,7 +443,7 @@ async fn explore_structure_applicability_and_invalid_rules() {
     );
     assert!(!view(&layer, "directory").is_empty());
     // The classic tool has no layer filter: the layer's own paths select the same sources.
-    let mut direct = checkout.session(ToolSet::Default);
+    let mut direct = checkout.session(ToolSet::Classic);
     for (name, by) in [("app", "package"), ("directory", "directory")] {
         assert_eq!(
             view(&layer, name),
@@ -483,6 +483,11 @@ async fn explore_structure_applicability_and_invalid_rules() {
     assert_eq!(view(&directory, "directory"), view(&before, "directory"));
     let workspace = explore(&mut session, json!({"target":".","kind":"workspace"}));
     assert_eq!(workspace["error"]["code"], "invalid_rules", "{workspace}");
+    // Without a `kind`, or without `aspects`, the call reads the core for more than the view.
+    let unkinded = explore(&mut session, json!({"target":"web"}));
+    assert_eq!(unkinded["error"]["code"], "invalid_rules", "{unkinded}");
+    let defaults = session.explore(json!({"schemaVersion":1,"target":"web","kind":"directory"}));
+    assert_eq!(defaults["error"]["code"], "invalid_rules", "{defaults}");
 }
 
 /// An authored app has no manifest: its group is #837's `[apps.<name>]`, which its name opens.
@@ -495,7 +500,7 @@ async fn explore_structure_authored_apps_and_no_apps() {
         "version = 1\n[apps.console]\nroots = [\"admin\"]\n",
     ));
     let checkout = Checkout::with_files(&authored).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session(ToolSet::Default);
     let answer = explore(
         &mut session,
         json!({"target":".","kind":"workspace","detail":"full"}),
@@ -504,7 +509,7 @@ async fn explore_structure_authored_apps_and_no_apps() {
     assert_eq!(
         view(&answer, "app"),
         groups(&classic(
-            &mut checkout.session(ToolSet::Default),
+            &mut checkout.session(ToolSet::Classic),
             json!({"groupBy":"package"})
         ))
     );
@@ -526,7 +531,7 @@ async fn explore_structure_authored_apps_and_no_apps() {
     ])
     .await;
     let answer = explore(
-        &mut checkout.session(ToolSet::Explore),
+        &mut checkout.session(ToolSet::Default),
         json!({"target":".","kind":"workspace"}),
     );
     success(&answer);
