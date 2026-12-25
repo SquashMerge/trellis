@@ -65,12 +65,16 @@ Check `serve.log` for the readiness banner. `nohup` alone does not create a new 
 
 ## Browser token storage
 
-Open the printed URL (default `http://127.0.0.1:8877/`), paste the token (`cat "$HOME/.trellis-private/token"`) or select **Load token file instead**, then select **Connect**.
+Start `trellis serve` with an explicit private `--token-file` outside the selected checkout and inside an existing private parent directory (in-checkout paths such as the historical `.trellis/native-smoke/daemon.token` are refused, and old tokens or state are never migrated automatically).
 
-- **Remember token on this browser** is optional and off by default. When checked, a successful connection saves the token in `localStorage` for that exact origin (`localhost` and `127.0.0.1` store separately). This is browser storage, not an OS keychain; use it only in a trusted browser profile.
-- **Disconnect** (under the **⋯** menu) and unchecking **Remember** both remove the stored token. An authentication rejection also clears it; network errors, daemon stalls, and single-path refusals (`source_forbidden`, `symlink_forbidden`, `directory_forbidden`) do not.
+Open the printed URL (default `http://127.0.0.1:8877/`), paste the token (`cat "$HOME/.trellis-private/token"`), or choose **Load token file instead** if pasting does not work, then select **Connect**.
 
-See [browser-token.md](browser-token.md) for the full browser-token validation note.
+- **Load token file instead:** reads the selected token file locally in the browser and fills only the password field; it does not connect automatically.
+- **Remember token on this browser:** optional and off by default. Only a successful connection saves the token in this browser's `localStorage` for the exact origin (`scheme`, `host`, and `port`; `localhost` and `127.0.0.1` store separately). On reload, the token is pre-filled so you can select **Connect** without copying it again. Remembering never runs indexing or makes provider calls.
+- **Security boundary:** this is browser `localStorage`, not an OS keychain. Other scripts on the same origin can read it; use it only in a trusted browser profile.
+- **Clearing the saved token:**
+  - Selecting **Disconnect** (under **⋯**) or unchecking **Remember token on this browser** removes the stored value. If browser storage access is blocked, the UI reports that site data must be cleared manually.
+  - An authentication rejection forgets the stored token. Ordinary network failures, a daemon stall, and typed single-path refusals (`source_forbidden`, `symlink_forbidden`, `directory_forbidden`) do **not** clear it (#906).
 
 ## Storage locations and garbage collection
 
