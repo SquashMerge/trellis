@@ -170,7 +170,7 @@ pub fn entry() -> Value {
         "else":{"properties":{"kind":{"const":"symbol"},
             "view":{"enum":["sequence","class"]}}}});
     entry["description"] = json!(
-        "Show the user an Explore target in open Trellis viewers: a symbol's `sequence` (default) or `class`, or a file's `source` at `line`. Changes only what viewers display."
+        "Show the user an Explore target in open Trellis viewers: a symbol's `sequence` (default) or `class`, or a file's `source` at `line`. Changes only the display."
     );
     entry["outputSchema"] = json!({"type":"object","$defs":defs,
         "oneOf":[success,{"$ref":"#/$defs/Failure"}]});
