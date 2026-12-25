@@ -157,6 +157,13 @@ impl DaemonState {
         *self.inbox.asleep.lock().unwrap()
     }
 
+    /// Whether the worker's loop has returned, after it closed the `gc --run` slot.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn worker_ended_for_tests(&self) -> bool {
+        self.inbox.ended.load(Ordering::Acquire)
+    }
+
     pub fn startup_error(&self) -> Option<String> {
         self.startup_error.lock().unwrap().clone()
     }
@@ -491,6 +498,9 @@ pub(super) struct WorkerInbox {
     /// While the worker is blocked with no wake pending: its deadline.
     #[cfg(feature = "test-support")]
     asleep: std::sync::Mutex<Option<Option<Instant>>>,
+    /// The worker's loop has returned.
+    #[cfg(feature = "test-support")]
+    ended: AtomicBool,
 }
 
 /// Who woke the worker. Only the optional diagnostics markers read it: the
@@ -705,7 +715,11 @@ impl DaemonState {
             .spawn(move || {
                 // Steps start async helpers (dependency indexing) on the daemon runtime.
                 let _runtime = runtime.enter();
-                worker_loop(weak, inbox)
+                #[cfg(feature = "test-support")]
+                let ended = inbox.clone();
+                worker_loop(weak, inbox);
+                #[cfg(feature = "test-support")]
+                ended.ended.store(true, Ordering::Release);
             });
         if let Err(error) = spawned {
             self.worker_started.store(false, Ordering::Release);
@@ -1190,6 +1204,8 @@ impl DaemonState {
         self.store.end_closing();
         *self.runtime.lock().unwrap() = RuntimeState::Retired;
         self.note_state_change();
+        // A client may be asleep on a request accepted too late to be settled here (#1889).
+        self.store.wake_request_waiters();
         if let Some(lifecycle) = self.lifecycle.get() {
             lifecycle();
         }
@@ -1367,7 +1383,7 @@ fn worker_loop_with_wait(
         }
         if inbox.shutdown.load(Ordering::Acquire) {
             if let Some(state) = weak.upgrade() {
-                state.fail_requested_gc();
+                state.close_requested_gc();
             }
             return;
         }
@@ -1375,7 +1391,7 @@ fn worker_loop_with_wait(
             return;
         };
         if matches!(*state.runtime.lock().unwrap(), RuntimeState::Retired) {
-            state.fail_requested_gc();
+            state.close_requested_gc();
             return;
         }
         // A test hold covers the whole iteration: the step and the gc, retention
@@ -1395,7 +1411,7 @@ fn worker_loop_with_wait(
         // A runtime this step retired (a stop or a release) has no further
         // work: end now, so a waiting `gc --run` gets its answer (#1293).
         if matches!(*state.runtime.lock().unwrap(), RuntimeState::Retired) {
-            state.fail_requested_gc();
+            state.close_requested_gc();
             state.note_state_change();
             return;
         }
