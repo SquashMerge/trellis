@@ -748,7 +748,14 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         for id in &max_ids {
             for name in TOOLS {
                 let good = good(name);
-                let prepared = prepare(name, Some(&good), id, modern, &workspace);
+                let prepared = prepare(
+                    name,
+                    Some(&good),
+                    id,
+                    modern,
+                    workspace.tool_set,
+                    &workspace,
+                );
                 let result = &prepared.response;
                 assert_eq!(result.get("resultType").is_some(), modern);
                 assert_eq!(result["isError"], name != "trellis_workspace_describe");
@@ -779,6 +786,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
                     Some(&json!({"schemaVersion":1,"unknown":0})),
                     id,
                     modern,
+                    workspace.tool_set,
                     &workspace,
                 );
                 assert_eq!(
@@ -830,6 +838,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         Some(&good("trellis_workspace_describe")),
         &json!("pending"),
         true,
+        workspace.tool_set,
         &workspace,
     );
     assert_eq!(unsent.response["isError"], false);
@@ -842,7 +851,14 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
     );
     for name in TOOLS {
         let valid = good(name);
-        let mut prepared = prepare(name, Some(&valid), &json!(2), true, &workspace);
+        let mut prepared = prepare(
+            name,
+            Some(&valid),
+            &json!(2),
+            true,
+            workspace.tool_set,
+            &workspace,
+        );
         assert_eq!(
             prepared.response["structuredContent"]["error"]["code"],
             "root_changed"
@@ -857,6 +873,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
             Some(&json!({"schemaVersion":1,"unknown":0})),
             &json!(2),
             true,
+            workspace.tool_set,
             &workspace,
         );
         final_check(&mut invalid, &workspace);
@@ -879,6 +896,7 @@ fn marker_verification_error_is_sanitized_and_does_not_repair() {
         Some(&good("trellis_workspace_describe")),
         &json!(5),
         false,
+        workspace.tool_set,
         &workspace,
     );
     assert_eq!(prepared.response["isError"], false);
@@ -895,6 +913,7 @@ fn marker_verification_error_is_sanitized_and_does_not_repair() {
         Some(&good("trellis_find_symbols")),
         &json!(6),
         true,
+        workspace.tool_set,
         &workspace,
     );
     assert_eq!(
@@ -906,6 +925,7 @@ fn marker_verification_error_is_sanitized_and_does_not_repair() {
         Some(&json!({"schemaVersion":1,"query":""})),
         &json!(7),
         true,
+        workspace.tool_set,
         &workspace,
     );
     assert_eq!(
@@ -1048,7 +1068,14 @@ fn incoming_is_prepared_and_catalogued() {
     check(name, &valid, "invalid_request");
     valid["symbolId"] = json!(sid());
     let (_dir, workspace) = context();
-    let prepared = prepare(name, Some(&valid), &json!(1), true, &workspace);
+    let prepared = prepare(
+        name,
+        Some(&valid),
+        &json!(1),
+        true,
+        workspace.tool_set,
+        &workspace,
+    );
     assert!(prepared.valid_arguments);
 }
 /// #467: the call tools take an optional explicit producer of 1..=512 bytes; anything
@@ -1342,6 +1369,72 @@ fn show_arguments_are_closed_per_view() {
     );
 }
 
+/// #1869: `preview`'s show takes an Explore target, and the other sets keep #818's fields.
+#[test]
+fn show_takes_an_explore_target_in_preview_only() {
+    use super::super::catalog::ToolSet;
+    let n = "trellis_show";
+    let targets = |v: &Value| validate_in(n, Some(v), ToolSet::Preview);
+    let classic = json!({"schemaVersion":1,"view":"sequence","symbolId":sid()});
+    assert_eq!(targets(&classic), Err("invalid_request"));
+    for v in [
+        json!({"schemaVersion":1,"target":"src/a.rs::A"}),
+        json!({"schemaVersion":1,"target":sid(),"kind":"symbol","expectedBasis":pin()}),
+        json!({"schemaVersion":1,"target":"src/a.rs::A","view":"sequence"}),
+        json!({"schemaVersion":1,"target":"src/a.rs::A","kind":"symbol","view":"class"}),
+        json!({"schemaVersion":1,"target":"src/a.rs","line":1}),
+        json!({"schemaVersion":1,"target":"src/a.rs","kind":"file","view":"source","line":9}),
+    ] {
+        assert_eq!(targets(&v), Ok(()), "{v}");
+        for set in [ToolSet::Default, ToolSet::All] {
+            assert_eq!(validate_in(n, Some(&v), set), Err("invalid_request"), "{v}");
+        }
+    }
+    let targeted = |v: Value| {
+        let rejected = check_in(n, Some(&v), ToolSet::Preview).unwrap_err();
+        assert_eq!(rejected.code, "invalid_request", "{v}");
+        rejected.message
+    };
+    let line = field_message(n, "line:target");
+    for (v, message) in [
+        (json!({"schemaVersion":1}), field_message(n, "target")),
+        (
+            json!({"schemaVersion":1,"target":""}),
+            field_message(n, "target"),
+        ),
+        (
+            json!({"schemaVersion":1,"target":"f","kind":"directory"}),
+            field_message(n, "kind"),
+        ),
+        (
+            json!({"schemaVersion":1,"target":"f","view":"calls"}),
+            field_message(n, "view"),
+        ),
+        (
+            json!({"schemaVersion":1,"target":"f","line":0}),
+            field_message(n, "line"),
+        ),
+        (
+            json!({"schemaVersion":1,"target":"src/a.rs","kind":"file"}),
+            line,
+        ),
+        (
+            json!({"schemaVersion":1,"target":"src/a.rs","view":"source"}),
+            line,
+        ),
+        (
+            json!({"schemaVersion":1,"target":"f","kind":"symbol","line":1}),
+            line,
+        ),
+        (
+            json!({"schemaVersion":1,"target":"f","view":"class","line":1}),
+            line,
+        ),
+    ] {
+        assert_eq!(targeted(v).as_deref(), Some(message));
+    }
+}
+
 /// #780: describe's `coverageDocuments` is an optional closed object; its bounds are
 /// typed, and a bad request never falls back to a plain describe.
 #[test]
@@ -1554,7 +1647,10 @@ fn explore_tool_set_lists_and_accepts_only_explore() {
         .iter()
         .filter(|name| ToolSet::Preview.allows(name))
         .collect();
-    assert_eq!(preview, [&"trellis_explore", &"trellis_search"]);
+    assert_eq!(
+        preview,
+        [&"trellis_show", &"trellis_explore", &"trellis_search"]
+    );
 }
 
 /// #1584: the single-tool catalog is a small fraction of the default one. The advertised
@@ -1984,7 +2080,7 @@ fn explore_and_preview_texts_name_no_tool_they_lack() {
             for entry in advertised(schemas, set) {
                 clean(&entry.to_string());
                 let name = entry["name"].as_str().unwrap();
-                let spec = spec(name).unwrap();
+                let spec = spec_in(name, set).unwrap();
                 for field in spec.fields {
                     let text = field_message(name, field);
                     assert_ne!(text, UNKNOWN_FIELD, "{name} {field}");
@@ -1997,6 +2093,7 @@ fn explore_and_preview_texts_name_no_tool_they_lack() {
                     "expectedBasis:string",
                     "query:name",
                     "role:name",
+                    "line:target",
                 ] {
                     clean(field_message(name, field));
                 }

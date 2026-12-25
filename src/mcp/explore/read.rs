@@ -413,6 +413,42 @@ fn resolve(
     Ok(targets)
 }
 
+/// The indexed symbols and files `literal` names, as Explore resolves and orders them, each as
+/// Explore's candidate (#1869). `documents` is the index's; a file outside it is no target.
+pub(in crate::mcp) fn showable(
+    literal: &str,
+    kind: Option<&str>,
+    runtime: &CheckoutRuntime,
+    response: &CheckoutEvidence,
+    documents: &[DocumentKey],
+    check: &mut (impl FnMut() -> Result<()> + Send),
+) -> Result<Vec<Value>> {
+    let mut found = Vec::new();
+    for wanted in ["symbol", "file"] {
+        if kind.is_some_and(|kind| kind != wanted) {
+            continue;
+        }
+        // Only a crate-relative Rust module path resolves through the architecture core.
+        let context = if wanted == "symbol" && rust_module_path(literal).is_some() {
+            let configuration = response.capture_architecture_configuration(true)?;
+            Some(runtime.explore_architecture_context(response, configuration, check)?)
+        } else {
+            None
+        };
+        let targets = resolve(
+            literal,
+            Some(wanted),
+            response,
+            documents,
+            context.as_ref(),
+            None,
+            check,
+        )?;
+        found.extend(targets.into_iter().map(|target| target.candidate));
+    }
+    Ok(found)
+}
+
 fn source_set(
     documents: &[DocumentKey],
     args: &serde_json::Map<String, Value>,

@@ -59,7 +59,8 @@ pub enum ToolSet {
     All,
     /// Only `trellis_explore`, the composite that resolves one target and returns sections (#1584).
     Explore,
-    /// Explore and `trellis_search`: the next default set, before it becomes the default (#1744).
+    /// Explore, `trellis_search` and the retargeted `trellis_show`: the next default set, before
+    /// it becomes the default (#1744).
     Preview,
 }
 impl ToolSet {
@@ -74,10 +75,16 @@ impl ToolSet {
             Self::Default => NAMES.contains(&name) && name != "trellis_read_source",
             Self::All => NAMES.contains(&name),
             Self::Explore => name == super::explore::NAME,
-            Self::Preview => {
-                matches!(name, super::explore::NAME | super::target_search::NAME)
-            }
+            Self::Preview => matches!(
+                name,
+                super::explore::NAME | super::target_search::NAME | super::show::NAME
+            ),
         }
+    }
+
+    /// Whether this set's `trellis_show` takes Explore targets (#1869), not #818's selectors.
+    pub fn shows_targets(self) -> bool {
+        matches!(self, Self::Preview)
     }
 }
 
@@ -527,7 +534,8 @@ pub(super) fn definition_closure<'a>(
 pub fn entries() -> Vec<Value> {
     published()[..NAMES.len()].to_vec()
 }
-/// `authored()`, then `trellis_explore` and `trellis_search`, with each output definition
+/// `authored()`, then the Explore-first entries (`trellis_explore`, `trellis_search` and the
+/// retargeted `trellis_show`, #1869), with each output definition
 /// inlined wherever that makes the schema smaller (#1645). Input schemas, which clients convert
 /// for models, stay as written. Inlining is deterministic, so a catalog is built once, on first use.
 pub(crate) struct PublishedCatalog {
@@ -552,6 +560,7 @@ impl PublishedCatalog {
             let mut entries = authored();
             entries.push(super::explore::entry());
             entries.push(super::target_search::entry());
+            entries.push(super::show_target::entry());
             for entry in &mut entries {
                 super::schema_form::inline_definitions(&mut entry["outputSchema"]);
             }
@@ -607,16 +616,24 @@ pub(crate) fn advertised_from(
 ) -> Vec<Value> {
     let allowed = |entry: &Value| tools.allows(entry["name"].as_str().expect("tool name"));
     if schemas == OutputSchemas::Full {
-        return published
-            .get()
-            .iter()
-            .filter(|entry| allowed(entry))
-            .cloned()
-            .collect();
+        // Both parts hold a `trellis_show`: each set takes its own.
+        let (classic, explore_first) = published.get().split_at(NAMES.len());
+        return match tools {
+            ToolSet::Default | ToolSet::All => classic,
+            ToolSet::Explore | ToolSet::Preview => explore_first,
+        }
+        .iter()
+        .filter(|entry| allowed(entry))
+        .cloned()
+        .collect();
     }
     let mut entries = match tools {
         ToolSet::Explore => vec![super::explore::entry()],
-        ToolSet::Preview => vec![super::explore::entry(), super::target_search::entry()],
+        ToolSet::Preview => vec![
+            super::explore::entry(),
+            super::target_search::entry(),
+            super::show_target::entry(),
+        ],
         ToolSet::Default | ToolSet::All => authored(),
     };
     entries.retain(allowed);
@@ -795,14 +812,14 @@ mod tests {
             include_str!("../../tests/fixtures/mcp/explore-catalog.json"),
         );
         assert_eq!(explore.as_array().unwrap().len(), 1);
-        // #1744: `--tools preview` adds search after Explore's own entry.
+        // #1744: `--tools preview` adds search, then show, after Explore's own entry.
         let preview = golden(
             OutputSchemas::Envelope,
             ToolSet::Preview,
             "preview-catalog.json",
             include_str!("../../tests/fixtures/mcp/preview-catalog.json"),
         );
-        assert_eq!(preview.as_array().unwrap().len(), 2);
+        assert_eq!(preview.as_array().unwrap().len(), 3);
         assert_eq!(preview[0], explore[0]);
         assert_eq!(entries(), full.as_array().unwrap().to_vec());
         assert_eq!(
@@ -1034,6 +1051,7 @@ mod tests {
         let mut written = authored();
         written.push(crate::mcp::explore::entry());
         written.push(crate::mcp::target_search::entry());
+        written.push(crate::mcp::show_target::entry());
         let mut published = entries();
         published.extend(advertised(OutputSchemas::Full, ToolSet::Preview));
         assert_eq!(published.len(), written.len());
