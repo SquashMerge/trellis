@@ -1303,7 +1303,7 @@ fn syntax_fallback(
         return Ok(None);
     }
     let closures = crate::closures::Closures::new(document.declarations.values(), &mut || {
-        source.source_bytes(&document.key)
+        Ok(source.source_bytes(&document.key)?.map(Into::into))
     })?;
     let closures = closures.within(seed);
     let inner = closures.iter().filter_map(|id| document.calls.get(*id));
