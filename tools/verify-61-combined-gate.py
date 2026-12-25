@@ -417,7 +417,7 @@ class StorageSampler:
 
     def __init__(self, root, interval=SAMPLE_INTERVAL):
         self.root, self.interval = Path(root), interval
-        self.sqlite_peak = self.stage_peak = self.combined_peak = 0
+        self.sqlite_peak = self.stage_peak = self.combined_peak = self.journal_peak = 0
         self.samples = 0
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -435,6 +435,8 @@ class StorageSampler:
                     stage_bytes += size
                 elif name in self.NAMES:
                     sqlite_bytes += size
+                    if name == "index.db-journal":
+                        self.journal_peak = max(self.journal_peak, size)
         self.sqlite_peak = max(self.sqlite_peak, sqlite_bytes)
         self.stage_peak = max(self.stage_peak, stage_bytes)
         self.combined_peak = max(self.combined_peak, sqlite_bytes + stage_bytes)
@@ -453,7 +455,9 @@ class StorageSampler:
         self._stop.set()
         self._thread.join()
         self.sample()
-        return {"total": self.sqlite_peak, "withStagedFiles": self.combined_peak, "method": "poll 50 ms plus final stat"}
+        # SQLite removes the journal at commit, so `journal` 0 means that no sample saw one.
+        return {"total": self.sqlite_peak, "withStagedFiles": self.combined_peak, "journal": self.journal_peak,
+                "samples": self.samples, "method": "poll 50 ms plus final stat"}
 
 
 # ------------------------------------------------------------ interval and checks

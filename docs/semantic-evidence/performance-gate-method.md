@@ -78,7 +78,8 @@ no warmup, replacement or extra sample. Every original attempt is retained.
   `stagingPeakBytes`. On 2026-10-28 the owner ratified this method for `index.db`, `-wal`,
   `-shm` and the stage directories
   (https://github.com/SquashMerge/trellis/pull/405#issuecomment-6484495019), so
-  `sqlitePeakMethodReviewed` is true. #1906 adds the journal.
+  `sqlitePeakMethodReviewed` is true. #1906 adds the journal. SQLite removes it at commit, so a sample can miss it:
+  `peak.journal` is the largest one seen and `peak.samples` counts the samples.
 
   *Amended by [#1906: peak footprint for memory, and the rollback journal in the publication peak](../amendments/performance-gate-method/1906-footprint-and-journal.md).*
 

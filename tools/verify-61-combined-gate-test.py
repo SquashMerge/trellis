@@ -159,7 +159,8 @@ class Campaign(unittest.TestCase):
     def test_worker_memory_comes_from_the_process_itself(self):
         with tempfile.TemporaryDirectory() as temp:
             M.EVIDENCE = Path(temp)
-            code = ("import sys,time\nb=bytearray(96<<20)\nfor i in range(0,len(b),4096): b[i]=1\n"
+            # The memory is freed before the read, so the current footprint would be too small.
+            code = ("import mmap,time\nb=mmap.mmap(-1,96<<20)\nfor i in range(0,len(b),4096): b[i]=1\nb.close()\n"
                     "print('ready',flush=True)\ntime.sleep(60)")
             daemon = M.Daemon(sys.executable, Path(temp) / "home", "rss", record_rusage=True)
             daemon.proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
@@ -204,11 +205,15 @@ class Campaign(unittest.TestCase):
                 (root / "idx/index.db-wal").write_bytes(b"x" * 500)
                 self.assertTrue(sampled_high_water.wait(5), "sampler did not observe the high water")
                 (root / "idx/index.db-wal").write_bytes(b"x")
+                (root / "idx/index.db-journal").unlink()
             finally:
                 peak = sampler.stop()
             self.assertEqual(peak["total"], 640)
             self.assertEqual(sampler.stage_peak, 70)
             self.assertEqual(peak["withStagedFiles"], 710)
+            self.assertEqual(peak["journal"], 30)
+            self.assertEqual(peak["samples"], sampler.samples)
+            self.assertGreaterEqual(peak["samples"], 2)
             self.assertEqual(peak["method"], "poll 50 ms plus final stat")
 
     def test_sqlite_steady_reports_sizes_before_runner_opens_database(self):
@@ -225,6 +230,17 @@ class Campaign(unittest.TestCase):
             self.assertEqual(steady["wal"], 0)
             self.assertEqual(steady["shm"], 0)
             self.assertEqual(steady["total"], steady["db"])
+
+    def test_sqlite_steady_counts_a_leftover_journal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "index.db"
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE t(x)")
+                db.commit()
+            Path(f"{path}-journal").write_bytes(bytes(30))  # a zeroed header: nothing to roll back
+            steady, sizes = GATE.sqlite_steady(path)
+            self.assertEqual((steady["journal"], sizes["index.db-journal"]), (30, 30))
+            self.assertEqual(steady["total"], steady["db"] + 30)
 
     def test_storage_ratio_is_not_measured_until_native_serialization_is_defined(self):
         block = GATE.storage_block({"total": 10}, {"total": 15}, 0, {})
@@ -376,6 +392,15 @@ class Campaign(unittest.TestCase):
         args = GATE.parse_args(["--campaign-dir", "/nowhere", "--binary", sys.executable])
         _campaign, _read, _p, _c, failures = GATE.preflight(args, Path("/nowhere"), False, fake_capture)
         self.assertIn("preflight: working tree is not clean", failures)
+
+    def test_campaign_lists_the_trellis_environment_of_the_measured_processes(self):
+        args = GATE.parse_args(["--campaign-dir", "/nowhere", "--binary", sys.executable])
+        with patch.dict(os.environ, {"TRELLIS_SEARCH_MODEL": "/models/x", "TRELLIS_OTHER": "kept"}):
+            smoke, full = (GATE.preflight(args, Path("/nowhere"), smoke, lambda argv, cwd=None: "x")[0]["trellisEnvironment"]
+                           for smoke in (True, False))
+        self.assertEqual(smoke, [])
+        self.assertIn("TRELLIS_OTHER", full)
+        self.assertEqual([name for name in full if name.startswith("TRELLIS_SEARCH_")], [])
 
     def test_runner_stop_reasons_are_prefixed_preflight(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(GATE, "PREPARATION_PATH", Path(temp) / "p.json"):

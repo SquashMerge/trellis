@@ -27,6 +27,11 @@ stage directories. Ratifying this amendment covers that flag for the method with
 directories, for #1551's record; no criterion reads it. It is a lower bound: the native spool
 is unlinked right after it is opened, so the sampler can't see it.
 
+**What the sampler can miss.** SQLite removes the journal at commit. A publication shorter than the
+50 ms between two samples can go unseen, so `storage.peak.total` is a lower bound too. For
+information, `storage.peak.journal` records the largest journal that a sample saw (0 if none did),
+and `storage.peak.samples` the number of samples.
+
 **Environment.** The measured processes get no `TRELLIS_SEARCH_*` variable, so a search model
 set in the caller's shell can't add to the daemon's memory. `campaign.trellisEnvironment` lists
 the names of the `TRELLIS_*` variables they do see.
