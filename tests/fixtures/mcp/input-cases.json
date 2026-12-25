@@ -4986,6 +4986,132 @@
       "keyword": "maxLength",
       "pointer": "/then/properties/query/maxLength",
       "tool": "trellis_search"
+    },
+    {
+      "arguments": {
+        "expectedBasis": {
+          "indexGeneration": "123E4567-E89B-42D3-A456-426614174000",
+          "indexRevision": 7
+        },
+        "kind": "symbol",
+        "schemaVersion": 1,
+        "target": "src/a.rs::f",
+        "view": "class",
+        "workspace": "/checkout"
+      },
+      "code": "invalid_request",
+      "keyword": "pattern",
+      "pointer": "/$defs/Basis/properties/indexGeneration/pattern",
+      "tool": "trellis_show preview"
+    },
+    {
+      "arguments": {
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": -1
+        },
+        "kind": "symbol",
+        "schemaVersion": 1,
+        "target": "src/a.rs::f",
+        "view": "class",
+        "workspace": "/checkout"
+      },
+      "code": "invalid_request",
+      "keyword": "minimum",
+      "pointer": "/$defs/UInt/minimum",
+      "tool": "trellis_show preview"
+    },
+    {
+      "arguments": {
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 9007199254740992
+        },
+        "kind": "symbol",
+        "schemaVersion": 1,
+        "target": "src/a.rs::f",
+        "view": "class",
+        "workspace": "/checkout"
+      },
+      "code": "invalid_request",
+      "keyword": "maximum",
+      "pointer": "/$defs/UInt/maximum",
+      "tool": "trellis_show preview"
+    },
+    {
+      "arguments": {
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 7
+        },
+        "kind": "file",
+        "line": 0,
+        "schemaVersion": 1,
+        "target": "src/a.rs",
+        "view": "source",
+        "workspace": "/checkout"
+      },
+      "code": "invalid_request",
+      "keyword": "minimum",
+      "pointer": "/properties/line/minimum",
+      "tool": "trellis_show preview"
+    },
+    {
+      "arguments": {
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 7
+        },
+        "kind": "file",
+        "line": 9007199254740992,
+        "schemaVersion": 1,
+        "target": "src/a.rs",
+        "view": "source",
+        "workspace": "/checkout"
+      },
+      "code": "invalid_request",
+      "keyword": "maximum",
+      "pointer": "/properties/line/maximum",
+      "tool": "trellis_show preview"
+    },
+    {
+      "arguments": {
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 7
+        },
+        "kind": "symbol",
+        "schemaVersion": 1,
+        "target": "",
+        "view": "class",
+        "workspace": "/checkout"
+      },
+      "code": "invalid_request",
+      "keyword": "minLength",
+      "pointer": "/properties/target/minLength",
+      "tool": "trellis_show preview"
+    },
+    {
+      "arguments": {
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 7
+        },
+        "kind": "symbol",
+        "schemaVersion": 1,
+        "target": "src/a.rs::f",
+        "view": "class",
+        "workspace": {
+          "$repeat": [
+            "a",
+            4097
+          ]
+        }
+      },
+      "code": "invalid_request",
+      "keyword": "maxLength",
+      "pointer": "/properties/workspace/maxLength",
+      "tool": "trellis_show preview"
     }
   ],
   "overlap": {
@@ -8919,6 +9045,189 @@
         "type": "object"
       }
     },
+    "trellis_show preview": {
+      "advertised": {
+        "$defs": {
+          "Basis": {
+            "additionalProperties": false,
+            "properties": {
+              "indexGeneration": {
+                "type": "string"
+              },
+              "indexRevision": {
+                "$ref": "#/$defs/UInt"
+              }
+            },
+            "required": [
+              "indexGeneration",
+              "indexRevision"
+            ],
+            "type": "object"
+          },
+          "UInt": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false,
+        "else": {
+          "properties": {
+            "kind": {
+              "const": "symbol"
+            },
+            "view": {
+              "enum": [
+                "sequence",
+                "class"
+              ]
+            }
+          }
+        },
+        "if": {
+          "required": [
+            "line"
+          ]
+        },
+        "properties": {
+          "expectedBasis": {
+            "$ref": "#/$defs/Basis"
+          },
+          "kind": {
+            "enum": [
+              "symbol",
+              "file"
+            ]
+          },
+          "line": {
+            "type": "integer"
+          },
+          "schemaVersion": {
+            "const": 1
+          },
+          "target": {
+            "type": "string"
+          },
+          "view": {
+            "enum": [
+              "sequence",
+              "class",
+              "source"
+            ]
+          },
+          "workspace": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schemaVersion",
+          "target"
+        ],
+        "then": {
+          "properties": {
+            "kind": {
+              "const": "file"
+            },
+            "view": {
+              "const": "source"
+            }
+          }
+        },
+        "type": "object"
+      },
+      "full": {
+        "$defs": {
+          "Basis": {
+            "additionalProperties": false,
+            "properties": {
+              "indexGeneration": {
+                "pattern": "^(?![0-]+$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])",
+                "type": "string"
+              },
+              "indexRevision": {
+                "$ref": "#/$defs/UInt"
+              }
+            },
+            "required": [
+              "indexGeneration",
+              "indexRevision"
+            ],
+            "type": "object"
+          },
+          "UInt": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false,
+        "else": {
+          "properties": {
+            "kind": {
+              "const": "symbol"
+            },
+            "view": {
+              "enum": [
+                "sequence",
+                "class"
+              ]
+            }
+          }
+        },
+        "if": {
+          "required": [
+            "line"
+          ]
+        },
+        "properties": {
+          "expectedBasis": {
+            "$ref": "#/$defs/Basis"
+          },
+          "kind": {
+            "enum": [
+              "symbol",
+              "file"
+            ]
+          },
+          "line": {
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "schemaVersion": {
+            "const": 1
+          },
+          "target": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "view": {
+            "enum": [
+              "sequence",
+              "class",
+              "source"
+            ]
+          },
+          "workspace": {
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
+        "required": [
+          "schemaVersion",
+          "target"
+        ],
+        "then": {
+          "properties": {
+            "kind": {
+              "const": "file"
+            },
+            "view": {
+              "const": "source"
+            }
+          }
+        },
+        "type": "object"
+      }
+    },
     "trellis_workspace_describe": {
       "advertised": {
         "$defs": {},
@@ -9768,6 +10077,35 @@
         "workspace": "/checkout"
       },
       "tool": "trellis_search"
+    },
+    {
+      "arguments": {
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 7
+        },
+        "kind": "symbol",
+        "schemaVersion": 1,
+        "target": "src/a.rs::f",
+        "view": "class",
+        "workspace": "/checkout"
+      },
+      "tool": "trellis_show preview"
+    },
+    {
+      "arguments": {
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 7
+        },
+        "kind": "file",
+        "line": 3,
+        "schemaVersion": 1,
+        "target": "src/a.rs",
+        "view": "source",
+        "workspace": "/checkout"
+      },
+      "tool": "trellis_show preview"
     }
   ]
 }

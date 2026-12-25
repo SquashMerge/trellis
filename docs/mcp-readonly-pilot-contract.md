@@ -1425,6 +1425,8 @@ interactive-display certification.
 
 ### `trellis_show` (#818)
 
+*Amended by [#1744: `trellis_show` on Explore targets](amendments/mcp-readonly-pilot-contract/1744-show-targets.md): the `preview` set's form takes an Explore target, with these checks, outcomes and side effect.*
+
 **Input**, closed: `{schemaVersion:1,workspace?:string,view:"sequence"|"class"|"source",symbolId?:SyntaxId,lookupKey?:string,path?:Path,line?:UInt,expectedBasis?:Basis}`. `sequence` and `class` take exactly one of `symbolId` or `lookupKey` and no `path` or `line`; `source` takes `path` (as `trellis_read_source` admits it) and `line` (from 1) and no `symbolId` or `lookupKey`. Any other combination, value or field is `invalid_request`, before any read. The `view` field is this tool's own; the inspect tools still have no `view` discriminator.
 
 **Checks**, in the call's admitted snapshot, in the order the #787 deep link applies them:

@@ -22,7 +22,7 @@ use trellis::{
     mcp::wire::RESPONSE_BYTES,
 };
 
-struct Peer {
+pub(crate) struct Peer {
     child: Child,
     stdin: ChildStdin,
     lines: Receiver<Vec<u8>>,
@@ -30,7 +30,7 @@ struct Peer {
 }
 
 impl Peer {
-    fn start(home: &Path, root: &Path, args: &[&str], modern: bool) -> Self {
+    pub(crate) fn start(home: &Path, root: &Path, args: &[&str], modern: bool) -> Self {
         let mut child = trellis::testing::owned(Command::new(env!("CARGO_BIN_EXE_trellis")))
             .args(["mcp", "--workspace"])
             .arg(root)
@@ -73,8 +73,11 @@ impl Peer {
         }
         peer
     }
-    /// The raw reply line, without its LF. Every request has one ID, so lines compare.
-    fn ask(&mut self, method: &str, mut params: Value) -> Vec<u8> {
+    /// The raw reply line, without its LF. Every request here has one ID, so lines compare.
+    fn ask(&mut self, method: &str, params: Value) -> Vec<u8> {
+        self.ask_as(7, method, params)
+    }
+    pub(crate) fn ask_as(&mut self, id: u64, method: &str, mut params: Value) -> Vec<u8> {
         if self.modern {
             params["_meta"] = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities":{}});
@@ -82,7 +85,7 @@ impl Peer {
         writeln!(
             self.stdin,
             "{}",
-            json!({"jsonrpc":"2.0","id":7,"method":method,"params":params})
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
         )
         .unwrap();
         self.lines
@@ -115,7 +118,7 @@ impl Peer {
 }
 
 /// The client goes first, then the daemon it started.
-struct Cleanup<'a>(&'a Path);
+pub(crate) struct Cleanup<'a>(pub(crate) &'a Path);
 impl Drop for Cleanup<'_> {
     fn drop(&mut self) {
         stop_fixture_daemon(self.0);
@@ -264,7 +267,7 @@ fn checkout(home: &Path) -> std::path::PathBuf {
 }
 
 /// A describe starts a cold checkout's first index; wait for it.
-fn index(home: &Path, root: &Path) {
+pub(crate) fn index(home: &Path, root: &Path) {
     let mut peer = Peer::start(home, root, &[], true);
     let describe = json!({"schemaVersion":1});
     let deadline = Instant::now() + trellis::testing::HANG_BACKSTOP;
