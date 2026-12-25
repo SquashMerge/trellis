@@ -53,7 +53,7 @@ pub(crate) use semantic_display::status_semantic_projections_on_thread_for_tests
 pub use semantic_display::{
     ArchitectureSemanticCounts, AutoRunLabels, BindingMatch, CallSemantic, CoverageDocument,
     LanguagePending, LanguageTier, McpSemantic, ProducerNotPublished, ProducerSelection,
-    relabel_status,
+    UnprovenBinding, relabel_status,
 };
 #[cfg(feature = "test-support")]
 pub use semantic_display::{

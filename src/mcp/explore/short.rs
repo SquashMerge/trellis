@@ -534,6 +534,9 @@ fn header(meta: &mut Value, verdicts: Vec<Value>) {
         .find(|direction| direction.is_object());
     if let Some(direction) = direction {
         let mut summary = status(&direction["completeness"]);
+        if let Some(bindings) = direction["completeness"].get("unprovenBindings") {
+            summary["unprovenBindings"] = bindings.clone();
+        }
         if let Some(candidates) = direction["completeness"]["gapCandidates"].as_array() {
             // The summary lists at most eight, and `causes` counts the documents of each cause.
             summary["gapCandidates"] = candidates

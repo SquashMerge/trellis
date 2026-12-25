@@ -1844,11 +1844,24 @@ mod tests {
         let completeness = &incoming["completeness"];
         assert_eq!(completeness["boundSites"], 1, "{whole}");
         assert_eq!(completeness["unprovenSites"], 7, "{whole}");
+        // #1946: they are split by binding, and the callers left out as proven are in no count.
+        // A stale binding is only `stale`, whatever its row points at.
+        assert_eq!(
+            completeness["unprovenBindings"],
+            json!({"pointsHere":1,"pointsElsewhere":1,"noTarget":2,"stale":3}),
+            "{whole}"
+        );
         // The last page of two, pinned and not.
         let last =
             |pinned| project(3, 50, pinned)["meta"]["native"]["incoming"]["completeness"].clone();
         let pinned = last(true);
-        for field in ["status", "boundSites", "unprovenSites", "gapDocuments"] {
+        for field in [
+            "status",
+            "boundSites",
+            "unprovenSites",
+            "unprovenBindings",
+            "gapDocuments",
+        ] {
             assert_eq!(pinned[field], completeness[field], "{field}: {pinned}");
         }
         let unpinned = last(false);
@@ -1860,14 +1873,24 @@ mod tests {
         // #1700: it counts its own five callers, as a pinned page that is not the last does.
         assert_eq!(unpinned["boundSites"], 0, "{unpinned}");
         assert_eq!(unpinned["unprovenSites"], 5, "{unpinned}");
+        assert_eq!(
+            unpinned["unprovenBindings"],
+            json!({"pointsHere":1,"noTarget":1,"stale":3}),
+            "{unpinned}"
+        );
         let middle = project(1, 2, true)["meta"]["native"]["incoming"]["completeness"].clone();
         assert_eq!(middle["status"], "partial", "{middle}");
         assert_eq!(middle["boundSites"], 0, "{middle}");
         assert_eq!(middle["unprovenSites"], 2, "{middle}");
+        assert_eq!(
+            middle["unprovenBindings"],
+            json!({"pointsElsewhere":1,"noTarget":1}),
+            "{middle}"
+        );
         // The first page counts the whole relation, whatever it lists.
         let first = project(0, 2, true)["meta"]["native"]["incoming"]["completeness"].clone();
         assert_eq!(first["status"], "partial", "{first}");
-        for field in ["boundSites", "unprovenSites"] {
+        for field in ["boundSites", "unprovenSites", "unprovenBindings"] {
             assert_eq!(first[field], completeness[field], "{field}: {first}");
         }
     }

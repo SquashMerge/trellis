@@ -180,6 +180,7 @@ pub fn outgoing_rows(
         completeness::Section {
             page,
             sites,
+            unproven_bindings: Default::default(),
             producer_calls: selection.producer_calls,
         },
     )
@@ -229,7 +230,7 @@ pub fn incoming_rows(
         unmeasured: facts.unmeasured.clone(),
     };
     let page = selection.page(facts.calls.len());
-    let sites = incoming_sites(
+    let (bound, unproven_bindings) = incoming_sites(
         facts,
         whole_semantic,
         page.counted(selection.range.clone(), facts.calls.len()),
@@ -240,7 +241,8 @@ pub fn incoming_rows(
         tiers,
         completeness::Section {
             page,
-            sites,
+            sites: (bound, unproven_bindings.sum()),
+            unproven_bindings,
             producer_calls: selection.producer_calls,
         },
     )

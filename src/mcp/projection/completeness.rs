@@ -4,7 +4,10 @@
 //! #1795: an incoming-calls answer is `textual` in between: the whole relation, every site
 //! Trellis can bind listed, and every searched document whose unmeasured source spells the
 //! name named as a candidate, as far as the selected captured text shows.
-use crate::store::unmeasured::{Cause, Textual, Unmeasured};
+use crate::store::{
+    UnprovenBinding,
+    unmeasured::{Cause, Textual, Unmeasured},
+};
 use serde_json::{Value, json};
 
 pub(in crate::mcp) fn reference_coverage(documents: u64) -> Value {
@@ -78,8 +81,53 @@ impl SectionPage {
 pub struct Section {
     pub page: SectionPage,
     pub sites: (u64, u64),
+    /// #1946: the callers' unproven sites by their bindings; empty for callees.
+    pub unproven_bindings: UnprovenBindings,
     /// #1690: the relation's producer calls, which these sites leave out.
     pub producer_calls: u64,
+}
+
+/// #1946: unproven incoming sites by what their bindings say. None of them is proof.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnprovenBindings {
+    /// A fresh binding to the selected declaration: another body may run.
+    pub points_here: u64,
+    /// A fresh binding to another declaration, which doesn't rule the selected one out.
+    pub points_elsewhere: u64,
+    /// No binding, or no single target.
+    pub no_target: u64,
+    /// Any other binding.
+    pub stale: u64,
+}
+
+impl UnprovenBindings {
+    pub fn add(&mut self, binding: UnprovenBinding) {
+        *match binding {
+            UnprovenBinding::PointsHere => &mut self.points_here,
+            UnprovenBinding::PointsElsewhere => &mut self.points_elsewhere,
+            UnprovenBinding::NoTarget => &mut self.no_target,
+            UnprovenBinding::Stale => &mut self.stale,
+        } += 1;
+    }
+
+    pub fn sum(&self) -> u64 {
+        self.points_here + self.points_elsewhere + self.no_target + self.stale
+    }
+
+    /// The counts that aren't zero.
+    fn value(&self) -> Value {
+        [
+            ("pointsHere", self.points_here),
+            ("pointsElsewhere", self.points_elsewhere),
+            ("noTarget", self.no_target),
+            ("stale", self.stale),
+        ]
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(key, count)| (key.to_owned(), json!(count)))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+    }
 }
 
 /// The counts behind one answer's summary.
@@ -90,6 +138,8 @@ pub struct Sites<'a> {
     pub bound: u64,
     /// Sites in the answer, or left out of it, whose target is not proven.
     pub unproven: u64,
+    /// #1946: `unproven` by binding, for callers.
+    pub unproven_bindings: UnprovenBindings,
     pub unmeasured: &'a Unmeasured,
     pub more: More,
     /// #1700: where the counted sites start: a page's offset, whose earlier sites
@@ -277,6 +327,9 @@ impl Sites<'_> {
             "limits":limits,
             "note":format!("{note}."),
         });
+        if self.unproven_bindings != UnprovenBindings::default() {
+            value["unprovenBindings"] = self.unproven_bindings.value();
+        }
         if let Some(textual) = self.incoming_textual() {
             let textual = textual.as_ref();
             let mut causes: Vec<(&str, u64)> =
