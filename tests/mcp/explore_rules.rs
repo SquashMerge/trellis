@@ -717,11 +717,12 @@ async fn explore_rules_instance_sums_references_by_declaration() {
     past["instance"]["groupBy"] = json!("file");
     let answer = explore(&mut session, past);
     assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
-    // An endpoint's `instance` takes no `groupBy`.
+    // An endpoint's `instance` takes no `groupBy`. Without it this one is valid, and is of no
+    // rules file that the checkout has.
     let mut endpoint = json!({"schemaVersion":1,"target":"GET /health","kind":"endpoint",
         "instance":{"ordinal":0,"configuration":null},"expectedBasis":basis});
     let answer = explore(&mut session, endpoint.clone());
-    assert_eq!(answer["error"]["code"], "not_found", "{answer}");
+    assert_eq!(answer["error"]["code"], "revision_conflict", "{answer}");
     endpoint["instance"]["groupBy"] = json!("declaration");
     let answer = explore(&mut session, endpoint);
     assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
