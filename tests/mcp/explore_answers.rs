@@ -406,7 +406,7 @@ async fn explore_prospective_file_in_a_nested_app() {
     let governance = rows(section(&answer, "rules"), "governance");
     assert_eq!(governance[0]["paths"][0]["path"], path, "{answer}");
     assert_eq!(
-        governance[0]["paths"][0]["layer"]["name"], "entry",
+        governance[0]["paths"][0]["layer"]["name"], "drivers/probe:entry",
         "{answer}"
     );
     assert_eq!(

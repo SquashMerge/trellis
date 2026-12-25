@@ -982,10 +982,12 @@ async fn closures_give_their_calls_to_the_function_that_contains_them() {
         );
         let rows = crate::explore_catalog::expanded_rows(&callers);
         assert_eq!(rows.len(), 1, "{answer}");
-        assert_eq!(
-            rows[0]["row"]["callerLookupKey"], "src/a.rs::middle",
-            "{answer}"
-        );
+        let caller = if detail == "full" {
+            ("callerDisplayKey", "src/a.rs#middle.anonymousFunction@59")
+        } else {
+            ("callerLookupKey", "src/a.rs::middle")
+        };
+        assert_eq!(rows[0]["row"][caller.0], caller.1, "{answer}");
         assert_eq!(rows[0]["row"]["inClosure"], true, "{answer}");
         assert_eq!(
             crate::explore_catalog::completeness(&callers)["status"],

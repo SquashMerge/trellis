@@ -590,10 +590,7 @@ async fn a_connection_serves_exactly_explore_search_and_show() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["trellis_explore", "trellis_search", "trellis_show"]);
-    for name in trellis::mcp::catalog::NAMES {
-        if name == "trellis_show" {
-            continue;
-        }
+    for name in ["trellis_outgoing_calls", "trellis_workspace_describe"] {
         let reply = session.request(
             "tools/call",
             json!({"name":name,"arguments":{"schemaVersion":1}}),

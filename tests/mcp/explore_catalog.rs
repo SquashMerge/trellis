@@ -331,6 +331,19 @@ impl Checkout {
         if let Some(entries) = evidence {
             trellis::mcp::architecture::sample_evidence(&mut answer, entries);
         }
+        // A check lists what deviates first, then what is unknown (#714).
+        if kind == "check" {
+            for field in ["instances", "testOnly"] {
+                answer[field].as_array_mut().unwrap().sort_by_key(|row| {
+                    match row["status"].as_str() {
+                        Some("deviates") => 0,
+                        Some("unknown") => 1,
+                        Some("conforms") => 2,
+                        _ => 3,
+                    }
+                });
+            }
+        }
         answer
     }
 

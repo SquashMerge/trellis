@@ -794,6 +794,26 @@ pub(super) fn reference_groups(
     rows
 }
 
+/// The groups of a whole references answer by `arguments`' `groupBy`, for the tests' comparisons.
+#[cfg(feature = "test-support")]
+pub(crate) fn group_for_tests(answer: &mut Value, arguments: &Value, apps: Option<&Value>) {
+    let Some(by) = arguments["groupBy"].as_str() else {
+        return;
+    };
+    let grouping = Grouping {
+        package: by == "package",
+        depth: arguments["depth"].as_u64().map(|depth| depth as usize),
+        prefix: arguments["prefix"].as_str().map(str::to_owned),
+    };
+    answer["groups"] = reference_groups(answer, &grouping, apps)
+        .into_iter()
+        .map(|row| {
+            json!({"source":row.source,"target":row.target.value(),"sites":row.sites(),
+                "production":row.production,"test":row.test})
+        })
+        .collect();
+}
+
 fn context_failure(id: &Value, envelope: &Value, code: &str, modern: bool) -> Value {
     let mut failure = super::tools::failure(id, code);
     failure["workspace"] = envelope["workspace"].clone();

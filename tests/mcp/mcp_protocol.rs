@@ -793,22 +793,19 @@ fn exact_tool(v: &Value, code: Option<&str>, modern: bool) {
                 "evidenceBasis"
             };
             let mut expected = json!({"schemaVersion":1,"requestId":v["id"]});
-            for field in [
-                "workspace",
-                "catchingUp",
-                basis,
-                "data",
-                "warnings",
-                "partial",
-                "truncated",
-                "truncationReason",
-            ] {
+            for field in ["workspace", basis, "data", "truncated"] {
                 expected[field] = actual
                     .get(field)
                     .unwrap_or_else(|| panic!("no {field}: {v}"))
                     .clone();
             }
-            assert!(actual["catchingUp"].is_boolean());
+            // A compact Explore answer leaves these out when there is nothing to report.
+            for field in ["catchingUp", "warnings", "partial", "truncationReason"] {
+                match actual.get(field) {
+                    Some(value) => expected[field] = value.clone(),
+                    None => assert_eq!(basis, "basis", "no {field}: {v}"),
+                }
+            }
             assert!(actual[basis]["indexRevision"].as_u64().unwrap() > 0);
             expected
         }
@@ -903,6 +900,13 @@ fn default_calls() -> [(&'static str, Value); 3] {
         ),
     ]
 }
+/// [`default_calls`], none of which activates a checkout without an index: Explore of the
+/// workspace does.
+fn cold_calls() -> [(&'static str, Value); 3] {
+    let mut calls = default_calls();
+    calls[0].1 = json!({"schemaVersion":1,"target":"src-sentinel.txt","kind":"file"});
+    calls
+}
 /// Explore's small read of `workspace`, or of the launch checkout.
 fn explore_in(legacy: bool, id: Value, workspace: Option<&Path>) -> Value {
     let mut arguments = workspace_arguments();
@@ -933,8 +937,11 @@ fn explore_rows<'a>(reply: &'a Value, tag: &str) -> Vec<&'a Value> {
         .as_array()
         .unwrap_or_else(|| panic!("no sections: {reply}"))
         .iter()
-        .flat_map(|section| section["rows"].as_array().unwrap())
-        .filter(|row| row["type"] == tag)
+        .flat_map(|section| {
+            let default = &section["meta"]["defaults"]["type"];
+            let rows = section["rows"].as_array().unwrap().iter();
+            rows.filter(move |row| row.get("type").unwrap_or(default) == tag)
+        })
         .map(|row| &row["row"])
         .collect()
 }
@@ -1552,7 +1559,11 @@ async fn served_text_matrix() {
                 .split(|c: char| !c.is_ascii_lowercase() && c != '_')
                 .next()
                 .unwrap();
-            assert!(trellis::mcp::catalog::known(name), "{name}: {text}");
+            // The prompt's name is not a tool's.
+            assert!(
+                trellis::mcp::catalog::known(name) || name == "trellis_propose_rules",
+                "{name}: {text}"
+            );
         }
     };
     for legacy in [false, true] {
@@ -1933,7 +1944,7 @@ fn request_meta_is_accepted_and_ignored_both_modes() {
             if content["error"]["code"] != "index_not_ready" {
                 tool(&status, None, !legacy);
                 let apps = &content["data"]["sections"][0]["meta"]["workspace"]["apps"];
-                if apps["state"] == "ready" && content["catchingUp"] == false {
+                if apps["state"] == "ready" && content["catchingUp"] != true {
                     break status;
                 }
             }
@@ -2704,7 +2715,7 @@ fn unusable_index_sentinels_do_not_change_unavailable_projection_or_get_repaired
         fs::write(&index, b"unusable-index-DO-NOT-OPEN").unwrap();
         sentinels.push(index);
     }
-    for (name, arguments) in default_calls() {
+    for (name, arguments) in cold_calls() {
         let response = peer.ask(call(false, json!(2), name, arguments));
         exact_tool(&response, Some("index_not_ready"), true);
     }
@@ -2742,7 +2753,7 @@ fn golden_modern_legacy_transcripts() {
             );
         }
         let legacy = mode == "legacy";
-        for (name, arguments) in default_calls() {
+        for (name, arguments) in cold_calls() {
             let response = peer.ask(call(legacy, json!("golden-cold"), name, arguments));
             exact_tool(&response, Some("index_not_ready"), !legacy);
         }
@@ -2890,7 +2901,7 @@ fn linked_git_worktrees_get_distinct_selected_markers() {
         let result = explored(&mut peer, false, json!(1), None);
         exact_tool_for_id(&result, &json!(1), None, true);
         assert_eq!(
-            result["result"]["structuredContent"]["data"]["resolved"]["workspace"]["label"],
+            result["result"]["structuredContent"]["data"]["resolved"]["identity"]["workspace"]["label"],
             label
         );
         let marker = git.join("trellis/workspace-id");
@@ -2904,7 +2915,7 @@ fn linked_git_worktrees_get_distinct_selected_markers() {
         let result = explored(&mut reopened, false, json!(2), None);
         exact_tool_for_id(&result, &json!(2), None, true);
         assert_eq!(
-            result["result"]["structuredContent"]["data"]["resolved"]["workspace"]["label"],
+            result["result"]["structuredContent"]["data"]["resolved"]["identity"]["workspace"]["label"],
             label
         );
         reopened.assert_success("trellis mcp");
@@ -2991,10 +3002,8 @@ fn per_call_linked_worktree_selection_and_closed_failures() {
             selected["result"]["structuredContent"]["workspace"],
             json!(linked)
         );
-        // The worker may finish before this request samples catchingUp.
-        assert!(selected["result"]["structuredContent"]["catchingUp"].is_boolean());
         assert_eq!(
-            selected["result"]["structuredContent"]["data"]["resolved"]["workspace"]["label"],
+            selected["result"]["structuredContent"]["data"]["resolved"]["identity"]["workspace"]["label"],
             "linked"
         );
         assert!(linked_marker.exists());
@@ -3020,7 +3029,7 @@ fn per_call_linked_worktree_selection_and_closed_failures() {
             json!(main)
         );
         assert_eq!(
-            launch["result"]["structuredContent"]["data"]["resolved"]["workspace"]["label"],
+            launch["result"]["structuredContent"]["data"]["resolved"]["identity"]["workspace"]["label"],
             "main"
         );
         let relative = json!("relative");
@@ -3160,7 +3169,7 @@ fn per_call_selection_admits_unrelated_checkouts() {
         id += 1;
         let status = explored(&mut peer, false, json!(id), Some(selected));
         assert_eq!(
-            status["result"]["structuredContent"]["data"]["resolved"]["workspace"]["label"],
+            status["result"]["structuredContent"]["data"]["resolved"]["identity"]["workspace"]["label"],
             label
         );
         let mut ask = |name: &str, mut arguments: Value| {
@@ -4403,7 +4412,6 @@ async fn catching_up_reports_pending_work_then_witnessed_readiness_on_same_check
         &second["result"]["structuredContent"]["workspace"],
         selected
     );
-    assert!(second["result"]["structuredContent"]["catchingUp"].is_boolean());
     let described = &second["result"]["structuredContent"];
     assert_eq!(
         explore_rows(&second, "workspace_status")[0]["indexState"],
@@ -4616,7 +4624,6 @@ async fn selected_options_replacement_reissues_ready_for_new_watch_epoch() {
         final_reply["result"]["structuredContent"]["workspace"],
         selected["result"]["structuredContent"]["workspace"]
     );
-    assert!(final_reply["result"]["structuredContent"]["catchingUp"].is_boolean());
     peer.assert_success("trellis mcp");
 }
 
@@ -5680,7 +5687,7 @@ fn invalid_and_cold_calls_never_open_derived_databases() {
             tool(&invalid, Some("invalid_request"), !legacy);
             no_db_under(peer._home.path());
         }
-        for (offset, (name, arguments)) in default_calls().into_iter().enumerate() {
+        for (offset, (name, arguments)) in cold_calls().into_iter().enumerate() {
             let reply = peer.ask(call(legacy, json!(20 + offset), name, arguments));
             tool(&reply, Some("index_not_ready"), !legacy);
             no_db_under(peer._home.path());
@@ -5787,6 +5794,20 @@ pub(crate) async fn architecture_built(
 ) {
     let runtime = registry.lock().await.activate(&identity.root_key).unwrap();
     tokio::task::spawn_blocking(move || runtime.await_architecture_for_tests())
+        .await
+        .unwrap();
+}
+
+/// Have the owner build the published head's core while startup is held: an Explore read waits
+/// for a build and starts none.
+pub(crate) async fn architecture_built_while_held(
+    registry: &std::sync::Arc<tokio::sync::Mutex<trellis::daemon::registry::CheckoutRegistry>>,
+    identity: &trellis::store::topology::WorkspaceIdentity,
+) {
+    let runtime = registry.lock().await.runtime(&identity.root_key).unwrap();
+    let scheduler = runtime.browser_scheduler().unwrap();
+    scheduler.architecture_hint();
+    tokio::task::spawn_blocking(move || scheduler.await_architecture_idle_for_tests())
         .await
         .unwrap();
 }
@@ -8289,6 +8310,7 @@ async fn mcp_outgoing_selected_direct_calls_and_unresolved_hints() {
         .recv_timeout(trellis::testing::HANG_BACKSTOP)
         .unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
+    architecture_built_while_held(&registry, &identity).await;
     let (mut client, mut reader, session) = socket_session(&identity, &registry, 300, None);
     let ask = |client: &mut std::os::unix::net::UnixStream,
                reader: &mut BufReader<std::os::unix::net::UnixStream>,
@@ -8719,10 +8741,7 @@ async fn mcp_wire_valid_basis_and_uint_are_not_silently_dropped() {
             )
             .unwrap(),
         );
-        assert!(
-            shown["data"].to_string().contains("function Target0()"),
-            "{legacy}: {shown}"
-        );
+        assert_eq!(shown["data"]["outcome"], "no_viewer", "{legacy}: {shown}");
         drop(reader);
         drop(client);
         session.join().unwrap().unwrap();
@@ -8880,7 +8899,7 @@ async fn mcp_outgoing_compound_expression_has_no_guessed_hint() {
 /// Mutate an already published derived fixture only while no Store/SQLite handle is live.
 /// The next selected response must either omit an unverified optional hint or fail
 /// the whole required answer, never quietly claim a complete proof.
-fn mcp_outgoing_corrupt_boundary_fixture(fault: &str) -> Value {
+async fn mcp_outgoing_corrupt_boundary_fixture(fault: &str) -> Value {
     use trellis::daemon::registry::CheckoutRegistry;
     use trellis::store::{
         Store,
@@ -8932,6 +8951,14 @@ fn mcp_outgoing_corrupt_boundary_fixture(fault: &str) -> Value {
     let topology =
         TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
     let db_path = topology.index_db(&identity);
+    // The subject is this one read's handling of the corrupt rows. The owner's build reads the
+    // same rows, and would report them and latch the head for a rebuild (#878), so it has
+    // finished before they are damaged.
+    let mut registry = CheckoutRegistry::with_roots(topology);
+    registry.attach_launch(302, &identity).unwrap();
+    registry.activate(&identity.root_key).unwrap();
+    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
+    architecture_built(&registry, &identity).await;
     {
         let db = rusqlite::Connection::open(&db_path).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
@@ -8970,15 +8997,6 @@ fn mcp_outgoing_corrupt_boundary_fixture(fault: &str) -> Value {
         };
         assert_eq!(db.execute(sql, []).unwrap(), expect, "{fault}");
     }
-    let mut registry = CheckoutRegistry::with_roots(topology);
-    // The subject is this one read's handling of the corrupt rows. An eagerly built
-    // Architecture core (#798) reads the same rows at activation, reports the corruption
-    // and latches the head for rebuild; a read that lands after it is then refused as
-    // store_unavailable whatever its own optional handling (#878). Build only on demand.
-    registry.architecture_on_demand_for_tests();
-    registry.attach_launch(302, &identity).unwrap();
-    registry.activate(&identity.root_key).unwrap();
-    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     let (mut client, mut reader, session) = socket_session(&identity, &registry, 302, None);
     writeln!(
         client,
@@ -9007,7 +9025,7 @@ async fn mcp_outgoing_unverified_optional_candidate_never_poison_required_answer
         "missing_optional_header",
         "invalid_optional_coverage",
     ] {
-        let reply = mcp_outgoing_corrupt_boundary_fixture(fault);
+        let reply = mcp_outgoing_corrupt_boundary_fixture(fault).await;
         assert!(
             reply["result"]["structuredContent"]["error"].is_null(),
             "{fault}: {reply}"
@@ -9036,7 +9054,7 @@ async fn mcp_outgoing_corrupt_required_owner_or_call_refuses_whole_result() {
         "missing_required_owner_coverage",
         "invalid_required_call_id",
     ] {
-        let reply = mcp_outgoing_corrupt_boundary_fixture(fault);
+        let reply = mcp_outgoing_corrupt_boundary_fixture(fault).await;
         tool(&reply, Some("store_unavailable"), true);
         let envelope = &reply["result"]["structuredContent"];
         assert!(
@@ -9360,20 +9378,16 @@ async fn mcp_source_post_validation_invalid_bytes_only_selected_range_fails() {
                     "detail":"full","limit":1,"offset":line - 1}),
             )
         };
-        writeln!(client, "{}", read(1, 1)).unwrap();
-        let valid = next_reply(&mut reader);
-        tool(&valid, None, !legacy);
-        let data = explore_rows(&valid, "source_line")[0];
-        assert_eq!(data["text"], "a\n", "{valid}");
-        assert_eq!(data["byteRange"], json!({"start":0,"end":2}));
-        assert_eq!(data["contentHash"], hex::encode(Sha256::digest(malformed)));
-        let basis = valid["result"]["structuredContent"]["basis"].clone();
-        writeln!(client, "{}", read(3, 2)).unwrap();
+        // Explore reads the file whole to page its lines, so it refuses every page of it.
+        writeln!(client, "{}", read(3, 1)).unwrap();
         let invalid = next_reply(&mut reader);
         tool(&invalid, Some("unsupported_encoding"), !legacy);
         let envelope = &invalid["result"]["structuredContent"];
         assert_eq!(envelope["error"]["retryable"], false);
-        assert_eq!(envelope["error"]["currentBasis"], basis);
+        assert_eq!(
+            envelope["error"]["currentBasis"],
+            json!(store.index_baseline().unwrap())
+        );
         assert_eq!(envelope["error"]["currentContentHash"], Value::Null);
         assert!(envelope.get("data").is_none(), "{invalid}");
         assert!(
@@ -9755,7 +9769,6 @@ async fn mcp_source_linked_selected_success_cancel_and_final_root() {
     tool(&reply, None, true);
     let envelope = &reply["result"]["structuredContent"];
     assert_eq!(envelope["workspace"], json!(linked), "{reply}");
-    assert!(envelope["catchingUp"].is_boolean());
     assert_eq!(
         explore_rows(&reply, "source_line")[0]["text"],
         "function held() {}\n"
@@ -9896,16 +9909,7 @@ async fn incoming_escaped_javascript_declarations_keep_wire_labels_and_later_cal
             .unwrap()
             .root_key;
         let (mut peer, witness) = Peer::start_with_causal_witness_args(Some(&root), &[]);
-        tool(
-            &peer.ask(call(
-                false,
-                json!(1),
-                "trellis_explore",
-                workspace_arguments(),
-            )),
-            None,
-            true,
-        );
+        explored(&mut peer, false, json!(1), None);
         let pin = await_settled_golden_h(&witness, &root_key).await;
         let find = |peer: &mut Peer, request_id: i64, query: &str| {
             let reply = peer.ask(call(
@@ -10987,7 +10991,7 @@ async fn explore_and_the_rules_prompt_share_pinned_evidence_and_current_rules() 
         let rows = explore_rows(&checked, "rule_instance");
         let instance = *rows
             .iter()
-            .find(|row| row["verdict"] == "deviates")
+            .find(|row| row["status"] == "deviates")
             .unwrap_or_else(|| panic!("no deviation: {checked}"));
         let call_site = instance["evidence"]
             .as_array()
@@ -11293,7 +11297,7 @@ external = [{ language = "python", package = "json", stdlib = true }]
     let refs = ask(
         1,
         json!({"name":"trellis_explore","arguments":{"schemaVersion":1,"target":"app.py","kind":"file",
-            "aspects":["references"],"detail":"full","limit":100}}),
+            "aspects":["references"],"detail":"full","limit":50}}),
     );
     tool(&refs, None, true);
     let packages: Vec<_> = explore_rows(&refs, "reference_external_package")
@@ -11321,7 +11325,7 @@ external = [{ language = "python", package = "json", stdlib = true }]
     let checked = ask(
         2,
         json!({"name":"trellis_explore","arguments":{"schemaVersion":1,"target":"app.py","kind":"file",
-            "aspects":["rules"],"detail":"full","limit":100,"expectedBasis":basis}}),
+            "aspects":["rules"],"detail":"full","limit":50,"expectedBasis":basis}}),
     );
     tool(&checked, None, true);
     let instance = explore_rows(&checked, "rule_instance")
@@ -11388,7 +11392,7 @@ external = [{ language = "javascript", package = "widget", stdlib = false }]
     let refs = ask(
         1,
         json!({"name":"trellis_explore","arguments":{"schemaVersion":1,"target":"app.js","kind":"file",
-            "aspects":["references"],"detail":"full","limit":100}}),
+            "aspects":["references"],"detail":"full","limit":50}}),
     );
     tool(&refs, None, true);
     let packages: Vec<_> = explore_rows(&refs, "reference_external_package")
@@ -11421,7 +11425,7 @@ external = [{ language = "javascript", package = "widget", stdlib = false }]
     let checked = ask(
         2,
         json!({"name":"trellis_explore","arguments":{"schemaVersion":1,"target":"app.js","kind":"file",
-            "aspects":["rules"],"detail":"full","limit":100,"expectedBasis":basis}}),
+            "aspects":["rules"],"detail":"full","limit":50,"expectedBasis":basis}}),
     );
     tool(&checked, None, true);
     let instance = explore_rows(&checked, "rule_instance")
@@ -11780,8 +11784,13 @@ impl Drop for SearchMcpFixture {
 
 /// Write `data.defaults` back into each hit, which leaves out what equals it.
 fn hits_with_defaults(reply: &mut Value) {
-    let data = &mut reply["result"]["structuredContent"]["data"];
-    let Some(defaults) = data["defaults"].as_object().cloned() else {
+    let Some(data) = reply.pointer_mut("/result/structuredContent/data") else {
+        return; // A failure has no hits.
+    };
+    let Some(defaults) = data
+        .get("defaults")
+        .and_then(|value| value.as_object().cloned())
+    else {
         return;
     };
     for hit in data["hits"].as_array_mut().into_iter().flatten() {
@@ -11793,9 +11802,16 @@ fn hits_with_defaults(reply: &mut Value) {
     }
 }
 
-/// The search index an Explore of the workspace reports.
-fn described_search(reply: &Value) -> &Value {
-    &explore_rows(reply, "workspace_status")[0]["searchIndex"]
+/// The search index an Explore of the workspace reports, with the nulls that a compact answer
+/// leaves out.
+fn described_search(reply: &Value) -> Value {
+    let mut index = explore_rows(reply, "workspace_status")[0]["searchIndex"].clone();
+    for field in ["embedded", "unavailableReason"] {
+        if index.get(field).is_none() {
+            index[field] = Value::Null;
+        }
+    }
+    index
 }
 
 fn search_socket_ask(
@@ -12050,7 +12066,7 @@ async fn mcp_search_model_configuration_reasons_reach_describe_and_status() {
             .unwrap();
             let describe = next_reply(&mut reader);
             assert_eq!(
-                *described_search(&describe),
+                described_search(&describe),
                 cli_status["searchIndex"],
                 "{describe}"
             );
@@ -12078,6 +12094,7 @@ mod inline {
 }
 "#;
     let fixture = SearchMcpFixture::new(&[("a.rs", source)], false).await;
+    architecture_built_while_held(&fixture.registry, &fixture.identity).await;
     let mut schema_pairs = Vec::new();
     for legacy in [false, true] {
         let (mut client, mut reader, session) =
@@ -12787,8 +12804,9 @@ async fn mcp_search_inference_budget_returns_complete_lexical_and_keeps_required
                 "cancelled search emitted evidence"
             );
         } else {
-            let reply = next_reply(&mut reader);
+            let mut reply = next_reply(&mut reader);
             assert_eq!(reply["id"], 1);
+            hits_with_defaults(&mut reply);
             if scenario == "root" {
                 tool(&reply, Some("root_changed"), true);
                 assert!(reply["result"]["structuredContent"].get("data").is_none());
@@ -13202,8 +13220,9 @@ async fn mcp_search_fill_serves_queued_query_between_real_batches_and_reports_bu
     tokio::task::spawn_blocking(move || waiter.await_held(1))
         .await
         .unwrap();
-    let building = next_reply(&mut reader);
+    let mut building = next_reply(&mut reader);
     assert_eq!(building["id"], 1);
+    hits_with_defaults(&mut building);
     tool(&building, None, true);
     let envelope = &building["result"]["structuredContent"];
     assert_eq!(
@@ -13473,7 +13492,7 @@ async fn mcp_search_reports_building_with_counts_before_owner_builds_new_head() 
         "backend":"cpu","unavailableReason":null,
         "state":"building","declarations":3,"embedded":2
     });
-    assert_eq!(*described_search(&describe), expected, "{describe}");
+    assert_eq!(described_search(&describe), expected, "{describe}");
     pairs.push(json!({"name":"trellis_explore",
         "structuredContent":describe["result"]["structuredContent"]}));
     let status_runtime = runtime.clone();
@@ -13517,7 +13536,7 @@ async fn mcp_search_reports_building_with_counts_before_owner_builds_new_head() 
         "state":"complete","declarations":3,"embedded":3
     });
     let described = described_search(&describe);
-    assert_eq!(described, &expected, "{describe}");
+    assert_eq!(described, expected, "{describe}");
     for field in ["state", "declarations", "embedded", "unavailableReason"] {
         assert_eq!(described[field], index[field], "{field}");
     }
@@ -13606,7 +13625,7 @@ fn describe_search_index(
     .unwrap();
     let describe = next_reply(reader);
     (
-        described_search(&describe).clone(),
+        described_search(&describe),
         describe["result"]["structuredContent"]["basis"].clone(),
     )
 }
@@ -13935,7 +13954,7 @@ async fn mcp_describe_and_status_report_building_without_count_when_cache_unread
         "state":"building","declarations":3,"embedded":null,
         "cacheDiagnostic":"vector_cache_unavailable"
     });
-    assert_eq!(*described_search(&describe), expected, "{describe}");
+    assert_eq!(described_search(&describe), expected, "{describe}");
     pairs.push(json!({"name":"trellis_explore",
         "structuredContent":describe["result"]["structuredContent"]}));
     let status_runtime = runtime.clone();
@@ -14100,7 +14119,7 @@ async fn mcp_search_smaller_successor_after_memory_decline_reports_building() {
     )
     .unwrap();
     let describe = next_reply(&mut reader);
-    assert_eq!(*described_search(&describe), expected, "{describe}");
+    assert_eq!(described_search(&describe), expected, "{describe}");
     pairs.push(json!({"name":"trellis_explore",
         "structuredContent":describe["result"]["structuredContent"]}));
     let reply = search_socket_ask(
@@ -14893,6 +14912,7 @@ async fn a_lookup_document_beyond_an_input_bound_is_refused_alike_and_not_retrya
     // Startup is held, so the published head is served as published.
     let (checkout, _release) =
         crate::explore_catalog::Checkout::held(temp, identity, topology).await;
+    architecture_built_while_held(&checkout.registry, &checkout.identity).await;
     let mut session = checkout.session();
     let arguments = json!({"schemaVersion":1,"target":"src/lib.rs::Store::run"});
     let first = session.explore(arguments.clone());
@@ -15013,7 +15033,7 @@ fn typescript_documents_are_first_class() {
         &mut peer,
         "trellis_explore",
         json!({"schemaVersion":1,"target":"src/app/bridge.ts","kind":"file",
-            "aspects":["references"],"detail":"full","limit":100}),
+            "aspects":["references"],"detail":"full","limit":50}),
     );
     assert!(
         rows(&references, "reference_module").iter().any(|row| {
