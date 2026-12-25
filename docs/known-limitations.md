@@ -102,15 +102,15 @@ An index rebuild does not make retained producer evidence fresh by itself. Trell
 
 Automatic producer re-runs ([producers guide](producers.md#automatic-re-runs)) have these limits:
 
-- **Off by default:** requires both `.trellis/producers.toml` and an approval written by a successful manual `producer run`. Missing, changed-toolchain, or GC-replaced approvals require a new manual run.
-- **Batch runs are expensive:** without a [resident server](quickstart.md#keep-evidence-fresh-with-a-resident-server), an automatic run executes the full producer build/analysis and publishes a new revision per import.
+- **Off by default:** requires both `.trellis/producers.toml` and an approval written by a successful manual `producer run`. A missing approval, a changed toolchain, or a replaced checkout requires a new manual run.
+- **Batch runs are expensive:** without a [resident server](quickstart.md#keep-evidence-fresh-with-a-resident-server), an automatic run builds or analyzes the whole checkout, with the producer's own CPU, memory, and disk use, and publishes a new revision per import.
 - **Cadence floor and start-only gates:** `minIntervalSecs` cannot be below `60` (`5` with `resident = true`). Starts are deferred on battery or when 1-minute load >= CPU count (ignored if unreadable; checked at start only).
 - **Manifest changes trigger every producer:** changing any hashed manifest, lockfile, project config, or ignore file (such as `Cargo.toml`, `package.json`, `tsconfig.json`, `.gitignore`) marks every producer with an imported run due, regardless of language (#1327).
 - **Memory limit misses compressed RAM on macOS:** macOS compressed memory is not counted by the bound, so a producer on a busy Mac can exceed its limit while `producer status` reports a lower figure ([#1847](https://github.com/SquashMerge/trellis/issues/1847)).
 - **Manual CLI overrides are not saved:** automatic runs re-derive project settings from files; manual flags such as `--cargo-features` are not stored in the approval.
 - **Rate limit and back-off survive restarts** (restored from the newest automatic run record unless count retention pruned it).
 - **Pre-record failures are only remembered in memory:** failures before a run record is written (refused plan prep, pre-start errors, thread-spawn failure) are retried once per checkout reactivation at an unchanged head (cheap, starts no producer).
-- **Reads pause briefly during import commits:** producer execution does not block reads, and imports write in short transactions ([#995](https://github.com/SquashMerge/trellis/issues/995)), but a spilling transaction holds readers until `COMMIT` and an MCP call that cannot wait outlasts it with retryable `rebuild_in_progress`. The index remains on SQLite's rollback journal ([#210](https://github.com/SquashMerge/trellis/issues/210), [#905](https://github.com/SquashMerge/trellis/issues/905)).
+- **Reads pause briefly during import commits:** producer execution does not block reads, and imports write in short transactions ([#995](https://github.com/SquashMerge/trellis/issues/995)). Readers wait out each short `COMMIT` and answer from the previous revision until the import is published. A transaction that spills holds readers out until its `COMMIT`; an MCP call that can't outlast it answers the retryable `rebuild_in_progress`. The index remains on SQLite's rollback journal ([#210](https://github.com/SquashMerge/trellis/issues/210), [#905](https://github.com/SquashMerge/trellis/issues/905)).
 - **Web app shows committed labels only:** scheduled/running **catching up** appears in `trellis status`, `producer status`, and MCP, not in browser views.
 
 ## Producers and project settings
@@ -123,15 +123,16 @@ Trellis accepts only one exact version of each [producer](quickstart.md#install-
 - **Shims stay `unverifiable`:** version-manager shims (`mise`, `asdf`, `pyenv`) still fail if they come first on `PATH` after install.
 - **`PATH` is never edited:** `scip-java` and `pyrefly` install to `~/.local/bin`; add it to `PATH` yourself if `doctor` warns.
 
-`scip-java` is verified by exact file hash, so launchers built another way (such as `coursier bootstrap`) are refused even at `0.14.2`. Upstream `scip-java` 0.14.2 reports version `0.0.0-SNAPSHOT`, which is what Trellis records.
+`scip-java` is verified by exact file hash, so launchers built another way (such as `coursier bootstrap`) are refused even at `0.14.2`: only upstream's release launcher matches. Upstream `scip-java` 0.14.2 reports version `0.0.0-SNAPSHOT`, which is what Trellis records.
 
 **Trusted Java runs build directly in your checkout** ([#1528](amendments/local-topology/1528-trusted-java-in-checkout.md)):
 
+- **Sees what your own build sees:** the build runs your build logic with access to the whole checkout, `.git` included.
 - **Runs `clean` in place:** `scip-java` runs Gradle `clean` or Maven `clean verify`, deleting and rebuilding existing outputs and writing `build/`, `target/`, `.gradle/`, and any configured `buildDir` in your checkout.
 - **Wrapper checks:** executable `gradlew`/`mvnw` is used when present (missing `gradle/wrapper/gradle-wrapper.jar`, `gradle-wrapper.properties`, or `.mvn/wrapper/maven-wrapper.properties` refuses the plan); non-executable wrappers are ignored in favor of `gradle`/`mvn` on `PATH`.
-- **Concurrent edits and builds:** editing an indexed file during a run ends `stale_basis` (an edit undone before finish goes unnoticed). Gradle lock contention fails with `producer_failed: build_tool_busy`; concurrent Maven builds can fail each other. Generated sources written outside build output directories (for example under `src/`) fail import as unlisted documents.
+- **Concurrent edits and builds:** editing an indexed file during a run ends `stale_basis` (an edit undone before finish goes unnoticed). Gradle lock contention fails with `producer_failed: build_tool_busy`; concurrent Maven builds can fail each other. Generated sources written outside build output directories (for example under `src/`) that the index doesn't hold fail the import as unlisted documents.
 - **Freshness gaps:** only indexed sources, root `pom.xml`/`build.gradle(.kts)`/`settings.gradle(.kts)`/`gradle.properties`, and module build files above Java sources are freshness inputs. **Edits confined to `buildSrc`, root `gradle/`, `.mvn`, wrapper scripts, resources, or code-generator inputs do not mark Java evidence stale or trigger automatic re-runs; re-run `trellis producer plan` and `run` manually.**
-- **Groovy `build.gradle` parsing limit:** Gradle toolchain and custom `buildDir` are read as text; any `/` in Groovy code outside comments and ordinary strings (including slashy strings and division) disables both, falling back to `JAVA_HOME`/`PATH` and `build/`/`target/`.
+- **Groovy `build.gradle` parsing limit:** Gradle toolchain and custom `buildDir` are read as text; any `/` in Groovy code outside comments and ordinary strings (including slashy strings and division) disables both, falling back to `JAVA_HOME` or the first JDK on your `PATH`, and to `build/` and `target/` as the only build outputs.
 
 ### TypeScript configs shared through npm
 
@@ -143,11 +144,11 @@ A producer plan reads settings from repository files ([#717](https://github.com/
 
 - **TypeScript workspaces:** the plan does not pass `--yarn-workspaces` or `--pnpm-workspaces`; monorepo packages are indexed only through root `tsconfig.json` and its `references`. (Structural import resolution does resolve workspace packages, [#773](https://github.com/SquashMerge/trellis/issues/773).)
 - **Non-standard `references` names:** a `references` entry must point to a directory containing `tsconfig.json`, that file, or `tsconfig.<name>.json`. Other file names — and referenced projects whose `extends` names an npm package — refuse the plan (use `--ts-project generated` to bypass).
-- **Entry-only `files` widening:** a project listing entry files in `files` is widened to every source under its directory rather than its import closure (files imported from outside its directory are missed; unimported files under its directory are included). `files` inherited through `extends` is not widened.
+- **Entry-only `files` widening:** a project listing entry files in `files` is widened to every source under its directory rather than its import closure (files imported from outside its directory are missed; unimported files under its directory are included). `files` inherited through `extends` is not widened. A low share of indexed files shows as the [coverage warning](semantic-evidence/producer-provisioning.md#project-settings).
 - **Overlapping projects:** a file in multiple projects is indexed once, with the options of the first project `scip-typescript` emits depth-first in `references` order.
 - **No resident deltas for multi-project TypeScript checkouts:** a root `tsconfig.json` with `references` always runs in batch mode (`resident: project references unsupported`).
 - **Per-command tsconfig override:** `--ts-project` applies only to manual `plan`/`run`; `.trellis/producers.toml` cannot specify a tsconfig for automatic runs.
-- **`rust-analyzer.toml`:** `rust-analyzer scip` 1.99.1 ignores it (probed 2026-11-10 on 1.98.1 and 2026-11-28 on 1.99.1), so Trellis does not capture or hash it.
+- **`rust-analyzer.toml`:** `rust-analyzer scip` 1.99.1 ignores it (probed 2026-11-10 on 1.98.1 and 2026-11-28 on 1.99.1), so Trellis does not capture or hash it. Cargo features come from the manifests or from `--cargo-features`.
 - **Python virtual environments:** plans do not detect or activate `.venv`.
 
 ## Performance

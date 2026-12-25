@@ -9,13 +9,13 @@ All Trellis documentation, grouped by reader. If you are new to Trellis, start w
 - [Semantic producers](producers.md) — pinned SCIP indexers, trust profiles, automatic re-runs, resident servers, project settings, and upgrades
 - [Daemon, web server, and storage operations](daemon-operations.md) — daemon lifecycle, detached `serve`, browser tokens, and `trellis gc`
 - [Local semantic-search model and vector cache](semantic-search-local-cache.md) — `trellis model`, `config.toml`, daemon restart, memory tuning, and diagnostics
+- [Architecture rules guide](rules-guide.md) — write, check, and refine `.trellis/rules.toml`
 - [Starter architecture templates](rules-starter-templates.md) — copy-paste `.trellis/rules.toml` examples by stack
-- [Architecture rules](rules.md) and [compact rules output](rules-compact-output.md)
-- [File -> method -> sequence workflow](file-method-sequence.md) and [quiet diagram defaults](quiet-diagrams.md)
+- [Architecture rules contract](rules.md) and [compact rules output](rules-compact-output.md)
+- [File -> method -> sequence workflow](file-method-sequence.md)
 - [Class diagrams](class-diagrams.md) and [source/member navigation](member-navigation.md)
 - [Automatic local Rust libraries](automatic-libraries.md)
 - [Rust support](rust-support.md) and [Java and Python support](java-python-support.md)
-- [Browser token convenience](browser-token.md)
 - [Trellis for Herdr](../herdr-mod/README.md)
 
 ## Coding agents and MCP integrators

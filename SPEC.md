@@ -23,7 +23,7 @@ Trellis is a local code index, diagram-first code browser, and MCP server for on
 | Semantic evidence | SCIP import for all five languages from pinned producers via `trellis producer`, optional automatic re-runs, and resident delta servers for all four producers; explicit freshness labels on every answer. See §6. | [Contract v1](docs/semantic-evidence/contract-v1.md); [T09](docs/local-topology.md#t09--semantic-producer-orchestration-21); [Decision 0017](docs/semantic-evidence/decisions/0017-conformance-corpus-storage-and-producers.md); [Semantic producers](docs/producers.md) |
 | MCP server (0.3) | `trellis mcp`, a read-only stdio client of the daemon exposing three tools (`trellis_explore`, `trellis_search`, `trellis_show`), the `trellis_propose_rules` prompt, four bundled skills, and events. See §8. | [MCP tools reference](docs/mcp-tools.md); [MCP contract](docs/mcp-readonly-pilot-contract.md); [#1744 design](docs/design/1744-explore-first-surface.md) |
 | Agent setup | `trellis install`, `uninstall`, and `doctor` register `trellis mcp`, manage the instruction block, and install `events` and `grade` hooks for supported clients. | [Set up coding agents](docs/agent-install.md); [amendment #1378](docs/amendments/local-topology/1378-agent-install.md) |
-| Web app | Authenticated loopback browser app: **Diagrams** (Architecture, Treemap, Sequence, Classes, Deviations), **Files** (cached file tree, read-only source, symbol outline, live Git diff), and **Inspector**. See §9. | [Viewer shell](docs/viewer-shell.md); [Files](docs/files-view.md); [workbench design packet](docs/design/workbench/README.md) |
+| Web app | Authenticated loopback browser app: **Diagrams** (Architecture, Treemap, Sequence, Classes, Deviations), **Files** (cached file tree, read-only source, symbol outline, live Git diff labelled as not indexed), and **Inspector**. See §9. | [Viewer shell](docs/viewer-shell.md); [Files](docs/files-view.md); [workbench design packet](docs/design/workbench/README.md) |
 | Architecture rules | Human-reviewed layers, access rules, and exceptions in `.trellis/rules.toml`, checked by CLI, MCP, and the Architecture view. Only the Architecture view writes the file, after diff preview and confirmation. | [Rules contract](docs/rules.md) |
 | Apps and endpoints | Detected and authored apps inside a checkout, and HTTP endpoints matched between them from structural evidence. | [Architecture view](docs/architecture-view.md) |
 | Metrics | Size and complexity metrics computed at view time from pinned source and native facts; drive Treemap and heat colors. | [Metrics](docs/metrics.md); [Treemap](docs/treemap.md) |
@@ -72,7 +72,7 @@ The index exists for three reasons: traversals ("who reaches this function") nee
 - **Derived state is disposable:** per-checkout indexes, the shared fact cache, and the shared vector cache are deletable caches rebuilt from source — never migrated ([T02](docs/local-topology.md#t02--locations-and-store-responsibilities)).
 - **Atomic validated publication:** failed extraction, cancellation, or commit errors leave the previous validated head readable; failures are typed, never partial results.
 - **Pinned answers:** every result carries `{indexGeneration, indexRevision}`. Callers can pin follow-up reads with `expectedBasis`; stale pins fail `revision_conflict` and never silently fall back to head.
-- **No silent source writes:** indexing writes nothing into the source tree (only the workspace UUID in `.git`). `.trellis/rules.toml` edits from the Architecture view and `trellis install` are explicit, previewed, and confirmed.
+- **No silent source writes:** indexing writes nothing into the source tree (only the workspace UUID in the Git directory). `.trellis/rules.toml` edits from the Architecture view and `trellis install` are explicit, previewed, and confirmed.
 
 ## 3. Stack
 
@@ -81,7 +81,7 @@ The index exists for three reasons: traversals ("who reaches this function") nee
 | Concern | Choice |
 | --- | --- |
 | Parsing | Native tree-sitter bindings |
-| Store | SQLite (`rusqlite`, bundled) |
+| Store | SQLite (`rusqlite`, bundled) with rollback journals, not WAL |
 | File watching | `notify` crate, backed by periodic full reconciliation |
 | Semantic artifacts | SCIP decoded and joined to native evidence in-process |
 | Search embeddings | Candle running `voyageai/voyage-4-nano` locally (Metal on macOS release builds, CPU elsewhere) |
@@ -104,7 +104,7 @@ flowchart LR
   DAEMON -->|explicit or approved runs only| PRODUCER[Semantic producer]
 ```
 
-- **One daemon per OS user** serves all checkouts and worktrees, starts on demand, and is the sole index writer ([T03](docs/local-topology.md#t03--use-locks-daemon-ownership-and-reads), [Decision 0008](docs/semantic-evidence/decisions/0008-daemon-sole-writer.md)).
+- **One daemon per OS user** serves all checkouts and worktrees, starts on demand, and is the sole index writer. The CLI, browser, and MCP never open an index themselves, not even as a fallback ([T03](docs/local-topology.md#t03--use-locks-daemon-ownership-and-reads), [Decision 0008](docs/semantic-evidence/decisions/0008-daemon-sole-writer.md)).
 - **One checkout worker per active checkout** owns reconciliation, watching, publication, the request queue, retention, and GC ([Decision 0009](docs/semantic-evidence/decisions/0009-checkout-worker.md)).
 - **`trellis mcp`** is launched by the agent client and exits with it. Calls answer for the launch checkout unless they name another verified local Git checkout ([Decision 0007](docs/semantic-evidence/decisions/0007-user-daemon-and-workspace-selection.md)).
 - **`trellis serve`** serves the web app on loopback only with bearer auth plus Host and Origin checks; stopping `serve` leaves the daemon running.
@@ -150,15 +150,17 @@ Trellis accepts only pinned versions (see [Semantic producers](docs/producers.md
 Rules live in [Local topology T09](docs/local-topology.md#t09--semantic-producer-orchestration-21):
 
 - **Always automatic:** native capture/extraction/publication for watched checkouts and rejoin of already-imported evidence ([native-first publication](docs/semantic-evidence/contract-v1.md#native-first-publication-and-older-basis-reads-620)). Neither runs repository code or producers.
-- **Explicit:** manual producer runs (`trellis producer plan` + `run --plan-sha256`). Default `--trust restricted` runs no repository code; `--trust trusted` allows unsandboxed build logic (required for `rust-analyzer`; trusted `scip-java` builds in the checkout itself, [amendment #1528](docs/amendments/local-topology/1528-trusted-java-in-checkout.md)).
+- **Explicit:** manual producer runs (`trellis producer plan` + `run --plan-sha256`). Default `--trust restricted` runs no repository code; `--trust trusted` allows unsandboxed build logic (required for `rust-analyzer`). Runs work in a private copy of the indexed files, except trusted `scip-java`, which builds in the checkout itself ([amendment #1528](docs/amendments/local-topology/1528-trusted-java-in-checkout.md)).
 - **Explicit external import:** `trellis semantic import` and `trellis producer pickup` (watches a configured artifact file, never runs a producer).
 - **Opt-in and approved automatic re-runs:** off by default; requires both `.trellis/producers.toml` and an approval from a manual run ending `imported` ([T09 automatic re-runs](docs/local-topology.md#automatic-producer-re-runs-660)).
-- **Opt-in and approved resident servers:** with `resident = true`, all four producers (`scip-typescript`, `rust-analyzer`, `pyrefly`, and Gradle trusted `scip-java`) have resident modes that emit [delta batches](docs/amendments/contract-v1/1416-delta-batches.md) when qualified for the build target (amendments [#1420](docs/amendments/local-topology/1420-resident-producer-servers.md), [#1417](docs/amendments/0017-conformance-corpus-storage-and-producers/1417-delta-mode-pin.md), [#1419](docs/amendments/0017-conformance-corpus-storage-and-producers/1419-rust-delta-mode-pin.md), [#1508](docs/amendments/0017-conformance-corpus-storage-and-producers/1508-pyrefly-delta-mode-pin.md), [#1547](docs/amendments/0017-conformance-corpus-storage-and-producers/1547-java-delta-mode-pin.md), [#1558](docs/amendments/0017-conformance-corpus-storage-and-producers/1558-delta-mode-per-target.md); on unqualified targets `scip-typescript` falls back to full results, [#1575](docs/amendments/0017-conformance-corpus-storage-and-producers/1575-typescript-full-on-unqualified-targets.md)).
+- **Opt-in and approved resident servers:** with `resident = true`, all four producers (`scip-typescript`, `rust-analyzer`, `pyrefly`, and Gradle trusted `scip-java`) have resident modes. An approved automatic run may then keep the producer process and emit [delta batches](docs/amendments/contract-v1/1416-delta-batches.md) after an edit, with periodic full runs to reconcile. This needs a driver qualified for the build target (amendments [#1420](docs/amendments/local-topology/1420-resident-producer-servers.md), [#1417](docs/amendments/0017-conformance-corpus-storage-and-producers/1417-delta-mode-pin.md), [#1419](docs/amendments/0017-conformance-corpus-storage-and-producers/1419-rust-delta-mode-pin.md), [#1508](docs/amendments/0017-conformance-corpus-storage-and-producers/1508-pyrefly-delta-mode-pin.md), [#1547](docs/amendments/0017-conformance-corpus-storage-and-producers/1547-java-delta-mode-pin.md), [#1558](docs/amendments/0017-conformance-corpus-storage-and-producers/1558-delta-mode-per-target.md); on unqualified targets `scip-typescript` falls back to full results, [#1575](docs/amendments/0017-conformance-corpus-storage-and-producers/1575-typescript-full-on-unqualified-targets.md), and the others use their batch command).
 - **Only on request:** `trellis producer install <producer>` and `trellis model install`. Nothing downloads implicitly.
+
+The watcher, MCP server, browser, and daemon launch never start a producer outside those approved automatic runs.
 
 ### 6.4 Freshness
 
-After an edit, changed-file semantic evidence is `stale` and other files of affected producers are `possiblyStale` (or `catchingUp` during rejoin/scheduled auto-run). Older evidence is never presented as current ([Contract v1](docs/semantic-evidence/contract-v1.md#basis-and-freshness), Decisions [0002](docs/semantic-evidence/decisions/0002-publication-rejoin.md), [0005](docs/semantic-evidence/decisions/0005-same-generation-producer-drift.md), [Quickstart](docs/quickstart.md#7-read-the-results)).
+After an edit, changed-file semantic evidence is `stale` and no longer applies, and other files of affected producers are `possiblyStale` (or `catchingUp` during rejoin/scheduled auto-run). Older evidence is never presented as current ([Contract v1](docs/semantic-evidence/contract-v1.md#basis-and-freshness), Decisions [0002](docs/semantic-evidence/decisions/0002-publication-rejoin.md), [0005](docs/semantic-evidence/decisions/0005-same-generation-producer-drift.md), [Quickstart](docs/quickstart.md#7-read-the-results)).
 
 ### 6.5 What the agent contributes
 
@@ -219,7 +221,7 @@ Structure views generate Mermaid from revision-bound DTOs and render it with a l
 | Read behavior | Keep click/keyboard navigation, deliberate expand/collapse, inspector detail, guards/alternates, unknown/partial labels, and snapshot checks. Undrawable DTO shapes fail visibly. |
 | Browser safety | App-owned options, local assets under CSP, bounded Mermaid/SVG work, text-only repository labels, `textContent` errors, and [DESIGN.md](DESIGN.md) tokens. |
 
-Diagram size is capped by product design (seeded queries with deliberate expansion and visible omission notices). Sequence lifelines, messages, notes, and control frames preserve measured call order, boundaries, guards, alternates, and exits.
+Diagram size is capped by product design: past roughly 150 boxes a class diagram is unreadable (seeded queries with deliberate expansion and visible omission notices). Sequence lifelines, messages, notes, and control frames preserve measured call order, boundaries, guards, alternates, and exits.
 
 ## 10. Database and ERD (sketch)
 
@@ -227,7 +229,8 @@ Not built or scheduled.
 
 - Core differentiator is joining the data graph to the code graph (`mapsTo` edges from ORM metadata such as JPA/Hibernate, SQLAlchemy, Prisma, ActiveRecord, Ecto), not a standalone ERD.
 - Per-engine catalog queries rather than a leaky abstraction; undeclared foreign keys must be labelled as inferred (dashed).
-- Security boundary: drivers run in the daemon, credentials stay in the OS keychain, and agents receive introspected schema only — never a raw connection.
+- Security boundary: drivers run in the daemon, credentials stay in the OS keychain, and agents receive introspected schema only — never a raw connection. Credentials are never stored in Trellis state or the repository, and the web app never sees a connection string.
+- Any later data sampling is a narrow MCP tool, off by default: read-only transaction, statement timeout, row cap, and tables allowlisted per connection.
 
 ## 11. Later direction — Mermaid edits to agent change requests (not scheduled)
 
@@ -235,8 +238,10 @@ Phase 1 structure views are read-only. If authoring is ever scheduled:
 
 1. Diff original revision-bound Mermaid and user-edited Mermaid structurally (not by layout/whitespace) into a bounded, typed change-request vocabulary.
 2. Anchor existing elements to stable indexed identities; reject stale bases or ambiguous changes.
-3. Preview and require explicit approval before handing the structured request to an agent (agents edit source; Trellis does not).
+3. Preview and require explicit approval before handing the structured request to an agent (agents edit source; Trellis does not). Never silently run an LSP or other provider.
 4. Re-index after edits and report applied, partially applied, and diverged changes with source evidence.
+
+Never regenerate a file wholesale or add protected regions or generated-code markers. Phases 2 and 3 need their own product criteria and permission review first.
 
 ## 12. Build order
 

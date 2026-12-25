@@ -85,7 +85,7 @@ Configuration is daemon-wide and captured **once at daemon startup**. The first 
 To apply changes:
 
 1. Close active MCP and CLI clients so they do not auto-start a daemon during shutdown. (Ctrl-C on `trellis serve` stops only that client, not the daemon.)
-2. Run `trellis daemon stop`. It stops the per-user daemon across all checkouts after accepted indexing/import work finishes (can take over a minute; no completion read timeout). Succeeds without starting a daemon if none is running.
+2. Run `trellis daemon stop`. It stops the per-user daemon across all checkouts, and closes its browser and client connections, after accepted indexing/import work finishes (can take over a minute; no completion read timeout). Succeeds without starting a daemon if none is running.
 3. Run `trellis status --workspace /absolute/path/to/checkout` (without unintended dev env overrides), then reconnect MCP clients and restart `trellis serve`.
 
 Do not delete the socket or lock file to restart the daemon. After restart, model loading and vector coverage run asynchronously; `building` or `partial` state is not a missing model, and lexical results stay available.
@@ -117,7 +117,7 @@ In this mode the allocator returns freed pages to macOS promptly, trading speed 
 | Native-only Trellis: incremental Architecture build per edit | 1,958 ms | 2,119 ms |
 | Native-only Trellis: edit to settled | 1.30 s | 1.43 s |
 
-Idle memory drops by half to three quarters, while first index takes 12–25% longer, MCP reads 14–16% longer, and incremental Architecture builds 7–8% longer.
+Idle memory drops by half to three quarters, while first index takes 12–25% longer, MCP reads 14–16% longer, and incremental Architecture builds 7–8% longer. Turn it on when idle memory matters more than that time, for example with several checkouts open.
 
 ## Compressed Architecture documents
 
@@ -128,7 +128,7 @@ The Architecture owner keeps native documents from its last build so incremental
 compress_kept_documents = true
 ```
 
-Results are identical; unchanged documents stay compressed across builds. Pair it with `malloc_space_efficient` on macOS: on the default allocator, freed pages remain with the process after the first build. Measured on Apple M5 Pro / macOS 27.2 (#1430; medians, n=3):
+Results are identical; unchanged documents stay compressed across builds. Pair it with `malloc_space_efficient` on macOS: on the default allocator, freed pages remain with the process, so on the medium cohort the idle footprint falls only after the next edits. Measured on Apple M5 Pro / macOS 27.2 (#1430; medians, n=3):
 
 | Measurement | off | on | off, space-efficient | on, space-efficient |
 | --- | --- | --- | --- | --- |
@@ -145,7 +145,7 @@ Results are identical; unchanged documents stay compressed across builds. Pair i
 | Large: Architecture build per edit | 9.5 s | 9.9 s | 9.7 s | 10.8 s |
 | Large: edit to settled | 2.09 s | 2.31 s | 2.33 s | 2.77 s |
 
-Decoding kept documents adds ~0.1 s per edit on medium and ~0.6 s (~0.4 s total build) on large, and increases first-build RSS peak by ~0.2 GiB.
+Decoding kept documents adds ~0.1 s per edit on medium and ~0.6 s (~0.4 s total build) on large, and increases first-build RSS peak by ~0.2 GiB. Turn it on for large checkouts when idle memory matters more than that time.
 
 ## Diagnostics, availability, and resident matrices
 
@@ -170,7 +170,7 @@ Neither `filesPresent`, a configured pin, nor a `null` reason proves a query can
 
 - **Idle expiry:** verified model weights expire after **600 seconds** without query or fill work; each checkout's resident int8 matrix expires **600 seconds** after its last query use or publication (background fill, `status`, and workspace `declaration` do not reset query LRU/idle timers, though `status` and workspace `declaration` rearm evicted heads to report consistent `building` state).
 - **Startup pre-warming:** low-priority background work pre-warms at most **4** checkouts opened within the last **7 days** (most recent first, root-key tie-breaker) using existing index metadata read-only; never delays socket acceptance and stops rather than evicting another startup checkout.
-- **2 GiB matrix allocation cap:** aggregate resident matrix allocation (including in-progress builds, replacements, and staging buffers, excluding model weights) is capped at **2 GiB** with LRU eviction. A head that cannot fit alone stays lexical-only. Queries never wait for a matrix build or stream-score uncached vectors.
+- **2 GiB matrix allocation cap:** aggregate resident matrix allocation (including in-progress builds, replacements, and staging buffers, excluding model weights) is capped at **2 GiB** with LRU eviction. It is an estimate made before allocation, not an exact process-memory cap. A head that cannot fit alone stays lexical-only. Queries never wait for a matrix build or stream-score uncached vectors.
 - **Query bounds:** **3,000 ms** vector budget and **5,000 ms** call deadline; cancellation or budget fallback does not stop an independent background build (query inference is never detached). Scoring uses NEON/SIMD with scalar fallback on stored-norm dot products (`sqlite-vec` is not used).
 - **Cached counts:** measured embedded counts are reused until the admitted head, cache epoch, or a vector-cache write changes (#806).
 

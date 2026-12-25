@@ -14,12 +14,12 @@ Before writing code or reviewing changes, read [AGENTS.md](AGENTS.md) (mirrored 
 
 ## Everyday build and test commands
 
-```sh
-./tools/verify --lane lint          # cargo fmt --check and clippy, with and without test-support
-tools/test-selected <selector>...   # run only tests for the files you changed
-./tools/verify                      # full gate (CI runs each lane as its own job)
-cargo run --locked -- --help        # inspect CLI subcommands and flags
-```
+| Command | Use |
+| --- | --- |
+| `./tools/verify --lane lint` | `cargo fmt --check` and clippy, with and without `test-support` |
+| `tools/test-selected <selector>...` | Run only the tests for the files you changed |
+| `./tools/verify` | Full gate (CI runs each lane as its own job) |
+| `cargo run --locked -- --help` | List CLI subcommands and flags |
 
 - **Push policy:** run `./tools/verify --lane lint` and the tests for what you changed before pushing; leave the full `./tools/verify` to CI unless CI cannot run or a reviewer asks.
 - **Web app edits:** `web/` assets are embedded in the `trellis` binary at build time. Rebuild after editing anything under `web/`.

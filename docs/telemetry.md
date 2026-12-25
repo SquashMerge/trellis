@@ -14,11 +14,11 @@ Set standard OpenTelemetry environment variables on the process that should expo
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Full traces URL used as-is; overrides `OTEL_EXPORTER_OTLP_ENDPOINT`. |
 | `OTEL_EXPORTER_OTLP_HEADERS` | Request headers (`key=value,key=value`), such as authorization headers. |
 | `OTEL_RESOURCE_ATTRIBUTES` | Extra resource attributes (`key=value,key=value`), such as `benchmark.task=t17,benchmark.arm=trellis`. |
-| `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` | `http/protobuf` (default). `http/json` logs a warning and still exports `http/protobuf`. `grpc` (or any other value) logs a warning and leaves telemetry off. |
+| `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` | `http/protobuf` (default). The traces variable wins when both are set. `http/json` logs a warning and still exports `http/protobuf`. `grpc` (or any other value) logs a warning and leaves telemetry off. |
 | `OTEL_EXPORTER_OTLP_COMPRESSION` | Set to `gzip` to compress exports. |
-| `OTEL_EXPORTER_OTLP_TIMEOUT`, `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` | Export timeout in ms. Default `10000`, range `1`–`3600000`. |
+| `OTEL_EXPORTER_OTLP_TIMEOUT`, `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` | Export timeout in ms; the traces variable wins. Default `10000`, range `1`–`3600000`. |
 | `OTEL_BSP_MAX_QUEUE_SIZE` | Max queued spans. Default `2048`, range `1`–`65536`. |
-| `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` | Max spans per export. Default `512` (clamped to queue size), range `1`–queue size. |
+| `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` | Max spans per export. Default `512`, or the queue size if smaller. Range `1`–queue size; a larger value is invalid. |
 | `OTEL_BSP_SCHEDULE_DELAY` | Delay between exports in ms. Default `5000`, range `1`–`3600000`. |
 | `OTEL_SDK_DISABLED`, `OTEL_TRACES_EXPORTER` | `OTEL_SDK_DISABLED=true` or `OTEL_TRACES_EXPORTER=none` disables export. If `OTEL_TRACES_EXPORTER` is set, it must include `otlp` or telemetry stays off. |
 
@@ -51,14 +51,14 @@ Add `env` to the server entry in `.mcp.json` (for an OpenTelemetry Collector, po
 
 ## Exported spans and privacy guarantee
 
-**No repository content or secrets are ever exported.** Spans carry only fixed labels, lowercase `snake_case` outcome codes (at most 64 bytes; anything else becomes `other`), counts, byte sizes, and timings — never source text, symbol names, queries, file paths, tokens, or error chains.
+**Trellis never exports repository content or secrets.** It does send the resource attributes you set yourself. Spans carry only fixed labels, lowercase `snake_case` outcome codes (at most 64 bytes; anything else becomes `other`), counts, byte sizes, and timings — never source text, symbol names, queries, file paths, tokens, or error chains.
 
 Every span carries resource attributes `service.name=trellis` (even when `OTEL_SERVICE_NAME` is set for an agent), `service.version`, `trellis.process` (`mcp` or `daemon`), `telemetry.sdk.*`, and your `OTEL_RESOURCE_ATTRIBUTES`. Every span sets `trellis.outcome` (`ok`, or a typed failure code also recorded as `error.type` and span error status).
 
 | Span name | Process | Attributes |
 | --- | --- | --- |
-| `tools/call <tool>` or `prompts/get <prompt>` | `mcp` | `mcp.method.name`, `gen_ai.tool.name` (for `tools/call`) or `gen_ai.prompt.name` (for `prompts/get`; `unknown` if outside the catalog), `trellis.mcp.response_bytes`, `trellis.mcp.freshness` (`catchingUp`, `stale`, `possiblyStale`, `fresh`, `none`), `trellis.mcp.partial`, `trellis.mcp.truncated`. Timed from request arrival to relay write. |
-| `trellis.index` | `daemon` | `trellis.trigger` (`startup`, `rebuild`, `request`, `watcher`, `periodic`), `trellis.index.mode` (`local`, `full`, or `unchanged` for requests; `changed` or `unchanged` for watcher). |
+| `tools/call <tool>` or `prompts/get <prompt>` | `mcp` | `mcp.method.name`, `gen_ai.tool.name` (for `tools/call`) or `gen_ai.prompt.name` (for `prompts/get`), either one `unknown` for a name outside the catalog, `trellis.mcp.response_bytes`, `trellis.mcp.freshness` (`catchingUp`, `stale`, `possiblyStale`, `fresh`, `none`), `trellis.mcp.partial`, `trellis.mcp.truncated`. Timed from request arrival to relay write. |
+| `trellis.index` | `daemon` | `trellis.trigger`: `startup` (a checkout's activation, which builds a new checkout's first index), `rebuild`, `request` (a queued index), `watcher`, or `periodic`, `trellis.index.mode` (`local`, `full`, or `unchanged` for requests; `changed` or `unchanged` for watcher). |
 | `trellis.semantic_import` | `daemon` | `trellis.trigger` (`request`). |
 | `trellis.architecture.build` | `daemon` | `trellis.architecture.path` (`full` or `incremental`), plus dirty, patched, and reused document counts on incremental builds. |
 | `trellis.producer.run` | `daemon` | `trellis.producer`, `trellis.producer.trust_profile`, `trellis.producer.origin` (`manual` or `auto`), `trellis.producer.result`. |
