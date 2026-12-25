@@ -51,6 +51,60 @@ jobs:
       - name: Nonpublishing candidate run
         if: github.event_name != 'push'
         run: echo 'Manual and pull-request candidates do not publish.'
+  # The macOS native suite and the Metal feature tests, one job each: in the candidate's own
+  # job they run into GitHub's 6-hour limit (#1905). Publication needs every one of them.
+  macos-suite:
+    name: macos-suite (${{ matrix.part }})
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        # The first three parts are the split rust.yml uses; together they are all of
+        # ./tools/verify's default lanes.
+        include:
+          - part: browser
+            lanes: --lane browser
+          - part: tests
+            lanes: --lane tests
+          - part: checks
+            lanes: --lane lint --lane semantic --lane cohorts --lane checks
+          - part: metal
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install repository-pinned Rust toolchain
+        run: rustup show active-toolchain
+      # Cached or installed with retries; fails the job if it cannot be had.
+      - uses: ./.github/actions/install-nextest
+      - name: Read pinned inputs
+        run: |
+          test "$(uname -m)" = arm64
+          echo "TRELLIS_BUILD_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
+      - name: Native suite lanes
+        if: matrix.lanes
+        run: ./tools/verify ${{ matrix.lanes }}
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pw-browsers
+      - name: Metal feature tests
+        if: matrix.part == 'metal'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '14.0'
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pw-browsers
+        run: |
+          # The Node packages that ./tools/verify installs before its lanes.
+          node tools/verify-env.mjs
+          cargo clippy --locked --all-targets --no-default-features --features metal -- -D warnings
+          cargo nextest run --locked --all-targets --no-fail-fast --no-default-features --features test-support,metal
   candidate:
     needs: validate
     strategy:
@@ -102,23 +156,18 @@ jobs:
           sudo mkswap /swapfile-native-suite
           sudo swapon /swapfile-native-suite
           free -m
+      # On macOS the macos-suite jobs run it.
       - name: Native suite
+        if: runner.os == 'Linux'
         run: ./tools/verify
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pw-browsers
-          TRELLIS_BROWSER_SYSTEM_DEPS: ${{ runner.os == 'Linux' && '1' || '' }}
+          TRELLIS_BROWSER_SYSTEM_DEPS: '1'
       - name: Build macOS release candidate (Metal enabled)
         if: runner.os == 'macOS'
         env:
           MACOSX_DEPLOYMENT_TARGET: '14.0'
         run: python3 tools/release/release.py build --target ${{ matrix.target }}
-      - name: Metal feature tests
-        if: runner.os == 'macOS'
-        env:
-          MACOSX_DEPLOYMENT_TARGET: '14.0'
-        run: |
-          cargo clippy --locked --all-targets --no-default-features --features metal -- -D warnings
-          cargo nextest run --locked --all-targets --no-fail-fast --no-default-features --features test-support,metal
       - name: Free Linux runner space before container build
         if: runner.os == 'Linux'
         shell: bash
@@ -178,8 +227,10 @@ jobs:
           if-no-files-found: error
 
   publish:
+    # Without a status function in `if`, a needed job that failed, was cancelled or was skipped
+    # skips this one.
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: [validate, candidate]
+    needs: [validate, macos-suite, candidate]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

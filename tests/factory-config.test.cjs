@@ -646,6 +646,25 @@ test("no pull-request workflow runs the ratchet lane", () => {
   assert.deepEqual(triggered, ["pyrefly-driver.yml", "release-candidates.yml", "resident-driver-qualify.yml", "rust-analyzer-driver.yml", "rust.yml", "rustc-check.yml"]);
 });
 
+// A tag publishes only after every other job of the release workflow has passed (#1905). GitHub skips
+// a job when one it needs failed, was cancelled or was skipped, unless its `if` calls a status function.
+test("a release waits for every job of its workflow", () => {
+  const text = readFileSync(join(ROOT, ".github/workflows/release-candidates.yml"), "utf8").replace(/^\s*#.*\n/gm, "");
+  const jobs = new Map(text.split(/^jobs:\n/m)[1].split(/^(?=  [\w-]+:\n)/m).map((job) => [job.match(/^  ([\w-]+):/)[1], job]));
+  const publish = jobs.get("publish");
+  const needs = publish.match(/^    needs: \[(.*)\]$/m)[1].split(", ");
+  assert.deepEqual(needs.sort(), [...jobs.keys()].filter((name) => name !== "publish").sort());
+  assert.doesNotMatch(publish.match(/^    if: (.*)$/m)[1], /\b(always|failure|cancelled|success)\(/);
+  for (const [name, job] of jobs) {
+    assert.doesNotMatch(job, /continue-on-error/, name);
+    if (name !== "publish") assert.doesNotMatch(job, /^    if:/m, name);
+  }
+  // The macOS parts run what ./tools/verify runs by default; `rust` is lint and browser.
+  const lanes = [...jobs.get("macos-suite").matchAll(/--lane (\w+)/g)].map((match) => match[1]);
+  const defaults = readFileSync(join(ROOT, "tools/verify"), "utf8").match(/^default_lanes="(.*)"$/m)[1];
+  assert.deepEqual(lanes.sort(), defaults.replace("rust", "lint browser").split(" ").sort());
+});
+
 // A pull request that changes an input of the resident-driver qualification must re-run it
 // (#1554): every repository path or local action its steps name, the existing files the `trellis`
 // corpus's steps edit, and the inputs below, which no step names.
