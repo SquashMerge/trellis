@@ -2,6 +2,11 @@
 
 **Proposal before code; refs #620.** Stack: `perf/011-native-first-delete` on #654 (`89cf62b8`). No production code, Cargo or runtime changes. #654 qualification remains behind #657, main green and the owner’s queue gate; old measurements do not qualify this implementation.
 
+> **Summary (not part of the contract).** Splits indexing into a fast native commit followed by background semantic catch-up on SQLite's DELETE journal mode.
+> - Native results are committed without waiting for semantic catch-up, which runs later on the checkout worker.
+> - Section 2's fallback was replaced by the [older-basis addendum](#addendum--approved-older-basis-projection-2026-11-03): during catch-up, unchanged files that don't depend on a change show older semantic data, labelled and never called fresh.
+> The rules below win.
+
 ## 1. What publishes first
 
 [The owner chose DELETE](https://github.com/SquashMerge/trellis/issues/620#issuecomment-6610327636). Implement the earlier [native-first ruling](https://github.com/SquashMerge/trellis/issues/620#issuecomment-6586506796), not the WAL overlay.

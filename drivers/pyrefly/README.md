@@ -1,52 +1,40 @@
-# trellis-pyrefly-driver
+# `trellis-pyrefly-driver`
 
-Trellis's resident Pyrefly driver (#1508). A daemon's automatic `pyrefly` runs use it, when it is
-qualified, to keep one Pyrefly state warm and emit closed SCIP deltas (#1416) instead of a full
-`pyrefly check --report-scip` per edit. Its full emission equals the CLI's.
+Trellis's resident Pyrefly driver. When qualified for the host target, automatic `pyrefly` runs keep one Pyrefly state warm and emit closed SCIP deltas instead of running a full `pyrefly check --report-scip` on every edit. Its full emission matches the pinned `pyrefly` CLI.
 
-## Sources
+This directory is its own Cargo workspace; Trellis's main `cargo build` and CI lanes never compile it.
 
-- It links Pyrefly's crates at the pinned release, **1.6.0-dev.2** (commit `1747027061d8`), the
-  same source as the pinned `pyrefly` binary (#1506).
-- It carries one three-hunk patch, `pyrefly-driver.patch` (#1507 condition C1), all three small
-  enough to offer upstream:
-  - `pub mod report`, so the driver can use the SCIP writer;
-  - a public `Transaction::discard_queued_steps`, which a commit after the writer's post-solve
-    queries needs (the CLI's watch path calls it too);
-  - last-document-wins in `ScipWriter::write_document`: an incremental transaction can solve a
-    module twice, and the writer's sort then picks either copy.
-- `tools/resident-pyrefly/build.py prepare` fetches the pinned commit into `vendor/pyrefly`,
-  checks that git names that commit, and applies the patch.
-- It is its own Cargo workspace. Trellis's `cargo build` and its CI lanes never compile it.
+## Build, release, and qualify
 
-A re-pin moves the commit and re-qualifies the driver.
+- **Build locally** (prints binary path and SHA-256):
 
-## Build, release and pin
+  ```sh
+  python3 tools/resident-pyrefly/build.py build
+  ```
 
-- **Build:** `python3 tools/resident-pyrefly/build.py build [--target T] [--target-dir D]`. It
-  prints the binary's path and SHA-256.
-- **CI:** a pull request that changes the driver runs `.github/workflows/pyrefly-driver.yml`:
-  one Linux build, its tests and lints, and the equality harness against the pinned `pyrefly`
-  CLI on the probe corpus, `rich` and Trellis's own Python files.
-- **Release:** a tag `pyrefly-driver-<first 12 hex of build.py source-hash>` builds the driver
-  for the release targets (Linux in the glibc 2.31 image), runs the harness on each, and
-  publishes `trellis-pyrefly-driver-<target>` with its `.sha256`.
-- **Pin:** run `tools/resident-pyrefly/harness.py` on the published binary, then record Pyrefly's
-  `deltaMode` in the hardware profile (`driverSourceSha256`, `driverSha256` per target,
-  `pyreflyVersion`, `qualification`; amendment A4). A Trellis release then fetches the pinned
-  binary for each target and ships it beside `trellis`. Without a qualified driver, automatic
-  runs keep `pyrefly check`. `driverSha256` names only targets whose published binary passed
-  the full harness on that target, so an unpinned target keeps `pyrefly check`. The full
-  result is checked in as `tools/resident-pyrefly/qualification-<tag>.json`, and a Linux
-  target's as `qualification-<tag>-<target>.json`: dispatch
-  `.github/workflows/resident-driver-qualify.yml` (#1554), which runs the published binary on
-  each Linux target's own runner and uploads its record. The Trellis
-  corpus is Trellis's own Python files, exported with `git archive`, not a checkout that also
-  holds the fetched `rich` corpus.
+  Optional flags: `--target <triple>`, `--target-dir <dir>`. Run `python3 tools/resident-pyrefly/build.py prepare` to fetch the pinned Pyrefly commit into `vendor/pyrefly`, verify the Git commit, and apply `pyrefly-driver.patch`.
+
+- **PR CI:** `.github/workflows/pyrefly-driver.yml` runs on driver PRs (`ubuntu-24.04`): build, fmt, clippy, `cargo test --locked --release --features fault-injection`, and the equality harness (`tools/resident-pyrefly/harness.py`, version `2`) against the pinned `pyrefly` CLI on the probe corpus, `rich` (`15.0.0`), and Trellis's Python files.
+- **Release tag:** Pushing `pyrefly-driver-<first 12 hex of build.py source-hash>` builds the driver for all three release targets (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, Linux inside the glibc `2.31` image), runs the harness on each, and publishes `trellis-pyrefly-driver-<target>` with its `.sha256`.
+- **Qualify and pin:**
+  1. Run `tools/resident-pyrefly/harness.py` on the published macOS binary, with Trellis's own Python files exported by `git archive` (not a checkout that also holds the fetched `rich` corpus), and save `tools/resident-pyrefly/qualification-<tag>.json`.
+  2. For Linux targets, dispatch `.github/workflows/resident-driver-qualify.yml`, which downloads the published binary, verifies its `.sha256` and release digest, runs the harness on the target's own runner (against `probe`, `rich`, and an isolated `trellis` tag checkout without `corpora/rich`), and uploads `qualification-<tag>-<target>.json`.
+  3. Record `deltaMode` (`driverSourceSha256`, per-target `driverSha256`, `pyreflyVersion`, `qualification`) in `docs/semantic-evidence/hardware/mac-mini-m5-pro-v1.json`. Only targets whose published binary passed the full harness appear in `driverSha256`; unpinned targets keep batch `pyrefly check`. Trellis releases fetch and package each target's pinned binary beside `trellis`.
+
+## Pinned source and patch
+
+- **Upstream pin:** Pyrefly **`1.6.0-dev.2`** (commit `1747027061d8`), matching the pinned `pyrefly` CLI binary. Moving the pin requires re-qualifying the driver.
+- **Patch (`pyrefly-driver.patch`, 3 hunks):**
+  1. `pub mod report` so the driver can call the SCIP writer.
+  2. `pub fn Transaction::discard_queued_steps` needed to commit after post-solve queries (used by the CLI watch path too).
+  3. Last-document-wins in `ScipWriter::write_document` so incremental solves that solve a module twice emit deterministically.
 
 ## Protocol
 
-As #1417's and #1419's resident drivers: NDJSON on stdin and stdout, one request at a time, run
-in the server's worktree as `trellis-pyrefly-driver --driver-sha256 <hex> -- <the batch row's
-pyrefly check arguments, without --report-scip>`. See the header of `src/main.rs`; the reload
-triggers and the site-packages fingerprint are `src/reload.rs`.
+NDJSON on stdin and stdout (`PROTOCOL = 1`, `1 MiB` line limit, `64`-entry history), one request at a time, launched inside the server's worktree as:
+
+```text
+trellis-pyrefly-driver --driver-sha256 <hex> -- <batch pyrefly check args without --report-scip>
+```
+
+See `src/main.rs` for the full request/response header and `src/reload.rs` for reload triggers and site-packages fingerprinting.

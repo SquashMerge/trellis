@@ -4,6 +4,26 @@
 > [`docs/amendments/`](amendments/README.md), linked from the rule it changes (#1388).
 > Amendments made before #1388 stay where they are.
 
+> **Summary (not part of the contract).** Contract for the browser Architecture and Deviations tabs and HTTP interface detection. To write rules, see [Architecture rules guide](rules-guide.md).
+> - The daemon computes each revision and rules file in the background. Reads wait briefly, then answer `building`; some path-scoped MCP and CLI reads compute their own. Counts match `trellis rules check`.
+> - Browser edits to `.trellis/rules.toml` need a confirmed diff preview and fail if the file changed meanwhile.
+> - Later amendments apply; they are linked at the rule or written into the page.
+> - Text below that names an older MCP tool, such as `trellis_rules_check`, `trellis_references` or `trellis_endpoints`: those tools are removed in 0.3 ([#1744](amendments/mcp-readonly-pilot-contract/1744-remove-legacy-catalog.md)). The rows, verdicts and failures defined there still apply to `trellis_explore` and the CLI.
+> The rules below win.
+
+**Contents**
+- [Layers and evidence](#layers-and-evidence)
+- [Amendment (#783): apps in the Architecture view](#amendment-783-apps-in-the-architecture-view)
+- [The app switcher in Treemap, Classes and the Files tree (#852)](#the-app-switcher-in-treemap-classes-and-the-files-tree-852)
+- [Apps and HTTP interfaces: data and extraction (#784, #788)](#apps-and-http-interfaces-data-and-extraction-784-788)
+- [Module chips and counts (#424)](#module-chips-and-counts-424)
+- [Deviations tree (#786)](#deviations-tree-786)
+- [One computation per revision (#556)](#one-computation-per-revision-556)
+- [Summary and detail reads (#448)](#summary-and-detail-reads-448)
+- [Review and authoring](#review-and-authoring)
+- [Metrics](#metrics)
+- [Revision and rendering boundaries](#revision-and-rendering-boundaries)
+
 Architecture is a tab in Diagrams for reviewing dependencies and authoring reviewed
 exceptions in the checkout. It shows authored layer bands and directed module references:
 **structural references · syntax evidence**, plus call and type bindings of each

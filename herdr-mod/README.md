@@ -1,69 +1,41 @@
 # Trellis for Herdr
 
-A [Herdr app](https://herdr.dev) mod that shows Trellis in a pane beside the coding agents (#707). It has three tabs, drawn the same way the web app draws them:
+A [Herdr app](https://herdr.dev) mod that displays Trellis beside coding agents in three tabs matching the web app:
 
-- **Architecture:** the web app's Architecture view (#886): Color by and Aggregation, the app switcher with one column per app, HTTP interface cards and cross-app lines, the deviation counts, the heat legend and the inspector, with the layers and their counts as native rows.
-- **Sequence:** a method's static call sequence, with its steps as native rows. Clicking a proven call re-centers on that method.
-- **Deviations:** the Deviations tree (#939) with its edge chips. The review chip, an app's deviation count and a deviating arrow (its label, line or head) open it with their filter. A line opens its caller in Sequence, or shows its location when it has none (this pane has no source view).
+- **Architecture:** Authored layer bands, Color by and Aggregation selectors, per-app switcher and columns, HTTP interface cards and cross-app arrows, deviation counts, heat legend, inspector, and native layer rows.
+- **Sequence:** Static call sequence for a method with native step rows; clicking a proven call re-centers on that callee.
+- **Deviations:** Deviations tree with edge chips. Clicking the review chip, an app deviation count, or a deviating arrow opens it filtered; clicking a row opens its caller in Sequence (or shows its location when none exists—this pane has no source viewer).
 
-Both views follow the file selected in the `trellis-files` panel. The pane talks to the Trellis daemon on the machine the shown space lives on.
-
-- `src/main.js` is the pane: what starts, frames and closes it (the header, the status line, typed error states). The rest of the pane's methods are in five files, which `main.js` installs on its class unchanged: `src/checkout.js` (the followed checkout with a pin, and index status), `src/agent-show.js` (an agent's `trellis_show`), `src/architecture-view.js` (the Architecture read, the drawing, the file card and the layer list), `src/deviations.js` (the Deviations tree's read) and `src/sequence-view.js` (the Sequence tab). `src/common.js` holds the intervals, bounds and small helpers they share.
-- `src/client.js` is the daemon client: routes, the two transports (`fetch` here, `trellis api` elsewhere) and typed errors. Its pin and answer checks wrap the browser's own (`web/index-pin.js`, `web/dto-core.js`, bundled unchanged) with the pane's typed errors and words.
-- `src/diagram.js` draws Architecture. It uses the browser's own `web/architecture-pele.js`, the `web/pele-svg.js` it reads, `web/metric-heat.js`, `web/architecture-display.js` (`createDisplay`), `web/architecture-apps.js`, `web/deviations-model.js` and the vendored Pele, bundled unchanged, and reads the colour tokens and the Color by choices from `web/style.css` and `web/index.html` at build time.
-- `src/architecture-ui.js` lays out the Architecture tab's native parts: controls, switcher, column headers, interface cards, legend, inspector and Deviations tree.
-- `src/sequence.js` draws Sequence. It uses `web/sequence-pele.js` and the helpers in `web/sequence-model.js`, with the `web/source-witness.js` they both read and the `web/pele-svg.js` the adapter reads, bundled unchanged.
-- `src/dom.js` is the small SVG DOM the adapter needs, because the mod runtime has none.
-- `trellis-files/publish-selection.patch` is the one change to a clone of Herdr's shipped Files mod.
-- `src/panels.js` turns on the tab bar's Files button in the `trellis` layout.
-- `layout/trellis.json` is the `trellis` layout, and `setup-viewer.sh` sets up a viewing laptop.
-
-See [DESIGN-NOTES.md](DESIGN-NOTES.md) for how it works, what's missing and what comes next.
+All three views follow the focused agent or the file selected in `trellis-files`, talking to the Trellis daemon on the shown space's machine. For internals and next steps, see [DESIGN-NOTES.md](DESIGN-NOTES.md).
 
 ## Requirements
 
-- The Herdr app, with mods in `~/.config/herdr-app/mods/` (or `$HERDR_APP_HOME/mods/`).
-- Node 24 and npm, to build.
-- On this computer, a Trellis daemon listening on loopback. The mod talks to `http://127.0.0.1:8877` with the token in `~/.config/trellis/serve.token`, the file `trellis serve` was started with:
+- Herdr app with mods under `~/.config/herdr-app/mods/` (or `$HERDR_APP_HOME/mods/`).
+- Node `24` and `npm` on the build machine only.
+- **Local spaces:** A Trellis daemon serving loopback (`http://127.0.0.1:8877`) with its token at `~/.config/trellis/serve.token`:
 
   ```sh
   trellis serve --token-file ~/.config/trellis/serve.token
   ```
-- On another Herdr machine (a mini viewed from a laptop), a `trellis` with the `api` command on that machine's `PATH`. Its daemon is reached through the CLI, so `trellis serve` and the token aren't needed there. A daemon started before `trellis api` existed answers `daemon_outdated`: restart it (`trellis daemon stop`, then start `trellis serve` again).
 
-## Install on a laptop that views this Mac mini
-
-Mods run in the app that draws them. A laptop's Herdr app runs the mods in the laptop's own `~/.config/herdr-app/mods/`, so the mods and the layout have to be copied there. They still talk to the mini's daemon, by running `trellis api` on the mini through `exec`.
-
-The mini (below) builds and installs both mods, the `trellis` layout and `setup-viewer.sh`. On the laptop, run this one line. `MINI` is the ssh host the laptop's Herdr uses for the mini, the name shown under Machines:
-
-```sh
-ssh MINI 'cat ~/.config/herdr-app/mods/trellis/setup-viewer.sh' | sh -s MINI
-```
-
-`setup-viewer.sh` (POSIX sh, safe to run again):
-
-1. copies `mods/trellis`, `mods/trellis-files` and `layouts/trellis.json` from the mini in one `tar` over ssh, leaving out `.render`, `*.d.ts` and `jsconfig.json`;
-2. installs them into the laptop's `~/.config/herdr-app` (`$HERDR_APP_HOME`), keeping a different existing `layouts/trellis.json` as `trellis.json.bak`;
-3. runs `herdr-app check` on both mods, when `herdr-app` is on PATH;
-4. switches the app to the `trellis` layout and opens the side panel on Files.
-
-It writes nothing else: no shipped mod or layout, and no token (the mod reads the mini's daemon through `trellis api` there). It stops with a message when ssh fails or the mini lacks a piece.
-
-**Update:** run `node build.mjs --install` on the mini, then run the same line on the laptop. The laptop needs no Node, npm or repository.
+- **Remote Herdr machines (for example a Mac mini viewed from a laptop):** `trellis` with `trellis api` on that machine's `PATH`. The mod invokes `trellis api` over Herdr `exec`, so `trellis serve` and a token file are not needed there. If an older daemon returns `daemon_outdated`, run `trellis daemon stop` and restart it.
 
 ## Install on the machine that builds
 
+Install `esbuild` (`0.28.2`, pinned in `package-lock.json`), bundle `dist/main.js`, install `mods/trellis` (with `setup-viewer.sh`) and `layouts/trellis.json`, and validate the mod:
+
 ```sh
 cd herdr-mod
-npm ci                       # esbuild 0.28.2 (pinned, with the lockfile)
-node build.mjs --install     # bundles dist/main.js and installs mods/trellis (with setup-viewer.sh) and layouts/trellis.json
+npm ci
+node build.mjs --install
 herdr-app check ~/.config/herdr-app/mods/trellis
 ```
 
-### The Files panel that publishes its selection
+`node build.mjs --install` installs `layout/trellis.json` (a clone of Herdr's `main` layout placing `trellis-files` in the Files slot beside the Trellis pane) and backs up any differing existing `layouts/trellis.json` as `trellis.json.bak`.
 
-Herdr's shipped mods are read-only, so clone `files` and apply the patch:
+### Install the companion `trellis-files` panel
+
+Herdr's shipped `files` mod is read-only, so clone it and apply `trellis-files/publish-selection.patch`:
 
 ```sh
 herdr-app do mod.clone '{"name":"files","as":"trellis-files"}'
@@ -71,63 +43,79 @@ patch -d ~/.config/herdr-app/mods/trellis-files -p1 < trellis-files/publish-sele
 herdr-app check ~/.config/herdr-app/mods/trellis-files
 ```
 
-The patch adds one shared value. When the panel shows a file, it sets `trellis.selectedFile` to `{root, path, on}`: the panel's folder, the file's path inside it, and its machine (`null` for this computer). When no file is shown, it sets the value to `null`. Everything else is the shipped mod.
+The patch publishes one shared value (`trellis.selectedFile` = `{root, path, on}` when a file is shown, or `null`). Open it directly with `herdr-app do pane.split '{"direction":"right","mod":"trellis-files"}'` or switch to the `trellis` layout with `herdr-app do layout.switch '{"name":"trellis"}'`. When the Trellis pane starts in a layout whose Files slot is `trellis-files`, `src/panels.js` adds `"files"` to `"workspace.panels"` so the tab bar button appears (see [DESIGN-NOTES.md](DESIGN-NOTES.md#reaching-trellis-files)).
 
-To use the panel, open it as a pane:
+## Install on a laptop that views this Mac mini
+
+Herdr runs mods on the viewing laptop, so copy the built mods and layout from the build machine (`MINI` = the SSH host name shown under Machines in Herdr):
 
 ```sh
-herdr-app do pane.split '{"direction":"right","mod":"trellis-files"}'
+ssh MINI 'cat ~/.config/herdr-app/mods/trellis/setup-viewer.sh' | sh -s MINI
 ```
 
-Or use the `trellis` layout that `node build.mjs --install` installs from `layout/trellis.json`: a clone of Herdr's `main` whose side panel holds `trellis-files` (in the Files slot) or Changes, with the Trellis pane beside it. A different existing `layouts/trellis.json` is kept as `trellis.json.bak`. Switch to it with `herdr-app do layout.switch '{"name":"trellis"}'`.
+`setup-viewer.sh` (POSIX `sh`, safe to rerun; needs no Node, npm, or repo on the laptop):
 
-The tab bar shows a Files button only when shared `"workspace.panels"` includes `"files"`, and the welcome can leave just `["changes"]`. So when the Trellis pane starts in a layout whose Files slot is `trellis-files`, it adds `"files"` there; see [DESIGN-NOTES.md](DESIGN-NOTES.md#reaching-trellis-files).
+1. Streams `mods/trellis`, `mods/trellis-files`, and `layouts/trellis.json` in one `tar` over SSH (excluding `.render`, `*.d.ts`, `jsconfig.json`).
+2. Installs into `~/.config/herdr-app` (`$HERDR_APP_HOME`), preserving any differing `layouts/trellis.json` as `trellis.json.bak`.
+3. Runs `herdr-app check` on both mods if `herdr-app` is on `PATH`.
+4. Switches to the `trellis` layout and opens the Files side panel.
 
-## Open the Trellis pane
+It writes nothing else, and copies no token: the mod reads the mini's daemon through `trellis api` there. It stops with a message when SSH fails or the mini lacks a piece.
+
+To update the laptop later, run `node build.mjs --install` on the build machine and rerun the same one-line SSH command.
+
+## Open the pane and configure props
 
 ```sh
 herdr-app do pane.split '{"direction":"right","mod":"trellis"}'
 ```
 
-Optional `props`:
+Optional `props` (example: `{"direction":"right","mod":"trellis","props":{"url":"http://127.0.0.1:9000"}}`):
 
 | Prop | Default | Meaning |
-|---|---|---|
-| `url` | `http://127.0.0.1:8877` | The daemon. Only loopback (`127.0.0.1`, `localhost`, `[::1]`) is accepted. |
-| `tokenFile` | `~/.config/trellis/serve.token` | The serve token file. |
-| `checkout` | none | A root key to open while nothing is focused or selected yet. |
-| `machine` | the shown space's machine | Herdr machine whose daemon to show; `""` means this computer. |
-| `transport` | `fetch` here, `exec` elsewhere | `"exec"` uses `trellis api` on this computer too (no token; a 25 s timeout). |
+| --- | --- | --- |
+| `url` | `http://127.0.0.1:8877` | Daemon URL (local `fetch` transport only); only loopback (`127.0.0.1`, `localhost`, `[::1]`) is accepted. |
+| `tokenFile` | `~/.config/trellis/serve.token` | Serve bearer token file (local `fetch` transport only). |
+| `checkout` | none | 64-hex `rootKey` to open at startup when nothing is focused or selected yet (checked before last-used `localStorage`). |
+| `machine` | shown space's machine | Herdr machine whose daemon to query; `""` forces this computer. |
+| `transport` | `fetch` locally, `exec` remotely | `"exec"` uses `trellis api --gzip` locally too (no token; `25 s` CLI socket timeout, `30 s` `exec` backstop). |
 
-For example, `{"direction":"right","mod":"trellis","props":{"url":"http://127.0.0.1:9000"}}`.
+### Checkout selection rules
 
-**Which daemon the pane shows:**
+The pane follows the focused agent without a dropdown; a **Following / Pinned** toggle in the header pauses or resumes follow:
 
-- For a space on this computer, the pane fetches from `url` here.
-- For a space on another Herdr machine, the pane runs `trellis api` *on that machine* (`exec("trellis", ["api", …], { on: machine })`). The CLI reaches that machine's daemon over its private socket, as every Trellis command does, so no token is read by the mod or by a shell. `url` and `tokenFile` don't apply there.
+- **Focus an agent or terminal:** switches to the deepest daemon-listed checkout containing `focused().cwd`.
+- **Focus a mod pane (Trellis or Files):** keeps the last agent/terminal checkout.
+- **Select a file in `trellis-files`:** switches to that file's checkout (even while **Pinned**, since it is an explicit choice); otherwise whichever happened last wins.
+- **Unlisted folder:** displays a note naming the folder and never guesses a nearby checkout.
+- **Startup (nothing focused or selected):** opens `props.checkout`, or else the checkout stored in `localStorage`, if the daemon still lists it.
 
-**Which checkout the pane shows (#809).** The pane follows the focused agent. There is no checkout dropdown; the header names the checkout, and a **Following / Pinned** toggle stops and restarts the follow.
-
-- **Focus an agent or terminal:** the pane switches to the deepest checkout the daemon lists that holds its folder (`focused().cwd`).
-- **Focus a mod pane,** this one or Files included: the pane keeps the last agent-or-terminal checkout.
-- **Select a file in `trellis-files`:** the pane switches to that file's checkout. Whichever happened last, the focus or the selection, wins.
-- **Pinned:** agent focus is ignored. A Files selection made after pinning still switches the pane, because it is an explicit choice.
-- **A folder in no listed checkout,** such as a fresh clone the daemon hasn't seen: the pane shows a note naming the folder and opens nothing. It never guesses a nearby checkout.
-- **At start,** with nothing focused or selected, it opens the checkout shown last time (or `checkout` from props), if the daemon still lists it.
-
-Reading a checkout's status starts indexing it, so only checkouts an agent, the Files panel or that last choice point at are ever read.
+Only checkouts targeted by an agent, `trellis-files`, or that startup choice are queried (reading status triggers indexing if needed).
 
 ## Update
 
-- **The laptop:** see [Install on a laptop](#install-on-a-laptop-that-views-this-mac-mini).
-- **This mod:** pull the repository, then run `node build.mjs --install` again. Saving `main.js` reloads every open copy.
-- **`trellis-files`:** Herdr never updates clones. After a Herdr update changes the shipped Files mod, remove `~/.config/herdr-app/mods/trellis-files`, then clone and patch again. If the patch no longer applies, re-make the same three-line change in the new `show()`.
+- **Build machine:** pull the repo and rerun `node build.mjs --install` (saving `main.js` hot-reloads open panes).
+- **Viewing laptop:** rerun the SSH command under [Install on a laptop that views this Mac mini](#install-on-a-laptop-that-views-this-mac-mini).
+- **`trellis-files`:** Herdr does not update cloned mods; after a Herdr update changes `files`, remove `~/.config/herdr-app/mods/trellis-files`, re-clone, and reapply the patch (or re-make the three-line change in `show()`).
 
-## Check
+## Verify and test
 
-- After every change, run `herdr-app check ~/.config/herdr-app/mods/trellis` and `herdr-app status`. Then look at the pane with `herdr-app shot <file>`.
-- `node test/harness.mjs --url <daemon> --token-file <file> [--cwd <folder>] [--select <path>] [--click layer-<name>]` runs the real `src/main.js` in Node. It runs against a live daemon, with stand-ins for Herdr's modules, and prints the text the pane would show and the drawing it wrote. It checks the data path, not the picture.
+Run the unit and integration tests from the repository root (no Herdr install needed; also run by `./tools/verify --lane checks`):
 
-- `node --import ./herdr-mod/test/register.mjs --test herdr-mod/test/mod.test.mjs herdr-mod/test/view.test.mjs herdr-mod/test/parity.test.mjs herdr-mod/test/setup.test.mjs`, run from the repository root, tests the logic. `view.test.mjs` runs the real pane against a fake daemon through the `trellis api` transport, with a stand-in `trellis` that prints and exits as the CLI does. `setup.test.mjs` runs `setup-viewer.sh` against a stand-in mini (an `ssh` script over a temporary home). They need no install, and `tools/verify` runs them in the `checks` lane.
+```sh
+node --import ./herdr-mod/test/register.mjs --test \
+  herdr-mod/test/mod.test.mjs herdr-mod/test/view.test.mjs \
+  herdr-mod/test/parity.test.mjs herdr-mod/test/setup.test.mjs
+```
 
-The build itself isn't part of `tools/verify`, because it needs `npm ci`, which downloads esbuild.
+- **In Herdr:** run `herdr-app check ~/.config/herdr-app/mods/trellis`, `herdr-app status`, and inspect visually with `herdr-app shot <file>`.
+- **Live-daemon Node harness:** `node test/harness.mjs --url <daemon> --token-file <file> [--cwd <dir>] [--select <path>] [--click layer-<name>] [--press E|L] [--transport exec] [--width 900]` runs `src/main.js` against a live daemon and prints the rendered text and drawing (checks data flow, not pixels).
+- `npm ci` / `node build.mjs` are outside `./tools/verify` because `npm ci` downloads `esbuild`.
+
+## Module layout
+
+- `src/main.js` — pane lifecycle, header, status, and error views; installs methods from `src/checkout.js`, `src/agent-show.js` (`trellis_show`), `src/architecture-view.js`, `src/deviations.js`, and `src/sequence-view.js`, sharing bounds and helpers in `src/common.js`.
+- `src/client.js` — daemon HTTP/`trellis api` client wrapping `web/index-pin.js` and `web/dto-core.js`.
+- `src/diagram.js` & `src/architecture-ui.js` — Architecture rendering (bundling `web/architecture-pele.js`, `web/architecture-routing.js`, `web/pele-svg.js`, `web/metric-heat.js`, `web/architecture-display.js`, `web/architecture-apps.js`, `web/deviations-model.js`, vendored Pele, color tokens from `web/style.css`, and `#architecture-color`/`#architecture-aggregate` choices from `web/index.html`).
+- `src/sequence.js` & `src/dom.js` — Sequence rendering (bundling `web/sequence-pele.js`, `web/sequence-model.js`, `web/source-witness.js`, `web/pele-svg.js`) over a minimal SVG DOM.
+- `src/panels.js`, `layout/trellis.json`, `trellis-files/publish-selection.patch`, `setup-viewer.sh` — Herdr layout, Files panel integration, and viewer install script.

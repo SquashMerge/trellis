@@ -1,77 +1,34 @@
 # Navigate from source and class members
 
-Navigation uses the current cached snapshot. It does not execute the inspected repository, fetch
-library source, call a provider, or resolve a type by globally matching its name.
+Source and member navigation uses only the current cached snapshot. It never executes repository code, fetches external library source, or guesses targets by global bare-name matching.
 
 ## Source pane
 
-- Right-click a source line, or use **Navigate line N**.
-- With the source pane focused, Up/Down or Home/End chooses a line. Shift+F10 opens its menu.
-  Shift-arrow selection and normal copy remain available.
-- Indexed callable declarations offer **Sequence** on hover or keyboard focus. Choose it to open
-  that exact declaration in Diagrams › Sequence. Source text and normal copy remain unchanged.
-- Source action metadata is read at the source pane's full index pin, in pages of 200 declarations.
-  Large files offer **More source actions**; line menus remain available independently of those pages.
-- Menus offer measured declarations on that line and the nearest enclosing method/class. Choose
-  **Class diagram** for a supported type, **Inspect** for its declaration details, or
-  **Read declaration source** to stay in source. Call graph is unavailable until its view ships.
-- Browser Back returns to the same source position and selection in the current checkout session.
-  Forward reopens the selected diagram. Logout, checkout changes and adopting another index pin
-  invalidate old source-return actions rather than applying them to a different snapshot.
+- Right-click any source line or choose **Navigate line N** to open its menu.
+- With the source pane focused, use `Up`/`Down` or `Home`/`End` to pick a line and `Shift+F10` to open its menu (normal text selection and copy remain unchanged).
+- Indexed callable declarations show an inline **Sequence** action on hover or keyboard focus. Inline action metadata loads at the source pane's full index pin in pages of 200 declarations (**More source actions** loads additional pages; line menus work independently).
+- Line menus list measured declarations on that line and the nearest enclosing method or class: **Sequence**, **Class diagram** (for supported types), **Inspect**, or **Read declaration source**. Call graph is listed as not available yet.
+- **Browser history and deep links:** Back returns to the previous source position and selection in the current session; Forward reopens the diagram. Sequence URLs use `#sequence?sid=…` (generated links include checkout key and full index pin). Logout, a checkout switch, or a new index pin ends the old source positions. A malformed link, or one for another checkout, is refused with a message; a stale deep link or Back/Forward entry clears the URL without adding a history entry and opens **Architecture** with no error (#951).
 
-This is **line-based navigation**, not compiler go-to-definition for any word under the pointer.
-Unresolved calls are not globally name-matched. Syntax candidates, same-class names, type hints and
-sequence participant labels are not resolved callees. The enclosing measured method remains a
-sequence choice when no eligible callee binding exists.
+**What source navigation does and does not resolve:**
 
-For resolved-callee navigation, the browser uses the sole published semantic producer whose profile
-covers the source document's language at the source snapshot (owner ruling 2026-10-30, #483). With
-none, it shows syntax choices only. With several, it also shows
-`multiple semantic producers for <language>; showing syntax`. There is no producer picker. Menus label measured
-declarations as **syntax** and eligible callees as **resolved**; selecting a producer alone does not
-turn an unresolved, stale, external or dispatch-only binding into a callee action.
-
-External/library source stays a separate read-only surface. Its catalog and source-hash identities
-are not workspace syntax IDs, so it has no workspace Sequence or Class diagram action. Matching a
-path or name does not change that boundary. Working-tree-only text likewise has no indexed actions.
-
-Sequence URLs use `#sequence?sid=…`. A bare syntax ID resolves only after authentication and explicit
-checkout selection, against that checkout's admitted snapshot. Generated links also carry the
-checkout key and full index pin. A malformed link or one for another checkout is a visible refusal,
-not an automatic switch to another snapshot. A link whose pin is no longer the selected snapshot, or a
-stale Back or Forward entry, clears the URL without adding a history entry and opens the root view
-(Architecture) with no error (#951, owner ruling 2026-11-12). Source return state is local to the current browser session; it is not
-saved source text and cannot survive logout or a reload.
+- Navigation is **line-based**, not compiler go-to-definition for an arbitrary token under the cursor.
+- For resolved-callee actions, the browser uses the sole published semantic producer covering that language at the snapshot (`semanticProducerPolicy: "solePublished"`, #483). With no producer, only syntax choices appear; with multiple producers for one language, the menu reports `multiple semantic producers for <language>; showing syntax`.
+- Menus label measured declarations as **syntax** and eligible callees as **resolved**. Unresolved, stale, external, and dispatch-only bindings never become callee actions. A type hint, a same-class name or a participant label is not a resolved callee either.
+- **External library source and live Git diffs** have no workspace Sequence or Class diagram actions.
 
 ## Class members
 
-Method names open their sequences directly. Click a type hint, right-click
-its member row, or use the row's visible menu button to inspect navigation choices. A method menu
-can include both its own sequence and its declared parameter/return types. Primitive, unmatched,
-unsupported or omitted types do not acquire fictional targets.
+- Clicking a method name in **Classes** opens its sequence directly.
+- Click a field, or right-click any member, to inspect navigation choices. Method menus can offer both the method's sequence and its declared parameter/return type hints. The fallback cards also have a separate type-hint link and a menu button on each row. Primitive, unmatched, or unsupported types do not create invented targets.
+- Java field names and types are paired via a bounded cached Java syntax tree and recorded type evidence, never neighboring text guesses.
 
-Java field names and types have separate syntax ranges. Their association is checked against a
-bounded cached Java syntax tree and existing recorded type evidence, not neighboring text guesses.
+## API and bounds
 
-## Continuity and limits
+- `POST /api/navigation` (loopback, bearer auth, Host/Origin checks) accepts either:
+  - `{expectedRevision, path, line, semanticProducerId?, semanticProducerPolicy?}`
+  - `{expectedRevision, classId, memberName, startByte, endByte}` (must match a stored member exactly)
+- Without `semanticProducerId` or `semanticProducerPolicy`, the API stays syntax-only.
+- Responses are capped at **512 KiB** (`MAX_RESPONSE_BYTES`) and return measured symbols with action, reason, certainty, warnings, and partial/limit status. Type links remain syntax candidates, not compiler-resolved types.
 
-Opening pinned source reads declaration metadata for its inline actions, never another source file.
-Selecting a line does not fetch navigation; its menu lookup remains explicit. Expanding members does
-not fetch source. Menus are invalidated by scope/session/revision changes or dismissal. Opening a
-new diagram clears stale source actions. Existing authentication, source guards and provider allowances
-remain unchanged.
-
-`POST /api/navigation` accepts either `{expectedRevision, path, line, semanticProducerId?, semanticProducerPolicy?}`
-or `{expectedRevision, classId, memberName, startByte, endByte}`. The browser explicitly requests
-`semanticProducerPolicy: "solePublished"`; an API caller may instead name one published producer.
-With neither option, the API remains syntax-only. Member names and byte ranges must match
-one stored member exactly. Results contain original measured symbols with action/reason/certainty,
-plus warnings and partial-index/limit status. Type links remain syntax candidates, not resolved types.
-The response is bounded to 512KiB. Evidence records and Java cached-source parsing have separate bounds.
-
-See [implementation contract](member-navigation-contract.md).
-
-Validation: [public historical summary](member-navigation-validation.json). Private-workspace browser
-and deployment evidence is omitted; no validation rerun is claimed. No reindex is required.
-
-Follow-up: [same-class calls and source/sequence action validation](call-navigation-validation.json).
+See the [Source and member navigation contract](member-navigation-contract.md) for exact request/response schemas.
