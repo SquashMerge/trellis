@@ -3270,8 +3270,10 @@ fn send_call(
                 Some((root, catching_up)) => {
                     let mut answer =
                         tools::attributed_root(serde_json::json!({}), root, *catching_up);
+                    let sent = &response["result"]["structuredContent"];
+                    // Explore calls it `basis`.
                     answer["evidenceBasis"] =
-                        response["result"]["structuredContent"]["evidenceBasis"].clone();
+                        sent.get("evidenceBasis").unwrap_or(&sent["basis"]).clone();
                     tools::response_too_large(&call.id, &answer)
                 }
                 None => {

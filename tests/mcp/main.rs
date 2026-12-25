@@ -13,6 +13,7 @@ mod graph_fixtures;
 #[path = "../support/semantic_batch.rs"]
 mod semantic_batch_support;
 
+mod apps;
 mod apps_endpoints;
 mod attribute_strings;
 mod build_failure;
@@ -55,6 +56,7 @@ mod reference_paging;
 mod removed_tool_names;
 mod rules_diff;
 mod rules_for;
+mod rules_revisions;
 mod rust_module_paths;
 mod sequence_callbacks;
 mod sequence_columns;

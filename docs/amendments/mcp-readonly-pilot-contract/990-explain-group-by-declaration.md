@@ -36,6 +36,7 @@ their ancestors. Unknown/missing ownership and file modules go into an explicit
 
 *Amended by [#1621: nearest eligible declaration ownership](1621-nearest-eligible-owner.md).*
 *Amended by [#1703: a `#[path]` module site is grouped under its `mod` declaration](1703-path-mod-attribution.md).*
+*Amended by [#1903: Explore's rule `instance` takes `groupBy` too](1903-explore-homes.md#sums-by-declaration).*
 
 Named groups include syntax ID, stable lookup key when available, display and
 qualified names, document identity, byte range (end-exclusive) and 1-based

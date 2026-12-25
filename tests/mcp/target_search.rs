@@ -261,11 +261,6 @@ async fn name_completeness_counts_unmeasured_source() {
         .map(|warning| warning["code"].as_str().unwrap())
         .collect();
     assert!(codes.contains(&"coverageIncomplete"), "{answer}");
-    let classic = checkout.session(ToolSet::Classic).ask(
-        "trellis_find_symbols",
-        json!({"schemaVersion":1,"query":"render"}),
-    );
-    assert_eq!(answer["warnings"], classic["warnings"]);
 }
 
 /// 500 out-of-app functions rank before the app's field of the same name, so the scan never
@@ -319,10 +314,10 @@ async fn a_saturated_app_scan_leaves_the_exact_tier_unknown() {
     assert_eq!(status(&whole), "more");
 }
 
-/// `name` and `meaning` hold the classic tools' rows in order at an equal limit, with and
-/// without an app, including an app hit past the lexical arm's cutoff.
+/// `name` and `meaning` hold their rows in one order at every limit, and an app or role keeps
+/// that order; an app hit past the lexical arm's cutoff is not found.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn name_and_meaning_equal_the_classic_relations() {
+async fn name_and_meaning_keep_one_order_under_filters() {
     let source = copies("render", 210) + "#[cfg(test)]\nmod tests {\n    fn render() {}\n}\n";
     let checkout = Checkout::with_files(&[
         ("Cargo.toml", CARGO),
@@ -336,60 +331,64 @@ async fn name_and_meaning_equal_the_classic_relations() {
         (".trellis/rules.toml", RULES),
     ])
     .await;
-    let mut classic = checkout.session(ToolSet::Classic);
     let mut session = checkout.session(ToolSet::Default);
-    for query in ["render", "sid:v1:", "Page", "absent"] {
-        for app in [None, Some("web")] {
-            for limit in [1, 10] {
-                let mut call = json!({"schemaVersion":1,"query":query,"limit":limit});
-                if let Some(app) = app {
-                    call["app"] = json!(app);
-                }
-                for (mode, tool, field) in [
-                    ("name", "trellis_find_symbols", "symbols"),
-                    ("meaning", "trellis_search_symbols", "hits"),
-                ] {
-                    let theirs = classic.ask(tool, call.clone());
-                    let mut mine = call.clone();
-                    mine["match"] = json!(mode);
-                    let mine = search(&mut session, mine);
-                    let targets: Vec<_> = hits(&mine)
-                        .iter()
-                        .map(|hit| hit["target"].clone())
-                        .collect();
-                    let symbols: Vec<_> = theirs["data"][field]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|symbol| symbol["symbolId"].clone())
-                        .collect();
-                    assert_eq!(targets, symbols, "{mode} {query} {app:?} {limit}");
-                    for key in ["truncated", "truncationReason", "partial", "warnings"] {
-                        assert_eq!(mine[key], theirs[key], "{mode} {query} {key}");
-                    }
-                }
-            }
-        }
-    }
-    for role in ["any", "production", "test"] {
-        let mut call = json!({"schemaVersion":1,"query":"render","role":role,"limit":10});
-        let theirs = classic.ask("trellis_search_symbols", call.clone());
-        call["match"] = json!("meaning");
-        let mine = search(&mut session, call);
-        let targets: Vec<_> = hits(&mine)
+    let targets = |answer: &Value| -> Vec<Value> {
+        hits(answer)
             .iter()
             .map(|hit| hit["target"].clone())
-            .collect();
-        let symbols: Vec<_> = theirs["data"]["hits"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|symbol| symbol["symbolId"].clone())
-            .collect();
-        assert!(!targets.is_empty(), "{role}: {mine}");
-        assert_eq!(targets, symbols, "{role}");
-        assert_eq!(mine["truncated"], theirs["truncated"], "{role}");
-        assert!(role == "any" || hits(&mine).iter().all(|hit| hit["role"] == role));
+            .collect()
+    };
+    for (mode, query, app, found) in [
+        ("name", "render", None, 10),
+        ("name", "render", Some("web"), 1),
+        ("name", "sid:v1:", None, 10),
+        ("name", "Page", None, 1),
+        ("name", "Page", Some("web"), 1),
+        ("name", "absent", None, 0),
+        ("meaning", "render", None, 10),
+        ("meaning", "Page", None, 1),
+        ("meaning", "Page", Some("web"), 1),
+        ("meaning", "absent", None, 0),
+    ] {
+        let mut ask = |limit: usize| {
+            let mut call = json!({"query":query,"match":mode,"limit":limit});
+            if let Some(app) = app {
+                call["app"] = json!(app);
+            }
+            search(&mut session, call)
+        };
+        let (ten, one) = (ask(10), ask(1));
+        let named = format!("{mode} {query} {app:?}");
+        assert_eq!(hits(&ten).len(), found, "{named}: {ten}");
+        assert_eq!(targets(&one), targets(&ten)[..found.min(1)], "{named}");
+        assert_eq!(one["truncated"], found > 1, "{named}: {one}");
+        if app.is_some() {
+            assert!(
+                hits(&ten).iter().all(|hit| hit["path"] == "web/app.js"),
+                "{named}: {ten}"
+            );
+        }
+    }
+    let any = search(
+        &mut session,
+        json!({"query":"render","match":"meaning","role":"any","limit":50}),
+    );
+    for role in ["production", "test"] {
+        let mine = search(
+            &mut session,
+            json!({"query":"render","match":"meaning","role":role,"limit":10}),
+        );
+        assert!(!hits(&mine).is_empty(), "{role}: {mine}");
+        assert!(hits(&mine).iter().all(|hit| hit["role"] == role), "{mine}");
+        if role == "production" {
+            let ranked: Vec<_> = hits(&any)
+                .iter()
+                .filter(|hit| hit["role"] == role)
+                .take(10)
+                .map(|hit| hit["target"].clone())
+                .collect();
+            assert_eq!(targets(&mine), ranked, "{role}");
+        }
     }
     // The app's one hit is ranked for a word the 210 others lack, and past the arm's
     // 200-row cutoff for the word they share.
@@ -602,11 +601,6 @@ async fn a_connection_serves_exactly_explore_search_and_show() {
         );
         assert_eq!(reply["error"]["code"], -32602, "{name}: {reply}");
     }
-    let reply = checkout.session(ToolSet::Classic).request(
-        "tools/call",
-        json!({"name":"trellis_search","arguments":{"schemaVersion":1,"query":"a"}}),
-    );
-    assert_eq!(reply["error"]["code"], -32602, "{reply}");
 }
 
 /// Real answers of every shape, a failure included, fit the full schema and the envelope.

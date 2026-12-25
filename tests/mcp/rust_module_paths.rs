@@ -55,7 +55,6 @@ async fn callers_through_another_module_path_are_listed_and_never_complete() {
         .map(|(path, text)| (path.as_str(), text.as_str()))
         .collect();
     let (checkout, _startup) = semantic_checkout(&files, documents).await;
-    let mut session = checkout.session(ToolSet::Classic);
     let mut explore = checkout.session(ToolSet::Default);
     // The calls of each function, and those through a path rust-analyzer didn't define. The
     // `old` package's `same` is another function: its call stays external.
@@ -66,38 +65,21 @@ async fn callers_through_another_module_path_are_listed_and_never_complete() {
         ("src/alt.rs::renamed", 1, 2, 0),
         ("src/pulled.rs::piece", 0, 1, 0),
     ] {
-        let incoming = session.ask(
-            "trellis_incoming_calls",
-            json!({"schemaVersion":1,"lookupKey":key}),
-        );
+        let explored = explore.explore(json!({"schemaVersion":1,"target":key,"kind":"symbol",
+            "aspects":["callers"],"detail":"full"}));
+        let native = &explored["data"]["sections"][0]["meta"]["native"]["incoming"];
         assert_eq!(
-            incoming["data"]["bindingMatches"],
+            native["bindingMatches"],
             json!({"boundHere":bound,"pointsHere":0,"noTarget":unbound,"pointsElsewhere":elsewhere}),
             "{key}"
         );
-        let graph = session.ask(
-            "trellis_call_graph",
-            json!({"schemaVersion":1,"lookupKey":key,"direction":"callers","depth":1}),
-        );
-        let explored = explore
+        let compact = explore
             .explore(json!({"schemaVersion":1,"target":key,"kind":"symbol","aspects":["callers"]}));
-        let meta = &explored["data"]["sections"][0]["meta"];
-        let explored_native = &meta["completeness"];
-        for (form, completeness) in [
-            ("incoming", &incoming["data"]["completeness"]),
-            ("graph", &graph["data"]["completeness"]),
-            ("explore", explored_native),
-        ] {
-            assert_ne!(completeness["status"], "complete", "{key} {form}");
+        let compact = &compact["data"]["sections"][0]["meta"]["completeness"];
+        for completeness in [&native["completeness"], compact] {
+            assert_ne!(completeness["status"], "complete", "{key}");
             let sites = (&completeness["boundSites"], &completeness["unprovenSites"]);
-            assert_eq!(sites, (&json!(bound), &json!(unbound)), "{key} {form}");
+            assert_eq!(sites, (&json!(bound), &json!(unbound)), "{key}");
         }
-        // A compact answer leaves out coverage without a gap (#1852).
-        let coverage = &incoming["data"]["referenceCoverage"];
-        assert_eq!(
-            meta.get("referenceCoverage"),
-            (coverage["gapDocuments"] != 0).then_some(coverage),
-            "{key}: {meta}"
-        );
     }
 }

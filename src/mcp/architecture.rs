@@ -373,6 +373,10 @@ pub fn rules_for_envelope(id: &Value, payload: Value) -> Value {
         "warnings":[],"partial":false,"truncated":false,"truncationReason":null})
 }
 
+/// #1903: why a grouped rule instance without a `destination` is `not_found`.
+pub(super) const NO_DESTINATION: &str = "No instance of this rule has that target and no destination; when the rules row has a \
+     `destination`, pass it in `instance` too";
+
 pub fn failure(id: &Value, error: &anyhow::Error) -> Value {
     // #798: the owner is still computing this revision. A typed, retryable answer with the
     // build's progress, never a partial one; the caller reads again after `retryAfterMs`.
@@ -410,9 +414,13 @@ pub fn failure(id: &Value, error: &anyhow::Error) -> Value {
     if let Some(diagnostic) = diagnostic {
         envelope["error"]["diagnostic"] = diagnostic;
     }
-    // #851: an `app` that names no app says so, in server text only.
-    if message == format!("not_found: {}", crate::rules::UNKNOWN_APP) {
-        envelope["error"]["message"] = json!(crate::rules::UNKNOWN_APP);
+    // #851: an `app` that names no app says so, in server text only. So does a grouped rule
+    // instance that lacks its row's destination (#1903).
+    if let Some(text) = [crate::rules::UNKNOWN_APP, NO_DESTINATION]
+        .into_iter()
+        .find(|text| message.strip_prefix("not_found: ") == Some(*text))
+    {
+        envelope["error"]["message"] = json!(text);
     }
     envelope
 }
@@ -1406,6 +1414,26 @@ fn group_references(data: &mut Value, group: &Grouping, apps: Option<&Value>) {
     for field in ["modules", "production", "tests", "unresolved"] {
         data[field] = json!([]);
     }
+}
+
+/// The groups of a whole references answer by `arguments`' `groupBy`, for the tests' comparisons.
+#[cfg(feature = "test-support")]
+pub(crate) fn group_for_tests(answer: &mut Value, arguments: &Value, apps: Option<&Value>) {
+    let Some(by) = arguments["groupBy"].as_str() else {
+        return;
+    };
+    let grouping = Grouping {
+        package: by == "package",
+        depth: arguments["depth"].as_u64().map(|depth| depth as usize),
+        prefix: arguments["prefix"].as_str().map(str::to_owned),
+    };
+    answer["groups"] = reference_groups(answer, &grouping, apps)
+        .into_iter()
+        .map(|row| {
+            json!({"source":row.source,"target":row.target.value(),"sites":row.sites(),
+                "production":row.production,"test":row.test})
+        })
+        .collect();
 }
 
 fn context_failure(id: &Value, name: &str, envelope: &Value, code: &str, modern: bool) -> Value {

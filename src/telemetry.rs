@@ -595,9 +595,10 @@ impl McpSummary {
         } else {
             match worst_freshness(envelope) {
                 Some(worst) => worst,
-                None if envelope
-                    .get("evidenceBasis")
-                    .is_some_and(|basis| !basis.is_null()) =>
+                // Explore calls it `basis`; search and show `evidenceBasis`.
+                None if ["basis", "evidenceBasis"]
+                    .iter()
+                    .any(|field| envelope.get(*field).is_some_and(|basis| !basis.is_null())) =>
                 {
                     "fresh"
                 }
@@ -951,6 +952,10 @@ mod tests {
                 truncated: Some(false),
             }
         );
+        // Explore names its basis `basis`.
+        let explored = json!({"result":{"structuredContent":{"catchingUp":false,
+            "basis":{"indexGeneration":"g","indexRevision":1},"data":{}}}});
+        assert_eq!(McpSummary::of(&explored).freshness, "fresh");
         let stale = json!({"result":{"structuredContent":{"catchingUp":false,"data":[
             {"freshness":"possiblyStale"},{"nested":{"freshness":"stale"}}]}}});
         assert_eq!(McpSummary::of(&stale).freshness, "stale");

@@ -189,53 +189,6 @@ async fn explore_reexported_module_path_miss_labels_the_defining_key() {
     success(&answer);
 }
 
-/// The classic lookup-key tools fail a miss with the same labelled candidates, in
-/// `structuredContent` and the text; a miss with none keeps the bare failure.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn classic_lookup_key_miss_carries_labelled_candidates() {
-    let checkout = Checkout::with_files(&files()).await;
-    let mut session = checkout.session(ToolSet::Classic);
-    let mut expected = None;
-    for name in [
-        "trellis_declaration",
-        "trellis_outgoing_calls",
-        "trellis_incoming_calls",
-        "trellis_call_graph",
-    ] {
-        let (failure, text) = miss(
-            &mut session,
-            name,
-            json!({"schemaVersion":1,"lookupKey":"src/store.rs::open_for_tests"}),
-        );
-        let candidates = failure["error"]["candidates"].clone();
-        let first = &candidates[0];
-        assert_eq!(first["kind"], "symbol", "{name}: {failure}");
-        assert_eq!(
-            first["label"], "src/store.rs::Store::open_for_tests",
-            "{name}: {failure}"
-        );
-        assert!(
-            text.starts_with(&format!("{name} failed: not_found: Not found; candidates")),
-            "{text}"
-        );
-        assert!(text.contains(&first.to_string()), "{name}: {text}");
-        assert_eq!(*expected.get_or_insert(candidates.clone()), candidates);
-    }
-    let declaration = session.ask(
-        "trellis_declaration",
-        json!({"schemaVersion":1,"symbolId":expected.unwrap()[0]["target"]}),
-    );
-    assert!(declaration.get("error").is_none(), "{declaration}");
-
-    let (failure, text) = miss(
-        &mut session,
-        "trellis_declaration",
-        json!({"schemaVersion":1,"lookupKey":"src/store.rs::zz"}),
-    );
-    assert!(failure["error"].get("candidates").is_none(), "{failure}");
-    assert_eq!(text, "trellis_declaration failed: not_found: Not found");
-}
-
 /// The type-member lookup is exact, so it runs at any admissible length; only #1639's
 /// similarity ranking stops at its 256-byte cutoff. A key over the cutoff still gets its one
 /// member, and one with no such member gets no fuzzy candidates, even where a shorter
@@ -250,7 +203,6 @@ async fn type_member_lookup_runs_past_the_fuzzy_cutoff() {
     ));
     let checkout = Checkout::with_files(&files).await;
     let mut explore = checkout.session(ToolSet::Default);
-    let mut all = checkout.session(ToolSet::Classic);
 
     let key = format!("{path}::open_long");
     assert!(key.len() > 256, "{}", key.len());
@@ -267,17 +219,6 @@ async fn type_member_lookup_runs_past_the_fuzzy_cutoff() {
         "{failure}"
     );
     assert!(text.contains(&candidates[0].to_string()), "{text}");
-    let (classic, _) = miss(
-        &mut all,
-        "trellis_declaration",
-        json!({"schemaVersion":1,"lookupKey":key}),
-    );
-    assert_eq!(
-        classic["error"]["candidates"],
-        json!(candidates),
-        "{classic}"
-    );
-
     // A typo of the same leaf, under the cutoff, is suggested; over it, nothing is.
     let (short, _) = miss(
         &mut explore,

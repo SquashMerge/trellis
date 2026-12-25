@@ -722,13 +722,8 @@ async fn explore_short_calls_in_macros_and_closures_are_marked() {
         bind("anonymous#0", 0, "price"),
         bind("anonymous#1", 0, "price"),
     ];
-    // One proof for a caller's two calls makes them one graph edge.
-    for call in &mut spec.bindings[4..8] {
-        call.provenance = format!("call-{}", call.caller);
-    }
     let checkout = published(&spec).await;
     let mut session = checkout.session(ToolSet::Default);
-    let mut tools = checkout.session(ToolSet::Classic);
     let marks = |rows: Vec<Value>| -> Vec<(String, &str)> {
         rows.into_iter()
             .map(|row| {
@@ -773,57 +768,18 @@ async fn explore_short_calls_in_macros_and_closures_are_marked() {
         &mut BTreeSet::new(),
     );
     assert!(codes(&answer).contains(&"closureTarget"), "{answer}");
-    for compact in [true, false] {
-        let listed = tools.ask(
-            "trellis_incoming_calls",
-            json!({"schemaVersion":1,"lookupKey":"src/lib.rs::price","compact":compact,"limit":50}),
-        );
-        let listed = marks(listed["data"]["callers"].as_array().unwrap().clone());
-        assert_eq!(listed.len(), 10, "compact:{compact}");
-        for ((name, mark), expected) in listed.iter().zip(expected) {
-            assert_eq!(*mark, expected.1, "compact:{compact}");
-            // A full row names its caller by `callerDisplayKey`.
-            assert_eq!(name, if compact { expected.0 } else { "" });
-        }
-        assert_eq!(listed[9].1, "inClosure", "compact:{compact}");
+    for detail in ["compact", "full"] {
         for (caller, expected) in [
             ("both", vec!["", "inMacro"]),
             ("total", vec!["", "", "", "inClosure"]),
         ] {
-            let listed = tools.ask(
-                "trellis_outgoing_calls",
-                json!({"schemaVersion":1,"lookupKey":format!("src/lib.rs::Cart::{caller}"),
-                    "compact":compact}),
-            );
-            let mut marked: Vec<_> = marks(listed["data"]["calls"].as_array().unwrap().clone())
-                .into_iter()
-                .map(|(_, mark)| mark)
-                .collect();
+            let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol",
+                "target":format!("src/lib.rs::Cart::{caller}"),"aspects":["callees"],
+                "detail":detail}));
+            let listed = marks(rows(section(&answer, "callees"), "outgoing_call"));
+            let mut marked: Vec<_> = listed.into_iter().map(|(_, mark)| mark).collect();
             marked.sort_unstable();
-            assert_eq!(marked, expected, "{caller} compact:{compact}");
-        }
-        // A graph edge is marked only when every one of its sites is in a macro.
-        for (caller, marked) in [
-            ("direct", vec![false]),
-            ("in_macro", vec![true]),
-            ("both", vec![false, true]),
-            ("mixed", vec![false]),
-            ("macros", vec![true]),
-        ] {
-            let graph = tools.ask(
-                "trellis_call_graph",
-                json!({"schemaVersion":1,"lookupKey":format!("src/lib.rs::Cart::{caller}"),
-                    "depth":1,"compact":compact}),
-            );
-            let edges = graph["data"]["result"]["edges"].as_array().unwrap();
-            let marks: Vec<_> = edges
-                .iter()
-                .map(|edge| edge.get("inMacro").is_some())
-                .collect();
-            assert_eq!(marks, marked, "{caller}: {graph}");
-            if ["mixed", "macros"].contains(&caller) {
-                assert_eq!(edges[0]["callSiteCount"], 2, "{graph}");
-            }
+            assert_eq!(marked, expected, "{caller} {detail}");
         }
     }
 }

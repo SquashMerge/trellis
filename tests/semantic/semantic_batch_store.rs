@@ -8423,25 +8423,14 @@ struct McpSession {
     release: std::sync::mpsc::SyncSender<()>,
     next_id: i64,
     pairs: Vec<Value>,
-    tool_set: trellis::mcp::catalog::ToolSet,
 }
 
 impl McpSession {
     fn start(world: &World, session: u64) -> Self {
-        Self::start_with_readiness(
-            world,
-            session,
-            false,
-            trellis::mcp::catalog::ToolSet::Classic,
-        )
+        Self::start_with_readiness(world, session, false)
     }
 
-    fn start_with_readiness(
-        world: &World,
-        session: u64,
-        settled: bool,
-        tool_set: trellis::mcp::catalog::ToolSet,
-    ) -> Self {
+    fn start_with_readiness(world: &World, session: u64, settled: bool) -> Self {
         use std::io::Write;
         use trellis::daemon::registry::CheckoutRegistry;
         let identity = WorkspaceIdentity::discover(Some(&world.root), &world.root)
@@ -8471,7 +8460,6 @@ impl McpSession {
             .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
             .unwrap();
         let workspace = trellis::mcp::OpenedWorkspace::new(identity)
-            .with_tool_set(tool_set)
             .with_call_workers_for_tests(Default::default());
         let handle = tokio::runtime::Handle::current();
         let thread = std::thread::spawn(move || {
@@ -8486,12 +8474,15 @@ impl McpSession {
             release,
             next_id: 1,
             pairs: vec![],
-            tool_set,
         };
         writeln!(
             mcp.client,
             "{}",
-            Self::request(1, "trellis_workspace_describe", json!({"schemaVersion":1}))
+            Self::request(
+                1,
+                "trellis_explore",
+                explored(".", "declaration", json!({"kind":"workspace"}))
+            )
         )
         .unwrap();
         entered
@@ -8499,13 +8490,27 @@ impl McpSession {
             .unwrap();
         let reply = mcp.reply();
         assert_eq!(reply["result"]["isError"], false, "{reply}");
-        mcp.pairs.push(json!({"name":"trellis_workspace_describe",
+        mcp.pairs.push(json!({"name":"trellis_explore",
             "structuredContent":reply["result"]["structuredContent"]}));
         if settled {
             mcp.release.send(()).unwrap();
             runtime.await_architecture_for_tests();
+        } else {
+            mcp.built();
         }
         mcp
+    }
+
+    /// Have the owner build the published head's core while startup is held, a head whose
+    /// semantic catch-up is queued too: an Explore read waits for a build and starts none.
+    fn built(&self) {
+        let (response, _) = self.runtime.evidence_response().unwrap();
+        let pin = response.status().unwrap().revision;
+        response.finish(()).unwrap();
+        let scheduler = self.runtime.browser_scheduler().unwrap();
+        scheduler.architecture_decline_catchup_for_tests(pin);
+        scheduler.architecture_hint();
+        scheduler.await_architecture_idle_for_tests();
     }
 
     fn request(id: i64, name: &str, arguments: Value) -> Value {
@@ -8563,7 +8568,7 @@ impl McpSession {
         // #1590: by default `tools/list` advertises each tool's small output envelope.
         let expected = json!(trellis::mcp::catalog::advertised(
             trellis::mcp::catalog::OutputSchemas::Envelope,
-            self.tool_set
+            trellis::mcp::catalog::ToolSet::Default
         ));
         assert_eq!(
             catalog, expected,
@@ -8579,6 +8584,39 @@ impl McpSession {
         envelope
     }
 
+    /// One aspect of `target` in full, read as one flat answer: see `flat`.
+    fn read(&mut self, target: impl Into<Value>, aspect: &str, extra: Value) -> Value {
+        flat(&self.success("trellis_explore", explored(target, aspect, extra)))
+    }
+
+    fn describe(&mut self) -> Value {
+        self.read(".", "declaration", json!({"kind":"workspace"}))
+    }
+
+    /// The whole checkout's references, `extra` added to the call.
+    fn references(&mut self, extra: Value) -> Value {
+        self.read(".", "references", extra)
+    }
+
+    /// The whole checkout's rule check, `extra` added to the call.
+    fn checked(&mut self, extra: Value) -> Value {
+        let mut arguments = json!({"kind":"workspace"});
+        merge(&mut arguments, &extra);
+        self.read(".", "rules", arguments)
+    }
+
+    /// The instance of `rule` in `checked`, explained by its row's target and destination.
+    fn explained(&mut self, checked: &Value, rule: &str, extra: Value) -> Value {
+        let row = rule_instance(checked, rule);
+        let mut instance = json!({"target":row["target"]});
+        if !row["destination"].is_null() {
+            instance["destination"] = row["destination"].clone();
+        }
+        let mut arguments = json!({"kind":"rule","instance":instance});
+        merge(&mut arguments, &extra);
+        self.read(rule, "rules", arguments)
+    }
+
     /// Validates every envelope against the full catalog schemas and the advertised envelopes
     /// (#1590), then stops.
     fn finish(mut self) {
@@ -8589,8 +8627,8 @@ const {readFileSync} = require('node:fs');
 const requireFromTests = createRequire(process.cwd() + '/tests/mcp/package.json');
 const Ajv2020 = requireFromTests('ajv/dist/2020.js').default;
 const ajv = new Ajv2020({strict: false, allErrors: true});
-const catalog = JSON.parse(readFileSync('tests/fixtures/mcp/catalog.json', 'utf8'));
-const envelopes = JSON.parse(readFileSync('tests/fixtures/mcp/catalog-envelope.json', 'utf8'));
+const catalog = JSON.parse(readFileSync('tests/fixtures/mcp/default-catalog-full.json', 'utf8'));
+const envelopes = JSON.parse(readFileSync('tests/fixtures/mcp/default-catalog.json', 'utf8'));
 for (const {name, structuredContent} of JSON.parse(readFileSync(0, 'utf8'))) {
     const validate = ajv.compile(catalog.find(tool => tool.name === name).outputSchema);
     if (!validate(structuredContent)) throw Error(`${name}: ${JSON.stringify(validate.errors)} structuredContent=${JSON.stringify(structuredContent)}`);
@@ -8630,6 +8668,97 @@ for (const {name, structuredContent} of JSON.parse(readFileSync(0, 'utf8'))) {
         drop(self.client);
         session.join().unwrap().unwrap();
     }
+}
+
+fn merge(arguments: &mut Value, extra: &Value) {
+    let extra = extra.as_object().unwrap().clone();
+    arguments.as_object_mut().unwrap().extend(extra);
+}
+
+/// Explore's arguments for one full aspect of `target`, `extra` added.
+fn explored(target: impl Into<Value>, aspect: &str, extra: Value) -> Value {
+    let mut arguments = json!({"schemaVersion":1,"target":target.into(),"aspects":[aspect],
+        "detail":"full","limit":50});
+    merge(&mut arguments, &extra);
+    arguments
+}
+
+/// One full Explore section as one object: `basis` and the answer's labels, the section's
+/// `page`, and in `data` its metadata beside its rows, one list for each kind of row. A
+/// references section gives its outbound view.
+fn flat(answer: &Value) -> Value {
+    let sections = answer["data"]["sections"].as_array().unwrap();
+    assert_eq!(sections.len(), 1, "{answer}");
+    let section = &sections[0];
+    let meta = &section["meta"];
+    let mut data = json!({});
+    for part in [
+        &meta["native"],
+        &meta["native"]["outgoing"],
+        &meta["native"]["incoming"],
+        &meta["references"]["out"],
+        &meta["rules"]["check"],
+    ] {
+        if part.is_object() {
+            merge(&mut data, part);
+        }
+    }
+    if meta["rules"]["check"].is_object() {
+        data["semanticBases"] = meta["rules"]["semanticBases"].clone();
+    }
+    let lists = match section["aspect"].as_str().unwrap() {
+        "callees" => vec![
+            ("outgoing_call", "calls"),
+            ("producerCalls", "producerCalls"),
+        ],
+        "callers" => vec![
+            ("incoming_call", "callers"),
+            ("producerCalls", "producerCalls"),
+        ],
+        "declaration" => vec![("language", "languages")],
+        "references" => vec![
+            ("reference_module", "modules"),
+            ("reference_external_package", "externalPackages"),
+            ("reference_production", "production"),
+            ("reference_test", "tests"),
+            ("reference_unresolved", "unresolved"),
+        ],
+        "rules" => vec![
+            ("rule_instance", "instances"),
+            ("rule_test_only", "testOnly"),
+            ("rule_unassigned", "unassigned"),
+            ("rule_external_package", "externalPackages"),
+        ],
+        other => panic!("{other}: {answer}"),
+    };
+    for (tag, list) in lists {
+        data[list] = section["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["type"] == tag && row["row"]["view"] != "in")
+            .map(|row| {
+                if tag.starts_with("reference_") {
+                    row["row"]["value"].clone()
+                } else {
+                    row["row"].clone()
+                }
+            })
+            .collect();
+    }
+    let mut flat = answer.clone();
+    flat["data"] = data;
+    flat["page"] = section["page"].clone();
+    flat
+}
+
+fn rule_instance<'a>(checked: &'a Value, rule: &str) -> &'a Value {
+    checked["data"]["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|instance| instance["rule"] == rule)
+        .unwrap_or_else(|| panic!("the instance of {rule}: {checked}"))
 }
 
 /// A world over a real scip-typescript fixture's sources, with an empty `.git` whose
@@ -8888,12 +9017,8 @@ async fn real_typescript_bindings_show_in_query_mcp_status_and_methods() {
 
     // MCP outgoing and incoming calls.
     let mut mcp = McpSession::start(&world, 467);
-    for explicit in [None, Some(&producer)] {
-        let mut arguments = json!({"schemaVersion":1,"symbolId":ids["caller"]});
-        if let Some(producer) = explicit {
-            arguments["semanticProducerId"] = json!(producer);
-        }
-        let outgoing = mcp.call("trellis_outgoing_calls", arguments);
+    {
+        let outgoing = mcp.read(ids["caller"].as_str(), "callees", json!({}));
         let calls = outgoing["data"]["calls"].as_array().unwrap();
         let helper = calls.iter().find(|c| c["calleeText"] == "helper").unwrap();
         assert_eq!(helper["disposition"], "resolved");
@@ -8923,33 +9048,6 @@ async fn real_typescript_bindings_show_in_query_mcp_status_and_methods() {
                 if semantic { json!(0) } else { Value::Null }
             );
         }
-        // Compact keeps the answer and drops the proof detail.
-        let mut compact_arguments =
-            json!({"schemaVersion":1,"symbolId":ids["caller"],"compact":true});
-        if let Some(producer) = explicit {
-            compact_arguments["semanticProducerId"] = json!(producer);
-        }
-        let compact = mcp.call("trellis_outgoing_calls", compact_arguments);
-        for field in ["coverage", "provenance", "semanticBases"] {
-            assert!(compact["data"].get(field).is_none(), "{compact}");
-        }
-        let compact_helper = compact["data"]["calls"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["calleeText"] == "helper")
-            .unwrap();
-        // #1700: a compact call names its located target; shared values are defaults.
-        assert_eq!(compact_helper["target"]["syntaxId"], ids["helper"]);
-        assert_eq!(
-            compact_helper
-                .get("evidenceTier")
-                .unwrap_or(&compact["data"]["defaults"]["evidenceTier"]),
-            "semantic"
-        );
-        assert!(compact_helper.get("binding").is_none());
-        assert_eq!(compact["warnings"], outgoing["warnings"]);
-        assert_eq!(compact["partial"], outgoing["partial"]);
         // A resolved member call has unknown dispatch, so it keeps a dispatch boundary.
         let run = calls.iter().find(|c| c["calleeText"] == "run").unwrap();
         assert_eq!(run["disposition"], "resolved", "{run}");
@@ -8987,10 +9085,7 @@ async fn real_typescript_bindings_show_in_query_mcp_status_and_methods() {
             "{outgoing}"
         );
     }
-    let incoming = mcp.call(
-        "trellis_incoming_calls",
-        json!({"schemaVersion":1,"symbolId":ids["helper"]}),
-    );
+    let incoming = mcp.read(ids["helper"].as_str(), "callers", json!({}));
     let callers = incoming["data"]["callers"].as_array().unwrap();
     assert_eq!(callers.len(), 1, "{incoming}");
     assert_eq!(callers[0]["ownerSyntaxId"], ids["caller"]);
@@ -9000,11 +9095,7 @@ async fn real_typescript_bindings_show_in_query_mcp_status_and_methods() {
     assert_eq!(callers[0]["semanticBasisRef"], 0);
     // #528: describe and scopeCoverage report the imported JavaScript evidence beside the
     // native coverage, which keeps its syntax tier; other languages have no producer.
-    let describe = mcp.call("trellis_workspace_describe", json!({"schemaVersion":1}));
-    assert_eq!(
-        describe["data"]["toolVersion"],
-        trellis::mcp::catalog::TOOL_VERSION
-    );
+    let describe = mcp.describe();
     for (scope, rows) in [
         ("describe", &describe["data"]["languages"]),
         ("incoming", &incoming["data"]["scopeCoverage"]),
@@ -9031,38 +9122,17 @@ async fn real_typescript_bindings_show_in_query_mcp_status_and_methods() {
         assert_eq!(rust["semantic"]["freshness"], "unavailable");
         assert!(rust["semantic"]["note"].is_string());
     }
-    // Find returns native declarations; with fresh JavaScript evidence selected it no
-    // longer warns syntaxOnly for them.
+    // Search returns native declarations; with fresh JavaScript evidence selected it does not
+    // warn syntaxOnly for them.
     let found = mcp.call(
-        "trellis_find_symbols",
-        json!({"schemaVersion":1,"query":"helper"}),
+        "trellis_search",
+        json!({"schemaVersion":1,"query":"helper","match":"name"}),
     );
     assert!(
-        !found["data"]["symbols"].as_array().unwrap().is_empty(),
+        !found["data"]["hits"].as_array().unwrap().is_empty(),
         "{found}"
     );
-    assert!(
-        !found["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w["code"] == "syntaxOnly"),
-        "{found}"
-    );
-    assert_eq!(found["data"]["symbols"][0]["evidenceTier"], "syntax");
-    // An explicit producer this revision does not publish, or a malformed one, is typed.
-    for name in ["trellis_outgoing_calls", "trellis_incoming_calls"] {
-        let failure = mcp.call(
-            name,
-            json!({"schemaVersion":1,"symbolId":ids["caller"],"semanticProducerId":"not-published"}),
-        );
-        assert_eq!(failure["error"]["code"], "not_found", "{failure}");
-        let invalid = mcp.call(
-            name,
-            json!({"schemaVersion":1,"symbolId":ids["caller"],"semanticProducerId":""}),
-        );
-        assert_eq!(invalid["error"]["code"], "invalid_request", "{invalid}");
-    }
+    assert_eq!(warning(&found, "syntaxOnly"), None, "{found}");
     mcp.finish();
     assert!(!world.store.recovery_pending_for_tests());
 }
@@ -9122,10 +9192,7 @@ async fn real_typescript_ambiguous_bindings_show_in_query_mcp_and_status() {
     drop(response);
 
     let mut mcp = McpSession::start(&world, 468);
-    let outgoing = mcp.call(
-        "trellis_outgoing_calls",
-        json!({"schemaVersion":1,"symbolId":ids["caller"]}),
-    );
+    let outgoing = mcp.read(ids["caller"].as_str(), "callees", json!({}));
     let ambiguous: Vec<_> = outgoing["data"]["calls"]
         .as_array()
         .unwrap()
@@ -9159,10 +9226,7 @@ async fn real_typescript_awaited_calls_count_in_incoming_calls() {
     publish_real_fixture_as(&world, "issue958-typescript-await", &files, "typescript");
     let ids = declaration_ids(&world);
     let mut mcp = McpSession::start(&world, 958);
-    let incoming = mcp.call(
-        "trellis_incoming_calls",
-        json!({"schemaVersion":1,"symbolId":ids["apiFetch"]}),
-    );
+    let incoming = mcp.read(ids["apiFetch"].as_str(), "callers", json!({}));
     let callers = incoming["data"]["callers"].as_array().unwrap();
     let mut owners: Vec<_> = callers
         .iter()
@@ -9219,11 +9283,11 @@ async fn none_or_multiple_producers_show_syntax_with_a_note() {
         assert_eq!(status.stats.internal + status.stats.ambiguous, 0);
         drop(response);
         let mut mcp = McpSession::start(world, session);
-        for (name, symbol, items) in [
-            ("trellis_outgoing_calls", &ids["caller"], "calls"),
-            ("trellis_incoming_calls", &ids["helper"], "callers"),
+        for (aspect, symbol, items) in [
+            ("callees", &ids["caller"], "calls"),
+            ("callers", &ids["helper"], "callers"),
         ] {
-            let envelope = mcp.call(name, json!({"schemaVersion":1,"symbolId":symbol}));
+            let envelope = mcp.read(symbol.as_str(), aspect, json!({}));
             let items = envelope["data"][items].as_array().unwrap();
             assert!(!items.is_empty(), "{envelope}");
             for item in items {
@@ -11471,64 +11535,30 @@ fn partial_calls_world_beside(excluded: &[(&str, &str)]) -> World {
     world
 }
 
-async fn partial_import_calls_mcp(name: &str, session: u64) {
+async fn partial_import_calls_mcp(aspect: &str, items: &str, session: u64) {
     let world = partial_calls_mcp_world();
-    let concrete = declaration_in(&world, "run", "src/lib.rs");
-    let target = declaration_in(&world, "helper", "src/lib.rs");
-    let root = if name == "trellis_incoming_calls" {
-        &target
-    } else {
-        &concrete
-    };
+    let name = if aspect == "callers" { "helper" } else { "run" };
+    let root = declaration_in(&world, name, "src/lib.rs");
     let mut mcp = McpSession::start(&world, session);
-    let mut replies = Vec::new();
-    for explicit in [false, true] {
-        for compact in [false, true] {
-            let mut args = json!({"schemaVersion":1,"symbolId":root,"compact":compact});
-            if name == "trellis_call_graph" {
-                args["depth"] = json!(2);
-            }
-            if explicit {
-                args["semanticProducerId"] = json!("rust-analyzer");
-            }
-            replies.push(mcp.call(name, args));
-        }
-    }
-    // Validate every actual response, including failures, against the advertised schema.
+    let full = mcp.read(root.as_str(), aspect, json!({}));
+    let compact = mcp.success(
+        "trellis_explore",
+        json!({"schemaVersion":1,"target":root,"aspects":[aspect]}),
+    );
+    // Both actual responses validate against the advertised schema.
     mcp.finish();
-    for reply in replies {
-        assert!(reply.get("error").is_none(), "{name}: {reply}");
-        if name == "trellis_call_graph" {
-            let result = &reply["data"]["result"];
-            assert!(result["nodes"].as_array().unwrap().len() > 1, "{reply}");
-            assert!(
-                result["coverage"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .all(|row| row.get("reasons").is_none())
-            );
-        } else {
-            let items = if name == "trellis_outgoing_calls" {
-                "calls"
-            } else {
-                "callers"
-            };
-            assert!(
-                !reply["data"][items].as_array().unwrap().is_empty(),
-                "{reply}"
-            );
-            if !reply["data"]["coverage"].is_null() {
-                assert!(
-                    reply["data"]["coverage"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .all(|row| row.get("reasons").is_none())
-                );
-            }
-        }
-    }
+    assert!(
+        !full["data"][items].as_array().unwrap().is_empty(),
+        "{full}"
+    );
+    let rows = &compact["data"]["sections"][0]["rows"];
+    assert!(!rows.as_array().unwrap().is_empty(), "{compact}");
+    let coverage = full["data"]["coverage"].as_array().unwrap();
+    assert!(!coverage.is_empty(), "{full}");
+    assert!(
+        coverage.iter().all(|row| row.get("reasons").is_none()),
+        "{full}"
+    );
 }
 
 #[test]
@@ -11744,17 +11774,24 @@ async fn catch_up_answers_count_document_statuses_past_the_response_cap() {
             .expect("the JavaScript row")
     };
     let mut mcp = McpSession::start(&world, 930);
-    let described = mcp.success("trellis_workspace_describe", json!({"schemaVersion":1}));
-    assert_eq!(described["evidenceBasis"], basis);
+    let described = mcp.describe();
+    assert_eq!(described["basis"], basis);
     let row = javascript(&described["data"]["languages"]);
     assert_eq!(row["semantic"]["documentStatus"], expected, "{row}");
     assert!(row["semantic"].get("documents").is_none(), "{row}");
-    for name in ["trellis_find_symbols", "trellis_search_symbols"] {
+    // A caller section's scope coverage counts them the same way.
+    let symbol = declaration_in(&world, "u00001", "javascript/u00001.js");
+    let callers = mcp.read(symbol.as_str(), "callers", json!({}));
+    assert_eq!(callers["basis"], basis);
+    let row = javascript(&callers["data"]["scopeCoverage"]);
+    assert_eq!(row["semantic"]["documentStatus"], expected, "{row}");
+    for by in ["name", "meaning"] {
         for query in ["u00001", "absent_from_every_document"] {
-            let reply = mcp.success(name, json!({"schemaVersion":1,"query":query}));
-            assert_eq!(reply["evidenceBasis"], basis, "{name}");
-            let row = javascript(&reply["data"]["scopeCoverage"]);
-            assert_eq!(row["semantic"]["documentStatus"], expected, "{name}: {row}");
+            let reply = mcp.success(
+                "trellis_search",
+                json!({"schemaVersion":1,"query":query,"match":by}),
+            );
+            assert_eq!(reply["evidenceBasis"], basis, "{by} {query}");
         }
     }
     // Every answer validates against the advertised closed schemas.
@@ -11847,26 +11884,13 @@ forbid = [{ calls = "helper" }]
     let basis = json!({"indexGeneration":pin.index_generation.to_string(),
         "indexRevision":pin.index_revision});
     let mut mcp = McpSession::start(&world, 932);
-    let arguments = json!({"schemaVersion":1,"expectedBasis":basis});
-    let references = mcp.success("trellis_references", arguments.clone());
-    let scoped = mcp.success(
-        "trellis_references",
-        json!({"schemaVersion":1,"expectedBasis":basis,"paths":["javascript/u00000.js"]}),
-    );
-    let checked = mcp.success("trellis_rules_check", arguments.clone());
-    let instance = checked["data"]["instances"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|instance| instance["rule"] == "entry-must-not-call-helper")
-        .cloned()
-        .unwrap_or_else(|| panic!("the rule instance: {checked}"));
-    let mut explain = arguments;
-    explain["rule"] = instance["rule"].clone();
-    explain["target"] = instance["target"].clone();
-    let explained = mcp.success("trellis_rules_explain", explain);
+    let pinned = json!({"expectedBasis":basis});
+    let references = mcp.references(pinned.clone());
+    let scoped = mcp.read("javascript/u00000.js", "references", pinned.clone());
+    let checked = mcp.checked(pinned.clone());
+    let explained = mcp.explained(&checked, "entry-must-not-call-helper", pinned);
     for reply in [&references, &scoped, &checked, &explained] {
-        assert_eq!(reply["evidenceBasis"], basis, "{reply}");
+        assert_eq!(reply["basis"], basis, "{reply}");
         assert_eq!(reply["data"]["semanticDocumentStatus"], expected, "{reply}");
         assert!(reply["data"].get("semanticDocuments").is_none(), "{reply}");
         assert_eq!(reply["data"]["partial"], true, "{reply}");
@@ -12005,22 +12029,11 @@ fn catch_up_architecture_answers(
     }
     assert!(counts[0] > 0 && counts[1] + counts[2] == 1, "{counts:?}");
     let expected = json!({"olderBasis":counts[0],"catchingUp":counts[1],"needsReimport":counts[2]});
-    let arguments = json!({"schemaVersion":1,"limit":50});
-    let references = mcp.success("trellis_references", arguments.clone());
-    let checked = mcp.success("trellis_rules_check", arguments.clone());
-    let instance = checked["data"]["instances"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|instance| instance["rule"] == "entry-must-not-call-helper")
-        .cloned()
-        .unwrap();
-    let mut explain = arguments;
-    explain["rule"] = instance["rule"].clone();
-    explain["target"] = instance["target"].clone();
-    let explained = mcp.success("trellis_rules_explain", explain);
+    let references = mcp.references(json!({}));
+    let checked = mcp.checked(json!({}));
+    let explained = mcp.explained(&checked, "entry-must-not-call-helper", json!({}));
     for reply in [&references, &checked, &explained] {
-        assert_eq!(reply["evidenceBasis"], json!(pin), "{reply}");
+        assert_eq!(reply["basis"], json!(pin), "{reply}");
         assert_eq!(reply["catchingUp"], true, "{reply}");
         assert_eq!(reply["data"]["partial"], true, "{reply}");
         assert_eq!(reply["data"]["semanticDocumentStatus"], expected, "{reply}");
@@ -12042,8 +12055,8 @@ async fn catch_up_answers_architecture_within_the_basis_site_budget() {
         counts["mappedSites"].as_u64().unwrap() + counts["unresolvedSites"].as_u64().unwrap()
     };
     let mut mcp = McpSession::start(&world, 934);
-    let at_p = mcp.success("trellis_references", json!({"schemaVersion":1,"limit":50}));
-    assert_eq!(at_p["evidenceBasis"], json!(p));
+    let at_p = mcp.references(json!({}));
+    assert_eq!(at_p["basis"], json!(p));
     // Every site at P is a structural import of `g`; the semantic uses add none.
     let budget = sites(&at_p);
     assert_eq!(budget, CATCH_UP_DOCUMENTS as u64, "{at_p}");
@@ -12054,6 +12067,7 @@ async fn catch_up_answers_architecture_within_the_basis_site_budget() {
         .unwrap()
         .capture_architecture_work_limit_for_tests();
     let pin = publish_catch_up_edit(&world, p, &producer);
+    mcp.built();
     let references = catch_up_architecture_answers(&world, &producer, &mut mcp, pin);
     assert_eq!(sites(&references), budget, "{references}");
     mcp.finish();
@@ -12070,6 +12084,7 @@ async fn catch_up_admits_each_projected_semantic_row_once() {
     trellis::store::set_architecture_semantic_rows_for_tests(CATCH_UP_DOCUMENTS);
     let mut mcp = McpSession::start(&world, 9341);
     let pin = publish_catch_up_edit(&world, p, &producer);
+    mcp.built();
     catch_up_architecture_answers(&world, &producer, &mut mcp, pin);
     mcp.finish();
 }
@@ -12128,24 +12143,15 @@ forbid = [{ calls = "helper" }]
     assert!(!world.store.semantic_catch_up_pending_for_tests().unwrap());
     let mut mcp = McpSession::start(&world, 936);
     let answers = |mcp: &mut McpSession, pin: IndexPin| {
-        let arguments = json!({"schemaVersion":1,"expectedBasis":pin,"limit":50});
-        let references = mcp.success("trellis_references", arguments.clone());
-        let checked = mcp.success("trellis_rules_check", arguments.clone());
-        let instance = checked["data"]["instances"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|instance| instance["rule"] == "entry-must-not-call-helper")
-            .cloned()
-            .unwrap();
+        let pinned = json!({"expectedBasis":pin});
+        let references = mcp.references(pinned.clone());
+        let checked = mcp.checked(pinned.clone());
+        let instance = rule_instance(&checked, "entry-must-not-call-helper");
         // The helper call is bound, so the forbidden call is found, not unknown.
         assert_eq!(instance["status"], "deviates", "{checked}");
-        let mut explain = arguments;
-        explain["rule"] = instance["rule"].clone();
-        explain["target"] = instance["target"].clone();
-        let explained = mcp.success("trellis_rules_explain", explain);
+        let explained = mcp.explained(&checked, "entry-must-not-call-helper", pinned);
         for reply in [&references, &checked, &explained] {
-            assert_eq!(reply["evidenceBasis"], json!(pin), "{reply}");
+            assert_eq!(reply["basis"], json!(pin), "{reply}");
         }
         // Semantic catch-up is over: no document reads an older basis or is pending.
         assert_eq!(
@@ -12184,6 +12190,7 @@ forbid = [{ calls = "helper" }]
     // A producer re-run imports fresh evidence, which replaces the possibly stale rows.
     let (fresh, _) = publish_real_fixture(&world, "issue444-javascript-calls", &files);
     assert_ne!(fresh, caught);
+    mcp.built();
     assert_eq!(answers(&mut mcp, fresh), [json!("fresh")]);
     mcp.finish();
 }
@@ -12228,7 +12235,7 @@ fn catch_up_after_edit(path: &str, text: &str) -> (Value, Value, bool) {
         .unwrap()
         .due[&producer];
     let mut mcp = McpSession::start(&world, 1327);
-    let describe = mcp.success("trellis_workspace_describe", json!({"schemaVersion":1}));
+    let describe = mcp.describe();
     let javascript = describe["data"]["languages"]
         .as_array()
         .unwrap()
@@ -12236,9 +12243,10 @@ fn catch_up_after_edit(path: &str, text: &str) -> (Value, Value, bool) {
         .find(|row| row["language"] == "javascript")
         .unwrap()
         .clone();
-    let outgoing = mcp.success(
-        "trellis_outgoing_calls",
-        json!({"schemaVersion":1,"expectedBasis":caught,"symbolId":ids["caller"]}),
+    let outgoing = mcp.read(
+        ids["caller"].as_str(),
+        "callees",
+        json!({"expectedBasis":caught}),
     );
     let plain = outgoing["data"]["calls"]
         .as_array()
@@ -12456,6 +12464,7 @@ forbid = [{ calls = "helper" }]
                 .unwrap();
             assert_eq!(pending.semantic_status, SemanticStatus::CatchingUp);
         }
+        mcp.built();
         let basis = json!(pin);
         // #660: the evidence tools list the answer's pending languages from committed data.
         // The retained P batch finishes, so JavaScript is only catching up at the later head.
@@ -12464,38 +12473,22 @@ forbid = [{ calls = "helper" }]
         } else {
             json!([])
         };
-        for tool in [
-            "trellis_declaration",
-            "trellis_outgoing_calls",
-            "trellis_incoming_calls",
-            "trellis_call_graph",
-        ] {
-            let answer = mcp.success(
-                tool,
-                json!({"schemaVersion":1,"expectedBasis":basis,"symbolId":syntax_id}),
-            );
+        for aspect in ["declaration", "callees", "callers"] {
+            let answer = mcp.read(syntax_id.as_str(), aspect, json!({"expectedBasis":basis}));
             assert_eq!(
                 answer["semanticStatus"], expected_status,
-                "{tool}: {answer}"
+                "{aspect}: {answer}"
             );
         }
-        let arguments = json!({"schemaVersion":1,"expectedBasis":basis,"limit":50});
-        let references = mcp.success("trellis_references", arguments.clone());
-        let checked = mcp.success("trellis_rules_check", arguments.clone());
-        let instance = checked["data"]["instances"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|instance| instance["rule"] == "entry-must-not-call-helper")
-            .unwrap();
+        let pinned = json!({"expectedBasis":basis});
+        let references = mcp.references(pinned.clone());
+        let checked = mcp.checked(pinned.clone());
+        let instance = rule_instance(&checked, "entry-must-not-call-helper");
         assert_eq!(instance["status"], "deviates", "{checked}");
-        let mut explain_arguments = arguments;
-        explain_arguments["rule"] = instance["rule"].clone();
-        explain_arguments["target"] = instance["target"].clone();
-        let explained = mcp.success("trellis_rules_explain", explain_arguments);
+        let explained = mcp.explained(&checked, "entry-must-not-call-helper", pinned);
         let (native, _) = world.store.retained_native_snapshot_at(pin).unwrap();
         for reply in [&references, &checked, &explained] {
-            assert_eq!(reply["evidenceBasis"], basis, "{reply}");
+            assert_eq!(reply["basis"], basis, "{reply}");
             assert_eq!(reply["data"]["indexGeneration"], basis["indexGeneration"]);
             assert_eq!(reply["data"]["indexRevision"], basis["indexRevision"]);
             // #932: the projected documents are counted by read status, not listed: the
@@ -12651,539 +12644,106 @@ forbid = [{{ calls = "helper" }}]
         )
         .unwrap();
         let ids = declaration_ids(&world);
-        let mut mcp = McpSession::start_with_readiness(
-            &world,
-            599,
-            true,
-            trellis::mcp::catalog::ToolSet::Classic,
-        );
+        let mut mcp = McpSession::start_with_readiness(&world, 599, true);
         let catalog = mcp.catalog();
         // Startup may republish/rejoin. Use its settled head, and prove the real import
         // survived rather than silently exercising a syntax-only replacement.
-        let published = world
-            .store
-            .semantic_at(world.store.index_baseline().unwrap())
-            .unwrap();
+        let pin = world.store.index_baseline().unwrap();
+        let published = world.store.semantic_at(pin).unwrap();
         assert!(published.producers.iter().any(|p| p.id == producer));
         assert!(published.call_bindings.iter().any(|b| b.call_id.is_some()));
-        let pin = world.store.index_baseline().unwrap();
         let basis = json!({"indexGeneration":pin.index_generation.to_string(),
             "indexRevision":pin.index_revision});
         let pinned = |extra: Value| {
             let mut args = json!({"schemaVersion":1,"expectedBasis":basis});
-            args.as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
+            merge(&mut args, &extra);
             args
         };
         for advertised in catalog.as_array().unwrap() {
             let name = advertised["name"].as_str().unwrap();
             match name {
-                "trellis_workspace_describe" => {
-                    let reply = mcp.success(name, json!({"schemaVersion":1}));
-                    assert_eq!(reply["evidenceBasis"], basis);
-                    let status = reply["data"]["languages"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .find(|status| status["language"] == language)
-                        .unwrap();
-                    assert_eq!(status["semantic"]["available"], true);
-                    assert_eq!(status["semantic"]["producerId"], producer);
-                    assert!(status["semantic"]["coverage"]["selected"].as_u64().unwrap() > 0);
-                    if language == "rust" {
-                        assert!(status["semantic"]["coverage"]["partial"].as_u64().unwrap() > 0);
-                        assert!(status["semantic"]["partialReasons"].is_object());
-                    }
-                }
-                "trellis_find_symbols" | "trellis_search_symbols" => {
-                    let field = if name == "trellis_find_symbols" {
-                        "symbols"
-                    } else {
-                        "hits"
-                    };
-                    let full = mcp.success(name, pinned(json!({"query":"helper"})));
-                    let small = mcp.success(name, pinned(json!({"query":"helper","limit":1})));
-                    let items = full["data"][field].as_array().unwrap();
-                    assert!(!items.is_empty(), "{name}: {full}");
-                    assert!(items.iter().any(|item| item["symbolId"] == ids["helper"]));
-                    assert_eq!(small["data"][field].as_array().unwrap(), &items[..1]);
-                }
-                "trellis_declaration" => {
-                    let reply = mcp.success(name, pinned(json!({"symbolId":ids[caller]})));
-                    assert_eq!(reply["data"]["declaration"]["syntaxId"], ids[caller]);
-                    assert_eq!(reply["data"]["declaration"]["name"], caller);
-                }
-                "trellis_outgoing_calls" | "trellis_incoming_calls" => {
-                    let incoming = name == "trellis_incoming_calls";
-                    let field = if incoming { "callers" } else { "calls" };
-                    let id = &ids[if incoming { "helper" } else { caller }];
-                    // Compact rows are slim (#1700): each mode is compared with itself.
-                    let mut expected = [None, None];
-                    for explicit in [false, true] {
-                        for compact in [false, true] {
-                            for limit in [None, Some(1)] {
-                                let mut args = pinned(json!({"symbolId":id,"compact":compact}));
-                                if explicit {
-                                    args["semanticProducerId"] = json!(producer);
-                                }
-                                if let Some(limit) = limit {
-                                    args["limit"] = json!(limit);
-                                }
-                                let reply = mcp.success(name, args);
-                                let items = reply["data"][field].as_array().unwrap();
-                                assert!(!items.is_empty(), "{name}: {reply}");
-                                for proof in ["coverage", "provenance", "semanticBases"] {
-                                    assert_eq!(
-                                        reply["data"].get(proof).is_none(),
-                                        compact,
-                                        "{name}: compact={compact}: {proof}"
-                                    );
-                                }
-                                for item in items {
-                                    for proof in ["binding", "semanticBasisRef"] {
-                                        if compact {
-                                            assert!(
-                                                item.get(proof).is_none(),
-                                                "{name}: {proof}: {item}"
-                                            );
-                                        }
-                                    }
-                                }
-                                if limit.is_some() {
-                                    assert_eq!(items.len(), 1);
-                                } else {
-                                    let defaults = &reply["data"]["defaults"];
-                                    let tier = |item: &Value| {
-                                        item.get("evidenceTier")
-                                            .unwrap_or(&defaults["evidenceTier"])
-                                            .clone()
-                                    };
-                                    let identities: Vec<_> = items
-                                        .iter()
-                                        .map(|item| {
-                                            if compact {
-                                                json!([item["line"], item["target"], tier(item)])
-                                            } else {
-                                                json!([
-                                                    item["callId"],
-                                                    item["targetId"],
-                                                    item["evidenceTier"]
-                                                ])
-                                            }
-                                        })
-                                        .collect();
-                                    let expected = &mut expected[usize::from(compact)];
-                                    if let Some(expected) = expected {
-                                        assert_eq!(&identities, expected);
-                                    } else {
-                                        *expected = Some(identities);
-                                    }
-                                    assert!(
-                                        items.iter().any(|item| tier(item) == "semantic"),
-                                        "{name}: {reply}"
-                                    );
-                                    if !compact {
-                                        assert!(
-                                            items
-                                                .iter()
-                                                .any(|item| item["binding"]["resolution"]
-                                                    == "resolved"),
-                                            "{name}: {reply}"
-                                        );
-                                    }
-                                }
+                "trellis_explore" => {
+                    real_import_explore(&mut mcp, &basis, language, path, &producer);
+                    for (aspect, id) in [("callees", &ids[caller]), ("callers", &ids["helper"])] {
+                        let full = mcp.read(id.as_str(), aspect, json!({"expectedBasis":basis}));
+                        let list = if aspect == "callees" {
+                            "calls"
+                        } else {
+                            "callers"
+                        };
+                        let items = full["data"][list].as_array().unwrap();
+                        assert!(
+                            items.iter().any(|item| item["evidenceTier"] == "semantic"
+                                && item["binding"]["resolution"] == "resolved"),
+                            "{aspect}: {full}"
+                        );
+                        // A compact answer has the same rows in the same order, without proofs.
+                        let compact = mcp.success(
+                            name,
+                            pinned(json!({"target":id,"aspects":[aspect],"limit":50})),
+                        );
+                        let section = &compact["data"]["sections"][0];
+                        assert_eq!(section["page"]["total"], full["page"]["total"], "{compact}");
+                        assert!(section["meta"].get("native").is_none(), "{compact}");
+                        let tag = &section["meta"]["defaults"]["type"];
+                        let kind = if aspect == "callees" {
+                            "outgoing_call"
+                        } else {
+                            "incoming_call"
+                        };
+                        let rows: Vec<_> = section["rows"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter(|row| *row.get("type").unwrap_or(tag) == kind)
+                            .map(|row| &row["row"])
+                            .collect();
+                        assert_eq!(rows.len(), items.len(), "{compact}");
+                        for (row, item) in rows.iter().zip(items) {
+                            assert_eq!(row["line"], item["lines"]["start"], "{compact}");
+                            for proof in ["binding", "semanticBasisRef", "provenanceId"] {
+                                assert!(row.get(proof).is_none(), "{proof}: {compact}");
                             }
                         }
                     }
-                }
-                "trellis_read_source" => {
                     let source = fs::read_to_string(world.root.join(path)).unwrap();
-                    use sha2::Digest;
-                    let hash = hex::encode(sha2::Sha256::digest(source.as_bytes()));
-                    let reply = mcp.success(
+                    let read = mcp.success(
                         name,
-                        pinned(json!({"path":path,"startLine":1,
-                        "endLine":source.lines().count(),"expectedContentHash":hash})),
+                        pinned(
+                            json!({"target":path,"aspects":["source"],"detail":"full","limit":50}),
+                        ),
                     );
-                    assert_eq!(reply["data"]["text"], source);
+                    let lines = read["data"]["sections"][0]["rows"].as_array().unwrap();
+                    let text: String = lines
+                        .iter()
+                        .map(|line| line["row"]["text"].as_str().unwrap())
+                        .collect();
+                    assert_eq!(text, source, "{read}");
+                }
+                "trellis_search" => {
+                    for by in ["name", "meaning"] {
+                        let query = json!({"query":"helper","match":by});
+                        let full = mcp.success(name, pinned(query));
+                        let query = json!({"query":"helper","match":by,"limit":1});
+                        let small = mcp.success(name, pinned(query));
+                        let items = full["data"]["hits"].as_array().unwrap();
+                        assert!(items.iter().any(|item| item["name"] == "helper"), "{full}");
+                        // Hits that agree state a field once, in `data.defaults`.
+                        let first = small["data"]["hits"].as_array().unwrap();
+                        assert_eq!(first.len(), 1, "{small}");
+                        assert_eq!(first[0]["target"], items[0]["target"]);
+                    }
                 }
                 // #818: no viewer reads status in this fixture, so a checked target is
                 // `no_viewer`; a missing path is `not_found`. Both are typed answers.
                 "trellis_show" => {
-                    let reply =
-                        mcp.success(name, pinned(json!({"view":"source","path":path,"line":1})));
-                    assert_eq!(reply["data"]["outcome"], "no_viewer", "{reply}");
-                    let reply = mcp.success(
-                        name,
-                        pinned(json!({"view":"source","path":"absent.rs","line":1})),
-                    );
-                    assert_eq!(reply["data"]["outcome"], "not_found", "{reply}");
-                }
-                "trellis_metrics" => {
-                    for metric in ["cognitive", "cyclomatic", "loc", "parameters"] {
-                        let reply = mcp.success(name, pinned(json!({"metric":metric,"limit":50})));
-                        assert_eq!(reply["evidenceBasis"], basis);
-                        assert_eq!(reply["data"]["metricsVersion"], "metrics:v1");
-                        assert_eq!(reply["data"]["metric"], metric);
-                        let rows = reply["data"]["declarations"].as_array().unwrap();
-                        assert!(!rows.is_empty(), "{reply}");
-                        assert!(rows.iter().all(|row| row["language"] == language));
-                        assert!(rows.windows(2).all(|pair| {
-                            pair[0]["value"].as_u64().unwrap() >= pair[1]["value"].as_u64().unwrap()
-                        }));
-                        assert_eq!(
-                            reply["data"]["eligibleCount"],
-                            reply["data"]["crossingCount"]
+                    for (path, outcome) in [(path, "no_viewer"), ("absent.rs", "not_found")] {
+                        let reply = mcp.success(
+                            name,
+                            pinned(json!({"view":"source","target":path,"line":1})),
                         );
-                        assert_eq!(
-                            reply["data"]["page"]["total"],
-                            reply["data"]["crossingCount"]
-                        );
-                        assert_eq!(reply["partial"], true);
-                        assert_eq!(reply["truncated"], false);
+                        assert_eq!(reply["data"]["outcome"], outcome, "{reply}");
                     }
-                }
-                // #851: these fixtures have no app manifests, so nothing is extracted and
-                // the answer says so; an unknown app is a typed `not_found`.
-                "trellis_endpoints" => {
-                    let reply = mcp.success(name, pinned(json!({})));
-                    assert_eq!(reply["data"]["evidence"], "structural", "{reply}");
-                    assert_eq!(reply["data"]["extracted"], false, "{reply}");
-                    assert_eq!(reply["data"]["endpoints"], json!([]));
-                    let unknown = mcp.call(name, pinned(json!({"app":"absent"})));
-                    assert_eq!(unknown["error"]["code"], "not_found", "{unknown}");
-                }
-                // #1373: the pinned revision against itself, under the fixture's rules: an
-                // empty diff, at that pin, validated against the catalog on finish.
-                "trellis_rules_diff" => {
-                    let reply = mcp.success(name, pinned(json!({"base":basis})));
-                    assert_eq!(reply["evidenceBasis"], basis, "{reply}");
-                    assert_eq!(reply["data"]["rulesDiffVersion"], "rules-diff:v1");
-                    assert_eq!(reply["data"]["base"], basis);
-                    // A revision against itself changes nothing: its deviations are unchanged.
-                    let counts = &reply["data"]["counts"];
-                    for change in ["new", "fixed", "unconfirmed", "exceptions"] {
-                        assert_eq!(counts[change], 0, "{reply}");
-                    }
-                    let unchanged = reply["data"]["unchanged"].as_array().unwrap();
-                    assert_eq!(counts["unchanged"], unchanged.len(), "{reply}");
-                    assert_eq!(reply["data"]["page"]["total"], unchanged.len());
-                    for row in unchanged {
-                        assert_eq!(row["base"], row["head"], "{row}");
-                    }
-                }
-                "trellis_call_graph" => {
-                    // #665: the compact graph keeps the full graph's nodes and edge
-                    // identities and drops proofs; both modes validate against the catalog.
-                    let mut full = None;
-                    for compact in [false, true] {
-                        for explicit in [false, true] {
-                            for max_calls in [None, Some(1)] {
-                                let mut args =
-                                    pinned(json!({"symbolId":ids[caller],"compact":compact}));
-                                if explicit {
-                                    args["semanticProducerId"] = json!(producer);
-                                }
-                                if let Some(cap) = max_calls {
-                                    args["maxCalls"] = json!(cap);
-                                }
-                                let reply = mcp.success(name, args);
-                                let result = &reply["data"]["result"];
-                                let edges = result["edges"].as_array().unwrap();
-                                assert!(!edges.is_empty(), "{reply}");
-                                for proof in ["coverage", "provenance"] {
-                                    assert_eq!(result.get(proof).is_none(), compact, "{proof}");
-                                }
-                                assert_eq!(reply["data"].get("semanticBases").is_none(), compact);
-                                if max_calls.is_some() {
-                                    assert_eq!(edges.len(), 1);
-                                    continue;
-                                }
-                                assert!(result["nodes"].as_array().unwrap().len() > 1);
-                                let resolution = |edge: &Value| {
-                                    if compact {
-                                        edge["resolution"].clone()
-                                    } else {
-                                        edge["binding"]["resolution"].clone()
-                                    }
-                                };
-                                assert!(edges.iter().any(|edge| resolution(edge) == "resolved"));
-                                // #1672: call IDs are full-only; a compact edge leaves out
-                                // the fields `result.defaults` holds.
-                                let decoded = |edge: &Value, field: &str| {
-                                    edge.get(field)
-                                        .unwrap_or(&result["defaults"][field])
-                                        .clone()
-                                };
-                                for edge in edges {
-                                    assert_eq!(edge["call"].get("id").is_none(), compact, "{edge}");
-                                }
-                                let identities: Vec<_> = edges
-                                    .iter()
-                                    .map(|edge| {
-                                        json!([
-                                            edge["call"]["spelling"],
-                                            edge["from"],
-                                            edge["to"],
-                                            edge["visit"],
-                                            decoded(edge, "boundaryReason"),
-                                            decoded(edge, "callSiteCount"),
-                                            resolution(edge)
-                                        ])
-                                    })
-                                    .collect();
-                                if let Some(full) = &full {
-                                    assert_eq!(&identities, full);
-                                } else {
-                                    full = Some(identities);
-                                }
-                            }
-                        }
-                    }
-                }
-                "trellis_references" | "trellis_rules_check" | "trellis_rules_explain" => {
-                    let fields: &[&str] = if name == "trellis_references" {
-                        &[
-                            "modules",
-                            "externalPackages",
-                            "production",
-                            "tests",
-                            "unresolved",
-                        ]
-                    } else {
-                        &["instances", "testOnly", "unassigned", "externalPackages"]
-                    };
-                    let flatten =
-                        |reply: &Value| -> Vec<Value> {
-                            fields
-                                .iter()
-                                .flat_map(|field| {
-                                    reply["data"][*field].as_array().unwrap().iter().map(
-                                        move |item| {
-                                            // #1790: a page marks the first row of each array
-                                            // with the answer's status, wherever the page starts.
-                                            let mut item = item.clone();
-                                            if let Some(row) = item.as_object_mut() {
-                                                row.remove("list");
-                                            }
-                                            json!([field, item])
-                                        },
-                                    )
-                                })
-                                .collect()
-                        };
-                    for scoped in [false, true] {
-                        let assert_rule_scope = |reply: &Value| {
-                            if name != "trellis_rules_check" || !scoped {
-                                return;
-                            }
-                            for field in ["instances", "testOnly"] {
-                                assert!(
-                                    reply["data"][field]
-                                        .as_array()
-                                        .unwrap()
-                                        .iter()
-                                        .all(|item| item["target"]["path"] == path),
-                                    "{reply}"
-                                );
-                            }
-                            assert!(
-                                reply["data"]["unassigned"]
-                                    .as_array()
-                                    .unwrap()
-                                    .iter()
-                                    .all(|item| item["path"] == path),
-                                "{reply}"
-                            );
-                        };
-                        if scoped && name == "trellis_rules_explain" {
-                            continue;
-                        }
-                        let mut args = pinned(json!({}));
-                        if scoped {
-                            args["paths"] = json!([path]);
-                        }
-                        if name == "trellis_rules_explain" {
-                            // Use the exact identity from the checker, not an invented source set.
-                            let check = mcp.success("trellis_rules_check", pinned(json!({})));
-                            let instance = check["data"]["instances"]
-                                .as_array()
-                                .unwrap()
-                                .iter()
-                                .find(|item| item["rule"] == "entry-must-not-call-helper")
-                                .unwrap();
-                            args["rule"] = instance["rule"].clone();
-                            args["target"] = instance["target"].clone();
-                        }
-                        let full = mcp.success(name, args.clone());
-                        assert_rule_scope(&full);
-                        if name == "trellis_rules_check" && language == "javascript" {
-                            let has_library = full["data"]["unassigned"]
-                                .as_array()
-                                .unwrap()
-                                .iter()
-                                .any(|item| item["path"] == "src/lib.js");
-                            assert_eq!(has_library, !scoped, "{full}");
-                        }
-                        if name == "trellis_references" {
-                            // References are module edges: the Rust fixture's bound calls
-                            // stay in one module and therefore do not create reference edges.
-                            if language == "javascript" {
-                                assert!(
-                                    full["data"]["counts"]["semanticSites"].as_u64().unwrap() > 0,
-                                    "{full}"
-                                );
-                            }
-                            assert!(
-                                full["data"]["semanticProducers"]
-                                    .as_array()
-                                    .unwrap()
-                                    .iter()
-                                    .any(|p| p["language"] == language
-                                        && p["producerId"] == producer)
-                            );
-                            if scoped {
-                                assert_eq!(full["data"]["counts"]["scannedDocuments"], 1);
-                                for field in ["production", "tests"] {
-                                    assert!(
-                                        full["data"][field]
-                                            .as_array()
-                                            .unwrap()
-                                            .iter()
-                                            .all(|edge| edge["source"]["path"] == path)
-                                    );
-                                }
-                            }
-                            if language == "rust" {
-                                assert_eq!(full["data"]["modules"].as_array().unwrap().len(), 1);
-                                assert_eq!(full["data"]["modules"][0]["identity"]["path"], path);
-                                assert_eq!(full["data"]["production"], json!([]));
-                                assert_eq!(full["data"]["tests"], json!([]));
-                            }
-                        } else {
-                            let instance = full["data"]["instances"]
-                                .as_array()
-                                .unwrap()
-                                .iter()
-                                .find(|item| item["rule"] == "entry-must-not-call-helper")
-                                .unwrap();
-                            assert_eq!(instance["status"], "deviates", "{full}");
-                            // #664: the deviation rests on the producer's binding, so the
-                            // answer does not say it is syntax-only.
-                            fn semantic(value: &Value) -> bool {
-                                match value {
-                                    Value::Object(object) => {
-                                        object.get("kind") == Some(&Value::from("semanticBinding"))
-                                            || object.values().any(semantic)
-                                    }
-                                    Value::Array(items) => items.iter().any(semantic),
-                                    _ => false,
-                                }
-                            }
-                            assert!(semantic(instance), "{full}");
-                            assert!(
-                                full["warnings"]
-                                    .as_array()
-                                    .unwrap()
-                                    .iter()
-                                    .all(|warning| warning["code"] != "syntaxOnly"),
-                                "{name}: {}",
-                                full["warnings"]
-                            );
-                        }
-                        let whole = flatten(&full);
-                        assert!(!whole.is_empty(), "{name}: {full}");
-                        // The unchanged Rust fixture has only one reference module; its
-                        // positive offset is terminal. JS also covers a nonempty suffix.
-                        // #912: explain pages only its instance and that instance's own
-                        // unassigned ends, so it may be one item; check covers the suffix.
-                        if name == "trellis_rules_check"
-                            || (language == "javascript" && name == "trellis_references")
-                        {
-                            assert!(whole.len() > 1);
-                        }
-                        assert_eq!(full["data"]["page"]["total"], whole.len());
-                        assert!(full["data"]["page"]["nextOffset"].is_null());
-                        // `limit` bounds evidence samples, NOT page size. Offset continues
-                        // the flattened arrays; normal fixtures fit a single byte-bounded page.
-                        let mut sampled = args.clone();
-                        sampled["limit"] = json!(1);
-                        let sample = mcp.success(name, sampled);
-                        assert_rule_scope(&sample);
-                        if name == "trellis_references" {
-                            for field in ["production", "tests"] {
-                                for edge in sample["data"][field].as_array().unwrap() {
-                                    assert!(edge["sites"].as_array().unwrap().len() <= 1);
-                                }
-                            }
-                        } else {
-                            let instances = sample["data"]["instances"].as_array().unwrap();
-                            assert!(!instances.is_empty());
-                            for instance in instances {
-                                assert!(instance["evidence"].as_array().unwrap().len() <= 1);
-                            }
-                        }
-                        let mut terminal = args.clone();
-                        terminal["offset"] = json!(whole.len());
-                        let end = mcp.success(name, terminal);
-                        assert_rule_scope(&end);
-                        assert!(flatten(&end).is_empty());
-                        assert!(end["data"]["page"]["nextOffset"].is_null());
-                        for limit in [None, Some(1)] {
-                            let mut continuation = args.clone();
-                            continuation["offset"] = json!(1);
-                            if let Some(limit) = limit {
-                                continuation["limit"] = json!(limit);
-                            }
-                            let page = mcp.success(name, continuation);
-                            assert_rule_scope(&page);
-                            let tail = flatten(&page);
-                            assert_eq!(tail.is_empty(), whole.len() == 1);
-                            assert_eq!(page["data"]["page"]["offset"], 1);
-                            assert_eq!(page["data"]["page"]["total"], whole.len());
-                            assert!(page["data"]["page"]["nextOffset"].is_null());
-                            if limit.is_none() {
-                                assert_eq!(tail, whole[1..]);
-                                assert!(!tail.contains(&whole[0]));
-                                assert_eq!([whole[..1].to_vec(), tail].concat(), whole);
-                            }
-                            if limit.is_some() {
-                                if name == "trellis_references" {
-                                    for field in ["production", "tests"] {
-                                        for edge in page["data"][field].as_array().unwrap() {
-                                            assert!(edge["sites"].as_array().unwrap().len() <= 1);
-                                        }
-                                    }
-                                } else {
-                                    for instance in page["data"]["instances"].as_array().unwrap() {
-                                        assert!(
-                                            instance["evidence"].as_array().unwrap().len() <= 1
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                // #1376: the fixture's roles select declarations by name, so each is
-                // conditional; it has no layers, so the path is in none.
-                "trellis_rules_for" => {
-                    let reply = mcp.success(name, json!({"schemaVersion":1,"paths":[path]}));
-                    assert_eq!(reply["evidenceBasis"], basis, "{reply}");
-                    let governed = &reply["data"]["paths"][0];
-                    assert_eq!(governed["indexed"], true, "{reply}");
-                    assert_eq!(governed["language"], language);
-                    assert!(governed["layer"].is_null());
-                    assert_eq!(
-                        governed["roles"],
-                        json!([
-                            {"role":"entry","conditional":true,
-                                "forEach":["entry-must-not-call-helper"],"targetOf":[]},
-                            {"role":"helper","conditional":true,"forEach":[],
-                                "targetOf":["entry-must-not-call-helper"]},
-                        ])
-                    );
                 }
                 _ => panic!("advertised MCP tool has no real-import contract case: {name}"),
             }
@@ -13199,19 +12759,116 @@ forbid = [{{ calls = "helper" }}]
     }
 }
 
+/// Explore's answers about `path` and the whole checkout of a real import whose rules forbid
+/// the `entry` role to call `helper`.
+fn real_import_explore(
+    mcp: &mut McpSession,
+    basis: &Value,
+    language: &str,
+    path: &str,
+    producer: &str,
+) {
+    let pinned = json!({"expectedBasis":basis});
+    let described = mcp.describe();
+    assert_eq!(&described["basis"], basis);
+    let languages = described["data"]["languages"].as_array().unwrap();
+    let status = languages
+        .iter()
+        .find(|row| row["language"] == language)
+        .unwrap();
+    assert_eq!(status["semantic"]["available"], true);
+    assert_eq!(status["semantic"]["producerId"], producer);
+    assert!(status["semantic"]["coverage"]["selected"].as_u64().unwrap() > 0);
+    if language == "rust" {
+        assert!(status["semantic"]["coverage"]["partial"].as_u64().unwrap() > 0);
+        assert!(status["semantic"]["partialReasons"].is_object());
+    }
+    // References are module edges: the Rust fixture's bound calls stay in one module and
+    // therefore do not create reference edges.
+    let whole = mcp.references(pinned.clone());
+    let own = mcp.read(path, "references", pinned.clone());
+    for reply in [&whole, &own] {
+        let producers = reply["data"]["semanticProducers"].as_array().unwrap();
+        assert!(
+            producers
+                .iter()
+                .any(|p| p["language"] == language && p["producerId"] == producer),
+            "{reply}"
+        );
+    }
+    if language == "javascript" {
+        assert!(
+            whole["data"]["counts"]["semanticSites"].as_u64().unwrap() > 0,
+            "{whole}"
+        );
+    } else {
+        assert_eq!(whole["data"]["production"], json!([]), "{whole}");
+    }
+    assert_eq!(own["data"]["counts"]["scannedDocuments"], 1, "{own}");
+    let checked = mcp.checked(pinned.clone());
+    let explained = mcp.explained(&checked, "entry-must-not-call-helper", pinned.clone());
+    for reply in [&checked, &explained] {
+        let instance = rule_instance(reply, "entry-must-not-call-helper");
+        assert_eq!(instance["status"], "deviates", "{reply}");
+        // #664: the deviation rests on the producer's binding, so the answer does not say it
+        // is syntax-only.
+        assert!(
+            instance
+                .to_string()
+                .contains("\"kind\":\"semanticBinding\""),
+            "{reply}"
+        );
+        assert_eq!(warning(reply, "syntaxOnly"), None, "{reply}");
+    }
+    // #1376: the fixture's roles select declarations by name, so each is conditional; it has
+    // no layers, so the path is in none.
+    let governed = mcp.success("trellis_explore", explored(path, "rules", pinned.clone()));
+    let governed = &governed["data"]["sections"][0]["rows"][0];
+    assert_eq!(governed["type"], "governance", "{governed}");
+    let governed = &governed["row"]["paths"][0];
+    assert_eq!(governed["indexed"], true, "{governed}");
+    assert_eq!(governed["language"], language);
+    assert!(governed["layer"].is_null());
+    assert_eq!(
+        governed["roles"],
+        json!([
+            {"role":"entry","conditional":true,
+                "forEach":["entry-must-not-call-helper"],"targetOf":[]},
+            {"role":"helper","conditional":true,"forEach":[],
+                "targetOf":["entry-must-not-call-helper"]},
+        ])
+    );
+    for metric in ["cognitive", "cyclomatic", "loc", "parameters"] {
+        let mut extra = json!({"metric":metric});
+        merge(&mut extra, &pinned);
+        let reply = mcp.success("trellis_explore", explored(path, "metrics", extra));
+        assert_eq!(&reply["basis"], basis);
+        assert!(
+            reply["data"]["sections"][0]["rows"][0].is_object(),
+            "{reply}"
+        );
+    }
+    // #851: these fixtures have no app manifests, so nothing is extracted, and the answer
+    // says so.
+    let mut extra = json!({"kind":"workspace"});
+    merge(&mut extra, &pinned);
+    let reply = mcp.success("trellis_explore", explored(".", "endpoints", extra));
+    let section = &reply["data"]["sections"][0];
+    assert_eq!(
+        section["meta"]["endpoints"]["query"]["extracted"], false,
+        "{reply}"
+    );
+    assert_eq!(section["rows"], json!([]), "{reply}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_partial_import_outgoing_calls_match_the_catalog() {
-    partial_import_calls_mcp("trellis_outgoing_calls", 5951).await;
+    partial_import_calls_mcp("callees", "calls", 5951).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_partial_import_incoming_calls_match_the_catalog() {
-    partial_import_calls_mcp("trellis_incoming_calls", 5952).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn real_partial_import_call_graph_matches_the_catalog() {
-    partial_import_calls_mcp("trellis_call_graph", 5953).await;
+    partial_import_calls_mcp("callers", "callers", 5952).await;
 }
 
 /// Owner ruling 2026-10-31 (#557) on real rust-analyzer bytes, identically in the staged and
@@ -15990,21 +15647,12 @@ fn rust_targets_mcp_world() -> World {
     )
 }
 
-/// The caller declaration (`ownerSyntaxId`) of each emitted incoming caller, in order. A
-/// compact caller names it by its `callerLookupKey` instead (#1700).
-fn incoming_owners(envelope: &Value) -> Vec<String> {
-    envelope["data"]["callers"]
-        .as_array()
-        .unwrap_or_else(|| panic!("{envelope}"))
+/// The caller declaration (`ownerSyntaxId`) of each caller, in order.
+fn incoming_owners(answer: &Value) -> Vec<String> {
+    let callers = answer["data"]["callers"].as_array().unwrap();
+    callers
         .iter()
-        .map(|caller| {
-            caller
-                .get("ownerSyntaxId")
-                .unwrap_or(&caller["callerLookupKey"])
-                .as_str()
-                .unwrap()
-                .to_owned()
-        })
+        .map(|caller| caller["ownerSyntaxId"].as_str().unwrap().to_owned())
         .collect()
 }
 
@@ -16023,30 +15671,12 @@ async fn incoming_calls_exclude_and_count_callers_bound_to_another_same_name_dec
     let library_runs = declaration_in(&world, "library_runs", "tests/it.rs");
     let local_run = declaration_in(&world, "local_run", "tests/other.rs");
     let mut mcp = McpSession::start(&world, 724);
-    let mut incoming = |symbol: &str, limit: u64, compact: bool| {
-        mcp.call(
-            "trellis_incoming_calls",
-            json!({"schemaVersion":1,"symbolId":symbol,"limit":limit,"compact":compact}),
-        )
-    };
-    for compact in [false, true] {
-        // A compact caller is named by its stable key, a full one by its syntax ID (#1700).
-        let named = |sid: &String, key: &str| {
-            if compact { key.to_owned() } else { sid.clone() }
-        };
-        let local_run = named(&local_run, "tests/other.rs::local_run");
-        let main = named(&main, "src/main.rs::main");
-        let library_runs = named(&library_runs, "tests/it.rs::library_runs");
-        // A compact caller bound to the selected declaration names no target (#1672).
-        let target = |caller: &Value, expected: &String| {
-            if compact {
-                assert!(caller.get("target").is_none(), "{caller}");
-            } else {
-                assert_eq!(caller["targetId"], json!(expected));
-            }
-        };
-        // Exclusion and count: of three name matches, only `local_run` calls this `run`.
-        let page = incoming(&other, 6, compact);
+    let mut incoming =
+        |symbol: &str, limit: u64| mcp.read(symbol, "callers", json!({"limit":limit}));
+    // Exclusion and count: of three name matches, only `local_run` calls this `run`. A page of
+    // one still holds it, although the production `main` caller ranks first.
+    for limit in [6, 1] {
+        let page = incoming(&other, limit);
         assert_eq!(
             incoming_owners(&page),
             std::slice::from_ref(&local_run),
@@ -16054,48 +15684,60 @@ async fn incoming_calls_exclude_and_count_callers_bound_to_another_same_name_dec
         );
         assert_eq!(page["data"]["boundElsewhereOmitted"], 2, "{page}");
         assert_eq!(page["data"]["match"]["sameNameDeclarations"], 2, "{page}");
+        assert_eq!(page["page"]["nextOffset"], Value::Null, "{page}");
         assert_eq!(page["truncated"], false, "{page}");
         let caller = &page["data"]["callers"][0];
         assert_eq!(caller["disposition"], "resolved");
-        target(caller, &other);
-        // Paging: the production `main` caller ranks first but is excluded, so a one-caller
-        // page still holds `local_run`, and the excluded `tests/it.rs` caller after it
-        // leaves nothing more: no `limit` truncation.
-        let page = incoming(&other, 1, compact);
-        assert_eq!(
-            incoming_owners(&page),
-            std::slice::from_ref(&local_run),
-            "{page}"
+        assert_eq!(caller["targetId"], json!(other));
+    }
+    // The library's `run`: a full page with a kept caller beyond it has more; the excluded
+    // `tests/other.rs` caller ranks last and makes no page look cut.
+    let page = incoming(&library, 1);
+    assert_eq!(
+        incoming_owners(&page),
+        std::slice::from_ref(&main),
+        "{page}"
+    );
+    assert_eq!(page["page"]["nextOffset"], 1, "{page}");
+    assert_eq!(page["truncationReason"], "limit", "{page}");
+    let page = incoming(&library, 2);
+    assert_eq!(incoming_owners(&page), [main, library_runs], "{page}");
+    assert_eq!(page["page"]["nextOffset"], Value::Null, "{page}");
+    assert_eq!(page["truncated"], false, "{page}");
+    assert_eq!(page["data"]["boundElsewhereOmitted"], 1, "{page}");
+    for caller in page["data"]["callers"].as_array().unwrap() {
+        assert_eq!(caller["targetId"], json!(library));
+    }
+    // A compact answer keeps the same callers and the count. A caller bound to the target
+    // doesn't repeat it (#1672).
+    for (symbol, callers, elsewhere) in [
+        (&other, &["tests/other.rs::local_run"][..], 2),
+        (
+            &library,
+            &["src/main.rs::main", "tests/it.rs::library_runs"][..],
+            1,
+        ),
+    ] {
+        let page = mcp.success(
+            "trellis_explore",
+            json!({"schemaVersion":1,"target":symbol,"aspects":["callers"]}),
         );
-        assert_eq!(page["truncated"], false, "{page}");
-        assert_eq!(page["truncationReason"], Value::Null, "{page}");
-        assert_eq!(page["data"]["boundElsewhereOmitted"], 2, "{page}");
-        // The library's `run`: a full page with a kept caller beyond it has more; the
-        // excluded `tests/other.rs` caller ranks last, so it is not scanned yet.
-        let page = incoming(&library, 1, compact);
-        assert_eq!(
-            incoming_owners(&page),
-            std::slice::from_ref(&main),
-            "{page}"
-        );
-        assert_eq!(page["truncationReason"], "limit", "{page}");
-        assert!(
-            page["data"].get("boundElsewhereOmitted").is_none(),
-            "{page}"
-        );
-        // Two kept callers fill the page; the trailing excluded one is counted and does
-        // not make the page look truncated.
-        let page = incoming(&library, 2, compact);
-        assert_eq!(
-            incoming_owners(&page),
-            [main.clone(), library_runs.clone()],
-            "{page}"
-        );
-        assert_eq!(page["truncationReason"], Value::Null, "{page}");
-        assert_eq!(page["data"]["boundElsewhereOmitted"], 1, "{page}");
-        for caller in page["data"]["callers"].as_array().unwrap() {
-            target(caller, &library);
+        let section = &page["data"]["sections"][0];
+        let rows = section["rows"].as_array().unwrap();
+        let named: Vec<_> = rows
+            .iter()
+            .map(|row| row["row"]["callerLookupKey"].as_str().unwrap())
+            .collect();
+        assert_eq!(named, callers, "{page}");
+        for row in rows {
+            for field in ["target", "targetId"] {
+                assert!(row["row"].get(field).is_none(), "{page}");
+            }
         }
+        assert_eq!(
+            section["meta"]["completeness"]["boundElsewhereOmitted"], elsewhere,
+            "{page}"
+        );
     }
     mcp.finish();
 }
@@ -16106,10 +15748,7 @@ async fn incoming_calls_keep_unbound_name_matches() {
     let world = rust_targets_mcp_world();
     let library = declaration_in(&world, "run", "src/lib.rs");
     let mut mcp = McpSession::start(&world, 725);
-    let page = mcp.call(
-        "trellis_incoming_calls",
-        json!({"schemaVersion":1,"symbolId":library}),
-    );
+    let page = mcp.read(library.as_str(), "callers", json!({}));
     assert_eq!(
         incoming_owners(&page),
         [
@@ -16141,9 +15780,8 @@ async fn incoming_calls_keep_unbound_name_matches() {
 /// `src/main.js` calls its own `plain` twice. Fresh, both calls are `boundHere`. An edit
 /// then adds a second `plain` in `src/other.js`, so the JavaScript evidence is possibly
 /// stale and #724 cannot leave those calls out of the new `plain`'s answer: they are
-/// `pointsElsewhere` there, and `pointsHere` in the old `plain`'s answer. Since #1638 (owner
-/// ruling 2026-12-10) the new `plain`'s answer leaves them out and counts them by default,
-/// and lists them with `includeElsewhere:true`.
+/// `pointsElsewhere` there, and `pointsHere` in the old `plain`'s answer. Explore lists
+/// them for both, as a stale binding leaves no caller out (#1783).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn incoming_callers_say_what_their_fresh_or_stale_binding_names() {
     let files = ["src/lib.js", "src/main.js"];
@@ -16172,14 +15810,7 @@ async fn incoming_callers_say_what_their_fresh_or_stale_binding_names() {
             "{page}"
         );
     };
-    let incoming_with = |mcp: &mut McpSession, symbol: &str, include: bool| {
-        let mut arguments = json!({"schemaVersion":1,"symbolId":symbol});
-        if include {
-            arguments["includeElsewhere"] = json!(true);
-        }
-        mcp.success("trellis_incoming_calls", arguments)
-    };
-    let incoming = |mcp: &mut McpSession, symbol: &str| incoming_with(mcp, symbol, false);
+    let incoming = |mcp: &mut McpSession, symbol: &str| mcp.read(symbol, "callers", json!({}));
     let mut mcp = McpSession::start(&world, 994);
     let page = incoming(&mut mcp, &plain);
     assert_page(&page, &caller, "boundHere", 1);
@@ -16228,31 +15859,12 @@ async fn incoming_callers_say_what_their_fresh_or_stale_binding_names() {
     for item in page["data"]["callers"].as_array().unwrap() {
         assert_eq!(item["freshness"], "possiblyStale", "{page}");
     }
-    // #1638: by default both calls are left out and counted, under the same tag.
+    // #1783: only a fresh binding leaves a caller out, so both are listed under the same tag.
     let page = incoming(&mut mcp, &other);
-    assert_eq!(page["data"]["callers"], json!([]), "{page}");
-    assert_eq!(page["data"]["pointsElsewhereOmitted"], 2, "{page}");
-    assert_eq!(
-        page["data"]["bindingMatches"],
-        json!({"boundHere":0,"pointsHere":0,"pointsElsewhere":2,"noTarget":0}),
-        "{page}"
-    );
+    assert_page(&page, &caller, "pointsElsewhere", 2);
     assert!(
-        page["data"].get("boundElsewhereOmitted").is_none(),
+        page["data"].get("pointsElsewhereOmitted").is_none(),
         "{page}"
-    );
-    assert_eq!(page["truncated"], false, "{page}");
-    // The opt-in restores the #994 listing exactly.
-    let listed = incoming_with(&mut mcp, &other, true);
-    assert_page(&listed, &caller, "pointsElsewhere", 2);
-    assert!(
-        listed["data"].get("pointsElsewhereOmitted").is_none(),
-        "{listed}"
-    );
-    // The old `plain`'s `pointsHere` callers are listed either way.
-    assert_eq!(
-        incoming_with(&mut mcp, &plain, true)["data"],
-        incoming(&mut mcp, &plain)["data"]
     );
     mcp.finish();
 }
@@ -16849,9 +16461,10 @@ async fn overcounted_sites_fail_an_mcp_read_typed_and_schedule_a_rebuild() {
             > 0
     );
     drop(db);
+    let caller = declaration_in(&world, "caller", "src/main.js");
     let found = mcp.call(
-        "trellis_find_symbols",
-        json!({"schemaVersion":1,"query":"caller"}),
+        "trellis_explore",
+        explored(caller.as_str(), "callees", json!({})),
     );
     assert_eq!(found["error"]["code"], "store_unavailable", "{found}");
     assert!(mcp.runtime.mcp_recovery_pending_for_tests().unwrap());
@@ -17028,45 +16641,24 @@ async fn each_language_selects_its_own_published_producer() {
         );
     }
 
-    // MCP: the call graph, outgoing and incoming calls take each language's producer.
+    // MCP: a symbol's callees and callers take each language's producer.
     let mut mcp = McpSession::start(&world, 483);
     for (root, target) in [(&run, &double), (&caller, &helper)] {
-        let graph = mcp.call(
-            "trellis_call_graph",
-            json!({"schemaVersion":1,"symbolId":root,"depth":1}),
-        );
-        let edges = graph["data"]["result"]["edges"].as_array().unwrap();
+        let outgoing = mcp.read(root.as_str(), "callees", json!({}));
+        let calls = outgoing["data"]["calls"].as_array().unwrap();
         assert!(
-            edges.iter().any(|e| e["to"] == json!(target)
-                && e["boundaryReason"] == "none"
-                && e["binding"]["resolution"] == "resolved"),
-            "{graph}"
-        );
-        assert_eq!(warning(&graph, "syntaxOnly"), None, "{graph}");
-        let outgoing = mcp.call(
-            "trellis_outgoing_calls",
-            json!({"schemaVersion":1,"symbolId":root}),
-        );
-        assert!(
-            outgoing["data"]["calls"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|c| c["targetId"] == json!(target) && c["evidenceTier"] == "semantic"),
+            calls.iter().any(|call| call["targetId"] == json!(target)
+                && call["evidenceTier"] == "semantic"
+                && call["boundaryReason"] == "none"
+                && call["binding"]["resolution"] == "resolved"),
             "{outgoing}"
         );
         assert_eq!(warning(&outgoing, "syntaxOnly"), None, "{outgoing}");
     }
-    let incoming = mcp.call(
-        "trellis_incoming_calls",
-        json!({"schemaVersion":1,"symbolId":double}),
-    );
+    let incoming = mcp.read(double.as_str(), "callers", json!({}));
+    let callers = incoming["data"]["callers"].as_array().unwrap();
     assert!(
-        incoming["data"]["callers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|c| c["targetId"] == json!(double)),
+        callers.iter().any(|call| call["targetId"] == json!(double)),
         "{incoming}"
     );
     // #1637: every scope row reports the language's measured calls as status counts them.
@@ -17084,19 +16676,6 @@ async fn each_language_selects_its_own_published_producer() {
     }
     let rust = &incoming["data"]["scopeCoverage"][1]["semantic"]["sites"];
     assert!(rust["bound"].as_u64().unwrap() > 0, "{incoming}");
-    // An explicit producer outside the root's language leaves its calls syntax only (D8).
-    let graph = mcp.call(
-        "trellis_call_graph",
-        json!({"schemaVersion":1,"symbolId":caller,"depth":1,"semanticProducerId":"rust-analyzer"}),
-    );
-    assert!(
-        graph["data"]["result"]["edges"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|e| e["binding"].is_null()),
-        "{graph}"
-    );
     mcp.finish();
     assert!(!world.store.recovery_pending_for_tests());
 }
@@ -17195,46 +16774,20 @@ async fn two_producers_for_one_language_fall_back_for_that_language_only() {
 
     let mut mcp = McpSession::start(&world, 484);
     let syntax_only = json!({"code":"syntaxOnly","message":note,"provenanceId":null});
-    let graph = mcp.call(
-        "trellis_call_graph",
-        json!({"schemaVersion":1,"symbolId":caller,"depth":1}),
-    );
-    assert_eq!(warning(&graph, "syntaxOnly"), Some(&syntax_only), "{graph}");
-    assert!(
-        graph["data"]["result"]["edges"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|e| e["binding"].is_null()),
-        "{graph}"
-    );
-    let outgoing = mcp.call(
-        "trellis_outgoing_calls",
-        json!({"schemaVersion":1,"symbolId":caller}),
-    );
+    let outgoing = mcp.read(caller.as_str(), "callees", json!({}));
     assert_eq!(
         warning(&outgoing, "syntaxOnly"),
         Some(&syntax_only),
         "{outgoing}"
     );
-    let graph = mcp.call(
-        "trellis_call_graph",
-        json!({"schemaVersion":1,"symbolId":run,"depth":1}),
-    );
-    assert_eq!(warning(&graph, "syntaxOnly"), None, "{graph}");
-    let graph = mcp.call(
-        "trellis_call_graph",
-        json!({"schemaVersion":1,"symbolId":caller,"depth":1,"semanticProducerId":"scip-typescript"}),
-    );
-    assert_eq!(warning(&graph, "syntaxOnly"), None, "{graph}");
+    let calls = outgoing["data"]["calls"].as_array().unwrap();
+    assert!(!calls.is_empty(), "{outgoing}");
     assert!(
-        graph["data"]["result"]["edges"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| !e["binding"].is_null()),
-        "{graph}"
+        calls.iter().all(|call| call["binding"].is_null()),
+        "{outgoing}"
     );
+    let outgoing = mcp.read(run.as_str(), "callees", json!({}));
+    assert_eq!(warning(&outgoing, "syntaxOnly"), None, "{outgoing}");
     mcp.finish();
     assert!(!world.store.recovery_pending_for_tests());
 }
@@ -17817,8 +17370,8 @@ async fn catch_up_boundary_world_from(ambiguous: bool, carried: bool) -> (World,
             + reply["data"]["counts"]["unresolvedSites"].as_u64().unwrap()
     };
     let mut mcp = McpSession::start(&world, 9348 + u64::from(ambiguous) + 2 * u64::from(carried));
-    let at_p = mcp.success("trellis_references", json!({"schemaVersion":1,"limit":50}));
-    assert_eq!(at_p["evidenceBasis"], json!(p));
+    let at_p = mcp.references(json!({}));
+    assert_eq!(at_p["basis"], json!(p));
     if carried {
         // P's site rests on carried-forward evidence: present, and labelled as such.
         let semantic: Vec<&Value> = at_p["data"]["production"]
@@ -17863,8 +17416,9 @@ async fn catch_up_boundary_world_from(ambiguous: bool, carried: bool) -> (World,
     };
     assert_eq!(status("src/A.js"), SemanticStatus::OlderBasis);
     assert_eq!(status("src/B.js"), SemanticStatus::CatchingUp);
-    let at_n = mcp.success("trellis_references", json!({"schemaVersion":1,"limit":50}));
-    assert_eq!(at_n["evidenceBasis"], json!(pin));
+    mcp.built();
+    let at_n = mcp.references(json!({}));
+    assert_eq!(at_n["basis"], json!(pin));
     assert_eq!(sites(&at_n), before, "P={at_p} N={at_n}");
     mcp.finish();
     (world, before, at_n)

@@ -270,6 +270,8 @@ Warnings group by code/provenance, identical messages once, distinct messages jo
 conflicting captured language status is typed corruption. Envelope partial/truncated are
 ORs, with reason priority response_bytes, limit, callee_text.
 
+*Amended by [#1903: external callees stay named, and a rule row's `declarationGroups`](1903-explore-homes.md).*
+
 ## Source scope
 
 *Proposed amendment [#1744: workspace declaration ignores paths; rules and endpoints select sources](1744-explore-workspace-target.md).*

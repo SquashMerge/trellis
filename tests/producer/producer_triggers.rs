@@ -273,7 +273,6 @@ impl Mcp {
         let mut child = fixture
             .cli()
             .arg("mcp")
-            .arg("--classic-tools")
             .arg("--workspace")
             .arg(&fixture.checkout.root)
             .current_dir(&fixture.checkout.root)
@@ -358,10 +357,6 @@ impl Drop for Mcp {
     }
 }
 
-fn fake_symbol() -> String {
-    format!("sid:v1:{}", "a".repeat(32))
-}
-
 #[test]
 fn no_trigger_starts_a_producer() {
     let fx = fixture();
@@ -439,75 +434,70 @@ fn no_trigger_starts_a_producer() {
     mcp.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     let listed = mcp.ask("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 16);
+    assert_eq!(tools.len(), 3);
     fx.assert_no_producer_started("tools/list");
 
-    let found = mcp.answered(
-        "trellis_find_symbols",
-        json!({"schemaVersion": 1, "query": "u00000", "limit": 5}),
-    );
-    let symbol = found["result"]["structuredContent"]["data"]["symbols"][0]["symbolId"]
-        .as_str()
-        .map_or_else(fake_symbol, str::to_owned);
-    fx.assert_no_producer_started("trellis_find_symbols");
-    let basis = found["result"]["structuredContent"]["evidenceBasis"].clone();
-    let by_symbol = json!({"schemaVersion": 1, "symbolId": symbol});
-    let calls: [(&str, Value); 8] = [
-        ("trellis_workspace_describe", json!({"schemaVersion": 1})),
-        (
-            "trellis_search_symbols",
-            json!({"schemaVersion": 1, "query": "u00000"}),
-        ),
-        ("trellis_declaration", by_symbol.clone()),
-        ("trellis_outgoing_calls", by_symbol.clone()),
-        ("trellis_incoming_calls", by_symbol.clone()),
-        (
-            "trellis_read_source",
-            json!({"schemaVersion": 1, "path": "javascript/u00000.js",
-                "startLine": 1, "endLine": 1}),
-        ),
-        ("trellis_call_graph", by_symbol),
-        ("trellis_references", json!({"schemaVersion": 1})),
-    ];
-    for (name, arguments) in calls {
-        // Each read answers, so the guard covers the read itself, not an early refusal.
-        mcp.answered(name, arguments);
-        fx.assert_no_producer_started(name);
+    // Each read answers, so the guard covers the read itself, not an early refusal.
+    let file = "javascript/u00000.js";
+    let symbol = "javascript/u00000.js::u00000";
+    let mut answer = |what: &str, tool: &str, mut arguments: Value| {
+        arguments["schemaVersion"] = json!(1);
+        let reply = mcp.answered(tool, arguments);
+        fx.assert_no_producer_started(what);
+        reply["result"]["structuredContent"].clone()
+    };
+    for by in ["name", "meaning"] {
+        answer(by, "trellis_search", json!({"query":"u00000","match":by}));
     }
-    // The rules tools evaluate the rules file: check, explain of a checked instance, and a
-    // rules diff of the head against itself (#1373). None starts a producer.
-    let checked = mcp.answered(
-        "trellis_rules_check",
-        json!({"schemaVersion": 1, "expectedBasis": basis}),
-    );
-    fx.assert_no_producer_started("trellis_rules_check");
-    let instance = checked["result"]["structuredContent"]["data"]["instances"][0].clone();
-    assert!(instance.is_object(), "a checked instance: {checked}");
-    let mut explain = json!({"schemaVersion": 1, "expectedBasis": basis,
-        "rule": instance["rule"], "target": instance["target"]});
-    if !instance["destination"].is_null() {
-        explain["destination"] = instance["destination"].clone();
+    for aspect in ["declaration", "callers", "callees", "source"] {
+        answer(
+            aspect,
+            "trellis_explore",
+            json!({"target":symbol,"aspects":[aspect]}),
+        );
     }
-    mcp.answered("trellis_rules_explain", explain);
-    fx.assert_no_producer_started("trellis_rules_explain");
-    let diffed = mcp.answered(
-        "trellis_rules_diff",
-        json!({"schemaVersion": 1, "base": basis, "expectedBasis": basis}),
+    for aspect in ["references", "metrics"] {
+        answer(
+            aspect,
+            "trellis_explore",
+            json!({"target":file,"aspects":[aspect]}),
+        );
+    }
+    // The rules aspect evaluates the rules file: over the checkout, for one checked instance,
+    // and for a path about to be written, which also reads the head's stored roles.
+    let checked = answer(
+        "rules",
+        "trellis_explore",
+        json!({"target":".","kind":"workspace","aspects":["rules"],"detail":"full"}),
     );
-    fx.assert_no_producer_started("trellis_rules_diff");
+    answer(
+        "endpoints",
+        "trellis_explore",
+        json!({"target":".","kind":"workspace","aspects":["declaration","endpoints"]}),
+    );
+    let instance = checked["data"]["sections"][0]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["type"] == "rule_instance" && row["row"]["destination"].is_object())
+        .unwrap_or_else(|| panic!("a checked instance: {checked}"));
+    let instance = &instance["row"];
+    answer(
+        "a rule instance",
+        "trellis_explore",
+        json!({"target":instance["rule"],"kind":"rule",
+            "instance":{"target":instance["target"],"destination":instance["destination"]}}),
+    );
+    let governed = answer(
+        "a new file's rules",
+        "trellis_explore",
+        json!({"target":"javascript/new.js","kind":"file","aspects":["rules"],"detail":"full"}),
+    );
+    let governance = &governed["data"]["sections"][0]["rows"][0];
+    assert_eq!(governance["type"], "governance", "{governed}");
     assert_eq!(
-        diffed["result"]["structuredContent"]["data"]["rulesDiffVersion"],
-        "rules-diff:v1"
-    );
-    // #1376: rules_for reads the rules file and the head's stored roles.
-    let governed = mcp.answered(
-        "trellis_rules_for",
-        json!({"schemaVersion": 1, "paths": ["javascript/u00000.js", "javascript/new.js"]}),
-    );
-    fx.assert_no_producer_started("trellis_rules_for");
-    assert_eq!(
-        governed["result"]["structuredContent"]["data"]["paths"][1]["layer"]["name"],
-        "app"
+        governance["row"]["paths"][0]["layer"]["name"], "app",
+        "{governed}"
     );
     drop(mcp);
 

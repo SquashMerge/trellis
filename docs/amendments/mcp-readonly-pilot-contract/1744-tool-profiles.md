@@ -3,7 +3,7 @@
 - **Issue:** [#1744](https://github.com/SquashMerge/trellis/issues/1744), slice 7 ([#1903](https://github.com/SquashMerge/trellis/issues/1903))
 - **Owner ruling:** on 2026-12-24 the owner directed that the 15 old tools go away in 0.3, with no `full` set in between, and that the benchmark runs before the release ([ruling](https://github.com/SquashMerge/trellis/issues/1744#issuecomment-8052241351)); the rest follows the design the owner accepted on 2026-12-17 ([design](../../design/1744-explore-first-surface.md))
 - **Date:** 2026-12-24
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** ratified by the supervisor under the owner's delegation, 2026-12-25
 - **Amends:** [#1597 tool catalog](1597-default-catalog-without-read-source.md#tool-catalog), [the `preview` set](1744-trellis-search.md#the-preview-set), [#1584 session selection](1584-explore.md#session-selection-and-input), [`trellis_show` (#818)](../../mcp-readonly-pilot-contract.md#trellis_show-818), [#1463 daemon protocol](1463-events-prompt-hook.md#daemon-protocol), [protocol](../../mcp-readonly-pilot-contract.md#protocol-negotiation-and-transport), [#1875 identity](1875-identity-skills-prompts.md#amendment-1875-the-restart-check-covers-skills-and-prompts)
 
 `toolVersion` is **90**.

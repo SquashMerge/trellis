@@ -1,8 +1,8 @@
 #![cfg(feature = "test-support")]
 //! Native ranked reads over an MCP socket; no ranked CLI dependency.
 use crate::mcp_protocol::{
-    ReadGate, architecture_built, hooked_session, modern, next_reply, published_inactive_checkout,
-    socket_session, tool, validate_structured_content,
+    ReadGate, architecture_built, classic_hooked_session, classic_session, modern, next_reply,
+    published_inactive_checkout, tool, validate_structured_content,
 };
 use serde_json::{Value, json};
 use std::{fs, io::Write, sync::Arc, time::Duration};
@@ -294,7 +294,7 @@ fn ask(
 async fn metrics_ranked_apps_at_pin() {
     let checkout = Checkout::new().await;
     let (mut client, mut reader, session) =
-        socket_session(&checkout.identity, &checkout.registry, 989, None);
+        classic_session(&checkout.identity, &checkout.registry, 989, None);
     let mut id = 0;
     let mut query = |extra: Value, code| {
         id += 1;
@@ -389,7 +389,7 @@ async fn metrics_ranked_apps_at_pin() {
 async fn metrics_ranked_validation() {
     let checkout = Checkout::new().await;
     let (mut client, mut reader, session) =
-        socket_session(&checkout.identity, &checkout.registry, 989, None);
+        classic_session(&checkout.identity, &checkout.registry, 989, None);
     let args = json!({"schemaVersion":1,"metric":"cognitive","min":1,"limit":1});
     let first = ask(&mut client, &mut reader, 1, args.clone(), None);
     assert_eq!(first["data"]["eligibleCount"], 2);
@@ -466,7 +466,7 @@ async fn metrics_ranked_lifecycle() {
         .runtime
         .set_mcp_admitted_gate_for_tests(gate.hook());
     let (mut client, mut reader, session) =
-        socket_session(&checkout.identity, &checkout.registry, 989, None);
+        classic_session(&checkout.identity, &checkout.registry, 989, None);
     writeln!(client, "{}", call(1, args.clone())).unwrap();
     let held = gate.clone();
     tokio::task::spawn_blocking(move || held.await_held(1))
@@ -499,7 +499,7 @@ async fn metrics_ranked_lifecycle() {
         ..Default::default()
     };
     let (mut client, mut reader, session) =
-        hooked_session(&checkout.identity, &checkout.registry, 989, None, hooks);
+        classic_hooked_session(&checkout.identity, &checkout.registry, 989, None, hooks);
     writeln!(client, "{}", call(2, args)).unwrap();
     let held = gate.clone();
     tokio::task::spawn_blocking(move || held.await_held(1))
@@ -563,7 +563,7 @@ async fn metrics_ranked_lifecycle_building_and_retry() {
         ..Default::default()
     };
     let (mut client, mut reader, session) =
-        hooked_session(&checkout.identity, &checkout.registry, 989, None, hooks);
+        classic_hooked_session(&checkout.identity, &checkout.registry, 989, None, hooks);
     let args = json!({"schemaVersion":1,"metric":"loc","app":"authored"});
     let building = ask(&mut client, &mut reader, 1, args.clone(), Some("building"));
     assert_eq!(building["error"]["retryable"], true);

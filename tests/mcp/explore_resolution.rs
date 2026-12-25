@@ -264,7 +264,7 @@ async fn explore_lookup_unsupported_targets_do_not_override_exact_resolution() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explore_lookup_suggestions_are_ranked_bounded_and_match_standalone_find() {
+async fn explore_lookup_suggestions_are_ranked_and_bounded() {
     let mut files = crate::explore_catalog::files();
     files.push((
         "src/near.rs",
@@ -273,41 +273,35 @@ async fn explore_lookup_suggestions_are_ranked_bounded_and_match_standalone_find
     ));
     let checkout = Checkout::with_files(&files).await;
     let mut explore = checkout.session(ToolSet::Default);
-    let mut all = checkout.session(ToolSet::Classic);
-    let found = all.ask(
-        "trellis_find_symbols",
-        json!({"schemaVersion":1,"query":"tar","compact":true}),
-    );
-    let by_id: std::collections::BTreeMap<_, _> = found["data"]["symbols"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| (row["symbolId"].as_str().unwrap(), row))
-        .collect();
-    assert_eq!(by_id.len(), 7);
     let miss = explore.explore(json!({"schemaVersion":1,"target":"targte","kind":"symbol",
         "paths":["web/**"],"limit":1}));
     assert_eq!(miss["error"]["code"], "not_found", "{miss}");
-    assert_eq!(miss["error"]["currentBasis"], found["evidenceBasis"]);
     let candidates = miss["error"]["candidates"].as_array().unwrap();
     assert_eq!(candidates.len(), 5);
 
-    let mut ranked_ids: Vec<_> = by_id.keys().copied().collect();
-    ranked_ids.sort_by_key(|id| (by_id[id]["name"] != "target", *id));
-    for (candidate, id) in candidates.iter().zip(ranked_ids) {
-        assert_eq!(
-            candidate,
-            &json!({"kind":"symbol","target":id,"label":by_id[id]["stableLookupKey"]})
-        );
+    // The closest name is first; the equally close ones follow in the order of their IDs.
+    assert_eq!(candidates[0]["label"], "src/lib.rs::target", "{miss}");
+    let ids: Vec<_> = candidates[1..]
+        .iter()
+        .map(|row| row["target"].as_str().unwrap())
+        .collect();
+    assert!(ids.is_sorted(), "{miss}");
+    for candidate in candidates {
+        assert_eq!(candidate["kind"], "symbol");
         let answer = explore.explore(json!({"schemaVersion":1,
             "kind":candidate["kind"],"target":candidate["target"],"aspects":["declaration"],
             "detail":"full"}));
         success(&answer);
-        assert_eq!(answer["data"]["resolved"]["identity"]["syntaxId"], id);
+        assert_eq!(answer["basis"], miss["error"]["currentBasis"]);
         assert_eq!(
-            answer["data"]["resolved"]["lookupKey"],
-            by_id[id]["stableLookupKey"]
+            answer["data"]["resolved"]["identity"]["syntaxId"],
+            candidate["target"]
         );
+        assert_eq!(answer["data"]["resolved"]["lookupKey"], candidate["label"]);
+    }
+    for candidate in &candidates[1..] {
+        let label = candidate["label"].as_str().unwrap();
+        assert!(label.starts_with("src/near.rs::targa"), "{miss}");
     }
 }
 
@@ -353,13 +347,6 @@ async fn explore_lookup_suggestion_work_guards() {
 async fn explore_lookup_file_and_layer_suggestions_are_exact_indexed_targets() {
     let checkout = Checkout::new().await;
     let mut explore = checkout.session(ToolSet::Default);
-    let mut all = checkout.session(ToolSet::Classic);
-    let governance = all.ask(
-        "trellis_rules_for",
-        json!({"schemaVersion":1,"paths":["src/lib.rs"]}),
-    );
-    let path = &governance["data"]["paths"][0];
-    assert_eq!(path["indexed"], true);
     for (typo, kind, exact) in [
         ("src/lbi.rs", "file", "src/lib.rs"),
         ("sevrer", "layer", "server"),
@@ -372,15 +359,7 @@ async fn explore_lookup_file_and_layer_suggestions_are_exact_indexed_targets() {
             "kind":candidate["kind"],"target":candidate["target"]}));
         success(&answer);
         assert_eq!(answer["data"]["resolved"]["lookupKey"], exact);
-        assert_eq!(miss["error"]["currentBasis"], governance["evidenceBasis"]);
-        assert_eq!(
-            &candidate["target"],
-            if kind == "file" {
-                &path["path"]
-            } else {
-                &path["layer"]["name"]
-            }
-        );
+        assert_eq!(miss["error"]["currentBasis"], answer["basis"]);
     }
 }
 

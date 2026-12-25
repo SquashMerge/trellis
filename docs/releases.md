@@ -147,7 +147,7 @@ an auto-started daemon running. Its report does not attest the daemon's binary.
 
 The smoke needs a finished index with all its search vectors. It waits up to 60
 minutes for both, and says on stderr what it is waiting for. The report's `wait` has
-how long it waited and the last reason. After that, a search index
+how long it waited and every reason it met. After that, a search index
 still being embedded reports `search_coverage_building`, distinct from
 `missing_search_capability`, and remains a qualification failure.
 

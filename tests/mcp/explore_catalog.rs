@@ -68,12 +68,6 @@ async fn explore_workspace_1775_startup_failure_schemas() {
     assert_eq!(failed["error"]["currentContentHash"], Value::Null);
     assert_eq!(failed["workspace"], json!(checkout.identity.root));
     assert!(failed.get("data").is_none());
-    let described = checkout
-        .session(ToolSet::Classic)
-        .ask("trellis_workspace_describe", json!({"schemaVersion":1}));
-    for field in ["indexState", "progress"] {
-        assert_eq!(failed["error"][field], described["data"][field]);
-    }
     let native = session.explore(json!({"schemaVersion":1,"target":".","kind":"directory",
         "aspects":["source"]}));
     assert_eq!(native["error"]["code"], "index_not_ready");
@@ -320,9 +314,49 @@ impl Checkout {
         )
     }
 
+    /// Have the owner build the core of the current head and rules files, and wait for it. A
+    /// test's watcher has no OS delivery, and an Explore read starts no build, so nothing else
+    /// need build the core of a rules file the test changed.
+    pub async fn built(&self) {
+        architecture_built(&self.registry, &self.identity).await;
+    }
+
     pub async fn runtime(&self) -> Arc<trellis::daemon::registry::CheckoutRuntime> {
         let registry = self.registry.lock().await;
         registry.runtime(&self.identity.root_key).unwrap()
+    }
+
+    /// The whole architecture answer that Explore's sections page: `references`, `check` or
+    /// `explain`.
+    pub async fn whole(&self, kind: &str, arguments: Value) -> Value {
+        let evidence = match kind {
+            "check" => Some(1),
+            "explain" => Some(arguments["limit"].as_u64().unwrap_or(5) as usize),
+            _ => None,
+        };
+        let mut answer = self
+            .runtime()
+            .await
+            .architecture_answer_for_tests(kind, arguments)
+            .unwrap();
+        // A check row keeps one evidence entry (#725), an explained one as many as `limit`.
+        if let Some(entries) = evidence {
+            trellis::mcp::architecture::sample_evidence(&mut answer, entries);
+        }
+        // A check lists what deviates first, then what is unknown (#714).
+        if kind == "check" {
+            for field in ["instances", "testOnly"] {
+                answer[field].as_array_mut().unwrap().sort_by_key(|row| {
+                    match row["status"].as_str() {
+                        Some("deviates") => 0,
+                        Some("unknown") => 1,
+                        Some("conforms") => 2,
+                        _ => 3,
+                    }
+                });
+            }
+        }
+        answer
     }
 
     pub fn session(&self, selection: ToolSet) -> Session {
@@ -623,13 +657,6 @@ fn restore_keys(value: &mut Value, defaults: &Value, package: bool) {
             fields.insert(field.to_owned(), value.clone());
         }
     }
-}
-
-/// The labels an envelope or a section's `meta.labels` carries.
-pub(super) fn labels(value: &Value) -> Value {
-    json!({"warnings":value["warnings"],"semanticStatus":value["semanticStatus"],
-        "partial":value["partial"],"truncated":value["truncated"],
-        "truncationReason":value["truncationReason"]})
 }
 
 pub(super) fn section<'a>(answer: &'a Value, aspect: &str) -> &'a Value {

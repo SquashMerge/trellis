@@ -159,17 +159,23 @@ test('the smoke waits for the index and its vectors, and reports how long and fo
     index('unavailable', 0, 'matrix_not_resident'), index('building', null), index('building', 4), index('complete', 9)]), {
     said: ['index_not_ready', ...passing, 'matrix_not_resident', 'search_coverage_building, ? of 9',
       'search_coverage_building, 4 of 9'].map(reason => `waiting: ${reason}`),
-    elapsedMs: 110_000, lastReason: 'search_coverage_building',
+    elapsedMs: 110_000, reasons: ['index_not_ready', ...passing, 'matrix_not_resident', 'search_coverage_building'],
   });
   // Nothing to wait for: ready, a failure that stays, no model, and a client that gives up.
   const ends = {elapsedMs: 5_000, said: []};
-  assert.deepEqual(await run([index('complete', 9)]), {...ends, lastReason: null});
-  assert.deepEqual(await run([failed('invalid_request', false)]), {...ends, lastReason: null});
-  assert.deepEqual(await run([index('unavailable', 0, 'model_not_configured')]), {...ends, lastReason: null});
-  assert.deepEqual(await run([Object.assign(new Error('SECRET'), {code: -32001})]), {...ends, lastReason: 'client_timeout'});
+  assert.deepEqual(await run([index('complete', 9)]), {...ends, reasons: []});
+  assert.deepEqual(await run([failed('invalid_request', false)]), {...ends, reasons: []});
+  assert.deepEqual(await run([index('unavailable', 0, 'model_not_configured')]), {...ends, reasons: []});
+  assert.deepEqual(await run([Object.assign(new Error('SECRET'), {code: -32001})]), {...ends, reasons: ['client_timeout']});
+  // Vectors that stay unloaded or missing get three polls in a row, not the whole budget.
+  for (const [answer, reason] of [[index('unavailable', 0, 'matrix_not_resident'), 'matrix_not_resident'],
+    [index('partial', 4), 'search_coverage_partial']]) {
+    assert.deepEqual(await run([answer]), {said: [`waiting: ${reason}`, `waiting: ${reason}`], elapsedMs: 35_000, reasons: [reason]});
+    assert.equal((await run([answer, answer, index('building', 4), answer, answer, index('complete', 9)])).elapsedMs, 80_000);
+  }
   // The calls count against the budget: three of them and two waits fill 35 s.
   const never = await run([failed('SECRET')], {budgetMs: 40_000});
-  assert.deepEqual(never, {said: ['waiting: tool_error', 'waiting: tool_error'], elapsedMs: 35_000, lastReason: 'tool_error'});
+  assert.deepEqual(never, {said: ['waiting: tool_error', 'waiting: tool_error'], elapsedMs: 35_000, reasons: ['tool_error']});
 });
 
 test('rules discovery pages until a row has its next call', async () => {
@@ -236,7 +242,7 @@ createInterface({input: process.stdin}).on('line', line => {
     assert.equal(result.status, 0, result.stdout + result.stderr);
     const report = JSON.parse(result.stdout);
     assert.equal(report.ok, true);
-    assert.equal(report.wait.lastReason, null);
+    assert.deepEqual(report.wait.reasons, []);
     assert.ok(report.wait.elapsedMs >= 0);
     assert.equal(report.results.length, steps.length + 1);
     assert.equal(report.results.at(-1).tool, promptName);

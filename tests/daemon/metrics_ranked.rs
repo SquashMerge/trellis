@@ -279,6 +279,133 @@ fn metrics_ranked_cli_output() {
     );
 }
 
+/// Pages of a threshold crossing are the whole ranking's rows, with ties in a stable order.
+#[test]
+fn metrics_ranked_pages_continue_the_whole_ranking() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.root.join("ties.js"),
+        "function beta(x) { if (x) return 1; return 0; }\n\
+         function alpha(x) { if (x) return 1; return 0; }\n",
+    )
+    .unwrap();
+    fixture.index();
+    for metric in ["cognitive", "cyclomatic", "loc", "parameters"] {
+        let all = fixture.json(&["--rank-by", metric])["payload"].clone();
+        let pin = format!(
+            "{}:{}",
+            all["indexGeneration"].as_str().unwrap(),
+            all["indexRevision"]
+        );
+        let rows = all["declarations"].as_array().unwrap();
+        assert_eq!(rows.len(), 5, "{all}");
+        let value = |row: &Value| row["value"].as_u64().unwrap();
+        assert!(
+            rows.windows(2)
+                .all(|pair| value(&pair[0]) >= value(&pair[1]))
+        );
+        let ties: Vec<_> = rows
+            .iter()
+            .filter_map(|row| row["name"].as_str())
+            .filter(|name| ["alpha", "beta"].contains(name))
+            .collect();
+        assert_eq!(
+            ties,
+            ["beta", "alpha"],
+            "{metric}: equal values keep source order"
+        );
+        let least = value(rows.iter().find(|row| row["name"] == "alpha").unwrap());
+        let crossing: Vec<_> = rows
+            .iter()
+            .filter(|row| value(row) >= least)
+            .cloned()
+            .collect();
+        let least = least.to_string();
+        let mut paged = Vec::new();
+        for offset in 0..crossing.len() {
+            let page = fixture.json(&[
+                "--rank-by",
+                metric,
+                "--pin",
+                &pin,
+                "--min",
+                &least,
+                "--limit",
+                "1",
+                "--offset",
+                &offset.to_string(),
+            ])["payload"]
+                .clone();
+            assert_eq!(page["eligibleCount"], 5);
+            assert_eq!(page["page"]["total"], crossing.len());
+            paged.extend(page["declarations"].as_array().unwrap().iter().cloned());
+        }
+        assert_eq!(paged, crossing, "{metric}");
+        let above = (value(&rows[0]) + 1).to_string();
+        let none = fixture.json(&["--rank-by", metric, "--min", &above])["payload"].clone();
+        assert_eq!(none["crossingCount"], 0);
+        assert_eq!(none["declarations"], json!([]));
+    }
+}
+
+/// #989: `--app` takes a name two apps share, a manifest path or an authored app, and at an
+/// older pin the apps that revision had.
+#[test]
+fn metrics_ranked_apps_are_the_pins() {
+    let fixture = Fixture::new();
+    for (path, text) in [
+        ("one/package.json", r#"{"name":"shared"}"#),
+        ("one/a.js", "function a(x) { return x; }\n"),
+        ("two/package.json", r#"{"name":"shared"}"#),
+        ("two/b.js", "function b() {}\n"),
+        ("zero/empty.js", "const noCallable = 1;\n"),
+    ] {
+        let path = fixture.root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    fixture.index();
+    let app = |app: &str, more: &[&str]| {
+        fixture.json(&[&["--rank-by", "parameters", "--app", app][..], more].concat())["payload"]
+            .clone()
+    };
+    let shared = app("shared", &[]);
+    assert_eq!(shared["eligibleCount"], 2, "{shared}");
+    let one = app("one/package.json", &[]);
+    assert_eq!(one["eligibleCount"], 1, "{one}");
+    assert_eq!(one["declarations"][0]["path"], "one/a.js");
+    let pin = format!(
+        "{}:{}",
+        shared["indexGeneration"].as_str().unwrap(),
+        shared["indexRevision"]
+    );
+
+    fs::create_dir_all(fixture.root.join(".trellis")).unwrap();
+    let rules = fixture.root.join(".trellis/rules.toml");
+    fs::write(
+        &rules,
+        "version = 1\n[apps.empty]\nroots = [\"zero\"]\n[apps.authored]\nroots = [\"one\"]\n",
+    )
+    .unwrap();
+    assert_eq!(app("empty", &[])["eligibleCount"], 0);
+    assert_eq!(app("authored", &[])["eligibleCount"], 1);
+
+    fs::remove_file(&rules).unwrap();
+    for (path, name) in [("one", "renamed"), ("two", "other")] {
+        fs::write(
+            fixture.root.join(path).join("package.json"),
+            json!({"name":name}).to_string(),
+        )
+        .unwrap();
+    }
+    fixture.index();
+    assert_eq!(app("shared", &["--pin", &pin]), shared);
+    assert_failure(
+        fixture.metrics(&["--rank-by", "parameters", "--app", "shared"]),
+        "not_found",
+    );
+}
+
 #[test]
 fn metrics_ranked_cli_validation() {
     let fixture = Fixture::new();
