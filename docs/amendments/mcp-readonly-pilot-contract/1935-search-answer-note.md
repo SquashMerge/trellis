@@ -7,3 +7,5 @@
 - **Amends:** [`trellis_search` data](1744-trellis-search.md#data)
 
 **`note`.** Every successful `trellis_search` answer's `data` also has `note`, a fixed sentence: the hits are declarations only, and callers come from `trellis_explore` with the hit's `target`, `kind:"symbol"` and `aspects:["callers"]`. It is the same for every `match` and counts toward the response bytes.
+
+`toolVersion` stays **90**, which no release has yet.

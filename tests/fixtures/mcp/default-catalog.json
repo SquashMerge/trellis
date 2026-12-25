@@ -208,7 +208,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Find declarations. `auto`: exact names, then meaning. `name`: name or ID substring, no `role`. Pass a hit's `target` to trellis_explore; fields it omits are in `defaults`.",
+    "description": "Find declarations. `auto`: exact names, then meaning. `name`: name/ID substring, no `role`. Pass `target` to trellis_explore; `defaults` has omitted fields.",
     "inputSchema": {
       "$defs": {
         "Basis": {
@@ -264,7 +264,7 @@
           ]
         },
         "query": {
-          "description": "1024 bytes; 256 for name.",
+          "description": "1024 bytes; name: 256.",
           "type": "string"
         },
         "role": {
