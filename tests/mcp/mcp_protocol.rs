@@ -1701,6 +1701,114 @@ fn both_modes_default_catalog_tools_and_lifecycle() {
         peer.assert_success("trellis mcp");
     }
 }
+/// [`both_modes_default_catalog_tools_and_lifecycle`] for the three tools a release serves: the
+/// exact list at the largest IDs, a typed answer of each before the first publication, the
+/// argument checks, and every other name refused in both modes.
+#[test]
+fn both_modes_served_tools_and_lifecycle() {
+    let catalog: Value =
+        serde_json::from_str(include_str!("../fixtures/mcp/default-catalog.json")).unwrap();
+    for legacy in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = checkout(tmp.path());
+        let startup = DaemonStartupHold::bind(tmp.path());
+        let mut peer = Peer::start_with_fixture_home_args(
+            tempfile::tempdir().unwrap(),
+            Some(&root),
+            None,
+            None,
+            None,
+            &[(
+                "TRELLIS_TEST_DAEMON_STARTUP_SOCKET",
+                startup.path.as_os_str(),
+            )],
+            &[],
+        );
+        if legacy {
+            ready_legacy(&mut peer);
+        } else {
+            peer.ask(modern(json!(1), "server/discover", json!({})));
+        }
+        for id in ["catalog".to_owned(), "a".repeat(254)] {
+            let list = if legacy {
+                peer.ask(request(json!(id), "tools/list", json!({})))
+            } else {
+                peer.ask(modern(json!(id), "tools/list", json!({})))
+            };
+            let result = if legacy {
+                json!({"tools":catalog})
+            } else {
+                json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","tools":catalog})
+            };
+            assert_eq!(list, json!({"jsonrpc":"2.0","id":id,"result":result}));
+        }
+        let workspace = json!({"schemaVersion":1,"target":".","kind":"workspace"});
+        for (id, name, arguments, code) in [
+            (20, "trellis_explore", workspace, "index_not_ready"),
+            (
+                21,
+                "trellis_search",
+                json!({"schemaVersion":1,"query":"x","match":"name"}),
+                "index_not_ready",
+            ),
+            (
+                22,
+                "trellis_show",
+                json!({"schemaVersion":1,"target":"a.js","kind":"file","line":1}),
+                "index_not_ready",
+            ),
+            (
+                40,
+                "trellis_search",
+                json!({"schemaVersion":1,"query":"a","limit":51}),
+                "range_too_large",
+            ),
+            (
+                41,
+                "trellis_explore",
+                json!({"schemaVersion":1,"target":"a","limit":51}),
+                "range_too_large",
+            ),
+            (
+                42,
+                "trellis_show",
+                json!({"schemaVersion":1,"target":"a","limit":1}),
+                "invalid_request",
+            ),
+        ] {
+            tool(
+                &peer.ask(call(legacy, json!(id), name, arguments)),
+                Some(code),
+                !legacy,
+            );
+        }
+        startup.release();
+        for (index, name) in trellis::mcp::catalog::NAMES
+            .into_iter()
+            .filter(|name| *name != "trellis_show")
+            .chain(["unknown"])
+            .enumerate()
+        {
+            let id = json!(100 + index);
+            error(
+                &peer.ask(call(legacy, id.clone(), name, json!({"schemaVersion":1}))),
+                -32602,
+                id,
+            );
+        }
+        let opposite = if legacy {
+            modern(json!(50), "server/discover", json!({}))
+        } else {
+            request(
+                json!(50),
+                "initialize",
+                fixture()["legacyInitialize"].clone(),
+            )
+        };
+        error(&peer.ask(opposite), -32600, json!(50));
+        peer.assert_success("trellis mcp");
+    }
+}
 /// The tool set and output schema detail are independent in both wire modes.
 #[test]
 fn tool_set_and_output_schema_flags_are_independent() {
@@ -1897,7 +2005,7 @@ fn grouped_rules_explain_pages_fit_advertised_schemas() {
             .unwrap()["outputSchema"];
         let (catalog, schema_field) = if flags == CLASSIC {
             (
-                include_str!("../fixtures/mcp/default-catalog.json"),
+                include_str!("../fixtures/mcp/catalog-envelope.json"),
                 "advertisedSchema",
             )
         } else {
@@ -15678,15 +15786,8 @@ fn invalid_tool_arguments_name_the_failing_field_and_its_shape() {
     peer.assert_success("trellis mcp");
 }
 
-/// #769: every input property whose `$ref` names an object-valued definition also says
-/// `"type":"object"`, so a client serializes it as an object rather than a string.
-#[test]
-fn object_valued_input_refs_declare_type_object() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = checkout(temp.path());
-    // Every tool's schema, including the opt-in range reader (#1597).
-    let mut peer = Peer::start_with_args(Some(&root), CLASSIC);
-    let list = peer.ask(modern(json!(1), "tools/list", json!({})));
+/// Each input property that refers to an object-valued definition, all of which say so (#769).
+fn object_valued_input_refs(list: &Value) -> Vec<String> {
     let mut checked = Vec::new();
     for tool in list["result"]["tools"].as_array().unwrap() {
         let schema = &tool["inputSchema"];
@@ -15712,6 +15813,31 @@ fn object_valued_input_refs_declare_type_object() {
             }
         }
     }
+    checked
+}
+
+/// #769: every input property whose `$ref` names an object-valued definition also says
+/// `"type":"object"`, so a client serializes it as an object rather than a string.
+#[test]
+fn object_valued_input_refs_declare_type_object() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = checkout(temp.path());
+    let listed = |args: &[&str]| {
+        let mut peer = Peer::start_with_args(Some(&root), args);
+        let list = peer.ask(modern(json!(1), "tools/list", json!({})));
+        peer.assert_success("trellis mcp");
+        list
+    };
+    // The served tools, in both schema forms.
+    for args in [&[][..], &["--full-output-schemas"]] {
+        assert_eq!(
+            object_valued_input_refs(&listed(args)),
+            ["trellis_search.expectedBasis", "trellis_show.expectedBasis"],
+            "{args:?}"
+        );
+    }
+    let list = listed(CLASSIC);
+    let checked = object_valued_input_refs(&list);
     assert!(checked.contains(&"trellis_rules_explain.target".to_owned()));
     assert!(checked.contains(&"trellis_rules_explain.destination".to_owned()));
     assert!(checked.contains(&"trellis_find_symbols.expectedBasis".to_owned()));
@@ -15729,7 +15855,6 @@ fn object_valued_input_refs_declare_type_object() {
     for branch in destination["anyOf"].as_array().unwrap() {
         assert_eq!(branch["type"], "object", "{branch}");
     }
-    peer.assert_success("trellis mcp");
 }
 
 #[test]

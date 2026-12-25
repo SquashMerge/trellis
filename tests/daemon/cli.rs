@@ -5136,6 +5136,20 @@ fn rules_diff_reports_new_fixed_and_unconfirmed_deviations_between_pins() {
     assert_eq!(new["destinationLayer"], "high");
     assert_eq!(new["sample"]["path"], "src/low.rs");
     assert_eq!(new["sample"]["lines"]["start"], 1);
+    // The head's instance is explained by Explore, at the head.
+    assert_eq!(new["nextCall"]["tool"], "trellis_explore");
+    let hint = &new["nextCall"]["arguments"];
+    assert_eq!(
+        (&hint["target"], &hint["kind"]),
+        (&"$layers".into(), &"rule".into())
+    );
+    assert_eq!(hint["instance"]["target"]["path"], "src/low.rs");
+    assert_eq!(hint["instance"]["destination"]["path"], "src/high.rs");
+    assert_eq!(
+        hint["expectedBasis"],
+        serde_json::json!({"indexGeneration":added["indexGeneration"],
+            "indexRevision":added["indexRevision"]})
+    );
     assert_eq!(
         added["base"]["indexRevision"],
         clean.rsplit_once(':').unwrap().1.parse::<u64>().unwrap()
@@ -5148,6 +5162,8 @@ fn rules_diff_reports_new_fixed_and_unconfirmed_deviations_between_pins() {
     assert_eq!(fixed["counts"]["fixed"], 1);
     assert_eq!(fixed["fixed"][0]["source"]["path"], "src/low.rs");
     assert_eq!(fixed["counts"]["new"], 0);
+    // Only the older base has the instance, and Explore reads the head alone.
+    assert!(fixed["fixed"][0].get("nextCall").is_none(), "{fixed}");
     let (passed, same) = diff(&clean, &removed);
     assert!(passed);
     assert_eq!(
@@ -5161,6 +5177,10 @@ fn rules_diff_reports_new_fixed_and_unconfirmed_deviations_between_pins() {
     assert_eq!(unconfirmed["counts"]["fixed"], 0, "{unconfirmed}");
     assert_eq!(unconfirmed["counts"]["unconfirmed"], 1, "{unconfirmed}");
     assert_eq!(unconfirmed["unconfirmed"][0]["direction"], "disappeared");
+    assert!(
+        unconfirmed["unconfirmed"][0].get("nextCall").is_none(),
+        "{unconfirmed}"
+    );
     assert_eq!(
         unconfirmed["unconfirmed"][0]["reasons"],
         serde_json::json!(["partialFile"])

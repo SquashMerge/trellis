@@ -235,6 +235,12 @@ async fn explore_lookup_unsupported_targets_do_not_override_exact_resolution() {
         assert_eq!(answer["error"]["retryable"], false);
         assert!(answer.get("data").is_none());
         assert!(answer["error"].get("tool").is_none(), "{answer}");
+        if target == "trellis_read_source" {
+            assert_eq!(
+                answer["error"]["message"],
+                "This tool was removed; use trellis_explore or trellis_search"
+            );
+        }
     }
     for target in ["trellis_show", "caller"] {
         let answer = session.explore(json!({"schemaVersion":1,"target":target}));

@@ -1,16 +1,23 @@
 //! Declaration attribution for grouped rules explanations, independent of the public site owner.
 use super::{DocumentInput, KindCounts, RangeIndex, RelationKind, Work};
+use crate::closures::is_unnamed_function;
 use crate::native_evidence::{Declaration, Range};
+use crate::native_records::Key;
 use anyhow::Result;
 use std::collections::BTreeMap;
 
-fn eligible(declaration: &Declaration) -> bool {
+/// `unnamed` are the unnamed `function` expressions around the site, by depth.
+fn eligible(declaration: &Declaration, unnamed: &BTreeMap<usize, &Key>) -> bool {
     match declaration.kind.as_str() {
         "function" | "method" | "type" => true,
         "namespace" | "implementation" | "alias" | "variable" => declaration
             .ancestors
             .iter()
-            .all(|key| matches!(key.kind.as_str(), "module" | "namespace")),
+            .enumerate()
+            .all(|(depth, key)| {
+                matches!(key.kind.as_str(), "module" | "namespace")
+                    || unnamed.get(&depth) == Some(&key)
+            }),
         _ => false,
     }
 }
@@ -29,11 +36,18 @@ impl Attribution {
         candidates: &[usize],
         lookup_work: usize,
     ) -> Result<Self> {
-        let candidates = candidates
+        let unnamed = candidates
+            .iter()
+            .map(|&index| &doc.declarations[index])
+            .filter(|d| is_unnamed_function(d))
+            .map(|d| (d.ancestors.len(), &d.key))
+            .collect();
+        let candidates: Vec<usize> = candidates
             .iter()
             .copied()
-            .filter(|&index| eligible(&doc.declarations[index]));
-        let winner = candidates.clone().min_by_key(|&index| {
+            .filter(|&index| eligible(&doc.declarations[index], &unnamed))
+            .collect();
+        let winner = candidates.iter().copied().min_by_key(|&index| {
             let d = &doc.declarations[index];
             (
                 d.range.end - d.range.start,
@@ -45,9 +59,11 @@ impl Attribution {
             let best = &doc.declarations[winner];
             // Equal range and depth is ambiguous regardless of kind. The runner-up
             // alone is not enough: a different interval of the same width can precede a tie.
-            !candidates.filter(|&index| index != winner).any(|index| {
+            !candidates.iter().any(|&index| {
                 let d = &doc.declarations[index];
-                d.range == best.range && d.ancestors.len() == best.ancestors.len()
+                index != winner
+                    && d.range == best.range
+                    && d.ancestors.len() == best.ancestors.len()
             })
         });
         Ok(Self {

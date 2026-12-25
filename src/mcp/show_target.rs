@@ -163,7 +163,7 @@ pub fn entry() -> Value {
             "view":{"enum":VIEWS},
             "line":{"type":"integer","minimum":1,"maximum":crate::metrics_ranked::MAX_UINT},
             "workspace":{"type":"string","maxLength":4096},
-            "expectedBasis":{"$ref":"#/$defs/Basis"}},
+            "expectedBasis":{"$ref":"#/$defs/Basis","type":"object"}},
         "required":["schemaVersion","target"],
         "if":{"required":["line"]},
         "then":{"properties":{"kind":{"const":"file"},"view":{"const":"source"}}},

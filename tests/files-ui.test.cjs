@@ -674,3 +674,17 @@ test("outline tree lists a binding only on the daemon's initializer evidence and
   const marked = h.run("window.TrellisFiles.outlineTree(marked)").map(entry => entry.item.symbol.id);
   assert.deepEqual(JSON.parse(JSON.stringify(marked)), ["handler", "a", "b"]);
 });
+
+// #1886: the names in an unnamed `function` around top-level code stay in the outline.
+test("outline tree walks through an unnamed function, not through an arrow function", () => {
+  const h = harness();
+  const item = (id, nativeKind, parent, startLine, modifiers = []) => ({symbol:{id, name:id, kind:"function", path:"a.js", parent, range:{startByte:startLine * 10, endByte:startLine * 10 + 5, startLine, startColumn:1, endLine:startLine, endColumn:2}}, nativeKind, header:{modifiers}});
+  h.context.items = [
+    item("wrapper", "anonymousFunction", null, 1, ["async", "function"]), item("init", "function", "wrapper", 2), item("local", "function", "init", 3),
+    item("nested", "anonymousFunction", "wrapper", 4, ["function"]), item("deep", "function", "nested", 5),
+    item("arrow", "anonymousFunction", null, 6, ["async"]), item("hidden", "function", "arrow", 7),
+    {...item("load", "variable", null, 8), callableInitializer:true}, item("value", "anonymousFunction", "load", 8, ["function"]), item("inner", "function", "value", 9),
+  ];
+  const listed = h.run("window.TrellisFiles.outlineTree(items)").map(entry => entry.item.symbol.id);
+  assert.deepEqual(JSON.parse(JSON.stringify(listed)), ["init", "deep", "load"]);
+});

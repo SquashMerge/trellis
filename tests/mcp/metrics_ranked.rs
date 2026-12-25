@@ -316,7 +316,7 @@ async fn metrics_ranked_apps_at_pin() {
     let absent = query(json!({"app":"absent"}), Some("not_found"));
     assert_eq!(
         absent["error"]["message"],
-        "No app of this checkout has that name or manifest path; trellis_workspace_describe lists them"
+        "No app of this checkout has that name or manifest path; trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"declaration\"]} lists them"
     );
     let source = exact["data"]["declarations"][0]["sourceSetId"].clone();
     let directory = query(

@@ -1504,6 +1504,16 @@ mod tests {
             }
         }
         assert!(rows.len() > 3 * 13 * 11);
+        // The served tools answer every failure that any tool can.
+        for schemas in [OutputSchemas::Full, OutputSchemas::Envelope] {
+            for tool in advertised(schemas, ToolSet::Default) {
+                for (_, envelope) in samples.iter().filter(|(tools, _)| tools.len() == all.len()) {
+                    rows.push(
+                        json!({"name":tool["name"],"schema":tool["outputSchema"],"value":envelope}),
+                    );
+                }
+            }
+        }
         let script = r#"const {createRequire} = require('node:module');
           const req = createRequire(process.cwd() + '/tests/mcp/package.json');
           const {AjvJsonSchemaValidator} = req('@modelcontextprotocol/sdk/validation/ajv');

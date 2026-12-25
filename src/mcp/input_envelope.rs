@@ -270,10 +270,10 @@ pub(crate) mod tests {
             crate::mcp::catalog::ToolSet::Classic,
         )
         .into_iter()
-        .chain([
-            crate::mcp::explore::entry(),
-            crate::mcp::target_search::entry(),
-        ]) {
+        .chain(crate::mcp::catalog::advertised(
+            crate::mcp::catalog::OutputSchemas::Full,
+            crate::mcp::catalog::ToolSet::Default,
+        )) {
             assert_eq!(
                 supported(&entry["inputSchema"]),
                 Ok(()),

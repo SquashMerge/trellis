@@ -232,7 +232,7 @@ Limits seen with `agy` 1.6.1:
 
 For the exact text of the indexed snapshot, or for a client without a file reader, ask Explore for `aspects:["source"]` on a symbol or file.
 
-**Upgrading from 0.2.** The 15 earlier tools, such as `trellis_workspace_describe` and `trellis_incoming_calls`, and the option `trellis mcp --tools` are gone. Run `trellis install` again: it updates each client's entry and the Trellis block in `AGENTS.md`, which still names the old tools. If you wrote an entry by hand, remove `--tools` and its value from it.
+**Upgrading from 0.2.** Of 0.2.4's 13 MCP tools only `trellis_show` is left, and it now takes a `target`. The others, such as `trellis_workspace_describe` and `trellis_incoming_calls`, are gone. Run `trellis install` again: it updates the Trellis block in `AGENTS.md`, which still names the old tools. An entry with `--tools`, an option that builds between 0.2.4 and 0.3 had, no longer starts; `trellis install` corrects that too.
 
 **Telemetry (optional).** To see where time goes inside Trellis, it can export OpenTelemetry spans for each tool call and its daemon work to Glasshouse or any OTLP collector. It's off unless you set an endpoint; see [Telemetry](telemetry.md).
 

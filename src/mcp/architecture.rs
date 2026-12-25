@@ -628,8 +628,7 @@ pub fn next_call_context(payload: &mut Value, arguments: &serde_json::Map<String
     }
 }
 
-/// #1373: a diff row keeps its `nextCall` only when the call validates as a
-/// `trellis_rules_explain` request, as a check instance's does (#769). An identity explain
+/// #1373: a diff row keeps its `nextCall` only when Explore takes its arguments. An identity it
 /// cannot take, such as a native path with `:`, leaves the row without one; the row stays.
 pub fn retain_valid_next_calls(payload: &mut Value) {
     for field in DIFF_FIELDS {
@@ -640,11 +639,35 @@ pub fn retain_valid_next_calls(payload: &mut Value) {
             .flatten()
         {
             let valid = item.get("nextCall").is_some_and(|call| {
-                super::tools::validate("trellis_rules_explain", Some(&call["arguments"])).is_ok()
+                super::tools::validate(super::explore::NAME, Some(&call["arguments"])).is_ok()
             });
             if !valid && let Some(row) = item.as_object_mut() {
                 row.remove("nextCall");
             }
+        }
+    }
+}
+
+/// The older diff tool's rows name the older explain call until #1903 removes both tools. The
+/// other readers of a diff, the CLI above all, get Explore's.
+pub(super) fn older_diff_hints(payload: &mut Value) {
+    for field in DIFF_FIELDS {
+        for item in payload[field].as_array_mut().into_iter().flatten() {
+            let Some(call) = item.get_mut("nextCall") else {
+                continue;
+            };
+            let from = call["arguments"].take();
+            let mut arguments = json!({"schemaVersion":1,"expectedBasis":from["expectedBasis"],
+                "rule":from["target"],"target":from["instance"]["target"]});
+            for (name, value) in [
+                ("destination", from["instance"].get("destination")),
+                ("workspace", from.get("workspace")),
+            ] {
+                if let Some(value) = value {
+                    arguments[name] = value.clone();
+                }
+            }
+            *call = json!({"tool":"trellis_rules_explain","arguments":arguments});
         }
     }
 }
@@ -3977,10 +4000,12 @@ for (const entry of entries.filter(e => ['trellis_rules_check','trellis_rules_ex
         assert_eq!(new[0]["source"]["path"], "src/a:b.rs");
         assert!(new[0].get("nextCall").is_none(), "{}", new[0]);
         let hint = &new[1]["nextCall"]["arguments"];
+        assert_eq!(new[1]["nextCall"]["tool"], "trellis_explore");
         assert_eq!(
-            super::super::tools::validate("trellis_rules_explain", Some(hint)),
+            super::super::tools::validate("trellis_explore", Some(hint)),
             Ok(())
         );
+        older_diff_hints(&mut payload);
         let pin =
             json!({"indexGeneration":"123e4567-e89b-42d3-a456-426614174000","indexRevision":9});
         let arguments = json!({"workspace":"/selected","expectedBasis":pin});

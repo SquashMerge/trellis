@@ -1,17 +1,78 @@
 //! #1855: which named function holds each closure of a document. A closure has no name, so
 //! no call names it; the call graph, the outgoing calls and their producer references go
 //! through it to that function. Pure over shared records; the caller reads the source.
-use crate::native_records::Declaration;
+use crate::native_records::{Declaration, Key};
 use anyhow::Result;
 use std::{borrow::Cow, collections::BTreeMap};
 
 /// Reads the document's source, `None` when the caller has none.
 pub(crate) type ReadSource<'a, 's> = &'a mut dyn FnMut() -> Result<Option<Cow<'s, [u8]>>>;
 
+/// Whether the second declaration is a name that the third, a closure, is the whole value of.
+/// The first are those around the name.
+type NamesValue<'a> = dyn FnMut(&[&Declaration], &Declaration, &Declaration) -> Result<bool> + 'a;
+
 /// Whether `declaration` is a closure: a Rust closure, a JavaScript or TypeScript arrow
 /// function, or a Java or Python lambda.
 pub(crate) fn is_closure(declaration: &Declaration) -> bool {
     declaration.kind == "anonymousFunction"
+}
+
+/// #1886: whether a closure is an unnamed `function` expression. An arrow function has no such
+/// keyword. What names, lists or finds the code in one looks past it, to what is around it.
+pub(crate) fn is_unnamed_function(declaration: &Declaration) -> bool {
+    is_closure(declaration)
+        && declaration
+            .header
+            .modifiers
+            .iter()
+            .any(|modifier| modifier == "function")
+}
+
+/// Whether `key`, the ancestor at `depth` of a declaration, is an unnamed `function` expression.
+/// `around` are declarations of the document that include that ancestor.
+pub(crate) fn is_unnamed_ancestor<'a>(
+    key: &Key,
+    depth: usize,
+    mut around: impl Iterator<Item = &'a Declaration>,
+) -> bool {
+    key.kind == "anonymousFunction"
+        && around.any(|d| d.ancestors.len() == depth && d.key == *key && is_unnamed_function(d))
+}
+
+/// Whether a declaration of this kind owns the calls written in it (#801).
+pub(crate) fn is_executable(kind: &str) -> bool {
+    is_container(kind) || is_function(kind) || kind == "anonymousFunction"
+}
+
+/// The nearest declaration around each unnamed `function` expression of a document that isn't
+/// one itself and whose kind `counts`.
+pub(crate) fn around_unnamed_functions(
+    declarations: &[Declaration],
+    counts: fn(&str) -> bool,
+) -> BTreeMap<&str, &Declaration> {
+    let mut found = BTreeMap::new();
+    if !declarations.iter().any(is_unnamed_function) {
+        return found;
+    }
+    let mut ordered: Vec<&Declaration> = declarations.iter().collect();
+    ordered.sort_by_key(|d| (d.range.start, std::cmp::Reverse(d.range.end), depth(d)));
+    let mut around: Vec<&Declaration> = Vec::new();
+    for declaration in ordered {
+        while around.last().is_some_and(|last| {
+            last.range.end < declaration.range.end || depth(last) >= depth(declaration)
+        }) {
+            around.pop();
+        }
+        if !is_unnamed_function(declaration) {
+            if counts(&declaration.kind) {
+                around.push(declaration);
+            }
+        } else if let Some(&holder) = around.last() {
+            found.insert(declaration.syntax_id.as_str(), holder);
+        }
+    }
+    found
 }
 
 /// The #801 executable containers that are neither a function nor a closure.
@@ -38,8 +99,10 @@ fn depth(declaration: &Declaration) -> usize {
 /// is before it.
 ///
 /// What `holder` may be in says that it is such a name. A JavaScript variable in a class is
-/// local to its `static` block; a Python variable in a variable is `b` of `a = b = …`.
-fn may_name_value(holder: &Declaration, closure: &Declaration) -> bool {
+/// local to its `static` block; a Python variable in a variable is `b` of `a = b = …`. An
+/// unnamed `function` around top-level code doesn't count (#1886): one with only namespaces and
+/// other such functions around it. `around` are the declarations around `holder`.
+fn may_name_value(around: &[&Declaration], holder: &Declaration, closure: &Declaration) -> bool {
     let within: &[&str] = match (holder.document.language.as_str(), holder.kind.as_str()) {
         ("javascript" | "typescript", "variable") => &["namespace"],
         // A class can be a name's or another field's value.
@@ -47,11 +110,15 @@ fn may_name_value(holder: &Declaration, closure: &Declaration) -> bool {
         ("python", "variable") => &["type"],
         _ => return false,
     };
+    let mut top_level = true;
     holder.range.end == closure.range.end
-        && holder
-            .ancestors
-            .iter()
-            .all(|key| within.contains(&key.kind.as_str()))
+        && holder.ancestors.iter().enumerate().all(|(depth, key)| {
+            if top_level && is_unnamed_ancestor(key, depth, around.iter().copied()) {
+                return true;
+            }
+            top_level &= key.kind == "namespace";
+            within.contains(&key.kind.as_str())
+        })
 }
 
 /// Whether only an optional type and one `=` are between `holder`'s name and `closure`, so
@@ -111,8 +178,11 @@ impl Closures {
         let mut closures = BTreeMap::new();
         let mut left_out = BTreeMap::<String, Vec<String>>::new();
         let mut text = None;
-        let mut names_value = |holder: &Declaration, closure: &Declaration| -> Result<bool> {
-            if !may_name_value(holder, closure) {
+        let mut names_value = |around: &[&Declaration],
+                               holder: &Declaration,
+                               closure: &Declaration|
+         -> Result<bool> {
+            if !may_name_value(around, holder, closure) {
                 return Ok(false);
             }
             if text.is_none() {
@@ -163,14 +233,14 @@ impl Closures {
     fn resolve<'a>(
         closure: &Declaration,
         around: &[&'a Declaration],
-        names_value: &mut dyn FnMut(&Declaration, &Declaration) -> Result<bool>,
+        names_value: &mut NamesValue<'_>,
     ) -> Result<(Closure, Vec<&'a Declaration>)> {
         let mut outer = None;
         let mut holders = Vec::new();
         let mut inner = closure;
-        for &declaration in around.iter().rev() {
+        for (at, &declaration) in around.iter().enumerate().rev() {
             if is_function(&declaration.kind)
-                || is_closure(inner) && names_value(declaration, inner)?
+                || is_closure(inner) && names_value(&around[..at], declaration, inner)?
             {
                 let closure = Closure {
                     function: Some(declaration.syntax_id.clone()),

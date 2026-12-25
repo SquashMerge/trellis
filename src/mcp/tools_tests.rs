@@ -2092,3 +2092,25 @@ fn default_texts_name_no_tool_the_set_lacks() {
         }
     }
 }
+
+/// #1744: a rejected argument of a listed tool never points to a tool that was removed.
+#[test]
+fn messages_of_the_listed_tools_name_only_listed_tools() {
+    let listed = catalog::advertised(catalog::OutputSchemas::Envelope, ToolSet::Default);
+    for entry in &listed {
+        let name = entry["name"].as_str().unwrap();
+        for field in entry["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+        {
+            for word in field_message(name, field).split(|c: char| c != '_' && !c.is_alphanumeric())
+            {
+                assert!(
+                    !word.starts_with("trellis_") || ToolSet::Default.allows(word),
+                    "{name}.{field} names {word}"
+                );
+            }
+        }
+    }
+}

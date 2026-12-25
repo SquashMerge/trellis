@@ -3188,9 +3188,11 @@ fn producer_site(
         .owner_syntax_id
         .as_deref()
         .map(|id| {
+            let measured = source.by_sid.get(id);
             source
-                .by_sid
+                .unnamed
                 .get(id)
+                .or(measured)
                 .context("store_unavailable: reference display owner absent")
         })
         .transpose()?;
@@ -3247,7 +3249,7 @@ fn producer_site(
         metadata.insert("origin".into(), json!(origin));
     }
     Ok(Site {
-        owner_syntax_id: fact.owner_syntax_id.clone(),
+        owner_syntax_id: owner.map(|d| d.syntax_id.clone()),
         role,
         range: fact.range.clone(),
         lines: Some(lines_of(&source.newlines, start, end)),
@@ -3398,6 +3400,8 @@ fn edge_paths(
 struct TargetDocument<'a> {
     newlines: Vec<usize>,
     by_sid: BTreeMap<&'a str, &'a Declaration>,
+    /// What is around each unnamed `function` expression (#1886).
+    unnamed: BTreeMap<&'a str, &'a Declaration>,
 }
 impl<'a> TargetDocument<'a> {
     fn new(doc: &'a DocumentInput) -> Self {
@@ -3408,6 +3412,7 @@ impl<'a> TargetDocument<'a> {
                 .iter()
                 .map(|d| (d.syntax_id.as_str(), d))
                 .collect(),
+            unnamed: crate::closures::around_unnamed_functions(&doc.declarations, |_| true),
         }
     }
 }
@@ -4111,6 +4116,8 @@ pub(crate) fn nested_workspace_roots(
 }
 
 pub(crate) fn owner(doc: &DocumentInput, mut owners: Vec<usize>) -> Option<usize> {
+    // An unnamed `function` names nothing: the site is in what is around it (#1886).
+    owners.retain(|&index| !crate::closures::is_unnamed_function(&doc.declarations[index]));
     owners.sort_by_key(|&index| {
         let d = &doc.declarations[index];
         (
@@ -4314,6 +4321,74 @@ fn producer_display_keeps_overlapping_structural_residuals_and_test_membership()
     assert_eq!(tests.len(), 1);
     assert_eq!(tests[0]["role"], "test");
     assert_eq!(tests[0]["range"], json!(row.fact.range));
+}
+
+/// #1886: a producer's site in an unnamed `function` is shown in what is around that `function`.
+#[cfg(all(test, feature = "test-support"))]
+#[test]
+fn a_producer_site_in_an_unnamed_function_keeps_its_owner() {
+    use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
+    let fixture = ReferenceFixture::split();
+    let response = fixture.store.evidence_response().unwrap();
+    let mut snapshot = response
+        .architecture_snapshot(Some(fixture.pin), &mut || Ok(()))
+        .unwrap();
+    let selection = DisplaySelection {
+        paths: &[],
+        prefix: None,
+        files: None,
+        destinations: None,
+        test_features: &[],
+        sample_limit: 5,
+        checkout_partial_files: false,
+        completeness: false,
+    };
+    let mut rows = response
+        .architecture_producer_references(fixture.pin, Default::default(), |_, _| true, &mut || {
+            Ok(())
+        })
+        .unwrap();
+    let [row] = rows.as_mut_slice() else {
+        panic!("expected the fixture's selected reference")
+    };
+    let owners = |snapshot: &_, row: &crate::store::mcp_read::McpProducerReference| {
+        let shown = project_display(snapshot, &selection, vec![row.clone()], &mut || Ok(()));
+        let shown = shown.unwrap().data;
+        shown["production"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|edge| edge["sites"].as_array().unwrap())
+            .filter(|site| site["target"]["syntaxId"] == fixture.target.syntax_id)
+            .map(|site| (site["ownerSyntaxId"].clone(), site["owner"].clone()))
+            .collect::<Vec<_>>()
+    };
+    let before = owners(&snapshot, row);
+    assert_eq!(before.len(), 1);
+    let doc = snapshot
+        .documents
+        .iter_mut()
+        .find(|doc| doc.key == row.fact.document)
+        .unwrap();
+    let owner = doc
+        .declarations
+        .iter()
+        .find(|decl| Some(&decl.syntax_id) == row.fact.owner_syntax_id.as_ref())
+        .unwrap();
+    let mut unnamed = owner.clone();
+    unnamed.syntax_id = format!("sid:v1:{}", "f".repeat(32));
+    unnamed.ancestors.push(owner.key.clone());
+    unnamed.kind = "anonymousFunction".into();
+    unnamed.key.kind = unnamed.kind.clone();
+    unnamed.key.name = None;
+    unnamed.name = None;
+    unnamed.name_range = None;
+    unnamed.lookup_key = None;
+    unnamed.range = row.fact.range.clone();
+    unnamed.header.modifiers = vec!["function".into()];
+    row.fact.owner_syntax_id = Some(unnamed.syntax_id.clone());
+    doc.declarations.push(unnamed);
+    assert_eq!(owners(&snapshot, row), before);
 }
 
 #[test]
