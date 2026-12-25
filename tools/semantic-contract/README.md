@@ -203,12 +203,12 @@ python3 -m unittest discover -s tools/semantic-contract/test -p test_performance
 ```
 
 `qualify(report, policy, cohorts)` fills the `qualification` object, the
-per-size `median`, `peakWorkerRssBytes` and `evaluations`, and the campaign
+per-size `median`, `peakWorkerFootprintBytes` and `evaluations`, and the campaign
 `status`. The CLI prints the qualified report as JSON; it exits 1 for
 `unqualified` and 2 for an unreadable report. Thresholds come from
 `docs/semantic-evidence/benchmark-policy-v1.json` and `cohorts-v1.json`; nothing
 is hard-coded or extrapolated. Wall time uses the median of the three raw
-samples; RSS and storage require every sample within the limit. The steady
+samples; `rss` (the peak physical footprint) and storage require every sample within the limit. The steady
 ratio and peak ratio apply to medium and large only.
 
 A criterion is `notMeasured` for a smoke report, off the reference host, with a
