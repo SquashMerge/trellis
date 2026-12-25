@@ -10757,6 +10757,10 @@ fn mcp_outgoing_wire_fixture_delayed(
             });
         });
     }
+    if timing.explore {
+        // An Explore read waits for the head's core and starts no build.
+        tokio::task::block_in_place(|| runtime.await_architecture_for_tests());
+    }
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     let mut hooks = if timing.paused_call_clock {
         // A past origin makes any accidental real-clock check fail immediately.
@@ -16101,6 +16105,7 @@ async fn explore_and_the_rules_prompt_share_pinned_evidence_and_current_rules() 
             .unwrap();
         assert!(absent_text.contains("\"apps\":[]"), "{absent_text}");
         assert!(!absent_text.contains("PER-APP LAYERS"));
+        architecture_built(&registry, &identity).await;
         let missing = ask(8, "tools/call", explore(".", "workspace", "rules"));
         tool(&missing, Some("rules_not_found"), !legacy);
         check["arguments"]["expectedBasis"] =
