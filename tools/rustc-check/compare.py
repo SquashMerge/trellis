@@ -466,7 +466,7 @@ def judge(want, answer, led_by_build, sources, name):
     """The findings for one answer: `(kind, place)` strings, each stable from run to run.
 
     `answer` holds `status`, its `limits`, `candidates` and `gaps` (both `(path, line, cause, region)`),
-    `left out` (how many unproven callers it counts and doesn't list), `rows` and `references`. A row is `{"place", "binding"}`; a reference is a `Place`.
+    `rows` and `references`. A row is `{"place", "binding"}`; a reference is a `Place`.
     """
     found = collections.Counter()
     status, word = answer["status"], want["word"]
@@ -537,9 +537,6 @@ def judge(want, answer, led_by_build, sources, name):
         if spot.limit in answer["limits"]:
             # Allowed today, and still recorded: a promoted answer shows as a new finding.
             found[f"{status} but for {spot.limit}: {at(place)}"] += 1
-        elif status == "textual" and n and answer["left out"]:
-            # It says how many callers it leaves out unproven, and not where, so this can be one.
-            found[f"{status} but for callers left out: {at(place)}"] += 1
         else:
             found[f"false {status}: {at(place)}"] += 1
 

@@ -3,7 +3,6 @@
 //! the lookup candidates, and compact caller rows name a key Explore accepts.
 use crate::explore_catalog::{Checkout, rows, section, success};
 use serde_json::{Value, json};
-use trellis::mcp::catalog::ToolSet;
 
 fn module_files() -> Vec<(&'static str, &'static str)> {
     vec![
@@ -42,7 +41,7 @@ fn lookup_keys(answer: &Value) -> Vec<&str> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_module_path_resolves_through_the_proved_module_tree() {
     let checkout = Checkout::with_files(&module_files()).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     for (target, key) in [
         ("outside::outside", "src/outside.rs::outside"),
         ("crate::outside::outside", "src/outside.rs::outside"),
@@ -74,7 +73,7 @@ async fn explore_module_path_resolves_through_the_proved_module_tree() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_module_path_in_two_crates_returns_candidates() {
     let checkout = Checkout::with_files(&module_files()).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let answer = session.explore(json!({"schemaVersion":1,"target":"crate::dup"}));
     success(&answer);
     assert!(answer["data"]["resolved"].is_null(), "{answer}");
@@ -90,7 +89,7 @@ async fn explore_module_path_in_two_crates_returns_candidates() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_module_path_miss_fails_with_candidates_in_its_text() {
     let checkout = Checkout::with_files(&module_files()).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     for (target, leaf) in [
         ("stray::stray", "src/stray.rs::stray"),
         ("crate::outside::outsid", "src/outside.rs::outside"),
@@ -145,7 +144,7 @@ async fn explore_module_path_reaches_items_only_through_modules() {
         ),
     ])
     .await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     for target in ["crate::outer::local", "outer::local", "crate::S::measure"] {
         let answer = session.explore(json!({"schemaVersion":1,"target":target}));
         assert_eq!(answer["error"]["code"], "not_found", "{target}: {answer}");
@@ -182,7 +181,7 @@ async fn explore_module_path_reaches_items_only_through_modules() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_caller_rows_carry_keys_that_round_trip() {
     let checkout = Checkout::new().await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let answer = session.explore(
         json!({"schemaVersion":1,"target":"src/lib.rs::target","aspects":["callers"],"limit":50}),
     );

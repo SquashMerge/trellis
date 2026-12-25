@@ -530,11 +530,7 @@ fn header(meta: &mut Value, verdicts: Vec<Value>) {
                 summary["gapCandidateCount"] = json!(spelled);
             }
         }
-        for field in [
-            "boundElsewhereOmitted",
-            "pointsElsewhereOmitted",
-            "externalOmitted",
-        ] {
+        for field in ["boundElsewhereOmitted", "pointsElsewhereOmitted"] {
             if direction[field].as_u64().is_some_and(|count| count > 0) {
                 summary[field] = direction[field].clone();
             }

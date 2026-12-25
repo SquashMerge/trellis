@@ -2,7 +2,6 @@
 //! What a full-detail section carries for each aspect (#1584).
 use crate::explore_catalog::{Checkout, rows, section, success};
 use serde_json::{Value, json};
-use trellis::mcp::catalog::ToolSet;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_workspace_1775_declaration_states() {
@@ -12,7 +11,7 @@ async fn explore_workspace_1775_declaration_states() {
         &crate::explore_catalog::files(),
     );
     let (checkout, _release) = Checkout::held(temp, identity, topology).await;
-    let mut explore = checkout.session(ToolSet::Default);
+    let mut explore = checkout.session();
     for expected in ["building", "ready", "invalidRules"] {
         if expected == "ready" {
             let runtime = checkout
@@ -93,7 +92,7 @@ async fn explore_workspace_1775_endpoints_scope_and_witnesses() {
             .map(|(path, source)| (path.as_str(), source.as_str())),
     );
     let checkout = Checkout::with_files(&files).await;
-    let mut explore = checkout.session(ToolSet::Default);
+    let mut explore = checkout.session();
     let whole = explore.explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
         "aspects":["endpoints"],"detail":"full","limit":50}));
     success(&whole);
@@ -138,9 +137,7 @@ async fn explore_workspace_1775_endpoints_scope_and_witnesses() {
     success(&empty);
     assert!(rows(section(&empty, "endpoints"), "endpoint").is_empty());
     let checkout = Checkout::with_files(&[("only.js", "export function only() {}\n")]).await;
-    let not_extracted = checkout
-        .session(ToolSet::Default)
-        .explore(json!({"schemaVersion":1,
+    let not_extracted = checkout.session().explore(json!({"schemaVersion":1,
         "target":".","kind":"workspace","aspects":["endpoints"]}));
     success(&not_extracted);
     assert_eq!(
@@ -154,7 +151,7 @@ async fn explore_workspace_1775_endpoints_scope_and_witnesses() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_parity_calls() {
     let checkout = Checkout::new().await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let mut read = |target: &str, aspect: &str| {
         let answer = session.explore(json!({"schemaVersion":1,"target":target,
             "aspects":[aspect],"detail":"full","limit":50}));
@@ -205,7 +202,7 @@ async fn explore_parity_calls() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_parity_references() {
     let checkout = Checkout::new().await;
-    let answer = checkout.session(ToolSet::Default).explore(
+    let answer = checkout.session().explore(
         json!({"schemaVersion":1,"target":"src/lib.rs","aspects":["references"],"detail":"full"}),
     );
     success(&answer);
@@ -273,7 +270,7 @@ async fn explore_parity_references() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_parity_rules() {
     let checkout = Checkout::new().await;
-    let mut explore = checkout.session(ToolSet::Default);
+    let mut explore = checkout.session();
     let file = explore.explore(
         json!({"schemaVersion":1,"target":"src/lib.rs","aspects":["rules"],"detail":"full"}),
     );
@@ -344,7 +341,7 @@ async fn explore_parity_rules() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_parity_source() {
     let checkout = Checkout::new().await;
-    let answer = checkout.session(ToolSet::Default).explore(
+    let answer = checkout.session().explore(
         json!({"schemaVersion":1,"target":"src/lib.rs","aspects":["source"],"detail":"full"}),
     );
     success(&answer);
@@ -387,7 +384,7 @@ async fn explore_parity_implicit_nested_layer() {
             (".trellis/rules.toml", &rules),
         ])
         .await;
-        let mut explore = checkout.session(ToolSet::Default);
+        let mut explore = checkout.session();
         let layer = explore.explore(
             json!({"schemaVersion":1,"target":"inner","kind":"layer","aspects":["rules"]}),
         );

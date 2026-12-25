@@ -6,7 +6,6 @@ use crate::explore_catalog::{Session, completeness, expanded_rows, section, succ
 use crate::explore_row_bytes::checkout;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use trellis::mcp::catalog::ToolSet;
 
 const CALLEE: &str = "src/call_selection.rs::call_disposition";
 const CALLER: &str = "src/call_selection.rs::classify_all";
@@ -44,7 +43,7 @@ fn pages(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn call_paging_reaches_every_call_once_in_one_order() {
     let checkout = checkout().await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     for (target, aspect, count) in [(CALLEE, "callers", CALLERS), (CALLER, "callees", CALLEES)] {
         for detail in ["compact", "full"] {
             let mut orders = Vec::new();

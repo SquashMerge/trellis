@@ -1031,7 +1031,7 @@ mod tests {
     #[test]
     fn spans_are_inert_without_an_exporter() {
         assert!(!enabled());
-        assert!(McpCall::start("tools/call", "trellis_find_symbols", Instant::now()).is_none());
+        assert!(McpCall::start("tools/call", "trellis_search", Instant::now()).is_none());
         let mut span = Span::start("trellis.index");
         span.label("trellis.trigger", "request");
         span.count("trellis.count", 1);

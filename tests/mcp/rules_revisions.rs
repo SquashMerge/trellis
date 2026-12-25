@@ -5,7 +5,6 @@ use crate::explore_catalog::{Checkout, Session, rows, section, success};
 use crate::mcp_protocol::published_inactive_checkout;
 use serde_json::{Value, json};
 use std::fs;
-use trellis::mcp::catalog::ToolSet;
 use trellis::model::IndexPin;
 
 /// Publish the checkout's current files as its next revision.
@@ -182,7 +181,7 @@ async fn a_new_declaration_is_explained_by_its_package_destination() {
         )],
     )
     .await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let answer = session.explore(
         json!({"schemaVersion":1,"target":"$declarations","kind":"rule",
         "detail":"full"}),
@@ -237,7 +236,7 @@ async fn a_new_unassigned_file_is_explained_without_a_destination() {
         &[("src/new_c.py", "def c():\n    pass\n")],
     )
     .await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let (mut paths, mut offset) = (Vec::new(), json!(0));
     while !offset.is_null() {
         let page = session.explore(

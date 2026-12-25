@@ -3,50 +3,6 @@ use super::*;
 
 #[test]
 #[cfg(feature = "test-support")]
-fn producer_reference_sample_keeps_only_the_fitting_prefix_and_its_proofs() {
-    use crate::graph_query::GraphDirection;
-    use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
-
-    let fixture = ReferenceFixture::new();
-    let mut relation = fixture.relation(
-        fixture.pin,
-        GraphDirection::Callees,
-        &[&fixture.caller],
-        &Default::default(),
-    );
-    let original = relation.groups[0][0].clone();
-    // A second proof would require another large dependency in the proof table.
-    let mut other = original.clone();
-    other.fact.provenance_id.push_str("-second");
-    other.provenance.id.clone_from(&other.fact.provenance_id);
-    other.provenance.basis.as_mut().unwrap().lookup_dependencies =
-        vec!["x".repeat(super::super::wire::RESPONSE_BYTES)];
-    relation.groups[0].push(other);
-    relation.totals[0] += 1;
-    let native = json!([{"callId":"native"}]);
-    let envelope = with_references(
-        "trellis_outgoing_calls",
-        json!({"requestId":1,"truncated":false,"data":{"calls":native}}),
-        true,
-        &relation,
-        None,
-    )
-    .unwrap();
-    let data = &envelope["data"];
-    assert_eq!(data["calls"], native);
-    let references = &data["references"];
-    assert_eq!(references["total"], 2);
-    assert_eq!(references["omitted"], 1);
-    assert_eq!(references["items"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        references["items"][0]["provenanceId"],
-        original.provenance.id
-    );
-    assert_eq!(references["provenance"], json!([original.provenance]));
-}
-
-#[test]
-#[cfg(feature = "test-support")]
 fn producer_reference_origin_is_only_the_authenticated_capture_origin() {
     use crate::batch_descriptor::GenerationOrigin;
     use crate::graph_query::GraphDirection::Callees;
@@ -163,29 +119,6 @@ fn coverage_incomplete_names_each_tier_and_its_languages() {
 }
 
 #[test]
-fn compact_keeps_projection_and_historical_freshness() {
-    let projection = json!({
-        "currentPin":{"indexGeneration":"123e4567-e89b-42d3-a456-426614174000","indexRevision":2},
-        "semanticBasisPin":{"indexGeneration":"123e4567-e89b-42d3-a456-426614174000","indexRevision":1},
-        "basisNativeRevisionId":"revision:v2:basis", "semanticStatus":"olderBasis"
-    });
-    let mut data = json!({"calls":[{
-        "binding":{},"semanticBasisRef":0,"freshness":"possiblyStale",
-        "historicalFreshness":"fresh","projection":projection
-    }],"coverage":[],"provenance":[],"semanticBases":[],
-        "semanticDocuments":[{"projection":projection}]});
-    compact_data(&mut data, "calls");
-    let call = &data["calls"][0];
-    assert_eq!(call["freshness"], "possiblyStale");
-    assert_eq!(call["historicalFreshness"], "fresh");
-    assert_eq!(call["projection"], projection);
-    assert_eq!(data["semanticDocuments"][0]["projection"], projection);
-    assert!(call.get("binding").is_none());
-    assert!(call.get("semanticBasisRef").is_none());
-    assert!(data.get("provenance").is_none());
-}
-
-#[test]
 fn describe_has_five_rows_typescript_last() {
     let basis = json!({"indexGeneration":"123e4567-e89b-42d3-a456-426614174000","indexRevision":1});
     let mut rows = [[0; 5]; 5];
@@ -289,196 +222,6 @@ fn reimport_is_shared_by_describe_and_scope_without_claiming_evidence() {
     let fresh = language_status(&rows, &tiers);
     assert_eq!(fresh[1]["semantic"]["available"], true);
     assert_eq!(fresh[1]["semantic"]["reimport"], semantic["reimport"]);
-}
-
-#[test]
-fn reimport_describe_and_find_outputs_satisfy_the_closed_catalog() {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let mut tiers = Tiers::default();
-    tiers[1].reimport = Some(crate::model::SemanticReimport::NeedsReimport {
-        reason: "retained artifact no longer matches captured inputs".into(),
-    });
-    let basis = json!({
-        "indexGeneration":"123e4567-e89b-42d3-a456-426614174000", "indexRevision":1
-    });
-    let mut rows = [[0; 5]; 5];
-    rows[1] = [1, 1, 0, 0, 0];
-    let mut described = describe(
-        &json!(1),
-        "project",
-        "ready",
-        None,
-        Some((rows, tiers.clone())),
-        Some(basis),
-        false,
-    );
-    described["workspace"] = json!("/selected");
-    described["catchingUp"] = json!(false);
-    let found = find(
-        &json!(2),
-        super::test_support::fixture(&[], rows, false),
-        &Default::default(),
-        &tiers,
-        std::path::Path::new("/selected"),
-        false,
-        true,
-        false,
-    )
-    .unwrap()
-    .unwrap();
-    // #715: a zero-hit find shows the searched languages only, here Rust.
-    assert_eq!(found["data"]["scopeCoverage"][0]["language"], "rust");
-    assert_eq!(
-        found["data"]["scopeCoverage"][0]["semantic"]["reimport"],
-        described["data"]["languages"][1]["semantic"]["reimport"]
-    );
-    let script = r#"
-const {createRequire} = require('node:module');
-const {readFileSync} = require('node:fs');
-const local = createRequire(process.cwd() + '/tests/mcp/package.json');
-const Ajv = local('ajv/dist/2020.js').default;
-const ajv = new Ajv({strict:false});
-const catalog = JSON.parse(readFileSync('tests/fixtures/mcp/catalog.json','utf8'));
-for (const [name, output] of JSON.parse(readFileSync(0,'utf8'))) {
-  const validate = ajv.compile(catalog.find(tool => tool.name === name).outputSchema);
-  if (!validate(output)) throw Error(name + ': ' + JSON.stringify(validate.errors));
-}
-const pin = {indexGeneration:'123e4567-e89b-42d3-a456-426614174000',indexRevision:2};
-const projection = {currentPin:pin,semanticBasisPin:{...pin,indexRevision:1},
-  basisNativeRevisionId:'revision:v2:historical',semanticStatus:'olderBasis'};
-// #1645: a definition used once is written in place, so it is found by its JSON pointer.
-const at = (schema, pointer) => pointer.split('/').slice(1).reduce((node, key) => node[key], schema);
-const documents = '/oneOf/0/properties/data/properties/semanticDocuments/items';
-for (const name of ['trellis_outgoing_calls','trellis_incoming_calls']) {
-  const schema = catalog.find(tool => tool.name === name).outputSchema;
-  const compile = pointer => ajv.compile({...at(schema, pointer), $defs:schema.$defs});
-  const values = {
-    '/$defs/SemanticProjection':projection,
-    [documents]:{producerId:'rust-analyzer',language:'rust',path:'src/lib.rs',projection}
-  };
-  for (const [definition,value] of Object.entries(values)) {
-    const validate = compile(definition);
-    if (!validate(value)) throw Error(name + ' valid ' + definition + ': ' + JSON.stringify(validate.errors));
-    if (validate({...value,unknownProjectionField:true})) throw Error(name + ' accepted unknown ' + definition + ' field');
-    for (const field of at(schema, definition).required) {
-      const missing = {...value}; delete missing[field];
-      if (validate(missing)) throw Error(name + ' accepted missing ' + definition + '.' + field);
-    }
-  }
-  const validateDocument = compile(documents);
-  if (validateDocument({...values[documents],projection:{...projection,unknownProjectionField:true}})) {
-    throw Error(name + ' accepted unknown nested projection field');
-  }
-  // It fails for the nested field, not for a missing one.
-  const errors = validateDocument.errors;
-  if (!errors.some(error => error.instancePath === '/projection' && error.keyword === 'additionalProperties'
-      && error.params.additionalProperty === 'unknownProjectionField')) {
-    throw Error(name + ' rejected the nested projection for another reason: ' + JSON.stringify(errors));
-  }
-}
-"#;
-    let mut child = Command::new("node")
-        .args(["-e", script])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("Node is required by tools/verify");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(
-            &serde_json::to_vec(&json!([
-                ["trellis_workspace_describe", described],
-                ["trellis_find_symbols", found]
-            ]))
-            .unwrap(),
-        )
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-/// #1234 (owner ruling 2026-11-19): a Rust enum `variant` hit is a closed `Kind` in every tool
-/// that emits one, and the enum stays closed to other spellings.
-#[test]
-fn find_variant_hit_satisfies_the_closed_catalog_kind() {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let mut result = super::test_support::fixture(
-        &[("Cpu".into(), "app", "src/lib.rs".into())],
-        [[0; 5]; 5],
-        false,
-    );
-    let declaration = &mut result.symbols[0].symbol.declaration;
-    declaration.syntax_id = format!("sid:v1:{}", "c".repeat(32));
-    std::sync::Arc::make_mut(&mut declaration.document).language = "rust".into();
-    declaration.kind = "variant".into();
-    declaration.key.kind = "variant".into();
-    declaration.header.kind = "variant".into();
-    let found = find(
-        &json!(1),
-        result,
-        &Default::default(),
-        &Tiers::default(),
-        std::path::Path::new("/selected"),
-        false,
-        true,
-        false,
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(found["data"]["symbols"][0]["kind"], "variant");
-    let script = r#"
-const {createRequire} = require('node:module');
-const {readFileSync} = require('node:fs');
-const local = createRequire(process.cwd() + '/tests/mcp/package.json');
-const Ajv = local('ajv/dist/2020.js').default;
-const ajv = new Ajv({strict:false});
-const catalog = JSON.parse(readFileSync('tests/fixtures/mcp/catalog.json','utf8'));
-const found = JSON.parse(readFileSync(0,'utf8'));
-const validate = ajv.compile(catalog.find(tool => tool.name === 'trellis_find_symbols').outputSchema);
-if (!validate(found)) throw Error('variant hit: ' + JSON.stringify(validate.errors));
-const renamed = JSON.parse(JSON.stringify(found));
-renamed.data.symbols[0].kind = 'enumMember';
-if (validate(renamed)) throw Error('Kind accepted enumMember');
-// #1645: outgoing and incoming calls use Kind once, written in place.
-const inlined = ['trellis_outgoing_calls','trellis_incoming_calls'];
-const inlineKind = ['oneOf',1,'properties','data','properties','candidates','items','properties','kind'];
-for (const tool of catalog) {
-  const kind = inlined.includes(tool.name)
-    ? inlineKind.reduce((node, key) => node[key], tool.outputSchema)
-    : tool.outputSchema.$defs?.Kind;
-  if (kind && !kind.enum.includes('variant')) throw Error(tool.name + ': Kind lacks variant');
-}
-"#;
-    let mut child = Command::new("node")
-        .args(["-e", script])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("Node is required by tools/verify");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&serde_json::to_vec(&found).unwrap())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 /// #528: `syntaxOnly` names, in #22 order, only the answer's languages without
@@ -661,194 +404,6 @@ fn describe_reports_the_imported_semantic_tier_per_language() {
     );
 }
 
-/// #1690 (D4): a call graph's handoff header is reserved before the native fit and its
-/// subject entries before the sample, so a byte-full answer still hands every subject off:
-/// through an entry when one fits, else from `restartFromNode` at offset 0.
-#[test]
-#[cfg(feature = "test-support")]
-fn a_byte_full_graph_hands_its_subjects_off_from_the_restart_node() {
-    use crate::graph_query::GraphDirection::Callees;
-    use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
-
-    let fixture = ReferenceFixture::new();
-    let relation = fixture.relation(
-        fixture.pin,
-        Callees,
-        &[&fixture.caller],
-        &Default::default(),
-    );
-    assert_eq!(relation.totals, [1]);
-    let subjects = [&fixture.caller];
-    let mut args = serde_json::Map::new();
-    args.insert("semanticProducerId".into(), json!("rust-analyzer"));
-    args.insert("app".into(), Value::Null);
-    let handoff = Handoff::new(&args, Callees, fixture.pin, true).unwrap();
-    assert_eq!(handoff.tool, "trellis_outgoing_calls");
-    assert_eq!(handoff.broadened, ["app"]);
-    // A graph `semanticProducerId` of null is not a standalone argument, so it is not copied.
-    args.insert("semanticProducerId".into(), Value::Null);
-    args.remove("app");
-    let plain = Handoff::new(&args, Callees, fixture.pin, true).unwrap();
-    assert!(plain.broadened.is_empty());
-    assert!(!plain.arguments.contains_key("semanticProducerId"));
-    let nodes = json!([{"declaration":{"syntaxId":fixture.target.syntax_id}},
-        {"declaration":{"syntaxId":fixture.caller.syntax_id}}]);
-    let envelope = |pad: usize| {
-        json!({"requestId":1,"truncated":false,"data":{"result":{"nodes":nodes,"edges":[]},
-            "pad":"x".repeat(pad)}})
-    };
-    // The widest pad whose native answer still fits beside the reserved header and counters.
-    let fits = |pad| {
-        let mut reserved = envelope(pad);
-        reserved["data"]["producerHandoff"] = plain.reserve();
-        fits_with_reference_reservation(
-            "trellis_call_graph",
-            &reserved,
-            true,
-            super::super::wire::RESPONSE_BYTES,
-        )
-    };
-    let mut full = super::super::wire::RESPONSE_BYTES;
-    while !fits(full) {
-        full -= 1;
-    }
-    let answer =
-        |pad| with_graph_references(envelope(pad), true, &relation, &subjects, &plain).unwrap();
-    let byte_full = answer(full);
-    let shown = &byte_full["data"]["producerHandoff"];
-    assert_eq!(shown["subjects"], json!([]), "{shown}");
-    assert_eq!(shown["restartFromNode"], 1, "the caller is node 1: {shown}");
-    assert_eq!(byte_full["data"]["references"]["items"], json!([]));
-    assert_eq!(byte_full["data"]["references"]["total"], 1);
-    assert!(frame_fits(
-        "trellis_call_graph",
-        &byte_full,
-        true,
-        super::super::wire::RESPONSE_BYTES
-    ));
-    // Room for an entry but not the row: the entry starts the subject at 0.
-    let entry = answer(full - 200);
-    let shown = &entry["data"]["producerHandoff"];
-    assert_eq!(
-        shown["subjects"],
-        json!([{"symbolId":fixture.caller.syntax_id,"offset":0,"total":1}]),
-        "{shown}"
-    );
-    assert_eq!(shown["restartFromNode"], Value::Null);
-    assert_eq!(entry["data"]["references"]["items"], json!([]));
-    // Room for the row: the sample emits the subject whole and no entry remains.
-    let whole = answer(0);
-    let shown = &whole["data"]["producerHandoff"];
-    assert_eq!(shown["subjects"], json!([]), "{shown}");
-    assert_eq!(shown["restartFromNode"], Value::Null);
-    assert_eq!(
-        whole["data"]["references"]["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(shown["arguments"]["segment"], "producer");
-    assert_eq!(shown["arguments"]["schemaVersion"], 1);
-}
-
-/// #1855: a root closure and the function that holds it share rows, which count for the
-/// closure. The function's own stream holds them all, so its entry starts at 0.
-#[test]
-#[cfg(feature = "test-support")]
-fn a_graph_hands_off_the_function_of_a_root_closure_from_its_start() {
-    use crate::graph_query::GraphDirection::{Callees, Callers};
-    use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
-
-    let fixture = ReferenceFixture::new();
-    let function = &fixture.caller;
-    let mut closure = function.clone();
-    closure.kind = "anonymousFunction".into();
-    closure.syntax_id = fixture.target.syntax_id.clone();
-    closure.range.start += 1;
-    let row = fixture.relation(fixture.pin, Callees, &[function], &Default::default());
-    // The sample holds one of the function's three rows.
-    let mut relation = row.clone();
-    relation.groups = vec![Vec::new(), row.groups[0].clone()];
-    relation.totals = vec![0, 3];
-    relation.call_totals = vec![0, 0];
-    let envelope = json!({"requestId":1,"truncated":false,"data":{"result":{"nodes":[
-        {"declaration":{"syntaxId":closure.syntax_id}},
-        {"declaration":{"syntaxId":function.syntax_id}}],"edges":[]}}});
-    let offset = |closure: &crate::native_records::Declaration, direction| {
-        let handoff = Handoff::new(&serde_json::Map::new(), direction, fixture.pin, true).unwrap();
-        let subjects = [closure, function];
-        let answer =
-            with_graph_references(envelope.clone(), true, &relation, &subjects, &handoff).unwrap();
-        answer["data"]["producerHandoff"]["subjects"][0]["offset"].clone()
-    };
-    assert_eq!(offset(&closure, Callees), 0);
-    // Any other subject beside it shares none, and neither do the uses of the two.
-    assert_eq!(offset(&fixture.target, Callees), 1);
-    assert_eq!(offset(&closure, Callers), 1);
-}
-
-/// #1690 (D2): a call list page whose first row, here a producer reference, cannot fit even
-/// alone is refused, never a success that makes no progress; one that fits is listed.
-#[test]
-#[cfg(feature = "test-support")]
-fn a_page_whose_first_reference_cannot_fit_is_refused() {
-    use crate::graph_query::GraphDirection::Callees;
-    use crate::store::mcp_read::{McpOutgoing, producer_reference_tests::ReferenceFixture};
-
-    let fixture = ReferenceFixture::new();
-    let mut relation = fixture.relation(
-        fixture.pin,
-        Callees,
-        &[&fixture.caller],
-        &Default::default(),
-    );
-    let page = |relation: &crate::store::mcp_read::McpReferenceRelation| {
-        let mut result = super::test_support::with_lines(McpOutgoing {
-            owner: super::test_support::owner(),
-            calls: vec![],
-            has_more: false,
-        });
-        result.end = Some(0);
-        outgoing_page(
-            &json!(1),
-            result,
-            &super::outgoing_tests::syntax_only(),
-            &Tiers::default(),
-            false,
-            Paging::Standalone {
-                offset: 0,
-                caller_keys: None,
-                arguments: None,
-                stream: Some(Stream {
-                    native: true,
-                    references: relation,
-                    emitted: 0,
-                }),
-            },
-            std::path::Path::new("/workspace"),
-            false,
-            true,
-        )
-        .unwrap()
-    };
-    let listed = page(&relation).unwrap();
-    assert_eq!(
-        listed["data"]["references"]["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    assert!(listed["data"]["page"]["nextOffset"].is_null());
-    relation.groups[0][0]
-        .provenance
-        .basis
-        .as_mut()
-        .unwrap()
-        .lookup_dependencies = vec!["x".repeat(super::super::wire::RESPONSE_BYTES)];
-    assert!(page(&relation).is_none(), "a zero-progress page is refused");
-}
 #[test]
 fn workspace_inventory_1775_fixed_rows_and_four_app_states() {
     let described = super::describe(
@@ -895,5 +450,39 @@ fn workspace_inventory_1775_fixed_rows_and_four_app_states() {
         assert_eq!(prefix, fixed);
         assert!(rows.is_empty());
         assert_eq!(meta["apps"], serde_json::json!({"state":state}));
+    }
+}
+
+#[test]
+fn document_refs_order_revisions_and_full_keys() {
+    let version = |source_set: &str, revision: &str| crate::store::mcp_read::McpDocumentVersion {
+        document: crate::native_evidence::DocumentKey {
+            source_set_id: source_set.into(),
+            language: "javascript".into(),
+            path: "a.js".into(),
+        },
+        revision_id: revision.into(),
+        content_hash: "a".repeat(64),
+        provenance_id: "proof".into(),
+    };
+    let other = version("other", "rev:1");
+    let later = version("same", "rev:2");
+    let earlier = version("same", "rev:1");
+    let (documents, refs) = document_table([&later, &other, &earlier, &other]).unwrap();
+    assert_eq!(documents.len(), 3);
+    assert_eq!(document_ref(&refs, &other), Some(0));
+    assert_eq!(document_ref(&refs, &earlier), Some(1));
+    assert_eq!(document_ref(&refs, &later), Some(2));
+    assert!(document_table(std::iter::empty()).unwrap().0.is_empty());
+    // One selected version of a document has one content and one proof.
+    for differing_proof in [false, true] {
+        let mut conflicting = later.clone();
+        if differing_proof {
+            conflicting.provenance_id = "other-proof".into();
+        } else {
+            conflicting.content_hash = "b".repeat(64);
+        }
+        let failure = document_table([&later, &conflicting]).unwrap_err();
+        assert!(failure.starts_with("store_unavailable"));
     }
 }

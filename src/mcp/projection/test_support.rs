@@ -7,25 +7,6 @@ use crate::store::mcp_read::{
     McpOutgoingCall, McpOutgoingCallWithLines, McpOutgoingWithLines,
 };
 
-/// #1684: what a native fit measures in place of the emitted reference sidecar: the
-/// mandatory fields with empty arrays and every counter at its worst-case wire-safe value.
-pub(super) fn with_reserved_references(mut envelope: Value) -> Value {
-    let max = crate::mcp::wire::SAFE_INTEGER;
-    let empty = json!({"total":max,"omitted":max,"items":[],"provenance":[]});
-    envelope["data"]["producerCalls"] = empty.clone();
-    envelope["data"]["references"] = empty;
-    envelope["data"]["referenceCoverage"] = json!({"gapDocuments":max});
-    envelope
-}
-
-/// #1684: the sidecar an answer with no producer references emits.
-pub(super) fn with_empty_references(mut envelope: Value) -> Value {
-    envelope["data"]["producerCalls"] = json!({"total":0,"omitted":0,"provenance":[]});
-    envelope["data"]["references"] = json!({"total":0,"omitted":0,"items":[],"provenance":[]});
-    envelope["data"]["referenceCoverage"] = json!({"gapDocuments":0});
-    envelope
-}
-
 /// Tiers whose listed languages (by name) are pending with the given status and reason.
 pub(super) fn pending_tiers(entries: &[(&str, crate::model::SemanticStatus, &str)]) -> Tiers {
     let mut tiers = Tiers::default();
@@ -203,11 +184,7 @@ pub(super) fn with_lines(result: McpOutgoing) -> McpOutgoingWithLines {
         },
         calls,
         has_more: result.has_more,
-        external_omitted: None,
-        external_unproven: 0,
         unmeasured: Default::default(),
-        before: None,
-        end: None,
         left_out: 0,
     }
 }
@@ -281,4 +258,48 @@ pub(super) fn required_call(clipped: bool) -> McpOutgoingCall {
         candidates: vec![],
         omitted: Some(0),
     }
+}
+
+/// The first page of a whole relation as an Explore section projects it: its labels, with the
+/// rows and their closure as `data`.
+fn section(page: native::NativeProjection) -> Value {
+    let mut answer = page.labels;
+    answer["data"] = page.data;
+    answer
+}
+
+fn whole(calls: usize) -> native::RetainedRows {
+    native::RetainedRows {
+        range: 0..calls,
+        producer_calls: 0,
+        section: None,
+    }
+}
+
+pub(super) fn incoming(
+    result: &crate::store::mcp_read::McpIncomingWithLines,
+    semantic: &crate::store::McpSemantic,
+    tiers: &Tiers,
+) -> Value {
+    let omitted = native::IncomingOmitted {
+        bound_elsewhere: result.bound_elsewhere_omitted,
+        points_elsewhere: result.points_elsewhere_omitted,
+    };
+    section(
+        native::incoming_rows(result, semantic, tiers, whole(result.calls.len()), omitted).unwrap(),
+    )
+}
+
+/// As [`incoming`], with every hint shown.
+pub(super) fn outgoing(
+    result: &McpOutgoingWithLines,
+    semantic: &crate::store::McpSemantic,
+    tiers: &Tiers,
+) -> Result<Value, &'static str> {
+    let shown: Vec<_> = result
+        .calls
+        .iter()
+        .map(|call| call.selected.candidates.len())
+        .collect();
+    native::outgoing_rows(result, semantic, tiers, whole(result.calls.len()), &shown).map(section)
 }

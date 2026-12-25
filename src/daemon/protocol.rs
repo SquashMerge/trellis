@@ -39,22 +39,18 @@ pub(crate) fn listed() -> serde_json::Value {
 /// The MCP identity of the tools that `advertised` lists and of the rest that `listed` gives.
 /// A session must restart when what it was served changes (#1861).
 pub(crate) fn identity_of(
-    advertised: impl Fn(
-        crate::mcp::catalog::OutputSchemas,
-        crate::mcp::catalog::ToolSet,
-    ) -> Vec<serde_json::Value>,
+    advertised: impl Fn(crate::mcp::catalog::OutputSchemas) -> Vec<serde_json::Value>,
     listed: impl Fn() -> serde_json::Value,
 ) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     // v5: the attach has no tool set (#1744).
     hash.update(b"trellis-mcp-relay-v5\0");
-    let tools = crate::mcp::catalog::ToolSet::Default;
     for schemas in [
         crate::mcp::catalog::OutputSchemas::Full,
         crate::mcp::catalog::OutputSchemas::Envelope,
     ] {
-        hash.update(serde_json::to_vec(&advertised(schemas, tools)).expect("static MCP catalog"));
+        hash.update(serde_json::to_vec(&advertised(schemas)).expect("static MCP catalog"));
     }
     hash.update(serde_json::to_vec(&listed()).expect("static MCP lists"));
     hex::encode(hash.finalize())
@@ -331,13 +327,12 @@ mod tests {
     /// #1861: a change to one tool's entry, in either schema form, changes the identity.
     #[test]
     fn mcp_identity_covers_every_tool_entry() {
-        use crate::mcp::catalog::{OutputSchemas, ToolSet, advertised};
+        use crate::mcp::catalog::{NAMES, OutputSchemas, advertised};
         assert_eq!(identity_of(advertised, listed), mcp_identity());
-        for tool in ["trellis_explore", "trellis_search", "trellis_show"] {
-            assert!(ToolSet::Default.allows(tool), "{tool}");
+        for tool in NAMES {
             for form in [OutputSchemas::Full, OutputSchemas::Envelope] {
-                let advertised = |schemas, tools| {
-                    let mut entries = advertised(schemas, tools);
+                let advertised = |schemas| {
+                    let mut entries = advertised(schemas);
                     for entry in &mut entries {
                         if schemas == form && entry["name"] == tool {
                             entry["description"] = serde_json::json!("changed");

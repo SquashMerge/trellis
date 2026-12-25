@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeSet, fs, path::Path, process::Command};
 
-const REMOVED: [&str; 15] = [
+pub(crate) const REMOVED: [&str; 15] = [
     "trellis_workspace_describe",
     "trellis_find_symbols",
     "trellis_search_symbols",
@@ -20,27 +20,8 @@ const REMOVED: [&str; 15] = [
     "trellis_metrics",
 ];
 
-/// Where the names may still stand: Explore's answer to one of them as a target, and the older
-/// tools' own code, which only a `test-support` build can reach. #1903 empties the second part.
-const ALLOWED: [&str; 17] = [
-    "src/mcp/explore/lookup_failure.rs",
-    "src/mcp/architecture.rs",
-    "src/mcp/catalog.rs",
-    "src/mcp/endpoints_entry.json",
-    "src/mcp/explore.rs",
-    "src/mcp/explore/read.rs",
-    "src/mcp/metrics.rs",
-    "src/mcp/metrics_entry.json",
-    "src/mcp/projection.rs",
-    "src/mcp/readers.rs",
-    "src/mcp/rules_diff_entry.json",
-    "src/mcp/rules_for_entry.json",
-    "src/mcp/show.rs",
-    "src/mcp/show_target.rs",
-    "src/mcp/target_search.rs",
-    "src/mcp/tools.rs",
-    "src/mcp/mod.rs",
-];
+/// Where the names still stand: Explore's answer to one of them as a target.
+const ALLOWED: [&str; 1] = ["src/mcp/explore/lookup_failure.rs"];
 
 fn names_a_removed_tool(line: &str) -> bool {
     REMOVED.iter().any(|name| {

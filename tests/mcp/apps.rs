@@ -4,7 +4,6 @@
 use crate::explore_catalog::{Checkout, Session, rows, section, success};
 use serde_json::{Value, json};
 use std::fs;
-use trellis::mcp::catalog::ToolSet;
 
 const SERVER: &str = "async fn health() {}\n\
 async fn item() {}\n\
@@ -110,7 +109,7 @@ fn pick(value: &Value, fields: &[&str]) -> Value {
 async fn the_workspace_lists_detected_and_authored_apps() {
     let fields = ["kind", "manifest", "roots", "languages", "fileCount"];
     let unruled = checkout(&[], None).await;
-    let declaration = workspace(&mut unruled.session(ToolSet::Default));
+    let declaration = workspace(&mut unruled.session());
     let listed: Vec<Value> = rows(&declaration, "app")
         .into_iter()
         .map(|row| row["app"].clone())
@@ -140,7 +139,7 @@ async fn the_workspace_lists_detected_and_authored_apps() {
     assert_eq!(no_app[0]["fileCount"], 0, "{declaration}");
 
     let ruled = checkout(&[], Some(RULES)).await;
-    let listed = apps(&mut ruled.session(ToolSet::Default));
+    let listed = apps(&mut ruled.session());
     assert_eq!(
         names(&listed),
         [
@@ -172,7 +171,7 @@ async fn the_workspace_lists_detected_and_authored_apps() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_workspace_lists_a_nested_workspace_app() {
     let unruled = checkout(&PROBE, None).await;
-    let listed = apps(&mut unruled.session(ToolSet::Default));
+    let listed = apps(&mut unruled.session());
     assert_eq!(
         names(&listed),
         [
@@ -195,7 +194,7 @@ async fn the_workspace_lists_a_nested_workspace_app() {
     let rules =
         format!("{RULES}[layers.tools]\napp = \"srv\"\norder = 2\npaths = [\"drivers/**\"]\n");
     let ruled = checkout(&PROBE, Some(&rules)).await;
-    let listed = apps(&mut ruled.session(ToolSet::Default));
+    let listed = apps(&mut ruled.session());
     assert_eq!(
         names(&listed),
         [
@@ -214,7 +213,7 @@ async fn the_workspace_lists_a_nested_workspace_app() {
         "{RULES}[layers.tooling]\napp = \"srv\"\norder = 0\ndisplay = \"hidden\"\npaths = [\"drivers/**\"]\n"
     );
     let absorbed = checkout(&PROBE, Some(&hidden)).await;
-    let listed = apps(&mut absorbed.session(ToolSet::Default));
+    let listed = apps(&mut absorbed.session());
     assert_eq!(
         names(&listed),
         [
@@ -284,9 +283,7 @@ async fn a_nested_rules_file_governs_its_app() {
         );
 
         fs::write(&path, "version = 2\n").unwrap();
-        let invalid = checkout
-            .session(ToolSet::Default)
-            .explore(json!({"schemaVersion":1,
+        let invalid = checkout.session().explore(json!({"schemaVersion":1,
             "target":"drivers/probe/src/io.rs","kind":"file","aspects":["rules"]}));
         assert_eq!(invalid["error"]["code"], "invalid_rules", "{invalid}");
         assert_eq!(
@@ -315,7 +312,7 @@ async fn an_apps_languages_leave_out_hidden_fixture_layers() {
         Some(&rules),
     )
     .await;
-    let listed = apps(&mut checkout.session(ToolSet::Default));
+    let listed = apps(&mut checkout.session());
     assert_eq!(
         pick(&listed[1], &["name", "languages", "fileCount"]),
         json!({"name":"srv","languages":["rust"],"fileCount":3})
@@ -379,7 +376,7 @@ async fn the_app_filter_follows_the_rules_check_assignment() {
     );
 
     // Search keeps the declarations in the app's files, whichever way it matches.
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let mut search = |query: &str, matching: &str, app: &str| -> Vec<String> {
         let answer = session.ask(
             "trellis_search",
@@ -464,7 +461,7 @@ fn listed(section: &Value) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn endpoints_list_routes_with_their_callers_and_the_one_sided_rows() {
     let checkout = checkout(&[], None).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let whole = endpoints(&mut session, ".", "workspace", (0, 50));
     assert_eq!(whole["meta"]["endpoints"]["query"]["extracted"], true);
     assert_eq!(
@@ -565,7 +562,7 @@ async fn endpoints_after_the_rules_file_is_removed_answer_the_unruled_core() {
         ),
     ])
     .await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let ruled = endpoints(&mut session, ".", "workspace", (0, 50));
     assert_eq!(ruled["meta"]["endpoints"]["query"]["extracted"], true);
     assert!(!rows(&ruled, "endpoint").is_empty());
@@ -625,7 +622,7 @@ async fn the_first_endpoints_calls_wait_for_the_owner_and_never_repeat_its_assig
     reached
         .recv_timeout(trellis::testing::HANG_BACKSTOP)
         .unwrap();
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let builds = scheduler.architecture_builds_for_tests();
     let call = json!({"schemaVersion":1,"target":".","kind":"workspace",
         "aspects":["endpoints"],"detail":"full"});

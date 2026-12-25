@@ -6,7 +6,6 @@ use crate::semantic_batch_support::DocSpec;
 use protobuf::Message;
 use serde_json::json;
 use std::path::Path;
-use trellis::mcp::catalog::ToolSet;
 
 /// The committed workspace's files, and rust-analyzer's documents for them.
 fn fixture() -> (Vec<(String, String)>, Vec<DocSpec>) {
@@ -55,7 +54,7 @@ async fn callers_through_another_module_path_are_listed_and_never_complete() {
         .map(|(path, text)| (path.as_str(), text.as_str()))
         .collect();
     let (checkout, _startup) = semantic_checkout(&files, documents).await;
-    let mut explore = checkout.session(ToolSet::Default);
+    let mut explore = checkout.session();
     // The calls of each function, and those through a path rust-analyzer didn't define. The
     // `old` package's `same` is another function: its call stays external.
     for (key, bound, unbound, elsewhere) in [

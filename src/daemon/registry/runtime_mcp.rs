@@ -21,20 +21,6 @@ impl CheckoutRuntime {
         Instant::now() + skew
     }
 
-    /// The optional-hint clock for a call accepted at `accepted`.
-    pub(crate) fn mcp_hint_clock_now(&self, accepted: Instant) -> Instant {
-        #[cfg(feature = "test-support")]
-        if self.mcp_hint_clock_origin.lock().unwrap().is_some() {
-            return accepted
-                + Duration::from_millis(
-                    self.mcp_clock_skew_ms
-                        .load(std::sync::atomic::Ordering::Acquire),
-                );
-        }
-        let _ = accepted;
-        self.mcp_clock_now()
-    }
-
     /// Read the published watcher health; it never waits for an inventory.
     pub fn mcp_watcher_degraded(&self) -> anyhow::Result<bool> {
         Ok(self.resources()?.scheduler.checkout_watcher_degraded())

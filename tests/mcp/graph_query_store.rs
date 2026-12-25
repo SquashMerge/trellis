@@ -2441,7 +2441,6 @@ pub(super) struct ReferenceCheckout {
     pub topology: trellis::store::topology::TopologyRoots,
     pub caller: String,
     pub target: String,
-    pub entry: String,
 }
 
 impl ReferenceCheckout {
@@ -2792,7 +2791,6 @@ impl ReferenceCheckout {
         };
         let caller = id(SOURCE, "caller");
         let target = id(ENDPOINT, usage.name);
-        let entry = id(SOURCE, "entry");
         if calls.is_none() && dir.exists() {
             fs::remove_dir_all(dir).unwrap();
         }
@@ -2802,7 +2800,6 @@ impl ReferenceCheckout {
             topology,
             caller,
             target,
-            entry,
         }
     }
 }
@@ -2906,134 +2903,6 @@ fn expansion_sidecar(
         &mut trellis::expansions::Budget::of(&trellis::semantic_batch::BatchLimits::PRODUCTION),
     )
     .unwrap_or_else(|failure| panic!("the fixture sidecar validates: {failure}"))
-}
-
-pub(super) struct ReferenceFanout {
-    pub temp: tempfile::TempDir,
-    pub identity: trellis::store::topology::WorkspaceIdentity,
-    pub topology: trellis::store::topology::TopologyRoots,
-    pub entry: String,
-    pub target: String,
-    pub branches: std::collections::BTreeMap<String, String>,
-}
-
-impl ReferenceFanout {
-    pub(super) fn publish() -> Self {
-        fn symbol(name: &str) -> String {
-            format!("rust-analyzer cargo reference-gap 0.1.0 {name}().")
-        }
-        const ENTRY: &str = "src/lib.rs";
-        let mut entry = "pub fn entry() {\n".to_owned();
-        let mut entry_doc = DocSpec::new(ENTRY)
-            .occurrence(&[0, 7, 12], &[], &symbol("entry"), 1)
-            .symbol(&symbol("entry"), 26, &[]);
-        let mut files = vec![
-            (
-                "Cargo.toml".to_owned(),
-                "[package]\nname = \"reference-gap\"\nversion = \"0.1.0\"\n".to_owned(),
-            ),
-            (
-                ".trellis/rules.toml".to_owned(),
-                "version = 1\n[apps.main]\nroots = [\"src\"]\n".to_owned(),
-            ),
-        ];
-        let mut docs = Vec::new();
-        let mut names = std::collections::BTreeMap::new();
-        for i in 0..96 {
-            let (path, is_test) = match i {
-                0 => ("outside/branch.rs".into(), false),
-                1 => ("src/a_test_branch.rs".into(), true),
-                _ => (format!("src/b{i:02}.rs"), false),
-            };
-            // Keep a wide byte-cut boundary after the first production branch: the
-            // omitted native node must leave room for some of the retained references.
-            let width = if i == 3 { 33_000 } else { 310 };
-            let name = format!("b{i:02}_{}", "x".repeat(width));
-            let length = i32::try_from(name.len()).unwrap();
-            let branch = symbol(&name);
-            entry.push_str(&format!("    {name}();\n"));
-            entry_doc = entry_doc.occurrence(&[1 + i, 4, 4 + length], &[], &branch, 0);
-            let mut source = format!(
-                "{}pub fn {name}() {{\n    target();\n    passthrough!(marker());\n    passthrough!(missing());\n}}\n\
-                pub fn witness() {{\n    passthrough!({name}());\n    passthrough!({name}());\n}}\n",
-                if is_test { "#[test]\n" } else { "" },
-            );
-            let line = i32::from(is_test);
-            let missing = symbol("missing");
-            let mut doc = DocSpec::new(&path)
-                .symbol(&branch, 26, &[])
-                .occurrence(&[line, 7, 7 + length], &[], &branch, 1)
-                .occurrence(&[line + 1, 4, 10], &[], &symbol("target"), 0)
-                .occurrence(&[line + 2, 17, 23], &[], &symbol("marker"), 0)
-                .occurrence(&[line + 3, 17, 24], &[], &missing, 0);
-            let witness_line = if i == 2 {
-                // These sites involve the retained production branch, but not
-                // a call edge; the sidecar itself must apply test and app scope.
-                let at = source.find("\n}\n").unwrap();
-                source.insert_str(
-                    at,
-                    "\n    passthrough!(outside());\n    passthrough!(test_only());",
-                );
-                doc = doc
-                    .occurrence(&[4, 17, 24], &[], &symbol("outside"), 0)
-                    .occurrence(&[5, 17, 26], &[], &symbol("test_only"), 0);
-                for (control_path, function, attribute) in [
-                    ("outside/control.rs", "outside", ""),
-                    ("src/scope_test.rs", "test_only", "#[test]\n"),
-                ] {
-                    let text = format!(
-                        "{attribute}pub fn {function}() {{\n    passthrough!({name}());\n}}\n"
-                    );
-                    let row = i32::from(!attribute.is_empty());
-                    let width = i32::try_from(function.len()).unwrap();
-                    docs.push(
-                        DocSpec::new(control_path)
-                            .occurrence(&[row, 7, 7 + width], &[], &symbol(function), 1)
-                            .symbol(&symbol(function), 26, &[])
-                            .occurrence(&[row + 1, 17, 17 + length], &[], &branch, 0),
-                    );
-                    files.push((control_path.into(), text));
-                }
-                line + 8
-            } else {
-                line + 6
-            };
-            docs.push(
-                doc.occurrence(&[witness_line, 17, 17 + length], &[], &branch, 0)
-                    .occurrence(&[witness_line + 1, 17, 17 + length], &[], &missing, 0),
-            );
-            names.insert(path.clone(), name);
-            files.push((path, source));
-        }
-        entry.push_str("}\npub fn target() {}\npub fn marker() {}\n");
-        docs.push(
-            entry_doc
-                .occurrence(&[98, 7, 13], &[], &symbol("target"), 1)
-                .symbol(&symbol("target"), 26, &[])
-                .occurrence(&[99, 7, 13], &[], &symbol("marker"), 1)
-                .symbol(&symbol("marker"), 26, &[]),
-        );
-        files.push((ENTRY.into(), entry));
-        let files: Vec<_> = files
-            .iter()
-            .map(|(path, text)| (path.as_str(), text.as_str()))
-            .collect();
-        let (temp, identity, topology, snapshot) = publish_reference_docs(&files, docs);
-        let entry = syntax_id(&snapshot, "entry");
-        let target = syntax_id(&snapshot, "target");
-        let branches = names
-            .into_iter()
-            .map(|(path, name)| (path, syntax_id(&snapshot, &name)))
-            .collect();
-        Self {
-            temp,
-            identity,
-            topology,
-            entry,
-            target,
-            branches,
-        }
-    }
 }
 
 pub(super) fn publish_reference_docs(

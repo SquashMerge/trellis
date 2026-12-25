@@ -10,7 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, atomic::AtomicBool, mpsc};
 use trellis::daemon::registry::CheckoutRegistry;
-use trellis::mcp::{OpenedWorkspace, catalog::ToolSet};
+use trellis::mcp::OpenedWorkspace;
 use trellis::store::{
     Store,
     topology::{TopologyRoots, WorkspaceIdentity},
@@ -155,7 +155,6 @@ fn replay(
         .unwrap();
     let mut reader = BufReader::new(client.try_clone().unwrap());
     let opened = OpenedWorkspace::new(identity)
-        .with_tool_set(ToolSet::Default)
         .with_text_results(run.text_results)
         .with_call_workers_for_tests(Default::default());
     let handle = tokio::runtime::Handle::current();

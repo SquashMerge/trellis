@@ -2,20 +2,9 @@
 
 pub use crate::search_model::SearchIndexStatus;
 
-use super::readers::ReadCx;
-use super::{
-    EvidenceToolRead, app_files, projection, search, tools, validated_expected_basis, wire,
-};
+use super::tools;
 
-/// Ordered store hits and arm membership from the same admitted snapshot.
-pub struct SearchResult {
-    pub symbols: crate::store::mcp_read::McpFindWithLines,
-    pub matched_by: Vec<Vec<String>>,
-    pub search_index: SearchIndexStatus,
-    pub role: crate::search_rank::SearchRole,
-}
-
-/// Search has a separate public default from the unchanged find-symbols tool.
+/// Hits one search answers without a `limit`.
 pub const DEFAULT_LIMIT: usize = 10;
 
 /// What the ranking sources of one admitted search read share.
@@ -38,92 +27,6 @@ type Ranked = (
     anyhow::Result<crate::search_rank::SearchRanking>,
     Vec<crate::search_rank::SearchCandidateKey>,
 );
-
-/// `trellis_search_symbols`: the ranked search inside one admitted snapshot, from the
-/// resident matrix head, a cold head (lexical only) or a standalone vector stream.
-pub(super) fn search_read<'a>(
-    cx: ReadCx<'a>,
-    args: &'a serde_json::Map<String, serde_json::Value>,
-) -> Option<EvidenceToolRead<'a>> {
-    let ReadCx {
-        id,
-        root,
-        modern,
-        deadline,
-        cancel,
-        ..
-    } = cx;
-    let query = args["query"].as_str().expect("validated search query");
-    let limit = args.get("limit").map_or(search::DEFAULT_LIMIT, |value| {
-        wire::uint(value).expect("validated search limit") as usize
-    });
-    let role = args
-        .get("role")
-        .map_or(crate::search_rank::SearchRole::Any, |value| {
-            serde_json::from_value(value.clone()).expect("validated search role")
-        });
-    let compact = args.get("compact").and_then(|v| v.as_bool()) == Some(true);
-    let expected = validated_expected_basis(args);
-    let app = args.get("app").and_then(|value| value.as_str());
-    Some(Box::new(move |runtime, response, sampled, prepared| {
-        let prepared = prepared.expect("search query prepared before admission");
-        let mut check = || {
-            if cancel.load(std::sync::atomic::Ordering::Acquire)
-                || runtime.mcp_clock_now() >= deadline
-            {
-                anyhow::bail!("deadline_exceeded: MCP search deadline");
-            }
-            Ok(())
-        };
-        let pin = response.status()?.revision;
-        anyhow::ensure!(
-            expected.is_none_or(|expected| expected == pin),
-            "revision conflict: expected basis differs from admitted head"
-        );
-        // #851: the ranked hits in the app's files, before the limit.
-        let files = match app_files(runtime, response, id, app, &mut check)? {
-            Ok(files) => files,
-            Err(envelope) => return Ok(envelope),
-        };
-        let query = RankedQuery {
-            prepared,
-            query,
-            role,
-            files: files.as_deref(),
-            pin,
-        };
-        let (ranked, search_index) = match ranked_query(id, runtime, response, query, &mut check)? {
-            Ok(ranked) => ranked,
-            Err(envelope) => return Ok(envelope),
-        };
-        let has_more = ranked.hits.len() > limit;
-        let prefix = &ranked.hits[..ranked.hits.len().min(limit)];
-        let keys: Vec<_> = prefix.iter().map(|hit| hit.key.clone()).collect();
-        let matched_by = prefix
-            .iter()
-            .map(|hit| arms(hit).into_iter().map(str::to_owned).collect())
-            .collect();
-        let mut symbols = response.mcp_search_hydrate(&keys, pin, &mut check)?;
-        symbols.has_more = has_more;
-        let tiers = response.mcp_language_tiers()?;
-        projection::search(
-            id,
-            search::SearchResult {
-                symbols,
-                matched_by,
-                search_index,
-                role,
-            },
-            &tiers,
-            root,
-            sampled,
-            modern,
-            compact,
-        )
-        .map_err(|error| anyhow::anyhow!(error))
-        .map(|envelope| envelope.unwrap_or_else(|| tools::failure(id, "range_too_large")))
-    }))
-}
 
 /// The retrieval arms that hold `hit`, lexical first.
 pub(super) fn arms(hit: &crate::search_rank::RankedHit) -> Vec<&'static str> {

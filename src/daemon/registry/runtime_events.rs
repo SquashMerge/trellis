@@ -418,7 +418,7 @@ fn language_state(
     }
 }
 
-/// Each deviating instance of the whole checkout, as an unfiltered `trellis_rules_check`
+/// Each deviating instance of the whole checkout, as an unfiltered `trellis rules check`
 /// evaluates it, keyed by its rule, source and destination, with its rule ID.
 fn deviating_instances(
     config: &crate::rules::Config,

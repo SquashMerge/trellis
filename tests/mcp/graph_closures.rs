@@ -9,7 +9,7 @@ use trellis::{
     graph_query::{
         BoundaryReason, FrontierReason, GraphAnswer, GraphDirection, GraphQuery, GraphResult,
     },
-    mcp::catalog::{OutputSchemas, ToolSet, advertised},
+    mcp::catalog::{OutputSchemas, advertised},
     semantic_evidence as s,
     store::topology::{TopologyRoots, WorkspaceIdentity},
 };
@@ -1139,7 +1139,7 @@ fn explore(
     }
     let answer = session.explore(arguments);
     assert!(answer.get("error").is_none(), "{answer}");
-    let schema = |schemas| advertised(schemas, ToolSet::Default)[0]["outputSchema"].clone();
+    let schema = |schemas| advertised(schemas)[0]["outputSchema"].clone();
     validate_structured_content(
         &[json!({"name":"trellis_explore","structuredContent":answer,
         "fullSchema":schema(OutputSchemas::Full),
@@ -1169,7 +1169,7 @@ async fn closures_give_their_calls_to_the_function_that_contains_them() {
     let mut spec = rust();
     spec.files = vec![("src/a.rs".into(), RUST.into())];
     let (checkout, closure) = checkout_and(&spec, |native| syntax_id(native, "anonymous#0")).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     for detail in ["compact", "full"] {
         let (answer, callees) = explore(
             &mut session,
@@ -1243,7 +1243,7 @@ async fn callees_that_leave_out_closure_calls_are_never_complete() {
         "fn target() {}\nstatic RUN: fn() = || target();\n",
     )]))
     .await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     for detail in ["compact", "full"] {
         let (answer, callees) =
             explore(&mut session, "src/a.rs::RUN", "callees", detail, json!({}));
@@ -1276,7 +1276,7 @@ async fn a_file_modules_callees_are_partial_with_a_closure() {
     )]);
     spec.languages = vec![s::Language::Javascript];
     let (checkout, module) = checkout_and(&spec, module_id).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     // #1852: a compact answer has a code for it, beside the module's own unproven call.
     let short = crate::explore_short::compare(
         &mut session,
@@ -1306,7 +1306,7 @@ async fn a_macro_in_a_left_out_closure_keeps_callees_partial() {
         "macro_rules! run { ($e:expr) => { $e }; }\nfn target() {}\nstatic RUN: fn() = || run!(target());\n",
     )]))
     .await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let (answer, callees) = explore(&mut session, "src/a.rs::RUN", "callees", "full", json!({}));
     let completeness = crate::explore_catalog::completeness(&callees);
     assert_eq!(completeness["status"], "partial", "{answer}");
@@ -1328,7 +1328,7 @@ async fn pages_cross_from_own_calls_to_closure_calls_and_back() {
         bind("middle", 1, "last"),
     ];
     let checkout = checkout(&spec).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let mut more = json!({"limit":1});
     for (offset, (text, in_closure)) in [
         ("each", Value::Null),
@@ -1400,7 +1400,7 @@ async fn the_callers_list_keeps_the_key_of_the_function_around_an_unnamed_one() 
     spec.languages = vec![s::Language::Javascript];
     spec.bindings = vec![bind("anonymous#0", 0, "target")];
     let checkout = checkout(&spec).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let mut callers = |detail: &str| {
         let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol",
             "target":"a.js::target","aspects":["callers"],"detail":detail}));

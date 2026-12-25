@@ -26,7 +26,6 @@ pub(crate) use crate::call_selection::{call_disposition, valid_producer_id};
 use crate::call_selection::{call_disposition_at, endpoint_reason, fresh_direct_target, integrity};
 pub use crate::model::BoundaryReason;
 
-pub const DEFAULT_DEPTH: u64 = 2;
 pub const MAX_DEPTH: u64 = 5;
 pub const DEFAULT_MAX_NODES: u64 = 150;
 pub const MAX_NODES: u64 = 150;
@@ -1257,7 +1256,7 @@ impl Expansion {
     }
 
     /// Inspects the next admitted node's callers: the native name matches that
-    /// `trellis_incoming_calls` lists. The `includeTests` and `app` filters and the depth
+    /// an incoming calls read lists. The `includeTests` and `app` filters and the depth
     /// frontier use each match's stored caller role and path, so a match they remove is
     /// counted without reading its document's evidence.
     fn inspect_callers(

@@ -43,7 +43,7 @@ also stays: search and call graph have separate summary clauses.
 
 The ordered names in [`SPECS`](../../../src/mcp/tools.rs) match `NAMES` in
 [`src/mcp/catalog.rs`](../../../src/mcp/catalog.rs) and the
-[catalog fixture](../../../tests/fixtures/mcp/catalog.json). Both list shapes
+[catalog fixture](../../../tests/fixtures/mcp/default-catalog.json). Both list shapes
 use the same `entries()`. Each `SPECS` entry accepts `workspace`, and each
 fixture input schema has `additionalProperties:false`. The older order in the
 opening paragraph is a prefix. The W6 example extends that prefix with

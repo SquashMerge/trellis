@@ -9,55 +9,15 @@ use crate::daemon::registry::CheckoutEvidence;
 use crate::daemon::view_request::{Shown, ViewTarget};
 use crate::model::{IndexPin, SymbolKind};
 use crate::store::mcp_read::SourceRangeRejected;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 pub const NAME: &str = "trellis_show";
 
-/// The catalog entry: the tool's closed input and output schemas.
+/// The answer both schemas describe; [`super::show_target::entry`] completes the entry.
 const ENTRY: &str = include_str!("show_entry.json");
 
 pub fn entry() -> Value {
     serde_json::from_str(ENTRY).expect("static trellis_show entry must parse")
-}
-
-/// The validated arguments, as the call worker reads them.
-#[derive(Clone, Debug)]
-pub enum Request {
-    Symbol {
-        class: bool,
-        symbol_id: Option<String>,
-        lookup_key: Option<String>,
-    },
-    Source {
-        path: String,
-        line: u64,
-    },
-}
-
-impl Request {
-    /// Arguments that already passed [`super::tools::check`].
-    pub fn from_arguments(args: &Map<String, Value>) -> Self {
-        let text = |field: &str| args.get(field).and_then(Value::as_str).map(str::to_owned);
-        match args["view"].as_str().expect("validated view") {
-            "source" => Self::Source {
-                path: text("path").expect("validated path"),
-                line: super::wire::uint(&args["line"]).expect("validated line"),
-            },
-            view => Self::Symbol {
-                class: view == "class",
-                symbol_id: text("symbolId"),
-                lookup_key: text("lookupKey"),
-            },
-        }
-    }
-
-    fn view(&self) -> &'static str {
-        match self {
-            Self::Symbol { class: true, .. } => "class",
-            Self::Symbol { .. } => "sequence",
-            Self::Source { .. } => "source",
-        }
-    }
 }
 
 /// One outcome's envelope at the admitted basis. Messages are static server text.
@@ -82,59 +42,6 @@ pub(super) const STALE: &str = "expectedBasis is not the current index snapshot.
 pub enum Checked {
     Answer(Value),
     Show(Value, ViewTarget, IndexPin),
-}
-
-/// Checks `request` in the admitted snapshot. Contention and store failures are errors, which
-/// the caller retries or reports with their codes; every other outcome is an answer.
-pub fn check(
-    id: &Value,
-    request: &Request,
-    expected: Option<IndexPin>,
-    response: &CheckoutEvidence,
-) -> anyhow::Result<Checked> {
-    let pin = response.status()?.revision;
-    let view = request.view();
-    let answer = |outcome: &str, message: &str| {
-        Ok(Checked::Answer(envelope(id, pin, view, outcome, message)))
-    };
-    // The deep link's first check: a target read at another snapshot is refused.
-    if expected.is_some_and(|expected| expected != pin) {
-        return answer("stale", STALE);
-    }
-    let checked = match request {
-        Request::Source { path, line } => check_source(response, pin, path, *line)?,
-        Request::Symbol {
-            class,
-            symbol_id,
-            lookup_key,
-        } => {
-            let symbol_id = match (symbol_id, lookup_key) {
-                (Some(symbol_id), _) => symbol_id.clone(),
-                (None, Some(key)) => {
-                    let found = response.mcp_resolve_lookup_with_lines(key, Some(pin))?;
-                    match found.symbols.as_slice() {
-                        [] => {
-                            return answer(
-                                "not_found",
-                                "No indexed declaration has that lookup key.",
-                            );
-                        }
-                        [symbol] => symbol.symbol.declaration.syntax_id.clone(),
-                        _ => {
-                            return answer(
-                                "invalid",
-                                "The lookup key names several declarations. Pass the symbolId of \
-                                 one, from trellis_find_symbols with this lookupKey.",
-                            );
-                        }
-                    }
-                }
-                (None, None) => unreachable!("validated selector"),
-            };
-            check_symbol(response, pin, *class, symbol_id)?
-        }
-    };
-    Ok(checked_answer(id, pin, view, checked))
 }
 
 /// Why a target cannot be shown: the outcome, and its static message.

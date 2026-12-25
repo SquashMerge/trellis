@@ -3,7 +3,6 @@
 //! round trip of each hit's `target` through Explore.
 use crate::explore_catalog::{Checkout, Session, success};
 use serde_json::{Value, json};
-use trellis::mcp::catalog::ToolSet;
 
 const RULES: &str = "version = 1\n\
 [layers.server]\napp = \"srv\"\norder = 1\npaths = [\"src/**\"]\n\
@@ -69,7 +68,7 @@ async fn exact_ties_put_production_first_then_ranked_hits_fill_the_page() {
         ),
     ])
     .await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let answer = search(&mut session, json!({"query":"render"}));
     let rows = hits(&answer);
     let exact = exact(&answer);
@@ -117,7 +116,7 @@ async fn exact_ties_put_production_first_then_ranked_hits_fill_the_page() {
 async fn the_exact_tier_says_whether_the_limit_cut_it() {
     let source = copies("handle", 4);
     let checkout = Checkout::with_files(&[("Cargo.toml", CARGO), ("src/lib.rs", &source)]).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let all = search(&mut session, json!({"query":"HANDLE","limit":4}));
     assert_eq!((exact(&all).len(), status(&all)), (4, "all"), "{all}");
     let name = search(&mut session, json!({"query":"handle","match":"name"}));
@@ -141,7 +140,7 @@ async fn the_exact_tier_is_whole_while_ranked_hits_overflow() {
     let source =
         copies("handle", 2) + "pub fn handle_a() {}\npub fn handle_b() {}\npub fn handle_c() {}\n";
     let checkout = Checkout::with_files(&[("Cargo.toml", CARGO), ("src/lib.rs", &source)]).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     for limit in [3, 2] {
         let answer = search(&mut session, json!({"query":"handle","limit":limit}));
         assert_eq!(hits(&answer).len(), limit, "{answer}");
@@ -175,7 +174,7 @@ async fn an_app_and_role_select_the_exact_tier() {
         (".trellis/rules.toml", RULES),
     ])
     .await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     for (filters, rows, expected) in [
         (json!({"app":"web"}), 1, "all"),
         (json!({"app":"srv"}), 4, "all"),
@@ -232,7 +231,7 @@ async fn name_completeness_counts_unmeasured_source() {
         ("src/d.rs", HIDDEN),
     ])
     .await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let answer = search(&mut session, json!({"query":"render","match":"name"}));
     assert_eq!(hits(&answer).len(), 1, "{answer}");
     let completeness = &answer["data"]["completeness"];
@@ -284,7 +283,7 @@ async fn a_saturated_app_scan_leaves_the_exact_tier_unknown() {
         (".trellis/rules.toml", RULES),
     ])
     .await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let past = search(&mut session, json!({"query":"handle","app":"web"}));
     assert_eq!(
         (exact(&past).len(), status(&past)),
@@ -331,7 +330,7 @@ async fn name_and_meaning_keep_one_order_under_filters() {
         (".trellis/rules.toml", RULES),
     ])
     .await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let targets = |answer: &Value| -> Vec<Value> {
         hits(answer)
             .iter()
@@ -416,7 +415,7 @@ async fn hits_round_trip_through_explore_and_bases_work_in_both_tools() {
         ),
     ])
     .await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let every = search(
         &mut session,
         json!({"query":"sid:v1:","match":"name","limit":50}),
@@ -467,7 +466,7 @@ async fn hits_round_trip_through_explore_and_bases_work_in_both_tools() {
 async fn bad_calls_fail_typed() {
     let checkout =
         Checkout::with_files(&[("Cargo.toml", CARGO), ("src/lib.rs", "pub fn one() {}\n")]).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let long = "q".repeat(257);
     for (arguments, code, message) in [
         (
@@ -540,7 +539,7 @@ async fn structure_and_depth_work_beside_search() {
         ("src/b/mod.rs", "pub fn two() { crate::a::one() }\n"),
     ])
     .await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let found = search(&mut session, json!({"query":"two","match":"name"}));
     assert_eq!(hits(&found)[0]["path"], "src/b/mod.rs", "{found}");
     let mut structure = |fields: Value| {
@@ -582,7 +581,7 @@ async fn structure_and_depth_work_beside_search() {
 async fn a_connection_serves_exactly_explore_search_and_show() {
     let checkout =
         Checkout::with_files(&[("Cargo.toml", CARGO), ("src/lib.rs", "fn a() {}\n")]).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let listed = session.request("tools/list", json!({}));
     let names: Vec<_> = listed["result"]["tools"]
         .as_array()
@@ -591,10 +590,7 @@ async fn a_connection_serves_exactly_explore_search_and_show() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["trellis_explore", "trellis_search", "trellis_show"]);
-    for name in trellis::mcp::catalog::NAMES {
-        if name == "trellis_show" {
-            continue;
-        }
+    for name in ["trellis_outgoing_calls", "trellis_workspace_describe"] {
         let reply = session.request(
             "tools/call",
             json!({"name":name,"arguments":{"schemaVersion":1}}),
@@ -609,9 +605,9 @@ async fn real_answers_fit_both_schemas() {
     use trellis::mcp::catalog::{OutputSchemas, advertised};
     let source = copies("handle", 12);
     let checkout = Checkout::with_files(&[("Cargo.toml", CARGO), ("src/lib.rs", &source)]).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let schema = |schemas| {
-        advertised(schemas, ToolSet::Default)
+        advertised(schemas)
             .into_iter()
             .find(|entry| entry["name"] == "trellis_search")
             .unwrap()["outputSchema"]
@@ -653,8 +649,8 @@ async fn a_search_before_the_index_is_ready_fits_both_schemas() {
     let topology =
         TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
     let (checkout, _release) = Checkout::held(temp, identity, topology).await;
-    let mut session = checkout.session(ToolSet::Default);
-    let schema = |schemas| advertised(schemas, ToolSet::Default)[1]["outputSchema"].clone();
+    let mut session = checkout.session();
+    let schema = |schemas| advertised(schemas)[1]["outputSchema"].clone();
     let pairs: Vec<Value> = ["auto", "name", "meaning"]
         .into_iter()
         .map(|mode| {

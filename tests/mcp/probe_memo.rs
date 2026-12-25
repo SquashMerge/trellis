@@ -3,13 +3,12 @@
 //! and questions need it, and what the memo keeps never changes an answer.
 use crate::{explore_catalog::Checkout, mcp_protocol::published_inactive_checkout};
 use serde_json::{Value, json};
-use trellis::mcp::catalog::ToolSet;
 
 const KEYS: [&str; 4] = ["plain", "in_macro", "in_attribute", "included"];
 
 /// Every answer that probes unmeasured source, for each function. An answer names no time.
 fn answers(checkout: &Checkout) -> Vec<Value> {
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let mut answers = Vec::new();
     for name in KEYS {
         let key = format!("src/lib.rs::{name}");
@@ -89,7 +88,7 @@ async fn a_document_is_lexed_once_and_a_full_memo_changes_no_answer() {
     // and every answer is the same.
     for limit in [0, 1500] {
         runtime.limit_probe_memo_for_tests(limit).unwrap();
-        let mut session = checkout.session(ToolSet::Default);
+        let mut session = checkout.session();
         let before = reads();
         session.explore(
             json!({"schemaVersion":1,"target":"src/lib.rs::in_macro","aspects":["callers"]}),
@@ -123,7 +122,7 @@ async fn shortened_source_fails_with_a_warm_memo() {
     let index = topology.index_db(&identity);
     let checkout = Checkout::published(temp, identity, topology).await;
     let runtime = checkout.runtime().await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let mut ask = || {
         session
             .explore(json!({"schemaVersion":1,"target":"src/lib.rs::target","aspects":["callers"]}))

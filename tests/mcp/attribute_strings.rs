@@ -3,7 +3,6 @@
 //! answers from `complete`, and is named as a candidate. Each case has its own target and its own document.
 use crate::explore_catalog::{Checkout, section};
 use serde_json::{Value, json};
-use trellis::mcp::catalog::ToolSet;
 
 /// `(target, the document that may spell it)`; `NAME` stands for the target.
 type Case = (&'static str, String);
@@ -123,7 +122,7 @@ async fn a_helper_attribute_string_that_spells_the_name_is_not_complete() {
         .map(|(path, text)| (path.as_str(), text.as_str()))
         .collect();
     let checkout = Checkout::with_files(&files).await;
-    let mut explorer = checkout.session(ToolSet::Default);
+    let mut explorer = checkout.session();
 
     for (name, holds) in spelled
         .iter()

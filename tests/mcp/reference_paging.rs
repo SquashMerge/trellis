@@ -7,7 +7,6 @@ use crate::explore_catalog::{
 use crate::graph_query_store::ReferenceCheckout;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use trellis::mcp::catalog::ToolSet;
 
 /// More references than a page of any limit under test holds.
 const REFERENCES: u16 = 12;
@@ -81,7 +80,7 @@ async fn reference_paging_pinned_pages_list_calls_then_every_reference_once() {
         ..
     } = ReferenceCheckout::publish_repeated(true, REFERENCES);
     let checkout = Checkout::published(temp, identity, topology).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     for (aspect, target) in [
         ("callers", "src/endpoint.rs::target"),
         ("callees", "src/lib.rs::caller"),
@@ -145,7 +144,7 @@ async fn reference_paging_counts_the_native_call_and_ends_with_the_stream() {
         ..
     } = ReferenceCheckout::publish_repeated(true, REFERENCES);
     let checkout = Checkout::published(temp, identity, topology).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let end = 1 + u64::from(REFERENCES);
     for (aspect, target) in [
         ("callers", "src/endpoint.rs::target"),

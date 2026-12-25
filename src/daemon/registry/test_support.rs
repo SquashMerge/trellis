@@ -225,16 +225,6 @@ impl CheckoutRuntime {
         self.mcp_clock_now()
     }
 
-    /// Freeze only optional hint accounting. Mandatory call deadlines keep using real time.
-    #[cfg(feature = "test-support")]
-    #[doc(hidden)]
-    /// Freeze the optional-hint clock: it then reads the call's acceptance
-    /// instant plus the advanced skew, so the hint budget and the call
-    /// deadline share one origin however long acceptance took (#131).
-    pub fn freeze_mcp_hint_clock_for_tests(&self) {
-        *self.mcp_hint_clock_origin.lock().unwrap() = Some(Instant::now());
-    }
-
     /// Hold this checkout's next MCP selected read until `hook` returns.
     #[cfg(feature = "test-support")]
     #[doc(hidden)]

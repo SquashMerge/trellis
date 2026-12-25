@@ -22,7 +22,7 @@ import compare
 from compare import Broken, Place
 
 # What each fixture holds: cases, builds, and findings in its `known.txt`. Changing one takes a change here.
-INVENTORY = {"macros": (67, 9, 45), "contexts": (41, 24, 55)}
+INVENTORY = {"macros": (67, 9, 45), "contexts": (41, 24, 44)}
 FIXTURES = tuple(INVENTORY)
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -31,6 +31,8 @@ UNSTABLE = "app"
 DRIVER = "trellis-rust-analyzer-driver"
 PRODUCER = "rust-analyzer"
 PAGE = 2
+# The rows of a callers section, in their order.
+KINDS = ("incoming_call", "producerCalls", "references")
 # The reasons a binding gives when its target is certain: a direct call, or one of another package.
 PROVED = {"none", "external"}
 # What `autoRun` says while a run is on its way. The daemon looks again every 60 seconds at least, so any other state
@@ -53,7 +55,7 @@ def run(argv, env, cwd, log, timeout=2400):
 
 
 class Mcp:
-    """One MCP session with the built Trellis, on one of its tool sets. Leaving it ends the process."""
+    """One MCP session with the built Trellis. Leaving it ends the process."""
 
     def __init__(self, argv, env, workspace, log, patience=300):
         self.next, self.patience, self.unread = 0, patience, b""
@@ -239,20 +241,20 @@ CAUSES = BLOCKING | {"literal", "unverifiedInclude", "included", "macroText"}
 
 
 class Asker:
-    """Reads both forms of an answer, every page at one pin, and checks each page's own numbers.
+    """Reads an answer, every page at one pin, and checks each page's own numbers.
 
     `producer` is the run the answers must come from: its `producerId` and `revisionId`. The run by hand has the
     same two, so `by_hand` is what tells them apart: the hashes of the artifacts it imported.
     `expansions` are the compiler's own.
     """
 
-    def __init__(self, mcp, explorer, basis, sources, producer, by_hand, expansions):
-        self.mcp, self.explorer, self.basis, self.sources, self.producer, self.expansions = mcp, explorer, basis, sources, producer, expansions
+    def __init__(self, mcp, basis, sources, producer, by_hand, expansions):
+        self.mcp, self.basis, self.sources, self.producer, self.expansions = mcp, basis, sources, producer, expansions
         self.by_hand, self.artifact = by_hand, None
-        self.asked, self.containers = {}, None
+        self.asked, self.declared, self.modules = {}, {}, {}
 
     def pinned(self, answer, documents):
-        basis = answer.get("evidenceBasis") or answer.get("basis")
+        basis = answer["basis"]
         if basis != self.basis or answer["catchingUp"]:
             raise Broken(f"an answer from {basis}, not from the checked {self.basis}")
         for doc in documents:
@@ -284,11 +286,7 @@ class Asker:
     def declaration(self, case):
         """The function a case asks about: its ID, and where its name is declared, as the sources say."""
         asked = compare.declared(case, self.sources)
-        answer = self.mcp.call("trellis_find_symbols", query=case["ask"].split("::")[-1], limit=50)
-        documents = answer["data"]["documents"]
-        self.pinned(answer, documents)
-        hits = [s["symbolId"] for s in answer["data"]["symbols"] if s["stableLookupKey"] == case["ask"] and asked == Place(
-                documents[s["doc"]]["document"]["path"], s["nameRange"]["start"], s["nameRange"]["end"])]
+        hits = [s["symbolId"] for s in self.declarations(asked.file) if s["stableLookupKey"] == case["ask"] and s["name range"] == asked]
         if len(hits) != 1:
             raise Broken(f"{case['name']}: Trellis has {len(hits)} functions {case['ask']} at {asked}")
         self.asked[hits[0]] = asked.file
@@ -360,34 +358,78 @@ class Asker:
         want = {"inMacro": macro, "inClosure": caller["kind"] == "anonymousFunction"}
         self.agree(call, {k: row.get(k, "absent") for k in want}, {k: is_so or "absent" for k, is_so in want.items()})
 
-    def scopes(self):
-        """Every declaration of the index that can run code, by ID.
+    def explored(self, target, aspect, **how):
+        """The pages of one section of an Explore answer: each with its offset, its section and its tagged rows."""
+        offset = 0
+        while offset is not None:
+            answer = self.mcp.call("trellis_explore", target=target, aspects=[aspect], detail="full", offset=offset,
+                                   expectedBasis=self.basis, **how)
+            [section] = answer["data"]["sections"]
+            self.pinned(answer, section["meta"]["native"]["documents"] if section["meta"]["native"] else [])
+            offset = yield offset, section
 
-        No tool lists a whole file. A search matches a part of an ID too, so each prefix is asked for
-        until its answer isn't cut.
-        """
-        if self.containers is None:
-            self.containers, ask = {}, ["sid:v1:"]
-            while ask:
-                prefix = ask.pop()
-                answer = self.mcp.call("trellis_find_symbols", query=prefix, limit=50, expectedBasis=self.basis)
-                documents = answer["data"]["documents"]
-                self.pinned(answer, documents)
-                if answer["truncated"]:
-                    ask += [prefix + digit for digit in "0123456789abcdef"]
+    def declarations(self, path):
+        """Every declaration of one file."""
+        if path in self.declared:
+            return self.declared[path]
+        listed, pages = [], self.explored(path, "declaration", kind="file", limit=50)
+        offset, section = next(pages)
+        while True:
+            for tagged in section["rows"]:
+                if tagged["type"] == "membership":
                     continue
-                self.containers |= {s["symbolId"]: {**s, "path": documents[s["doc"]]["document"]["path"]}
-                                    for s in answer["data"]["symbols"] if s["kind"] in compare.CONTAINERS}
-        return self.containers
+                if tagged["type"] != "declaration" or tagged["row"]["document"]["path"] != path:
+                    raise Broken(f"{path}: not a declaration of it: {tagged}")
+                listed.append(self.said(path, tagged["row"]["value"]))
+            after = self.following(offset, section["page"], len(section["rows"]), False)
+            if after is None:
+                break
+            offset, section = pages.send(after)
+        if section["page"]["total"] != offset + len(section["rows"]) or len({s["symbolId"] for s in listed}) != len(listed):
+            raise Broken(f"{path}: {section['page']['total']} declarations, and its pages hold others")
+        self.declared[path] = listed
+        return listed
+
+    @staticmethod
+    def said(path, value):
+        said, name = value["declaration"], value["declaration"]["nameRange"]
+        return {"symbolId": said["syntaxId"], "kind": said["kind"], "role": said["role"], "range": said["range"],
+                "displayKey": value["displayKey"], "stableLookupKey": value["stableLookupKey"], "path": path,
+                "name range": name and Place(path, name["start"], name["end"])}
+
+    def scope(self, path, symbol):
+        """The declaration of one file that a row names as its caller.
+
+        The list of a file has all of them but the file's own module, which calls what a `static` or a `const` runs.
+        Explore has that one under its ID. Nothing else may be missing from the list.
+        """
+        if symbol in (listed := self.scopes(path)):
+            return listed[symbol]
+        if (path, symbol) not in self.modules:
+            try:
+                [(_, section)] = self.explored(symbol, "declaration", limit=50)
+            except Broken as problem:
+                raise Broken(f"the caller {symbol} isn't in {path}, and Explore doesn't know it: {problem}") from problem
+            rows = [t for t in section["rows"] if t["type"] != "membership"]
+            is_module = {"syntaxId": symbol, "kind": "module", "name": None, "ancestors": []}
+            if (len(rows) != 1 or rows[0]["type"] != "declaration" or rows[0]["row"]["document"]["path"] != path
+                    or {k: rows[0]["row"]["value"]["declaration"][k] for k in is_module} != is_module):
+                raise Broken(f"the caller {symbol} is neither in the list of {path} nor its own module: {rows}")
+            self.modules[path, symbol] = self.said(path, rows[0]["row"]["value"])
+        return self.modules[path, symbol]
+
+    def scopes(self, path):
+        """The declarations of one file that can run code, by ID."""
+        return {s["symbolId"]: s for s in self.declarations(path) if s["kind"] in compare.CONTAINERS}
 
     def owner(self, row, path):
         """The caller a row names is the innermost declaration around the call that can run code."""
-        call, call_id, named = row["range"], row["callId"], self.scopes().get(row["ownerSyntaxId"])
+        call, call_id, named = row["range"], row["callId"], self.scope(path, row["ownerSyntaxId"])
         around = lambda outer, inner: outer["start"] <= inner["start"] and inner["end"] <= outer["end"]
-        if (named is None or (named["path"], named["displayKey"], named["role"]) != (path, row["callerDisplayKey"], row["callerRole"])
+        if ((named["path"], named["displayKey"], named["role"]) != (path, row["callerDisplayKey"], row["callerRole"])
                 or not around(named["range"], call)):
             raise Broken(f"{call_id}: the caller {row['callerDisplayKey']}, {row['ownerSyntaxId']}, isn't one around the call: {named}")
-        here = [s for s in self.scopes().values() if s["path"] == path and around(s["range"], call)]
+        here = [s for s in self.scopes(path).values() if around(s["range"], call)]
         if nearer := [s["displayKey"] for s in here if s["range"] != named["range"] and around(named["range"], s["range"])]:
             raise Broken(f"{call_id}: the caller is {row['callerDisplayKey']}, but {nearer} is nearer to the call")
         # A function in no other function, closure or method. Any other caller is also written by hand.
@@ -399,7 +441,7 @@ class Asker:
         """The key a producer call gives its caller: a closure has that of its nearest named function, if one is around it."""
         if named["kind"] != "anonymousFunction":
             return named["stableLookupKey"]
-        around = [s for s in self.scopes().values() if s["path"] == named["path"] and s["kind"] in ("function", "method", "constructor")
+        around = [s for s in self.scopes(named["path"]).values() if s["kind"] in ("function", "method", "constructor")
                   and s["range"]["start"] <= named["range"]["start"] and named["range"]["end"] <= s["range"]["end"]]
         return max(around, key=lambda s: s["range"]["start"])["stableLookupKey"] if around else None
 
@@ -416,6 +458,8 @@ class Asker:
             path = documents[row["doc"]]["document"]["path"]
             self.proven(symbol, row, data)
             tags[row["bindingMatch"]] += 1
+            if row["bindingMatch"] == "pointsElsewhere" and row["boundaryReason"] in PROVED:
+                raise Broken(f"{symbol}: a caller of another function, proven, that should be left out: {row}")
             if row["callId"] in rows:
                 raise Broken(f"one row twice: {row}")
             caller = self.owner(row, path)
@@ -457,11 +501,11 @@ class Asker:
             key = json.dumps([row["document"], row["range"]], sort_keys=True)
             if key in calls:
                 raise Broken(f"one producer call twice: {row}")
-            named = self.scopes().get(row["ownerSyntaxId"], {})
+            named = self.scope(path, row["ownerSyntaxId"])
             # An attribute isn't in the item it stands on, which is the caller.
             of_item = not written and kind != "macroInvocation"
             near = annotated(source, row["range"]["end"]) if of_item else row["range"]
-            caller = self.owner({**row, "range": near, "callId": said, "callerDisplayKey": named.get("displayKey")}, path)
+            caller = self.owner({**row, "range": near, "callId": said, "callerDisplayKey": named["displayKey"]}, path)
             self.marked(said, row, written and kind == "macroInvocation", caller)
             if row["callerLookupKey"] != (called := self.lookup_key(named)):
                 raise Broken(f"{said}: the caller {row['callerLookupKey']} isn't {called}")
@@ -514,72 +558,42 @@ class Asker:
             raise Broken("a last page that says there are more calls")
         return after
 
-    def standalone(self, symbol):
-        rows, calls, references, offset, whole = {}, {}, {}, 0, None
-        while offset is not None:
-            answer = self.mcp.call("trellis_incoming_calls", symbolId=symbol, limit=PAGE, offset=offset,
-                                   expectedBasis=self.basis)
-            data, more = answer["data"], answer["data"]["completeness"]["truncated"]
-            if data["symbolId"] != symbol:
-                raise Broken(f"asked for {symbol}, answered for {data['symbolId']}")
-            self.pinned(answer, data["documents"])
-            self.produced(data)
-            items = data["references"]["items"]
-            made = [row for row in data["callers"] if row["evidenceTier"] == "producer"]
-            native = [row for row in data["callers"] if row["evidenceTier"] != "producer"]
-            if data["callers"] != native + made or data["producerCalls"]["omitted"] != data["producerCalls"]["total"] - len(made):
-                raise Broken(f"{symbol}: producer calls before others, or miscounted: {data['producerCalls']}")
-            self.counted(symbol, self.rows(symbol, data, native, rows), data)
-            self.produced_calls(symbol, made, data["producerCalls"]["provenance"], calls)
-            self.references(symbol, items, data["references"]["provenance"], references)
-            total = data["producerCalls"]["total"], data["references"]["total"]
-            whole = self.steady(whole, data["completeness"], total)
-            offset = self.following(offset, data["page"], len(data["callers"]) + len(items), more)
-            if offset is not None and not more:
-                raise Broken(f"a page that says nothing follows, and goes on at {offset}")
-        if total != (len(calls), len(references)):
-            raise Broken(f"{symbol}: {total} producer calls and references, and its pages hold {len(calls)} and {len(references)}")
-        return self.answer(symbol, rows, calls, references, data, data["completeness"], sum(total))
-
-    def explore(self, symbol):
-        """The same relation as an Explore section."""
-        rows, made, references, offset, whole = {}, {}, {}, 0, None
-        while offset is not None:
-            answer = self.explorer.call("trellis_explore", target=symbol, aspects=["callers"], detail="full", limit=PAGE,
-                                        offset=offset, expectedBasis=self.basis)
-            [section] = answer["data"]["sections"]
+    def callers(self, symbol):
+        """Who calls one function, from every page of its section."""
+        rows, made, references, whole, pages = {}, {}, {}, None, self.explored(symbol, "callers", limit=PAGE)
+        offset, section = next(pages)
+        while True:
             native, tagged = section["meta"]["native"], section["rows"]
             if native["root"]["symbolId"] != symbol:
                 raise Broken(f"asked for {symbol}, and Explore answered for {native['root']['symbolId']}")
-            if odd := {t["type"] for t in tagged} - {"incoming_call", "producerCalls", "references"}:
-                raise Broken(f"{symbol}: Explore lists rows of an unknown type, {sorted(odd)}")
-            self.pinned(answer, native["documents"])
+            kinds = [KINDS.index(t["type"]) if t["type"] in KINDS else None for t in tagged]
+            if None in kinds or kinds != sorted(kinds):
+                raise Broken(f"{symbol}: rows of an unknown type, or out of order: {[t['type'] for t in tagged]}")
             self.produced(native)
-            calls = [t["row"] for t in tagged if t["type"] == "incoming_call"]
+            calls, producer_calls, others = ([t["row"] for t in tagged if t["type"] == kind] for kind in KINDS)
             meta, completeness = native["incoming"], native["incoming"]["completeness"]
+            cited = section["meta"]["referenceProvenance"] or []
             self.counted(symbol, self.rows(symbol, native, calls, rows), meta)
-            self.produced_calls(symbol, [t["row"] for t in tagged if t["type"] == "producerCalls"],
-                                section["meta"]["referenceProvenance"] or [], made)
-            self.references(symbol, [t["row"] for t in tagged if t["type"] == "references"], section["meta"]["referenceProvenance"] or [], references)
+            self.produced_calls(symbol, producer_calls, cited, made)
+            self.references(symbol, others, cited, references)
             whole = self.steady(whole, completeness, section["page"]["total"])
-            more = completeness["truncated"]
-            offset = self.following(offset, section["page"], len(tagged), more)
-            if offset is not None and not more:
-                raise Broken(f"a page that says nothing follows, and goes on at {offset}")
-        return self.answer(symbol, rows, made, references, meta, completeness, section["page"]["total"] - len(rows))
+            after = self.following(offset, section["page"], len(tagged), completeness["truncated"])
+            if after is None:
+                return self.answer(symbol, rows, made, references, completeness, section["page"]["total"])
+            if not completeness["truncated"]:
+                raise Broken(f"a page that says nothing follows, and goes on at {after}")
+            offset, section = pages.send(after)
 
     @staticmethod
-    def answer(symbol, rows, calls, references, meta, completeness, total):
+    def answer(symbol, rows, calls, references, completeness, total):
         """One answer from all its pages. The last page's own counts and status must agree with them."""
-        bound = sum(row["binding"] == "boundHere" for row in rows.values())
-        unproven, omitted = len(rows) - bound, meta.get("pointsElsewhereOmitted", 0)
+        bound, listed = sum(row["binding"] == "boundHere" for row in rows.values()), len(rows) + len(calls) + len(references)
         causes = {c["cause"]: c["count"] for c in completeness["causes"]}
-        if (completeness["boundSites"], total) != (bound, len(calls) + len(references)):
-            raise Broken(f"{symbol}: the answer counts {completeness['boundSites']} bound calls and {total} producer rows, "
-                         f"but its pages hold {bound} and {len(calls) + len(references)}")
-        if not unproven <= completeness["unprovenSites"] <= unproven + omitted:
-            raise Broken(f"{symbol}: the answer counts {completeness['unprovenSites']} unproven calls, lists {unproven} "
-                         f"and leaves out {omitted}")
+        if total != listed:
+            raise Broken(f"{symbol}: the answer counts {total} rows, but its pages hold {listed}")
+        if (completeness["boundSites"], completeness["unprovenSites"]) != (bound, len(rows) - bound):
+            raise Broken(f"{symbol}: the answer counts {completeness['boundSites']} bound calls and {completeness['unprovenSites']} unproven "
+                         f"ones, but its pages hold {bound} and {len(rows) - bound}")
         if causes.keys() - CAUSES or len(causes) != len(completeness["causes"]) or sum(causes.values()) != completeness["gapDocuments"]:
             raise Broken(f"{symbol}: {completeness['gapDocuments']} documents with gaps, and causes {causes}")
         status = ("complete" if not completeness["unprovenSites"] and not completeness["gapDocuments"] else
@@ -596,20 +610,9 @@ class Asker:
             raise Broken(f"{symbol}: marked as a producer call, and none is listed there: {odd}")
         places = lambda kind: sorted((g["path"], g["line"], g["cause"], g.get("region")) for g in completeness[kind])
         return {"status": status, "limits": sorted(completeness["limits"]), "gaps": places("gaps"),
-                "candidates": places("gapCandidates"), "left out": completeness["unprovenSites"] - unproven,
+                "candidates": places("gapCandidates"),
                 "rows": sorted([*rows.values(), *calls.values()], key=str),
                 "references": sorted(references.values())}
-
-
-def same_relation(answer, explored):
-    """Whether Explore lists what the classic answer does, and the callers that one counts and leaves out (#1783).
-
-    Those are unproven callers that point elsewhere. Explore leaves out only the proven ones, so it has none left.
-    """
-    extra = [row for row in explored["rows"] if row not in answer["rows"]]
-    as_classic = {**explored, "rows": [row for row in explored["rows"] if row in answer["rows"]], "left out": len(extra)}
-    return (not explored["left out"] and as_classic == answer
-            and all(row["binding"] == "pointsElsewhere" and row["reason"] not in PROVED for row in extra))
 
 
 def materialize(fixture, into):
@@ -765,19 +768,15 @@ def check(fixture, tools, work):
     try:
         latest, by_hand = index(tools, env, workspace, work)
         indexed = time.monotonic()
-        session = lambda *extra: Mcp([tools["trellis"], "mcp", *extra, "--workspace", str(workspace)], env, workspace,
-                                     work / "mcp.log")
-        # Only a `test-support` build still answers `trellis_incoming_calls` (#1903).
-        with session("--classic-tools") as mcp, session() as explorer:
-            basis = mcp.call("trellis_workspace_describe")["evidenceBasis"]
-            asker = Asker(mcp, explorer, basis, sources, {"producerId": PRODUCER, "revisionId": latest["sourceRevision"]},
+        with Mcp([tools["trellis"], "mcp", "--workspace", str(workspace)], env, workspace, work / "mcp.log") as mcp:
+            pin = lambda: mcp.call("trellis_explore", target=".", kind="workspace", aspects=["declaration"])["basis"]
+            basis = pin()
+            asker = Asker(mcp, basis, sources, {"producerId": PRODUCER, "revisionId": latest["sourceRevision"]},
                           by_hand, compare.expansions([*by_build.values(), *repaired.values()], name))
             for case in cases["case"]:
                 symbol, asked = asker.declaration(case)
                 want = compare.truth(case, asked, by_build, sources, name, repaired)
-                answer, explored = asker.standalone(symbol), asker.explore(symbol)
-                if not same_relation(answer, explored):
-                    found[f"{case['name']}: Explore differs from trellis_incoming_calls"] += 1
+                answer = asker.callers(symbol)
                 statuses[answer["status"]] += 1
                 here = compare.listed(want, answer)
                 proved, places = proved + here[0], places + here[1]
@@ -785,7 +784,7 @@ def check(fixture, tools, work):
                 judged += compare.judge_callers(compare.callers(case, asked.file, sources), answer, sources)
                 for finding, n in judged.items():
                     found[f"{case['name']}: {finding}"] += n
-            after = mcp.call("trellis_workspace_describe")["evidenceBasis"]
+            after = pin()
         if asker.artifact is None:
             raise Broken("no answer has evidence, so none shows which run it comes from")
         unchanged({"index": basis, "producer run": latest, "sources": sources},

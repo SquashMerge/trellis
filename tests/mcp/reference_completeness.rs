@@ -3,7 +3,6 @@
 //! and searched documents of the answer, not to the checkout.
 use crate::explore_catalog::{Checkout, section, success};
 use serde_json::{Value, json};
-use trellis::mcp::catalog::ToolSet;
 
 const RULES: &str = "version = 1\n\
 [layers.core]\norder = 1\npaths = [\"src/provider.rs\"]\n\
@@ -174,7 +173,7 @@ async fn reference_completeness_scopes_outbound_answers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reference_completeness_scopes_inbound_answers() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut explore = checkout.session(ToolSet::Default);
+    let mut explore = checkout.session();
     let answer = explore.explore(
         json!({"schemaVersion":1,"target":"src/provider.rs","aspects":["references"],"detail":"full"}),
     );
@@ -238,7 +237,7 @@ async fn reference_completeness_scopes_inbound_answers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reference_completeness_covers_observed_users() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut explore = checkout.session(ToolSet::Default);
+    let mut explore = checkout.session();
     let answer = explore.explore(
         json!({"schemaVersion":1,"target":"core","kind":"layer","aspects":["rules"],
             "detail":"full"}),
@@ -344,7 +343,7 @@ async fn reference_completeness_keeps_unresolved_sites_inside_the_destinations()
             (".trellis/rules.toml", rules),
         ])
         .await;
-        let mut explore = checkout.session(ToolSet::Default);
+        let mut explore = checkout.session();
         let answer = explore.explore(json!({"schemaVersion":1,"target":"core","kind":"layer",
             "aspects":["rules"],"paths":["src/consumer.rs"],"detail":"full"}));
         success(&answer);
@@ -372,7 +371,7 @@ async fn reference_completeness_keeps_unresolved_sites_inside_the_destinations()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reference_completeness_first_rows_keep_partial_and_complete() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut explore = checkout.session(ToolSet::Default);
+    let mut explore = checkout.session();
     for (target, status, gaps) in [
         ("src/facade.rs", "complete", Some(0)),
         ("src/consumer.rs", "partial", Some(1)),
@@ -435,7 +434,7 @@ async fn reference_completeness_without_a_file_covers_apps_and_an_empty_index() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_sections_without_a_selected_file_are_not_complete() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut explore = checkout.session(ToolSet::Default);
+    let mut explore = checkout.session();
     // A compact header (#1852) has no note: its `limits` say it.
     let none = |completeness: &Value| match completeness["note"].as_str() {
         Some(note) => note.starts_with("No indexed file"),
@@ -559,7 +558,7 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
         ("src/other.rs", "pub fn other() {}\n"),
     ])
     .await;
-    let mut explore = checkout.session(ToolSet::Default);
+    let mut explore = checkout.session();
     for (paths, searched) in [("src/other.rs", false), ("src/gap.rs", true)] {
         let answer = explore.explore(json!({"schemaVersion":1,"target":"src/gap.rs::opaque",
             "aspects":["callers","callees"],"paths":[paths]}));
@@ -592,7 +591,7 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
 
     // Files of another language can't hold a caller, so they are no file to search either.
     let checkout = Checkout::new().await;
-    let mut explore = checkout.session(ToolSet::Default);
+    let mut explore = checkout.session();
     let answer = explore.explore(json!({"schemaVersion":1,"target":"src/lib.rs::target",
         "aspects":["callers"],"paths":["web/**"]}));
     success(&answer);
@@ -608,7 +607,7 @@ async fn explore_sections_that_paths_leave_empty_say_so() {
     let mut files = crate::explore_catalog::files();
     files.push(("web/empty.js", ""));
     let checkout = Checkout::with_files(&files).await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     for detail in ["compact", "full"] {
         for (target, kind, aspect) in [
             ("src/main.rs::health", "symbol", "source"),
@@ -705,7 +704,7 @@ async fn explore_relations_over_an_empty_index_are_not_complete() {
     ])
     .await;
     let whole = references(&empty, json!({"groupBy":"package"})).await;
-    let mut session = empty.session(ToolSet::Default);
+    let mut session = empty.session();
     for (target, kind, aspect, views) in [
         (".", "workspace", "structure", &["out"][..]),
         ("core", "layer", "structure", &["out"][..]),

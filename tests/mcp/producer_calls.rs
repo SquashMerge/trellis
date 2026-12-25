@@ -7,7 +7,6 @@ use crate::explore_catalog::{
 use crate::graph_query_store::{MacroLine, ReferenceCheckout};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use trellis::mcp::catalog::ToolSet;
 
 /// In-macro uses of `target` inside `caller`: the first [`CALLS`] are calls.
 const USES: u16 = 5;
@@ -63,7 +62,7 @@ fn explored(session: &mut Session, target: &str, aspect: &str, detail: &str) -> 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn producer_calls_follow_the_native_calls_with_their_place_and_caller() {
     let world = published(CALLS).await;
-    let mut session = world.checkout.session(ToolSet::Default);
+    let mut session = world.checkout.session();
     for (aspect, target) in [("callers", TARGET), ("callees", CALLER)] {
         let compact = expanded_rows(&explored(&mut session, target, aspect, "compact"));
         let types: Vec<_> = compact.iter().map(|row| text(&row["type"])).collect();
@@ -142,7 +141,7 @@ async fn producer_calls_change_no_completeness_and_mark_their_own_candidate() {
     let mut answers = Vec::new();
     for calls in [0, CALLS] {
         let world = published(calls).await;
-        let mut session = world.checkout.session(ToolSet::Default);
+        let mut session = world.checkout.session();
         let native = |section: Value, direction: &str| section["meta"]["native"][direction].clone();
         let incoming = explored(&mut session, TARGET, "callers", "full");
         let outgoing = explored(&mut session, CALLER, "callees", "full");
@@ -192,7 +191,7 @@ const LISTED: &str = "; 3 producer calls also listed, not counted.";
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_with_only_producer_callers_does_not_read_as_no_callers() {
     let world = published_with(false, CALLS).await;
-    let mut session = world.checkout.session(ToolSet::Default);
+    let mut session = world.checkout.session();
     let check = |completeness: &Value, relation: &str, short: bool| {
         assert_eq!(
             completeness["status"], "partial",
@@ -250,7 +249,7 @@ fn assert_marked(rows: &[&Value], completeness: &Value) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_page_marks_its_first_call_row_native_or_producer() {
     let world = published(CALLS).await;
-    let mut session = world.checkout.session(ToolSet::Default);
+    let mut session = world.checkout.session();
     for (relation, target) in [("callers", TARGET), ("callees", CALLER)] {
         for detail in ["compact", "full"] {
             // One native call, then the producer calls, then the references.
@@ -278,7 +277,7 @@ async fn every_page_marks_its_first_call_row_native_or_producer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_sections_list_producer_calls_between_calls_and_references() {
     let world = published(CALLS).await;
-    let mut session: Session = world.checkout.session(ToolSet::Default);
+    let mut session: Session = world.checkout.session();
     for (aspect, target) in [("callers", TARGET), ("callees", CALLER)] {
         for detail in ["compact", "full"] {
             let mut listed = None;
@@ -345,7 +344,7 @@ async fn explore_counts_a_later_page_of_native_and_producer_rows() {
         name: "target",
     }))
     .await;
-    let mut session = world.checkout.session(ToolSet::Default);
+    let mut session = world.checkout.session();
     let mut page = |offset: usize, basis: Option<&Value>| {
         let mut args = json!({"schemaVersion":1,"kind":"symbol","target":"src/lib.rs::caller",
             "aspects":["callees"],"offset":offset});
@@ -432,7 +431,7 @@ async fn explore_short_text_page_cut_among_producer_rows_is_disclosed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_generated_call_is_listed_at_its_macro_without_a_callee_text() {
     let world = published_from(ReferenceCheckout::publish_generated(USES, CALLS)).await;
-    let mut session = world.checkout.session(ToolSet::Default);
+    let mut session = world.checkout.session();
     for (aspect, target) in [("callers", TARGET), ("callees", CALLER)] {
         let compact = explored(&mut session, target, aspect, "compact");
         let calls = rows(&compact, "producerCalls");
@@ -441,6 +440,7 @@ async fn a_generated_call_is_listed_at_its_macro_without_a_callee_text() {
             assert_eq!(row["line"], 4 + index, "{row}");
             assert_eq!(row["calleeText"], Value::Null, "{row}");
             assert_eq!(row["expansion"]["origin"], "definitionBody", "{row}");
+            assert_eq!(row["expansion"]["trigger"], "macroInvocation", "{row}");
         }
         assert_eq!(rows(&compact, "references").len(), usize::from(USES));
         if aspect == "callers" {
@@ -521,7 +521,7 @@ async fn a_candidate_is_marked_by_its_exact_place_on_the_line() {
             name,
         }))
         .await;
-        let mut session = world.checkout.session(ToolSet::Default);
+        let mut session = world.checkout.session();
         for detail in ["compact", "full"] {
             let target = format!("src/endpoint.rs::{name}");
             let answer = explored(&mut session, &target, "callers", detail);
@@ -553,7 +553,7 @@ async fn a_call_an_inactive_cfg_strips_is_listed_and_settles_nothing() {
             name: "target",
         }))
         .await;
-        let mut session = world.checkout.session(ToolSet::Default);
+        let mut session = world.checkout.session();
         let section = explored(&mut session, TARGET, "callers", "full");
         assert_eq!(rows(&section, "producerCalls").len(), 1, "{section}");
         assert_eq!(rows(&section, "incoming_call").len(), 1, "{section}");
@@ -579,7 +579,7 @@ async fn a_producer_call_in_a_closure_names_the_function_around_it() {
         name: "target",
     }))
     .await;
-    let mut session = world.checkout.session(ToolSet::Default);
+    let mut session = world.checkout.session();
     for detail in ["compact", "full"] {
         for (aspect, target) in [("callers", TARGET), ("callees", CALLER)] {
             let section = explored(&mut session, target, aspect, detail);

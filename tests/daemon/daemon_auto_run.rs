@@ -512,7 +512,6 @@ impl Mcp {
             .attach_marker()
             .unwrap();
         let workspace = trellis::mcp::OpenedWorkspace::new(identity)
-            .with_tool_set(trellis::mcp::catalog::ToolSet::Default)
             .with_call_workers_for_tests(Default::default())
             .with_transport_hooks_for_tests(hooks);
         let (registry, handle) = (auto.registry.clone(), tokio::runtime::Handle::current());

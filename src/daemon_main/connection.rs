@@ -259,14 +259,6 @@ fn open_mcp_workspace(
         Some(serde_json::Value::Bool(true)) => mcp::catalog::OutputSchemas::Full,
         Some(_) => anyhow::bail!("invalid MCP attach: fullOutputSchemas is not a boolean"),
     };
-    #[cfg(feature = "test-support")]
-    let tool_set = if request.payload.get("classicTools").is_some() {
-        mcp::catalog::ToolSet::Classic
-    } else {
-        mcp::catalog::ToolSet::Default
-    };
-    #[cfg(not(feature = "test-support"))]
-    let tool_set = mcp::catalog::ToolSet::Default;
     // `trellis mcp --text-results` (#1852); absent means the default mode.
     let text_results = match request.payload.get("textResults") {
         None | Some(serde_json::Value::Bool(false)) => false,
@@ -346,7 +338,6 @@ fn open_mcp_workspace(
     })?;
     Ok(mcp::OpenedWorkspace::new(identity)
         .with_output_schemas(schemas)
-        .with_tool_set(tool_set)
         .with_text_results(text_results))
 }
 
