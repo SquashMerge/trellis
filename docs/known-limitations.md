@@ -28,6 +28,15 @@ An eligible `producer run` import uses witnessed catch-up only while its inputs 
 
 ## Evidence
 
+### What `complete` leaves out
+
+A `complete` answer about calls accounts for every call that Trellis can see by name. Some uses have no such name, and don't make the answer `partial`. `completeness.limits` lists them with every answer:
+
+- **For callers:** aliases, function values, re-exports, dynamic dispatch, implicit calls and procedural macros.
+- **For callees:** function values, dynamic dispatch, implicit calls and procedural macros.
+
+So a function that is only passed as a callback, or reached only through an interface, can have 0 callers in a `complete` answer. Search for its references before you treat it as unused. A `complete` answer about references has limits of its own, by language, and also lists them.
+
 ### Rust macros
 
 **From your source alone,** Trellis doesn't expand macros. It parses the arguments of this fixed list and measures calls inside them:
@@ -39,7 +48,7 @@ An eligible `producer run` import uses witnessed catch-up only while its inputs 
 
 Everything else stays opaque, including `json!`, your own macros, macro definitions, and attributes. Format strings that name arguments, and named-argument names, also remain gaps inside the measured macros; an argument list that cannot be parsed within the bounds stays opaque. These gaps can make a file [partial](quickstart.md#partial).
 
-**With rust-analyzer's [resident server](quickstart.md#keep-evidence-fresh-with-a-resident-server),** answers about calls also list calls inside other macros and calls that a macro writes itself. These limits remain:
+**With rust-analyzer's [resident server](quickstart.md#keep-evidence-fresh-with-a-resident-server),** the lists of a function's callers and callees also include calls inside other macros and calls that a macro writes itself. These limits remain:
 
 - **Only the server finds them.** A manual `producer run` doesn't, and neither does an automatic run that couldn't use the server; after such an automatic run, Trellis says that calls written by macros may be missing. With the server set up, Trellis follows each manual run with an automatic one that adds them.
 - **Functions that a macro creates aren't listed as declarations,** so calls to them have no target ([#1690](https://github.com/SquashMerge/trellis/issues/1690)).
