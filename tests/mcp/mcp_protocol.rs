@@ -2821,7 +2821,7 @@ fn the_workspace_answer_is_exact() {
     let label = root.file_name().unwrap().to_str().unwrap();
     let page = json!({"offset":0,"nextOffset":null,"total":1});
     let limits = json!({"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,
-        "sourceLines":200,"defaultLimit":20,"callDefaultLimit":6,"maxLimit":50,
+        "sourceLines":200,"defaultLimit":20,"maxLimit":50,
         "pageBytes":24576,"calleeTextBytes":1024,"hintWorkMs":1000,"deadlineMs":5000,
         "concurrency":8});
     let labels = json!({"partial":true,"semanticStatus":[],"truncated":false,

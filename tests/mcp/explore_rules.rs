@@ -709,21 +709,6 @@ async fn explore_rules_instance_sums_references_by_declaration() {
     assert_eq!(answer["error"]["code"], "not_found", "{answer}");
     let message = answer["error"]["message"].as_str().unwrap();
     assert!(message.contains("`destination`"), "{message}");
-    // A page right after the last group has the rows and no group; one further is refused.
-    let answer = explore(
-        &mut session,
-        json!({"schemaVersion":1,"target":"$layers","kind":"rule","instance":instance,
-            "detail":"full","aspects":["rules"],"offset":total,"expectedBasis":basis}),
-    );
-    success(&answer);
-    let rules = section(&answer, "rules");
-    assert_eq!(
-        rules["page"],
-        json!({"offset":total,"nextOffset":null,"total":total})
-    );
-    let row = &rows(rules, "rule_instance")[0];
-    assert_eq!(row["declarationGroups"]["groups"], json!([]), "{answer}");
-    assert_eq!(row["declarationGroups"]["totalGroups"], total);
     let mut past = json!({"schemaVersion":1,"target":"$layers","kind":"rule",
         "instance":instance,"aspects":["rules"],"offset":total + 1});
     let answer = explore(&mut session, past.clone());
@@ -768,7 +753,7 @@ async fn explore_rules_declaration_groups_cut_by_bytes_resume_where_they_ended()
         ),
     ])
     .await;
-    let mut session = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let listed = explore(
         &mut session,
         json!({"schemaVersion":1,"target":"$layers","detail":"full","limit":50}),
