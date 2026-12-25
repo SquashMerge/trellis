@@ -640,7 +640,7 @@ impl ArchitectureContext {
             .data)
     }
 
-    /// The classic prepared checkout check, using this attempt's admitted response,
+    /// The prepared checkout check, using this attempt's admitted response,
     /// captured configuration and published core. Unlike target checks, path globs go
     /// directly to the checker and no per-file governance is computed.
     pub fn workspace_rules(

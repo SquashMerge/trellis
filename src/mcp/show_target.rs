@@ -89,7 +89,7 @@ pub(super) fn reader<'a>(
                 Value::Array(lookup_candidates::candidates(
                     target,
                     response,
-                    Some(inventories),
+                    inventories,
                     &mut check,
                 )?)
             } else {

@@ -23,10 +23,10 @@ pub(super) fn answer(
     let mut candidates = lookup_candidates::candidates(
         literal,
         response,
-        Some(Inventories {
+        Inventories {
             documents,
             configuration: Some(configuration),
-        }),
+        },
         check,
     )?;
     // #1783: without a kind, a path the index does not hold may be a file about to be written.

@@ -131,7 +131,7 @@ pub struct RankedMetricsRow {
     pub kind: String,
     pub role: DeclarationRole,
     pub value: usize,
-    /// Cognitive, cyclomatic, LOC and parameters, without changing the classic wire row.
+    /// Cognitive, cyclomatic, LOC and parameters, left out of the wire row.
     #[serde(skip)]
     pub(crate) scores: [usize; 4],
 }
@@ -394,10 +394,10 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let classic = response
+            let whole = response
                 .ranked_metrics_at(&RankedMetricsOptions::new(metric), &mut || Ok(()))
                 .unwrap();
-            let expected: Vec<_> = classic
+            let expected: Vec<_> = whole
                 .declarations
                 .into_iter()
                 .filter(|row| row.path == selected.path)
