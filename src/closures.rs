@@ -100,8 +100,8 @@ fn depth(declaration: &Declaration) -> usize {
 ///
 /// What `holder` may be in says that it is such a name. A JavaScript variable in a class is
 /// local to its `static` block; a Python variable in a variable is `b` of `a = b = …`. An
-/// unnamed `function` around the name doesn't count (#1886). `around` are the declarations
-/// around `holder`.
+/// unnamed `function` around top-level code doesn't count (#1886): one with only namespaces and
+/// other such functions around it. `around` are the declarations around `holder`.
 fn may_name_value(around: &[&Declaration], holder: &Declaration, closure: &Declaration) -> bool {
     let within: &[&str] = match (holder.document.language.as_str(), holder.kind.as_str()) {
         ("javascript" | "typescript", "variable") => &["namespace"],
@@ -110,10 +110,14 @@ fn may_name_value(around: &[&Declaration], holder: &Declaration, closure: &Decla
         ("python", "variable") => &["type"],
         _ => return false,
     };
+    let mut top_level = true;
     holder.range.end == closure.range.end
         && holder.ancestors.iter().enumerate().all(|(depth, key)| {
+            if top_level && is_unnamed_ancestor(key, depth, around.iter().copied()) {
+                return true;
+            }
+            top_level &= key.kind == "namespace";
             within.contains(&key.kind.as_str())
-                || is_unnamed_ancestor(key, depth, around.iter().copied())
         })
 }
 

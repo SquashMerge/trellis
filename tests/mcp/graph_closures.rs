@@ -443,6 +443,78 @@ fn unnamed_function_expressions_are_closures() {
     }
 }
 
+/// #1886: a class field is the function of its closure at file level, also in an unnamed
+/// `function` around the file's code, and not in the value of another name.
+#[test]
+fn a_class_field_in_a_function_isnt_a_file_level_name() {
+    let class = "class B { load = () => target(); } return B;";
+    for (code, owner, holder) in [
+        (
+            format!("const api = function () {{ {class} }};"),
+            "anonymous#1",
+            Some("api"),
+        ),
+        (
+            "const api = function () { return class { load = () => target(); }; };".into(),
+            "anonymous#1",
+            Some("api"),
+        ),
+        (
+            format!("class A {{ api = function () {{ {class} }}; }}"),
+            "anonymous#1",
+            Some("api"),
+        ),
+        (
+            format!("const api = {{ fn: function () {{ {class} }} }};"),
+            "anonymous#1",
+            None,
+        ),
+        (
+            format!("(function () {{ {class} }})();"),
+            "anonymous#1",
+            Some("load"),
+        ),
+        // A named function or a method around it hides the name by itself.
+        (
+            format!("function api() {{ {class} }}"),
+            "anonymous#0",
+            Some("api"),
+        ),
+        (
+            format!("class A {{ api() {{ {class} }} }}"),
+            "anonymous#0",
+            Some("api"),
+        ),
+    ] {
+        for (language, path) in [
+            (s::Language::Javascript, "a.js"),
+            (s::Language::Typescript, "a.ts"),
+        ] {
+            let text = format!("function target() {{}}\n{code}\n");
+            let mut spec = Spec::new(&[(path, &text)]);
+            spec.languages = vec![language];
+            spec.bindings = vec![bind(owner, 0, "target")];
+            let published = publish(&spec);
+            let callers = published.callers("target");
+            let mut expected = vec![("target", 0), ("||", 1)];
+            expected.extend(holder.map(|name| (name, 1)));
+            assert_eq!(nodes(&callers), expected, "{text}");
+            assert_eq!(callers.partial, holder.is_none(), "{text}");
+            if code.contains("api") {
+                let callees = published.callees("api");
+                let linked = holder.is_some();
+                assert_eq!(nodes(&callees).contains(&("target", 1)), linked, "{text}");
+                let left_out = callees
+                    .frontier
+                    .iter()
+                    .any(|row| row.reason == FrontierReason::Closure);
+                assert_eq!(left_out, !linked, "{text}");
+                assert_eq!(callees.partial, !linked, "{text}");
+            }
+        }
+    }
+}
+
 /// A closure that no named function holds stops a caller graph, which says so and is partial.
 #[test]
 fn closures_without_a_function_stop_the_walk_and_say_so() {

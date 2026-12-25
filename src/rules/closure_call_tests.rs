@@ -159,6 +159,10 @@ fn a_call_in_an_unnamed_function_still_deviates() {
     let text = "function forbidden() {}\n(function () { const load = () => forbidden(); function boot() { load(); } })();\n";
     let load = instance_of("forbid", "{name='load'}", &source("src/a.js", text, true));
     assert_eq!(load["status"], "deviates");
+    // A class field in the value of `api` isn't one: its calls count for `api`.
+    let text = "function forbidden() {}\nconst api = function () { class B { load = () => forbidden(); } return B; };\n";
+    let api = instance_of("forbid", "{name='api'}", &source("src/a.js", text, true));
+    assert_eq!(api["status"], "deviates");
 }
 
 /// #1886: the caller in a call's evidence is the function around an unnamed `function`, as
