@@ -412,6 +412,9 @@ pub fn describe(
       "warnings":[],"partial":partial,"truncated":false,"truncationReason":null})
 }
 
+/// #1941: what the workspace overview suggests next.
+const NEXT_CALL: &str = "To list the callers of a function, pass `target:\"<path>::<name>\"`, `kind:\"symbol\"` and `aspects:[\"callers\"]`.";
+
 /// Explore's workspace inventory, over describe's projection and one passive app
 /// sample. The mandatory prefix is separate from the pageable app/no-app population.
 pub fn workspace_inventory(
@@ -451,9 +454,19 @@ pub fn workspace_inventory(
                 json!({"fileCount":apps["noApp"]["fileCount"]}),
             ));
         }
+        // #1941: the largest first, else in inventory order.
+        items.sort_by_key(|item| {
+            let row = &item["row"];
+            let count = if item["type"] == "app" {
+                &row["app"]["fileCount"]
+            } else {
+                &row["fileCount"]
+            };
+            std::cmp::Reverse(count.as_u64())
+        });
     }
     let meta = json!({"workspaceLabel":data["workspaceLabel"],"limits":data["limits"],
-        "apps":{"state":apps["state"]}});
+        "apps":{"state":apps["state"]},"next":NEXT_CALL});
     (fixed, items, meta)
 }
 

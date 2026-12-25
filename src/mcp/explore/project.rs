@@ -703,6 +703,18 @@ impl Section {
             meta["labels"] = label_union(&meta["labels"], &none)?;
         }
         let next = self.next(&range);
+        if let Rows::Workspace { apps, .. } = &self.rows
+            && meta["workspace"]["apps"]["state"] == "ready"
+        {
+            // #1941: rows after this page are said to be left out, not only paged.
+            let count = |rows: &[Value]| rows.iter().filter(|row| row["type"] == "app").count();
+            meta["workspace"]["apps"]["total"] = json!(count(apps));
+            meta["workspace"]["apps"]["omitted"] = json!(count(&apps[range.end..]));
+            if next.is_some() {
+                meta["labels"]["truncated"] = json!(true);
+                meta["labels"]["truncationReason"] = json!("limit");
+            }
+        }
         if next.is_some() && !matches!(self.rows, Rows::Workspace { .. }) && !self.architecture {
             meta["labels"]["partial"] = json!(true);
             meta["labels"]["truncated"] = json!(true);

@@ -76,11 +76,11 @@ fn workspace(session: &mut Session) -> Value {
     declaration
 }
 
+/// The apps in inventory order; the workspace lists the largest first (#1941).
 fn apps(session: &mut Session) -> Vec<Value> {
-    rows(&workspace(session), "app")
-        .into_iter()
-        .map(|row| row["app"].clone())
-        .collect()
+    let mut rows = rows(&workspace(session), "app");
+    rows.sort_by_key(|row| row["identity"]["ordinal"].as_u64());
+    rows.into_iter().map(|row| row["app"].clone()).collect()
 }
 
 fn names(apps: &[Value]) -> Vec<(&str, &str)> {
