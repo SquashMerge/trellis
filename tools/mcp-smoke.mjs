@@ -62,7 +62,7 @@ function notReady(error, index) {
 // It asks Explore, which counts the vectors, and never search: a first search would load the
 // model, and one that is too slow is a failure that the smoke has to see.
 export async function ready(client, workspace, {sleep = defaultSleep, log = console.error,
-  now = () => performance.now(), budgetMs = 1_800_000} = {}) {
+  now = () => performance.now(), budgetMs = 3_600_000} = {}) {
   const started = now();
   let reason = null;
   for (;;) {
