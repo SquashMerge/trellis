@@ -2127,7 +2127,7 @@ for (const entry of entries.filter(e => ['trellis_rules_check','trellis_rules_ex
                 "Dependencies:",
                 "Pointer:",
                 "is the source of truth",
-                "trellis_rules_check",
+                "trellis rules check checks a change against it",
                 "peers=\"allow\"",
                 "shared_outbound=\"allow\"",
                 "each marker a whole line of its own",
@@ -2155,8 +2155,8 @@ for (const entry of entries.filter(e => ['trellis_rules_check','trellis_rules_ex
         ] {
             let first = instructions(&prompt_with_apps(apps.clone()));
             assert!(first.contains(
-                "4. Pull exact file-level edges from trellis_references only when writing \
-                 baseline exceptions.\n5. With the rules diff, propose a short summary block"
+                "4. Pull exact file-level edges from trellis_explore directory or file references \
+                 sections only when writing baseline exceptions.\n5. With the rules diff, propose a short summary block"
             ));
             assert!(first.contains(&begin) && first.contains(&end));
             assert!(first.starts_with(
