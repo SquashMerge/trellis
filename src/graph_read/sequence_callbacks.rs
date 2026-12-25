@@ -191,7 +191,6 @@ impl Enrichment<'_, '_> {
     ) -> Result<()> {
         let mut at = 0;
         while at < steps.len() {
-            self.source.check_work()?;
             let step = &mut steps[at];
             if step.hidden || step.kind == crate::behavior::CALLBACK_KIND {
                 at += 1;
@@ -262,7 +261,7 @@ impl Enrichment<'_, '_> {
                 self.participants.len(),
                 self.warnings.len(),
                 self.nodes.len(),
-                self.edges.len(),
+                self.calls.len(),
                 self.expanded.clone(),
                 self.limits.clone(),
                 self.truncated,
@@ -360,7 +359,7 @@ impl Enrichment<'_, '_> {
         let added = self.participants.split_off(participants);
         self.warnings.truncate(warnings);
         self.nodes.truncate(nodes);
-        self.edges.truncate(edges);
+        self.calls.truncate(edges);
         self.expanded = expanded;
         self.limits = limits;
         self.truncated = truncated;

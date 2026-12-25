@@ -1,49 +1,41 @@
 #![cfg(feature = "test-support")]
-//! Store-backed call-graph reads: one admitted snapshot, trusted published evidence.
+//! Store-backed reads of calls (Sequence, the CLI query, Explore's callees and line navigation):
+//! one admitted snapshot, trusted published evidence.
 use anyhow::Result;
 use std::{
-    io::{Read, Write},
     path::{Path, PathBuf},
     process::Command,
-    time::{Duration, Instant},
 };
 use trellis::{
-    graph_query::{
-        BoundaryReason, FrontierReason, GraphAnswer, GraphQuery, GraphResult, GraphSource, Visit,
-        WarningCode,
-    },
+    graph_query::{BoundaryReason, WarningCode},
     semantic_evidence::{self as s, CoverageState, Dispatch},
     store::Store,
 };
 
+use crate::callees::{self, Callees};
 use crate::graph_fixtures;
 use crate::semantic_batch_support;
-use graph_fixtures::{Bind, Publisher, Spec, bind, fanout_source, syntax_id};
+use graph_fixtures::{Bind, Publisher, Spec, bind, syntax_id};
 use semantic_batch_support::{BatchFixture, DocSpec};
 
 const CHAIN: &str = "fn a() { b(); }\nfn b() { c(); }\nfn c() {}\n";
 
-fn query(root: &str, producer: bool) -> GraphQuery {
-    GraphQuery {
-        root_syntax_id: root.into(),
-        semantic_producer_id: producer.then(|| graph_fixtures::PRODUCER.into()),
-        depth: 2,
-        max_nodes: 150,
-        max_calls: 500,
-        include_external: true,
-        include_tests: true,
-        app_paths: None,
-    }
+/// The callees of `declaration` at the head, with the fixture producer's evidence.
+fn try_callees(store: &Store, declaration: &str) -> Result<Callees> {
+    let head = store.index_baseline()?;
+    callees::callees(store, head, Some(graph_fixtures::PRODUCER), declaration)
 }
 
-fn run(store: &Store, query: &GraphQuery) -> Result<GraphAnswer> {
-    store
-        .evidence_response()?
-        .graph_query(query, None, &mut || Ok(()))
+fn callees(store: &Store, declaration: &str) -> Callees {
+    try_callees(store, declaration).unwrap()
 }
 
-fn result(answer: GraphAnswer) -> GraphResult {
-    answer.outcome.expect("contract success")
+/// The binding of the only call.
+fn only(callees: &Callees) -> &trellis::store::CallSemantic {
+    let [Some(bound)] = &callees.semantic.calls[..] else {
+        panic!("one bound call: {:?}", callees.semantic.calls);
+    };
+    bound
 }
 
 fn index_db(state: &Path) -> PathBuf {
@@ -64,145 +56,8 @@ fn workspace() -> (tempfile::TempDir, tempfile::TempDir) {
     (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap())
 }
 
-fn warning_keys(result: &GraphResult) -> Vec<(WarningCode, Option<String>)> {
-    result
-        .warnings
-        .iter()
-        .map(|w| (w.code, w.provenance_id.clone()))
-        .collect()
-}
-
-#[test]
-fn graph_answer_is_single_revision_at_head() {
-    let (state, root) = workspace();
-    let mut publisher = Publisher::open(state.path(), root.path());
-    let mut spec = Spec::new(&[("a.rs", "fn a() { b(); }\nfn b() {}\nfn c() {}\n")]);
-    spec.bindings = vec![bind("a", 0, "b")];
-    let r1 = publisher.publish(&spec);
-    let mut spec = Spec::new(&[("a.rs", "fn a() { c(); }\nfn b() {}\nfn c() {}\n")]);
-    spec.bindings = vec![bind("a", 0, "c")];
-    let r2 = publisher.publish(&spec);
-    assert_ne!(r1, r2);
-    let native = publisher.native();
-    let revision = native.revision.id.clone();
-    let answer = run(&publisher.store, &query(&syntax_id(native, "a"), true)).unwrap();
-    assert_eq!(answer.basis, r2);
-    assert_eq!(answer.requested.revision_id, revision);
-    assert_eq!(
-        answer.requested.source_set_id,
-        native.revision.source_set_id
-    );
-    let result = result(answer);
-    assert_eq!(result.resolved_revision_id, revision);
-    let ids: Vec<_> = result
-        .nodes
-        .iter()
-        .map(|n| n.declaration.syntax_id.clone())
-        .collect();
-    assert_eq!(ids, vec![syntax_id(native, "a"), syntax_id(native, "c")]);
-    assert_eq!(result.edges.len(), 1);
-    assert_eq!(result.edges[0].visit, Visit::New);
-    assert_eq!(result.edges[0].to, Some(syntax_id(native, "c")));
-    for node in &result.nodes {
-        assert_eq!(*node.declaration.revision_id, *revision);
-    }
-    for edge in &result.edges {
-        assert_eq!(*edge.call.revision_id, *revision);
-        let binding = edge.binding.as_ref().unwrap();
-        assert_eq!(binding.join.anchor.revision_id, revision);
-    }
-    assert!(!result.coverage.is_empty() && !result.provenance.is_empty());
-    assert!(result.coverage.iter().all(|c| c.revision_id == revision));
-    assert!(result.provenance.iter().all(|p| p.revision_id == revision));
-    assert!(
-        result
-            .provenance
-            .iter()
-            .all(|p| p.freshness == s::Freshness::Fresh)
-    );
-}
-
-#[test]
-fn stale_expected_basis_conflicts() {
-    let (state, root) = workspace();
-    let mut publisher = Publisher::open(state.path(), root.path());
-    let spec = Spec::new(&[("a.rs", CHAIN)]);
-    let r1 = publisher.publish(&spec);
-    let r2 = publisher.publish(&Spec::new(&[(
-        "a.rs",
-        "fn a() { b(); }\nfn b() {}\nfn c() {}\n",
-    )]));
-    let root_id = syntax_id(publisher.native(), "a");
-    let response = publisher.store.evidence_response().unwrap();
-    let error = response
-        .graph_query(&query(&root_id, true), Some(r1), &mut || Ok(()))
-        .err()
-        .unwrap();
-    assert!(
-        error
-            .to_string()
-            .contains("revision conflict: expected basis differs from admitted head")
-    );
-    let answer = response
-        .graph_query(&query(&root_id, true), Some(r2), &mut || Ok(()))
-        .unwrap();
-    assert_eq!(answer.basis, r2);
-}
-
-#[test]
-fn direct_and_constructor_expand_virtual_does_not() {
-    let (state, root) = workspace();
-    let mut publisher = Publisher::open(state.path(), root.path());
-    let mut spec = Spec::new(&[(
-        "a.rs",
-        "fn a() { b(); c(); d(); }\nfn b() {}\nfn c() {}\nfn d() {}\nfn e() {}\n",
-    )]);
-    let constructor = Bind {
-        dispatch: Dispatch::Constructor,
-        ..bind("a", 1, "c")
-    };
-    let virtual_call = Bind {
-        dispatch: Dispatch::Virtual,
-        possible: vec!["e".into()],
-        ..bind("a", 2, "d")
-    };
-    spec.bindings = vec![bind("a", 0, "b"), constructor, virtual_call];
-    publisher.publish(&spec);
-    let native = publisher.native();
-    let result = result(run(&publisher.store, &query(&syntax_id(native, "a"), true)).unwrap());
-    let reasons: Vec<_> = result
-        .edges
-        .iter()
-        .map(|e| (e.visit, e.boundary_reason))
-        .collect();
-    assert_eq!(
-        reasons,
-        vec![
-            (Visit::New, BoundaryReason::None),
-            (Visit::New, BoundaryReason::None),
-            (Visit::Boundary, BoundaryReason::Dispatch),
-        ]
-    );
-    let ids: Vec<_> = result
-        .nodes
-        .iter()
-        .map(|n| n.declaration.syntax_id.clone())
-        .collect();
-    assert_eq!(
-        ids,
-        vec![
-            syntax_id(native, "a"),
-            syntax_id(native, "b"),
-            syntax_id(native, "c"),
-            syntax_id(native, "d")
-        ]
-    );
-    // The boundary shows the declaration it reached (#557), not a possible target.
-    assert_eq!(result.edges[2].to, Some(syntax_id(native, "d")));
-}
-
 /// #483: the CLI query walks traversable bindings (`boundaryReason: none`) to its depth, as
-/// the MCP call graph does. Depth 0 keeps only the seed's own calls; the node limit counts
+/// Explore's callees take them. Depth 0 keeps only the seed's own calls; the node limit counts
 /// omitted targets.
 #[test]
 fn query_view_walks_direct_bindings_to_its_depth() {
@@ -272,6 +127,13 @@ fn sequence_steps(
     out
 }
 
+fn warning_keys(view: &trellis::behavior::SequenceView) -> Vec<(WarningCode, Option<&str>)> {
+    view.semantic_warnings
+        .iter()
+        .map(|w| (w.code, w.provenance_id.as_deref()))
+        .collect()
+}
+
 #[test]
 fn sequence_enriches_every_occurrence_without_graph_grouping() {
     let (state, root) = workspace();
@@ -292,9 +154,8 @@ fn sequence_enriches_every_occurrence_without_graph_grouping() {
     let pin = publisher.publish(&spec);
     let seed = syntax_id(publisher.native(), "a");
     let target = syntax_id(publisher.native(), "actual_target");
-    let graph = result(run(&publisher.store, &query(&seed, true)).unwrap());
-    assert_eq!(graph.edges.len(), 1);
-    assert_eq!(graph.edges[0].call_site_count, 2);
+    let read = try_callees(&publisher.store, &seed).unwrap();
+    assert_eq!(read.rows().count(), 2);
     let view = publisher
         .store
         .sequence_at(&seed, pin, false)
@@ -427,15 +288,72 @@ fn sequence_uses_engine_boundary_precedence_and_warnings() {
                 && step.call_evidence.as_ref().unwrap().boundary_reason == reason),
             "{mode}"
         );
-        let graph = result(run(&publisher.store, &query(&seed, true)).unwrap());
-        assert_eq!(view.semantic_warnings, graph.warnings, "{mode}");
-        assert!(
-            graph
-                .edges
-                .iter()
-                .all(|edge| edge.boundary_reason == reason)
+        // Both calls share one proof, so an ambiguous one warns once.
+        let ambiguous = [(WarningCode::BindingAmbiguous, Some("shared"))];
+        assert_eq!(
+            warning_keys(&view),
+            &ambiguous[..usize::from(mode == "ambiguous")],
+            "{mode}"
         );
     }
+}
+
+/// A view whose seed has a fresh binding warns of the evidence that is not current: possibly
+/// stale proofs once and without an ID, and each binding with a stale target by its proof.
+#[test]
+fn sequence_warns_of_possibly_stale_proofs_and_stale_targets() {
+    let (state, root) = workspace();
+    let (pin, seed) = {
+        let mut publisher = Publisher::open(state.path(), root.path());
+        let mut spec = Spec::new(&[
+            ("a.rs", "fn a() { b(); c(); }\nfn c() {}\n"),
+            ("b.rs", "fn b() { d(); d(); }\nfn d() {}\n"),
+        ]);
+        spec.bindings = vec![
+            bind("a", 0, "b"),
+            bind("a", 1, "c"),
+            bind("b", 0, "d"),
+            bind("b", 1, "d"),
+        ];
+        let pin = publisher.publish(&spec);
+        (pin, syntax_id(publisher.native(), "a"))
+    };
+    let warnings = || {
+        let store = Store::open_for_tests(state.path(), root.path()).unwrap();
+        let view = store.sequence_at(&seed, pin, false).unwrap().unwrap();
+        assert_eq!(
+            view.semantic.tier,
+            trellis::behavior::EvidenceTier::Semantic
+        );
+        warning_keys(&view)
+            .into_iter()
+            .map(|(code, id)| (code, id.map(str::to_owned)))
+            .collect::<Vec<_>>()
+    };
+    let fresh = warnings();
+    // The two calls of `b`, which the view shows beneath the seed's first call.
+    sql(
+        state.path(),
+        "UPDATE semantic_coverage_freshness SET freshness='possiblyStale' WHERE tuple_id IN \
+           (SELECT tuple_id FROM semantic_coverage WHERE path='b.rs')",
+    );
+    let stale_evidence = warnings();
+    sql(
+        state.path(),
+        "PRAGMA ignore_check_constraints=ON; UPDATE semantic_call_bindings SET stale_target=1 \
+           WHERE (payload_id,provenance_ordinal) IN \
+             (SELECT payload_id,ordinal FROM semantic_provenance WHERE provenance_id='call-a-1')",
+    );
+    let possibly_stale = (WarningCode::StaleEvidence, None);
+    let stale_target = (WarningCode::StaleTarget, Some("call-a-1".to_owned()));
+    assert_eq!(
+        [fresh, stale_evidence, warnings()],
+        [
+            vec![],
+            vec![possibly_stale.clone()],
+            vec![possibly_stale, stale_target]
+        ]
+    );
 }
 
 /// #522: a seed whose calls have no fresh selected binding keeps the syntax view (its
@@ -551,79 +469,6 @@ fn sequence_syntax_fallback_still_probes_the_seed() {
             1,
             "{mode}"
         );
-    }
-}
-
-/// #1687: the selected store's `graph_query` returns the record the engine scoped with the
-/// store's probe: an opaque call-shaped gap in an expanded node makes the answer `partial`
-/// and adds `coverageIncomplete`, even with every measured call bound.
-#[test]
-fn store_graph_query_scopes_partial_to_a_proved_gap() {
-    let (state, root) = workspace();
-    let mut publisher = Publisher::open(state.path(), root.path());
-    let mut spec = Spec::new(&[("a.rs", SEED_GAP)]);
-    spec.bindings = vec![bind("a", 0, "b")];
-    publisher.publish(&spec);
-    let seed = syntax_id(publisher.native(), "a");
-    let graph = result(run(&publisher.store, &query(&seed, true)).unwrap());
-    assert_eq!(graph.expanded.len(), 2);
-    assert!(graph.partial);
-    assert_eq!(
-        graph
-            .warnings
-            .iter()
-            .filter(|warning| warning.code == WarningCode::CoverageIncomplete)
-            .map(|warning| warning.message.as_str())
-            .collect::<Vec<_>>(),
-        [
-            "Unmeasured source in 1 searched document could hold a site of this answer; first at a.rs:1"
-        ]
-    );
-    // A graph with no gap keeps the engine's labels.
-    let (state, root) = workspace();
-    let mut publisher = Publisher::open(state.path(), root.path());
-    let mut spec = Spec::new(&[("a.rs", CHAIN)]);
-    spec.bindings = vec![bind("a", 0, "b"), bind("b", 0, "c")];
-    publisher.publish(&spec);
-    let seed = syntax_id(publisher.native(), "a");
-    let graph = result(run(&publisher.store, &query(&seed, true)).unwrap());
-    assert!(!graph.partial);
-    assert!(graph.warnings.is_empty(), "{:?}", graph.warnings);
-}
-
-/// #1687: a shorter prefix of the store's scoped answer reuses the uncut answer's probe, as a
-/// response-bytes prefix does: `a → b → c`, both calls bound, with an opaque call-shaped gap
-/// in `b`. The prefix that keeps only `a → b` still expands `b` and warns exactly once.
-#[test]
-fn store_graph_prefix_keeps_the_uncut_probe() {
-    let (state, root) = workspace();
-    let mut publisher = Publisher::open(state.path(), root.path());
-    let mut spec = Spec::new(&[(
-        "a.rs",
-        "fn a() { b(); }\nfn b() { c(); opaque!(c()); }\nfn c() {}\n",
-    )]);
-    spec.bindings = vec![bind("a", 0, "b"), bind("b", 0, "c")];
-    publisher.publish(&spec);
-    let seed = syntax_id(publisher.native(), "a");
-    let b = syntax_id(publisher.native(), "b");
-    let answer = run(&publisher.store, &query(&seed, true)).unwrap();
-    let warning = "Unmeasured source in 1 searched document could hold a site of this answer; first at a.rs:2";
-    let coverage = |graph: &GraphResult| -> Vec<String> {
-        graph
-            .warnings
-            .iter()
-            .filter(|warning| warning.code == WarningCode::CoverageIncomplete)
-            .map(|warning| warning.message.clone())
-            .collect()
-    };
-    let full = answer.outcome.as_ref().unwrap();
-    assert_eq!(full.edges.len(), 2);
-    assert_eq!(coverage(full), [warning]);
-    for count in [1, 2] {
-        let prefix = answer.prefix(count).unwrap();
-        assert!(prefix.expanded.contains(&b), "{count}");
-        assert!(prefix.partial, "{count}");
-        assert_eq!(coverage(&prefix), [warning], "{count}");
     }
 }
 
@@ -1523,8 +1368,8 @@ fn published_freshness_is_trusted_not_recomputed() {
         spec.bindings = vec![bind("a", 0, "b")];
         publisher.publish(&spec);
         let id = syntax_id(publisher.native(), "a");
-        let fresh = result(run(&publisher.store, &query(&id, true)).unwrap());
-        assert_eq!(fresh.edges[0].visit, Visit::New);
+        let fresh = callees(&publisher.store, &id);
+        assert_eq!(only(&fresh).boundary_reason, BoundaryReason::None);
         id
     };
     sql(
@@ -1532,153 +1377,48 @@ fn published_freshness_is_trusted_not_recomputed() {
         "UPDATE semantic_coverage_freshness SET freshness='possiblyStale' WHERE freshness='fresh'",
     );
     let store = Store::open_for_tests(state.path(), root.path()).unwrap();
-    let result = result(run(&store, &query(&root_id, true)).unwrap());
-    assert_eq!(result.edges[0].visit, Visit::Boundary);
-    assert_eq!(result.edges[0].boundary_reason, BoundaryReason::Stale);
-    assert!(warning_keys(&result).contains(&(WarningCode::StaleEvidence, None)));
+    let read = callees(&store, &root_id);
+    assert_eq!(only(&read).boundary_reason, BoundaryReason::Stale);
+    assert_eq!(only(&read).effective_freshness, s::Freshness::PossiblyStale);
 }
 
+/// A declaration whose document's evidence failed to refresh has no old bindings, and a view that
+/// shows it labels the evidence last published for it as stale.
 #[test]
 fn failed_refresh_returns_labelled_history_and_no_old_bindings() {
     let (state, root) = workspace();
     let mut publisher = Publisher::open(state.path(), root.path());
-    let mut spec = Spec::new(&[("a.rs", "fn a() { b(); }\nfn b() {}\n")]);
+    let files = [
+        ("a.rs", "fn a() { b(); }\n"),
+        ("b.rs", "fn b() { c(); }\nfn c() {}\n"),
+    ];
+    let mut spec = Spec::new(&files);
+    spec.bindings = vec![bind("a", 0, "b"), bind("b", 0, "c")];
+    spec.declaration_bindings = vec!["b".into()];
+    publisher.publish(&spec);
+    let mut spec = Spec::new(&[files[0], ("b.rs", "fn b() { c(); c(); }\nfn c() {}\n")]);
     spec.bindings = vec![bind("a", 0, "b")];
-    spec.declaration_bindings = vec!["a".into()];
-    publisher.publish(&spec);
-    let r1_revision = publisher.native().revision.id.clone();
-    let mut spec = Spec::new(&[("a.rs", "fn a() { b(); b(); }\nfn b() {}\n")]);
-    spec.states.insert("a.rs".into(), CoverageState::Failed);
-    publisher.publish(&spec);
+    spec.states.insert("b.rs".into(), CoverageState::Failed);
+    let pin = publisher.publish(&spec);
     let native = publisher.native();
-    let result = result(run(&publisher.store, &query(&syntax_id(native, "a"), true)).unwrap());
-    assert_eq!(result.edges.len(), 2);
-    assert!(result.edges.iter().all(|e| e.binding.is_none()
-        && e.visit == Visit::Boundary
-        && e.boundary_reason == BoundaryReason::MissingEvidence));
-    let producer_rows: Vec<_> = result
-        .coverage
-        .iter()
-        .filter(|c| c.producer_id == graph_fixtures::PRODUCER)
-        .collect();
-    assert_eq!(producer_rows.len(), 2);
-    assert!(
-        producer_rows
-            .iter()
-            .any(|c| c.revision_id == native.revision.id && c.state == CoverageState::Failed)
-    );
-    assert!(
-        producer_rows
-            .iter()
-            .any(|c| c.revision_id == r1_revision && c.state == CoverageState::Complete)
-    );
-    let history: Vec<_> = result
-        .provenance
-        .iter()
-        .filter(|p| p.revision_id == r1_revision)
-        .collect();
-    assert_eq!(history.len(), 1);
-    assert_eq!(history[0].id, "decl-a");
-    assert_eq!(history[0].freshness, s::Freshness::Stale);
-    // #1687: the failed tuple adds no `coverageIncomplete`; its unbound calls are unproven.
-    assert_eq!(
-        warning_keys(&result),
-        vec![(WarningCode::StaleEvidence, Some("decl-a".to_string()))]
-    );
-    assert!(result.partial);
-}
+    let read = callees(&publisher.store, &syntax_id(native, "b"));
+    assert_eq!(read.calls.len(), 2);
+    assert!(read.semantic.calls.iter().all(Option::is_none));
 
-/// #1687: a failed semantic tuple hides no site that native measurement saw. A measured call
-/// in it that names the target has no proven binding, so it is unproven and the graph is
-/// partial, in both directions. A node in the same failed document with no such call is not.
-#[test]
-fn a_failed_semantic_tuple_is_partial_only_through_its_unproven_sites() {
-    let (state, root) = workspace();
-    let mut publisher = Publisher::open(state.path(), root.path());
-    let mut spec = Spec::new(&[("a.rs", "fn a() { b(); }\nfn b() {}\nfn c() {}\n")]);
-    spec.states.insert("a.rs".into(), CoverageState::Failed);
-    publisher.publish(&spec);
-    let native = publisher.native();
-    let failed = |result: &GraphResult| {
-        assert!(
-            result
-                .coverage
-                .iter()
-                .any(|row| row.producer_id == graph_fixtures::PRODUCER
-                    && row.selected
-                    && row.state == CoverageState::Failed)
-        );
-    };
-    // Callees of `a`: its call to `b` is unbound.
-    let callees = result(run(&publisher.store, &query(&syntax_id(native, "a"), true)).unwrap());
-    failed(&callees);
-    assert_eq!(callees.edges.len(), 1);
+    let view = publisher
+        .store
+        .sequence_at(&syntax_id(native, "a"), pin, false)
+        .unwrap()
+        .unwrap();
+    assert!(
+        view.participants
+            .iter()
+            .any(|lane| lane.id == syntax_id(native, "b"))
+    );
     assert_eq!(
-        callees.edges[0].boundary_reason,
-        BoundaryReason::MissingEvidence
+        warning_keys(&view),
+        [(WarningCode::StaleEvidence, Some("decl-b"))]
     );
-    assert!(callees.partial);
-    // Callers of `b`: the same unbound site names it.
-    let callers = result(
-        publisher
-            .store
-            .evidence_response()
-            .unwrap()
-            .graph_query_directed(
-                &query(&syntax_id(native, "b"), true),
-                trellis::graph_query::GraphDirection::Callers,
-                None,
-                &mut || Ok(()),
-            )
-            .unwrap(),
-    );
-    failed(&callers);
-    assert_eq!(callers.omitted.evidence, Some(1));
-    assert!(callers.partial);
-    // `c` has no call and none names it: the failed tuple alone does not make it partial.
-    for direction in [
-        trellis::graph_query::GraphDirection::Callees,
-        trellis::graph_query::GraphDirection::Callers,
-    ] {
-        let alone = result(
-            publisher
-                .store
-                .evidence_response()
-                .unwrap()
-                .graph_query_directed(
-                    &query(&syntax_id(native, "c"), true),
-                    direction,
-                    None,
-                    &mut || Ok(()),
-                )
-                .unwrap(),
-        );
-        failed(&alone);
-        assert!(alone.edges.is_empty(), "{direction:?}");
-        assert!(!alone.partial, "{direction:?}");
-        assert!(
-            !warning_keys(&alone).contains(&(WarningCode::CoverageIncomplete, None)),
-            "{direction:?}"
-        );
-    }
-}
-
-#[test]
-fn corrupt_stored_row_is_typed_without_partial_result() {
-    let (state, root) = workspace();
-    let root_id = {
-        let mut publisher = Publisher::open(state.path(), root.path());
-        let mut spec = Spec::new(&[("a.rs", CHAIN)]);
-        spec.bindings = vec![bind("a", 0, "b")];
-        publisher.publish(&spec);
-        syntax_id(publisher.native(), "a")
-    };
-    sql(
-        state.path(),
-        "PRAGMA ignore_check_constraints=ON; UPDATE semantic_coverage_freshness SET freshness='bogus'",
-    );
-    let store = Store::open_for_tests(state.path(), root.path()).unwrap();
-    assert!(run(&store, &query(&root_id, true)).is_err());
 }
 
 #[test]
@@ -1698,7 +1438,7 @@ fn in_scope_missing_coverage_row_is_typed_corruption() {
         let error = if sequence {
             store.sequence_at(&root_id, pin, false).unwrap_err()
         } else {
-            run(&store, &query(&root_id, true)).err().unwrap()
+            try_callees(&store, &root_id).err().unwrap()
         };
         assert!(
             error
@@ -1707,48 +1447,6 @@ fn in_scope_missing_coverage_row_is_typed_corruption() {
             "{error:#}"
         );
     }
-}
-
-#[test]
-fn out_of_scope_root_with_producer_is_missing_evidence() {
-    let (state, root) = workspace();
-    let mut publisher = Publisher::open(state.path(), root.path());
-    let spec = Spec::new(&[
-        ("src/lib.rs", "fn lib() {}\n"),
-        (
-            "web/a.js",
-            "function r() { f(); g(); }\nfunction f() {}\nfunction g() {}\n",
-        ),
-    ]);
-    publisher.publish(&spec);
-    let root_id = syntax_id(publisher.native(), "r");
-    let result = result(run(&publisher.store, &query(&root_id, true)).unwrap());
-    assert_eq!(result.edges.len(), 2);
-    assert!(
-        result
-            .edges
-            .iter()
-            .all(|e| e.boundary_reason == BoundaryReason::MissingEvidence)
-    );
-    assert!(
-        result
-            .coverage
-            .iter()
-            .all(|c| c.producer_id != graph_fixtures::PRODUCER)
-    );
-    assert!(
-        result
-            .coverage
-            .iter()
-            .all(|c| c.document_path == "web/a.js")
-    );
-    drop(result);
-    let again = result_of(run(&publisher.store, &query(&root_id, true)));
-    assert_eq!(again.edges.len(), 2);
-}
-
-fn result_of(answer: Result<GraphAnswer>) -> GraphResult {
-    result(answer.unwrap())
 }
 
 const CONTRADICTED: &str = "fn a() { b(); }\nfn b() {}\nfn c() {}\nfn d() {}\n";
@@ -1769,7 +1467,7 @@ fn publish_contradicted(publisher: &mut Publisher) -> trellis::model::IndexPin {
 }
 
 #[test]
-fn ambiguous_call_rows_answer_graph_sequence_and_navigation_without_recovery() {
+fn ambiguous_call_rows_answer_callees_sequence_and_navigation_without_recovery() {
     let (state, root) = workspace();
     let mut publisher = Publisher::open(state.path(), root.path());
     let pin = publish_contradicted(&mut publisher);
@@ -1781,12 +1479,11 @@ fn ambiguous_call_rows_answer_graph_sequence_and_navigation_without_recovery() {
     };
     let expected_internal = names(&["b", "c", "d"]);
 
-    let graph = result(run(&publisher.store, &query(&seed, true)).unwrap());
-    assert_eq!(graph.edges.len(), 1);
-    let edge = &graph.edges[0];
-    assert_eq!(edge.visit, Visit::Boundary);
-    assert_eq!(edge.boundary_reason, BoundaryReason::Ambiguous);
-    let binding = edge.binding.as_ref().expect("ambiguous binding");
+    let read = callees(&publisher.store, &seed);
+    let bound = only(&read);
+    assert_eq!(bound.boundary_reason, BoundaryReason::Ambiguous);
+    assert_eq!(bound.target_id, None);
+    let binding = &bound.binding;
     assert_eq!(binding.resolution, s::Resolution::Ambiguous);
     assert_eq!(binding.provenance_id, "amb-1");
     assert_eq!(
@@ -1806,17 +1503,8 @@ fn ambiguous_call_rows_answer_graph_sequence_and_navigation_without_recovery() {
     let mut expected = expected_internal.clone();
     expected.sort();
     assert_eq!(internal, expected);
-    let proofs: Vec<_> = graph
-        .provenance
-        .iter()
-        .filter(|p| p.producer_id == graph_fixtures::PRODUCER)
-        .map(|p| p.id.as_str())
-        .collect();
+    let proofs: Vec<_> = bound.proofs.iter().map(|p| p.id.as_str()).collect();
     assert_eq!(proofs, vec!["amb-1", "amb-2", "amb-3"]);
-    assert_eq!(
-        warning_keys(&graph),
-        vec![(WarningCode::BindingAmbiguous, Some("amb-1".into()))]
-    );
 
     let view = publisher
         .store
@@ -1830,7 +1518,12 @@ fn ambiguous_call_rows_answer_graph_sequence_and_navigation_without_recovery() {
     assert_eq!(evidence.boundary_reason, BoundaryReason::Ambiguous);
     assert_eq!(evidence.resolution, Some(s::Resolution::Ambiguous));
     assert_eq!(evidence.provenance_id.as_deref(), Some("amb-1"));
-    assert_eq!(view.semantic_warnings, graph.warnings);
+    let warnings: Vec<_> = view
+        .semantic_warnings
+        .iter()
+        .map(|w| (w.code, w.provenance_id.as_deref()))
+        .collect();
+    assert_eq!(warnings, [(WarningCode::BindingAmbiguous, Some("amb-1"))]);
 
     let navigation = publisher
         .store
@@ -1848,7 +1541,7 @@ fn ambiguous_call_rows_answer_graph_sequence_and_navigation_without_recovery() {
 /// published as one row per provenance, and read as one call. scip-typescript gives one
 /// occurrence per declaration of a merged library symbol, so real imports hold thousands.
 #[test]
-fn agreeing_call_rows_answer_graph_and_sequence_without_recovery() {
+fn agreeing_call_rows_answer_callees_and_sequence_without_recovery() {
     let unresolved = |provenance: &str| Bind {
         resolution: s::Resolution::Unresolved,
         target: None,
@@ -1892,18 +1585,15 @@ fn agreeing_call_rows_answer_graph_and_sequence_without_recovery() {
         let (provenance, reason) = expected;
         let bound = reason == BoundaryReason::None;
 
-        let graph = result(run(&publisher.store, &query(&seed, true)).unwrap());
-        assert_eq!(graph.edges.len(), 1, "{case}");
-        let edge = &graph.edges[0];
-        assert_eq!(edge.boundary_reason, reason, "{case}");
+        let read = callees(&publisher.store, &seed);
+        let call = only(&read);
+        assert_eq!(call.boundary_reason, reason, "{case}");
         assert_eq!(
-            edge.to.as_deref(),
+            call.target_id.as_deref(),
             bound.then_some(target.as_str()),
             "{case}"
         );
-        let binding = edge.binding.as_ref().expect("selected binding");
-        assert_eq!(binding.provenance_id, provenance, "{case}");
-        assert!(warning_keys(&graph).is_empty(), "{case}");
+        assert_eq!(call.binding.provenance_id, provenance, "{case}");
 
         let view = publisher
             .store
@@ -1920,6 +1610,7 @@ fn agreeing_call_rows_answer_graph_and_sequence_without_recovery() {
             "{case}"
         );
         assert_eq!(steps[0].target.is_some(), bound, "{case}");
+        assert!(view.semantic_warnings.is_empty(), "{case}");
 
         // Neither read reports the index as damaged, so no re-index is scheduled.
         assert!(!publisher.store.recovery_pending_for_tests(), "{case}");
@@ -1946,12 +1637,12 @@ fn contradictory_rows_for_one_call_stay_typed_corruption() {
            WHERE (payload_id,provenance_ordinal) IN \
              (SELECT payload_id,ordinal FROM semantic_provenance WHERE provenance_id='amb-2');",
     );
-    for path in ["graph", "sequence"] {
+    for path in ["callees", "sequence"] {
         let store = Store::open_for_tests(state.path(), root.path()).unwrap();
         let error = if path == "sequence" {
             store.sequence_at(&seed, pin, false).unwrap_err()
         } else {
-            run(&store, &query(&seed, true)).err().unwrap()
+            try_callees(&store, &seed).err().unwrap()
         };
         assert!(
             error
@@ -1959,411 +1650,13 @@ fn contradictory_rows_for_one_call_stay_typed_corruption() {
                 .contains("contradictory call bindings match one call"),
             "{path}: {error:#}"
         );
-        // The MCP and HTTP boundaries report a graph read failure; sequence reports itself.
+        // The MCP boundary reports a failed callees read; sequence reports itself.
         assert_eq!(
             store.recovery_pending_for_tests(),
             path == "sequence",
             "{path}"
         );
     }
-}
-
-#[test]
-fn high_fanout_syntax_only_store() {
-    let (state, root) = workspace();
-    let mut publisher = Publisher::open(state.path(), root.path());
-    publisher.publish(&Spec::syntax_only(&[("a.rs", &fanout_source(600))]));
-    let result = result(
-        run(
-            &publisher.store,
-            &query(&syntax_id(publisher.native(), "root"), false),
-        )
-        .unwrap(),
-    );
-    assert_eq!(result.nodes.len(), 1);
-    assert_eq!(result.edges.len(), 500);
-    assert!(
-        result
-            .edges
-            .iter()
-            .all(|e| e.boundary_reason == BoundaryReason::MissingEvidence)
-    );
-    assert_eq!(result.frontier.len(), 1);
-    assert_eq!(result.frontier[0].reason, FrontierReason::CallLimit);
-    assert_eq!(result.frontier[0].next_ordinal, None);
-    assert_eq!(result.omitted.call_limit, 100);
-    assert_eq!(result.frontier[0].omitted_calls, 100);
-    assert!(result.truncated && result.partial);
-    assert_eq!(warning_keys(&result), vec![(WarningCode::SyntaxOnly, None)]);
-}
-
-#[test]
-fn shared_proof_duplicates_group_but_distinct_proofs_do_not() {
-    let (state, root) = workspace();
-    let mut publisher = Publisher::open(state.path(), root.path());
-    let mut spec = Spec::new(&[("a.rs", "fn a() { b(); b(); b(); }\nfn b() {}\n")]);
-    spec.bindings = vec![
-        bind("a", 0, "b"),
-        Bind {
-            provenance: "call-a-0".into(),
-            ..bind("a", 1, "b")
-        },
-        bind("a", 2, "b"),
-    ];
-    publisher.publish(&spec);
-    let native = publisher.native();
-    let root_id = syntax_id(native, "a");
-    let calls = graph_fixtures::calls_of(native, "a");
-    let result = result(run(&publisher.store, &query(&root_id, true)).unwrap());
-    assert_eq!(result.nodes.len(), 2);
-    assert_eq!(result.edges.len(), 2);
-    assert_eq!(result.edges[0].call_site_count, 2);
-    assert_eq!(result.edges[0].call, *calls[0]);
-    assert_eq!(
-        result.edges[0].binding.as_ref().unwrap().call_id.as_ref(),
-        Some(&calls[0].id)
-    );
-    assert_eq!(result.edges[0].visit, Visit::New);
-    assert_eq!(result.edges[1].call_site_count, 1);
-    assert_eq!(result.edges[1].call, *calls[2]);
-    assert_eq!(result.edges[1].visit, Visit::Seen);
-    assert!(!result.partial && !result.truncated);
-    assert!(result.frontier.is_empty());
-    assert_eq!(
-        result.omitted.filtered
-            + result.omitted.call_limit
-            + result.omitted.depth
-            + result.omitted.response_bytes,
-        0
-    );
-}
-
-#[test]
-fn internal_priority_preserves_closure_and_node_limit_does_not_demote() {
-    let (state, root) = workspace();
-    let mut publisher = Publisher::open(state.path(), root.path());
-    let mut spec = Spec::new(&[(
-        "a.rs",
-        "fn a() { outside(); b(); unknown(); }\nfn b() { c(); }\nfn c() {}\n",
-    )]);
-    spec.bindings = vec![
-        Bind {
-            resolution: s::Resolution::External,
-            target: None,
-            ..bind("a", 0, "unused")
-        },
-        bind("a", 1, "b"),
-        bind("b", 0, "c"),
-    ];
-    publisher.publish(&spec);
-    let native = publisher.native();
-    let root_id = syntax_id(native, "a");
-    let b_id = syntax_id(native, "b");
-    let c_id = syntax_id(native, "c");
-    let included = result(
-        run(
-            &publisher.store,
-            &GraphQuery {
-                max_calls: 2,
-                ..query(&root_id, true)
-            },
-        )
-        .unwrap(),
-    );
-    assert_eq!(
-        included
-            .edges
-            .iter()
-            .map(|edge| edge.to.as_deref())
-            .collect::<Vec<_>>(),
-        vec![Some(b_id.as_str()), Some(c_id.as_str())]
-    );
-    assert_eq!(
-        included
-            .nodes
-            .iter()
-            .map(|node| (&node.declaration.syntax_id, node.depth))
-            .collect::<Vec<_>>(),
-        vec![(&root_id, 0), (&b_id, 1), (&c_id, 2)]
-    );
-    assert_eq!(included.omitted.call_limit, 2);
-    assert!(
-        included
-            .frontier
-            .iter()
-            .all(|frontier| frontier.node_id == root_id
-                && frontier.reason == FrontierReason::CallLimit
-                && frontier.next_ordinal.is_none())
-    );
-
-    let refused = result(
-        run(
-            &publisher.store,
-            &GraphQuery {
-                max_calls: 1,
-                max_nodes: 1,
-                ..query(&root_id, true)
-            },
-        )
-        .unwrap(),
-    );
-    assert_eq!(refused.edges.len(), 1);
-    assert_eq!(refused.edges[0].call.spelling.as_deref(), Some("b"));
-    assert_eq!(refused.edges[0].boundary_reason, BoundaryReason::NodeLimit);
-    assert_eq!(refused.omitted.call_limit, 2);
-    assert_eq!(refused.frontier[0].reason, FrontierReason::NodeLimit);
-    assert_eq!(refused.frontier[0].target_id.as_ref(), Some(&b_id));
-    assert_eq!(refused.frontier[0].omitted_calls, 0);
-}
-
-#[test]
-fn duplicate_name_store() {
-    let (state, root) = workspace();
-    let mut publisher = Publisher::open(state.path(), root.path());
-    let mut spec = Spec::new(&[
-        ("a.rs", "fn a() { dup(); }\nfn dup() {}\n"),
-        ("b.rs", "fn dup() {}\n"),
-    ]);
-    spec.bindings = vec![bind("a", 0, "dup")];
-    publisher.publish(&spec);
-    let native = publisher.native();
-    let a_id = syntax_id(native, "a");
-    let dup_in_a = native
-        .declarations
-        .iter()
-        .find(|d| d.name.as_deref() == Some("dup") && d.document.path == "a.rs")
-        .unwrap()
-        .syntax_id
-        .clone();
-    let dup_in_b = native
-        .declarations
-        .iter()
-        .find(|d| d.name.as_deref() == Some("dup") && d.document.path == "b.rs")
-        .unwrap()
-        .syntax_id
-        .clone();
-    assert_ne!(dup_in_a, dup_in_b);
-    let result = result(run(&publisher.store, &query(&a_id, true)).unwrap());
-    let ids: Vec<_> = result
-        .nodes
-        .iter()
-        .map(|n| n.declaration.syntax_id.clone())
-        .collect();
-    assert_eq!(result.edges.len(), 1);
-    let target = result.edges[0].to.clone().unwrap();
-    // The fixture resolves the name to its first declaration; only that duplicate expands.
-    assert!(target == dup_in_a || target == dup_in_b);
-    let other = if target == dup_in_a {
-        &dup_in_b
-    } else {
-        &dup_in_a
-    };
-    assert_eq!(ids, vec![a_id, target]);
-    assert!(!ids.contains(other));
-}
-
-#[test]
-fn check_closure_runs_for_nodes_and_local_calls_and_its_error_aborts() {
-    let (state, root) = workspace();
-    let mut publisher = Publisher::open(state.path(), root.path());
-    let mut spec = Spec::new(&[("a.rs", CHAIN)]);
-    spec.bindings = vec![bind("a", 0, "b"), bind("b", 0, "c")];
-    publisher.publish(&spec);
-    let root_id = syntax_id(publisher.native(), "a");
-    let response = publisher.store.evidence_response().unwrap();
-    let mut calls = 0;
-    let answer = response
-        .graph_query(
-            &GraphQuery {
-                depth: 5,
-                ..query(&root_id, true)
-            },
-            None,
-            &mut || {
-                calls += 1;
-                Ok(())
-            },
-        )
-        .unwrap();
-    // Three nodes, two scanned local calls, and the #1687 probe of the one expanded document.
-    assert_eq!(calls, 6);
-    assert_eq!(result(answer).nodes.len(), 3);
-
-    let mut calls = 0;
-    let error = response
-        .graph_query(
-            &GraphQuery {
-                depth: 5,
-                ..query(&root_id, true)
-            },
-            None,
-            &mut || {
-                calls += 1;
-                if calls == 2 {
-                    anyhow::bail!("deadline_exceeded: test abort");
-                }
-                Ok(())
-            },
-        )
-        .err()
-        .unwrap();
-    assert_eq!(error.to_string(), "deadline_exceeded: test abort");
-    assert_eq!(calls, 2);
-}
-
-/// Runs in a child process with the phase-hook environment; see the parent test below.
-#[test]
-#[ignore = "runs only as the child of call_graph_node_hook_fires_once_per_dequeued_node"]
-fn call_graph_node_hook_child() {
-    let (state, root) = workspace();
-    let mut publisher = Publisher::open(state.path(), root.path());
-    let mut spec = Spec::new(&[("a.rs", CHAIN)]);
-    spec.bindings = vec![bind("a", 0, "b"), bind("b", 0, "c")];
-    publisher.publish(&spec);
-    let root_id = syntax_id(publisher.native(), "a");
-    let answer = run(
-        &publisher.store,
-        &GraphQuery {
-            depth: 5,
-            ..query(&root_id, true)
-        },
-    )
-    .unwrap();
-    assert_eq!(result(answer).nodes.len(), 3);
-}
-
-#[test]
-fn call_graph_node_hook_fires_once_per_dequeued_node() {
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("phase.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let child_test = child_test_name("call_graph_node_hook_child");
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            child_test.as_str(),
-            "--ignored",
-            "--test-threads=1",
-        ])
-        .env("TRELLIS_TEST_MCP_PHASE", "call_graph_node")
-        .env("TRELLIS_TEST_MCP_PHASE_SOCKET", &socket)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + trellis::testing::HANG_BACKSTOP;
-    let mut seen = 0;
-    while seen < 3 {
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                stream.set_nonblocking(false).unwrap();
-                stream
-                    .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
-                    .unwrap();
-                let mut line = Vec::new();
-                let mut byte = [0u8; 1];
-                while stream.read_exact(&mut byte).is_ok() && byte[0] != b'\n' {
-                    line.push(byte[0]);
-                }
-                assert_eq!(line, b"call_graph_node");
-                stream.write_all(&[1]).unwrap();
-                seen += 1;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(Instant::now() < deadline, "child never reached the hook");
-                assert!(child.try_wait().unwrap().is_none(), "child exited early");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => panic!("{error}"),
-        }
-    }
-    assert!(child.wait().unwrap().success());
-    assert!(matches!(
-        listener.accept(),
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
-    ));
-}
-
-#[test]
-fn frozen_answer_prefixes_preserve_ancestor_closure_without_sql() {
-    let (state, root) = workspace();
-    let mut publisher = Publisher::open(state.path(), root.path());
-    let mut spec = Spec::new(&[
-        ("a.rs", "fn a() { b(); }\n"),
-        ("b.rs", "fn b() { c(); }\n"),
-        ("c.rs", "fn c() { d(); }\nfn d() {}\n"),
-    ]);
-    spec.bindings = vec![bind("a", 0, "b"), bind("b", 0, "c"), bind("c", 0, "d")];
-    publisher.publish(&spec);
-    let native = publisher.native();
-    let root_id = syntax_id(native, "a");
-    let b_id = syntax_id(native, "b");
-    let c_id = syntax_id(native, "c");
-    let mut answer = run(&publisher.store, &query(&root_id, true)).unwrap();
-    let full = result(answer.clone());
-    assert_eq!(full.edges.len(), 2);
-    assert_eq!(full.omitted.depth, 1);
-    drop(publisher);
-    std::fs::remove_file(root.path().join("a.rs")).unwrap();
-    std::fs::remove_file(root.path().join("b.rs")).unwrap();
-    std::fs::remove_file(root.path().join("c.rs")).unwrap();
-
-    for count in 0..=full.edges.len() {
-        let prefix = answer.prefix(count).unwrap();
-        assert_eq!(prefix, answer.prefix(count).unwrap(), "count={count}");
-        assert_eq!(prefix.request, full.request);
-        assert_eq!(prefix.edges, full.edges[..count]);
-        let ids: Vec<_> = prefix
-            .nodes
-            .iter()
-            .map(|node| node.declaration.syntax_id.as_str())
-            .collect();
-        let expected_ids: Vec<_> = match count {
-            0 => vec![root_id.as_str()],
-            1 => vec![root_id.as_str(), b_id.as_str()],
-            _ => vec![root_id.as_str(), b_id.as_str(), c_id.as_str()],
-        };
-        assert_eq!(ids, expected_ids);
-        assert!(
-            prefix
-                .edges
-                .iter()
-                .all(|edge| ids.contains(&edge.from.as_str())
-                    && edge.to.as_deref().is_none_or(|to| ids.contains(&to)))
-        );
-        assert!(
-            prefix
-                .frontier
-                .iter()
-                .all(|frontier| ids.contains(&frontier.node_id.as_str()))
-        );
-        assert_eq!(
-            prefix.omitted.response_bytes,
-            u64::from(count < full.edges.len())
-        );
-        assert_eq!(prefix.omitted.depth, u64::from(count == full.edges.len()));
-        assert_eq!(prefix.omitted.call_limit, 0);
-        assert_eq!(
-            prefix
-                .provenance
-                .iter()
-                .filter(|proof| proof.producer_id == graph_fixtures::PRODUCER)
-                .count(),
-            count
-        );
-        assert_eq!(
-            prefix
-                .coverage
-                .iter()
-                .filter(|row| row.producer_id == graph_fixtures::PRODUCER)
-                .count(),
-            count + 1
-        );
-    }
-    assert_eq!(answer.prefix(full.edges.len()).unwrap(), full);
-    let unread = "sid:v1:ffffffffffffffffffffffffffffffff";
-    assert!(answer.facts.locate(unread).is_err());
 }
 
 fn cli(home: &Path, args: &[&str]) -> serde_json::Value {
@@ -3037,30 +2330,12 @@ fn rejoined_binding_on_edited_workspace_is_a_stale_boundary_with_its_binding() {
     assert_eq!(caught_up, r2_native.revision.id);
     let run_id = syntax_id(&r2_native, "run");
     let producer = store.semantic_at(r2).unwrap().producers[0].id.clone();
-    let mut q = query(&run_id, true);
-    q.semantic_producer_id = Some(producer);
-    let result = result(run(&store, &q).unwrap());
-
-    assert_eq!(result.edges.len(), 1);
-    let edge = &result.edges[0];
-    assert_eq!(edge.visit, Visit::Boundary);
-    assert_eq!(edge.boundary_reason, BoundaryReason::Stale);
-    let binding = edge.binding.as_ref().expect("rejoined binding is attached");
-    let proof = result
-        .provenance
-        .iter()
-        .find(|p| p.id == binding.provenance_id)
-        .expect("binding provenance is returned");
-    assert!(proof.derived_from.is_some());
-    assert_eq!(proof.freshness, s::Freshness::PossiblyStale);
-    assert!(warning_keys(&result).contains(&(WarningCode::StaleEvidence, None)));
-    assert!(result.partial);
-}
-
-/// A child test's libtest name in the grouped test binary, which names this
-/// module's tests `<module>::<test>`.
-fn child_test_name(test: &str) -> String {
-    format!("{}::{test}", module_path!().split_once("::").unwrap().1)
+    let read = callees::callees(&store, r2, Some(&producer), &run_id).unwrap();
+    let bound = only(&read);
+    assert_eq!(bound.boundary_reason, BoundaryReason::Stale);
+    assert_eq!(bound.target_id, None);
+    assert!(bound.provenance.derived_from.is_some());
+    assert_eq!(bound.provenance.freshness, s::Freshness::PossiblyStale);
 }
 
 /// #544 review: a stored coverage reason count that does not decode is selected-index
@@ -3200,8 +2475,8 @@ fn site_counts_over_the_measured_calls_fail_typed() {
     assert!(store.recovery_pending_for_tests());
 }
 
-/// #1255: an older-basis language keeps its selected producer, so the call graph, the Files
-/// view's sequence and the CLI view serve its labelled bindings with no coverage note; only a
+/// #1255: an older-basis language keeps its selected producer, so Explore's callees, the
+/// Files view's sequence and the CLI view serve its labelled bindings with no coverage note; only a
 /// language without a selected producer has one.
 #[test]
 fn older_basis_language_keeps_its_bindings_and_has_no_coverage_note() {
@@ -3236,16 +2511,13 @@ fn older_basis_language_keeps_its_bindings_and_has_no_coverage_note() {
     assert_eq!(projection.semantic_status, SemanticStatus::OlderBasis);
     assert_eq!(projection.semantic_basis_pin, basis);
 
-    let graph = result(run(&publisher.store, &query(&seed, false)).unwrap());
-    assert!(
-        graph
-            .warnings
-            .iter()
-            .all(|warning| warning.code != WarningCode::SyntaxOnly),
-        "{:?}",
-        graph.warnings
+    // Without a named producer, as an MCP call reads it.
+    let read = callees::callees(&publisher.store, head, None, &seed).unwrap();
+    assert_eq!(read.semantic.note, None);
+    assert_eq!(
+        only(&read).projection.as_ref().unwrap().semantic_status,
+        SemanticStatus::OlderBasis
     );
-    assert!(graph.edges.iter().all(|edge| edge.binding.is_some()));
 
     let sequence = publisher
         .store

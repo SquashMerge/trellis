@@ -852,6 +852,7 @@ fn scip_typescript_bundle_over_symbol_cap_imports_the_rest_strict() {
 
 mod omitted_python_context {
     use super::{Availability, real};
+    use crate::callees::{callees, declared};
     use serde_json::{Value, json};
     use std::{
         ffi::OsString,
@@ -860,7 +861,6 @@ mod omitted_python_context {
         sync::{Arc, atomic::AtomicBool},
     };
     use trellis::{
-        graph_query::{BoundaryReason, GraphQuery, GraphResult},
         indexer::{IndexOptions, index_workspace_bundle},
         model::{CancelFlag, IndexPin, SemanticStatus},
         producer::{TrustProfile, batch, exec, plan, profiles, state::StateDir, worktree},
@@ -886,28 +886,6 @@ mod omitted_python_context {
         store
             .publish_native(&graph, &capture, &native, &leader, expected, cancel)
             .unwrap()
-    }
-
-    fn graph(store: &Store, pin: IndexPin, root: &str) -> GraphResult {
-        let response = store.evidence_response().unwrap();
-        let answer = response
-            .graph_query(
-                &GraphQuery {
-                    root_syntax_id: root.to_owned(),
-                    semantic_producer_id: Some("pyrefly".into()),
-                    depth: 2,
-                    max_nodes: 20,
-                    max_calls: 20,
-                    include_external: true,
-                    include_tests: true,
-                    app_paths: None,
-                },
-                Some(pin),
-                &mut || Ok(()),
-            )
-            .unwrap();
-        assert_eq!(answer.basis, pin);
-        response.finish(answer.outcome.unwrap()).unwrap()
     }
 
     fn versions(store: &Store, pin: IndexPin) -> Vec<(String, i64)> {
@@ -1120,17 +1098,13 @@ mod omitted_python_context {
                     && declaration.name.as_deref() == Some("welcome")
             })
             .expect("real fixture has the welcome declaration");
-        let before = graph(&store, prior, &welcome.syntax_id);
-        let before_edge = before
-            .edges
-            .iter()
-            .find(|edge| {
-                edge.binding.as_ref().is_some_and(|binding| {
-                    matches!(binding.declared_target.as_ref(), Some(Target::Internal { document, .. }) if document.path == "pkg/a.py")
-                })
-            })
+        let before = callees(&store, prior, Some("pyrefly"), &welcome.syntax_id).unwrap();
+        let (greet, bound) = before
+            .rows()
+            .filter_map(|(call, bound)| Some((call, bound?)))
+            .find(|(_, bound)| declared(bound).is_some_and(|(_, path)| path == "pkg/a.py"))
             .expect("real Python evidence binds welcome's call to greet");
-        let binding = before_edge.binding.as_ref().unwrap();
+        let binding = &bound.binding;
         let proof = prior_semantic
             .provenance
             .iter()
@@ -1190,18 +1164,16 @@ mod omitted_python_context {
                 prior_native.0.revision.id
             );
         }
-        let after = graph(&store, native, &welcome.syntax_id);
-        assert_eq!(after.resolved_revision_id, current_native.0.revision.id);
-        let edge = after
-            .edges
-            .iter()
-            .find(|edge| edge.call.id == before_edge.call.id)
-            .unwrap();
-        assert_eq!(edge.binding.as_ref(), Some(binding));
-        assert_eq!(edge.to, before_edge.to);
-        assert_eq!(edge.historical_freshness, Some(proof.freshness));
-        assert_eq!(edge.effective_freshness, Some(Freshness::PossiblyStale));
-        let projection = edge.projection.as_ref().unwrap();
+        let after = callees(&store, native, Some("pyrefly"), &welcome.syntax_id).unwrap();
+        let (_, Some(kept)) = after.rows().find(|(call, _)| call.id == greet.id).unwrap() else {
+            panic!("the call keeps its binding");
+        };
+        assert_eq!(&kept.binding, binding);
+        assert_eq!(kept.target_id, bound.target_id);
+        assert_eq!(kept.provenance, *proof);
+        assert_eq!(kept.historical_freshness, proof.freshness);
+        assert_eq!(kept.effective_freshness, Freshness::PossiblyStale);
+        let projection = kept.projection.as_ref().unwrap();
         assert_eq!(projection.semantic_status, SemanticStatus::OlderBasis);
         assert_eq!(projection.current_pin, native);
         assert_eq!(projection.semantic_basis_pin, prior);
@@ -1209,15 +1181,6 @@ mod omitted_python_context {
             projection.basis_native_revision_id,
             prior_native.0.revision.id
         );
-        let projected = after
-            .projected_provenance
-            .iter()
-            .find(|projected| projected.evidence.id == proof.id)
-            .unwrap();
-        assert_eq!(&projected.evidence, proof);
-        assert_eq!(&projected.projection, projection);
-        assert_eq!(projected.historical_freshness, proof.freshness);
-        assert_eq!(projected.effective_freshness, Freshness::PossiblyStale);
         let (source_pin, source) = store.source_at("pkg/b.py", Some(native)).unwrap().unwrap();
         assert_eq!(source_pin, native);
         assert_eq!(
@@ -1254,12 +1217,15 @@ mod omitted_python_context {
             .unwrap();
         assert_eq!(projection.semantic_status, SemanticStatus::CatchingUp);
         assert_eq!(projection.semantic_basis_pin, prior);
-        let pending = graph(&store, included, &welcome.syntax_id);
-        assert!(pending.partial);
-        assert!(pending.edges.iter().any(|edge| {
-            edge.call.id == before_edge.call.id
-                && edge.binding.is_none()
-                && edge.boundary_reason == BoundaryReason::CatchingUp
+        let pending = callees(&store, included, Some("pyrefly"), &welcome.syntax_id).unwrap();
+        assert!(
+            pending
+                .rows()
+                .any(|(call, bound)| call.id == greet.id && bound.is_none())
+        );
+        assert!(pending.semantic.documents.iter().any(|document| {
+            document.path == "pkg/b.py"
+                && document.projection.semantic_status == SemanticStatus::CatchingUp
         }));
         assert_eq!(store.semantic_at(prior).unwrap(), prior_semantic);
         assert_eq!(

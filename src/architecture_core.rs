@@ -174,14 +174,7 @@ pub(crate) struct ArchitectureArguments {
     pub(crate) method: Option<String>,
     pub(crate) path_template: Option<String>,
     pub(crate) sample_limit: usize,
-    /// References only (#1688): add the answer's `completeness`. Only an MCP read asks for
-    /// it, through [`COMPLETENESS_ARGUMENT`]; the CLI keeps its own contract.
-    pub(crate) completeness: bool,
 }
-
-/// #1688: the internal argument that asks a references read for the answer's
-/// `completeness`. No client can pass it.
-pub(crate) const COMPLETENESS_ARGUMENT: &str = "_answerCompleteness";
 
 impl ArchitectureArguments {
     pub(crate) fn pin(&self) -> Option<IndexPin> {

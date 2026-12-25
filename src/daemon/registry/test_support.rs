@@ -358,11 +358,8 @@ impl CheckoutRuntime {
     pub fn architecture_answer_for_tests(
         &self,
         kind: &str,
-        mut arguments: serde_json::Value,
+        arguments: serde_json::Value,
     ) -> anyhow::Result<serde_json::Value> {
-        if kind == "references" {
-            arguments[crate::architecture_core::COMPLETENESS_ARGUMENT] = true.into();
-        }
         let (response, _) = self.evidence_response()?;
         let mut answer = response.architecture_response(kind, &arguments, &mut || Ok(()))?;
         let apps = crate::mcp::architecture::public_data(&mut answer);
