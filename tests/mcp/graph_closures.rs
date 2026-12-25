@@ -308,6 +308,213 @@ fn closures_link_in_every_indexed_language() {
     }
 }
 
+/// #1886: a JavaScript or TypeScript function expression with no name is a closure, as an arrow
+/// function is. With a name, it is a function of that name.
+#[test]
+fn unnamed_function_expressions_are_closures() {
+    for (value, kind) in [
+        ("function () { target(); }", "anonymousFunction"),
+        ("async function () { target(); }", "anonymousFunction"),
+        ("function* () { target(); }", "anonymousFunction"),
+        ("function inner() { target(); }", "function"),
+    ] {
+        for (language, path) in [
+            (s::Language::Javascript, "a.js"),
+            (s::Language::Typescript, "a.ts"),
+        ] {
+            let publish = |text: &str, bindings: Vec<graph_fixtures::Bind>| {
+                let mut spec = Spec::new(&[(path, text)]);
+                spec.languages = vec![language];
+                spec.bindings = bindings;
+                publish(&spec)
+            };
+            let text = format!(
+                "function target() {{}}\nconst load = {value};\nfunction boot() {{ load(); }}\n"
+            );
+            let published = publish(&text, vec![]);
+            let owner = published
+                .publisher
+                .native()
+                .declarations
+                .iter()
+                .find(|d| text[d.range.start..].starts_with(value))
+                .unwrap();
+            assert_eq!(owner.kind, kind, "{text}");
+            if kind == "function" {
+                assert_eq!(owner.name.as_deref(), Some("inner"));
+                // A known limit: nothing links `inner` to the name it is the value of.
+                let published = publish(
+                    &text,
+                    vec![bind("inner", 0, "target"), bind("boot", 0, "load")],
+                );
+                let callees = published.callees("load");
+                assert_eq!(nodes(&callees), [("load", 0)], "{text}");
+                assert!(!callees.partial, "{text}");
+                let callers = published.callers("target");
+                assert_eq!(nodes(&callers), [("target", 0), ("inner", 1)], "{text}");
+                assert!(!callers.partial, "{text}");
+                continue;
+            }
+            assert_eq!(owner.name, None);
+            let published = publish(
+                &text,
+                vec![bind("anonymous#0", 0, "target"), bind("boot", 0, "load")],
+            );
+            let callers = published.callers("target");
+            assert_eq!(
+                nodes(&callers),
+                [("target", 0), ("||", 1), ("load", 1), ("boot", 2)],
+                "{text}"
+            );
+            let callees = published.callees("load");
+            assert!(nodes(&callees).contains(&("target", 1)), "{text}");
+            assert_eq!(callees.frontier, [], "{text}");
+
+            // An argument belongs to the function around it.
+            let text = format!(
+                "function target() {{}}\nfunction each(f) {{}}\nfunction boot() {{ each({value}); }}\n"
+            );
+            let published = publish(&text, vec![bind("anonymous#0", 0, "target")]);
+            assert_eq!(
+                nodes(&published.callers("target")),
+                [("target", 0), ("||", 1), ("boot", 1)],
+                "{text}"
+            );
+
+            // A property's value belongs to no named function: both directions say so.
+            let text = format!("function target() {{}}\nconst api = {{ load: {value} }};\n");
+            let published = publish(&text, vec![bind("anonymous#0", 0, "target")]);
+            for graph in [published.callers("target"), published.callees("api")] {
+                let reasons: Vec<_> = graph.frontier.iter().map(|row| row.reason).collect();
+                assert_eq!(reasons, [FrontierReason::Closure], "{text}");
+                assert!(graph.partial, "{text}");
+            }
+
+            // Nor does a method assigned to a prototype, a name that isn't alone, or a name in a
+            // static block.
+            for text in [
+                format!(
+                    "function target() {{}}\nfunction Thing() {{}}\nThing.prototype.go = {value};\n"
+                ),
+                format!("function target() {{}}\nlet b;\nconst a = b = {value};\n"),
+                format!(
+                    "function target() {{}}\nclass C {{ static {{ const load = {value}; register(load); }} }}\n"
+                ),
+            ] {
+                let published = publish(&text, vec![bind("anonymous#0", 0, "target")]);
+                let callers = published.callers("target");
+                assert_eq!(nodes(&callers), [("target", 0), ("||", 1)], "{text}");
+                assert_eq!(callers.frontier[0].reason, FrontierReason::Closure);
+                assert!(callers.partial, "{text}");
+            }
+
+            // A name in one still counts as a file-level name, unless something else hides it.
+            // The module leaves out the calls directly in it.
+            for (open, close, holder) in [("", "", "load"), ("function boot() {", "}", "boot")] {
+                let body = format!("{open} const load = () => target(); register(load); {close}");
+                let wrapper = value.replace("target();", &body);
+                let text = format!("function target() {{}}\ndescribe({wrapper});\n");
+                let published = publish(&text, vec![bind("anonymous#1", 0, "target")]);
+                assert_eq!(
+                    nodes(&published.callers("target")),
+                    [("target", 0), ("||", 1), (holder, 1)],
+                    "{text}"
+                );
+                if holder == "load" {
+                    let query = published.query_id(module_id(published.publisher.native()));
+                    let module = published.answer(&query, GraphDirection::Callees);
+                    let module = module.outcome.unwrap();
+                    assert!(module.partial, "{text}");
+                    let mut reasons = module.frontier.iter().map(|row| row.reason);
+                    assert!(reasons.any(|reason| reason == FrontierReason::Closure));
+                }
+            }
+
+            let wrapper =
+                value.replace("target();", "const load = () => target(); return { load };");
+            let text = format!("function target() {{}}\nconst api = {wrapper};\n");
+            let published = publish(&text, vec![bind("anonymous#1", 0, "target")]);
+            assert_eq!(
+                nodes(&published.callers("target")),
+                [("target", 0), ("||", 1), ("api", 1)],
+                "{text}"
+            );
+        }
+    }
+}
+
+/// #1886: a class field is the function of its closure at file level, also in an unnamed
+/// `function` around the file's code, and not in the value of another name.
+#[test]
+fn a_class_field_in_a_function_isnt_a_file_level_name() {
+    let class = "class B { load = () => target(); } return B;";
+    for (code, owner, holder) in [
+        (
+            format!("const api = function () {{ {class} }};"),
+            "anonymous#1",
+            Some("api"),
+        ),
+        (
+            "const api = function () { return class { load = () => target(); }; };".into(),
+            "anonymous#1",
+            Some("api"),
+        ),
+        (
+            format!("class A {{ api = function () {{ {class} }}; }}"),
+            "anonymous#1",
+            Some("api"),
+        ),
+        (
+            format!("const api = {{ fn: function () {{ {class} }} }};"),
+            "anonymous#1",
+            None,
+        ),
+        (
+            format!("(function () {{ {class} }})();"),
+            "anonymous#1",
+            Some("load"),
+        ),
+        // A named function or a method around it hides the name by itself.
+        (
+            format!("function api() {{ {class} }}"),
+            "anonymous#0",
+            Some("api"),
+        ),
+        (
+            format!("class A {{ api() {{ {class} }} }}"),
+            "anonymous#0",
+            Some("api"),
+        ),
+    ] {
+        for (language, path) in [
+            (s::Language::Javascript, "a.js"),
+            (s::Language::Typescript, "a.ts"),
+        ] {
+            let text = format!("function target() {{}}\n{code}\n");
+            let mut spec = Spec::new(&[(path, &text)]);
+            spec.languages = vec![language];
+            spec.bindings = vec![bind(owner, 0, "target")];
+            let published = publish(&spec);
+            let callers = published.callers("target");
+            let mut expected = vec![("target", 0), ("||", 1)];
+            expected.extend(holder.map(|name| (name, 1)));
+            assert_eq!(nodes(&callers), expected, "{text}");
+            assert_eq!(callers.partial, holder.is_none(), "{text}");
+            if code.contains("api") {
+                let callees = published.callees("api");
+                let linked = holder.is_some();
+                assert_eq!(nodes(&callees).contains(&("target", 1)), linked, "{text}");
+                let left_out = callees
+                    .frontier
+                    .iter()
+                    .any(|row| row.reason == FrontierReason::Closure);
+                assert_eq!(left_out, !linked, "{text}");
+                assert_eq!(callees.partial, !linked, "{text}");
+            }
+        }
+    }
+}
+
 /// A closure that no named function holds stops a caller graph, which says so and is partial.
 #[test]
 fn closures_without_a_function_stop_the_walk_and_say_so() {
@@ -603,7 +810,8 @@ fn a_left_out_call_counts_once_and_never_when_it_is_shown() {
         "mod m {\n  fn target() {}\n  static RUN: fn() = || target();\n  static GO: () = RUN();\n}\n",
     )]);
     spec.bindings = vec![bind("m", 0, "RUN")];
-    let callees = publish(&spec).callees("m");
+    let published = publish(&spec);
+    let callees = published.callees("m");
     assert_eq!(nodes(&callees), [("m", 0), ("RUN", 1)]);
     let [row] = &callees.frontier[..] else {
         panic!("one row: {:?}", callees.frontier);
@@ -611,6 +819,14 @@ fn a_left_out_call_counts_once_and_never_when_it_is_shown() {
     assert_eq!(row.reason, FrontierReason::Closure);
     assert_eq!(row.node_id, callees.nodes[0].declaration.syntax_id);
     assert_eq!(row.omitted_calls, 1);
+    // A byte cut keeps the row of a node it keeps, and counts the dropped edge beside it.
+    let none = published
+        .answer(&published.query("m"), GraphDirection::Callees)
+        .prefix(0)
+        .unwrap();
+    assert_eq!(nodes(&none), [("m", 0)]);
+    assert!(none.frontier.contains(row), "{:?}", none.frontier);
+    assert_eq!(none.omitted.response_bytes, 1);
 
     // The class holds the closure, but its named function is `form`, which the class calls.
     let mut spec = Spec::new(&[(
@@ -1139,4 +1355,67 @@ async fn pages_cross_from_own_calls_to_closure_calls_and_back() {
             "{answer}"
         );
     }
+}
+
+/// #1886: a file's top-level declarations still have the names in an unnamed `function` around
+/// top-level code, and not that `function`. An arrow function hides its names (#1894).
+#[test]
+fn an_unnamed_function_around_top_level_code_hides_no_name() {
+    let text = "(function () {
+  const url = 1;
+  function init() { function local() {} }
+  each(function () { function deep() {} });
+  each(() => { function hidden() {} });
+})();
+const load = function () { function inner() {} };
+";
+    let published = publish(&Spec::syntax_only(&[("a.js", text)]));
+    let native = published.publisher.native();
+    let document = (*native.declarations[0].document).clone();
+    let response = published.publisher.store.evidence_response().unwrap();
+    let listed = |top_level| {
+        response
+            .mcp_native_declarations(&document, top_level, None, &mut || Ok(()))
+            .unwrap()
+            .symbols
+            .into_iter()
+            .map(|found| found.symbol.declaration)
+            .collect::<Vec<_>>()
+    };
+    let top: Vec<_> = listed(true)
+        .into_iter()
+        .map(|d| d.name.unwrap_or(d.kind))
+        .collect();
+    assert_eq!(top, ["url", "init", "deep", "anonymousFunction", "load"]);
+    // Every declaration but the file's own module.
+    assert_eq!(listed(false).len(), native.declarations.len() - 1);
+}
+
+/// #1886: a compact caller row of a call in an unnamed `function` still has the key of the
+/// function around it, which works as the next target; a full row names the closure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_callers_list_keeps_the_key_of_the_function_around_an_unnamed_one() {
+    let text = "function target() {}\nfunction boot(items) { items.forEach(function () { target(); }); }\n";
+    let mut spec = Spec::new(&[("a.js", text)]);
+    spec.languages = vec![s::Language::Javascript];
+    spec.bindings = vec![bind("anonymous#0", 0, "target")];
+    let checkout = checkout(&spec).await;
+    let mut session = checkout.session();
+    let mut callers = |detail: &str| {
+        let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol",
+            "target":"a.js::target","aspects":["callers"],"detail":detail}));
+        let section = crate::explore_catalog::section(&answer, "callers");
+        let [row] = &crate::explore_catalog::rows(section, "incoming_call")[..] else {
+            panic!("one caller: {answer}");
+        };
+        row.clone()
+    };
+    let compact = callers("compact");
+    assert_eq!(compact["callerLookupKey"], "a.js::boot", "{compact}");
+    assert_eq!(compact["inClosure"], true, "{compact}");
+    let start = text.find("function () {").unwrap();
+    assert_eq!(
+        callers("full")["callerDisplayKey"],
+        format!("a.js#boot.anonymousFunction@{start}")
+    );
 }

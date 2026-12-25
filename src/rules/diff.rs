@@ -55,8 +55,8 @@ pub(crate) struct DiffSide<'a> {
     /// the source of every guard, since a resource's co-owners may lie outside the scope.
     /// `None` when `check` is already checkout-wide.
     pub(crate) guards: Option<&'a Value>,
-    /// Whether an explanation can show this side's instances: false for a proposed
-    /// change (#1376 part 2), which no index holds.
+    /// Whether Explore can show this side's instances: false for a proposed change (#1376
+    /// part 2), which no index holds, and for a revision that is not its checkout's head.
     pub(crate) explain: bool,
 }
 
@@ -72,8 +72,8 @@ pub(crate) struct FactsSide<'a> {
     /// the source of every guard, since a resource's co-owners may lie outside the scope.
     /// `None` when the facts are already checkout-wide.
     pub(crate) guards: Option<&'a Value>,
-    /// Whether an explanation can show this side's instances: false for a proposed
-    /// change (#1376 part 2), which no index holds.
+    /// Whether Explore can show this side's instances: false for a proposed change (#1376
+    /// part 2), which no index holds, and for a revision that is not its checkout's head.
     pub(crate) explain: bool,
 }
 
@@ -654,8 +654,8 @@ fn next_call(instance: &Value, pin: &Value) -> Value {
 }
 
 /// One change: the identity, both sides, and the evidence pointer of the side that has the
-/// instance (`from`). A side explain cannot read (a proposal) points at the base's instance
-/// when there is one, and otherwise the change has no pointer.
+/// instance (`from`). A side Explore cannot read (a proposal, an older revision) points at the
+/// base's instance when Explore can read that one, and otherwise the change has no pointer.
 fn change(
     key: &Key,
     base: &SideView<'_>,

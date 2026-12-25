@@ -152,10 +152,9 @@ tools (#1744):
 - **`trellis_show`** asks the checkout's open viewers to display a target. It returns no evidence.
 
 The `trellis_propose_rules` prompt drafts architecture rules as a diff for human review, and four
-skills explain how to work with the tools. The 15 earlier tools, such as
-`trellis_workspace_describe`, `trellis_incoming_calls` and `trellis_call_graph`, are removed, and
-so is `trellis mcp --tools`: run `trellis install` again to update a client's entry and the block
-in `AGENTS.md` (#1903).
+skills explain how to work with the tools. The earlier tools, such as
+`trellis_workspace_describe`, `trellis_incoming_calls` and `trellis_call_graph`, are removed: run
+`trellis install` again to update the block in `AGENTS.md` (#1903).
 
 Explore's sections are compact by default: a field a row leaves out has its section's
 `meta.defaults` value (#1672), and any other missing field has nothing to report (#1852).

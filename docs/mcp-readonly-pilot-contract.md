@@ -39,6 +39,7 @@ In modern mode, `tools/list` takes only protocol metadata and returns `{resultTy
 
 *Amended by [#1571: whole-catalog wording follows `tools/list`](amendments/mcp-readonly-pilot-contract/1571-whole-catalog-counts.md#whole-catalog-scope): modern and legacy `tools/list` both return the complete ordered catalog.*
 *Amended by [#1597: make cached range reads opt-in](amendments/mcp-readonly-pilot-contract/1597-default-catalog-without-read-source.md#tool-catalog): `trellis mcp --tools default|all` selects the listed and accepted tools; the default leaves out `trellis_read_source`.*
+*Amended by [#1744: one tool set, Explore, search and show](amendments/mcp-readonly-pilot-contract/1744-tool-profiles.md#the-set): `trellis mcp` has no `--tools`, and lists `trellis_explore`, `trellis_search` and `trellis_show`.*
 *Amended by [#1682: advertised input schemas without bounds](amendments/mcp-readonly-pilot-contract/1682-input-envelope.md): by default each advertised input schema leaves out patterns and length and range bounds, a superset of the validating schema below; the server still validates every call in full.*
 *Amended by [#1825: whole results in the text, opt-in](amendments/mcp-readonly-pilot-contract/1825-text-results.md): with `trellis mcp --text-results`, no tool advertises an output schema.*
 
@@ -67,7 +68,9 @@ JSON-RPC error (not a tool result) with `error.data.code:"mcp_restart_required"`
 `error.data.retryable:false`, and an instruction to restart the MCP server. That
 relay stops reconnecting after a mismatch. Tool output schemas are unchanged.
 
-*Amended by [#1875: the restart check covers skills and prompts](amendments/mcp-readonly-pilot-contract/1875-identity-skills-prompts.md): the identity also binds the skills, prompts and events of every tool set.*
+*Amended by [#1744: one tool set, Explore, search and show](amendments/mcp-readonly-pilot-contract/1744-tool-profiles.md#the-set): a refusal of the server's first attach also says to run `trellis daemon stop`.*
+
+*Amended by [#1875: the restart check covers skills and prompts](amendments/mcp-readonly-pilot-contract/1875-identity-skills-prompts.md): the identity also binds the skills, prompts and events of every tool set. [#1744](amendments/mcp-readonly-pilot-contract/1744-tool-profiles.md#the-set) leaves one tool set.*
 
 For `-32022`, include required JSON-RPC `error.data:{supported:["2026-07-28","2025-11-25"],requested:<requested-version>}` so the client can negotiate; the requested value is the unsupported revision received. `-32021` is reserved for genuinely required missing client capability (none here); `-32020` HeaderMismatch does not apply to stdio. Bad **application** arguments to a known tool instead return the typed error envelope. Oversized wire input is discarded through its line delimiter and receives bounded `-32600`; malformed parsing has `-32700` precedence when no valid request was obtained.
 
@@ -149,6 +152,8 @@ Every find `Symbol` and search hit includes required `stableLookupKey:Text|null`
 Key spelling is `path::outer::name`: preserve the stored path and outer-to-inner named declaration segments, joined with `::`, without escaping or normalization. Omit the synthetic file module. An unnamed declaration or unnamed non-implementation container makes the key null, including its descendants. For Rust implementation containers use the written self-type path from the bounded AST, preserving its named path segments while stripping generic arguments and reference qualifiers; trait names and implementation specialization do not distinguish keys. For example both trait and inherent implementations may emit `src/store.rs::Store::read`. Duplicate keys across implementations, overloads or macro-generated declarations are intentional. Allowlisted macro implementation syntax follows the same naming rule. A stored path may itself contain `::`; resolution considers every selected document path prefix rather than splitting at the first separator.
 
 *Amended by [#1742: crate-relative impl self types](amendments/mcp-readonly-pilot-contract/1742-crate-relative-impl-keys.md#crate-relative-self-types): a self type written from `self`, `super` or `crate` gets its in-file key spelling.*
+
+*Amended by [#1886: an unnamed function expression is an anonymous function](amendments/contract-v1/1886-unnamed-function-expressions.md#what-stays-as-it-was): a JavaScript or TypeScript `function` expression without a name is left out of a key.*
 
 Derivation uses only selected cached source and measured declaration relationships. It is bounded by its input alone (the [2026-11-18 owner ruling](https://github.com/SquashMerge/trellis/issues/1119), which replaced the 250 ms Files parse budget here): the 2 MiB Files source size, 80,000 tree-sitter progress ticks of parse work shared by the document's parse and its macro re-parses (owner ruling 2026-11-19, [#1220](https://github.com/SquashMerge/trellis/issues/1220): a deterministic count, so a pathological document is refused before its parse ends; a tick of the document's own parse taken while tree-sitter's parse state reports an error counts 25, owner ruling 2026-11-20, [#1227](https://github.com/SquashMerge/trellis/issues/1227), so a document that is mostly syntax errors is refused well before its parse ends too), measurement's per-file parse-work budget for the document's own Rust parse (owner ruling 2026-11-22, [#1300](https://github.com/SquashMerge/trellis/issues/1300): the count indexing uses, so a document indexing kept module-only for it is refused here too), syntax traversal depth 128 and one million visits, and measurement's macro byte budget for supported macros. No wall clock decides a key; a 10-second wall clock remains only as a hang backstop. Every required implementation syntax range must join its measured declaration, including supported macros. A document beyond a bound and a missing join are typed `input_bounds_exceeded`, which is not retryable and whose message names the bound or the missing join (owner ruling 2026-11-18, #1119 follow-up); only the hang backstop is typed `deadline_exceeded`, which stays retryable. Neither is ever a skipped declaration or false unique match; a document beyond a bound is refused on every run. **Documented limit (owner ruling 2026-11-20, [#1227](https://github.com/SquashMerge/trellis/issues/1227)):** the bounds fix the answer, not how long it takes to reach it. Under heavy load, refusing a pathological document near the parse-work bound can take longer than the five-second call deadline, so the call answers `deadline_exceeded` first; that answer is still typed and retryable, never a partial key map. The call deadline and the parse-work bound stay as they are. Release builds at normal load stay under it.
 
@@ -849,7 +854,7 @@ changes, only the order of rows within two arrays. This section wins over the #7
 
 ## Tool catalog
 
-*Amended by [#1744: the 16 older tools are removed](amendments/mcp-readonly-pilot-contract/1744-remove-legacy-catalog.md).*
+*Amended by [#1744: the 15 older tools are removed](amendments/mcp-readonly-pilot-contract/1744-remove-legacy-catalog.md).*
 
 ### `trellis_workspace_describe` (W1)
 

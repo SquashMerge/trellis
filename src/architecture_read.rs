@@ -48,7 +48,8 @@ pub(crate) struct DiffInput<'a> {
     pub(crate) config: &'a crate::rules::Config,
     pub(crate) core: &'a ArchitectureCore,
     pub(crate) workspace: Option<&'a str>,
-    /// Whether explain can show this side's instances: false for a proposal (#1376 part 2).
+    /// Whether Explore can show this side's instances: false for a proposal (#1376 part 2) and
+    /// for a revision that is not its checkout's admitted head.
     pub(crate) explain: bool,
 }
 
@@ -1087,20 +1088,21 @@ impl EvidenceResponse {
     /// same rules file, each evaluated as `rules check` evaluates it, then compared. Each
     /// side's bundle decides its nested apps from its own revision (#1569): `configs` is the
     /// base's, then the head's.
-    pub(crate) fn rules_diff_at(
-        &self,
+    pub(crate) fn rules_diff_at<'a>(
+        &'a self,
         parsed: &ArchitectureArguments,
-        configs: (&crate::rules::Config, &crate::rules::Config),
-        base: &ArchitectureCore,
-        head: &ArchitectureCore,
+        configs: (&'a crate::rules::Config, &'a crate::rules::Config),
+        base: &'a ArchitectureCore,
+        head: &'a ArchitectureCore,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<serde_json::Value> {
-        let side = |config, core| DiffInput {
+        let current = self.selected_pin(None)?;
+        let side = |config, core: &'a ArchitectureCore| DiffInput {
             response: self,
             config,
             core,
             workspace: None,
-            explain: true,
+            explain: core.pin == current,
         };
         Self::rules_diff_of(parsed, side(configs.0, base), side(configs.1, head), check)
     }

@@ -1157,26 +1157,18 @@ fn both_modes_default_catalog_tools_and_lifecycle() {
                 !legacy,
             );
         }
-        let old = json!({"name":"trellis_inspect","arguments":{"schemaVersion":1}});
-        error(
-            &peer.ask(if legacy {
-                request(json!(47), "tools/call", old)
-            } else {
-                modern(json!(47), "tools/call", old)
-            }),
-            -32602,
-            json!(47),
-        );
-        let wrong = json!({"name":"unknown","arguments":{}});
-        error(
-            &peer.ask(if legacy {
-                request(json!(41), "tools/call", wrong)
-            } else {
-                modern(json!(41), "tools/call", wrong)
-            }),
-            -32602,
-            json!(41),
-        );
+        for (index, name) in crate::removed_tool_names::REMOVED
+            .into_iter()
+            .chain(["trellis_inspect", "unknown"])
+            .enumerate()
+        {
+            let id = json!(100 + index);
+            error(
+                &peer.ask(call(legacy, id.clone(), name, json!({"schemaVersion":1}))),
+                -32602,
+                id,
+            );
+        }
         let opposite = if legacy {
             modern(json!(42), "server/discover", json!({}))
         } else {
@@ -10846,6 +10838,58 @@ async fn app_filtered_reads_during_an_architecture_build_answer_building() {
     // No read started another build.
     assert_eq!(scheduler.architecture_builds_for_tests(), builds);
     drop(release);
+}
+
+/// Each input property that refers to an object-valued definition, all of which say so (#769).
+fn object_valued_input_refs(list: &Value) -> Vec<String> {
+    let mut checked = Vec::new();
+    for tool in list["result"]["tools"].as_array().unwrap() {
+        let schema = &tool["inputSchema"];
+        for (field, property) in schema["properties"].as_object().unwrap() {
+            let Some(reference) = property.get("$ref").and_then(Value::as_str) else {
+                continue;
+            };
+            let definition = &schema["$defs"][reference.strip_prefix("#/$defs/").unwrap()];
+            // #1682: the advertised input spells a `oneOf` as `anyOf`.
+            let object = definition["type"] == "object"
+                || definition["anyOf"].as_array().is_some_and(|branches| {
+                    branches.iter().all(|branch| {
+                        let name = branch["$ref"].as_str().unwrap_or_default();
+                        schema["$defs"][name.strip_prefix("#/$defs/").unwrap_or_default()]["type"]
+                            == "object"
+                    })
+                });
+            if object {
+                assert_eq!(property["type"], "object", "{} {field}", tool["name"]);
+                checked.push(format!("{}.{field}", tool["name"].as_str().unwrap()));
+            } else {
+                assert!(property.get("type").is_none(), "{} {field}", tool["name"]);
+            }
+        }
+    }
+    checked
+}
+
+/// #769: every input property whose `$ref` names an object-valued definition also says
+/// `"type":"object"`, so a client serializes it as an object rather than a string.
+#[test]
+fn object_valued_input_refs_declare_type_object() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = checkout(temp.path());
+    let listed = |args: &[&str]| {
+        let mut peer = Peer::start_with_args(Some(&root), args);
+        let list = peer.ask(modern(json!(1), "tools/list", json!({})));
+        peer.assert_success("trellis mcp");
+        list
+    };
+    // The served tools, in both schema forms.
+    for args in [&[][..], &["--full-output-schemas"]] {
+        assert_eq!(
+            object_valued_input_refs(&listed(args)),
+            ["trellis_search.expectedBasis", "trellis_show.expectedBasis"],
+            "{args:?}"
+        );
+    }
 }
 
 #[test]

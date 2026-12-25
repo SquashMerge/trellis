@@ -151,6 +151,55 @@ fn a_named_nested_function_keeps_the_calls_of_its_closures() {
     }
 }
 
+/// #1886: a call in an unnamed `function` still counts for the function around it.
+#[test]
+fn a_call_in_an_unnamed_function_still_deviates() {
+    let text = "function forbidden(i) {}\nfunction boot(items) { items.forEach(function (i) { forbidden(i); }); }\n";
+    for path in ["src/a.js", "src/a.ts"] {
+        let rule = rule("forbid", "{name='boot'}");
+        let data = check(&rule, &source(path, text, true));
+        assert_eq!(data["instances"][0]["status"], "deviates", "{path}");
+    }
+    // A name in one is still the nearest named function of its arrow function.
+    let text = "function forbidden() {}\n(function () { const load = () => forbidden(); function boot() { load(); } })();\n";
+    let load = instance_of("forbid", "{name='load'}", &source("src/a.js", text, true));
+    assert_eq!(load["status"], "deviates");
+    // A class field in the value of `api` isn't one: its calls count for `api`.
+    let text = "function forbidden() {}\nconst api = function () { class B { load = () => forbidden(); } return B; };\n";
+    let api = instance_of("forbid", "{name='api'}", &source("src/a.js", text, true));
+    assert_eq!(api["status"], "deviates");
+}
+
+/// #1886: the caller in a call's evidence is the function around an unnamed `function`, as
+/// before that `function` was a declaration. An arrow function's calls have none (#1894).
+#[test]
+fn the_caller_of_a_call_in_an_unnamed_function_is_around_it() {
+    for (body, name) in [
+        ("each(function () { forbidden(); });", Some("run")),
+        (
+            "each(function () { each(function* () { forbidden(); }); });",
+            Some("run"),
+        ),
+        ("each(() => forbidden());", None),
+        ("each(() => { each(function () { forbidden(); }); });", None),
+    ] {
+        let text = format!(
+            "function forbidden() {{}}\nfunction each(f) {{}}\nfunction run() {{ {body} }}\n"
+        );
+        let row = instance("forbid", &source("src/a.ts", &text, true));
+        let evidence = row["constraints"][0]["evidence"].as_array().unwrap();
+        // The calls of `each` have rows too.
+        let start = text.rfind("forbidden()").unwrap();
+        let call = evidence
+            .iter()
+            .find(|e| e["kind"] == "call" && e["range"]["start"] == start)
+            .unwrap();
+        assert_eq!(call["caller"]["name"], json!(name), "{text}");
+        let key = name.map(|name| format!("src/a.ts::{name}"));
+        assert_eq!(call["caller"]["stableLookupKey"], json!(key), "{text}");
+    }
+}
+
 /// The kinds of the deviating declarations of `text` when the role selects every file. No
 /// closure with a declaration that has its calls gets an instance of its own.
 fn deviating(path: &str, text: &str) -> Vec<String> {

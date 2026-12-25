@@ -50,6 +50,7 @@ mod probe_memo;
 mod producer_calls;
 mod reference_completeness;
 mod reference_paging;
+mod removed_tool_names;
 mod rules_revisions;
 mod rust_module_paths;
 mod sequence_callbacks;

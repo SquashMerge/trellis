@@ -33,10 +33,11 @@ function retryAfter(error) {
   return Number.isSafeInteger(ms) && ms >= 0 ? Math.min(ms, 5_000) : 250;
 }
 
-// One section's rows of a type, without the section's shared defaults.
+// The sections' rows of a type. A compact section states a type that its rows share once, in
+// `meta.defaults`.
 function rowsOf(answer, type) {
-  return (answer?.data?.sections ?? []).flatMap(section => section.rows ?? [])
-    .filter(item => item.type === type).map(item => item.row);
+  return (answer?.data?.sections ?? []).flatMap(section => (section.rows ?? [])
+    .filter(item => (item.type ?? section.meta?.defaults?.type) === type).map(item => item.row));
 }
 
 export function dependencies() {
