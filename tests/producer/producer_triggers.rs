@@ -493,10 +493,10 @@ fn no_trigger_starts_a_producer() {
         "trellis_explore",
         json!({"target":"javascript/new.js","kind":"file","aspects":["rules"],"detail":"full"}),
     );
-    assert!(
-        governed["data"]["sections"][0]["rows"]
-            .to_string()
-            .contains("\"app\""),
+    let governance = &governed["data"]["sections"][0]["rows"][0];
+    assert_eq!(governance["type"], "governance", "{governed}");
+    assert_eq!(
+        governance["row"]["paths"][0]["layer"]["name"], "app",
         "{governed}"
     );
     drop(mcp);

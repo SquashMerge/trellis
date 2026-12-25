@@ -503,11 +503,31 @@ async fn endpoints_list_routes_with_their_callers_and_the_one_sided_rows() {
     }
     assert_eq!(paged, expected);
 
-    // One endpoint is a target of its own: the same route, and its callers.
-    let answer = session.explore(json!({"schemaVersion":1,"target":"GET /health",
-        "kind":"endpoint","detail":"full","limit":50}));
-    success(&answer);
-    assert_eq!(answer["data"]["resolved"]["kind"], "endpoint");
+    // One endpoint is a target of its own, and keeps every call site: the five that its row in
+    // the list has, and the sixth.
+    let one = |answer: &Value| {
+        success(answer);
+        assert_eq!(answer["data"]["resolved"]["kind"], "endpoint");
+        let mut found = rows(section(answer, "endpoints"), "endpoint");
+        assert_eq!(found.len(), 1, "{answer}");
+        found.remove(0)
+    };
+    let mut single = |target: &str| {
+        session.explore(json!({"schemaVersion":1,"target":target,"kind":"endpoint",
+            "detail":"full","limit":50}))
+    };
+    let mut route = one(&single("GET /health"));
+    let sites = route["callSites"].as_array_mut().unwrap();
+    assert_eq!(sites.len(), 6);
+    let last = sites.pop().unwrap();
+    assert_eq!(
+        (&last["path"], &last["caller"]["name"]),
+        (&json!("web/app.js"), &json!("load"))
+    );
+    assert_eq!(route, *health);
+    // A call that no route answers is one too. A route that nothing names isn't.
+    assert_eq!(one(&single("GET /missing")), expected[3]);
+    assert_eq!(single("DELETE /health")["error"]["code"], "not_found");
 
     assert_eq!(
         listed(&endpoints(&mut session, "admin", "app", (0, 50))),
