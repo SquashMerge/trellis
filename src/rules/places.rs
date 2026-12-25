@@ -109,7 +109,8 @@ pub(super) fn places(
         members.entry(place.clone()).or_default().push(d);
         found.push((d, place, around));
     }
-    // Blocks with one header are one place for what is in them (`impl` blocks of one type).
+    // `impl` blocks with one header in a module are of one type, so they are one place for
+    // what is in them. In a function each can be in a block of its own, which isn't recorded.
     let mut inside: BTreeMap<&[u8], bool> = BTreeMap::new();
     let mut places = BTreeMap::new();
     for (d, place, around) in &found {
@@ -119,14 +120,11 @@ pub(super) fn places(
             None => d.ancestors.is_empty(),
         };
         let alone = around && members[place].len() == 1;
-        inside.insert(
-            place,
-            if d.kind == "implementation" {
-                around
-            } else {
-                alone
-            },
-        );
+        let one_type = d.kind == "implementation"
+            && d.ancestors
+                .last()
+                .is_none_or(|key| matches!(key.kind.as_str(), "module" | "namespace"));
+        inside.insert(place, if one_type { around } else { alone });
         if wanted.contains(d.syntax_id.as_str()) {
             let known = Place {
                 place: hex::encode(place),
@@ -296,6 +294,8 @@ mod tests {
             "impl T for [u8; 8 >> 1] {}",
             "impl T for [u8; f(r#\"a\"}]){\"#)] {}",
             "impl T<'{'> for A {}",
+            "impl T<'a'> for A {}",
+            "impl T<b'a'> for A {}",
             "impl T<'\\''> for A {}",
             "impl T for ty! { A } {}",
             "impl T for ty!(A,) {}",

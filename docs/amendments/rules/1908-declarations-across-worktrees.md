@@ -19,20 +19,22 @@
     character, a macro call, a `!` right before the body, or brackets that don't pair up, as
     with most comparisons and shifts;
   - a TypeScript function, method or constructor: whether its text ends with `}`, as one with
-    a body does. This tells an implementation from its overload signatures.
+    a body does. This tells an implementation from its overload signatures, but not from one
+    that has no `;` and whose return type ends with `}`.
 
   Nothing else is part of a place: not the position, attributes, decorators, modifiers or
   return type, nor, outside Java, the parameters. A TypeScript namespace counts by the last
   part of its name.
 - Two declarations pair when each is the only one at its place in its file, counting every
   declaration that the index records, with or without an instance. The declarations around them
-  must be the only ones at theirs too, except `impl` blocks: blocks with the same header are
-  one place, also when only `#[cfg]` tells them apart.
+  must be the only ones at theirs too, except `impl` blocks: blocks with the same header at the
+  top level or in a module are one place, also when only an attribute such as `#[cfg]` tells
+  them apart.
 - Otherwise, where a side has several at the place or around it, two at one place pair only
-  when their own source text is the same byte for byte, in the order they are written. Rust
-  attributes and Python decorators aren't in that text. So an edited declaration that shares
-  its place, such as a `#[cfg]` variant or a Python property's setter, has its standing
-  deviation reported as `new` and `fixed`.
+  when their own source text is the same byte for byte, in the order they are written. Rust's
+  outer attributes and the decorators of Python and of TypeScript methods aren't in that text.
+  So an edited declaration that shares its place, such as a `#[cfg]` variant or a Python
+  property's setter, has its standing deviation reported as `new` and `fixed`.
 - A renamed declaration, or one whose place changed in another way, is another declaration.
 - Some aren't told apart, so a new deviation can be reported as `unchanged` when another one at
   the same place is gone: a declaration that was replaced by another at its place, such as a
