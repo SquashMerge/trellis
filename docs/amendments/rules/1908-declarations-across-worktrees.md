@@ -1,9 +1,9 @@
 # Amendment (#1908): a declaration rule's instances pair across worktrees
 
 - **Issue:** [#1908](https://github.com/SquashMerge/trellis/issues/1908)
-- **Owner ruling:** none yet; the owner decides on this text
-- **Date:** 2026-12-24
-- **Ratification:** proposed
+- **Owner ruling:** this text is approved, including its limit: where several declarations share a place, a new deviation can read as `unchanged` when another one there is gone, and an additional one always shows (owner, 2026-12-25; recorded on [#1925](https://github.com/SquashMerge/trellis/pull/1925))
+- **Date:** 2026-12-25
+- **Ratification:** ratified by the owner
 - **Amends:** [#1373's identity](1373-rules-diff.md#identity), [#1459's inputs](1459-base-workspace.md#inputs), [#1459's answer](1459-base-workspace.md#answer)
 
 - Two worktrees (#1459) have no SID in common, because each has its own source set. Between
