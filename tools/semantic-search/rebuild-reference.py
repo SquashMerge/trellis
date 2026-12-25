@@ -6,7 +6,8 @@ usage: python3 tools/semantic-search/rebuild-reference.py --root <folder> [--dow
 Every input is pinned in docs/semantic-search-eval/reference-corpus.json: the source commit, the
 harness scripts, the Python packages and the model. Each step checks its result against that file
 and the run stops at the first difference. A step whose result is already there and right is
-skipped, so an interrupted run can be started again. Needs git, cargo, uv and an ARM64 Mac.
+skipped, so an interrupted run can be started again. Needs git, cargo with rustup, uv and an ARM64
+Mac.
 
 The harness reads declaration IDs, which are hashes over a source-set ID, and the source-set ID of
 a snapshot without `.git` is a hash of its folder's path. The recorded source-set ID is therefore
@@ -14,6 +15,7 @@ used as a fixed name: `repin` copies what the cards need from the index and reco
 with that name, so neither the snapshot's folder nor the corpus's matters.
 """
 import argparse
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -31,6 +33,8 @@ MANIFEST = REPO / "docs/semantic-search-eval/reference-corpus.json"
 QUERIES = REPO / "docs/semantic-search-eval/queries.json"
 SCRIPTS = Path(__file__).resolve().parent / "reference"
 MODEL = "voyage-4-nano"
+# Marks a folder that this script may write to and clean up.
+MARKER = ".trellis-parity-reference"
 KEEP = """# Keep this folder
 
 This is the parity reference corpus of Trellis's semantic search. Every release needs it:
@@ -139,7 +143,7 @@ def recomputed_ids(db, source_set):
 def repin(index, copy, source_set):
     """Write `copy`: the tables of `index` that the cards need, with every declaration ID
     recomputed under `source_set`. `index` is only read."""
-    with sqlite3.connect(f"file:{index}?mode=ro", uri=True) as source, sqlite3.connect(copy) as out:
+    with closing(sqlite3.connect(f"file:{index}?mode=ro", uri=True)) as source, closing(sqlite3.connect(copy)) as out:
         ids = recomputed_ids(source, source_set)
         for table in TABLES:
             for (sql,) in source.execute(
@@ -205,18 +209,27 @@ def scripts(root, manifest):
     check(root, {**manifest["scripts"], manifest["queries"]["path"]: manifest["queries"]["sha256"]})
 
 
-def python_environment(root, manifest, env):
-    recorded = manifest["environment"]
-    python = root / "venv/bin/python"
-    versions = ("import json,platform; from importlib.metadata import version as v; "
-                f"print(json.dumps([platform.python_version(), {{n: v(n) for n in {list(recorded['packages'])}}}]))")
+def python_versions(python, recorded, env):
+    """The Python and package versions of `python`, or None if they can't all be read."""
+    code = ("import json,platform; from importlib.metadata import version as v; "
+            f"print(json.dumps([platform.python_version(), {{n: v(n) for n in {list(recorded['packages'])}}}]))")
     if not python.exists():
-        run(["uv", "venv", "--python", recorded["python"], root / "venv"], root, env)
+        return None
+    result = subprocess.run([python, "-I", "-c", code], env=env, capture_output=True, text=True)
+    return json.loads(result.stdout) if result.returncode == 0 else None
+
+
+def python_environment(root, manifest, env):
+    recorded, python = manifest["environment"], root / "venv/bin/python"
+    expected = [recorded["python"], recorded["packages"]]
+    # An interrupted install leaves an interpreter without its packages: start it again.
+    if python_versions(python, recorded, env) != expected:
+        run(["uv", "venv", "--clear", "--python", recorded["python"], root / "venv"], root, env)
         cutoff = re.search(r"--exclude-newer (\S+)", recorded["resolution"])[1]
         run(["uv", "pip", "install", "--python", python, "--exclude-newer", cutoff, "onnxruntime",
              *(f"{name}=={version}" for name, version in recorded["packages"].items())], root, env)
-    found = json.loads(subprocess.check_output([python, "-I", "-c", versions], env=env))
-    require(found == [recorded["python"], recorded["packages"]], f"Python environment differs: {found}")
+    found = python_versions(python, recorded, env)
+    require(found == expected, f"Python environment differs: {found}")
     return python
 
 
@@ -309,9 +322,9 @@ def main():
     args = parser.parse_args()
     root, manifest = args.root.resolve(), json.loads(MANIFEST.read_text())
     root.mkdir(parents=True, exist_ok=True)
-    foreign = any(root.iterdir()) and not (root / "KEEP.md").is_file()
-    if foreign:
-        parser.error(f"{root} holds something else")
+    if any(root.iterdir()) and not (root / MARKER).is_file():
+        parser.error(f"{root} is not empty and holds no parity corpus (no {MARKER})")
+    (root / MARKER).touch()
     (root / "KEEP.md").write_text(KEEP)
     env = clean_environment(root)
     try:

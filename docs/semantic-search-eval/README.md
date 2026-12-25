@@ -216,7 +216,8 @@ rebuild independent of the folder.
 
 ### Rebuilding it
 
-One command rebuilds the corpus in any folder, on an ARM64 Mac with `git`, `cargo` and
+One command rebuilds the corpus in any folder, on an ARM64 Mac with `git`, `cargo`
+from [`rustup`](https://rustup.rs) (the snapshot pins its own toolchain) and
 [`uv`](https://docs.astral.sh/uv/):
 
 ```sh
@@ -246,3 +247,6 @@ To check that the corpus is present and unchanged (the release checklist item):
 <root>/venv/bin/python tools/semantic-search/check-parity.py --verify-reference \
   --evidence-root <root> --model-pin-manifest <root>/verified-download-manifest.json
 ```
+
+This checks the cards, queries, vectors, evaluation, scripts and model pin manifest. It doesn't check
+`models/` or `venv/`; the rebuild command does, and repeats only what is missing or wrong.

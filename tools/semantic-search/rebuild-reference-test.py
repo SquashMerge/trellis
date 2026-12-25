@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Tests of rebuild-reference.py's declaration IDs, on the recorded query answers and a small index."""
+"""Tests of rebuild-reference.py: its declaration IDs, on the recorded query answers and a small index,
+and its steps, with the commands they run replaced."""
+import contextlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import sqlite3
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location("rebuild", Path(__file__).with_name("rebuild-reference.py"))
 R = importlib.util.module_from_spec(SPEC)
@@ -32,6 +37,10 @@ CREATE TABLE unrelated(syntax_id TEXT);
 """
 
 
+def connect(path):
+    return contextlib.closing(sqlite3.connect(path, isolation_level=None))
+
+
 def index(path, source_set):
     """A Java file: its module, a type `A`, a method `m(String...)` and a class inside the method."""
     signature = {"parameterTypes": ["String"], "typeParameterCount": 1, "variadic": True}
@@ -39,7 +48,7 @@ def index(path, source_set):
     make = lambda ancestors, declaration: R.declaration_id(source_set, "A.java", "java", ancestors, declaration)
     module, outer = make([], R.key("module", None, 0)), make([], owner)
     inner, local = make([owner], method), make([owner, method], R.key("type", "L", 0))
-    with sqlite3.connect(path) as db:
+    with connect(path) as db:
         db.executescript(SCHEMA)
         db.execute("INSERT INTO native_revisions VALUES ('r', 1)")
         db.execute("INSERT INTO revision_documents VALUES ('r', 'java', 'A.java', 'v', 0)")
@@ -86,7 +95,7 @@ class RecomputedIds(unittest.TestCase):
             before = (self.root / f"{name}.db").read_bytes()
             self.assertEqual(R.repin(self.root / f"{name}.db", self.root / f"{name}-copy.db", RECORDED), 4)
             self.assertEqual((self.root / f"{name}.db").read_bytes(), before)
-            with sqlite3.connect(self.root / f"{name}-copy.db") as db:
+            with connect(self.root / f"{name}-copy.db") as db:
                 tables = [row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
                 self.assertNotIn("unrelated", tables)
                 copies.append([db.execute(f"SELECT * FROM {table}").fetchall() for table in sorted(tables)
@@ -96,21 +105,21 @@ class RecomputedIds(unittest.TestCase):
 
     def test_a_stored_id_that_cannot_be_recomputed_stops_it(self):
         index(self.root / "i.db", "source-set:v1:path-one")
-        with sqlite3.connect(self.root / "i.db") as db:
+        with connect(self.root / "i.db") as db:
             db.execute("UPDATE native_version_declarations SET key_ordinal = 7 WHERE name = 'L'")
         with self.assertRaisesRegex(R.Mismatch, "cannot recompute the stored ID .* type L in A.java"):
             R.repin(self.root / "i.db", self.root / "copy.db", RECORDED)
 
     def test_a_reference_to_an_unknown_declaration_stops_it(self):
         index(self.root / "i.db", "source-set:v1:path-one")
-        with sqlite3.connect(self.root / "i.db") as db:
+        with connect(self.root / "i.db") as db:
             db.execute("UPDATE native_version_calls SET owner_syntax_id = 'sid:v1:gone'")
         with self.assertRaisesRegex(R.Mismatch, "native_version_calls refers to an unknown declaration"):
             R.repin(self.root / "i.db", self.root / "copy.db", RECORDED)
 
     def test_an_old_id_left_anywhere_in_the_copy_stops_it(self):
         old = index(self.root / "i.db", "source-set:v1:path-one")
-        with sqlite3.connect(self.root / "i.db") as db:
+        with connect(self.root / "i.db") as db:
             db.execute("UPDATE native_version_calls SET spelling = ?", (f"f({old[1]})",))
         with self.assertRaisesRegex(R.Mismatch, f"native_version_calls still holds the old ID {old[1]}"):
             R.repin(self.root / "i.db", self.root / "copy.db", RECORDED)
@@ -122,6 +131,74 @@ class RecomputedIds(unittest.TestCase):
         self.addCleanup(setattr, R, "declaration_id", real)
         with self.assertRaisesRegex(R.Mismatch, "two declarations got the same recomputed ID"):
             R.repin(self.root / "i.db", self.root / "copy.db", RECORDED)
+
+
+class Steps(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve() / "corpus"
+        self.manifest = json.loads(R.MANIFEST.read_text())
+        self.ran = []
+
+    def main(self, *arguments):
+        """main()'s exit code and what it printed as errors."""
+        errors = io.StringIO()
+        with patch.object(sys, "argv", ["rebuild-reference.py", "--root", str(self.root), *arguments]), \
+                contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()):
+            try:
+                return R.main(), errors.getvalue()
+            except SystemExit as exit:
+                return exit.code, errors.getvalue()
+
+    def test_an_interrupted_install_starts_again(self):
+        """uv makes the interpreter first, so after an interruption it is there without packages."""
+        recorded = self.manifest["environment"]
+        python = self.root / "venv/bin/python"
+        python.parent.mkdir(parents=True)
+        good = json.dumps([recorded["python"], recorded["packages"]])
+
+        def run(argv, cwd, env):
+            self.ran.append([str(arg) for arg in argv[:3]])
+            if argv[1] == "pip":
+                python.write_text(f"#!/bin/sh\necho '{good}'\n")
+
+        for left_over in ("#!/bin/sh\nexit 1\n", "#!/bin/sh\necho '[\"3.12.14\", {}]'\n"):
+            python.write_text(left_over)
+            python.chmod(0o755)
+            self.ran.clear()
+            with patch.object(R, "run", run):
+                self.assertEqual(R.python_environment(self.root, self.manifest, {}), python)
+                self.assertEqual(self.ran, [["uv", "venv", "--clear"], ["uv", "pip", "install"]])
+                R.python_environment(self.root, self.manifest, {})
+            self.assertEqual(len(self.ran), 2, "a complete environment is kept")
+
+    def test_wrong_cards_stop_before_the_vectors(self):
+        def run(argv, cwd, env):
+            self.ran.append(Path(argv[2]).name if "-I" in argv else argv[0])
+            if "scripts/cards.py" in argv:
+                Path(argv[-1]).write_text('{"id": "sid:v1:other"}\n')
+            elif "index" in argv:
+                (Path(env["HOME"]) / "index.db").touch()
+
+        with patch.object(R, "run", run), patch.object(R, "stop_daemon"), patch.object(R, "repin", return_value=1), \
+                patch.object(R, "python_environment", return_value="python"), patch.object(R, "model"):
+            code, errors = self.main()
+        self.assertEqual(code, 1)
+        self.assertRegex(errors, r"error: results/cards.jsonl: [0-9a-f]{64}, recorded " + self.manifest["cards"]["sha256"])
+        self.assertIn("1 cards, recorded 6722", errors)
+        self.assertEqual(self.ran[-1], "cards.py")
+        self.assertNotIn("embed.py", self.ran)
+
+    def test_a_foreign_folder_is_left_alone(self):
+        (self.root / "build").mkdir(parents=True)
+        (self.root / "KEEP.md").write_text("mine")
+        with patch.object(R, "run", lambda *_: self.fail("ran a command")):
+            code, errors = self.main("--downloads-only")
+        self.assertEqual(code, 2)
+        self.assertIn("is not empty and holds no parity corpus", errors)
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["KEEP.md", "build"])
+        self.assertEqual((self.root / "KEEP.md").read_text(), "mine")
 
 
 if __name__ == "__main__":
