@@ -337,8 +337,8 @@ class DriverLogTests(unittest.TestCase):
             with contextlib.redirect_stdout(printed):
                 corpus.run()
             self.assertEqual(printed.getvalue().splitlines(), [
-                "== probe", "--- the end of driver-2.stderr:",
-                *[f"line {i}" for i in range(440, 500)], "FAIL probe: error: driver ended"])
+                "== probe", "FAIL probe: error: driver ended", "--- the end of driver-2.stderr:",
+                *[f"line {i}" for i in range(440, 500)]])
             self.assertEqual(corpus.record["failures"], ["error: driver ended"])
 
 

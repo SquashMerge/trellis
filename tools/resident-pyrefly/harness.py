@@ -452,23 +452,29 @@ class Corpus:
         return counts
 
     def print_driver_log(self, lines=60, size=16384):
-        """The end of the driver's stderr, which only the scratch directory holds otherwise."""
+        """The end of the driver's stderr, which only the scratch directory holds otherwise.
+        Never raises: the failure it explains is recorded already."""
         path = self.dir / "driver-{0}.stderr".format(self.starts)
-        data = path.read_bytes()[-size:] if path.is_file() else b""
-        if data:
-            print("--- the end of {0}:".format(path.name))
-            print("\n".join(data.decode(errors="replace").splitlines()[-lines:]), flush=True)
+        try:
+            with open(path, "rb") as log:
+                log.seek(max(0, os.fstat(log.fileno()).st_size - size))
+                data = log.read(size)
+            if data:
+                print("--- the end of {0}:".format(path.name))
+                print("\n".join(data.decode(errors="replace").splitlines()[-lines:]), flush=True)
+        except Exception:
+            pass
 
     def run(self):
         print("== {0}".format(self.name), flush=True)
         try:
             self.run_checks()
         except HarnessError as error:
-            self.print_driver_log()
             self.fail("error: {0}".format(error))
-        except Exception as error:  # anything else fails closed too
             self.print_driver_log()
+        except Exception as error:  # anything else fails closed too
             self.fail("error: {0!r}".format(error))
+            self.print_driver_log()
         finally:
             if self.driver is not None:
                 self.record["peakRssMiB"] = round(self.driver.peak / 1024)
