@@ -231,6 +231,13 @@ jobs:
           if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
             exec ./tools/heavy_run.sh ./tools/verify ${{ matrix.lanes }}
           fi
+          # Each new peak goes to the log at once: a killed runner runs no later step (#1675).
+          if [ "${{ matrix.job }}" = tests ] && [ "$(uname)" = Linux ]; then
+            (peak=0; while sleep 10 && kill -0 $$ 2>/dev/null; do
+              used=$(free -m | awk '/^(Mem|Swap):/ { used += $3 } END { print used }')
+              [ "$used" -le $((peak + 500)) ] || { peak=$used; echo "peak so far: $used MiB of memory and swap in use"; }
+            done) &
+          fi
           exec ./tools/verify ${{ matrix.lanes }}
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pw-browsers
