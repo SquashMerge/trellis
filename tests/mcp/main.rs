@@ -13,6 +13,7 @@ mod graph_fixtures;
 #[path = "../support/semantic_batch.rs"]
 mod semantic_batch_support;
 
+mod apps;
 mod apps_endpoints;
 mod attribute_strings;
 mod build_failure;
