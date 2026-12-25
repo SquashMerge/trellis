@@ -1923,7 +1923,7 @@ fn grouped_rules_explain_pages_fit_advertised_schemas() {
             .iter()
             .find(|entry| entry["name"] == EXPLAIN)
             .unwrap()["outputSchema"];
-        let (catalog, schema_field) = if flags.is_empty() {
+        let (catalog, schema_field) = if flags == CLASSIC {
             (
                 include_str!("../fixtures/mcp/default-catalog.json"),
                 "advertisedSchema",

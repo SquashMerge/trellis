@@ -65,6 +65,7 @@ impl Fixture {
         let stderr = fs::File::create(fixture.home.path().join("mcp.log")).unwrap();
         let mut mcp = fixture
             .command("mcp")
+            .arg("--classic-tools")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(stderr)
