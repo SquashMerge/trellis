@@ -1,6 +1,6 @@
 # Java standard-library catalog
 
-`java-standard-library:v2` is a code-shipped syntax-tier catalog that labels `java.*` roots and exactly **99** JDK `javax.*` packages as `standardLibrary: true` (under external family identities `java` and `javax`).
+`java-standard-library:v2` is a code-shipped syntax-tier catalog that labels every package under `java` and exactly **99** JDK `javax.*` packages as `standardLibrary: true` (under external family identities `java` and `javax`).
 
 **What it does not prove:** membership is a static pin against OpenJDK 25 GA, never a check of the host JDK, installed modules, or member existence. Non-JDK `javax.*` packages (such as `javax.inject`, `javax.servlet`, `javax.persistence`, `javax.ws.rs`, and removed `javax.xml.bind`) are excluded and stay unknown unless backed by independent dependency-to-import evidence (Maven/Gradle coordinates alone do not prove a namespace).
 
@@ -8,7 +8,7 @@
 
 - Only JDK `javax` packages in public **unqualified exports** of the pinned OpenJDK module descriptors receive `standardLibrary: true`. Qualified exports, `opens` clauses, comments, parent packages, and unexported descendants are excluded.
 - Named imports and qualified type references check their containing package; wildcard imports check their exact package prefix. Local captured package/type precedence and wildcard competition rules run first.
-- Examples: `javax.net`, `javax.net.ssl`, and `javax.security.auth` are admitted independently; `javax.security` (not itself exported) is not.
+- Examples: `javax.net`, `javax.net.ssl`, and `javax.security.auth` are admitted independently; `javax.security` (not itself exported) is not. For `java`, only the first segment is checked, so the label does not prove that the package exists.
 - Authoritative membership is the sorted `JDK_JAVAX_PACKAGES` literal in [`src/references/external.rs`](../src/references/external.rs) (exact list, not a prefix allowlist).
 
 ## Pinned upstream source

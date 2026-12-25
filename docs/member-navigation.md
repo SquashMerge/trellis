@@ -7,14 +7,14 @@ Source and member navigation uses only the current cached snapshot. It never exe
 - Right-click any source line or choose **Navigate line N** to open its menu.
 - With the source pane focused, use `Up`/`Down` or `Home`/`End` to pick a line and `Shift+F10` to open its menu (normal text selection and copy remain unchanged).
 - Indexed callable declarations show an inline **Sequence** action on hover or keyboard focus. Inline action metadata loads at the source pane's full index pin in pages of 200 declarations (**More source actions** loads additional pages; line menus work independently).
-- Line menus list measured declarations on that line and the nearest enclosing method or class: **Sequence**, **Class diagram** (for supported types), **Inspect**, or **Read declaration source**.
-- **Browser history and deep links:** Back returns to the previous source position and selection in the current session; Forward reopens the diagram. Sequence URLs use `#sequence?sid=…` (generated links include checkout key and full index pin). Stale pins, logout, or checkout switches invalidate prior navigation; a stale deep link or Back/Forward entry clears the URL without adding a history entry and opens **Architecture** with no error (#951).
+- Line menus list measured declarations on that line and the nearest enclosing method or class: **Sequence**, **Class diagram** (for supported types), **Inspect**, or **Read declaration source**. Call graph is listed as not available yet.
+- **Browser history and deep links:** Back returns to the previous source position and selection in the current session; Forward reopens the diagram. Sequence URLs use `#sequence?sid=…` (generated links include checkout key and full index pin). Logout, a checkout switch, or a new index pin ends the old source positions. A malformed link, or one for another checkout, is refused with a message; a stale deep link or Back/Forward entry clears the URL without adding a history entry and opens **Architecture** with no error (#951).
 
 **What source navigation does and does not resolve:**
 
 - Navigation is **line-based**, not compiler go-to-definition for an arbitrary token under the cursor.
 - For resolved-callee actions, the browser uses the sole published semantic producer covering that language at the snapshot (`semanticProducerPolicy: "solePublished"`, #483). With no producer, only syntax choices appear; with multiple producers for one language, the menu reports `multiple semantic producers for <language>; showing syntax`.
-- Menus label measured declarations as **syntax** and eligible callees as **resolved**. Unresolved, stale, external, and dispatch-only bindings never become callee actions.
+- Menus label measured declarations as **syntax** and eligible callees as **resolved**. Unresolved, stale, external, and dispatch-only bindings never become callee actions. A type hint, a same-class name or a participant label is not a resolved callee either.
 - **External library source and live Git diffs** have no workspace Sequence or Class diagram actions.
 
 ## Class members

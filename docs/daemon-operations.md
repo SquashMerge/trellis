@@ -65,9 +65,7 @@ Check `serve.log` for the readiness banner. `nohup` alone does not create a new 
 
 ## Browser token storage
 
-Start `trellis serve` with an explicit private `--token-file` outside the selected checkout and inside an existing private parent directory (in-checkout paths such as the historical `.trellis/native-smoke/daemon.token` are refused, and old tokens or state are never migrated automatically).
-
-Open the printed URL (default `http://127.0.0.1:8877/`), paste the token (`cat "$HOME/.trellis-private/token"`), or choose **Load token file instead** if pasting does not work, then select **Connect**.
+Open the URL that `trellis serve` prints (default `http://127.0.0.1:8877/`), paste the token (`cat "$HOME/.trellis-private/token"`), or choose **Load token file instead** if pasting does not work, then select **Connect**.
 
 - **Load token file instead:** reads the selected token file locally in the browser and fills only the password field; it does not connect automatically.
 - **Remember token on this browser:** optional and off by default. Only a successful connection saves the token in this browser's `localStorage` for the exact origin (`scheme`, `host`, and `port`; `localhost` and `127.0.0.1` store separately). On reload, the token is pre-filled so you can select **Connect** without copying it again. Remembering never runs indexing or makes provider calls.
@@ -75,6 +73,8 @@ Open the printed URL (default `http://127.0.0.1:8877/`), paste the token (`cat "
 - **Clearing the saved token:**
   - Selecting **Disconnect** (under **⋯**) or unchecking **Remember token on this browser** removes the stored value. If browser storage access is blocked, the UI reports that site data must be cleared manually.
   - An authentication rejection forgets the stored token. Ordinary network failures, a daemon stall, and typed single-path refusals (`source_forbidden`, `symlink_forbidden`, `directory_forbidden`) do **not** clear it (#906).
+
+`--token-file` must name a file outside the checkout, in an existing private directory. Trellis does not migrate an old token.
 
 ## Storage locations and garbage collection
 

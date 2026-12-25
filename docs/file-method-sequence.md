@@ -10,18 +10,20 @@ Trellis's **Sequence** tab turns any indexed function or method (JavaScript, Typ
 
 ## Compact defaults and filtering
 
-Sequence separates a compact default display from the full cached evidence; no native extraction, API payload, source snapshot, or resolution claim changes when toggling views:
+Sequence opens in one of two compact views. Both leave steps out; **Show all steps** brings them back. Switching views never changes the evidence.
 
-- **Calls-first default:** shows admitted calls with their branch, alternative, loop, and try/catch scope, concise unknown boundaries, and early-exit context. Notes use compact rows, and continuation guards without an alternative use a labelled conditional rail. Other branches, loops, and alternatives keep their frames; presentation never turns a conditional call into an unconditional one.
+- **Interactions** is the default when the method has [semantic evidence](producers.md) and at least one shown call. It draws only calls with an exact target in another column, with their returns and the loops and branches around them. Calls inside one column and calls without an exact target are not drawn; the status line counts the steps it hides. When no call crosses a column, it draws no diagram and says why.
+- **Calls-first** is the default without semantic evidence. It shows admitted calls with their branch, alternative, loop, and try/catch scope, concise unknown boundaries, and early-exit context. Notes use compact rows, and continuation guards without an alternative use a labelled conditional rail. Other branches, loops, and alternatives keep their frames; presentation never turns a conditional call into an unconditional one.
 - **Hidden incidental calls:** external library calls, name-matched logging calls (such as `logger.info`, `console.log`, Rust `info!`), and semantically verified trivial field accessors are hidden by default. Calls that may return early always stay visible.
-- **Show all steps / Show calls:** **Show all steps** restores full labels, frames, standalone writes, bindings, return-value text, deferred nested definitions, and incidental calls. **Show calls** returns to the calls-first view.
+- **Show all steps:** **Show all steps** restores full labels, frames, standalone writes, bindings, return-value text, deferred nested definitions, and incidental calls. **Show interactions** or **Show calls** returns to the compact view.
 - **Method lists:** every indexed function and method stays listed, including accessors and zero-call functions. A zero-call diagram does not mean a method has no behavior (validation, computation, and state mutations can occur without calls).
 
 ## Bounds and what Sequence does not prove
 
 - **Static possible paths, not a runtime trace:** source order is lexical, not guaranteed execution or concurrency order. Drawn paths may never run, and dynamic calls may have targets Sequence cannot show.
-- **Explicit boundaries:** callbacks and nested function declarations are not calls; unresolved callees, unsupported control constructs, complex loop transfers, and Rust macros remain explicit source-linked boundaries.
-- **Server and rendering bounds:** Sequence construction is bounded to **200 steps** (2,000 steps of internal work), **20 participants**, and **depth 24**, with explicit truncation warnings. Diagrams draw at most **200 arrows** after filtering (#663). **Show all steps** cannot recover steps omitted by server bounds.
+- **Explicit boundaries:** a nested function declaration is not a call. A callback passed to a call gets its own block only when its body holds an interaction or a matched HTTP call; when and how often it runs is unknown. Other callbacks, unresolved callees, unsupported control constructs, complex loop transfers, and Rust macros remain explicit source-linked boundaries.
+- **HTTP calls between apps** are matched by method and path. The arrow shows its confidence and is not proof that the request is sent.
+- **Bounds:** at most **200 shown steps** (150 of the method itself, 50 kept for the bodies of the functions it calls), 2,000 steps of internal work, **20 participants**, and **depth 24**. Interactions instead draws at most **200 arrows**, counted after filtering (#663). A view that reaches a bound says so, and **Show all steps** cannot bring back what a bound left out.
 
 ## See also
 

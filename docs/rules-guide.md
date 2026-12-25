@@ -1,15 +1,25 @@
 # Architecture rules guide
 
-Trellis checks human-reviewed architecture rules stored in `.trellis/rules.toml` at the repository root. CLI commands and MCP tools are read-only; only the web app's **Architecture** tab writes `.trellis/rules.toml`, after showing a diff preview and asking for confirmation.
+Architecture rules say which parts of a repository may use which others. People review and own them in one file, `.trellis/rules.toml`, at the repository root. Trellis checks the file against the indexed code and reports each reference as `conforms`, `deviates`, or `unknown`.
 
-For copy-paste starting files, see [Starter architecture templates](rules-starter-templates.md). For the full normative specification and amendments, see the [Reviewed architecture rules contract](rules.md).
+- **Trellis never writes rules by itself.** The CLI and the MCP tools only read. The web app's **Architecture** tab can edit an existing rules file, after you confirm a diff.
+- **Agents propose, people approve.** An agent drafts or changes the file as a diff for review. It must not add an exception or loosen a rule just to make a check pass.
+- **A passing check is not full proof.** `unknown` results don't fail it. See [What a check does not prove](#what-rules-checks-do-not-prove).
+
+To start from a common layout (Rust, Next.js, React, NestJS, Spring Boot, FastAPI, Python), copy a [starter template](rules-starter-templates.md). The [rules contract](rules.md) is the full specification, and wins if this guide differs.
 
 ## Quick start
 
-1. Create `.trellis/rules.toml` (or ask your coding agent to draft one with the `trellis_propose_rules` MCP prompt):
+1. Create `.trellis/rules.toml`, or ask your coding agent to draft one with the `trellis_propose_rules` MCP prompt:
 
    ```toml
    version = 1
+
+   # Lower order is higher in the stack: tooling may use api, and api may use core.
+   [layers.tooling]
+   order = 0
+   display = "hidden"
+   paths = ["tools/**", "build.rs"]
 
    [layers.api]
    order = 1
@@ -19,129 +29,272 @@ For copy-paste starting files, see [Starter architecture templates](rules-starte
    order = 2
    paths = ["src/core/**"]
 
+   # Every layer may use shared; shared may use only shared.
    [layers.shared]
    shared = true
    paths = ["src/model.rs"]
-
-   [layers.tooling]
-   order = 1
-   display = "hidden"
-   paths = ["tools/**", "build.rs"]
    ```
 
-2. Check rules from the CLI and save the JSON report (do not pipe `trellis rules check` directly into `jq` in CI, because a pipeline hides its exit code `1` on deviations):
+   `version = 1` is required. An unknown key is an error, never ignored.
+
+2. Check it, inside the repository or with `--workspace /absolute/path`:
 
    ```sh
    trellis rules check > rules-report.json
    ```
 
-3. From a coding agent using Trellis 0.3 MCP, read workspace rules or check a file before editing:
-   - Checkout verdict: `trellis_explore {target: ".", kind: "workspace", aspects: ["rules"]}`
-   - Governance for an existing or prospective file: `trellis_explore {target: "src/api/new_route.rs", kind: "file", aspects: ["rules"]}`
-   - Explain one finding: follow the row's `nextCall` (an Explore `rule` target with `instance` and `expectedBasis`).
+3. [Read the result and fix the deviations](#read-and-fix-a-result).
 
-## Core concepts
+## Check from a coding agent
 
-### Layers and direction policy
+Trellis 0.3 has no separate rules tool. Use the `rules` aspect of `trellis_explore`:
 
-Every layer has either an integer `order` or `shared = true` (never both), and at least one `paths` or `external` selector. Lower `order` sits higher in the stack; table order in TOML has no meaning.
+| Question | Call |
+| --- | --- |
+| Does the repository follow its rules? | `trellis_explore {schemaVersion: 1, target: ".", kind: "workspace", aspects: ["rules"]}` |
+| What governs this file, even before I create it? | `trellis_explore {schemaVersion: 1, target: "src/api/new_route.rs", kind: "file", aspects: ["rules"]}` |
+| Why is this one finding reported? | Make the call in the row's `nextCall` (a `rule` target with `instance` and `expectedBasis`). |
 
-| Reference direction | Default verdict | Override |
+Ask what governs a file before you edit it, and check the repository after the index has caught up with your edits. To check a change before you write it, use [`trellis rules diff --patch`](#compare-two-states). `trellis hook grade` can check each agent turn automatically; see [Grade each turn](agent-install.md#grade-each-turn).
+
+## Read and fix a result
+
+`trellis rules check` prints one JSON object and exits `0` only when it finds no deviation.
+
+| Result | Exit | Meaning |
 | --- | --- | --- |
-| Same layer | `conforms` | — |
-| Lower `order` -> higher `order` (downward, including skipping levels) | `conforms` | — |
-| Higher `order` -> lower `order` (upward) | `deviates` (`$layers`) | Reviewed exception |
-| Different layers with equal `order` (peers) | `deviates` (`$layers`) | `[layer_policy] peers = "allow"` |
-| Any layer -> `shared = true` (including shared -> shared) | `conforms` | — |
-| `shared = true` -> ordered layer | `deviates` (`$layers`) | `[layer_policy] shared_outbound = "allow"` |
-| Source or destination in no layer | `unknown` | `[layer_policy] unassigned = "forbid"` makes unassigned production files `$unassigned` deviations |
+| `payload.counts.deviates` is `0` | `0` | No unexcepted production deviation. Still look at `payload.counts.unknown`, `payload.unassignedFileCount`, `payload.partialFiles`, and `payload.limitations`. |
+| `payload.counts.deviates` is above `0` | `1` | The deviations are in `payload.instances`. |
+| `error` instead of `payload` | `1` | The rules file is invalid. `error` gives the line, the column, and the reason. |
+| No JSON | not `0` | The command failed, for example with `rules_not_found`. The reason is on stderr. |
 
-- **Path specificity:** exact file paths beat globs; a proper-subset glob beats a broader glob (`src/store/search/**` beats `src/store/**`). Incomparable overlaps across two layers fail with a located ambiguity error. `src/store/**` selects descendants only, **not** `src/store.rs`.
-- **`display` hint (presentation only):** `"collapsed"` (default), `"expanded"`, or `"hidden"`. Hiding a tooling or fixture layer removes it from the default Architecture diagram, **Most complex methods**, and default Treemap heat, without changing rule checks.
-- **Non-production layers:** set `production = false` on a layer to forbid production sources outside non-production layers from reaching it (`$non_production` deviations). `display = "hidden"` does not imply `production = false`.
+So a failing exit alone doesn't mean a deviation. In CI, save the report first: a pipe into `jq` hides the exit code. To list the deviations:
 
-### Multiple apps
+```sh
+jq '.payload.instances[] | select(.status == "deviates" and (.excepted | not))
+    | {rule, from: .target.path, to: .destination, uses: .referenceCount}' rules-report.json
+```
 
-When Trellis detects two or more apps from build manifests (Cargo binary packages, `package.json`, `pyproject.toml` with `[project]` or `[tool.poetry]`, runnable Maven/Gradle modules) or authored `[apps.<name>]` tables:
+Each instance is one rule, one source, and one destination, with up to 50 places in `evidence`. References from tests are listed in `payload.testOnly` and never fail the check.
 
-- Each ordered layer names its app (`app = "web"`).
-- Each shared layer optionally restricts apps (`apps = ["web", "api"]`; omitted means all apps).
-- `order` is compared only within the same app. References across apps stay `unknown` (`cross_app`) unless declared with `may_use` or governed by `[[access_rules]]`.
+Fix a deviation in this order:
 
-### External package policy
+1. **Change the code** so that the reference follows the allowed direction. Move the shared piece down or into a `shared` layer, or pass it in.
+2. **Correct the layer** if the file is assigned to the wrong one. This changes the rules, so it needs review.
+3. **Ask for a [reviewed exception](#reviewed-exceptions)** if the reference is right and the rule should stay.
 
-Use `[external_policy]` to ban specific canonical packages (`$external` deviations, which take no exceptions), or assign packages to layers with `external = [...]`:
+## Layers
+
+A layer has either an integer `order` or `shared = true`, never both, and at least one `paths` or `external` entry. The order of the tables in the file has no meaning.
+
+| Reference | Verdict | To change it |
+| --- | --- | --- |
+| Within one layer | `conforms` | `within` in an [access rule](#access-rules) |
+| Lower `order` to higher `order`, also past several levels | `conforms` | — |
+| Higher `order` to lower `order` | `deviates` | Reviewed exception |
+| Between two layers with the same `order` | `deviates` | `peers = "allow"` |
+| Any layer to a shared layer | `conforms` | — |
+| Shared layer to an ordered layer | `deviates` | `shared_outbound = "allow"` |
+| From or to a file or package in no layer | `unknown` | `unassigned = "forbid"` makes each production file without a layer a deviation (`$unassigned`), even one with no references |
+
+These three keys go in one table:
+
+```toml
+[layer_policy]
+peers = "forbid"             # default
+shared_outbound = "forbid"   # default
+unassigned = "forbid"        # default is "allow"
+```
+
+- **Paths** are case-sensitive and start at the repository root. `*` and `?` stay within one directory; `**` crosses directories. `src/store/**` selects what is below `src/store/`, **not** `src/store.rs`.
+- **Overlaps:** an exact path beats every glob, and a glob that is strictly narrower beats the wider one (`src/store/search/**` beats `src/store/**`). When neither is narrower and they are in two layers, the check fails with an `ambiguity` error.
+- **`display`** is `"collapsed"` (default), `"expanded"`, or `"hidden"`. It is for the diagram only: a hidden layer also leaves **Most complex methods** and the default Treemap heat, but it is checked like any other.
+- **`production = false`** makes a layer off limits to production code: a reference into it from outside such layers is a `$non_production` deviation. It needs `paths` and an `order`, and `display = "hidden"` does not imply it.
+
+### Several apps
+
+Trellis detects apps from build manifests: Cargo packages with a binary (the root package and workspace members), nested Cargo workspaces, `package.json`, `pyproject.toml` with a named `[project]` or `[tool.poetry]`, and runnable Maven or Gradle modules. A manifest in a hidden layer is not an app.
+
+With two or more apps, **every ordered layer must name its app**, hidden layers too. A shared layer may list `apps`; without the key it serves all of them. `order` is compared only inside one app. A reference between two apps is `unknown` (`cross_app`) unless the source app declares what it may use:
+
+```toml
+# Needed only when the manifests don't show the real apps, or for may_use.
+[apps.backend]
+roots = ["."]
+
+[apps.web]
+roots = ["client"]
+may_use = { backend = ["contracts"] }   # any other backend layer deviates
+
+[layers.views]
+app = "web"
+order = 1
+paths = ["client/views/**"]
+
+[layers.contracts]
+app = "backend"
+order = 1
+paths = ["contracts/**"]
+```
+
+An authored app replaces every detected app at or below its roots.
+
+**A nested Cargo workspace** is an app with its own rules: the root file's layers don't apply to its files, unless the root file takes it over with an authored app or a hidden layer that selects its manifest. Without a rules file it is one layer, named by its directory. It can have its own `<directory>/.trellis/rules.toml`, with paths relative to that directory. For now such a file may contain only `version`, `[layers]`, `[layer_policy]`, `[apps]`, and `$layers` exceptions; any other key, a layer's `external` or `production = false` included, is an error.
+
+## External packages
+
+Ban a package everywhere, or give it a layer:
 
 ```toml
 [external_policy]
 deny = [{ language = "rust", package = "legacy-db", stdlib = false }]
+
+[layers.adapters]
+order = 3
+paths = ["src/adapters/**"]
+external = [{ language = "rust", package = "sqlx", stdlib = false }]
 ```
 
-- All three fields (`language`, `package`, `stdlib`) are required. `language` is `rust`, `java`, `python`, `javascript`, or `typescript`.
-- Canonical names: Cargo declared package name, Maven `groupId:artifactId`, PEP 503 Python distribution name, npm package or `@scope/name`, or a standard-library catalog root.
-- On Rust `deny` entries, `declarations = true` also reports workspace members declaring the dependency (`$declarations`).
+- All three fields are required. `language` is `rust`, `java`, `python`, `javascript`, or `typescript`. JavaScript and TypeScript need an entry each.
+- `package` is the canonical name, not an alias: the Cargo package name, the Maven `groupId:artifactId`, the normalized (PEP 503) Python distribution name, the npm name or `@scope/name`, or the standard-library name with `stdlib = true`.
+- Each use of a banned package is a `$external` deviation. For Rust, `declarations = true` in a `deny` entry also reports each workspace member whose `Cargo.toml` declares the package (`$declarations`), used or not.
 
-### Access rules and centralization
+## Access rules
 
-- **`[[access_rules]]`** control which layers or path globs may use a package, npm scope (`npm_scope`), layer, or HTTP endpoint (`{resource = "endpoint", path_template = "...", method = "..."}`). Use `allow_only_from` or `forbid_from`, or `within = "forbid_calls"` on a `{layer}` selector to forbid cross-file calls inside that layer. Rust package selectors can also specify `path = ["fs"]`.
-- **`[[centralize]]`** requires client calls to an HTTP endpoint to live in a single owner (`owner = "file" | "module" | "layer"`, `access = "any" | "write"`). Takes no exceptions.
+An access rule says who may use a package, an npm scope, a layer, or an HTTP endpoint, whatever the layer order says:
 
-### Roles and semantic constraints
+```toml
+[[access_rules]]
+id = "sql-only-in-storage"
+select = [{ language = "rust", package = "sqlx", stdlib = false }]
+allow_only_from = ["storage"]
+reason = "Only the storage layer talks to the database."
 
-`[roles.<name>]` selects declarations by `paths`, `name`, `language`, `extends`, or `implements`. `[[rules]]` checks `require` and `forbid` constraints (`calls`, `extends`, `implements`) between roles. Custom rule IDs must not start with `$` (reserved for Trellis built-in rules).
+[[access_rules]]
+id = "core-does-no-file-io"
+select = [{ language = "rust", package = "std", stdlib = true, path = ["fs"] }]
+forbid_from = ["core", "src/model/**"]
 
-**What role constraints do not prove:** constraints use only non-stale bindings from a language's selected semantic producer. Without semantic bindings, constraints stay `unknown`; an absent `require` edge never reports `deviates`, and a `forbid` call rule reports `conforms` only when every call in a fully covered document is proven outside the target role.
+[[access_rules]]
+id = "listeners-do-not-call-each-other"
+select = [{ layer = "listeners" }]
+within = "forbid_calls"
+```
 
-### Reviewed exceptions
+| Key | Meaning |
+| --- | --- |
+| `id` | Required, and unique among all rules. It must not start with `$`, which marks Trellis's own rules. |
+| `select` | Required. Each entry is one of: a package as above (for Rust, optionally with a `path` inside it); `{language, npm_scope = "@scope", stdlib = false}`; `{layer = "name"}`; or `{resource = "endpoint", path_template = "/api/items/{id}", method = "GET"}`, where `method` is optional. |
+| `allow_only_from` or `forbid_from` | One of them. Each entry is a layer name, or a path glob if it contains `/`, `*`, or `?`. |
+| `declare_only_in` | Instead of those two, for Rust packages: the workspace members whose `Cargo.toml` may declare the package. It does not judge uses. |
+| `within = "forbid_calls"` | Only with `{layer}` entries: files of the layer may not call each other. Calls to inherited members are allowed. |
 
-Exceptions approve specific witnessed violations without hiding underlying evidence (`excepted = true`, excluded from deviation totals).
+### One owner per endpoint
 
-- **Layer, access-rule, and `$non_production` file pairs** use exact literal `{language, path}` endpoints (no globs, no `source_set` or `sid`):
+`[[centralize]]` reports an HTTP endpoint that two or more owners call:
 
-  ```toml
-  [[exceptions]]
-  rule = "$layers"
-  target = { language = "rust", path = "src/store.rs" }
-  destination = { language = "rust", path = "src/navigation.rs" }
-  reason = "Reviewed justification for this pair"
-  ```
+```toml
+[[centralize]]
+id = "one-owner-per-endpoint"
+resources = ["endpoint"]
+owner = "layer"    # or "file", "module" (the directory); default "layer"
+access = "any"     # or "write", which ignores reads; default "any"
+```
 
-- **Named declaration rules (`[[rules]]`)** use the four-field target `{source_set, language, path, sid}` copied from the evaluated finding and omit `destination`.
-- **`$external`, `[[centralize]]`, and endpoint access rules** take no exceptions.
+## Rules between declarations
 
-### Other supported top-level keys
+A role selects declarations. A rule says what the declarations of one role must or must not do with those of another:
 
-- `test_features = ["test-support"]`: marks Rust sites under `#[cfg(feature = "...")]` as test sites rather than production.
-- `[[specifiers]]`: maps custom JS/TS virtual specifier prefixes (`prefix`, `dir`, `suffix`, `exact`) to checkout files.
-- `[[interfaces.wrappers]]`: names JS/TS HTTP request wrapper helpers (`callee`, `method`, `at`, `prefix`, `root` or `app`) for endpoint evidence only.
+```toml
+[roles.web-code]
+select = { paths = ["src/main/java/com/example/web/**"], language = ["java"] }
+
+[roles.repository-code]
+select = { paths = ["src/main/java/com/example/repository/**"] }
+
+[roles.resource-class]
+select = { name = "*Resource", language = ["java"] }
+
+[roles.base-resource]
+select = { name = "BaseResource" }
+
+[[rules]]
+id = "web-does-not-call-repositories"
+for_each = "web-code"
+forbid = [{ calls = "repository-code" }]
+
+[[rules]]
+id = "resources-extend-the-base"
+for_each = "resource-class"
+require = [{ extends = "base-resource" }]
+```
+
+- A selector has one or more of `paths`, `name`, `language`, `extends`, and `implements`; all of them must match. `require` and `forbid` accept `calls`, `extends`, and `implements`.
+- **A class does not have its methods' calls,** so a rule about calls says nothing useful for a role that selects only classes. Select the functions or methods, or select by path as above.
+- **Calls in closures count** for the nearest named function around them. A closure that is the whole value of a file- or class-level name (`const load = () => …`) belongs to that name.
+- **These rules need semantic evidence.** Without an imported [producer](producers.md) for the language, every constraint is `unknown`. With one:
+  - `require` conforms when Trellis proves one such call or type; otherwise it stays `unknown`. It never deviates.
+  - `forbid` deviates when Trellis proves one. A forbidden call conforms only when every call of the declaration is proved to go elsewhere. A forbidden `extends` or `implements` never conforms; without a proven one it stays `unknown`.
+  - A target role that selects by `extends` or `implements` leaves the result `unknown`. Select targets by `name` or `paths`.
+
+## Reviewed exceptions
+
+An exception accepts one known deviation, with a reason. The result still shows it, with `excepted: true`, but it no longer counts.
+
+```toml
+[[exceptions]]
+rule = "$layers"
+target = { language = "rust", path = "src/store.rs" }
+destination = { language = "rust", path = "src/navigation.rs" }
+reason = "Reviewed justification for this pair"
+```
+
+| Rule | Exception |
+| --- | --- |
+| `$layers`, `$non_production`, and access rules between files | `target` and `destination`, each exactly `{language, path}` with a literal path. It covers every reference of that file pair, new ones too, and stops matching when a file moves. |
+| `[[rules]]` | `target = {source_set, language, path, sid}`, copied from the finding (`sourceSetId` there is `source_set` here), and no `destination`. |
+| `$external`, `$declarations`, `$unassigned`, `[[centralize]]`, and any package or endpoint destination | None. Change the rule instead. |
+
+## Other keys
+
+- `test_features = ["test-support"]`: Rust code under `#[cfg(feature = "test-support")]` counts as test code.
+- `[[specifiers]]`: maps a custom JavaScript or TypeScript import prefix to files (`prefix`, with `dir`, `suffix`, or `exact`).
+- `[[interfaces.wrappers]]`: names your own HTTP request helpers (`callee`, `method`, `at`, `prefix`, and `root` or `app`), so that Trellis sees the endpoints they call.
+
+The [contract](rules.md) has the exact form of each.
 
 ## CLI commands
 
-All CLI commands are read-only and print JSON:
+All of them only read, and print JSON:
+
+| Command | What it does |
+| --- | --- |
+| `trellis rules check` | Checks the repository. `--path GLOB` limits the source files, and can be repeated. `--format compact` leaves out proof fields ([details](rules-compact-output.md)). |
+| `trellis rules for --path src/api/users.rs` | Says what governs 1 to 20 file paths: layer, allowed and forbidden targets, and rules. A file need not exist. Exits `0` whatever the verdicts. |
+| `trellis rules diff …` | Compares two states. |
+| `trellis references --path 'src/api/**'` | Lists the references behind the verdicts. |
+
+### Compare two states
+
+`trellis rules diff` reports what a change did, and exits `1` when it adds a deviation. A change it can't judge, because the evidence on one side is weaker, is `unconfirmed` and doesn't fail.
 
 ```sh
-trellis rules check --format json
-trellis rules check --format compact
-trellis rules check --path 'src/api/**'
-trellis rules diff --base GENERATION:REVISION
-trellis rules diff --base-workspace /absolute/path/to/other-worktree
-trellis rules diff --patch changes.diff
-trellis rules for --path src/api/users.rs --path src/core/new_file.rs
-trellis references --path 'src/api/**' --limit 5
+trellis rules diff --patch proposed.diff                      # a change that isn't applied yet
+trellis rules diff --base-workspace /absolute/other-worktree  # another worktree, under its own rules
+trellis rules diff --base GENERATION:REVISION                 # an earlier index revision
 ```
 
-- `trellis rules check` exits `1` when unexcepted production deviations exist (test-only deviations never fail production checks). `--format compact` omits per-entry proof fields; see [Compact rules evidence](rules-compact-output.md) for the exact retained fields.
-- `trellis rules diff` compares two retained revisions, two worktrees, or head against a git unified diff (`--patch FILE` or `-` for stdin, max 512 KiB) and exits `1` when the later side introduces new deviations.
-- `trellis rules for` accepts `1` to `20` checkout-relative paths (files need not exist yet) and reports each path's layer, allowed/forbidden target layers, and matching rules.
+- `--patch` takes a file or `-`, in git's unified format, at most 512 KiB. It is applied in memory to the **indexed** files. The index follows your edits, so a `git diff` of edits you have already made fails with `patch_conflict`; use `trellis rules check` for those.
+- `GENERATION:REVISION` is `payload.indexGeneration` and `payload.indexRevision` of an earlier check. A replaced revision is kept for about 15 minutes.
 
 ## What rules checks do not prove
 
-- Only observed, resolved structural references are checked. Unassigned files and unresolved imports stay `unknown`; a clean exit `0` does not prove complete coverage. Always inspect `counts.unknown`, `unassignedFileCount`, and `limitations`.
-- `.trellis/rules.toml` is read live (max 2 MiB, 1,024 entries per collection) against one pinned code snapshot. Editing `.trellis/rules.toml` can change results at an unchanged code pin.
+- **Only observed, resolved references are checked.** Dependency injection, reflection, and runtime loading are not seen. An import that Trellis can't resolve is `unknown`, and references in a file listed in `partialFiles` can be missing.
+- **The rules are read live, the code from the index.** Editing `.trellis/rules.toml` can change the result for the same index revision.
+- **Limits:** the file is at most 2 MiB, with at most 1,024 entries in a collection and 8,192 globs in total. Past a limit, the check fails; it never gives a partial answer.
 
 ## See also
 
 - [Starter architecture templates](rules-starter-templates.md)
-- [Compact rules evidence](rules-compact-output.md)
+- [Architecture view](architecture-view.md), for the diagram and for editing exceptions
 - [Reviewed architecture rules contract](rules.md)
-- [Set up coding agents: Grade each turn](agent-install.md#grade-each-turn)
