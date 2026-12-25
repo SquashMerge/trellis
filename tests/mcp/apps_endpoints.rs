@@ -55,12 +55,6 @@ struct Checkout {
 }
 
 impl Checkout {
-    async fn publish(files: &[(&str, &str)], rules: Option<&str>, session: u64) -> Self {
-        let temp = tempfile::tempdir().unwrap();
-        let (identity, topology) = published_inactive_checkout(temp.path(), files);
-        Self::activate(temp, identity, topology, rules, session).await
-    }
-
     async fn activate(
         temp: tempfile::TempDir,
         identity: trellis::store::topology::WorkspaceIdentity,

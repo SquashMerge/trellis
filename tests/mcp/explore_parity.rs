@@ -257,6 +257,7 @@ async fn explore_parity_references() {
     ] {
         expected.as_object_mut().unwrap().remove(field);
     }
+    expected["groupBy"] = json!("file");
     assert_eq!(section["meta"]["references"]["out"], expected);
     // #1688: the section's labels combine the outbound and inbound answers' own labels.
     let incoming = &section["meta"]["references"]["in"]["completeness"];

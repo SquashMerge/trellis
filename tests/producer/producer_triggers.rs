@@ -468,25 +468,25 @@ fn no_trigger_starts_a_producer() {
     let checked = answer(
         "rules",
         "trellis_explore",
-        json!({"target":".","kind":"workspace","aspects":["declaration","rules","endpoints"]}),
+        json!({"target":".","kind":"workspace","aspects":["rules"],"detail":"full"}),
     );
-    let rules = checked["data"]["sections"]
+    answer(
+        "endpoints",
+        "trellis_explore",
+        json!({"target":".","kind":"workspace","aspects":["declaration","endpoints"]}),
+    );
+    let instance = checked["data"]["sections"][0]["rows"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|section| section["aspect"] == "rules")
-        .unwrap();
-    let next = rules["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find_map(|row| row["row"].get("nextCall"))
+        .find(|row| row["type"] == "rule_instance" && row["row"]["destination"].is_object())
         .unwrap_or_else(|| panic!("a checked instance: {checked}"));
-    assert_eq!(next["tool"], "trellis_explore");
+    let instance = &instance["row"];
     answer(
         "a rule instance",
         "trellis_explore",
-        next["arguments"].clone(),
+        json!({"target":instance["rule"],"kind":"rule",
+            "instance":{"target":instance["target"],"destination":instance["destination"]}}),
     );
     let governed = answer(
         "a new file's rules",

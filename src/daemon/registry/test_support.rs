@@ -375,7 +375,8 @@ impl CheckoutRuntime {
         }
         let (response, _) = self.evidence_response()?;
         let mut answer = response.architecture_response(kind, &arguments, &mut || Ok(()))?;
-        crate::mcp::architecture::public_data(&mut answer);
+        let apps = crate::mcp::architecture::public_data(&mut answer);
+        crate::mcp::architecture::group_for_tests(&mut answer, &arguments, apps.as_ref());
         Ok(answer)
     }
 

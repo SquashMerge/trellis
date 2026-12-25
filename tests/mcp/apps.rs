@@ -592,7 +592,7 @@ async fn the_first_endpoints_calls_wait_for_the_owner_and_never_repeat_its_assig
                 .recv_timeout(trellis::testing::HANG_BACKSTOP);
         }
         // A read is waiting on the owner's signal. The owner's state is locked here.
-        "architecture_read_waiting" => {
+        "architecture_published_waiting" => {
             let _ = reading.send(());
         }
         _ => {}

@@ -451,7 +451,7 @@ async fn explore_rules_instance_equals_explain() {
 async fn explore_rules_instance_sums_references_by_declaration() {
     const ONCE: usize = 22;
     let mut source = String::from(
-        "use crate::db;\npub fn often() { crate::db::save(); crate::db::save(); crate::db::save(); }\n",
+        "use crate::db::save;\npub fn often() { crate::db::save(); crate::db::save(); crate::db::save(); }\n",
     );
     for index in 0..ONCE {
         source.push_str(&format!(

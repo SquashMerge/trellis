@@ -8495,8 +8495,22 @@ impl McpSession {
         if settled {
             mcp.release.send(()).unwrap();
             runtime.await_architecture_for_tests();
+        } else {
+            mcp.built();
         }
         mcp
+    }
+
+    /// Have the owner build the published head's core while startup is held, a head whose
+    /// semantic catch-up is queued too: an Explore read waits for a build and starts none.
+    fn built(&self) {
+        let (response, _) = self.runtime.evidence_response().unwrap();
+        let pin = response.status().unwrap().revision;
+        response.finish(()).unwrap();
+        let scheduler = self.runtime.browser_scheduler().unwrap();
+        scheduler.architecture_decline_catchup_for_tests(pin);
+        scheduler.architecture_hint();
+        scheduler.await_architecture_idle_for_tests();
     }
 
     fn request(id: i64, name: &str, arguments: Value) -> Value {
@@ -8591,17 +8605,16 @@ impl McpSession {
         self.read(".", "rules", arguments)
     }
 
-    /// The instance of `rule` in `checked`, explained by the call its row names.
+    /// The instance of `rule` in `checked`, explained by its row's target and destination.
     fn explained(&mut self, checked: &Value, rule: &str, extra: Value) -> Value {
-        let instance = &rule_instance(checked, rule)["nextCall"];
-        assert_eq!(instance["tool"], "trellis_explore", "{checked}");
-        let mut arguments = instance["arguments"].clone();
-        merge(
-            &mut arguments,
-            &json!({"detail":"full","aspects":["rules"]}),
-        );
+        let row = rule_instance(checked, rule);
+        let mut instance = json!({"target":row["target"]});
+        if !row["destination"].is_null() {
+            instance["destination"] = row["destination"].clone();
+        }
+        let mut arguments = json!({"kind":"rule","instance":instance});
         merge(&mut arguments, &extra);
-        flat(&self.success("trellis_explore", arguments))
+        self.read(rule, "rules", arguments)
     }
 
     /// Validates every envelope against the full catalog schemas and the advertised envelopes
@@ -11948,6 +11961,7 @@ async fn catch_up_answers_architecture_within_the_basis_site_budget() {
         .unwrap()
         .capture_architecture_work_limit_for_tests();
     let pin = publish_catch_up_edit(&world, p, &producer);
+    mcp.built();
     let references = catch_up_architecture_answers(&world, &producer, &mut mcp, pin);
     assert_eq!(sites(&references), budget, "{references}");
     mcp.finish();
@@ -11964,6 +11978,7 @@ async fn catch_up_admits_each_projected_semantic_row_once() {
     trellis::store::set_architecture_semantic_rows_for_tests(CATCH_UP_DOCUMENTS);
     let mut mcp = McpSession::start(&world, 9341);
     let pin = publish_catch_up_edit(&world, p, &producer);
+    mcp.built();
     catch_up_architecture_answers(&world, &producer, &mut mcp, pin);
     mcp.finish();
 }
@@ -12069,6 +12084,7 @@ forbid = [{ calls = "helper" }]
     // A producer re-run imports fresh evidence, which replaces the possibly stale rows.
     let (fresh, _) = publish_real_fixture(&world, "issue444-javascript-calls", &files);
     assert_ne!(fresh, caught);
+    mcp.built();
     assert_eq!(answers(&mut mcp, fresh), [json!("fresh")]);
     mcp.finish();
 }
@@ -12342,6 +12358,7 @@ forbid = [{ calls = "helper" }]
                 .unwrap();
             assert_eq!(pending.semantic_status, SemanticStatus::CatchingUp);
         }
+        mcp.built();
         let basis = json!(pin);
         // #660: the evidence tools list the answer's pending languages from committed data.
         // The retained P batch finishes, so JavaScript is only catching up at the later head.
@@ -17243,6 +17260,7 @@ async fn catch_up_boundary_world_from(ambiguous: bool, carried: bool) -> (World,
     };
     assert_eq!(status("src/A.js"), SemanticStatus::OlderBasis);
     assert_eq!(status("src/B.js"), SemanticStatus::CatchingUp);
+    mcp.built();
     let at_n = mcp.references(json!({}));
     assert_eq!(at_n["basis"], json!(pin));
     assert_eq!(sites(&at_n), before, "P={at_p} N={at_n}");

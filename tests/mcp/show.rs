@@ -171,6 +171,11 @@ async fn show_records_only_at_a_successful_send_decision() {
         mcp.writer
             .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
             .unwrap();
+        // Explore of the workspace activates a checkout that has no index yet; a search does not.
+        mcp.ask(
+            "tools/call",
+            json!({"name":"trellis_explore","arguments":crate::mcp_protocol::workspace_arguments()}),
+        );
         let started = Instant::now();
         loop {
             let found = mcp.ask(

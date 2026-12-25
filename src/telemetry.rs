@@ -595,7 +595,7 @@ impl McpSummary {
         } else {
             match worst_freshness(envelope) {
                 Some(worst) => worst,
-                // Explore, search and show call it `basis`.
+                // Explore calls it `basis`; search and show `evidenceBasis`.
                 None if ["basis", "evidenceBasis"]
                     .iter()
                     .any(|field| envelope.get(*field).is_some_and(|basis| !basis.is_null())) =>

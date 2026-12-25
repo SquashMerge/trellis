@@ -1228,7 +1228,7 @@ fn relay_admission_keeps_cancellation_validation_and_request_bounds() {
                     (200..239)
                         .map(|_| {
                             let reply = next();
-                            assert_eq!(reply["result"]["isError"], false, "{reply}");
+                            assert!(described(&reply), "{reply}");
                             reply["id"].as_u64().unwrap()
                         })
                         .collect::<Vec<_>>()
@@ -1707,7 +1707,7 @@ fn check_legacy_synthetic_reattach_cancel(cancel_id: u64, fail_setup: bool) {
         }),
     );
     assert_eq!(call["id"], 6, "{call}");
-    assert_eq!(call["result"]["isError"], false, "{call}");
+    assert!(described(&call), "{call}");
     if let Some(fake) = fake {
         fake.join().unwrap();
     }
@@ -2474,6 +2474,13 @@ fn describe_frame(id: Value) -> Value {
                 "io.modelcontextprotocol/clientCapabilities":{}}}})
 }
 
+/// Whether the daemon answered a [`describe_frame`]: with the index's state when the checkout has
+/// no index yet.
+fn described(reply: &Value) -> bool {
+    let envelope = &reply["result"]["structuredContent"];
+    envelope["data"].is_object() || envelope["error"]["code"] == "index_not_ready"
+}
+
 fn finish_peer(mut peer: Peer, mut daemon: std::process::Child, phase_path: &Path) {
     peer.finish_unreaped();
     unsafe { libc::kill(-(peer.child.id() as libc::pid_t), libc::SIGKILL) };
@@ -2514,10 +2521,10 @@ fn relay_decides_by_acceptance_even_when_held_past_the_deadline() {
         else {
             panic!("warm-up describe {attempt} was not answered (hang); last reply: {last:?}");
         };
-        let envelope = &reply["result"]["structuredContent"];
-        if envelope["data"].is_object() {
+        if described(&reply) {
             break;
         }
+        let envelope = &reply["result"]["structuredContent"];
         // Only the activation outlasting the call deadline is retried.
         assert_eq!(envelope["error"]["code"], "deadline_exceeded", "{reply}");
         assert!(
@@ -2593,10 +2600,7 @@ fn relay_admission_suppresses_a_cancelled_fifth_call() {
         .recv_timeout(trellis::testing::HANG_BACKSTOP)
         .unwrap();
     assert_eq!(warm["id"], 0, "{warm}");
-    assert!(
-        warm["result"]["structuredContent"]["data"].is_object(),
-        "{warm}"
-    );
+    assert!(described(&warm), "{warm}");
     for id in 1..=4 {
         writeln!(
             peer.stdin.as_mut().unwrap(),
@@ -2635,10 +2639,7 @@ fn relay_admission_suppresses_a_cancelled_fifth_call() {
             .recv_timeout(trellis::testing::HANG_BACKSTOP)
             .unwrap();
         assert_ne!(reply["id"], 5, "the cancelled call was written: {reply}");
-        assert!(
-            reply["result"]["structuredContent"]["data"].is_object(),
-            "{reply}"
-        );
+        assert!(described(&reply), "{reply}");
         answered.push(reply["id"].as_i64().unwrap());
     }
     releaser.join().unwrap();
@@ -2703,7 +2704,7 @@ fn a_reused_call_id_is_answered_while_the_old_worker_still_runs() {
         .unwrap();
     assert_eq!(reused["id"], "A", "{reused}");
     assert!(
-        reused["result"]["structuredContent"]["data"].is_object(),
+        described(&reused),
         "the reused call was refused or decided by the old one: {reused}"
     );
     old_worker.write_all(b"x").unwrap();
@@ -2799,7 +2800,7 @@ fn symlinked_ancestor_workspace_selects_its_canonical_checkout() {
     for (id, workspace) in [(1, None), (2, Some(via_link.as_path()))] {
         let reply = describe(&mut peer, id, workspace);
         assert_eq!(reply["id"], id);
-        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        assert!(described(&reply), "{reply}");
         assert_eq!(
             reply["result"]["structuredContent"]["workspace"],
             json!(canonical),
