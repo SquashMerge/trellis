@@ -224,7 +224,7 @@ def call_end(source, at):
 
 def in_macro(source, span):
     """Whether the call at `span` is written in the arguments of a macro call. The fixtures have no bracket in a string there."""
-    for call in re.finditer(rb"(\w+)!\s*[(\[{]", source[:span["start"]]):
+    for call in re.finditer(rb"((?:r#)?\w+)!\s*[(\[{]", source[:span["start"]]):
         # `if!(f())` negates a value, and calls no macro.
         if call[1] in KEYWORDS:
             continue

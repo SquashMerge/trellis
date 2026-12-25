@@ -7,7 +7,10 @@ use crate::{
 use anyhow::Result;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// The place of one declaration, in any worktree. Each part is a digest that contains the
 /// file's language and path.
@@ -22,27 +25,36 @@ pub(crate) struct Place {
     pub(super) text: String,
 }
 
-/// `base`'s declarations that `head` has too, by SID, with the SID there.
+/// The places of one document's declarations, by SID.
+pub(crate) type Places = BTreeMap<String, Place>;
+
+/// `base`'s declarations that `head` has too, by SID, with the SID there. Each side lists its
+/// documents.
 pub(super) fn pairs<'a>(
-    base: &'a BTreeMap<String, Place>,
-    head: &'a BTreeMap<String, Place>,
-) -> BTreeMap<&'a str, &'a str> {
-    let alone: BTreeMap<_, _> = head
-        .iter()
-        .filter(|(_, place)| place.alone)
-        .map(|(sid, place)| (&place.place, sid.as_str()))
-        .collect();
-    let text: BTreeMap<_, _> = head
-        .iter()
-        .map(|(sid, place)| (&place.text, sid.as_str()))
-        .collect();
-    base.iter()
-        .filter_map(|(sid, place)| {
-            let there = place.alone.then(|| alone.get(&place.place)).flatten();
-            let there = there.or_else(|| text.get(&place.text))?;
-            Some((sid.as_str(), *there))
-        })
-        .collect()
+    base: &'a [Arc<Places>],
+    head: &'a [Arc<Places>],
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<BTreeMap<&'a str, &'a str>> {
+    let (mut alone, mut text) = (BTreeMap::new(), BTreeMap::new());
+    for (sid, place) in head.iter().flat_map(|places| places.iter()) {
+        check()?;
+        if place.alone {
+            alone.insert(place.place.as_str(), sid.as_str());
+        }
+        text.insert(place.text.as_str(), sid.as_str());
+    }
+    let mut pairs = BTreeMap::new();
+    for (sid, place) in base.iter().flat_map(|places| places.iter()) {
+        check()?;
+        let there = place
+            .alone
+            .then(|| alone.get(place.place.as_str()))
+            .flatten();
+        if let Some(there) = there.or_else(|| text.get(place.text.as_str())) {
+            pairs.insert(sid.as_str(), *there);
+        }
+    }
+    Ok(pairs)
 }
 
 /// The places of the declarations `wanted`, by SID. Every declaration of `doc` counts for what
@@ -51,7 +63,7 @@ pub(super) fn places(
     doc: &DocumentInput,
     wanted: &BTreeSet<&str>,
     check: &mut impl FnMut() -> Result<()>,
-) -> Result<BTreeMap<String, Place>> {
+) -> Result<Places> {
     if wanted.is_empty() {
         return Ok(BTreeMap::new());
     }

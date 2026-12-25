@@ -1045,8 +1045,9 @@ pub(crate) struct DocumentRuleRows {
     /// forbids unassigned files and the module is production; it is reported only when no
     /// layer assigns the file.
     unassigned: Option<Value>,
-    /// The place (#1908) of each declaration with a row in `instances`, by SID.
-    places: BTreeMap<String, places::Place>,
+    /// The place (#1908) of each declaration with a row in `instances`, by SID. Found here, since
+    /// a core keeps no declarations and no source.
+    places: Arc<places::Places>,
 }
 
 impl RulesBase {
@@ -1054,10 +1055,19 @@ impl RulesBase {
         self.limit
     }
 
-    /// The place of every declaration with an instance (#1908), by SID.
-    pub(crate) fn places(&self) -> BTreeMap<String, places::Place> {
-        let documents = self.documents.iter();
-        documents.flat_map(|rows| rows.places.clone()).collect()
+    /// The places of the declarations with an instance (#1908), by document. Shared, not copied.
+    pub(crate) fn places(
+        &self,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Vec<Arc<places::Places>>> {
+        let mut found = Vec::new();
+        for rows in &self.documents {
+            check()?;
+            if !rows.places.is_empty() {
+                found.push(rows.places.clone());
+            }
+        }
+        Ok(found)
     }
 
     /// Set the evaluation's work allowance, for a budget-boundary test.

@@ -4,7 +4,7 @@ use super::{
     Bases, Config, Constraint, DocumentEvaluation, DocumentRuleRows, Selector, Targets,
     evaluate::{decorate, semantic_evidence},
     glob_matches, identity, native_evidence, parse_bases,
-    places::{Place, places},
+    places::{Places, places},
 };
 use crate::{
     closures::Closures,
@@ -129,7 +129,7 @@ impl DocumentEvaluation<'_> {
                     instances: rows.instances,
                     test_only: rows.test_only,
                     unassigned: rows.unassigned,
-                    places: rows.places,
+                    places: Arc::new(rows.places),
                 }));
                 request.result(request.check())?;
             }
@@ -142,7 +142,7 @@ pub(super) struct DocumentRows {
     instances: Vec<Value>,
     test_only: Vec<Value>,
     unassigned: Option<Value>,
-    places: BTreeMap<String, Place>,
+    places: Places,
     pub(super) work: Work,
 }
 

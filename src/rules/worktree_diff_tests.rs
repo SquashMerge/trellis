@@ -5,10 +5,13 @@ use super::diff::{
     DiffFacts, DiffSide, DocumentPath, FactsSide, SemanticStanding, diff, diff_facts,
 };
 use super::inheritance_tests::{bind_calls, produce};
-use super::places::{Place, places};
+use super::places::{Place, Places, places};
 use crate::references::Snapshot;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// Whatever the role selects may not call `forbidden`. Every call of `bad1`, `bad2` and `bad3`
 /// is bound to it.
@@ -30,12 +33,12 @@ fn worktree(root: &tempfile::TempDir, path: &str, body: &str) -> Snapshot {
     snapshot
 }
 
-/// A side's facts, as a core digests them.
-fn facts(snapshot: &Snapshot) -> DiffFacts {
-    let base = super::evaluate::prepare(&super::parse(RULE).unwrap(), snapshot, &mut || Ok(()));
-    DiffFacts::of(&check(RULE, snapshot), &mut || Ok(()))
-        .unwrap()
-        .with_places(base.unwrap().places())
+/// A side's facts under `rules`, as a core digests them, and its places.
+fn facts(rules: &str, snapshot: &Snapshot) -> (DiffFacts, Vec<Arc<Places>>) {
+    let config = super::parse(rules).unwrap();
+    let base = super::evaluate::prepare(&config, snapshot, &mut || Ok(())).unwrap();
+    let facts = DiffFacts::of(&check(rules, snapshot), &mut || Ok(())).unwrap();
+    (facts, base.places(&mut || Ok(())).unwrap())
 }
 
 fn standing() -> BTreeMap<DocumentPath, SemanticStanding> {
@@ -55,15 +58,24 @@ fn standing() -> BTreeMap<DocumentPath, SemanticStanding> {
 }
 
 fn compared(base: &Snapshot, head: &Snapshot, worktrees: bool) -> Value {
-    let (base, head, standing) = (facts(base), facts(head), standing());
-    let side = |facts, workspace: &'static str| FactsSide {
+    compared_under((RULE, base), (RULE, head), worktrees)
+}
+
+/// Each side under its own rules. Both sides have their places, also when no worktrees are
+/// compared, so only the diff itself can leave them out.
+fn compared_under(base: (&str, &Snapshot), head: (&str, &Snapshot), worktrees: bool) -> Value {
+    let (base, head) = (facts(base.0, base.1), facts(head.0, head.1));
+    let standing = standing();
+    let side = |(facts, places), workspace: &'static str| FactsSide {
         facts,
+        places,
         standing: &standing,
         workspace: worktrees.then_some(workspace),
         guards: None,
         explain: true,
     };
-    diff_facts(side(&base, "/base"), side(&head, "/head"), &mut || Ok(())).unwrap()
+    let (base, head) = ((&base.0, &base.1[..]), (&head.0, &head.1[..]));
+    diff_facts(side(base, "/base"), side(head, "/head"), &mut || Ok(())).unwrap()
 }
 
 /// The answer across two worktrees whose one file has `base` and `head` in it.
@@ -95,6 +107,11 @@ fn a_standing_deviation_is_unchanged_across_worktrees() {
         ("function run() { bad1(); }\n", 1),
         // In a closure, which counts for `run`.
         ("function run() { return () => bad1(); }\n", 1),
+        // A function in one of two closures, which has no lookup key.
+        (
+            "function f() { [1].map(() => { function run() { bad1(); } }); [1].map(() => 1); }\n",
+            1,
+        ),
         // Two methods with one name, and one signature.
         (
             "class A { run() { bad1(); } }\nclass B { run() { bad2(); } }\n",
@@ -187,6 +204,50 @@ fn a_diff_of_two_revisions_is_unchanged() {
     };
     let by_sid = diff(side(&base), side(&head), &mut || Ok(())).unwrap();
     assert_eq!(answer.to_string(), by_sid.to_string());
+
+    // Nothing pairs two SIDs then, though each side's places would.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let body = "function run() { bad1(); }\n";
+    let (base, head) = (
+        worktree(&root, path, body),
+        worktree(&elsewhere, path, body),
+    );
+    let answer = compared(&base, &head, false);
+    assert_eq!(answer["counts"], counts(1, 1, 0), "{answer}");
+    let answer = compared(&base, &head, true);
+    assert_eq!(answer["counts"], counts(0, 0, 1), "{answer}");
+}
+
+/// A change has the later side's `sid` only where that side has an instance of the same rule.
+/// Another rule's instance for the function changes nothing.
+#[test]
+fn a_rule_that_only_the_base_has_keeps_the_base_sid() {
+    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let body = "function run() { bad1(); }\nfunction other() { bad2(); }\n";
+    let path = "src/a.ts";
+    let (base, head) = (worktree(&one, path, body), worktree(&two, path, body));
+    let second = "[[rules]]\nid='s'\nfor_each='from'\nrequire=[{calls='bad'}]\n";
+    let both = format!("{RULE}{second}");
+    let roles = &RULE[..RULE.find("[[rules]]").unwrap()];
+    let only_second = format!("{roles}{second}");
+    let of = |head_rules: &str| compared_under((&both, &base), (head_rules, &head), true);
+    let answer = of(&only_second);
+    let fixed = answer["fixed"].as_array().unwrap();
+    assert_eq!(fixed.len(), 2, "{answer}");
+    for change in fixed {
+        assert_eq!(change["head"], Value::Null, "{answer}");
+        assert_eq!(
+            change["sid"], change["nextCall"]["arguments"]["target"]["sid"],
+            "{answer}"
+        );
+    }
+    assert!(
+        fixed[0]["sid"].as_str() < fixed[1]["sid"].as_str(),
+        "{answer}"
+    );
+    // Without any rule for the function, the same rows in the same order.
+    let none = format!("{roles}{}", second.replace("from", "bad"));
+    assert_eq!(of(&none)["fixed"], answer["fixed"]);
 }
 
 /// Every declaration of a file has a place of its own that is the same in each worktree, also

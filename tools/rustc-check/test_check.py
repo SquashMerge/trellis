@@ -522,6 +522,7 @@ class Pages(unittest.TestCase):
         for negated in (b"if!(f()) {}", b"return!(f())", b"while!(f()) {}"):
             start = negated.index(b"f()")
             self.assertFalse(check.in_macro(negated, {"start": start, "end": start + 3}), negated)
+        self.assertTrue(check.in_macro(b"r#match!(f())", {"start": 9, "end": 12}))
         # One that never closes is in a comment or a string: the check can't tell what is in it.
         for unclosed in (b"// m!(\nfn a() { f(); }", b'let _ = "m!("; f();'):
             start = unclosed.index(b"f()")

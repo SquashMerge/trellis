@@ -19,7 +19,8 @@
   `fixed`.
 - Two cases aren't told apart: a declaration that was replaced by another one at the same
   place, and which of several with the same text deviates.
-- Every declaration has a place, also one without a lookup key, such as a closure.
-- A change's `sid` is the later side's when that side has an instance of the declaration, and
-  the base's otherwise. The arrays keep #1373's order, with this `sid` as its last part.
+- Every declaration has a place, also one without a lookup key, such as an `impl` block or a
+  function in a closure.
+- A change's `sid` is the later side's when that side has an instance of the same rule for the
+  declaration, and the base's otherwise. The arrays keep #1373's order, with this `sid` as its last part.
 - Between two revisions of one checkout, the identity stays the declaration's SID.

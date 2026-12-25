@@ -1117,17 +1117,6 @@ impl EvidenceResponse {
         )
     }
 
-    /// What a rules diff reads of `checked`, a `rules check` of `core` under `config`.
-    fn rules_diff_facts(
-        config: &crate::rules::Config,
-        core: &ArchitectureCore,
-        checked: &serde_json::Value,
-        check: &mut impl FnMut() -> Result<()>,
-    ) -> Result<crate::rules::DiffFacts> {
-        let facts = crate::rules::DiffFacts::of(checked, check)?;
-        Ok(facts.with_places(core.rules(config)?.places()))
-    }
-
     /// A rules diff of two sides, each evaluated as `rules check` evaluates it in its own
     /// read, under its own rules file, then compared. Across two worktrees (#1459) each side
     /// is its worktree's read.
@@ -1156,7 +1145,7 @@ impl EvidenceResponse {
                     |check| {
                         let checked =
                             Self::rules_diff_check_at(&side, input.config, input.core, check)?;
-                        Self::rules_diff_facts(input.config, input.core, &checked, check)
+                        crate::rules::DiffFacts::of(&checked, check)
                     },
                 )?);
                 continue;
@@ -1180,18 +1169,23 @@ impl EvidenceResponse {
                 WIDE_DIFF_CHECKS.with(|count| count.set(count.get() + 1));
                 wide.push(evaluate(&side)?);
             }
-            evaluated.push(Arc::new(Self::rules_diff_facts(
-                input.config,
-                input.core,
+            evaluated.push(Arc::new(crate::rules::DiffFacts::of(
                 &checked,
                 &mut *check,
             )?));
         }
         let [before, after] = <[Arc<crate::rules::DiffFacts>; 2]>::try_from(evaluated)
             .map_err(|_| anyhow::anyhow!("rules diff evaluates two revisions"))?;
+        // #1908: only a diff across two worktrees pairs declarations by their places.
+        let (mut before_places, mut after_places) = (Vec::new(), Vec::new());
+        if base.workspace.is_some() {
+            before_places = base.core.rules(base.config)?.places(&mut *check)?;
+            after_places = head.core.rules(head.config)?.places(&mut *check)?;
+        }
         crate::rules::diff_facts(
             crate::rules::FactsSide {
                 facts: &before,
+                places: &before_places,
                 standing: base.core.semantic_standing(),
                 workspace: base.workspace,
                 guards: wide.first(),
@@ -1199,6 +1193,7 @@ impl EvidenceResponse {
             },
             crate::rules::FactsSide {
                 facts: &after,
+                places: &after_places,
                 standing: head.core.semantic_standing(),
                 workspace: head.workspace,
                 guards: wide.get(1),
@@ -1515,7 +1510,7 @@ impl EvidenceResponse {
             .and_then(|(part, payload)| {
                 // Digested as a diff reads it: the payload itself is not kept.
                 let payload = payload.context("rules check payload absent")?;
-                let facts = Self::rules_diff_facts(config, core, &payload, &mut tracked);
+                let facts = crate::rules::DiffFacts::of(&payload, &mut tracked);
                 Ok((part, facts))
             });
             match bounded {

@@ -373,7 +373,7 @@ fn the_app_assignment_keeps_the_diff_evaluation_and_its_bound_moves_no_assignmen
         .unwrap();
     assert_eq!(
         *kept,
-        EvidenceResponse::rules_diff_facts(&config, &core, &fresh, &mut || Ok(())).unwrap()
+        crate::rules::DiffFacts::of(&fresh, &mut || Ok(())).unwrap()
     );
     assert_eq!(core.diff_check_evaluations_for_tests(), 0);
 
@@ -471,7 +471,7 @@ fn an_assignment_that_fits_only_at_five_samples_is_kept_as_before() {
     let diff_side = EvidenceResponse::rules_diff_side(&parsed, pin);
     let diff = core.diff_check(&config.content_hash, &mut || Ok(()), |check| {
         let checked = EvidenceResponse::rules_diff_check_at(&diff_side, &config, &core, check)?;
-        EvidenceResponse::rules_diff_facts(&config, &core, &checked, check)
+        crate::rules::DiffFacts::of(&checked, check)
     });
     assert!(
         diff.as_ref()
@@ -587,37 +587,6 @@ fn a_cold_read_assigns_apps_at_five_samples_only() {
     assert!(outcome.is_err(), "the owner's assignment takes more checks");
 }
 
-/// #1908: the facts a core keeps for a diff have each declaration's identity across worktrees.
-#[test]
-fn a_kept_diff_evaluation_has_the_identities_across_worktrees() {
-    let (_state, _root, store) = layered();
-    let config = crate::rules::parse(
-        "version=1\n[roles.any]\nselect={paths=['src/**']}\n[[rules]]\nid='r'\nfor_each='any'\nforbid=[{calls='any'}]\n",
-    )
-    .unwrap();
-    let response = store.evidence_response().unwrap();
-    let pin = response.selected_pin(None).unwrap();
-    let core = response
-        .architecture_core_at(pin, Some(&config), false, &mut || Ok(()), &|_| {})
-        .unwrap();
-    let parsed =
-        EvidenceResponse::architecture_arguments("diff", &serde_json::json!({ "base": pin }))
-            .unwrap();
-    let side = EvidenceResponse::rules_diff_side(&parsed, pin);
-    let checked =
-        EvidenceResponse::rules_diff_check_at(&side, &config, &core, &mut || Ok(())).unwrap();
-    EvidenceResponse::owner_app_assignment_at(Some(&config), &core, &mut || Ok(())).unwrap();
-    let kept = core
-        .diff_check(&config.content_hash, &mut || Ok(()), |_| {
-            unreachable!("the app assignment kept it")
-        })
-        .unwrap();
-    let bare = crate::rules::DiffFacts::of(&checked, &mut || Ok(())).unwrap();
-    let places = core.rules(&config).unwrap().places();
-    assert!(!places.is_empty());
-    assert_eq!(*kept, bare.with_places(places));
-}
-
 /// #1908: a diff scoped to some sources pairs declarations across worktrees too. The base's
 /// exception shows it: the later side has the declaration, so the answer names it there.
 #[test]
@@ -632,8 +601,8 @@ fn a_scoped_diff_pairs_declarations_across_worktrees() {
         let core = response
             .architecture_core_at(pin, Some(&config), false, &mut || Ok(()), &|_| {})
             .unwrap();
-        let places = core.rules(&config).unwrap().places();
-        places.into_keys().next().unwrap()
+        let places = core.rules(&config).unwrap().places(&mut || Ok(())).unwrap();
+        places[0].keys().next().unwrap().clone()
     };
     let (there, here) = (target(&base), target(&head));
     assert_ne!(there, here);

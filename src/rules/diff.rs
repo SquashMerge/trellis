@@ -5,10 +5,13 @@
 //! A deviation is `new` or `fixed` only when the source file's evidence on the side that lacks
 //! it is at least as good as on the side that has it; otherwise the change is `unconfirmed`,
 //! with the reasons. Missing evidence never makes a deviation look fixed (or new).
-use super::places::{Place, pairs};
+use super::places::{Places, pairs};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 pub const DIFF_VERSION: &str = "rules-diff:v1";
 
@@ -65,6 +68,9 @@ pub(crate) struct DiffSide<'a> {
 /// [`DiffFacts`] a core keeps, and the semantic standing of every document.
 pub(crate) struct FactsSide<'a> {
     pub(crate) facts: &'a DiffFacts,
+    /// #1908: the places of this side's declarations, which only a diff across two worktrees
+    /// reads.
+    pub(crate) places: &'a [Arc<Places>],
     pub(crate) standing: &'a BTreeMap<DocumentPath, SemanticStanding>,
     /// #1459: the worktree root of this side, in a diff across two worktrees; `None` when both
     /// sides are revisions of one checkout. Its explain hints name it.
@@ -132,8 +138,6 @@ pub(crate) struct DiffFacts {
     semantic: bool,
     /// What the change guards compare, from this check itself.
     guards: Guards,
-    /// #1908: the place of each declaration with an instance, by SID.
-    places: BTreeMap<String, Place>,
     /// This side's pin, at which its hints explain.
     pin: Value,
     rules_file: Value,
@@ -437,15 +441,9 @@ impl DiffFacts {
             nested_unproved,
             semantic,
             guards: Guards::of(checked, check)?,
-            places: BTreeMap::new(),
             pin: pin_of(checked),
             rules_file: checked["rulesFile"].clone(),
         })
-    }
-
-    /// The facts with the place of each declaration, by SID (#1908).
-    pub(crate) fn with_places(self, places: BTreeMap<String, Place>) -> Self {
-        Self { places, ..self }
     }
 }
 
@@ -484,18 +482,29 @@ impl<'a> SideView<'a> {
         })
     }
 
-    /// #1908: gives this base worktree's declarations `head`'s SIDs where [`pairs`] says that
-    /// both have an instance of one.
-    fn pair_with(&mut self, head: &DiffFacts) {
-        let there = pairs(&self.facts.places, &head.places);
-        let entries = self.facts.entries.iter().map(|(key, entry)| {
+    /// #1908: gives this base worktree's instances `head`'s SIDs where both sides have an
+    /// instance of the same rule for one declaration, as [`pairs`] pairs them.
+    fn pair_with(
+        &mut self,
+        places: &[Arc<Places>],
+        head: (&DiffFacts, &[Arc<Places>]),
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let there = pairs(places, head.1, check)?;
+        let mut paired = BTreeMap::new();
+        for (key, entry) in &self.facts.entries {
+            check()?;
             let mut key = key.clone();
             if let Some(sid) = there.get(key.sid.as_str()) {
-                key.sid = (*sid).to_owned();
+                let own = std::mem::replace(&mut key.sid, (*sid).to_owned());
+                if !head.0.entries.contains_key(&key) {
+                    key.sid = own;
+                }
             }
-            (key, entry)
-        });
-        self.paired = Some(entries.collect());
+            paired.insert(key, entry);
+        }
+        self.paired = Some(paired);
+        Ok(())
     }
 
     fn entry(&self, key: &Key) -> Option<&'a Entry> {
@@ -762,6 +771,7 @@ impl<'a> DiffSide<'a> {
     fn with_facts(self, facts: &'a DiffFacts) -> FactsSide<'a> {
         FactsSide {
             facts,
+            places: &[],
             standing: self.standing,
             workspace: self.workspace,
             guards: self.guards,
@@ -784,10 +794,11 @@ pub(crate) fn diff_facts(
     let base_workspace = base
         .workspace
         .map(|root| json!({"root": root, "rulesFile": base.facts.rules_file}));
+    let (base_places, head_places) = (base.places, head.places);
     let mut base = SideView::of(&base, check)?;
     let head = SideView::of(&head, check)?;
     if base_workspace.is_some() {
-        base.pair_with(head.facts);
+        base.pair_with(base_places, (head.facts, head_places), check)?;
     }
     let keys: BTreeSet<&Key> = base.keys().into_iter().chain(head.keys()).collect();
     let (mut new, mut fixed, mut unconfirmed, mut unchanged, mut exceptions) =
