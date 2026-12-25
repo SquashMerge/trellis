@@ -55,6 +55,7 @@ mod reference_completeness;
 mod reference_paging;
 mod rules_diff;
 mod rules_for;
+mod rules_revisions;
 mod rust_module_paths;
 mod sequence_callbacks;
 mod sequence_columns;
