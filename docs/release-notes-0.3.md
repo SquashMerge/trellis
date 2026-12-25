@@ -58,7 +58,7 @@ Each call also needs `schemaVersion: 1`. The [MCP tools reference](mcp-tools.md)
 
 ### What has no replacement
 
-- **Several call steps in one MCP call.** On the command line, `trellis query --seed <symbol ID> --depth 3` still follows the functions that a function calls. Nothing follows its callers over several steps.
+- **Several call steps in one MCP call.** On the command line, `trellis query --seed <symbol ID> --depth 3` still follows the functions that a function calls, once a [producer](producers.md) has run for that language. Nothing follows its callers over several steps.
 - **Choosing which producer answers.** Each language uses its default. The command line still has `trellis query --semantic-producer-id`.
 - **Showing only the rule findings with one status.** Deviations come first among the findings in production code, and again first among those in tests, which follow after. Counts show how many there are of each.
 - **Reference sums for one part of a very large repository.** If the whole repository is over Trellis's work limit, `structure` returns `bounded_work`. `trellis references --path` still lists the references of that part, without sums.
