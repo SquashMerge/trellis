@@ -13,63 +13,27 @@ Every answer states what it can prove and what it cannot. Trellis reports static
 
 ## What an answer looks like
 
-An agent asks who calls `verify_token` using `trellis_explore`:
+An agent asks who calls `verify_token`:
 
 ```json
-{
-  "schemaVersion": 1,
-  "target": "src/auth.rs::verify_token",
-  "aspects": ["callers"]
-}
+{"schemaVersion": 1, "target": "src/auth.rs::verify_token", "aspects": ["callers"]}
 ```
 
-Trellis answers with a compact, snapshot-pinned result (omitting quiet defaults such as `freshness: "fresh"`):
+Trellis answers from one pinned snapshot (shortened here; see the [full JSON example](docs/mcp-tools.md#example-call-and-answer)):
 
-```json
-{
-  "schemaVersion": 1,
-  "requestId": 1,
-  "workspace": "/path/to/repo",
-  "basis": { "indexGeneration": "0193a8b4-...", "indexRevision": 42 },
-  "truncated": false,
-  "data": {
-    "resolved": { "kind": "symbol", "path": "src/auth.rs", "lookupKey": "src/auth.rs::verify_token" },
-    "candidates": [],
-    "sections": [
-      {
-        "aspect": "callers",
-        "rows": [
-          { "row": { "line": 28, "callerLookupKey": "src/http.rs::handle_request",
-                     "list": { "scope": "nativeCalls", "status": "complete", "gapDocuments": 0 } } },
-          { "row": { "line": 14, "callerLookupKey": "src/ws.rs::upgrade_session" } }
-        ],
-        "page": { "offset": 0, "nextOffset": null, "total": 2 },
-        "meta": {
-          "completeness": {
-            "status": "complete", "boundSites": 2, "unprovenSites": 0, "gapDocuments": 0,
-            "limits": ["aliases", "functionValues", "reExports", "dynamicDispatch", "implicitCalls", "procMacros"]
-          },
-          "defaults": {
-            "type": "incoming_call", "language": "rust", "callerRole": "production",
-            "calleeText": "verify_token", "bindingMatch": "boundHere", "evidenceTier": "semantic"
-          }
-        }
-      }
-    ],
-    "omitted": [{ "reason": "not_requested", "aspects": ["declaration", "callees", "rules", "endpoints", "source"] }],
-    "page": { "offset": 0, "nextOffset": null, "total": 1 }
-  }
-}
-```
+- `src/http.rs::handle_request` at line 28 (semantic, bound to `verify_token`)
+- `src/ws.rs::upgrade_session` at line 14 (semantic, bound to `verify_token`)
+- `completeness.status`: `complete` (2 bound sites, 0 unproven, 0 gap documents)
+- `completeness.limits`: does not cover `aliases`, `functionValues`, `reExports`, `dynamicDispatch`, `implicitCalls`, or `procMacros`
 
-Even `status: "complete"` lists its exact `limits`: zero callers never proves a function is unused.
+Even `complete` states what it cannot see: zero callers never proves a function is unused.
 
 ## Start in four commands
 
-Install a [release binary](docs/quickstart.md#1-install) (ARM64 macOS 14+ with Metal; Linux x86-64/ARM64 glibc 2.31+ CPU-only) or build from source (`rust-toolchain.toml` pins Rust `1.99.1`):
+Install a [release binary](docs/quickstart.md#1-install) (ARM64 macOS 14+ with Metal; Linux x86-64/ARM64 glibc 2.31+ CPU-only) or build from source (`rust-toolchain.toml` pins Rust `1.99.1`; on ARM64 macOS, add `--features metal` for Metal acceleration):
 
 ```sh
-cargo install --path . --locked                   # macOS ARM64 with Metal: add --features metal
+cargo install --path . --locked
 mkdir -m 700 -p "$HOME/.trellis-private"
 cd /path/to/your/repo
 trellis serve --token-file "$HOME/.trellis-private/token"
