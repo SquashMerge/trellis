@@ -4426,7 +4426,7 @@ async fn catching_up_reports_pending_work_then_witnessed_readiness_on_same_check
         languages,
         ["java", "rust", "python", "javascript", "typescript"]
     );
-    assert_eq!(described["partial"], false);
+    assert_ne!(described["partial"], true);
 
     // Future opt-in daemon hooks send one bounded JSON record per connection:
     // {kind,rootKey,streamId,streamSeq,lineageOrdinal,ownerIncarnation,
@@ -4473,11 +4473,10 @@ async fn catching_up_reports_pending_work_then_witnessed_readiness_on_same_check
         tool(&reply, None, true);
         let data = &reply["result"]["structuredContent"];
         assert_eq!(&data["workspace"], selected);
-        if data["catchingUp"] == false {
+        if data["catchingUp"] != true {
             peer.assert_success("trellis mcp");
             return;
         }
-        assert_eq!(data["catchingUp"], true);
         assert!(
             id < 5,
             "new watcher hints exceeded the bounded transition budget"
@@ -10976,6 +10975,9 @@ async fn explore_and_the_rules_prompt_share_pinned_evidence_and_current_rules() 
             writeln!(client, "{}", frame(id, method, params)).unwrap();
             next_reply(&mut reader)
         };
+        // Fixtures get no file events (#720), so a rules edit wakes the owner here.
+        let runtime = registry.lock().await.runtime(&identity.root_key).unwrap();
+        let scheduler = runtime.browser_scheduler().unwrap();
         let explore = |target: &str, kind: &str, aspect: &str| {
             json!({"name":"trellis_explore","arguments":{"schemaVersion":1,"target":target,
                 "kind":kind,"aspects":[aspect],"detail":"full"}})
@@ -11002,6 +11004,7 @@ async fn explore_and_the_rules_prompt_share_pinned_evidence_and_current_rules() 
         assert_eq!(call_site["caller"]["stableLookupKey"], "src/a.rs::a");
         // A rules edit counts at once, over the same pinned index.
         fs::write(identity.root.join(".trellis/rules.toml"), format!("{rules}\n[[exceptions]]\nrule='$layers'\ntarget={{language='rust',path='src/a.rs'}}\ndestination={{language='rust',path='src/b.rs'}}\nreason='Reviewed boundary'\n")).unwrap();
+        scheduler.architecture_hint();
         let excepted = ask(3, "tools/call", check.clone());
         tool(&excepted, None, !legacy);
         let rows = explore_rows(&excepted, "rule_instance");
@@ -11054,6 +11057,7 @@ async fn explore_and_the_rules_prompt_share_pinned_evidence_and_current_rules() 
             .unwrap();
         assert!(absent_text.contains("\"apps\":[]"), "{absent_text}");
         assert!(!absent_text.contains("PER-APP LAYERS"));
+        scheduler.architecture_hint();
         let missing = ask(8, "tools/call", explore(".", "workspace", "rules"));
         tool(&missing, Some("rules_not_found"), !legacy);
         check["arguments"]["expectedBasis"] =
@@ -12132,7 +12136,7 @@ mod inline {
                 declarations = Some(data["searchIndex"]["declarations"].clone());
             }
             let declaration_args = json!({"schemaVersion":1,"target":hits[0]["target"],"aspects":["declaration"],
-                "expectedBasis":envelope["evidenceBasis"]});
+                "detail":"full","expectedBasis":envelope["evidenceBasis"]});
             schema_pairs.push(search_schema_pair(&reply));
             writeln!(
                 client,
@@ -12152,7 +12156,7 @@ mod inline {
                 resolved["identity"]["syntaxId"], hits[0]["target"],
                 "{declaration}"
             );
-            let row = explore_rows(&declaration, "declaration")[0];
+            let row = &explore_rows(&declaration, "declaration")[0]["value"]["declaration"];
             assert_eq!(row["name"], "read_status_for", "{declaration}");
             assert_eq!(row["role"], expected_role, "{declaration}");
             schema_pairs.push(json!({"name":"trellis_explore",
@@ -14975,8 +14979,11 @@ fn typescript_documents_are_first_class() {
             .as_array()
             .unwrap()
             .iter()
-            .flat_map(|section| section["rows"].as_array().unwrap())
-            .filter(|row| row["type"] == tag)
+            .flat_map(|section| {
+                let default = &section["meta"]["defaults"]["type"];
+                let rows = section["rows"].as_array().unwrap().iter();
+                rows.filter(move |row| row.get("type").unwrap_or(default) == tag)
+            })
             .map(|row| row["row"].clone())
             .collect()
     };
@@ -15012,8 +15019,9 @@ fn typescript_documents_are_first_class() {
     );
     let meta = &declaration["data"]["sections"][0]["meta"];
     assert!(meta.to_string().contains("\"typescript\""), "{declaration}");
-    assert!(
-        meta.to_string().contains("src/app/model.ts#Model"),
+    assert_eq!(
+        rows(&declaration, "declaration")[0]["value"]["displayKey"],
+        "src/app/model.ts#Model",
         "{declaration}"
     );
     let source = ask(

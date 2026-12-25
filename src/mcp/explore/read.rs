@@ -845,9 +845,11 @@ pub(super) fn attempt(
             omitted.push(json!({"aspect":aspect,"reason":"not_applicable"}));
             continue;
         }
-        // #1705: an explained instance's `limit` is its evidence sample, as explain's.
+        // #1705: an explained instance's `limit` is its evidence sample, as explain's; it bounds
+        // a page of declaration groups too (#1903).
+        let whole = |instance: &Value| instance.get("groupBy").is_none();
         let effective_limit = match limit {
-            Some(limit) if instance.is_none() => limit,
+            Some(limit) if !instance.is_some_and(whole) => limit,
             _ if matches!(aspect, "callers" | "callees") => 6,
             _ => 20,
         };
