@@ -23,7 +23,8 @@ file or class level is the nearest named function of its closure.
 
 Such an expression doesn't stop a name in it from counting as a file-level name: `load` in
 `(function () { const load = () => … })()` does. Anything else around the name that hides it
-still does: a named function, an arrow function, or a variable whose value the expression is in.
+still does: a named function, an arrow function, or a variable or field whose value the
+expression is in.
 
 An unnamed class still has no declaration. The declarations in it, and the calls of its field
 initializers, belong to the container around it.
@@ -57,9 +58,14 @@ function `init` in an unnamed `function` around `a.js`'s top-level code goes fro
 
 ## Limits
 
-**Known limit.** In `const load = function inner() { … }`, the calls belong to `inner`, and
+**Known limits.** In `const load = function inner() { … }`, the calls belong to `inner`, and
 nothing links `inner` to `load`. Callees of `load` are empty and callers stop at `inner`, and
 both answers can falsely say `complete`.
+
+A closure that is a class field's value inside a function belongs to that function, not to the
+field. So a caller graph through it leaves out calls of the field, and can still say `complete`.
+In `const api = function () { class B { load = () => target(); } return new B(); }`, callers of
+`target` lead to `api` and not to those who call `b.load()`.
 
 Metrics have a row for such a function, and the function or method around it no longer counts
 its calls, branches and tokens. That is the existing rule for a represented nested callable,
