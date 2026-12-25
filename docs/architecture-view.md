@@ -4,10 +4,10 @@
 > [`docs/amendments/`](amendments/README.md), linked from the rule it changes (#1388).
 > Amendments made before #1388 stay where they are.
 
-> **Summary (not part of the contract).** Contract for the browser Architecture and Deviations tabs, HTTP interface detection, background computation, and rule-authoring endpoints. For writing rules, see [Architecture rules guide](rules-guide.md).
-> - Each index revision is computed once in the background so counts match `trellis rules check`.
-> - Editing `.trellis/rules.toml` from the browser requires a diff preview and explicit confirmation.
-> - Later amendments changed parts of this page; each rule links to its amendment.
+> **Summary (not part of the contract).** Contract for the browser Architecture and Deviations tabs and HTTP interface detection. To write rules, see [Architecture rules guide](rules-guide.md).
+> - The daemon computes each revision and rules file in the background. Reads wait for that result; counts match `trellis rules check`.
+> - Browser edits to `.trellis/rules.toml` need a confirmed diff preview and fail if the file changed meanwhile.
+> - Later amendments apply; they are linked at the rule or written into the page.
 > The rules below win.
 
 **Contents**

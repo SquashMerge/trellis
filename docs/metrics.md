@@ -1,9 +1,10 @@
 # Metrics v1
 
 > **Summary (not part of the contract).** Contract for complexity, size, and maintainability metrics, heat bands, and oracle checks. For everyday queries, see [MCP tools](mcp-tools.md).
-> - Metrics are computed on demand from one pinned snapshot and never stored on disk.
-> - Missing or unreadable data fails clearly instead of guessing; browser views default to production code only.
-> - Later amendments changed parts of this page; each rule links to its amendment.
+> - Metrics are computed from one pinned snapshot, never stored.
+> - Missing values are null, never zero. Files with syntax errors are partial, with lower-bound scores.
+> - The browser defaults to production code; the API and CLI default to `all`.
+> - Later amendments apply; they are linked at the rule or written into the page.
 > The rules below win.
 
 **Contents**

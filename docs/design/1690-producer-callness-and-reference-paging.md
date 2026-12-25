@@ -20,8 +20,8 @@ No product code is in this change. It builds on #1684 phase 1
 amendments each slice will propose, but does not write them yet.
 
 > **Summary (not part of the contract).** Design for extending the resident `rust-analyzer` driver to report calls inside macros and unifying reference and call paging.
-> - Producer-only calls stay separate from native calls and do not expand into call graphs yet.
-> - Rust reference-gap credit in part C5 was withdrawn by [amendment #1793](../amendments/mcp-readonly-pilot-contract/1793-no-rust-gap-reference-credit.md).
+> - Calls that only the producer reports stay separate from native calls and don't expand call graphs.
+> - Part C5 no longer lets Rust macro calls count as fully covered: [amendment #1793](../amendments/mcp-readonly-pilot-contract/1793-no-rust-gap-reference-credit.md) withdrew that credit.
 > The rules below win.
 
 **Contents**

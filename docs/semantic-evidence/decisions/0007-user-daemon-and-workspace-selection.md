@@ -5,7 +5,8 @@
 - **Compatibility:** none needed (pre-release).
 
 > **Summary (not part of the contract).** Runs one shared background daemon per user, adds explicit workspace selection to MCP calls, and sets idle timeouts.
-> - Indexes and snapshots stay strictly per checkout and never mix across workspaces; idle checkouts close after 15 minutes and the daemon after 30.
+> - Snapshots stay per checkout and never mix. A call may select any verified local Git checkout.
+> - Without clients or work, a checkout closes after 15 minutes and the daemon after 30; a running `trellis serve` keeps the daemon alive.
 > - Section 1's standalone CLI fallback was replaced by [Decision 0008](0008-daemon-sole-writer.md) and [Decision 0009](0009-checkout-worker.md).
 > The rules below win.
 

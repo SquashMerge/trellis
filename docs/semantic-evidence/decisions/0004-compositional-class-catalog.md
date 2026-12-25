@@ -5,8 +5,8 @@
 - **Compatibility: none.** Pre-release, the owner requires no backward compatibility. Catalog output may differ from the current build **only** when a workspace-wide cap is reached (see [Behaviour change](#behaviour-change)).
 
 > **Summary (not part of the contract).** Splits class-catalog building into per-file extraction and per-revision assembly so unchanged files are not re-parsed.
-> - Below workspace size caps, output stays identical to a full rebuild; at caps, files and classes trim in deterministic order.
-> - Editing a file or its semantic labels recomputes that file's class data automatically.
+> - Below the workspace caps, output is identical to a full rebuild. At a cap, later files, classes or members are dropped in path order.
+> - Extracting a file may read only that file, its measured symbols and per-file limits, never a workspace-wide budget.
 > The rules below win.
 
 **Contents**

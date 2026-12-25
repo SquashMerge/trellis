@@ -6,8 +6,8 @@ contract text it needs is listed under [Contract amendments](#contract-amendment
 its own file with the slice that needs it.
 
 > **Summary (not part of the contract).** Design for running the local Strands diagram decider in Rust to filter Sequence diagrams and build goal-focused method digests.
-> - The local model replaces the withdrawn hosted Jev path and degrades cleanly when unavailable.
-> - Model version, thresholds, and benchmark numbers below were replaced by [amendment #1727](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).
+> - The model runs locally and in-process; there is no hosted option, and the Python worker is only a development check. A digest that needs no model is the fallback.
+> - [Amendment #1727](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md) replaced the model version, threshold and benchmark numbers, and reopened the choice of weight format.
 > The rules below win.
 
 **Contents**

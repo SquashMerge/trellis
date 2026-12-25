@@ -11,8 +11,8 @@
 - **Compatibility:** none (pre-release). Index schema 43 (42 introduced payloads; 43, #863, owner ratified 2026-11-11); older indexes are recreated, never migrated (item 8). Retained producer inputs survive the rebuild (#632) and are re-imported automatically. Durable state is untouched.
 
 > **Summary (not part of the contract).** Stores validated semantic facts once per unchanged file and shares them across index revisions instead of copying rows on every edit.
-> - Validity stays per revision: readers project shared rows onto the requested revision and never reuse omitted associations.
-> - Later amendments changed parts of this page; each rule links to its amendment.
+> - Shared facts count for a revision only if that revision's own record names them. They are reused only when every input matches, and never when incomplete.
+> - Later amendments apply; they are linked at the rule or written into the page.
 > The rules below win.
 
 ## Problem

@@ -3,8 +3,8 @@
 **Proposal before code; refs #620.** Stack: `perf/011-native-first-delete` on #654 (`89cf62b8`). No production code, Cargo or runtime changes. #654 qualification remains behind #657, main green and the owner’s queue gate; old measurements do not qualify this implementation.
 
 > **Summary (not part of the contract).** Splits indexing into a fast native commit followed by background semantic catch-up on SQLite's DELETE journal mode.
-> - Native edits finish immediately while semantic catch-up runs in the background on the checkout worker.
-> - Section 2's fallback was replaced by the two addenda below, which serve clearly labelled older semantic data for unchanged files during catch-up.
+> - Native results are committed without waiting for semantic catch-up, which runs later on the checkout worker.
+> - Section 2's fallback was replaced by the [older-basis addendum](#addendum--approved-older-basis-projection-2026-11-03): during catch-up, unchanged files that don't depend on a change show older semantic data, labelled and never called fresh.
 > The rules below win.
 
 ## 1. What publishes first

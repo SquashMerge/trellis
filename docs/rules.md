@@ -4,10 +4,10 @@
 > [`docs/amendments/`](amendments/README.md), linked from the rule it changes (#1388).
 > Amendments made before #1388 stay where they are.
 
-> **Summary (not part of the contract).** Complete contract for `.trellis/rules.toml` architecture rules, reference resolution, and check, explain, and diff outputs. For everyday rule authoring and CLI commands, see [Architecture rules guide](rules-guide.md).
-> - Rules are read-only in the CLI and MCP and evaluate live config against one pinned code snapshot.
-> - Unverified files and unknown references are surfaced openly instead of guessed.
-> - Later amendments changed parts of this page; each rule links to its amendment.
+> **Summary (not part of the contract).** Contract for `.trellis/rules.toml` architecture rules and the check, explain and diff outputs. To write rules, see [Architecture rules guide](rules-guide.md).
+> - Checks compare the live rules file with one pinned code snapshot. The CLI and MCP never edit rules.
+> - Production deviations without a reviewed exception fail `trellis rules check`. Test-only ones and `unknown` don't, but `unknown` proves nothing.
+> - Later amendments apply; they are linked at the rule or written into the page.
 > The rules below win.
 
 **Contents**

@@ -5,9 +5,9 @@
 **Status:** prospective, review-complete contract for ratification. It is not a deployed API, storage schema, or production-ID migration. **Proposed amendment:** [Decision 0003](decisions/0003-per-document-occurrence-ids.md) makes occurrence identity per document version and extraction context (`occ:v2`, the only occurrence form) and moves the "never crosses revisions" guarantee onto revision-scoped semantic validity.
 
 > **Summary (not part of the contract).** Core contract for Trellis's static code facts, symbol identities, semantic imports, freshness, and call-graph answers.
-> - Every answer describes one frozen source snapshot and never claims runtime reachability or a complete call graph.
-> - Invalid semantic artifacts fail as a whole rather than leaking partial unverified data.
-> - Later amendments changed parts of this page; each rule links to its amendment.
+> - Answers are pinned to one snapshot; older evidence shown while imports catch up is labelled, never fresh. No call graph claims runtime completeness.
+> - A malformed producer artifact is rejected whole. Valid but incomplete evidence is published with gaps stated.
+> - Later amendments apply; they are linked at the rule or written into the page.
 > The rules below win.
 
 **Contents**

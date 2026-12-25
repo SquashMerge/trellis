@@ -1,9 +1,9 @@
 # Viewer shell
 
 > **Summary (not part of the contract).** How Trellis's browser viewer lays out Diagrams and Files, selects checkouts, pins revisions, and recovers from stalls.
-> - Switching tabs or checkouts never starts indexing or reads live disk files.
-> - Every view stays pinned to one index generation and revision, and clears stale state when that pin changes.
-> - Tabs appear only when a checkout has data for them; Explorer heat defaults to production code.
+> - Switching sections or selecting a checkout never starts indexing. Source comes from the index; Git status and the Diagrams file explorer are live.
+> - Indexed views stay pinned to one index generation and revision, and clear when that pin changes.
+> - Classes appears only when supported production code exists; heat defaults to production code.
 > The rules below win.
 
 **Contents**

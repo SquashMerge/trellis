@@ -2,9 +2,9 @@
 
 **Prospective docs-only checks, not an executable decoder/corpus.** [Contract](contract-v1.md#publication-time-rejoin-of-captured-scip-evidence-11a) and [decision](decisions/0002-publication-rejoin.md) control these examples. Raw producer capture is separate from an independently measured native anchor and language-specific semantic proof. These exact digest rows were calculated independently with SHA-256 of the shown #22 one-line UTF-8 canonical bytes and checked against `tools/semantic-contract/json.mjs::canonicalBytes`; the binary examples were decoded with the local pinned `scip = 0.10.0` Rust crate, `protobuf = 3`.
 
-> **Summary (not part of the contract).** Exact hand-checked SCIP bytes, hashes, and rejoin outcomes for verifying semantic import and unchanged-file reuse against [contract-v1.md](contract-v1.md).
-> - Implementations must verify manifests and encodings first and reject unknown fields or bad ranges as a whole.
-> - Never infer calls, references, or type links from raw SCIP flags without independent native measurements.
+> **Summary (not part of the contract).** Exact example bytes, hashes and expected outcomes for semantic import and unchanged-file reuse under [contract-v1.md](contract-v1.md).
+> - A malformed artifact, unknown field or bad encoding rejects the whole producer artifact.
+> - Raw SCIP flags alone never prove a call, reference or type link; each needs a measured native anchor and its own semantic proof.
 > The rules below win.
 
 **Contents**

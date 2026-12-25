@@ -5,10 +5,10 @@
 **Status: the local daemon, queue, reconciliation, watcher and read-only MCP tools are implemented.** This #23 topology remains the behavior contract, as amended by [Decision 0008](semantic-evidence/decisions/0008-daemon-sole-writer.md) and [Decision 0009](semantic-evidence/decisions/0009-checkout-worker.md). The owner accepted the direction on 2026-09-23. [#22](semantic-evidence/contract-v1.md) owns semantic identity and evidence meaning; [#24](https://github.com/SquashMerge/trellis/issues/24) owns MCP wire form. These are behavior requirements, not prescribed SQL schemas or internal tuning values. The error names below describe refusal outcomes, not a separate error API.
 
 > **Summary (not part of the contract).** How Trellis runs locally: storage layout, write ownership, and threat model. For everyday use, see [Daemon operations](daemon-operations.md).
-> - One per-user daemon does all writing; CLI and agent sessions only read or send requests.
-> - Indexes and caches are disposable and rebuilt; the request queue survives rebuilds.
-> - Same-user programs aren't attackers; repository content and callers are untrusted.
-> - Later amendments changed parts of this page; each rule links to its amendment.
+> - Only the per-user daemon writes indexes and the request queue.
+> - Indexes are disposable, never migrated. The request queue survives rebuilds, but not deletion of an obsolete index.
+> - [Threat model](#t00--threat-model): same-user programs aren't attackers; repository content and callers are untrusted.
+> - Later amendments apply; they are linked at the rule or written into the page.
 > The rules below win.
 
 **Contents**

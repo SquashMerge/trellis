@@ -14,10 +14,10 @@
   - validated-head admission for other readers, including public `source_at`. W5 has the narrow selected raw-source exception in §3. *(Amended 2026-10-23, #261: selected-document read attestation is removed; readers trust the published index and schedule a re-index on corruption.)*
 - **Compatibility:** none needed (pre-release).
 
-> **Summary (not part of the contract).** Assigns one event-driven worker thread to each active checkout instead of polling timers.
-> - Only a checkout's worker may reconcile, watch, publish, or retire that checkout.
-> - Section 7's no-queue MCP limit was replaced by per-connection queueing in [amendment #1599](../../amendments/mcp-readonly-pilot-contract/1599-queue-concurrent-calls.md).
-> - Later amendments changed parts of this page; each rule links to its amendment.
+> **Summary (not part of the contract).** Gives each active checkout one worker thread, woken by events, with a periodic inventory as a backstop.
+> - Only that worker claims requests, reconciles, publishes and retires the checkout. Senders record their work first, then wake it.
+> - Section 7's no-queue MCP limit was replaced by a per-connection queue; [amendment #1704](../../amendments/0009-checkout-worker/1704-expand-call-queue.md) has the current limits.
+> - Later amendments apply; they are linked at the rule or written into the page.
 > The rules below win.
 
 **Contents**

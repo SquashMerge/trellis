@@ -5,9 +5,9 @@
 - **Compatibility:** none needed (pre-release). Recreate the disposable derived index; do not migrate it.
 
 > **Summary (not part of the contract).** Tags every indexed declaration as either `test` or `production` during extraction so queries do not guess from file paths.
-> - Production code ranks before tests in symbol search, and outgoing hints hide test targets for production callers.
+> - In Rust, `#[cfg(test)]`, `#[test]` and test paths mark test code; a feature gate such as `test-support` stays production. Other languages rely mainly on test paths.
 > - Changing role rules requires bumping the native extractor version and rebuilding indexes.
-> - Later amendments changed parts of this page; each rule links to its amendment.
+> - Later amendments apply; they are linked at the rule or written into the page.
 > The rules below win.
 
 ## Decision

@@ -8,7 +8,7 @@
 > **Summary (not part of the contract).** How Trellis decodes SCIP artifacts and reuses verified semantic facts for unchanged files after new edits.
 > - Unknown SCIP fields are rejected, and reused facts must still prove their target exists in the new snapshot.
 > - Rejoining inside the native write transaction was replaced by background catch-up in [the #620 addendum](#amendment-native-n-semantic-s-and-labelled-older-basis-620).
-> - Later amendments changed parts of this page; each rule links to its amendment.
+> - Later amendments apply; they are linked at the rule or written into the page.
 > The rules below win.
 
 **Contents**

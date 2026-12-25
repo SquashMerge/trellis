@@ -5,9 +5,9 @@
 > [Java and Python support and boundaries](java-python-support.md). Historical first-pass limits below remain dated.
 
 > **Summary (not part of the contract).** Contract for the daemon's HTTP API, bearer-token auth, `trellis api` bridge, status output, and indexing limits. For everyday use, see [Daemon operations](daemon-operations.md).
-> - HTTP routes stay on loopback, require a bearer token, and serve one pinned snapshot.
-> - Earlier spike steps and limits are partly replaced by [Local topology](local-topology.md).
-> - Later amendments changed parts of this page; each rule links to its amendment.
+> - The server binds only to loopback, and every `/api` route needs the bearer token. Don't expose it through a tunnel or proxy.
+> - [Local topology](local-topology.md) governs storage and write ownership.
+> - Later amendments apply; they are linked at the rule or written into the page.
 > The rules below win.
 
 **Contents**

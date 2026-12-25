@@ -7,9 +7,9 @@
 *Amended by [#1599](amendments/mcp-readonly-pilot-contract/1599-queue-concurrent-calls.md): The deadline and capacity wording below is superseded for admitted calls.*
 
 > **Summary (not part of the contract).** Wire contract for `trellis mcp`, the read-only server connecting agents to the daemon. For everyday use, see [MCP tools](mcp-tools.md).
-> - Answers read cached snapshots, never live source files, and never modify the checkout.
-> - The original tool catalog is partly replaced by the Explore surface in [the Explore-first design](design/1744-explore-first-surface.md).
-> - Later amendments changed parts of this page; each rule links to its amendment.
+> - Code evidence comes from the cached snapshot; only the rules file is read live. No tool modifies the checkout.
+> - Trellis 0.3 serves three tools, listed in [MCP tools](mcp-tools.md). The catalog below predates the [Explore-first design](design/1744-explore-first-surface.md).
+> - Later amendments apply; they are linked at the rule or written into the page.
 > The rules below win.
 
 **Contents**

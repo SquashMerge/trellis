@@ -4,7 +4,7 @@
 
 > **Summary (not part of the contract).** Keeps existing indexes and queues usable when the Trellis binary is rebuilt instead of wiping them.
 > - The original "always re-measure everything on binary change" rule was partly replaced by the extractor-hash amendment below.
-> - If an extractor change alters output without bumping its producer version, publication fails instead of corrupting the index.
+> - A change that alters extracted facts must bump the native producer version; otherwise publication fails instead of mixing old and new facts.
 > The rules below win.
 
 `native_producers.executable_hash` is the immutable **generation-origin** descriptor, not a gate against an ordinary executable rebuild. A new executable hash keeps the generation, old pins and `requests.db`. It requires FULL fresh capture, measurement, extraction and validation. New revisions retain their own executable Present SHA and an additive per-revision binding over canonical persisted selector observations, executing producer identity and revision-header hashes. Selected new-pin reads recompute the binding and refuse missing or mismatched fields. Existing validated pins remain readable under their original T00 trust-as-written publication boundary.

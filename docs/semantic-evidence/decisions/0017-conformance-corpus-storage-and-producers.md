@@ -6,7 +6,7 @@
 > **Summary (not part of the contract).** Sets how Trellis pins semantic producers, records per-target versions in the hardware profile, and checks conformance corpora.
 > - Producer binaries stay outside Git; upgrades require updating the hardware profile and re-qualifying each target.
 > - Python now uses Pyrefly instead of `scip-python`, and `rust-analyzer` follows `rust-toolchain.toml`.
-> - Later amendments changed parts of this page; each rule links to its amendment.
+> - Later amendments apply; they are linked at the rule or written into the page.
 > The rules below win.
 
 **Contents**

@@ -1,9 +1,9 @@
 # Files section
 
 > **Summary (not part of the contract).** How the browser's Files section lists indexed files, shows symbol outlines, searches references, and views live Git diffs.
-> - Files shares the viewer's pinned snapshot and cached source; it never reads live disk files or starts indexing.
+> - The file tree, outline and source come from the viewer's pinned snapshot, never live files. Browsing them never starts indexing.
 > - Reference results are syntax-only name scans, not compiler-resolved links.
-> - The Working tree diff shows uncommitted Git changes and never replaces the indexed navigation snapshot.
+> - The Working tree diff is the exception: it reads live Git changes and never replaces the indexed source.
 > The rules below win.
 
 **Contents**

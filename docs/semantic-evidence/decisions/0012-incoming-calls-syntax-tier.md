@@ -5,8 +5,9 @@
 - **Compatibility:** none needed for disposable derived indexes. Change the native producer version and rebuild the index; do not migrate it.
 
 > **Summary (not part of the contract).** Adds syntax-level name matching for incoming calls within one snapshot, language, and source set.
-> - Name matching never proves a real call target or that no other callers exist.
-> - Callers proven bound elsewhere are hidden by default; later amendments changed parts of this page and link from each rule.
+> - A name match never proves the call's target, and an empty list never proves there are no callers.
+> - Callers whose binding points to another declaration are left out by default and counted.
+> - Later amendments apply; they are linked at the rule or written into the page.
 > The rules below win.
 
 ## Decision

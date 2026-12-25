@@ -5,7 +5,7 @@
 - **Compatibility: none.** Pre-release, the owner requires no backward compatibility. There is **one** occurrence identity, `occ:v2`. The revision-bound `occ:v1` derivation is withdrawn everywhere. This supersedes Decision 0002's clause keeping legacy #26 `formatVersion:1` example bytes immutable, as far as those bytes carry occurrence IDs: the frozen normalized `formatVersion:1` fixture records and the #57 v1 vector rows are regenerated under `occ:v2`.
 
 > **Summary (not part of the contract).** Switches occurrence IDs from per-revision to per-document so unchanged files do not need rewriting on every edit.
-> - Extractors must measure each file from its own bytes and declared context only, and bump their version on any format change.
+> - Extractors must measure each file from its own bytes and declared context only. Any change that can alter a measured fact needs a new native producer version.
 > - Matching occurrence IDs across revisions never prove semantic facts are still valid.
 > The rules below win.
 
