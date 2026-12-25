@@ -920,4 +920,4 @@ const LIMITATIONS: [&str; 4] = [
 
 /// The first limitation of a diff across two worktrees (#1459), in place of the one-checkout
 /// rules file's.
-const ACROSS_WORKTREES: &str = "Each worktree's revision is evaluated under that worktree's own .trellis/rules.toml, read once: a rules edit between them is part of the difference.";
+const ACROSS_WORKTREES: &str = "Each worktree's revision is evaluated under that worktree's own .trellis/rules.toml, read once: a rules edit between them is part of the difference. A [[rules]] instance is compared by where its declaration is written (file, kind, name and what is around it), so unchanged can mean another declaration at the same place.";

@@ -8,19 +8,36 @@
 
 - Two worktrees (#1459) have no SID in common, because each has its own source set. Between
   them, a declaration-rule instance is identified by its rule, its source `{language,path}` and
-  its declaration's *place*: the kind, name and signature of the declaration and of each
-  declaration around it, and for a Rust `impl` block also its text before the body. Layout and
-  comments in that text don't count. The position among equal declarations isn't part of it.
+  its declaration's *place*: the kind and name of the declaration and of each declaration
+  around it. Some have more in their place:
+  - a Java method or constructor: its parameter types as written, its number of type
+    parameters and whether it is variadic;
+  - a Rust `impl` block: its text before the body, without layout, comments and trailing
+    commas;
+  - a TypeScript function, method or constructor: whether its text ends with `}`, as one with
+    a body does. This tells an implementation from its overload signatures.
+
+  Nothing else is part of a place: not the position, attributes, decorators, modifiers or
+  return type, nor, outside Java, the parameters. A TypeScript namespace counts by the last
+  part of its name.
 - Two declarations pair when each is the only one at its place in its file, counting every
-  declaration, with or without an instance. The declarations around them must be the only ones
-  at theirs too, except `impl` blocks: blocks with the same header are one place.
-- Where a side has several at one place, two pair only when their source text is the same too,
-  in the order they are written. Otherwise a standing deviation is reported as `new` and
-  `fixed`.
-- Two cases aren't told apart: a declaration that was replaced by another one at the same
-  place, and which of several with the same text deviates.
+  declaration that the index records, with or without an instance. The declarations around them
+  must be the only ones at theirs too, except `impl` blocks: blocks with the same header are
+  one place.
+- Otherwise, two at one place pair only when their own source text is the same byte for byte,
+  in the order they are written. Rust attributes and Python decorators aren't in that text. So
+  an edited declaration that shares its place, such as a `#[cfg]` variant or a Python
+  property's setter, has its standing deviation reported as `new` and `fixed`.
+- A renamed declaration, or one whose place changed in another way, is another declaration.
+- Some aren't told apart, so a new deviation can be reported as `unchanged` when another one at
+  the same place is gone: a declaration that was replaced by another at its place, declarations
+  at one place whose texts were exchanged, such as two `#[cfg]` variants, and which of several
+  with the same text deviates. One more deviation at a place is always `new` or `unconfirmed`.
 - Every declaration has a place, also one without a lookup key, such as an `impl` block or a
   function in a closure.
 - A change's `sid` is the later side's when that side has an instance of the same rule for the
-  declaration, and the base's otherwise. The arrays keep #1373's order, with this `sid` as its last part.
+  declaration, and the base's otherwise. The arrays keep #1373's order, with this `sid` as its
+  last part.
+- The first `limitations` entry of the answer also says how a declaration-rule instance is
+  compared, and that `unchanged` can mean another declaration at the same place.
 - Between two revisions of one checkout, the identity stays the declaration's SID.

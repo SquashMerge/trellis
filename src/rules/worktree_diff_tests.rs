@@ -426,3 +426,57 @@ fn a_reformatted_impl_header_is_the_same() {
     let answer = across_at("src/lib.rs", &base, &head);
     assert_eq!(answer["counts"], counts(1, 1, 0), "{answer}");
 }
+
+/// What the amendment (#1908) says isn't told apart, and what one edit does.
+#[test]
+fn what_a_place_leaves_out_is_not_told_apart() {
+    // Two variants that exchanged their bodies: each text is still there.
+    let variants = |unix: &str, windows: &str| {
+        format!("#[cfg(unix)]\nfn run() {{ {unix} }}\n#[cfg(windows)]\nfn run() {{ {windows} }}\n")
+    };
+    let base = variants("bad1()", "");
+    let answer = across_at("src/lib.rs", &base, &variants("", "bad1()"));
+    assert_eq!(answer["counts"], counts(0, 0, 1), "{answer}");
+    // One more deviation is always new, and an edited variant is another one.
+    let answer = across_at("src/lib.rs", &base, &variants("bad1()", "bad1()"));
+    assert_eq!(answer["counts"], counts(1, 0, 1), "{answer}");
+    let answer = across_at("src/lib.rs", &base, &variants("let _x = 1; bad1()", ""));
+    assert_eq!(answer["counts"], counts(1, 1, 0), "{answer}");
+
+    // Outside Java, parameters are no part of a place.
+    let base = "fn run(_a: u8) { bad1() }\n";
+    let head = "fn run(_a: &str, _b: u8) -> u8 { bad1(); 1 }\n";
+    let answer = across_at("src/lib.rs", base, head);
+    assert_eq!(answer["counts"], counts(0, 0, 1), "{answer}");
+    let answer = across(
+        "function run() { bad1(); }\n",
+        "function run(a: string) { bad1(); }\n",
+    );
+    assert_eq!(answer["counts"], counts(0, 0, 1), "{answer}");
+}
+
+/// An edited TypeScript implementation is told from its overload signatures.
+#[test]
+fn overload_signatures_are_not_at_the_implementations_place() {
+    let function = |signature: &str, body: &str| {
+        format!(
+            "function run(a: string){signature}\nfunction run(a: number){signature}\nfunction run(a: unknown) {{ {body} }}\n"
+        )
+    };
+    let method = |signature: &str, body: &str| {
+        format!(
+            "class A {{\n run(a: string){signature}\n run(a: number){signature}\n run(a: unknown) {{ {body} }}\n}}\n"
+        )
+    };
+    for text in [&function as &dyn Fn(&str, &str) -> String, &method] {
+        let base = text(": void;", "bad1();");
+        let answer = across(&base, &text(": void;", "const added = 1; bad1();"));
+        assert_eq!(answer["counts"], counts(0, 0, 1), "{answer}");
+        // One that ends as a body does counts as one more at the place, which hides nothing.
+        let base = text(": { a: 1 }", "bad1();");
+        let answer = across(&base, &text(": { a: 1 }", "const added = 1; bad1();"));
+        assert_eq!(answer["counts"], counts(1, 1, 0), "{answer}");
+        let answer = across(&base, &base);
+        assert_eq!(answer["counts"], counts(0, 0, 1), "{answer}");
+    }
+}

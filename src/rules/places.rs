@@ -16,8 +16,9 @@ use std::{
 /// file's language and path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Place {
-    /// The kind, name and signature of the declaration and of each one around it, and the
-    /// header of each `impl` block among them. A position is no part of it.
+    /// The kind and name of the declaration and of each one around it, with what else tells
+    /// some of them apart: a Java method's signature, a Rust `impl` block's header, and
+    /// whether a TypeScript function ends as one with a body does. A position is no part of it.
     pub(super) place: String,
     /// Whether it is the only declaration at `place`, and each one around it is at its own.
     pub(super) alone: bool,
@@ -82,11 +83,17 @@ pub(super) fn places(
             .map(|(last, rest)| path(rest, last));
         let around = around.and_then(|path| at.get(&path)).cloned();
         let header = (d.kind == "implementation").then(|| text(d).map(impl_header));
+        // An overload's signature that ends in a type's brace only counts as one more at the
+        // implementation's place.
+        let body = (d.document.language == "typescript"
+            && matches!(d.kind.as_str(), "function" | "method" | "constructor"))
+        .then(|| text(d).is_some_and(|text| text.ends_with('}')));
         let place = digest(&(
             (&d.document.language, &d.document.path),
             &around,
             (&d.key.kind, &d.key.name, &d.key.signature),
             header,
+            body,
         ));
         at.insert(path(&d.ancestors, &d.key), place.clone());
         members.entry(place.clone()).or_default().push(d);

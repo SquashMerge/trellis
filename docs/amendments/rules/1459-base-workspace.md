@@ -70,3 +70,4 @@ The answer is #1373's, with these differences when the base is another worktree:
   hint explains the row in the index it came from.
 - The first `limitations` entry says that each worktree's revision is evaluated under its own
   rules file.
+  *Amended by [#1908: a declaration rule's instances pair across worktrees](1908-declarations-across-worktrees.md): it also says how a declaration-rule instance is compared. (Proposed.)*
