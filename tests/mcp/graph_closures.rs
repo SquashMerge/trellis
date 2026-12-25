@@ -1400,31 +1400,22 @@ async fn the_callers_list_keeps_the_key_of_the_function_around_an_unnamed_one() 
     spec.languages = vec![s::Language::Javascript];
     spec.bindings = vec![bind("anonymous#0", 0, "target")];
     let checkout = checkout(&spec).await;
-    let mut session = checkout.session(ToolSet::Classic);
-    // Explore's `callers` has the same compact row. No producer row has a caller here: only
-    // rust-analyzer's calls in macros have one.
-    let mut explore = checkout.session(ToolSet::Default);
-    let explored = explore.explore(json!({"schemaVersion":1,"kind":"symbol",
-        "target":"a.js::target","aspects":["callers"]}));
-    let section = crate::explore_catalog::section(&explored, "callers");
-    let [row] = &crate::explore_catalog::rows(section, "incoming_call")[..] else {
-        panic!("one caller: {explored}");
+    let mut session = checkout.session(ToolSet::Default);
+    let mut callers = |detail: &str| {
+        let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol",
+            "target":"a.js::target","aspects":["callers"],"detail":detail}));
+        let section = crate::explore_catalog::section(&answer, "callers");
+        let [row] = &crate::explore_catalog::rows(section, "incoming_call")[..] else {
+            panic!("one caller: {answer}");
+        };
+        row.clone()
     };
-    assert_eq!(row["callerLookupKey"], "a.js::boot", "{explored}");
-    assert_eq!(row["inClosure"], true, "{explored}");
-    let mut callers = |compact: bool| {
-        let arguments = json!({"schemaVersion":1,"lookupKey":"a.js::target","compact":compact});
-        let answer = ask(&mut session, "trellis_incoming_calls", arguments);
-        let rows = answer["data"]["callers"].as_array().unwrap().clone();
-        assert_eq!(rows.len(), 1, "{answer}");
-        rows[0].clone()
-    };
-    let compact = callers(true);
+    let compact = callers("compact");
     assert_eq!(compact["callerLookupKey"], "a.js::boot", "{compact}");
     assert_eq!(compact["inClosure"], true, "{compact}");
     let start = text.find("function () {").unwrap();
     assert_eq!(
-        callers(false)["callerDisplayKey"],
+        callers("full")["callerDisplayKey"],
         format!("a.js#boot.anonymousFunction@{start}")
     );
 }
