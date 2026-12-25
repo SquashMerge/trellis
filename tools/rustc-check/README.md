@@ -8,15 +8,14 @@ changed; it is not the gate for settling macro gaps (see [the last section](#bef
 ```
 rustup component add --toolchain "$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')" \
   rustc-dev llvm-tools rust-analyzer
-cargo build --features test-support --bin trellis
+cargo build --bin trellis
 python3 -I tools/rustc-check/check.py --trellis target/debug/trellis \
   --driver <the pinned trellis-rust-analyzer-driver>
 ```
 
 `python3 tools/resident-ra/build.py pinned --target <triple>` names the pinned driver's release.
-The check needs a `trellis` built with `--features test-support`: only that build still answers
-`trellis_incoming_calls` (#1903). It also takes a driver the pin doesn't name.
-The run prints the SHA-256 of both binaries, and whether the driver is the pinned one.
+A `trellis` built with `--features test-support` also takes a driver the pin doesn't name. The run
+prints the SHA-256 of both binaries, and whether the driver is the pinned one.
 `--fixture` checks one fixture, `--probe-target DIR` keeps the probe's build, and `--keep` keeps the
 work directory. It exits 0 when the findings are exactly the known ones, 1 when they
 differ, and 2 when the run proves nothing.
@@ -34,7 +33,7 @@ For each workspace in `fixtures/`:
    sources. The two must agree exactly, so an error in either one shows.
 4. It indexes the checkout under a home of its own and runs the producer by hand, which Trellis follows
    with one run of the resident driver on the same sources (#1834). Then it reads each case's
-   answer from `trellis_incoming_calls` and from Explore, every page at one pin and with the evidence of that
+   answer from Explore, every page at one pin and with the evidence of that
    run. The run by hand has the same producer and revision, so the evidence must be of one artifact that the
    run by hand didn't import. When no run follows, the check stops and says what `producer status` gives as the
    reason: after 90 seconds in a state that starts no run, and after 10 minutes in any other.
@@ -88,9 +87,7 @@ makes up for one.
 | `uncheckable` | a proven row is in code that no build compiled, so nothing supports the proof; `uncheckable hint` for an unproven one |
 | `false complete`, `false textual` | the status rules out something that is there |
 | `complete but for <limit>` | the same, excused by a limit the answer states; it is listed so that a promoted answer shows |
-| `textual but for callers left out` | the call isn't listed, and the answer says it leaves out unproven callers that point elsewhere. It gives a number and no place |
 | `textual, where it was complete` | an answer that was right and `complete` lost it |
-| `Explore differs` | the two forms of the answer disagree. Explore must also list the unproven callers that point elsewhere, which `trellis_incoming_calls` counts and leaves out (#1783): exactly as many, each unproven by its own binding. Nothing else may differ |
 
 A finding names its line, and its column when the line spells the same text twice.
 A finding doesn't depend on the answer's status: a lost call is a finding even when the answer
@@ -157,15 +154,15 @@ the result look right. Each row is a list of controls in `FOLDS`, in the same tw
 | **bases of one page** | a checked and an older one, two with one number, a row with its evidence and one without (stops) |
 
 
-Paths are folded to the fixture's own names, the two forms of an answer to one but for the callers that only Explore lists, and the findings to `known.txt`:
-two files with one name stop the run, two forms that differ are a finding, and findings are compared with
+Paths are folded to the fixture's own names, and the findings to `known.txt`:
+two files with one name stop the run, and findings are compared with
 their multiplicity. Those have tests of their own. Two folds are deliberate: the number of references at a place is
 not compared, and `implicit` doesn't say whether an operator runs the function or only could.
 
 ## Every field of a caller row
 
 A row's tag is one word for the whole of its binding, so each field that could deny the tag is held to the rest.
-A row that disagrees with itself or with its page's evidence stops the run, in both forms of an answer, and so does
+A row that disagrees with itself or with its page's evidence stops the run, and so does
 a field that isn't here. `FIELDS` in `test_check.py` has a control for each one, by the same name.
 
 | Field | What it must be in a `boundHere` row |
@@ -277,8 +274,6 @@ Two cases guard rules that #1789's design sets for counting a place as settled. 
   function and evidence, and not that its place is a use of the function.
 - A build's `cfg`s must be the ones the compiler prints, its own (`test`, `proc_macro`, features), and any that
   the compiler prints only when unstable features are allowed. Which of those last ones a build has isn't checked.
-- `unprovenSites` also counts unproven callers that are left out as pointing elsewhere. The answer doesn't list them, so
-  the number is only held between the least and the most it can be.
 - The probe uses the compiler's unstable interface, so a toolchain bump can need a change to it.
 
 ## Before settlement can switch on
