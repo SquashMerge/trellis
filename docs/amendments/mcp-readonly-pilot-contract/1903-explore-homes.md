@@ -23,7 +23,9 @@ takes none. The advertised schema is unchanged.
 - **Which instance.** `groupBy` sums the references of the instance that `target` and
   `destination` name, exactly as without `groupBy`: production and test references in their own
   rows. Without a `destination` it names an instance that has none. When there is no such
-  instance, the call fails `not_found`.
+  instance, the call fails `not_found`. The [ruling](https://github.com/SquashMerge/trellis/issues/1744#issuecomment-8052728976)
+  says `invalid_request` for a missing `destination`, but the server can't tell a forgotten one
+  from an instance that has none, so the `not_found` message names `destination` instead.
 - **Groups.** The section's `rule_instance` and `rule_test_only` rows gain `declarationGroups`,
   with #990's ownership, counts, order, page limit of 20 groups and failures.
 - **Paging.** The section's `offset`, `nextOffset` and `total` count groups, as #990's do, and

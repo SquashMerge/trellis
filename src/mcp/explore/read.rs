@@ -517,7 +517,7 @@ fn unsearched(
     sources: &BTreeSet<DocumentKey>,
     members: &BTreeSet<DocumentKey>,
 ) -> Vec<project::NoFile> {
-    use crate::references::completeness::{no_file, no_relation_file};
+    use crate::references::completeness::{NO_FILES, no_relation_file};
     let relations = [
         (
             "out",
@@ -545,7 +545,7 @@ fn unsearched(
             .map(|(_, _, pointer, _)| project::NoFile {
                 pointer: Some(pointer),
                 code: "indexEmpty",
-                message: no_file(&json!({})),
+                message: NO_FILES.into(),
             })
             .collect();
     }

@@ -128,15 +128,6 @@ pub fn envelope_with(id: &Value, payload: Value, semantic: bool) -> Value {
     if let Some(warning) = completeness.and_then(reference_gap_warning) {
         warnings.push(warning);
     }
-    // #1856: with nothing unproven and no gap, an answer is partial only because it searched no
-    // document.
-    if let Some(completeness) = completeness.filter(|completeness| {
-        completeness["status"] == "partial"
-            && completeness["unprovenSites"] == 0
-            && completeness["gapDocuments"] == 0
-    }) {
-        warnings.push(no_file_warning(&completeness["note"]));
-    }
     if !semantic {
         warnings.push(json!({"code":"syntaxOnly","message":"Structural syntax evidence is not semantic dependency resolution","provenanceId":null}));
     }

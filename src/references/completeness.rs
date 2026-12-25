@@ -128,33 +128,8 @@ pub(crate) struct Scope {
     pub limits: Vec<&'static str>,
 }
 
-/// #1856: the note and warning of a references answer that searched no file, naming
-/// the filters its `arguments` gave.
-pub(crate) fn no_file(arguments: &Value) -> String {
-    let given: Vec<_> = ["paths", "prefix", "app"]
-        .into_iter()
-        .filter(|name| match &arguments[*name] {
-            Value::Array(globs) => !globs.is_empty(),
-            Value::String(text) => !text.is_empty(),
-            _ => false,
-        })
-        .map(|name| format!("`{name}`"))
-        .collect();
-    let mut note = match given.as_slice() {
-        [] => return "The index has no files.".into(),
-        [only] => format!("No indexed file matches {only}"),
-        [most @ .., last] => format!(
-            "No indexed file matches {} and {last} together",
-            most.join(", ")
-        ),
-    };
-    note.push_str(if given.iter().any(|name| name == "`prefix`") {
-        "; `prefix` is a directory of source files."
-    } else {
-        "."
-    });
-    note
-}
+/// #1856: the note and warning of a relation in an index without files.
+pub(crate) const NO_FILES: &str = "The index has no files.";
 
 /// #1856: the same, for the `relation` of an Explore section whose `paths` leave it no file.
 pub(crate) fn no_relation_file(relation: &str) -> String {
