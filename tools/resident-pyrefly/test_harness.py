@@ -4,11 +4,14 @@ presentation-only change is recorded, the batch row's module roots and names are
 generator gives valid, seeded steps. Run with
 `python3 -m unittest discover -s tools/resident-pyrefly -p 'test_*.py'`."""
 import ast
+import contextlib
+import io
 import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness  # noqa: E402
@@ -319,6 +322,24 @@ class EditTests(unittest.TestCase):
         self.assertFalse(harness.expected_mode(step, "reload", "everything affected"))
         self.assertFalse(harness.expected_mode({"expect": "delta"}, "full", "everything affected"))
         self.assertFalse(harness.expected_mode({"expect": "delta"}, "full", None))
+
+
+class DriverLogTests(unittest.TestCase):
+    def test_a_failed_corpus_prints_the_end_of_the_driver_log(self):
+        with tempfile.TemporaryDirectory() as temp:
+            corpus = harness.Corpus.__new__(harness.Corpus)
+            corpus.name, corpus.dir, corpus.starts, corpus.driver = "probe", Path(temp), 2, None
+            corpus.record = {"failures": []}
+            (Path(temp) / "driver-1.stderr").write_text("an earlier driver\n")
+            (Path(temp) / "driver-2.stderr").write_text("".join(f"line {i}\n" for i in range(500)))
+            corpus.run_checks = mock.Mock(side_effect=harness.HarnessError("driver ended"))
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                corpus.run()
+            self.assertEqual(printed.getvalue().splitlines(), [
+                "== probe", "FAIL probe: error: driver ended", "--- the end of driver-2.stderr:",
+                *[f"line {i}" for i in range(440, 500)]])
+            self.assertEqual(corpus.record["failures"], ["error: driver ended"])
 
 
 if __name__ == "__main__":
