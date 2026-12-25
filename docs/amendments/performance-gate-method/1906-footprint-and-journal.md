@@ -1,9 +1,9 @@
 # Amendment (#1906): peak footprint for memory, and the rollback journal in the publication peak
 
 - **Issue:** [#1906](https://github.com/SquashMerge/trellis/issues/1906)
-- **Owner ruling:** on the macOS reference host the worker-memory criterion is the daemon's lifetime peak physical footprint, and `ru_maxrss` stays recorded as information ([2026-10-31](https://github.com/SquashMerge/trellis/issues/61#issuecomment-6543241975)). The journal is not in that ruling; it comes from the scope of [#1551](https://github.com/SquashMerge/trellis/issues/1551), which measures the publication peak as "database plus journal and staged files".
+- **Owner ruling:** on the macOS reference host the worker-memory criterion is the daemon's lifetime peak physical footprint, and `ru_maxrss` stays recorded as information ([2026-10-31](https://github.com/SquashMerge/trellis/issues/61#issuecomment-6543241975)). The publication peak also counts SQLite's rollback journal; its limit stays at 2× steady, and `sqlitePeakMethodReviewed` covers the method with the journal ([2026-12-24](https://github.com/SquashMerge/trellis/issues/1906#issuecomment-8053821479)).
 - **Date:** 2026-10-31
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the owner on 2026-12-24.
 - **Amends:** [Resources](../../semantic-evidence/performance-gate-method.md#resources), [Qualification](../../semantic-evidence/performance-gate-method.md#qualification), [Report schema](../../semantic-evidence/performance-gate-method.md#report-schema)
 
 **Worker memory.** The `rss` criterion reads `rss.workerPeakFootprintBytes`: the daemon's
