@@ -104,7 +104,7 @@ npm ci --prefix tests/mcp --ignore-scripts
 
 ## Stress lane
 
-`.github/workflows/stress.yml` runs the Rust tests under CPU load multiple times on `ubuntu-latest` and `macos-latest` to catch flaky tests (timing assumptions, missing settled waits, unbounded waits) before release PRs. It never gates a PR (no `pull_request` trigger; not a required check). It runs weekly (Sunday `06:23` UTC) and on manual dispatch (`timeout-minutes: 300`).
+`.github/workflows/stress.yml` runs the Rust tests under CPU load multiple times on `ubuntu-latest` and `macos-latest` to catch flaky tests (timing assumptions, missing settled waits, unbounded waits) before release PRs. It never gates a PR (no `pull_request` trigger; not a required check). It runs weekly (Sunday `06:23` UTC) and on manual dispatch (`timeout-minutes: 350`).
 
 ### Dispatch on GitHub Actions
 
@@ -116,7 +116,7 @@ Optional inputs (and defaults): `repeat` (`3`; `0` runs only the deep property p
 
 Each runner runs `cargo nextest run --profile stress --no-fail-fast` `repeat` times under `yes > /dev/null` load (Ubuntu restores `rust.yml`'s `tests` cache). After the repetitions, it runs the curated property tests ([tests/property-testing.md](../tests/property-testing.md)) once without load under the `deep` nextest profile (`PROPTEST_RNG_SEED` = run ID). The job summary lists each failed test and the repetitions it failed in. Failures upload `stress-<os>-attempt-<n>` and `proptest-deep-<os>-attempt-<n>` artifacts (14-day retention) with logs, JUnit XML, seeds, and regression files. Nothing files issues automatically; a human or supervisor triages failures as defects (see the concurrency rules in [CLAUDE.md](../CLAUDE.md)).
 
-A default run takes roughly 1–2 hours per runner plus the deep pass (~22 minutes on an 18-core M-series Mac at `1024` cases, ~40–60 minutes on a hosted runner).
+In December 2026, a default run took about 3½ to 5 hours per runner in most cases: 2¾ to 4 hours for the build and the repetitions, then about an hour for the deep pass. A macOS runner with 5 cores took 1½ hours. The time varies a lot between runs ([#1930](https://github.com/SquashMerge/trellis/issues/1930)). On an 18-core M-series Mac, the deep pass takes about 22 minutes at `1024` cases.
 
 ### Run locally
 
