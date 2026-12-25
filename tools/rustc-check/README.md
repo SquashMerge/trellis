@@ -187,6 +187,8 @@ a field that isn't here. `FIELDS` in `test_check.py` has a control for each one,
 | `calleeText` | the bytes there |
 | `range` | the whole call, as the source says: from the start of its receiver or path to the end of its argument list |
 | `lines` | the lines of `range` |
+| `inMacro` | `true` when the source has the call in a macro call's arguments, and not there otherwise |
+| `inClosure` | `true` when the caller is a closure, and not there otherwise |
 | `callerDisplayKey` | the innermost declaration around the call that can run code, of those that Trellis has in that file |
 | `ownerSyntaxId` | that declaration's ID |
 | `callerRole` | that declaration's role |

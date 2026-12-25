@@ -2067,6 +2067,7 @@ the counts of the sites it aggregates. Declaration instances have `referenceCoun
 - **R2, owner.** `owner` is null if and only if `ownerSyntaxId` is null. `owner.name` is null
   for an anonymous declaration or a module; `owner.stableLookupKey` is null when no key is
   recoverable, and always for a file module.
+  *Amended by [#1886: an unnamed function expression is an anonymous function](amendments/contract-v1/1886-unnamed-function-expressions.md#what-stays-as-it-was): `owner` skips a JavaScript or TypeScript `function` expression without a name.*
 - **R3, target.** `target` is non-null only for a semantic site whose binding resolves to an
   indexed declaration in this snapshot. `targetReason` is null if and only if `target` is
   non-null; otherwise it is the first of `structural_only` (the document has no selected

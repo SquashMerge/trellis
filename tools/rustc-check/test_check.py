@@ -54,10 +54,12 @@ REFERENCES = [{"document": KEY, "range": {"start": s, "end": s + 1}, "provenance
 
 
 # A call that only rust-analyzer found, inside a macro (#1690).
-MADE = {"document": KEY, "revisionId": "r", "range": {"start": 30, "end": 31}, "lines": {"start": 1, "end": 1}, "calleeText": "a", "use": "call",
+MADE = {"document": KEY, "revisionId": "r", "range": {"start": 30, "end": 31}, "lines": {"start": 1, "end": 1}, "calleeText": "a", "use": "call", "inMacro": True,
         "ownerSyntaxId": "s", "targetSyntaxId": "s", "targetDocument": KEY, "callerLookupKey": "a.rs::a", "callerRole": "production",
         "evidenceTier": "producer", "freshness": "fresh", "origin": "trellisRun", "projection": None, "provenanceId": "p",
         "expansion": {"origin": "source", "trigger": {"kind": "macroInvocation", "range": {"start": 27, "end": 32}}}}
+# One that the source doesn't write: it is in no macro call's arguments.
+GENERATED = {field: value for field, value in MADE.items() if field != "inMacro"}
 
 
 def expanded(text):
@@ -231,6 +233,8 @@ FIELDS = {
                     ("the next call's, with its extent", first(lambda r: r.update({k: NEXT[k] for k in ("calleeRange", "calleeText", "range")})), "doesn't agree"),
                     ("a shorter one", put("calleeRange", {"start": 9, "end": 12}), "doesn't agree")],
     "calleeText": [("another name", put("calleeText", "x::g"), "isn't at its range")],
+    "inMacro": [("a call outside any macro", put("inMacro", True), "doesn't agree"), ("not a mark", put("inMacro", False), "doesn't agree")],
+    "inClosure": [("a call of a named function", put("inClosure", True), "doesn't agree"), ("not a mark", put("inClosure", False), "doesn't agree")],
     "range": [("the next call's", put("range", NEXT["range"]), "isn't the extent"), ("both calls", put("range", {"start": 9, "end": 20}), "isn't the extent")],
     "lines": [("another line", put("lines", {"start": 1, "end": 2}), "doesn't agree"), ("a line before it", put("lines", {"start": 0, "end": 1}), "doesn't agree")],
     "callerDisplayKey": [("another caller", put("callerDisplayKey", "a.rs#b"), "the caller")],
@@ -353,8 +357,8 @@ class ProducerCalls(unittest.TestCase):
             "document": {**KEY, "path": "b.rs"}, "revisionId": "old", "range": {"start": 4, "end": 5}, "lines": {"start": 1, "end": 2},
             "calleeText": "b", "use": "reference", "ownerSyntaxId": "t", "targetSyntaxId": "t", "targetDocument": {**KEY, "path": "b.rs"},
             "callerLookupKey": "a.rs::b", "callerRole": "test", "evidenceTier": "semantic", "freshness": "stale", "origin": "external",
-            "projection": {}, "provenanceId": "x", "expansion": {"trigger": {"range": {"start": 5, "end": 9}}}, "callId": "one"}
-        self.assertEqual(ways.keys() - {"callId"}, check.CALL)
+            "projection": {}, "provenanceId": "x", "inMacro": False, "inClosure": True, "expansion": {"trigger": {"range": {"start": 5, "end": 9}}}, "callId": "one"}
+        self.assertEqual(ways.keys() - {"callId"}, check.CALL | check.MARKS)
         for field, value in ways.items():
             for form in ("standalone", "explore"):
                 with self.subTest(field=field, form=form), self.assertRaises((Broken, LookupError)):
@@ -366,6 +370,22 @@ class ProducerCalls(unittest.TestCase):
             reader.mcp.scopes = [*reader.mcp.scopes, scope("c", "a.inner", 29, 33, "anonymousFunction")]
             with self.subTest(form), self.assertRaisesRegex(Broken, "nearer to the call"):
                 getattr(reader, form)("s")
+
+    def test_a_caller_that_is_a_closure(self):
+        """The call has the mark, and the key of the named function around the closure."""
+        for scopes, key in (([scope("s", "a", 0, END)], "a.rs::a"), ([], None)):
+            closure = {**scope("c", "a.inner", 29, 33, "anonymousFunction"), "stableLookupKey": None}
+            row = {**MADE, "ownerSyntaxId": "c", "callerLookupKey": key, "inClosure": True}
+            for change, message in ({}, None), ({"callerLookupKey": "a.rs::b"}, "isn't"), ({"inClosure": False}, "doesn't agree"):
+                reader, calls = asker(), {}
+                reader.mcp.scopes = [*scopes, closure]
+                read = lambda: reader.produced_calls("s", [{**row, **change}], [{**proof("p", None), "basis": IMPORTED}], calls)
+                with self.subTest(key=key, change=change):
+                    if message:
+                        self.assertRaisesRegex(Broken, message, read)
+                        continue
+                    read()
+                    self.assertEqual([c["caller"]["kind"] for c in calls.values()], ["anonymousFunction"])
 
     def test_the_page_around_it(self):
         for what, change, message in (
@@ -387,7 +407,7 @@ class ProducerCalls(unittest.TestCase):
 
         def row(kind, at, trigger, owner, **change):
             line = TEXT.count(b"\n", 0, at.start) + 1
-            return {**MADE, "range": {"start": at.start, "end": at.end}, "calleeText": None, "lines": {"start": line, "end": line},
+            return {**GENERATED, "range": {"start": at.start, "end": at.end}, "calleeText": None, "lines": {"start": line, "end": line},
                     "ownerSyntaxId": owner, "callerLookupKey": f"a.rs::{owner}", **change,
                     "expansion": {"origin": "generated", "trigger": {"kind": kind, "range": {"start": trigger.start, "end": trigger.end}}}}
 
@@ -423,7 +443,7 @@ class ProducerCalls(unittest.TestCase):
                     "wider than the macro": row("macroInvocation", wide, macro, "b"),
                     "a kind": row("include", macro, macro, "b"),
                     "an origin": {**(r := row("macroInvocation", macro, macro, "b")), "expansion": {**r["expansion"], "origin": "x"}},
-                    "a name the source writes, without a text": {**r, "expansion": {**r["expansion"], "origin": "source"}}}.items():
+                    "a name the source writes, without a text": {**r, "inMacro": True, "expansion": {**r["expansion"], "origin": "source"}}}.items():
                 with self.subTest(what, form=form), self.assertRaises((Broken, LookupError, TypeError)):
                     read(wrong, form)
 
@@ -431,7 +451,7 @@ class ProducerCalls(unittest.TestCase):
         """The compiler has no expansion for it, though it is an attribute of the same item."""
         at = TEXT.index(b"#[h(")
         text = TEXT.replace(b'#[h("]", x = [1])]', b"#[cfg(all())]     ")
-        row = {**MADE, "range": {"start": at, "end": at + 13}, "calleeText": None, "lines": {"start": 3, "end": 3},
+        row = {**GENERATED, "range": {"start": at, "end": at + 13}, "calleeText": None, "lines": {"start": 3, "end": 3},
                "expansion": {"origin": "generated", "trigger": {"kind": "derive", "range": {"start": at + 2, "end": at + 5}}}}
         for kind in ("derive", "attribute"):
             row["expansion"]["trigger"]["kind"] = kind
@@ -484,6 +504,23 @@ class Pages(unittest.TestCase):
                         with self.assertRaisesRegex(Broken, message):
                             getattr(asker(change), form)("s")
 
+    def test_a_mark_that_is_missing(self):
+        reader = asker()
+        for macro, kind, marks in ((False, "function", {}), (True, "function", {"inMacro": True}), (False, "anonymousFunction", {"inClosure": True}),
+                                   (True, "anonymousFunction", {"inMacro": True, "inClosure": True})):
+            with self.subTest(macro=macro, kind=kind):
+                reader.marked("one", marks, macro, {"kind": kind})
+                for mark in marks:
+                    with self.assertRaisesRegex(Broken, "doesn't agree"):
+                        reader.marked("one", {k: v for k, v in marks.items() if k != mark}, macro, {"kind": kind})
+
+    def test_what_is_in_a_macro_call(self):
+        """Only its arguments are, to the bracket that closes them; a macro's definition is no call of it."""
+        source = b"f(); m!(f(), [f()]); f(); n! { f() } f(); macro_rules! d { () => { f() }; } if a != (f()) { }"
+        here = [check.in_macro(source, {"start": m.start(), "end": m.end()}) for m in re.finditer(rb"f\(\)", source)]
+        self.assertEqual(here, [False, True, True, False, True, False, False, False])
+        self.assertFalse(check.in_macro(source, {"start": source.index(b"m!"), "end": source.index(b";", 5)}))
+
     def test_every_field_has_a_control(self):
         """The fields of the wire, of the check, of the controls and of the README are the same."""
         def fields(value, path=""):
@@ -491,8 +528,8 @@ class Pages(unittest.TestCase):
                 yield path + key
                 if isinstance(inner, dict) and key in ("binding", "declaredTarget", "join", "anchor"):
                     yield from fields(inner, f"{path}{key}.")
-        wire = set(fields(ROWS[0]))
-        self.assertEqual(check.ROW | check.DISPLAY, {f for f in wire if "." not in f})
+        wire = set(fields(ROWS[0])) | check.MARKS
+        self.assertEqual(check.ROW | check.MARKS | check.DISPLAY, {f for f in wire if "." not in f})
         self.assertEqual({f"binding.{f}" for f in check.BINDING}, {f for f in wire if f.count(".") == 1})
         # An object whose parts are all listed is changed as a whole by those.
         self.assertEqual(wire - check.DISPLAY - {"binding.join", "binding.join.anchor"}, set(FIELDS))
@@ -514,7 +551,7 @@ class Pages(unittest.TestCase):
                 reader.mcp.scopes = [*reader.mcp.scopes, scope("c", "a.inner", 8, 16, kind)]
                 with self.subTest(kind=kind, form=form), self.assertRaisesRegex(Broken, "nearer to the call"):
                     getattr(reader, form)("s")
-        named = lambda offset, answer: first(lambda r: r.update(ownerSyntaxId="c", callerDisplayKey="a.rs#a.inner"))(offset, answer)
+        named = lambda offset, answer: first(lambda r: r.update(ownerSyntaxId="c", callerDisplayKey="a.rs#a.inner", inClosure=True))(offset, answer)
         for form in ("standalone", "explore"):
             reader = asker(named)
             reader.mcp.scopes = [*reader.mcp.scopes, scope("c", "a.inner", 8, 16, "anonymousFunction")]
