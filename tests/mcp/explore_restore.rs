@@ -34,7 +34,7 @@ fn differences(short: &Value, whole: &Value) -> Vec<String> {
     if one_set && defaults.get("sourceSetId").is_some() {
         found.push("a page of one source set names it".to_owned());
     }
-    for (index, (row, detail)) in expanded_rows(short).iter().zip(rows).enumerate() {
+    for (index, (row, detail)) in expanded_rows(short).iter().zip(&rows).enumerate() {
         let tag = row["type"].as_str().unwrap();
         assert_eq!(row["type"], detail["type"], "row {index}: {row}");
         let (row, detail) = (&row["row"], &detail["row"]);
