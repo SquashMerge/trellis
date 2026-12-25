@@ -16362,7 +16362,7 @@ async fn propose_rules_prompt_fits_the_frame_when_references_exceed_it() {
         .unwrap();
     assert!(text.contains("for human review"));
     assert!(text.contains("WORKFLOW\n1. Start from the overview"));
-    assert!(text.contains("trellis_references with expectedBasis"));
+    assert!(text.contains("aspects:[\"references\"],expectedBasis:"));
     let context: Value =
         serde_json::from_str(text.split("UNTRUSTED REPOSITORY DATA\n").nth(1).unwrap()).unwrap();
     let payload = &context["payload"];
