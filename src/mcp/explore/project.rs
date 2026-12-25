@@ -74,7 +74,16 @@ pub(super) enum Rows {
         arguments: serde_json::Map<String, Value>,
         /// An explained rule instance (#1705), whose rows keep the explain sample.
         explained: bool,
+        /// #1903: an explained instance summed by declaration, whose rows are all on every
+        /// page: the pages count its groups.
+        groups: Option<RuleGroups>,
     },
+}
+
+/// The groups of an explained instance (#1903): `total` of them, read from `offset` on.
+pub(super) struct RuleGroups {
+    pub offset: usize,
+    pub total: usize,
 }
 
 /// A rules section's rows: governance, then configured dependencies, then observed users
@@ -159,6 +168,10 @@ impl Rows {
             Self::Values(rows) | Self::References(rows) | Self::Declarations { rows, .. } => {
                 rows.len()
             }
+            Self::Check {
+                groups: Some(groups),
+                ..
+            } => groups.total,
             Self::Check { rows, .. } => rows.len(),
             Self::Structure(structure) => structure.len(),
             Self::Source(source) => source.as_ref().map_or(0, |source| source.total_lines()),
@@ -647,51 +660,26 @@ impl Section {
                 payload,
                 arguments,
                 explained,
+                groups,
             } => {
                 // Only the page's rows become JSON.
-                let rows: Vec<Value> = range.clone().map(|index| rows.row(index)).collect();
-                let fields = |tag: &str| match tag {
-                    "rule_instance" => Some("instances"),
-                    "rule_test_only" => Some("testOnly"),
-                    "rule_unassigned" => Some("unassigned"),
-                    "rule_external_package" => Some("externalPackages"),
-                    _ => None,
-                };
-                let retained: Vec<_> = rows
-                    .iter()
-                    .filter_map(|row| {
-                        fields(row["type"].as_str()?).map(|field| (field, row["row"].clone()))
-                    })
-                    .collect();
-                let mut projected = if *explained {
-                    architecture::retained_explain(payload, &retained)
-                } else {
-                    architecture::retained_check(payload, &retained)
-                };
-                architecture::next_call_context(&mut projected, arguments);
-                super::next_calls(&mut projected);
-                meta["rules"]["semanticBases"] = projected["semanticBases"].clone();
-                let semantic = architecture::retained_semantic_evidence(&retained)
-                    || rows.iter().any(|row| {
-                        row["type"] == "observed_user"
-                            && row["row"]["value"]["semanticSites"]
-                                .as_u64()
-                                .is_some_and(|count| count > 0)
-                    });
-                meta["labels"] = label_union(&meta["labels"], &structural_labels(semantic))?;
-                let mut positions = BTreeMap::<&str, usize>::new();
-                rows.iter()
-                    .map(|row| {
-                        if let Some(field) = row["type"].as_str().and_then(fields) {
-                            let position = positions.entry(field).or_default();
-                            let value = projected[field][*position].clone();
-                            *position += 1;
-                            tagged(row["type"].as_str().expect("closed row tag"), value)
-                        } else {
-                            row.clone()
+                let rows = match groups {
+                    None => range.clone().map(|index| rows.row(index)).collect(),
+                    Some(groups) => {
+                        let mut rows: Vec<_> =
+                            (0..rows.len()).map(|index| rows.row(index)).collect();
+                        for row in &mut rows {
+                            if matches!(
+                                row["type"].as_str(),
+                                Some("rule_instance" | "rule_test_only")
+                            ) {
+                                cut_groups(&mut row["row"], groups.offset, &range)?;
+                            }
                         }
-                    })
-                    .collect()
+                        rows
+                    }
+                };
+                check_page(rows, payload, arguments, *explained, &mut meta)?
             }
         };
         // #1856: a relation without a file to search proves nothing, whatever its counts say.
@@ -761,7 +749,12 @@ impl Section {
         if start + count >= self.total() {
             return false;
         }
-        if self.aspect == "rules" {
+        if let Rows::Check {
+            groups: Some(_), ..
+        } = self.rows
+        {
+            count < self.limit.min(crate::rules::GROUP_LIMIT)
+        } else if self.aspect == "rules" {
             let Rows::Check { rows, .. } = &self.rows else {
                 return true;
             };
@@ -818,6 +811,85 @@ impl Section {
         json!({"aspect":self.aspect,"reason":"over_budget","offset":next,
             "count":self.total()-next})
     }
+}
+
+/// A rules section's page: checker rows with the page's own bases, hints and labels.
+fn check_page(
+    rows: Vec<Value>,
+    payload: &Value,
+    arguments: &serde_json::Map<String, Value>,
+    explained: bool,
+    meta: &mut Value,
+) -> Result<Vec<Value>> {
+    let fields = |tag: &str| match tag {
+        "rule_instance" => Some("instances"),
+        "rule_test_only" => Some("testOnly"),
+        "rule_unassigned" => Some("unassigned"),
+        "rule_external_package" => Some("externalPackages"),
+        _ => None,
+    };
+    let retained: Vec<_> = rows
+        .iter()
+        .filter_map(|row| fields(row["type"].as_str()?).map(|field| (field, row["row"].clone())))
+        .collect();
+    let mut projected = if explained {
+        architecture::retained_explain(payload, &retained)
+    } else {
+        architecture::retained_check(payload, &retained)
+    };
+    architecture::next_call_context(&mut projected, arguments);
+    super::next_calls(&mut projected);
+    meta["rules"]["semanticBases"] = projected["semanticBases"].clone();
+    let semantic = architecture::retained_semantic_evidence(&retained)
+        || rows.iter().any(|row| {
+            row["type"] == "observed_user"
+                && row["row"]["value"]["semanticSites"]
+                    .as_u64()
+                    .is_some_and(|count| count > 0)
+        });
+    meta["labels"] = label_union(&meta["labels"], &structural_labels(semantic))?;
+    let mut positions = BTreeMap::<&str, usize>::new();
+    Ok(rows
+        .iter()
+        .map(|row| {
+            if let Some(field) = row["type"].as_str().and_then(fields) {
+                let position = positions.entry(field).or_default();
+                let value = projected[field][*position].clone();
+                *position += 1;
+                tagged(row["type"].as_str().expect("closed row tag"), value)
+            } else {
+                row.clone()
+            }
+        })
+        .collect())
+}
+
+/// #1903: a grouped instance's `declarationGroups`, cut from the groups read from the
+/// section's offset on to the page's `range` of them. Its counts follow the cut.
+fn cut_groups(row: &mut Value, read_from: usize, range: &std::ops::Range<usize>) -> Result<()> {
+    let summary = &mut row["declarationGroups"];
+    let number = |value: &Value| {
+        value
+            .as_u64()
+            .context("store_unavailable: rule group count absent")
+    };
+    let total = number(&summary["totalGroups"])? as usize;
+    let references = number(&summary["referenceCount"])?;
+    let groups = summary["groups"]
+        .as_array_mut()
+        .context("store_unavailable: rule groups absent")?;
+    groups.truncate(range.end - read_from);
+    groups.drain(..(range.start - read_from).min(groups.len()));
+    let listed = groups.len();
+    let mut shown = 0;
+    for group in groups.iter() {
+        shown += number(&group["referenceCount"])?;
+    }
+    summary["offset"] = json!(range.start);
+    summary["nextOffset"] = json!((range.end < total).then_some(range.end));
+    summary["omittedGroups"] = json!(total - listed);
+    summary["omittedReferences"] = json!(references - shown);
+    Ok(())
 }
 
 pub(super) fn label_union(first: &Value, second: &Value) -> Result<Value> {
@@ -2184,6 +2256,7 @@ mod tests {
                     payload: json!({}),
                     arguments: serde_json::Map::new(),
                     explained: false,
+                    groups: None,
                 }
             } else {
                 Rows::References(rows)

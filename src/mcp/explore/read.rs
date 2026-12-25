@@ -1172,23 +1172,52 @@ pub(super) fn attempt(
                         .context("store_unavailable: checker context absent")?;
                     let mut arguments =
                         json!({"schemaVersion":1,"rule":literal,"target":instance["target"]});
+                    let grouped = instance.get("groupBy").is_some();
+                    let from = json!(offset);
                     for (field, value) in [
                         ("destination", instance.get("destination")),
                         ("limit", args.get("limit")),
+                        ("groupBy", instance.get("groupBy")),
+                        ("offset", grouped.then_some(&from)),
                     ] {
                         if let Some(value) = value {
                             arguments[field] = value.clone();
                         }
                     }
-                    let mut payload = context.explain(
-                        &architecture::store_arguments("trellis_rules_explain", &arguments),
-                        check,
-                    )?;
+                    let arguments =
+                        architecture::store_arguments("trellis_rules_explain", &arguments);
+                    let mut payload = if grouped {
+                        context
+                            .explain_groups(response, &arguments, check)
+                            .map_err(|error| {
+                                if error.to_string() == "not_found: rule instance"
+                                    && instance.get("destination").is_none()
+                                {
+                                    anyhow::anyhow!("not_found: {}", architecture::NO_DESTINATION)
+                                } else {
+                                    error
+                                }
+                            })?
+                    } else {
+                        context.explain(&arguments, check)?
+                    };
                     architecture::sample_evidence(
                         &mut payload,
                         limit.unwrap_or(super::EXPLAIN_EVIDENCE),
                     );
                     architecture::public_data(&mut payload);
+                    // Without `groupBy`, the instance's rows are the page.
+                    let groups = if grouped {
+                        let total = payload["page"]["total"]
+                            .as_u64()
+                            .context("store_unavailable: rule group total absent")?;
+                        Some(project::RuleGroups {
+                            offset,
+                            total: total as usize,
+                        })
+                    } else {
+                        None
+                    };
                     let at = rows.len();
                     check_section(
                         &mut meta,
@@ -1197,6 +1226,7 @@ pub(super) fn attempt(
                         &descriptor,
                         args,
                         true,
+                        groups,
                     )
                 } else {
                     let context = context
@@ -1277,6 +1307,7 @@ pub(super) fn attempt(
                         &descriptor,
                         args,
                         false,
+                        None,
                     )
                 }
             }
@@ -1685,6 +1716,7 @@ fn workspace_attempt(
                     &descriptor,
                     &hint_arguments,
                     false,
+                    None,
                 )
             }
             "endpoints" => {
@@ -1920,6 +1952,7 @@ fn check_section(
     descriptor: &Option<Value>,
     args: &serde_json::Map<String, Value>,
     explained: bool,
+    groups: Option<project::RuleGroups>,
 ) -> Rows {
     meta["rules"]["check"] = project::header(
         &payload,
@@ -1931,6 +1964,7 @@ fn check_section(
             "semanticBases",
             "rulesFile",
             "page",
+            "groupBy",
         ],
     );
     if let Some(rules_file) = payload.get("rulesFile") {
@@ -1949,6 +1983,7 @@ fn check_section(
         payload,
         arguments: args.clone(),
         explained,
+        groups,
     }
 }
 

@@ -661,13 +661,15 @@ fn explore_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
             && instance.as_object().is_some_and(|fields| {
                 fields
                     .keys()
-                    .all(|key| matches!(key.as_str(), "target" | "destination"))
+                    .all(|key| matches!(key.as_str(), "target" | "destination" | "groupBy"))
                     && fields
                         .get("target")
                         .is_some_and(super::architecture::valid_identity)
                     && fields
                         .get("destination")
                         .is_none_or(super::architecture::valid_destination)
+                    // #1903: the instance's references, summed by declaration.
+                    && fields.get("groupBy").is_none_or(|by| by == "declaration")
             })
     }) {
         return Err(r.bad("instance"));
@@ -791,7 +793,8 @@ fn field_message(name: &str, field: &str) -> &'static str {
         }
         ("trellis_explore", "instance") => {
             "`instance` must be a rule instance as a rules row's nextCall gives it: {target, \
-             destination?}, for a rule `target` of at most 256 bytes and kind \"rule\" or none; \
+             destination?}, with groupBy \"declaration\" to sum its references by declaration, \
+             for a rule `target` of at most 256 bytes and kind \"rule\" or none; \
              or, with kind \"endpoint\" and expectedBasis, an endpoint candidate's identity"
         }
         ("trellis_explore", "aspects") => {

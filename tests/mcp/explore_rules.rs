@@ -507,6 +507,170 @@ async fn explore_rules_instance_equals_explain() {
     assert_eq!(answer["error"]["code"], "not_found", "{answer}");
 }
 
+/// #1903: `groupBy:"declaration"` in a rule `instance` sums that instance's references by the
+/// declaration that owns them, as `trellis_rules_explain` does. The section pages the groups.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_rules_instance_sums_references_by_declaration() {
+    const ONCE: usize = 22;
+    let mut source = String::from(
+        "use crate::db;\npub fn often() { crate::db::save(); crate::db::save(); crate::db::save(); }\n",
+    );
+    for index in 0..ONCE {
+        source.push_str(&format!(
+            "pub fn once{index:02}() {{ crate::db::save(); }}\n"
+        ));
+    }
+    source.push_str("#[cfg(test)]\nmod tests { fn check() { crate::db::save(); } }\n");
+    let checkout = Checkout::with_files(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"srv\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/lib.rs", "mod app;\nmod db;\n"),
+        ("src/db.rs", "pub fn save() {}\n"),
+        ("src/app.rs", &source),
+        (
+            ".trellis/rules.toml",
+            "version = 1\n[layers.db]\norder = 1\npaths = [\"src/db.rs\"]\n\
+             [layers.app]\norder = 2\npaths = [\"src/app.rs\"]\n",
+        ),
+    ])
+    .await;
+    let mut session = checkout.session(ToolSet::Default);
+    let listed = explore(
+        &mut session,
+        json!({"schemaVersion":1,"target":"$layers","detail":"full","limit":50}),
+    );
+    let row = rows(section(&listed, "rules"), "rule_instance")
+        .into_iter()
+        .find(|row| {
+            row["target"]["path"] == "src/app.rs" && row["destination"]["path"] == "src/db.rs"
+        })
+        .unwrap_or_else(|| panic!("no app to db instance: {listed}"));
+    let instance = json!({"target":row["target"],"destination":row["destination"],
+        "groupBy":"declaration"});
+    let basis = listed["basis"].clone();
+    // The largest first, then by position; what no declaration owns comes last.
+    let mut names = vec![json!("often")];
+    names.extend((0..ONCE).map(|index| json!(format!("once{index:02}"))));
+    names.push(Value::Null);
+    let total = names.len();
+
+    // Every group of both rows, page by page; each page keeps both rows.
+    let mut walk = |detail: &str, limit: Option<usize>| {
+        let (mut production, mut tests) = (Vec::new(), Vec::new());
+        let mut offset = 0;
+        loop {
+            let mut arguments = json!({"schemaVersion":1,"target":"$layers","kind":"rule",
+                "instance":instance,"detail":detail,"aspects":["rules"],"offset":offset,
+                "expectedBasis":basis});
+            if let Some(limit) = limit {
+                arguments["limit"] = json!(limit);
+            }
+            let answer = explore(&mut session, arguments);
+            success(&answer);
+            let rules = section(&answer, "rules");
+            assert_eq!(rules["page"]["offset"], offset, "{answer}");
+            assert_eq!(rules["page"]["total"], total, "{answer}");
+            let production_rows = rows(rules, "rule_instance");
+            let test_rows = rows(rules, "rule_test_only");
+            assert_eq!((production_rows.len(), test_rows.len()), (1, 1), "{answer}");
+            let page = production_rows[0]["declarationGroups"]["groups"]
+                .as_array()
+                .unwrap()
+                .clone();
+            assert!(
+                !page.is_empty() && page.len() <= limit.unwrap_or(20),
+                "{answer}"
+            );
+            production.extend(page);
+            tests.extend(
+                test_rows[0]["declarationGroups"]["groups"]
+                    .as_array()
+                    .unwrap()
+                    .clone(),
+            );
+            let summary = &production_rows[0]["declarationGroups"];
+            assert_eq!(summary["totalGroups"], total);
+            let shown: u64 = summary["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|group| group["referenceCount"].as_u64().unwrap())
+                .sum();
+            // `often` has three references and each other group one.
+            assert_eq!(summary["omittedReferences"], total as u64 + 2 - shown);
+            match rules["page"]["nextOffset"].as_u64() {
+                Some(next) => {
+                    assert_eq!(next as usize, production.len(), "{answer}");
+                    offset = next as usize;
+                }
+                None => return (production, tests),
+            }
+        }
+    };
+    let (full, full_tests) = walk("full", None);
+    assert_eq!(walk("full", Some(5)), (full.clone(), full_tests.clone()));
+    let (compact, compact_tests) = walk("compact", None);
+    assert_eq!(
+        walk("compact", Some(5)),
+        (compact.clone(), compact_tests.clone())
+    );
+
+    let named: Vec<_> = full
+        .iter()
+        .map(|group| group["declaration"]["name"].clone())
+        .collect();
+    assert_eq!(named, names);
+    assert_eq!(full_tests.len(), 1);
+    assert_eq!(full_tests[0]["declaration"]["name"], "check");
+    let owned = |name: &str, count: usize| {
+        json!({"owner":format!("src/app.rs::{name}"),"referenceCount":count,
+            "kindCounts":{"call":count}})
+    };
+    let mut expected = vec![owned("often", 3)];
+    expected.extend((0..ONCE).map(|index| owned(&format!("once{index:02}"), 1)));
+    expected.push(json!({"referenceCount":1,"kindCounts":{"import":1}}));
+    assert_eq!(compact, expected);
+    assert_eq!(compact_tests, [owned("tests::check", 1)]);
+
+    // A full group is the group explain answers.
+    let mut all = checkout.session(ToolSet::Classic);
+    let mut explained = Vec::new();
+    let mut offset = json!(0);
+    while !offset.is_null() {
+        let answer = all.ask(
+            "trellis_rules_explain",
+            json!({"schemaVersion":1,"rule":"$layers","target":instance["target"],
+                "destination":instance["destination"],"groupBy":"declaration",
+                "offset":offset,"expectedBasis":basis}),
+        );
+        assert!(answer.get("error").is_none(), "{answer}");
+        let row = &answer["data"]["instances"][0]["declarationGroups"];
+        explained.extend(row["groups"].as_array().unwrap().clone());
+        offset = answer["data"]["page"]["nextOffset"].clone();
+    }
+    assert_eq!(full, explained);
+
+    // Without the row's destination there is no such instance, and the message says what to pass.
+    let answer = explore(
+        &mut session,
+        json!({"schemaVersion":1,"target":"$layers","kind":"rule",
+            "instance":{"target":row["target"],"groupBy":"declaration"}}),
+    );
+    assert_eq!(answer["error"]["code"], "not_found", "{answer}");
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert!(message.contains("`destination`"), "{message}");
+    let mut past = json!({"schemaVersion":1,"target":"$layers","kind":"rule",
+        "instance":instance,"aspects":["rules"],"offset":total + 1});
+    let answer = explore(&mut session, past.clone());
+    assert_eq!(answer["error"]["code"], "range_too_large", "{answer}");
+    past["offset"] = json!(0);
+    past["instance"]["groupBy"] = json!("file");
+    let answer = explore(&mut session, past);
+    assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
+}
+
 /// A layer or app sharing a rule's name resolves as itself unless `kind:"rule"` is given;
 /// a name no rule has is a typed miss, with rule suggestions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

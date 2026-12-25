@@ -218,6 +218,17 @@ fn elapsed_first_head_wait_is_typed_and_indexing_continues() {
             && message.contains("indexing continues in the daemon, retry"),
         "untyped expiry: {message}"
     );
+    // `rules check`, which other programs read the rules through, fails the same (#1903).
+    let mut check = isolated_command(&home);
+    check
+        .args(["rules", "check", "--format", "json", "--workspace"])
+        .arg(&root);
+    let (mut child, stdout, stderr) = spawn_read(check, temp.path(), "expired-check");
+    let expired = read_output(&mut child, &stdout, &stderr, "expired rules check");
+    let message = String::from_utf8_lossy(&expired.stderr);
+    assert_eq!(expired.status.code(), Some(1), "{message}");
+    assert!(expired.stdout.is_empty(), "partial output");
+    assert!(message.contains("Error: index_not_ready: "), "{message}");
     // Released, the held first index completes with no further request.
     startup.write_all(&[1]).unwrap();
     let mut settle = isolated_command(&home);

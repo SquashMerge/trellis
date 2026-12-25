@@ -1,5 +1,5 @@
 #![cfg(feature = "test-support")]
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{fs, process::Command};
 use tempfile::TempDir;
 
@@ -3884,6 +3884,110 @@ fn rules_check_path_filter_scopes_the_unassigned_list() {
         ["src/lib.rs", "src/low.rs"]
     );
     drop(daemon);
+}
+
+/// #1903: over the whole checkout's work limit, `--path` still answers its own files, through
+/// the command line, for `rules check` and `references`.
+#[test]
+fn a_path_read_answers_when_the_whole_checkout_is_over_the_limit() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("source");
+    let home = temp.path().join("home");
+    let _daemon = FixtureDaemon::new(&home);
+    fs::create_dir_all(root.join(".trellis")).unwrap();
+    fs::write(root.join("p.js"), "export function v() {}\n").unwrap();
+    fs::write(
+        root.join("narrow.js"),
+        "import { v } from './p.js';\nv();\n",
+    )
+    .unwrap();
+    // Every import is a reference site: this file alone is over the lowered limit.
+    let wide: String = (0..12)
+        .map(|i| format!("import {{ v as v{i} }} from './p.js';\n"))
+        .collect();
+    fs::write(root.join("wide.js"), wide).unwrap();
+    fs::write(
+        root.join(".trellis/rules.toml"),
+        "version = 1\n[layers.top]\norder = 1\npaths = [\"narrow.js\", \"wide.js\"]\n\
+         [layers.base]\norder = 2\npaths = [\"p.js\"]\n",
+    )
+    .unwrap();
+    let indexed = command(&root, &home, "index")
+        .env("TRELLIS_TEST_SITE_LIMIT", "5")
+        .output()
+        .unwrap();
+    crate::child::assert_cli_success(&indexed, "indexed");
+    let read = |verb: &[&str], path: Option<&str>| {
+        let mut read = isolated_command(&home);
+        read.args(verb).arg("--workspace").arg(&root);
+        if let Some(path) = path {
+            read.args(["--path", path]);
+        }
+        read.output().unwrap()
+    };
+    for verb in [&["rules", "check"][..], &["references"]] {
+        let whole = read(verb, None);
+        let message = String::from_utf8_lossy(&whole.stderr);
+        assert_eq!(whole.status.code(), Some(1), "{verb:?}: {message}");
+        assert!(whole.stdout.is_empty(), "{verb:?}: partial output");
+        assert!(message.contains("bounded_work"), "{verb:?}: {message}");
+        let narrow = crate::child::cli_json(&read(verb, Some("narrow.js")), "narrow read");
+        let payload = &narrow["payload"];
+        let edge = if verb.len() == 2 {
+            json!([
+                payload["instances"][0]["target"]["path"],
+                payload["instances"][0]["destination"]["path"]
+            ])
+        } else {
+            json!([
+                payload["production"][0]["source"]["path"],
+                payload["production"][0]["target"]["path"]
+            ])
+        };
+        assert_eq!(edge, json!(["narrow.js", "p.js"]), "{verb:?}: {narrow}");
+    }
+}
+
+/// #1903: `query --semantic-producer-id` reaches the read: a producer the revision doesn't
+/// publish is refused, where the default answers from syntax.
+#[test]
+fn query_reads_the_named_semantic_producer() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("source");
+    let home = temp.path().join("home");
+    let _daemon = FixtureDaemon::new(&home);
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("flow.js"),
+        "function callee() {}\nfunction start() { callee(); }\n",
+    )
+    .unwrap();
+    let indexed = command(&root, &home, "index").output().unwrap();
+    crate::child::assert_cli_success(&indexed, "indexed");
+    let symbols = command(&root, &home, "symbols")
+        .args(["--search", "start"])
+        .output()
+        .unwrap();
+    let symbols = crate::child::cli_json(&symbols, "symbols");
+    let seed = symbols["data"]["items"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no symbol: {symbols}"))
+        .to_owned();
+    let query = |producer: Option<&str>| {
+        let mut query = command(&root, &home, "query");
+        query.args(["--seed", &seed]);
+        if let Some(producer) = producer {
+            query.args(["--semantic-producer-id", producer]);
+        }
+        query.output().unwrap()
+    };
+    let default = crate::child::cli_json(&query(None), "default producer");
+    assert!(default.get("error").is_none(), "{default}");
+    let named = query(Some("scip-typescript"));
+    let message = String::from_utf8_lossy(&named.stderr);
+    assert_eq!(named.status.code(), Some(1), "{message}");
+    assert!(named.stdout.is_empty(), "partial output");
+    assert!(message.contains("producer_unavailable"), "{message}");
 }
 
 /// #1265: a virtual workspace member's own `Cargo.toml` binds its packages, so a denied

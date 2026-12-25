@@ -741,6 +741,31 @@ impl ArchitectureContext {
         )
     }
 
+    /// #1903: [`Self::explain`] with `groupBy:"declaration"`: `arguments` may also hold
+    /// `offset`, which counts groups. The groups name declarations of the target's document,
+    /// which `response` reads at this attempt's pin.
+    pub fn explain_groups(
+        &self,
+        response: &EvidenceResponse,
+        arguments: &serde_json::Value,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<serde_json::Value> {
+        let config = self
+            .configuration
+            .config
+            .as_ref()
+            .context("rules_not_found")?;
+        let parsed = EvidenceResponse::architecture_arguments("explain", arguments)?;
+        response.architecture_response_at(
+            "explain",
+            arguments,
+            &parsed,
+            Some(config),
+            &self.core,
+            check,
+        )
+    }
+
     /// Full per-file GovernanceData under this capture, without the public tool's path cap.
     /// A caller passes only included native files, so excluded files are not read.
     pub fn governance(
