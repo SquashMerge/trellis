@@ -11537,9 +11537,16 @@ fn rust_scope_edit_falls_back_without_losing_real_partial_metadata() {
     assert_eq!(work["fullFallbacks"], 1, "{work}");
     assert_eq!(
         work["fallbackReasons"],
-        json!(["producer reference destination discovery differs"]),
+        json!(["producer_reference_inputs_changed"]),
         "{work}"
     );
+    // #1907: the fallback is certain, so S goes to FULL before any witness work. The one
+    // destination index is FULL's own.
+    assert_eq!(work["witnessProofReads"], 0, "{work}");
+    assert_eq!(work["currentTargetRows"], 0, "{work}");
+    assert_eq!(work["currentTargetLookups"], json!([]), "{work}");
+    assert_eq!(work["reusedDocuments"], json!([]), "{work}");
+    assert_eq!(work["destinationIndexBuilds"], 1, "{work}");
     let after = world
         .store
         .semantic_at(world.store.index_baseline().unwrap())
@@ -11553,6 +11560,28 @@ fn rust_scope_edit_falls_back_without_losing_real_partial_metadata() {
             .reasons,
         reasons
     );
+}
+
+/// #1907: only a certain fallback goes to FULL early. The one gapped document's own edit fails
+/// on its bytes without settling, and another language's edit changes none of the producer's
+/// documents, so both still take the witnessed route and equal FULL.
+#[test]
+fn edits_a_gapped_document_can_survive_stay_witnessed() {
+    let source =
+        fs::read_to_string(Path::new(RUST_ANALYZER_PARTIAL_CALLS).join("workspace/src/lib.rs"))
+            .unwrap();
+    for (path, text) in [
+        ("src/lib.rs", format!("{source}pub fn added() {{}}\n")),
+        ("unrelated.js", "function unrelated() {}\n".to_owned()),
+    ] {
+        let world = partial_calls_mcp_world();
+        let counts = world._state.path().join("work-counts.json");
+        world.work_counts(&counts);
+        world.full_oracle(true);
+        let work = local_edit(&world, path, &text, &counts);
+        assert_eq!(work["witnessedRejoins"], 1, "{path}: {work}");
+        assert_eq!(work["fallbackReasons"], json!([]), "{path}: {work}");
+    }
 }
 
 /// #930: during semantic catch-up after an edit, the unchanged documents are `olderBasis`

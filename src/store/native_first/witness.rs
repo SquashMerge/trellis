@@ -1872,6 +1872,9 @@ pub(crate) fn source_authority(
             .query_row(params![authority.capture_id, cursor.shared_symbol], |r| r.get(0))
             .optional()?;
         let Some(symbol) = next else {
+            if producer_reference_inputs_changed(db, authority, target.pin)? {
+                return Ok(AuthorityStep::Full(PRODUCER_REFERENCE_INPUTS_CHANGED));
+            }
             cursor.phase = 4;
             return Ok(AuthorityStep::Eligible(Box::new(
                 cursor.authority.take().unwrap(),
@@ -1927,6 +1930,58 @@ pub(crate) const SHARED_KEY_RESTORABLE: &str = "shared_key_restorable";
 /// The fallback reason of a witness that declines because one shared symbol has more retained
 /// claims than one bounded step decides (#620): FULL decides it instead.
 pub(crate) const SHARED_KEY_CHECK_BOUND: &str = "shared_key_check_bound";
+
+/// The fallback reason of a witness whose settlement would certainly decline: see
+/// [`producer_reference_inputs_changed`].
+pub(crate) const PRODUCER_REFERENCE_INPUTS_CHANGED: &str = "producer_reference_inputs_changed";
+
+/// Whether the witnessed settlement is bound to end in FULL with "producer reference
+/// destination discovery differs" (#1684), decided before any witness work (#1907). That
+/// takes both:
+/// - an admitted document with the same version at the capture and at `destination`, whose
+///   version has a `reference` gap. S never copies it (`copy_source`), so it settles;
+/// - a changed, added or deleted document of the producer's languages, or a changed config.
+///
+/// An edited document fails on its own bytes and never settles, so its gaps alone do not
+/// count: an edit of the only gapped document still takes the witnessed route.
+fn producer_reference_inputs_changed(
+    db: &Connection,
+    authority: &SourceAuthority,
+    destination: IndexPin,
+) -> Result<bool> {
+    let (captured, destination) = (
+        semantic_pin_key(authority.captured_pin),
+        semantic_pin_key(destination),
+    );
+    let mut changed: bool = db
+        .prepare_cached("SELECT config_hash<>?2 FROM native_revisions WHERE id=?1")?
+        .query_row(params![destination, authority.config_hash], |r| r.get(0))?;
+    let mut differs = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM revision_documents a WHERE a.revision_id=?1 AND a.language=?3 \
+         AND NOT EXISTS(SELECT 1 FROM revision_documents b WHERE b.revision_id=?2 \
+         AND b.language=a.language AND b.path=a.path AND b.vid=a.vid))",
+    )?;
+    let mut gapped = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM semantic_raw_documents r \
+         JOIN revision_documents a ON a.revision_id=?1 AND a.language=r.language AND a.path=r.path \
+         JOIN revision_documents b ON b.revision_id=?2 AND b.language=a.language AND b.path=a.path AND b.vid=a.vid \
+         WHERE r.capture_id=?4 AND r.language=?3 \
+         AND EXISTS(SELECT 1 FROM native_version_capability_gaps g WHERE g.vid=a.vid AND g.kind='reference'))",
+    )?;
+    let mut settles = false;
+    for language in &authority.producer.languages {
+        let language = language.as_str();
+        for (from, to) in [(&captured, &destination), (&destination, &captured)] {
+            changed = changed || differs.query_row(params![from, to, language], |r| r.get(0))?;
+        }
+        settles = settles
+            || gapped.query_row(
+                params![captured, destination, language, authority.capture_id],
+                |r| r.get(0),
+            )?;
+    }
+    Ok(changed && settles)
+}
 
 /// The most retained claims of one shared symbol that one authority step reads, each with two
 /// keyed version reads.
