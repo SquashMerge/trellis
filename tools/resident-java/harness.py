@@ -239,12 +239,28 @@ def rss_kib(pid):
     return int(out) if out.isdigit() else 0
 
 
+def print_tail(path, lines=60, size=16384):
+    """The end of a failed producer's log, which only the scratch directory holds otherwise."""
+    try:
+        data = Path(path).read_bytes()[-size:]
+    except OSError:
+        return
+    if data:
+        print(f"--- the end of {Path(path).name}:")
+        print("\n".join(data.decode(errors="replace").splitlines()[-lines:]), flush=True)
+
+
 def run(cmd, cwd, env, log_path, timeout):
     t = time.monotonic()
-    with open(log_path, "w") as out:
-        p = subprocess.run(cmd, cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT,
-                           timeout=timeout)
+    try:
+        with open(log_path, "w") as out:
+            p = subprocess.run(cmd, cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT,
+                               timeout=timeout)
+    except subprocess.TimeoutExpired:
+        print_tail(log_path)
+        raise
     if p.returncode != 0:
+        print_tail(log_path)
         raise HarnessError(f"{Path(log_path).name}: exit {p.returncode}")
     return time.monotonic() - t
 
@@ -533,6 +549,7 @@ def main():
         except (HarnessError, subprocess.SubprocessError, OSError, ValueError) as error:
             failures.append(f"{name}: {error}")
             result["corpora"][-1]["error"] = str(error)[:2000] if result["corpora"] else None
+            print_tail(work / "logs/driver.stderr")
             log(name, "FAILED", error)
         Path(a.out).write_text(json.dumps(result, indent=1))
     result["steps"] = sum(len(c["steps"]) for c in result["corpora"])

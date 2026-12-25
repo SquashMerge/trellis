@@ -219,6 +219,16 @@ jobs:
           name: harness-${{ matrix.driver }}-${{ matrix.target }}
           path: out/
           if-no-files-found: ignore
+      # What the producers and drivers of a failed harness wrote; the job's own log has the ends.
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: harness-logs-${{ matrix.driver }}-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/harness/*/logs/
+            ${{ runner.temp }}/harness/*/*.log
+            ${{ runner.temp }}/harness/*/driver-*.stderr
+          if-no-files-found: ignore
       # Only a job whose every step passed uploads a record.
       - uses: actions/upload-artifact@v7
         with:

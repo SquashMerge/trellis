@@ -451,13 +451,23 @@ class Corpus:
                 self.fail("{0}: {1} changed outside the delta".format(where, path))
         return counts
 
+    def print_driver_log(self, lines=60, size=16384):
+        """The end of the driver's stderr, which only the scratch directory holds otherwise."""
+        path = self.dir / "driver-{0}.stderr".format(self.starts)
+        data = path.read_bytes()[-size:] if path.is_file() else b""
+        if data:
+            print("--- the end of {0}:".format(path.name))
+            print("\n".join(data.decode(errors="replace").splitlines()[-lines:]), flush=True)
+
     def run(self):
         print("== {0}".format(self.name), flush=True)
         try:
             self.run_checks()
         except HarnessError as error:
+            self.print_driver_log()
             self.fail("error: {0}".format(error))
         except Exception as error:  # anything else fails closed too
+            self.print_driver_log()
             self.fail("error: {0!r}".format(error))
         finally:
             if self.driver is not None:

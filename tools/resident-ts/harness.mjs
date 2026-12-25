@@ -170,7 +170,16 @@ async function runCorpus(args, corpus, scip) {
   };
   const cli = (name) => {
     const output = path.join(scratch, `${name}.scip`);
-    execFileSync(process.execPath, ['--max-old-space-size=6553', path.join(args.package, 'dist/src/main.js'), 'index', '--output', output, '--no-progress-bar'], { cwd: root, stdio: 'ignore' });
+    const log = path.join(scratch, `${name}.log`);
+    const fd = fs.openSync(log, 'w');
+    try {
+      execFileSync(process.execPath, ['--max-old-space-size=6553', path.join(args.package, 'dist/src/main.js'), 'index', '--output', output, '--no-progress-bar'], { cwd: root, stdio: ['ignore', fd, fd] });
+    } catch (error) {
+      console.error(`--- the end of ${corpus.name}/${name}.log:\n${fs.readFileSync(log, 'utf8').slice(-16384).split('\n').slice(-60).join('\n')}`);
+      throw error;
+    } finally {
+      fs.closeSync(fd);
+    }
     return output;
   };
   const rss = () => {

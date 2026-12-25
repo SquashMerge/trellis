@@ -1,4 +1,6 @@
 """Unit tests of the resident scip-java harness's comparison and corpus handling (#1547)."""
+import contextlib
+import io
 import json
 from pathlib import Path
 import sys
@@ -139,6 +141,21 @@ class CorpusTest(unittest.TestCase):
                                   repo / "tests/fixtures/resident-java/probe"), dest)
             for step in steps:
                 harness.apply(step, (dest,))
+
+    def test_a_failed_producer_run_prints_the_end_of_its_log(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "oracle-00.log"
+            script = "for i in range(500): print('line', i)\nraise SystemExit(int(__import__('sys').argv[1]))"
+            for code in (0, 1):
+                printed = io.StringIO()
+                with contextlib.redirect_stdout(printed):
+                    try:
+                        harness.run([sys.executable, "-c", script, str(code)], temp, {}, path, 60)
+                    except harness.HarnessError as error:
+                        self.assertEqual(str(error), "oracle-00.log: exit 1")
+                lines = printed.getvalue().splitlines()
+                self.assertEqual(lines, [] if code == 0 else
+                                 ["--- the end of oracle-00.log:"] + [f"line {i}" for i in range(440, 500)])
 
 
 if __name__ == "__main__":
