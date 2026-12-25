@@ -1,6 +1,6 @@
 //! #1872: the calls written in a closure count for its nearest named function, in a check and
 //! in a diff of two checks; layer and access rules already see them, as they work per call site.
-use super::access_tests::{check, rows, snapshot};
+use super::access_tests::{check, rows, snapshot, snapshot_in};
 use super::diff::{DiffSide, SemanticStanding, diff};
 use super::inheritance_tests::{bind_call, produce};
 use crate::references::Snapshot;
@@ -17,7 +17,12 @@ const RUN: &str = "{name='run'}";
 
 /// `text` at `path`, with its call of `forbidden` bound to that declaration when `bound`.
 fn source(path: &str, text: &str, bound: bool) -> Snapshot {
-    let mut snapshot = snapshot(&[(path, text)]);
+    source_in(&tempfile::tempdir().unwrap(), path, text, bound)
+}
+
+/// [`source`], as a revision of the checkout `root`.
+fn source_in(root: &tempfile::TempDir, path: &str, text: &str, bound: bool) -> Snapshot {
+    let mut snapshot = snapshot_in(root, &[(path, text)]);
     produce(&mut snapshot);
     if bound {
         bind_call(&mut snapshot, path, "forbidden", (path, "forbidden"));
@@ -342,11 +347,13 @@ fn an_exception_for_a_closure_matches_nothing() {
 
 #[test]
 fn the_diff_reports_a_forbidden_call_added_in_a_closure() {
+    // Every side is a revision of one checkout, as in a real diff.
+    let root = tempfile::tempdir().unwrap();
     let side = |body: &str| {
         let text = format!("function forbidden() {{}}\nfunction run() {{ {body} }}\n");
         check(
             &rule("forbid", RUN),
-            &source("src/a.ts", &text, !body.is_empty()),
+            &source_in(&root, "src/a.ts", &text, !body.is_empty()),
         )
     };
     let standing = [(
@@ -371,6 +378,7 @@ fn the_diff_reports_a_forbidden_call_added_in_a_closure() {
     // A second call is nothing new, in a closure or not.
     let answer = diff(of(&own), of(&both), &mut || Ok(())).unwrap();
     assert_eq!(answer["counts"]["new"], 0, "{answer}");
+    assert_eq!(answer["counts"]["unchanged"], 1, "{answer}");
 }
 
 /// Layer and access rules judge each call site, so a closure's call is judged as the
