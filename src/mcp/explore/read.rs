@@ -496,6 +496,29 @@ pub(super) fn waits_for_core(kind: &str, literal: &str, aspect: &str) -> bool {
     }
 }
 
+/// Whether `literal` has a form only a declaration's selector has (#1939): its syntax ID, or a
+/// lookup key, which starts with an indexed document's path. No valid build manifest gives an
+/// app a name with `::`, or one that is a syntax ID, and no manifest is an indexed document, so
+/// besides a declaration only an authored name can be spelled so.
+fn declaration_form(literal: &str, documents: &[DocumentKey]) -> bool {
+    if literal.starts_with("sid:v1:") {
+        return true;
+    }
+    let Some((path, _)) = literal.split_once("::") else {
+        return false;
+    };
+    let mut indexed = false;
+    for document in documents {
+        // A file or directory of that name is a target too.
+        if document.path == literal || in_directory(&document.path, literal) {
+            return false;
+        }
+        indexed |= document.path == path;
+    }
+    // An endpoint is spelled `METHOD /template`.
+    indexed && !path.contains(" /")
+}
+
 /// Whether the call gave a `paths` filter.
 fn filtered(args: &serde_json::Map<String, Value>) -> bool {
     args.get("paths")
@@ -642,6 +665,11 @@ pub(super) fn attempt(
     let strict = core_needed
         || explicit.is_some_and(|aspects| aspects.iter().any(|aspect| aspect == "rules"));
     let configuration = response.capture_architecture_configuration(strict)?;
+    let declaration = kind.is_none()
+        && declaration_form(literal, &documents)
+        && !configuration
+            .config()
+            .is_some_and(|config| config.may_name_app_or_layer(literal));
     let descriptor = configuration.descriptor();
     if let Some(route) = route {
         let hash = |configuration: &Value| configuration["contentHash"].clone();
@@ -654,10 +682,38 @@ pub(super) fn attempt(
         Option<ArchitectureContext>,
         Option<ArchitectureConfiguration>,
     ) = if core_needed {
-        (
-            Some(runtime.explore_architecture_context(response, configuration, check)?),
-            None,
-        )
+        match runtime.explore_architecture_context(response, configuration, check) {
+            Ok(context) => (Some(context), None),
+            // #1939: what can only name a declaration, and does, is a symbol without the core.
+            Err(_)
+                if declaration
+                    && !resolve(
+                        literal,
+                        Some("symbol"),
+                        response,
+                        &documents,
+                        None,
+                        None,
+                        check,
+                    )?
+                    .is_empty() =>
+            {
+                let mut symbol = args.clone();
+                symbol.insert("kind".into(), json!("symbol"));
+                return attempt(
+                    cx,
+                    &symbol,
+                    runtime,
+                    response,
+                    sampled,
+                    pin,
+                    check,
+                    #[cfg(feature = "test-support")]
+                    hook,
+                );
+            }
+            Err(error) => return Err(error),
+        }
     } else {
         (None, Some(configuration))
     };

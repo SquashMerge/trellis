@@ -525,6 +525,23 @@ impl Config {
             .chain(self.nested.layers.keys().map(String::as_str))
     }
 
+    /// Whether `literal` is an authored app's or layer's name, or ends with `::` and a layer's,
+    /// as a layer is also named after its app.
+    pub(crate) fn may_name_app_or_layer(&self, literal: &str) -> bool {
+        self.apps.iter().any(|app| app.name == literal)
+            || self.nested.files.iter().any(|file| {
+                file.config
+                    .apps
+                    .iter()
+                    .any(|app| file.report(&app.name) == literal)
+            })
+            || self.layer_names().any(|layer| {
+                literal
+                    .strip_suffix(layer)
+                    .is_some_and(|rest| rest.is_empty() || rest.ends_with("::"))
+            })
+    }
+
     /// The nested app files this bundle read (#1569, slice 4), in root order.
     pub(crate) fn nested_files(&self) -> &[NestedFile] {
         &self.nested.files
