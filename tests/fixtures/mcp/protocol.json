@@ -11,14 +11,6 @@
       "version": "1"
     }
   },
-  "names": [
-    "trellis_workspace_describe",
-    "trellis_find_symbols",
-    "trellis_declaration",
-    "trellis_outgoing_calls",
-    "trellis_incoming_calls",
-    "trellis_read_source"
-  ],
   "validArguments": [
     {
       "schemaVersion": 1
@@ -60,7 +52,7 @@
         },
         "watcherDegraded": false,
         "languages": [],
-        "toolVersion": 89,
+        "toolVersion": 90,
         "schemaVersion": 1,
         "apps": {
           "state": "unavailable",
@@ -73,7 +65,6 @@
           "sourceBytes": 16384,
           "sourceLines": 200,
           "defaultLimit": 20,
-          "callDefaultLimit": 6,
           "maxLimit": 50,
           "pageBytes": 24576,
           "calleeTextBytes": 1024,

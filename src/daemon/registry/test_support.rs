@@ -225,16 +225,6 @@ impl CheckoutRuntime {
         self.mcp_clock_now()
     }
 
-    /// Freeze only optional hint accounting. Mandatory call deadlines keep using real time.
-    #[cfg(feature = "test-support")]
-    #[doc(hidden)]
-    /// Freeze the optional-hint clock: it then reads the call's acceptance
-    /// instant plus the advanced skew, so the hint budget and the call
-    /// deadline share one origin however long acceptance took (#131).
-    pub fn freeze_mcp_hint_clock_for_tests(&self) {
-        *self.mcp_hint_clock_origin.lock().unwrap() = Some(Instant::now());
-    }
-
     /// Hold this checkout's next MCP selected read until `hook` returns.
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
@@ -359,6 +349,25 @@ impl CheckoutRuntime {
     #[doc(hidden)]
     pub fn mcp_native_call_reads_for_tests(&self) -> anyhow::Result<usize> {
         Ok(self.resources()?.store.native_call_reads_for_tests())
+    }
+
+    /// The architecture read `kind` as the CLI and the tools make it, without their paging:
+    /// what a test compares a paged answer with.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn architecture_answer_for_tests(
+        &self,
+        kind: &str,
+        mut arguments: serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        if kind == "references" {
+            arguments[crate::architecture_core::COMPLETENESS_ARGUMENT] = true.into();
+        }
+        let (response, _) = self.evidence_response()?;
+        let mut answer = response.architecture_response(kind, &arguments, &mut || Ok(()))?;
+        let apps = crate::mcp::architecture::public_data(&mut answer);
+        crate::mcp::architecture::group_for_tests(&mut answer, &arguments, apps.as_ref());
+        Ok(answer)
     }
 
     /// Whole texts the completeness probes have read, and the bytes of facts kept (#1820).

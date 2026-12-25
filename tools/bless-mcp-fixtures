@@ -1,15 +1,14 @@
 #!/bin/sh
-# Rewrite tests/fixtures/mcp/catalog.json (the opt-in catalog with full schemas, `entries()`) and
-# tests/fixtures/mcp/catalog-envelope.json (the default advertised catalog, #1590) and
-# tests/fixtures/mcp/explore-catalog.json (`--tools explore`, #1584) and
-# tests/fixtures/mcp/preview-catalog.json (`--tools preview`, #1744) from the MCP
-# catalog in src/mcp/catalog.rs, and tests/fixtures/mcp/input-cases.json (the valid and
-# bound-breaking calls of #1682, with the server's answers), then review the diff. Use it after a catalog change, or to
-# settle a merge conflict in a fixture: take either side, run this, and commit the result.
+# Rewrite these fixtures in tests/fixtures/mcp/ from the MCP catalog in src/mcp/catalog.rs:
+#   default-catalog.json       the catalog `trellis mcp` lists (#1744), with small schemas (#1590)
+#   default-catalog-full.json  the same tools with `--full-output-schemas`
+#   input-cases.json           the valid and bound-breaking calls of #1682, with the answers
+# Then review the diff. Use it after a catalog change, or to settle a merge conflict in a
+# fixture: take either side, run this, and commit the result.
 #
 # It runs exactly two tests, `exact_full_catalog_and_bounds` and
 # `every_dropped_bound_is_still_enforced`, with TRELLIS_BLESS_MCP_CATALOG=1.
-# The tests write the fixtures (pretty-printed, keys sorted, trailing newline) and still checks
+# The tests write the fixtures (pretty-printed, keys sorted, trailing newline) and still check
 # the catalog's names and frame bounds. tests/fixtures/mcp/protocol.json is hand-maintained
 # (request inputs and expected responses with placeholders), so it is not blessed here.
 set -eu

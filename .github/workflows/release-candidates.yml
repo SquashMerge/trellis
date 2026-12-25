@@ -51,6 +51,71 @@ jobs:
       - name: Nonpublishing candidate run
         if: github.event_name != 'push'
         run: echo 'Manual and pull-request candidates do not publish.'
+  # The native suite on each candidate's platform, and the Metal feature tests. In the candidate's
+  # own job they ran into GitHub's 6-hour limit on macOS and out of memory on Linux (#1905, #1675).
+  # Publication needs every one of these jobs.
+  suite:
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
+        part: [tests, checks]
+        # Together the two parts are all of ./tools/verify's default lanes.
+        include:
+          - part: tests
+            lanes: --lane tests
+          - part: checks
+            lanes: --lane rust --lane semantic --lane cohorts --lane checks
+          - os: macos-15
+            part: metal
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install repository-pinned Rust toolchain
+        run: rustup show active-toolchain
+      # Cached or installed with retries; fails the job if it cannot be had.
+      - uses: ./.github/actions/install-nextest
+      - name: Read pinned inputs
+        run: |
+          echo "TRELLIS_BUILD_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
+      # Compiling the trellis crate's tests can pass a Linux runner's 16 GB of memory and its 3 GB
+      # of built-in swap; the runner is then shut down mid-step (#1675). On 2026-12-25 the tests
+      # job swapped out 4 GB on x86_64 and 8 GB on arm64, and the checks job nothing.
+      - name: Add swap for the tests
+        if: runner.os == 'Linux' && matrix.part == 'tests'
+        run: |
+          sudo fallocate -l 16G /swapfile-native-suite || sudo dd if=/dev/zero of=/swapfile-native-suite bs=1M count=16384 status=none
+          sudo chmod 600 /swapfile-native-suite
+          sudo mkswap /swapfile-native-suite
+          sudo swapon /swapfile-native-suite
+          free -m
+      - name: Native suite lanes
+        if: matrix.lanes
+        run: ./tools/verify ${{ matrix.lanes }}
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pw-browsers
+          TRELLIS_BROWSER_SYSTEM_DEPS: ${{ runner.os == 'Linux' && '1' || '' }}
+      - name: Metal feature tests
+        if: matrix.part == 'metal'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '14.0'
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pw-browsers
+        run: |
+          # The Node packages that ./tools/verify installs before its lanes.
+          node tools/verify-env.mjs
+          cargo clippy --locked --all-targets --no-default-features --features metal -- -D warnings
+          cargo nextest run --locked --all-targets --no-fail-fast --no-default-features --features test-support,metal
   candidate:
     needs: validate
     strategy:
@@ -80,8 +145,6 @@ jobs:
           python-version: '3.12'
       - name: Install repository-pinned Rust toolchain
         run: rustup show active-toolchain
-      # Cached or installed with retries; fails the job if it cannot be had.
-      - uses: ./.github/actions/install-nextest
       - name: Confirm native target and read pinned inputs
         shell: bash
         run: |
@@ -89,36 +152,11 @@ jobs:
           echo "TRELLIS_BUILD_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
           python3 -c 'import tomllib; print("RELEASE_VERSION=" + tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])' >> "$GITHUB_ENV"
-      # The native suite builds its tests and rust lanes at once, and their compiles of the
-      # trellis crate alone peak at or above the Linux runners' 16 GB memory and built-in swap;
-      # the runner is then shut down mid-step (#1675), on arm every time and on x86_64 at
-      # times. Extra swap carries the peak.
-      - name: Add swap for the native suite
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          sudo fallocate -l 16G /swapfile-native-suite || sudo dd if=/dev/zero of=/swapfile-native-suite bs=1M count=16384 status=none
-          sudo chmod 600 /swapfile-native-suite
-          sudo mkswap /swapfile-native-suite
-          sudo swapon /swapfile-native-suite
-          free -m
-      - name: Native suite
-        run: ./tools/verify
-        env:
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pw-browsers
-          TRELLIS_BROWSER_SYSTEM_DEPS: ${{ runner.os == 'Linux' && '1' || '' }}
       - name: Build macOS release candidate (Metal enabled)
         if: runner.os == 'macOS'
         env:
           MACOSX_DEPLOYMENT_TARGET: '14.0'
         run: python3 tools/release/release.py build --target ${{ matrix.target }}
-      - name: Metal feature tests
-        if: runner.os == 'macOS'
-        env:
-          MACOSX_DEPLOYMENT_TARGET: '14.0'
-        run: |
-          cargo clippy --locked --all-targets --no-default-features --features metal -- -D warnings
-          cargo nextest run --locked --all-targets --no-fail-fast --no-default-features --features test-support,metal
       - name: Free Linux runner space before container build
         if: runner.os == 'Linux'
         shell: bash
@@ -178,8 +216,10 @@ jobs:
           if-no-files-found: error
 
   publish:
+    # Without a status function in `if`, a needed job that failed, was cancelled or was skipped
+    # skips this one.
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: [validate, candidate]
+    needs: [validate, suite, candidate]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -214,9 +254,9 @@ jobs:
 
           No model weights are bundled. Configure the model path separately; Trellis verifies the pinned model hash.
 
-          macOS binaries are not signed or notarized. After a browser download and extraction, remove quarantine with:
+          macOS binaries are not signed or notarized. After a browser download and extraction, and before installing, remove quarantine with:
           ```sh
-          xattr -d com.apple.quarantine trellis
+          xattr -d com.apple.quarantine trellis trellis-*-driver
           ```
           Downloads via `curl` or `gh release download`, and source builds, are not quarantined.
           NOTES

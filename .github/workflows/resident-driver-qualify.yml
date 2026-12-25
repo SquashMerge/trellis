@@ -219,6 +219,19 @@ jobs:
           name: harness-${{ matrix.driver }}-${{ matrix.target }}
           path: out/
           if-no-files-found: ignore
+      # What the producers and drivers of a failed harness wrote; the job's own log has the ends.
+      # GitHub cancels a job that reaches its time limit, so that counts too.
+      - uses: actions/upload-artifact@v7
+        if: failure() || cancelled()
+        with:
+          name: harness-logs-${{ matrix.driver }}-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/harness/*/logs/
+            ${{ runner.temp }}/harness/*/*.log
+            ${{ runner.temp }}/harness/*/driver-*.stderr
+            ${{ runner.temp }}/harness/*/server/gradle/*.log
+            ${{ runner.temp }}/harness/*/server/gradle/daemon/*/*.log
+          if-no-files-found: ignore
       # Only a job whose every step passed uploads a record.
       - uses: actions/upload-artifact@v7
         with:

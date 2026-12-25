@@ -3633,7 +3633,7 @@ fn fake_daemon_cli(
     listener.set_nonblocking(true).unwrap();
     let mut command = cli(home);
     command
-        .arg(operation)
+        .args(operation.split('_'))
         .arg("--workspace")
         .arg(root)
         .stdout(Stdio::piped())
@@ -3728,19 +3728,22 @@ fn cli_index_waits_past_the_cli_reply_bound_for_its_reply() {
 /// synchronizes the test with the beginning of the reply wait.
 #[test]
 fn cli_read_reply_timeout_is_deadline_exceeded() {
-    let temp = short_temp();
-    let home = temp.path().join("home");
-    fs::create_dir(&home).unwrap();
-    let _daemon = AutoDaemonGuard::for_home(&home);
-    let root = checkout(temp.path(), "silent-read");
-    let (mut status, _stream, _request) = fake_daemon_cli(&home, &root, "status", |command| {
-        command.env("TRELLIS_TEST_CLI_REPLY_BOUND_MS", "100");
-    });
-    let (exit, out, err) = finished(&mut status);
-    assert!(!exit.success());
-    assert!(out.is_empty(), "read returned partial output: {out}");
-    assert!(err.contains("deadline_exceeded"), "{err}");
-    assert!(!err.contains("daemon_unavailable"), "{err}");
+    // `rules check` is what other programs read the rules through (#1903).
+    for operation in ["status", "rules_check"] {
+        let temp = short_temp();
+        let home = temp.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let _daemon = AutoDaemonGuard::for_home(&home);
+        let root = checkout(temp.path(), "silent-read");
+        let (mut read, _stream, _request) = fake_daemon_cli(&home, &root, operation, |command| {
+            command.env("TRELLIS_TEST_CLI_REPLY_BOUND_MS", "100");
+        });
+        let (exit, out, err) = finished(&mut read);
+        assert_eq!(exit.code(), Some(1), "{operation}: {err}");
+        assert!(out.is_empty(), "{operation} returned partial output: {out}");
+        assert!(err.contains("deadline_exceeded"), "{operation}: {err}");
+        assert!(!err.contains("daemon_unavailable"), "{operation}: {err}");
+    }
 }
 
 /// #179: the index wait is still bounded. Its backstop (10 minutes, shrunk

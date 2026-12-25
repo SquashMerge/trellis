@@ -77,7 +77,6 @@ impl Fixture {
         let mut child = self
             .command(env)
             .arg("mcp")
-            .args(["--tools", "all"])
             .arg("--workspace")
             .arg(&self.root)
             .process_group(0)
@@ -193,8 +192,8 @@ impl Mcp {
     fn wait_ready(&mut self) {
         let deadline = Instant::now() + trellis::testing::HANG_BACKSTOP;
         loop {
-            let reply = self.call("trellis_workspace_describe", json!({"schemaVersion":1}));
-            if reply["result"]["structuredContent"]["data"]["indexState"] == "ready" {
+            let reply = self.call("trellis_explore", orient());
+            if reply["result"]["structuredContent"]["data"].is_object() {
                 return;
             }
             assert!(Instant::now() < deadline, "index never ready: {reply}");
@@ -229,25 +228,30 @@ impl Drop for Mcp {
     }
 }
 
+/// A cheap read of the whole checkout.
+fn orient() -> Value {
+    json!({"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]})
+}
+
 /// Exercise the tools whose arguments carry a symbol name, a query, a path and an unknown
 /// tool name, once the index is ready.
 fn exercise(mcp: &mut Mcp) {
     mcp.wait_ready();
-    let found = mcp.call(
-        "trellis_find_symbols",
-        json!({"schemaVersion":1,"query":SYMBOL}),
-    );
+    let found = mcp.call("trellis_search", json!({"schemaVersion":1,"query":SYMBOL}));
     assert!(found["result"]["structuredContent"].is_object(), "{found}");
     mcp.call(
-        "trellis_search_symbols",
-        json!({"schemaVersion":1,"query":QUERY}),
+        "trellis_search",
+        json!({"schemaVersion":1,"query":QUERY,"match":"meaning"}),
     );
     mcp.call(
-        "trellis_read_source",
-        json!({"schemaVersion":1,"path":"src/lib.rs","startLine":1,"endLine":2}),
+        "trellis_explore",
+        json!({"schemaVersion":1,"target":"src/lib.rs","aspects":["source"]}),
     );
-    // An Architecture tool waits for the head's core, so the daemon builds it.
-    mcp.call("trellis_endpoints", json!({"schemaVersion":1}));
+    // An Architecture read waits for the head's core, so the daemon builds it.
+    mcp.call(
+        "trellis_explore",
+        json!({"schemaVersion":1,"target":".","kind":"workspace","aspects":["endpoints"]}),
+    );
     let unknown = mcp.call(TOOL, json!({"schemaVersion":1}));
     assert!(unknown.get("result").or(unknown.get("error")).is_some());
 }
@@ -409,7 +413,7 @@ fn telemetry_exports_labelled_spans_with_the_callers_resource_attributes() {
     assert!(!log.contains("panicked"), "{log}");
     // The relay flushed at exit; the daemon exports on its schedule.
     let spans = collector.wait_for("MCP, index and Architecture spans", |spans| {
-        find(spans, "tools/call trellis_find_symbols", "mcp").is_some()
+        find(spans, "tools/call trellis_search", "mcp").is_some()
             && find(spans, "tools/call unknown", "mcp").is_some()
             && find(spans, "trellis.index", "daemon").is_some()
             && find(spans, "trellis.architecture.build", "daemon").is_some()
@@ -437,13 +441,10 @@ fn telemetry_exports_labelled_spans_with_the_callers_resource_attributes() {
         assert!(span.end >= span.start, "{span:?}");
     }
 
-    let find_call = find(&spans, "tools/call trellis_find_symbols", "mcp").unwrap();
+    let find_call = find(&spans, "tools/call trellis_search", "mcp").unwrap();
     assert_eq!(find_call.kind, 2, "a server span");
     assert_eq!(find_call.label("mcp.method.name"), Some("tools/call"));
-    assert_eq!(
-        find_call.label("gen_ai.tool.name"),
-        Some("trellis_find_symbols")
-    );
+    assert_eq!(find_call.label("gen_ai.tool.name"), Some("trellis_search"));
     assert_eq!(find_call.label("trellis.outcome"), Some("ok"));
     assert!(matches!(
         find_call.attr("trellis.mcp.response_bytes"),
@@ -513,7 +514,7 @@ fn a_silent_collector_drops_spans_rather_than_holding_up_calls_or_exit() {
     // Each call answers before HANG_BACKSTOP (`ask` waits no longer); a synchronous export
     // would hold it for the hour.
     for _ in 0..20 {
-        let reply = mcp.call("trellis_workspace_describe", json!({"schemaVersion":1}));
+        let reply = mcp.call("trellis_explore", orient());
         assert!(
             reply["result"]["structuredContent"]["error"].is_null(),
             "{reply}"

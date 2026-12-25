@@ -1,9 +1,9 @@
 #![cfg(feature = "test-support")]
-//! #1705: Explore answers rule and rule-instance targets itself, as `trellis_rules_check` and
-//! `trellis_rules_explain` would, and names no tool its session does not list.
+//! #1705: Explore answers rule and rule-instance targets itself, with the rows of the whole
+//! rules check and explain, and names no tool its session does not list.
 use crate::explore_catalog::{Checkout, Session, rows, section, success};
 use serde_json::{Value, json};
-use trellis::mcp::catalog::ToolSet;
+use std::collections::BTreeSet;
 
 /// The catalog fixture with an authored rule whose name is also a layer's (`server`), one
 /// that is also an app's (`srv`), and one of its own (`no-calls`).
@@ -34,36 +34,21 @@ const TAGS: [(&str, &str); 4] = [
 async fn explore_workspace_1775_rules_parity_and_atomicity() {
     let rules = rules_text();
     let checkout = Checkout::with_files(&rules_files(&rules)).await;
-    let mut classic = checkout.session(ToolSet::Default);
-    let mut session = checkout.session(ToolSet::Explore);
-    let described = classic.ask("trellis_workspace_describe", json!({"schemaVersion":1}));
-    let basis = described["evidenceBasis"].clone();
+    let mut session = checkout.session();
+    let basis = explore(
+        &mut session,
+        json!({"schemaVersion":1,"target":".","kind":"workspace"}),
+    )["basis"]
+        .clone();
     for paths in [json!([]), json!(["src/lib.rs"]), json!(["absent/**"])] {
+        let mut direct_header = checkout.whole("check", json!({"paths":paths})).await;
         let mut expected = Vec::new();
-        let mut direct_header = Value::Null;
-        let mut offset = json!(0);
-        while !offset.is_null() {
-            let direct = classic.ask(
-                "trellis_rules_check",
-                json!({"schemaVersion":1,
-                "paths":paths,"limit":1,"offset":offset,"expectedBasis":basis}),
+        for (tag, field) in TAGS {
+            let values = with_bases(
+                direct_header[field].as_array().unwrap().clone(),
+                &direct_header["semanticBases"],
             );
-            assert!(direct.get("error").is_none(), "{direct}");
-            direct_header = direct["data"].clone();
-            for (tag, field) in TAGS {
-                let mut values = with_bases(
-                    direct["data"][field].as_array().unwrap().clone(),
-                    &direct["data"]["semanticBases"],
-                );
-                for value in &mut values {
-                    explore_hint(value);
-                    if value.get("nextCall").is_some() {
-                        value["nextCall"]["arguments"]["expectedBasis"] = basis.clone();
-                    }
-                }
-                expected.extend(values.into_iter().map(|row| json!({"type":tag,"row":row})));
-            }
-            offset = direct["data"]["page"]["nextOffset"].clone();
+            expected.extend(values.into_iter().map(|row| json!({"type":tag,"row":row})));
         }
         for field in [
             "instances",
@@ -93,12 +78,13 @@ async fn explore_workspace_1775_rules_parity_and_atomicity() {
             for tagged in checked["rows"].as_array().unwrap() {
                 let tag = tagged["type"].as_str().unwrap();
                 assert!(TAGS.iter().any(|(expected, _)| *expected == tag));
-                let row = with_bases(
+                let mut row = with_bases(
                     vec![tagged["row"].clone()],
                     &checked["meta"]["rules"]["semanticBases"],
                 )
                 .pop()
                 .unwrap();
+                take_hint(&mut row, Some(&basis));
                 actual.push(json!({"type":tag,"row":row}));
             }
             offset = checked["page"]["nextOffset"].clone();
@@ -117,17 +103,14 @@ async fn explore_workspace_1775_rules_parity_and_atomicity() {
         .runtime(&checkout.identity.root_key)
         .unwrap();
     let clock = runtime.clone();
-    let mut deadline = checkout.hooked(
-        ToolSet::Explore,
-        trellis::mcp::TransportHooksForTests {
-            explore: Some(std::sync::Arc::new(move |stage| {
-                if stage == trellis::mcp::explore::Stage::Materialized {
-                    clock.advance_mcp_clock_for_tests(std::time::Duration::from_secs(60));
-                }
-            })),
-            ..Default::default()
-        },
-    );
+    let mut deadline = checkout.hooked(trellis::mcp::TransportHooksForTests {
+        explore: Some(std::sync::Arc::new(move |stage| {
+            if stage == trellis::mcp::explore::Stage::Materialized {
+                clock.advance_mcp_clock_for_tests(std::time::Duration::from_secs(60));
+            }
+        })),
+        ..Default::default()
+    });
     let failed = deadline.explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
         "aspects":["declaration","rules","endpoints"]}));
     assert_eq!(failed["error"]["code"], "deadline_exceeded", "{failed}");
@@ -142,9 +125,7 @@ async fn explore_workspace_1775_rules_parity_and_atomicity() {
             files.push((".trellis/rules.toml", text));
         }
         let checkout = Checkout::with_files(&files).await;
-        let failed = checkout
-            .session(ToolSet::Explore)
-            .explore(json!({"schemaVersion":1,
+        let failed = checkout.session().explore(json!({"schemaVersion":1,
             "target":".","kind":"workspace","aspects":["declaration","rules","endpoints"]}));
         assert_eq!(failed["error"]["code"], code, "{failed}");
         assert!(failed.get("data").is_none());
@@ -154,8 +135,8 @@ async fn explore_workspace_1775_rules_parity_and_atomicity() {
     }
 }
 
-/// Classic may build a narrow fallback when the published whole core is over
-/// budget. Explore deliberately has no such read-side build capability (outside N1–N7).
+/// Explore builds no core of its own when the published whole core is over budget
+/// (outside N1–N7).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_workspace_1775_bounded_core() {
     let temp = tempfile::tempdir().unwrap();
@@ -181,70 +162,25 @@ async fn explore_workspace_1775_bounded_core() {
         .await
         .unwrap();
     let builds = scheduler.architecture_builds_for_tests();
-    let mut classic = checkout.session(ToolSet::Default);
-    let described = classic.ask("trellis_workspace_describe", json!({"schemaVersion":1}));
-    let basis = described["evidenceBasis"].clone();
-    let direct = classic.ask(
-        "trellis_rules_check",
-        json!({"schemaVersion":1,
-        "paths":["web/app.js"],"expectedBasis":basis,"limit":50}),
-    );
-    assert!(direct.get("error").is_none(), "{direct}");
-    assert_eq!(direct["evidenceBasis"], basis);
-    assert!(
-        !direct["data"]["instances"].as_array().unwrap().is_empty(),
-        "{direct}"
-    );
-    let failed = checkout
-        .session(ToolSet::Explore)
-        .explore(json!({"schemaVersion":1,
+    let basis = checkout
+        .session()
+        .explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
+            "aspects":["declaration"]}))["basis"]
+        .clone();
+    let failed = checkout.session().explore(json!({"schemaVersion":1,
         "target":".","kind":"workspace","aspects":["rules"],"paths":["web/app.js"],
         "expectedBasis":basis,"limit":50}));
     assert_eq!(failed["error"]["code"], "bounded_work", "{failed}");
     assert_eq!(failed["error"]["currentBasis"], basis);
     assert!(failed.get("data").is_none());
-    // #1783's known parity gaps: an app target's check, and `structure`.
-    let mut all = checkout.session(ToolSet::All);
-    let mut session = checkout.session(ToolSet::Explore);
-    for (tool, arguments, target, kind, aspect, paths) in [
-        (
-            "trellis_rules_check",
-            json!({"app":"web","paths":["web/app.js"]}),
-            "web/package.json",
-            "app",
-            "rules",
-            json!(["web/app.js"]),
-        ),
-        (
-            "trellis_references",
-            json!({"groupBy":"directory","prefix":"web"}),
-            "web",
-            "directory",
-            "structure",
-            Value::Null,
-        ),
-        (
-            "trellis_references",
-            json!({"groupBy":"package","paths":["web/**"]}),
-            ".",
-            "workspace",
-            "structure",
-            json!(["web/**"]),
-        ),
-        (
-            "trellis_references",
-            json!({"groupBy":"directory","paths":["web/**"]}),
-            "web/package.json",
-            "app",
-            "structure",
-            json!(["web/**"]),
-        ),
+    // #1783: an app target's check, and `structure`, fail the same way.
+    let mut session = checkout.session();
+    for (target, kind, aspect, paths) in [
+        ("web/package.json", "app", "rules", json!(["web/app.js"])),
+        ("web", "directory", "structure", Value::Null),
+        (".", "workspace", "structure", json!(["web/**"])),
+        ("web/package.json", "app", "structure", json!(["web/**"])),
     ] {
-        let mut classic = arguments.clone();
-        classic["schemaVersion"] = json!(1);
-        classic["expectedBasis"] = basis.clone();
-        let classic = all.ask(tool, classic);
-        assert!(classic.get("error").is_none(), "{arguments}: {classic}");
         let mut asked = json!({"schemaVersion":1,"target":target,"kind":kind,
             "aspects":[aspect],"expectedBasis":basis});
         if !paths.is_null() {
@@ -261,7 +197,7 @@ async fn explore_workspace_1775_bounded_core() {
     assert_eq!(
         scheduler.architecture_builds_for_tests(),
         builds,
-        "neither the scoped fallback nor Explore should request another owner core"
+        "Explore should not request another owner core"
     );
 }
 
@@ -293,22 +229,29 @@ fn with_bases(mut rows: Vec<Value>, bases: &Value) -> Vec<Value> {
     rows
 }
 
-/// What a `trellis_rules_explain` hint becomes in an Explore session.
-fn explore_hint(row: &mut Value) {
-    let Some(call) = row.get_mut("nextCall") else {
+/// Take a sampled row's hint, after checking that it is the Explore call that explains the row.
+fn take_hint(row: &mut Value, basis: Option<&Value>) {
+    let Some(call) = row.as_object_mut().unwrap().remove("nextCall") else {
+        assert!(row["omittedEvidence"].as_u64().unwrap_or(0) == 0, "{row}");
         return;
     };
-    assert_eq!(call["tool"], "trellis_rules_explain");
-    let explain = call["arguments"].clone();
-    let mut instance = json!({"target":explain["target"]});
-    if let Some(destination) = explain.get("destination") {
-        instance["destination"] = destination.clone();
+    assert_eq!(call["tool"], "trellis_explore");
+    let mut instance = json!({"target":row["target"]});
+    if !row["destination"].is_null() {
+        instance["destination"] = row["destination"].clone();
     }
-    *call = json!({"tool":"trellis_explore","arguments":{"schemaVersion":1,
-        "target":explain["rule"],"kind":"rule","instance":instance,"limit":explain["limit"]}});
+    // The limit that lists every reference, up to the most a call can have.
+    let references =
+        row["evidence"].as_array().unwrap().len() as u64 + row["omittedEvidence"].as_u64().unwrap();
+    let mut expected = json!({"schemaVersion":1,"target":row["rule"],"kind":"rule",
+        "instance":instance,"limit":references.min(50)});
+    if let Some(basis) = basis {
+        expected["expectedBasis"] = basis.clone();
+    }
+    assert_eq!(call["arguments"], expected, "{row}");
 }
 
-/// Every tool name an answer carries, as a `tool` field or in any text, is Explore's.
+/// Every `tool` field an answer carries is Explore's, and its texts name no removed tool.
 pub(crate) fn names_only_explore(answer: &Value) {
     fn walk(value: &Value, answer: &Value) {
         match value {
@@ -325,7 +268,11 @@ pub(crate) fn names_only_explore(answer: &Value) {
                         .chars()
                         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                         .collect();
-                    assert_eq!(name, "trellis_explore", "{text}: {answer}");
+                    // The message for a removed tool's name offers search as well.
+                    assert!(
+                        ["trellis_explore", "trellis_search"].contains(&name.as_str()),
+                        "{text}: {answer}"
+                    );
                 }
             }
             _ => {}
@@ -340,28 +287,20 @@ fn explore(session: &mut Session, arguments: Value) -> Value {
     answer
 }
 
-/// A rule target's rows are `trellis_rules_check`'s rows of that rule, its hints Explore's.
+/// A rule target's rows are the whole check's rows of that rule.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_rules_rule_target_equals_check_rows() {
     let rules = rules_text();
     let checkout = Checkout::with_files(&rules_files(&rules)).await;
-    let mut session = checkout.session(ToolSet::Explore);
-    // Every page of the standalone check, each row with its page's bases.
-    let mut all = checkout.session(ToolSet::All);
+    let mut session = checkout.session();
+    // The whole check, each row with its bases.
+    let whole = checkout.whole("check", json!({})).await;
     let mut check: Vec<(&str, Value)> = Vec::new();
-    let mut offset = json!(0);
-    while !offset.is_null() {
-        let page = all.ask(
-            "trellis_rules_check",
-            json!({"schemaVersion":1,"limit":50,"offset":offset}),
-        );
-        for (_, field) in TAGS {
-            let rows = page["data"][field].as_array().unwrap().clone();
-            for row in with_bases(rows, &page["data"]["semanticBases"]) {
-                check.push((field, row));
-            }
+    for (_, field) in TAGS {
+        let rows = whole[field].as_array().unwrap().clone();
+        for row in with_bases(rows, &whole["semanticBases"]) {
+            check.push((field, row));
         }
-        offset = page["data"]["page"]["nextOffset"].clone();
     }
     for (target, kind) in [
         ("$layers", None),
@@ -408,7 +347,7 @@ async fn explore_rules_rule_target_equals_check_rows() {
         };
         for (tag, field) in TAGS {
             // Support rows stay whole; instances are the rule's.
-            let mut expected: Vec<Value> = check
+            let expected: Vec<Value> = check
                 .iter()
                 .filter(|(from, row)| {
                     *from == field
@@ -417,21 +356,22 @@ async fn explore_rules_rule_target_equals_check_rows() {
                 })
                 .map(|(_, row)| row.clone())
                 .collect();
-            expected.iter_mut().for_each(explore_hint);
-            assert_eq!(explored(tag), expected, "{target} {field}");
+            let mut got = explored(tag);
+            got.iter_mut().for_each(|row| take_hint(row, None));
+            assert_eq!(got, expected, "{target} {field}");
         }
         assert!(!explored("rule_instance").is_empty(), "{target}");
     }
 }
 
-/// A rule instance's rows are `trellis_rules_explain`'s for the same arguments: evidence,
-/// unknowns, exceptions and `omittedEvidence`, byte for byte.
+/// A rule instance's rows are the explain read's for the same arguments (what
+/// `trellis rules explain` prints): evidence, unknowns, exceptions and `omittedEvidence`, byte
+/// for byte.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_rules_instance_equals_explain() {
     let rules = rules_text();
     let checkout = Checkout::with_files(&rules_files(&rules)).await;
-    let mut session = checkout.session(ToolSet::Explore);
-    let mut all = checkout.session(ToolSet::All);
+    let mut session = checkout.session();
     for rule in ["$layers", "no-calls"] {
         let answer = explore(
             &mut session,
@@ -453,7 +393,7 @@ async fn explore_rules_instance_equals_explain() {
         for limit in [None, Some(1), Some(50)] {
             let mut arguments = json!({"schemaVersion":1,"target":rule,"kind":"rule",
                 "instance":instance,"detail":"full"});
-            let mut explain = json!({"schemaVersion":1,"rule":rule,"target":instance["target"]});
+            let mut explain = json!({"rule":rule,"target":instance["target"]});
             if let Some(destination) = instance.get("destination") {
                 explain["destination"] = destination.clone();
             }
@@ -465,15 +405,13 @@ async fn explore_rules_instance_equals_explain() {
             success(&answer);
             assert_eq!(answer["data"]["resolved"]["identity"]["instance"], instance);
             let rules = section(&answer, "rules");
-            let explained = all.ask("trellis_rules_explain", explain);
-            assert!(explained.get("error").is_none(), "{explained}");
-            assert_eq!(explained["data"]["page"]["nextOffset"], Value::Null);
+            let explained = checkout.whole("explain", explain).await;
             assert_eq!(rules["page"]["nextOffset"], Value::Null);
             for (tag, field) in TAGS {
                 let got = with_bases(rows(rules, tag), &rules["meta"]["rules"]["semanticBases"]);
                 let expected = with_bases(
-                    explained["data"][field].as_array().unwrap().clone(),
-                    &explained["data"]["semanticBases"],
+                    explained[field].as_array().unwrap().clone(),
+                    &explained["semanticBases"],
                 );
                 assert_eq!(
                     serde_json::to_string(&got).unwrap(),
@@ -507,13 +445,370 @@ async fn explore_rules_instance_equals_explain() {
     assert_eq!(answer["error"]["code"], "not_found", "{answer}");
 }
 
+/// #985: a check row samples one reference. Its hint's `limit` has Explore list them all, past
+/// the five that an explained instance has without a `limit`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_rules_instance_limit_lists_more_than_the_default_sample() {
+    let checkout = Checkout::with_files(&[
+        ("app_main.js", "export const y = 1;\n"),
+        ("lib_000.js", &"import './app_main.js';\n".repeat(8)),
+        (
+            ".trellis/rules.toml",
+            "version = 1\n[layers.app]\norder = 1\npaths = [\"app_main.js\"]\n\
+             [layers.lib]\norder = 2\npaths = [\"lib_*.js\"]\n",
+        ),
+    ])
+    .await;
+    let mut session = checkout.session();
+    let pair = |answer: &Value| {
+        success(answer);
+        rows(section(answer, "rules"), "rule_instance")
+            .into_iter()
+            .find(|row| row["destination"]["path"] == "app_main.js")
+            .unwrap_or_else(|| panic!("no lib to app instance: {answer}"))
+    };
+    let lines = |row: &Value| -> BTreeSet<u64> {
+        let evidence = row["evidence"].as_array().unwrap();
+        let lines: BTreeSet<_> = evidence
+            .iter()
+            .map(|site| site["lines"]["start"].as_u64().unwrap())
+            .collect();
+        // Each entry is a different reference.
+        assert_eq!(lines.len(), evidence.len(), "{row}");
+        lines
+    };
+    let listed = explore(
+        &mut session,
+        json!({"schemaVersion":1,"target":"$layers","detail":"full","limit":50}),
+    );
+    let sampled = pair(&listed);
+    assert_eq!(sampled["referenceCount"], 8, "{sampled}");
+    assert_eq!(lines(&sampled).len(), 1, "{sampled}");
+    assert_eq!(sampled["omittedEvidence"], 7, "{sampled}");
+
+    let hint = sampled["nextCall"]["arguments"].clone();
+    assert_eq!(hint["limit"], 8, "{sampled}");
+    let answer = explore(&mut session, hint.clone());
+    assert_eq!(pair(&answer)["evidence"].as_array().unwrap().len(), 8);
+    for (limit, kept) in [(Some(8), 8), (Some(50), 8), (Some(6), 6), (None, 5)] {
+        let mut arguments = hint.clone();
+        arguments["detail"] = json!("full");
+        match limit {
+            Some(limit) => arguments["limit"] = json!(limit),
+            None => drop(arguments.as_object_mut().unwrap().remove("limit")),
+        }
+        let row = pair(&explore(&mut session, arguments));
+        assert_eq!(row["referenceCount"], 8, "{limit:?}: {row}");
+        assert_eq!(lines(&row).len(), kept, "{limit:?}: {row}");
+        assert_eq!(row["omittedEvidence"], 8 - kept, "{limit:?}: {row}");
+        assert_eq!(row["evidence"][0], sampled["evidence"][0], "{limit:?}");
+    }
+}
+
+/// #1903: `groupBy:"declaration"` in a rule `instance` sums that instance's references by the
+/// declaration that owns them. The section pages the groups.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_rules_instance_sums_references_by_declaration() {
+    const ONCE: usize = 22;
+    let mut source = String::from(
+        "use crate::db::save;\npub fn often() { crate::db::save(); crate::db::save(); crate::db::save(); }\n",
+    );
+    for index in 0..ONCE {
+        source.push_str(&format!(
+            "pub fn once{index:02}() {{ crate::db::save(); }}\n"
+        ));
+    }
+    source.push_str("#[cfg(test)]\nmod tests { fn check() { crate::db::save(); } }\n");
+    let checkout = Checkout::with_files(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"srv\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/lib.rs", "mod app;\nmod db;\n"),
+        ("src/db.rs", "pub fn save() {}\n"),
+        ("src/app.rs", &source),
+        (
+            ".trellis/rules.toml",
+            "version = 1\n[layers.db]\norder = 1\npaths = [\"src/db.rs\"]\n\
+             [layers.app]\norder = 2\npaths = [\"src/app.rs\"]\n",
+        ),
+    ])
+    .await;
+    let mut session = checkout.session();
+    let listed = explore(
+        &mut session,
+        json!({"schemaVersion":1,"target":"$layers","detail":"full","limit":50}),
+    );
+    let row = rows(section(&listed, "rules"), "rule_instance")
+        .into_iter()
+        .find(|row| {
+            row["target"]["path"] == "src/app.rs" && row["destination"]["path"] == "src/db.rs"
+        })
+        .unwrap_or_else(|| panic!("no app to db instance: {listed}"));
+    let instance = json!({"target":row["target"],"destination":row["destination"],
+        "groupBy":"declaration"});
+    let basis = listed["basis"].clone();
+    // The largest first, then by position; what no declaration owns comes last.
+    let mut names = vec![json!("often")];
+    names.extend((0..ONCE).map(|index| json!(format!("once{index:02}"))));
+    names.push(Value::Null);
+    let total = names.len();
+
+    // Every group of both rows, page by page; each page keeps both rows.
+    let mut walk = |detail: &str, limit: Option<usize>| {
+        let (mut production, mut tests) = (Vec::new(), Vec::new());
+        let mut offset = 0;
+        loop {
+            let mut arguments = json!({"schemaVersion":1,"target":"$layers","kind":"rule",
+                "instance":instance,"detail":detail,"aspects":["rules"],"offset":offset,
+                "expectedBasis":basis});
+            if let Some(limit) = limit {
+                arguments["limit"] = json!(limit);
+            }
+            let answer = explore(&mut session, arguments);
+            success(&answer);
+            let rules = section(&answer, "rules");
+            assert_eq!(rules["page"]["offset"], offset, "{answer}");
+            assert_eq!(rules["page"]["total"], total, "{answer}");
+            let production_rows = rows(rules, "rule_instance");
+            let test_rows = rows(rules, "rule_test_only");
+            assert_eq!((production_rows.len(), test_rows.len()), (1, 1), "{answer}");
+            let page = production_rows[0]["declarationGroups"]["groups"]
+                .as_array()
+                .unwrap()
+                .clone();
+            assert!(
+                !page.is_empty() && page.len() <= limit.unwrap_or(20),
+                "{answer}"
+            );
+            production.extend(page);
+            // A compact row past its last group has no `groups`.
+            let page = test_rows[0]["declarationGroups"]["groups"].as_array();
+            tests.extend(page.into_iter().flatten().cloned());
+            let summary = &production_rows[0]["declarationGroups"];
+            assert_eq!(summary["totalGroups"], total);
+            let shown: u64 = summary["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|group| group["referenceCount"].as_u64().unwrap())
+                .sum();
+            // `often` has three references and each other group one.
+            assert_eq!(summary["omittedReferences"], total as u64 + 2 - shown);
+            match rules["page"]["nextOffset"].as_u64() {
+                Some(next) => {
+                    assert_eq!(next as usize, production.len(), "{answer}");
+                    offset = next as usize;
+                }
+                None => return (production, tests),
+            }
+        }
+    };
+    let (full, full_tests) = walk("full", None);
+    // Pages of 6 end exactly at the last group, and a page never has more than 20 of them.
+    for limit in [5, 6, 50] {
+        assert_eq!(
+            walk("full", Some(limit)),
+            (full.clone(), full_tests.clone()),
+            "{limit}"
+        );
+    }
+    let (compact, compact_tests) = walk("compact", None);
+    assert_eq!(
+        walk("compact", Some(6)),
+        (compact.clone(), compact_tests.clone())
+    );
+    let mut summaries = |detail: &str, limit: usize, offset: usize| {
+        let answer = explore(
+            &mut session,
+            json!({"schemaVersion":1,"target":"$layers","kind":"rule","instance":instance,
+                "detail":detail,"aspects":["rules"],"limit":limit,"offset":offset,
+                "expectedBasis":basis}),
+        );
+        success(&answer);
+        let rules = section(&answer, "rules");
+        ["rule_instance", "rule_test_only"].map(|tag| {
+            let row = rows(rules, tag).remove(0);
+            let evidence = row["evidence"].as_array().unwrap().len();
+            let mut summary = row["declarationGroups"].clone();
+            let groups = summary.as_object_mut().unwrap().remove("groups");
+            let groups = groups.map(|groups| groups.as_array().unwrap().len());
+            (evidence, groups, summary)
+        })
+    };
+    let paged = |(offset, next, omitted): (usize, Option<usize>, usize),
+                 (total, references, left): (usize, usize, usize)| {
+        json!({"groupLimit":20,"offset":offset,"nextOffset":next,"totalGroups":total,
+            "omittedGroups":omitted,"referenceCount":references,"omittedReferences":left})
+    };
+    // Each row counts its own groups; the test row's one group is on the first page.
+    assert_eq!(
+        summaries("full", 6, 0),
+        [
+            (6, Some(6), paged((0, Some(6), 18), (total, 26, 18))),
+            (1, Some(1), paged((0, None, 0), (1, 1, 0))),
+        ]
+    );
+    assert_eq!(
+        summaries("full", 6, 18),
+        [
+            (6, Some(6), paged((18, None, 18), (total, 26, 20))),
+            (1, Some(0), paged((18, None, 1), (1, 1, 1))),
+        ]
+    );
+    // The page right after the last group has the rows, and no group.
+    assert_eq!(
+        summaries("full", 6, total),
+        [
+            (6, Some(0), paged((total, None, total), (total, 26, 26))),
+            (1, Some(0), paged((total, None, 1), (1, 1, 1))),
+        ]
+    );
+    // A compact row leaves out an empty list and a zero. A limit above 20 lists all 26
+    // references, and still 20 groups a page.
+    let slim = |total: usize, left: usize| match left {
+        0 => json!({"totalGroups":total}),
+        left => json!({"totalGroups":total,"omittedReferences":left}),
+    };
+    assert_eq!(
+        summaries("compact", 50, 0),
+        [(26, Some(20), slim(total, 4)), (1, Some(1), slim(1, 0)),]
+    );
+    assert_eq!(
+        summaries("compact", 6, 0),
+        [(6, Some(6), slim(total, 18)), (1, Some(1), slim(1, 0)),]
+    );
+    assert_eq!(
+        summaries("compact", 6, total),
+        [(6, None, slim(total, 26)), (1, None, slim(1, 1))]
+    );
+
+    let named: Vec<_> = full
+        .iter()
+        .map(|group| group["declaration"]["name"].clone())
+        .collect();
+    assert_eq!(named, names);
+    assert_eq!(full_tests.len(), 1);
+    assert_eq!(full_tests[0]["declaration"]["name"], "check");
+    let owned = |name: &str, count: usize| {
+        json!({"owner":format!("src/app.rs::{name}"),"referenceCount":count,
+            "kindCounts":{"call":count}})
+    };
+    let mut expected = vec![owned("often", 3)];
+    expected.extend((0..ONCE).map(|index| owned(&format!("once{index:02}"), 1)));
+    expected.push(json!({"referenceCount":1,"kindCounts":{"import":1}}));
+    assert_eq!(compact, expected);
+    assert_eq!(compact_tests, [owned("tests::check", 1)]);
+
+    // Without the row's destination there is no such instance, and the message says what to pass.
+    let answer = explore(
+        &mut session,
+        json!({"schemaVersion":1,"target":"$layers","kind":"rule",
+            "instance":{"target":row["target"],"groupBy":"declaration"}}),
+    );
+    assert_eq!(answer["error"]["code"], "not_found", "{answer}");
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert!(message.contains("`destination`"), "{message}");
+    let mut past = json!({"schemaVersion":1,"target":"$layers","kind":"rule",
+        "instance":instance,"aspects":["rules"],"offset":total + 1});
+    let answer = explore(&mut session, past.clone());
+    assert_eq!(answer["error"]["code"], "range_too_large", "{answer}");
+    past["offset"] = json!(0);
+    past["instance"]["groupBy"] = json!("file");
+    let answer = explore(&mut session, past);
+    assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
+    // An endpoint's `instance` takes no `groupBy`. Without it this one is valid, and is of no
+    // rules file that the checkout has.
+    let mut endpoint = json!({"schemaVersion":1,"target":"GET /health","kind":"endpoint",
+        "instance":{"ordinal":0,"configuration":null},"expectedBasis":basis});
+    let answer = explore(&mut session, endpoint.clone());
+    assert_eq!(answer["error"]["code"], "revision_conflict", "{answer}");
+    endpoint["instance"]["groupBy"] = json!("declaration");
+    let answer = explore(&mut session, endpoint);
+    assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
+}
+
+/// Groups too long for one page end it early. The next page starts with the first group left
+/// out, and the counts are those of the groups that the page lists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_rules_declaration_groups_cut_by_bytes_resume_where_they_ended() {
+    let names: Vec<String> = (0..20)
+        .map(|index| format!("caller_{index:02}_{}", "x".repeat(900)))
+        .collect();
+    let source: String = names
+        .iter()
+        .map(|name| format!("pub fn {name}() {{ crate::db::save(); }}\n"))
+        .collect();
+    let checkout = Checkout::with_files(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"srv\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/lib.rs", "mod app;\nmod db;\n"),
+        ("src/db.rs", "pub fn save() {}\n"),
+        ("src/app.rs", &source),
+        (
+            ".trellis/rules.toml",
+            "version = 1\n[layers.db]\norder = 1\npaths = [\"src/db.rs\"]\n\
+             [layers.app]\norder = 2\npaths = [\"src/app.rs\"]\n",
+        ),
+    ])
+    .await;
+    let mut session = checkout.session();
+    let listed = explore(
+        &mut session,
+        json!({"schemaVersion":1,"target":"$layers","detail":"full","limit":50}),
+    );
+    let row = rows(section(&listed, "rules"), "rule_instance")
+        .into_iter()
+        .find(|row| row["target"]["path"] == "src/app.rs")
+        .unwrap_or_else(|| panic!("no app to db instance: {listed}"));
+    let mut arguments = json!({"schemaVersion":1,"target":"$layers","kind":"rule",
+        "instance":{"target":row["target"],"destination":row["destination"],
+            "groupBy":"declaration"},
+        "detail":"full","aspects":["rules"],"offset":0,"expectedBasis":listed["basis"]});
+    let mut found = Vec::new();
+    let mut pages = 0;
+    loop {
+        let answer = explore(&mut session, arguments.clone());
+        success(&answer);
+        let rules = section(&answer, "rules");
+        let summary = &rows(rules, "rule_instance")[0]["declarationGroups"];
+        let groups = summary["groups"].as_array().unwrap();
+        let start = found.len();
+        found.extend(
+            groups
+                .iter()
+                .map(|group| group["declaration"]["name"].as_str().unwrap().to_owned()),
+        );
+        pages += 1;
+        let more = found.len() < names.len();
+        let next = more.then_some(found.len());
+        assert!(!groups.is_empty(), "{answer}");
+        assert_eq!(
+            rules["page"],
+            json!({"offset":start,"nextOffset":next,"total":20})
+        );
+        assert_eq!(summary["offset"], start);
+        assert_eq!(summary["nextOffset"], json!(next));
+        assert_eq!(summary["omittedGroups"], 20 - groups.len());
+        assert_eq!(summary["omittedReferences"], 20 - groups.len());
+        if !more {
+            break;
+        }
+        arguments["offset"] = json!(found.len());
+    }
+    assert!(pages > 1, "the bytes cut a page of 20");
+    assert_eq!(found, names);
+}
+
 /// A layer or app sharing a rule's name resolves as itself unless `kind:"rule"` is given;
 /// a name no rule has is a typed miss, with rule suggestions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_rules_routing_is_deterministic() {
     let rules = rules_text();
     let checkout = Checkout::with_files(&rules_files(&rules)).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     for (target, kind) in [("server", "layer"), ("srv", "app")] {
         let answer = explore(&mut session, json!({"schemaVersion":1,"target":target}));
         success(&answer);
@@ -625,7 +920,7 @@ async fn explore_rules_routing_is_deterministic() {
 async fn explore_rules_answers_name_only_explore() {
     let rules = rules_text();
     let checkout = Checkout::with_files(&rules_files(&rules)).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     let mut hints = 0;
     for target in [
         "src/lib.rs::target",
@@ -642,8 +937,7 @@ async fn explore_rules_answers_name_only_explore() {
         "no-calls",
         ".trellis/rules.toml",
         "./.trellis/rules.toml",
-        "trellis_rules_explain",
-        "trellis_rules_check",
+        "trellis_explore",
         "src/",
         "no_such_thing",
     ] {
@@ -677,7 +971,7 @@ async fn explore_rules_answers_name_only_explore() {
         ),
     ])
     .await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     for target in ["lib", "app", "lib_000.js", "$layers", "$external"] {
         for detail in ["compact", "full"] {
             let answer = explore(
@@ -712,7 +1006,7 @@ async fn explore_rules_instance_reads_only_the_captured_rules_file() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let rules = rules_text();
     let checkout = Checkout::with_files(&rules_files(&rules)).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     let instance = first_instance(&mut session);
     let arguments =
         json!({"schemaVersion":1,"target":"no-calls","instance":instance,"detail":"full"});
@@ -730,13 +1024,10 @@ async fn explore_rules_instance_reads_only_the_captured_rules_file() {
             std::fs::write(&path, &edited).unwrap();
         }
     });
-    let mut hooked = checkout.hooked(
-        ToolSet::Explore,
-        trellis::mcp::TransportHooksForTests {
-            explore: Some(hook),
-            ..Default::default()
-        },
-    );
+    let mut hooked = checkout.hooked(trellis::mcp::TransportHooksForTests {
+        explore: Some(hook),
+        ..Default::default()
+    });
     let answer = explore(&mut hooked, arguments);
     assert!(fired.load(Ordering::Acquire));
     success(&answer);
@@ -764,7 +1055,7 @@ async fn explore_rules_instance_never_requests_a_core() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let rules = rules_text();
     let checkout = Checkout::with_files(&rules_files(&rules)).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     let instance = first_instance(&mut session);
     let runtime = checkout
         .registry

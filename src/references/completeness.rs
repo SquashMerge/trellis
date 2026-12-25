@@ -128,7 +128,7 @@ pub(crate) struct Scope {
     pub limits: Vec<&'static str>,
 }
 
-/// #1856: the note and warning of a `trellis_references` answer that searched no file, naming
+/// #1856: the note and warning of a references answer that searched no file, naming
 /// the filters its `arguments` gave.
 pub(crate) fn no_file(arguments: &Value) -> String {
     let given: Vec<_> = ["paths", "prefix", "app"]
@@ -165,15 +165,6 @@ pub(crate) fn no_relation_file(relation: &str) -> String {
 pub(crate) fn no_target_file(aspect: &str) -> String {
     format!("`{aspect}` is empty: `paths` leave out every file of the target.")
 }
-
-/// Every limit code, closed.
-pub(crate) const LIMIT_CODES: [&str; 5] = [
-    "structuralConventions",
-    "rustNames",
-    "javascriptNames",
-    "pythonNames",
-    "javaNames",
-];
 
 /// The limit codes, in the order of the answer's `limitations`, with the languages each
 /// covers (#1672's compact codes).

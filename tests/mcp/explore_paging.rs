@@ -3,7 +3,6 @@
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_metrics_1775_byte_fit_and_failures() {
     use crate::explore_catalog::{Checkout, rows, section, success};
-    use trellis::mcp::catalog::ToolSet;
     let names: Vec<_> = (0..40)
         .map(|at| format!("f{at:02}_{}", "x".repeat(1200)))
         .collect();
@@ -12,7 +11,7 @@ async fn explore_metrics_1775_byte_fit_and_failures() {
         .map(|name| format!("function {name}(x) {{ return x; }}\n"))
         .collect::<String>();
     let checkout = Checkout::with_files(&[("a.js", &source)]).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     for detail in ["compact", "full"] {
         let mut offset = 0;
         let mut basis = Value::Null;
@@ -55,9 +54,7 @@ async fn explore_metrics_1775_byte_fit_and_failures() {
     let huge = format!("function f{}() {{}}\n", "x".repeat(70_000));
     let checkout = Checkout::with_files(&[("a.js", &huge)]).await;
     for detail in ["compact", "full"] {
-        let failed = checkout
-            .session(ToolSet::Explore)
-            .explore(json!({"schemaVersion":1,
+        let failed = checkout.session().explore(json!({"schemaVersion":1,
             "target":".","kind":"workspace","aspects":["metrics"],"detail":detail}));
         assert_eq!(failed["error"]["code"], "range_too_large", "{failed}");
         assert!(failed.get("data").is_none());
@@ -71,18 +68,14 @@ async fn explore_metrics_1775_byte_fit_and_failures() {
         .map(|(path, text)| (path.as_str(), *text))
         .collect();
     let checkout = Checkout::with_files(&borrowed).await;
-    let compact = checkout
-        .session(ToolSet::Explore)
-        .explore(json!({"schemaVersion":1,
+    let compact = checkout.session().explore(json!({"schemaVersion":1,
         "target":".","kind":"workspace","aspects":["metrics"]}));
     success(&compact);
     assert_eq!(
         section(&compact, "metrics")["meta"]["metrics"]["partialFileCount"],
         400
     );
-    let full = checkout
-        .session(ToolSet::Explore)
-        .explore(json!({"schemaVersion":1,
+    let full = checkout.session().explore(json!({"schemaVersion":1,
         "target":".","kind":"workspace","aspects":["metrics"],"detail":"full"}));
     assert_eq!(full["error"]["code"], "range_too_large", "{full}");
     assert!(full.get("data").is_none());
@@ -108,9 +101,7 @@ async fn explore_metrics_1775_byte_fit_and_failures() {
         .unwrap();
     let scheduler = runtime.browser_scheduler().unwrap();
     let builds = scheduler.architecture_builds_for_tests();
-    let native = checkout
-        .session(ToolSet::Explore)
-        .explore(json!({"schemaVersion":1,
+    let native = checkout.session().explore(json!({"schemaVersion":1,
         "target":".","kind":"workspace","aspects":["metrics"]}));
     success(&native);
     assert_eq!(scheduler.architecture_builds_for_tests(), builds);
@@ -125,15 +116,12 @@ async fn explore_metrics_1775_byte_fit_and_failures() {
     for (target, kind) in [("local", "layer"), ("package.json", "app")] {
         let clock = runtime.clone();
         let failed = checkout
-            .hooked(
-                ToolSet::Explore,
-                trellis::mcp::TransportHooksForTests {
-                    paused_clock_for_tests: Some(std::sync::Arc::new(move || {
-                        clock.mcp_call_clock_now_for_tests()
-                    })),
-                    ..Default::default()
-                },
-            )
+            .hooked(trellis::mcp::TransportHooksForTests {
+                paused_clock_for_tests: Some(std::sync::Arc::new(move || {
+                    clock.mcp_call_clock_now_for_tests()
+                })),
+                ..Default::default()
+            })
             .explore(json!({"schemaVersion":1,
             "target":target,"kind":kind,"aspects":["metrics"]}));
         assert_eq!(failed["error"]["code"], "building", "{failed}");
@@ -144,20 +132,17 @@ async fn explore_metrics_1775_byte_fit_and_failures() {
     }
     let clock = runtime.clone();
     let transport_clock = runtime.clone();
-    let mut deadline = checkout.hooked(
-        ToolSet::Explore,
-        trellis::mcp::TransportHooksForTests {
-            paused_clock_for_tests: Some(std::sync::Arc::new(move || {
-                transport_clock.mcp_call_clock_now_for_tests()
-            })),
-            explore: Some(std::sync::Arc::new(move |stage| {
-                if stage == trellis::mcp::explore::Stage::Materialized {
-                    clock.advance_mcp_clock_for_tests(std::time::Duration::from_secs(60));
-                }
-            })),
-            ..Default::default()
-        },
-    );
+    let mut deadline = checkout.hooked(trellis::mcp::TransportHooksForTests {
+        paused_clock_for_tests: Some(std::sync::Arc::new(move || {
+            transport_clock.mcp_call_clock_now_for_tests()
+        })),
+        explore: Some(std::sync::Arc::new(move |stage| {
+            if stage == trellis::mcp::explore::Stage::Materialized {
+                clock.advance_mcp_clock_for_tests(std::time::Duration::from_secs(60));
+            }
+        })),
+        ..Default::default()
+    });
     let failed = deadline.explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
         "aspects":["declaration","metrics"]}));
     assert_eq!(failed["error"]["code"], "deadline_exceeded", "{failed}");
@@ -166,13 +151,12 @@ async fn explore_metrics_1775_byte_fit_and_failures() {
 
 use crate::explore_catalog::{Checkout, Session, section, success};
 use serde_json::{Value, json};
-use trellis::mcp::catalog::ToolSet;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_workspace_1775_declaration_cursor_and_fit() {
     use crate::explore_catalog::rows;
     let checkout = Checkout::new().await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     for detail in ["compact", "full"] {
         let whole = bounded_explore(
             &mut session,
@@ -243,7 +227,7 @@ async fn explore_workspace_1775_declaration_cursor_and_fit() {
         .map(|(path, text)| (path.as_str(), text.as_str()))
         .collect();
     let checkout = Checkout::with_files(&files).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     let first = bounded_explore(
         &mut session,
         json!({"schemaVersion":1,
@@ -279,9 +263,7 @@ async fn explore_workspace_1775_declaration_cursor_and_fit() {
         ("index.js", "export function a() {}\n"),
     ])
     .await;
-    let failed = checkout
-        .session(ToolSet::Explore)
-        .explore(json!({"schemaVersion":1,
+    let failed = checkout.session().explore(json!({"schemaVersion":1,
         "target":".","kind":"workspace","detail":"full","limit":1}));
     assert_eq!(failed["error"]["code"], "range_too_large", "{failed}");
     assert!(failed.get("data").is_none());
@@ -308,7 +290,7 @@ fn page_rows(answer: &Value, aspect: &str) -> Vec<Value> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_paging_sections_continue_independently() {
     let checkout = Checkout::new().await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     let first = session.explore(json!({"schemaVersion":1,"target":"src","limit":2}));
     success(&first);
     for aspect in ["declaration", "references", "rules"] {
@@ -341,7 +323,7 @@ async fn explore_paging_sections_continue_independently() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_paging_offset_rules() {
     let checkout = Checkout::new().await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     for arguments in [
         json!({"schemaVersion":1,"target":"target","offset":0}),
         json!({"schemaVersion":1,"target":"target","aspects":["callers","declaration"],"offset":0}),
@@ -366,7 +348,7 @@ async fn explore_paging_offset_rules() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_paging_answers_are_deterministic() {
     let checkout = Checkout::new().await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     for target in ["target", "src/lib.rs", "src", "srv", "GET /health", "web"] {
         let request = json!({"schemaVersion":1,"target":target,
             "aspects":["declaration","callers","callees","references","rules","endpoints","source"]});
@@ -403,7 +385,7 @@ async fn explore_paging_over_budget_cut_is_disclosed_and_resumable() {
         .collect();
     files.push(("src/many.rs", &many));
     let checkout = Checkout::with_files(&files).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     let mut arguments = json!({"schemaVersion":1,"target":"src/lib.rs::target",
         "aspects":["declaration","callers"],"limit":50});
     let compact = assert_over_budget_is_resumable(&mut session, arguments.clone());
@@ -474,7 +456,7 @@ async fn explore_paging_source_byte_bound_applies_to_both_detail_modes() {
     let line = format!("// {}\n", "x".repeat(1000));
     let source = line.repeat(40);
     let checkout = Checkout::with_files(&[("a.rs", &source)]).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     let mut args = json!({"schemaVersion":1,"target":"a.rs","kind":"file","aspects":["source"],
         "limit":50});
     for detail in [None, Some("full")] {
@@ -529,7 +511,7 @@ async fn explore_paging_shared_layer_policy_rows_page_compactly() {
         .map(|(path, text)| (path.as_str(), text.as_str()))
         .collect();
     let checkout = Checkout::with_files(&files).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     let target = json!({"schemaVersion":1,"target":"shared","kind":"layer","aspects":["rules"]});
     let first = bounded_explore(&mut session, target.clone());
     success(&first);
@@ -586,7 +568,6 @@ async fn explore_call_page_continues_after_native_rows() {
     use crate::explore_catalog::{Checkout, codes, completeness, section, success, typed_rows};
     use crate::graph_query_store::ReferenceCheckout;
     use serde_json::json;
-    use trellis::mcp::catalog::ToolSet;
 
     let ReferenceCheckout {
         temp,
@@ -595,7 +576,7 @@ async fn explore_call_page_continues_after_native_rows() {
         ..
     } = ReferenceCheckout::publish(true);
     let checkout = Checkout::published(temp, identity, topology).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     for detail in ["compact", "full"] {
         let mut arguments = json!({"schemaVersion":1,"kind":"symbol","target":"src/lib.rs::caller",
             "aspects":["callees"],"limit":1,"detail":detail});
@@ -610,7 +591,7 @@ async fn explore_call_page_continues_after_native_rows() {
             json!({"offset":0,"nextOffset":1,"total":2})
         );
         // #1783: a page with a next offset is never the whole section, and the labels say so
-        // too, as the classic call tools' do. A compact answer's are the envelope's (#1852).
+        // too. A compact answer's are the envelope's (#1852).
         assert_eq!(first_answer["truncated"], true);
         assert_eq!(first_answer["truncationReason"], "limit");
         if detail == "full" {
@@ -688,44 +669,11 @@ async fn explore_reference_byte_cut_resumes_the_first_unreturned_row() {
         temp,
         identity,
         topology,
-        caller,
         ..
     } = ReferenceCheckout::publish_repeated(true, REFERENCES);
     let checkout = Checkout::published(temp, identity, topology).await;
-    let mut navigation = checkout.session(ToolSet::Default);
-    // #1690: a page lists its native call, then the references after it, to its byte cut.
-    let sample = navigation.ask(
-        "trellis_outgoing_calls",
-        json!({"schemaVersion":1,"symbolId":caller,"limit":50,"compact":true}),
-    );
-    assert!(sample.get("error").is_none(), "{sample}");
-    assert_eq!(sample["data"]["calls"].as_array().unwrap().len(), 1);
-    let sample = &sample["data"]["references"];
-    assert_eq!(sample["total"], REFERENCES);
-    let sample_items = sample["items"].as_array().unwrap();
-    assert!(!sample_items.is_empty());
-    assert!(sample_items.len() < usize::from(REFERENCES));
-    assert_eq!(
-        sample["omitted"],
-        usize::from(REFERENCES) - sample_items.len()
-    );
-    let graph = navigation.ask(
-        "trellis_call_graph",
-        json!({"schemaVersion":1,"symbolId":caller,"direction":"callees","compact":true,"depth":1}),
-    );
-    assert!(graph.get("error").is_none(), "{graph}");
-    assert_eq!(
-        graph["data"]["result"]["edges"].as_array().unwrap().len(),
-        1
-    );
-    let graph = &graph["data"]["references"];
-    let items = graph["items"].as_array().unwrap();
-    assert_eq!(graph["total"], REFERENCES);
-    assert!(!items.is_empty() && items.len() < usize::from(REFERENCES));
-    assert_eq!(graph["omitted"], usize::from(REFERENCES) - items.len());
-    assert!(items.iter().all(|item| item["subjectSyntaxId"] == caller));
-
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
+    let mut compact = Vec::new();
     for detail in ["compact", "full"] {
         let mut offset = 0;
         let mut emitted = Vec::new();
@@ -780,13 +728,16 @@ async fn explore_reference_byte_cut_resumes_the_first_unreturned_row() {
             offset = next;
         }
         assert_eq!(emitted.len(), usize::from(REFERENCES));
-        // A compact Explore row leaves out what the tool's row proves it with (#1852).
-        for (row, item) in emitted.iter().zip(sample_items) {
-            if detail == "full" {
-                assert_eq!(row, item);
-            }
-            for (field, value) in row.as_object().unwrap() {
-                assert_eq!(value, &item[field], "{field}: {row}");
+        // Every reference is listed once, and a compact row leaves out only its proof (#1852).
+        let distinct: BTreeSet<_> = emitted.iter().map(Value::to_string).collect();
+        assert_eq!(distinct.len(), usize::from(REFERENCES));
+        if detail == "compact" {
+            compact = emitted;
+        } else {
+            for (row, full) in compact.iter().zip(&emitted) {
+                for (field, value) in row.as_object().unwrap() {
+                    assert_eq!(value, &full[field], "{field}: {row}");
+                }
             }
         }
     }

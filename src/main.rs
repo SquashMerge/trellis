@@ -171,9 +171,6 @@ enum EventsCommand {
 }
 #[derive(Args)]
 struct EventsPendingArgs {
-    /// Select guidance for this poll only; omitted, keep classic guidance.
-    #[arg(long, value_enum)]
-    tools: Option<trellis::mcp::catalog::ToolSet>,
     /// The client's session ID, such as Claude Code's `session_id`: 1 to 128 bytes of
     /// printable ASCII.
     #[arg(
@@ -445,13 +442,22 @@ struct StatusArgs {
     #[arg(long, requires = "coverage_documents", value_parser = ["java", "rust", "python", "javascript", "typescript"])]
     language: Option<String>,
 }
+/// Refuses the removed `trellis mcp --tools`, with what to do about it.
+fn removed_tools(_: &str) -> std::result::Result<String, String> {
+    Err(
+        "--tools was removed: Trellis has one tool set. Run `trellis install` to update \
+         this MCP server entry"
+            .into(),
+    )
+}
 #[derive(Args, Clone)]
 struct McpArgs {
     #[command(flatten)]
     workspace: WorkspaceArgs,
-    /// Select the MCP tool catalog. Use `all` to enable bounded snapshot file-range reads.
-    #[arg(long, value_enum, default_value = "default")]
-    tools: trellis::mcp::catalog::ToolSet,
+    /// Removed (#1744): there is one tool set. An entry that still has it gets a usage error.
+    #[arg(long, hide = true, value_name = "SET", num_args = 0..=1,
+        default_missing_value = "", value_parser = removed_tools)]
+    tools: Option<String>,
     /// Advertise each tool's full input and output schemas in `tools/list`, for clients that
     /// validate or generate code from them. By default each tool advertises a small, open output
     /// envelope and its input schema without patterns or length and range bounds, because
@@ -838,7 +844,6 @@ async fn main() -> Result<()> {
                 stream,
                 &identity,
                 schemas,
-                args.tools,
                 args.text_results,
                 stdout,
                 |deadline| client::connect_or_start_until(&socket, start_daemon, deadline),

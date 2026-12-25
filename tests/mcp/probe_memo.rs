@@ -3,26 +3,20 @@
 //! and questions need it, and what the memo keeps never changes an answer.
 use crate::{explore_catalog::Checkout, mcp_protocol::published_inactive_checkout};
 use serde_json::{Value, json};
-use trellis::mcp::catalog::ToolSet;
 
 const KEYS: [&str; 4] = ["plain", "in_macro", "in_attribute", "included"];
 
 /// Every answer that probes unmeasured source, for each function. An answer names no time.
 fn answers(checkout: &Checkout) -> Vec<Value> {
-    let mut session = checkout.session(ToolSet::All);
-    let mut explorer = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     let mut answers = Vec::new();
     for name in KEYS {
         let key = format!("src/lib.rs::{name}");
-        let calls = json!({"schemaVersion":1,"lookupKey":key});
-        answers.push(session.ask("trellis_incoming_calls", calls)["data"].clone());
-        let graph = json!({"schemaVersion":1,"lookupKey":key,"direction":"callers","depth":1,
-            "maxNodes":8,"maxCalls":100});
-        answers.push(session.ask("trellis_call_graph", graph)["data"].clone());
-        answers.push(
-            explorer.explore(json!({"schemaVersion":1,"target":key,"aspects":["callers"]}))["data"]
-                .clone(),
-        );
+        for detail in ["compact", "full"] {
+            let call =
+                json!({"schemaVersion":1,"target":key,"aspects":["callers"],"detail":detail});
+            answers.push(session.explore(call)["data"].clone());
+        }
     }
     answers
 }
@@ -94,11 +88,10 @@ async fn a_document_is_lexed_once_and_a_full_memo_changes_no_answer() {
     // and every answer is the same.
     for limit in [0, 1500] {
         runtime.limit_probe_memo_for_tests(limit).unwrap();
-        let mut session = checkout.session(ToolSet::All);
+        let mut session = checkout.session();
         let before = reads();
-        session.ask(
-            "trellis_incoming_calls",
-            json!({"schemaVersion":1,"lookupKey":"src/lib.rs::in_macro"}),
+        session.explore(
+            json!({"schemaVersion":1,"target":"src/lib.rs::in_macro","aspects":["callers"]}),
         );
         assert!((1..=12).contains(&(reads() - before)), "{limit}");
         assert_eq!(answers(&checkout), first, "{limit}");
@@ -108,72 +101,55 @@ async fn a_document_is_lexed_once_and_a_full_memo_changes_no_answer() {
 
 /// Known facts never hide damaged source. The damaged document is measured whole and only
 /// holds the word `include` in a string, so no probe but the revision-wide search for renames
-/// reads it. Each surface gets its own checkout, because a failed read schedules a re-index.
+/// reads it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shortened_source_fails_with_a_warm_memo() {
-    for explore in [false, true] {
-        let temp = tempfile::tempdir().unwrap();
-        let (identity, topology) = published_inactive_checkout(
-            temp.path(),
-            &[
-                (
-                    "Cargo.toml",
-                    "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-                ),
-                ("src/lib.rs", "pub mod word;\npub fn target() {}\n"),
-                (
-                    "src/word.rs",
-                    "pub fn word() -> &'static str { \"include\" }\n",
-                ),
-            ],
-        );
-        let index = topology.index_db(&identity);
-        let checkout = Checkout::published(temp, identity, topology).await;
-        let runtime = checkout.runtime().await;
-        let mut session = checkout.session(if explore {
-            ToolSet::Explore
-        } else {
-            ToolSet::All
-        });
-        let mut ask = || {
-            if explore {
-                session.explore(
-                    json!({"schemaVersion":1,"target":"src/lib.rs::target","aspects":["callers"]}),
-                )
-            } else {
-                session.ask(
-                    "trellis_incoming_calls",
-                    json!({"schemaVersion":1,"lookupKey":"src/lib.rs::target"}),
-                )
-            }
-        };
-        let warmed = ask();
-        assert!(warmed["error"].is_null(), "{warmed}");
-        assert!(
-            warmed.to_string().contains("\"status\":\"complete\""),
-            "{warmed}"
-        );
-        let reads = runtime.probe_memo_for_tests().unwrap().0;
-        assert!(reads > 0);
-        let db = rusqlite::Connection::open(&index).unwrap();
-        db.busy_timeout(trellis::testing::HANG_BACKSTOP).unwrap();
-        db.pragma_update(None, "ignore_check_constraints", true)
-            .unwrap();
-        let shortened = db
-            .execute(
-                "UPDATE document_versions
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, topology) = published_inactive_checkout(
+        temp.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("src/lib.rs", "pub mod word;\npub fn target() {}\n"),
+            (
+                "src/word.rs",
+                "pub fn word() -> &'static str { \"include\" }\n",
+            ),
+        ],
+    );
+    let index = topology.index_db(&identity);
+    let checkout = Checkout::published(temp, identity, topology).await;
+    let runtime = checkout.runtime().await;
+    let mut session = checkout.session();
+    let mut ask = || {
+        session
+            .explore(json!({"schemaVersion":1,"target":"src/lib.rs::target","aspects":["callers"]}))
+    };
+    let warmed = ask();
+    assert!(warmed["error"].is_null(), "{warmed}");
+    assert!(
+        warmed.to_string().contains("\"status\":\"complete\""),
+        "{warmed}"
+    );
+    let reads = runtime.probe_memo_for_tests().unwrap().0;
+    assert!(reads > 0);
+    let db = rusqlite::Connection::open(&index).unwrap();
+    db.busy_timeout(trellis::testing::HANG_BACKSTOP).unwrap();
+    db.pragma_update(None, "ignore_check_constraints", true)
+        .unwrap();
+    let shortened = db
+        .execute(
+            "UPDATE document_versions
                  SET source_bytes=substr(source_bytes,1,length(source_bytes)-1)
                  WHERE path='src/word.rs'",
-                [],
-            )
-            .unwrap();
-        assert_eq!(shortened, 1);
-        drop(db);
-        let damaged = ask();
-        assert_eq!(
-            damaged["error"]["code"], "store_unavailable",
-            "{explore} {damaged}"
-        );
-        assert_eq!(runtime.probe_memo_for_tests().unwrap().0, reads);
-    }
+            [],
+        )
+        .unwrap();
+    assert_eq!(shortened, 1);
+    drop(db);
+    let damaged = ask();
+    assert_eq!(damaged["error"]["code"], "store_unavailable", "{damaged}");
+    assert_eq!(runtime.probe_memo_for_tests().unwrap().0, reads);
 }

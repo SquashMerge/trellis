@@ -4,7 +4,6 @@
 //! typed refusal past the resolver's chain bound.
 use crate::explore_catalog::{Checkout, success};
 use serde_json::{Value, json};
-use trellis::mcp::catalog::ToolSet;
 
 /// The 2026-12-14 benchmark's shapes: each item is defined in a child module and reached
 /// through `pub use` (or `pub(crate) use`) in its parent; the last one takes two hops.
@@ -132,7 +131,7 @@ fn resolved_key(answer: &Value) -> &str {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_module_path_follows_named_pub_use_reexports() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     for (target, key) in [
         (
             "semantic_import::DestinationMutations",
@@ -201,7 +200,7 @@ fn candidate_keys(answer: &Value) -> Vec<&str> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_module_path_through_one_reexport_of_two_declarations_returns_candidates() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     let answer = session.explore(json!({"schemaVersion":1,"target":"spots::thing"}));
     success(&answer);
     assert!(answer["data"]["resolved"].is_null(), "{answer}");
@@ -216,7 +215,7 @@ async fn explore_module_path_through_one_reexport_of_two_declarations_returns_ca
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_module_path_through_two_reexports_returns_candidates() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     let answer = session.explore(json!({"schemaVersion":1,"target":"spots::Item"}));
     success(&answer);
     assert!(answer["data"]["resolved"].is_null(), "{answer}");
@@ -234,7 +233,7 @@ async fn explore_module_path_through_two_reexports_returns_candidates() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_module_path_past_the_chain_bound_refuses_without_other_targets() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     for target in ["chains::Deep", "chains::c2::Deep", "crate::chains::c1::Far"] {
         let answer = session.explore(json!({"schemaVersion":1,"target":target}));
         assert_eq!(
@@ -265,7 +264,7 @@ async fn explore_module_path_past_the_chain_bound_refuses_without_other_targets(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_module_path_does_not_follow_other_imports() {
     let checkout = Checkout::with_files(&files()).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     for target in [
         "semantic_import::RejoinResult",
         "spots::Private",

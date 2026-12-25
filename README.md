@@ -50,7 +50,7 @@ retained revisions are protected only within a live index.
 
 ## Local semantic search
 
-`trellis_search_symbols` can combine lexical results with local voyage-4-nano embeddings.
+`trellis_search` can combine lexical results with local voyage-4-nano embeddings.
 Weights are optional. Nothing downloads implicitly: only an explicit install command can
 fetch them. No separate Hugging Face CLI is needed:
 
@@ -140,68 +140,58 @@ same portable MCP tools. The local `trellis mcp` stdio protocol layer is shipped
 ACP sessions and embedded terminals are **not implemented yet**. The authenticated browser
 `serve` daemon remains separate.
 
-Run `trellis mcp --workspace <path>` for the local, read-only stdio daemon client. Its catalog has
-fourteen tools by default, in this order: `trellis_workspace_describe`, `trellis_find_symbols`,
-`trellis_search_symbols`, `trellis_declaration`, `trellis_outgoing_calls`, `trellis_incoming_calls`,
-`trellis_call_graph`, `trellis_references`, `trellis_rules_check`,
-`trellis_rules_explain`, `trellis_show`, `trellis_endpoints`, `trellis_rules_diff` and
-`trellis_rules_for`. By default each tool advertises a small, open output schema and an input
+Run `trellis mcp --workspace <path>` for the local, read-only stdio daemon client. It has three
+tools (#1744):
+
+- **`trellis_explore`** resolves a literal target (a symbol, file, directory, endpoint, layer, app,
+  rule, or the workspace as `.` with `kind:"workspace"`) and returns its declaration, callers,
+  callees, references, rules, endpoints, source, metrics or structure (its references summed by
+  app and by directory) in independently paged sections (#1584).
+- **`trellis_search`** finds declarations by name and by meaning. Pass a hit's `kind` and `target`
+  to Explore.
+- **`trellis_show`** asks the checkout's open viewers to display a target. It returns no evidence.
+
+The `trellis_propose_rules` prompt drafts architecture rules as a diff for human review, and four
+skills explain how to work with the tools. The earlier tools, such as
+`trellis_workspace_describe`, `trellis_incoming_calls` and `trellis_call_graph`, are removed: run
+`trellis install` again to update the block in `AGENTS.md` (#1903).
+
+Explore's sections are compact by default: a field a row leaves out has its section's
+`meta.defaults` value (#1672), and any other missing field has nothing to report (#1852).
+Pass `detail: "full"` for IDs, byte ranges, proofs, provenance, coverage and bindings.
+A Rust symbol also resolves by crate-relative module path (`a::b::f` or `crate::a::b::f`), and
+each compact caller row's `callerLookupKey` can be passed back as a target (#1671).
+
+By default each tool advertises a small, open output schema and an input
 schema without patterns or length and range bounds, because code-mode clients turn schemas
 into types the model reads; the server still validates every call in full (#1590, #1682).
 `trellis mcp --full-output-schemas` advertises the full input and output schemas instead.
 `trellis mcp --text-results` puts each whole result in its text, for clients that show the model
 only the text, such as Google's Antigravity CLI (#1825; see the [quickstart](docs/quickstart.md#4-connect-a-coding-agent-with-mcp)).
 Compact Explore pages then stay under 10 KB, the size such a client shows whole (#1852).
-Clients without their own file reader can add `--tools all` to enable `trellis_read_source`.
-`--tools explore` lists only `trellis_explore`, one tool that resolves a literal target (a
-symbol, file, directory, endpoint, layer, app, rule, or the workspace as `.`) and returns its
-declaration, callers, callees, references, rules, endpoints, source, metrics or structure (its
-references summed by app and by directory) in independently paged sections (#1584). Sections
-are compact by default: a field a row leaves out has its section's `meta.defaults` value (#1672),
-and any other missing field has nothing to report (#1852).
-Pass `detail: "full"` for IDs, byte ranges, proofs, provenance, coverage and bindings.
-A Rust symbol also resolves by crate-relative module path (`a::b::f` or `crate::a::b::f`), and
-each compact caller row's `callerLookupKey` can be passed back as a target (#1671).
-That set has no `trellis_workspace_describe`, which starts the first index of a cold checkout, so run
-`trellis index` once before using it on a checkout Trellis has not indexed.
-The flags can be used together. The daemon serves evidence from one selected, validated
-cached snapshot; before a valid head is ready, evidence tools return typed
-`index_not_ready`, while describe can report not-ready status. Declaration, outgoing calls,
-incoming calls and the call graph name their symbol by `symbolId` or by `lookupKey`. Declaration
-has no `limit` or `view`; outgoing calls has an optional `limit` and no `view`.
-Outgoing and incoming calls show each call's published semantic binding (resolution, target,
+
+The daemon serves evidence from one selected, validated cached snapshot. Before one exists, the
+tools return the typed `index_not_ready`, which Explore's workspace target reports with the
+index state and progress.
+Callers and callees show each call's published semantic binding (resolution, target,
 ambiguous candidates and freshness) from the sole published producer whose profile covers
-each call's language, or from an explicit optional `semanticProducerId`. A language that none
-or several producers cover stays syntax-only and the `syntaxOnly` warning says why. The call
-graph, `trellis query` (`--semantic-producer-id`), `trellis symbols`, `trellis status` (per
-language) and the browser apply the same per-language policy (owner ruling 2026-10-30, #483).
-Find, declaration and outgoing results use compact `doc` references into their `documents` table.
-Symbols, declaration data and calls include inclusive 1-based `lines` beside byte ranges when the
-source is selectable; `NativeCandidate` has no `lines`. Use Trellis for navigation and evidence,
-and your own file-reading tools to open the returned paths and lines. When you need the exact
-snapshot, `trellis_declaration` with `includeBody:true` returns `data.body`: a prefix of the
-declaration's whole lines (up to 200 lines and 16 KiB), with `truncated` and `omittedLines`.
-Clients using `--tools all` can also pin an explicit cached range with `evidenceBasis` and the
-referenced document's `contentHash`.
+each call's language. A language that none or several producers cover stays syntax-only and the
+`syntaxOnly` warning says why. `trellis query` (`--semantic-producer-id`), `trellis symbols`,
+`trellis status` (per language) and the browser apply the same per-language policy (owner ruling
+2026-10-30, #483).
+Use Trellis for navigation and evidence, and your own file-reading tools to open the returned
+paths and lines. For the exact snapshot, Explore's `source` aspect returns the indexed text.
 Each tool's `content[0].text` is a deterministic summary of at most 512 UTF-8 bytes; the full,
 schema-valid result is in `structuredContent`. MCP does not execute repository code, enroll
 grants, expose an HTTP listener or accept authenticated MCP intake, and no tool requests an index
-run. Indexing is the daemon's: a `trellis_workspace_describe` call, or an evidence call on a
+run. Indexing is the daemon's: an Explore call on the workspace, or an evidence call on a
 checkout that already has an index, activates the checkout, and its worker then indexes it and
-keeps it current. An evidence call on a checkout with no index yet returns `index_not_ready`
-without activating it.
+keeps it current. Any other evidence call on a checkout with no index yet returns
+`index_not_ready` without activating it.
 See the [MCP contract](docs/mcp-readonly-pilot-contract.md) for limits and schemas. Run the native
 protocol fixtures with `cargo nextest run --locked --features test-support --test mcp -E 'test(/^mcp_protocol::/)'`.
 
-`trellis_call_graph` (#40) answers a rooted, revision-pinned outgoing call graph from one
-`symbolId` or `lookupKey`: a pinned breadth-first traversal bounded by `depth` (0-5), `maxNodes` (1-150) and
-`maxCalls` (0-500), optionally using one selected semantic producer (`semanticProducerId`). Only
-fresh, exact, unambiguous internal direct or constructor bindings expand; every other call is a
-labelled boundary, and frontiers, `partial` and warnings say what was left out. It is static
-evidence, not a runtime trace. An answer over the response cap is reduced to a smaller `maxCalls`
-and says so (`truncationReason:"response_bytes"`).
-
-On imported SCIP data the graph expands as far as dispatch is proven. The importer classifies
+The importer of SCIP data classifies
 each call binding as `direct`, `constructor`, `dynamic` or `unknown`, from the measured shape of
 the native call and the native declaration of its exactly bound target:
 
@@ -214,24 +204,20 @@ the native call and the native declaration of its exactly bound target:
 - `unknown`: everything else, and any binding that no longer resolves to the declaration it
   was classified against.
 
-`trellis_call_graph` expands through eligible `direct` and `constructor` bindings, to the
-requested `depth`. Every other call stops at a boundary that carries its reason. A stale,
-ambiguous, unresolved or external binding is reported as such before its dispatch is considered,
-and evidence that is still catching up to the index has reasons of its own. Calls can also stop at
-a `dispatch` boundary. That boundary does not expand, and the graph shows its exact declared
-target only when that declaration can be located and admitted within `maxNodes`.
+Only fresh, exact `direct` and `constructor` bindings are proof that a call reaches its target.
+Every other call carries a `boundaryReason`: a stale, ambiguous, unresolved or external binding is
+reported as such before its dispatch is considered, and evidence that is still catching up to the
+index has reasons of its own.
 
-[Reviewed architecture rules](docs/rules.md) adds the read-only MCP tools
-`trellis_references`, `trellis_rules_check`, `trellis_rules_explain`, `trellis_rules_diff` and
-`trellis_rules_for`, the no-argument `trellis_propose_rules` proposal prompt, and CLI JSON
-references/rules checks. `trellis_endpoints` and `trellis_show` complete the catalog listed
-above; the [MCP contract](docs/mcp-readonly-pilot-contract.md) describes each tool.
+[Reviewed architecture rules](docs/rules.md) are Explore's `rules` aspect, the no-argument
+`trellis_propose_rules` proposal prompt, and the CLI's `trellis references` and `trellis rules`
+commands.
 Code evidence remains pinned and cached; only the fixed `.trellis/rules.toml` is
 read as current configuration with its own digest. Proposals are diffs for human
 review, never server-applied changes.
 
-Rules check and explain support opt-in [compact evidence output](docs/rules-compact-output.md):
-use MCP `"compact": true` or CLI check `--format compact`; full JSON remains the default.
+`trellis rules check --format compact` gives [compact evidence output](docs/rules-compact-output.md);
+full JSON remains the CLI's default.
 
 The daemon watches and refreshes native evidence. Semantic evidence for all five languages comes
 from pinned producers run through `trellis producer`; a checkout can opt in to approved automatic
@@ -244,7 +230,7 @@ See the [local topology](docs/local-topology.md), [MCP contract](docs/mcp-readon
 [terminal workbench design](docs/terminal-workbench-contract.md),
 [optional LSP assessment](docs/lsp-integration-plan.md), and
 [Decision 0018](docs/semantic-evidence/decisions/0018-semantic-symbol-retrieval.md), which governs
-`trellis_search_symbols` (the earlier [semantic search plan](docs/semantic-search-plan.md) is its
+ranked symbol search (the earlier [semantic search plan](docs/semantic-search-plan.md) is its
 design background).
 
 ## Development

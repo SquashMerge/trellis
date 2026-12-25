@@ -396,11 +396,50 @@ fn rule(row: &mut Value) {
     if let Some(counts) = row.get_mut("kindCounts").and_then(Value::as_object_mut) {
         counts.retain(|_, count| count != &json!(0));
     }
+    if let Some(summary) = row.get_mut("declarationGroups") {
+        declaration_groups(summary);
+    }
     if row["excepted"] == false {
         omit(row, &["excepted"]);
     }
     if row["omittedEvidence"] == 0 {
         omit(row, &["omittedEvidence"]);
+    }
+}
+
+/// #1903: a rule instance's references by declaration. The section's page says where its groups
+/// continue, and the row names their document and destination.
+fn declaration_groups(summary: &mut Value) {
+    for group in items(&mut summary["groups"]) {
+        let owner = ["stableLookupKey", "syntaxId"]
+            .iter()
+            .map(|field| &group["declaration"][*field])
+            .find(|key| key.is_string())
+            .cloned();
+        let mut slim = Map::new();
+        if let Some(owner) = owner {
+            slim.insert("owner".to_owned(), owner);
+        }
+        slim.insert("referenceCount".to_owned(), group["referenceCount"].take());
+        let mut counts = group["kindCounts"].take();
+        if let Some(counts) = counts.as_object_mut() {
+            counts.retain(|_, count| count != &json!(0));
+        }
+        slim.insert("kindCounts".to_owned(), counts);
+        *group = Value::Object(slim);
+    }
+    omit(
+        summary,
+        &[
+            "groupLimit",
+            "offset",
+            "nextOffset",
+            "omittedGroups",
+            "referenceCount",
+        ],
+    );
+    if summary["omittedReferences"] == 0 {
+        omit(summary, &["omittedReferences"]);
     }
 }
 
@@ -491,11 +530,7 @@ fn header(meta: &mut Value, verdicts: Vec<Value>) {
                 summary["gapCandidateCount"] = json!(spelled);
             }
         }
-        for field in [
-            "boundElsewhereOmitted",
-            "pointsElsewhereOmitted",
-            "externalOmitted",
-        ] {
+        for field in ["boundElsewhereOmitted", "pointsElsewhereOmitted"] {
             if direction[field].as_u64().is_some_and(|count| count > 0) {
                 summary[field] = direction[field].clone();
             }

@@ -1,5 +1,5 @@
 //! #1273 (#1500 review): a rules diff scoped to some sources still guards every co-owner of a
-//! resource, through the diff entry point that `trellis_rules_diff` and `rules diff` use.
+//! resource, through the diff entry point that `rules diff` uses.
 use super::*;
 use crate::indexer::{IndexOptions, index_workspace_bundle};
 use crate::store::Store;

@@ -1595,7 +1595,7 @@ pub fn explain(
     ensure!(found, "not_found: rule instance");
     // #912: the informational unassigned catalog keeps only the explained instances'
     // own ends (their source or destination). `unassignedFileCount` stays checkout-wide,
-    // and `trellis_rules_check` lists the whole catalog.
+    // and `trellis rules check` lists the whole catalog.
     let ends: BTreeSet<String> = ["instances", "testOnly"]
         .into_iter()
         .flat_map(|field| payload[field].as_array().expect("checked rows"))

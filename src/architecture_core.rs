@@ -179,8 +179,8 @@ pub(crate) struct ArchitectureArguments {
     pub(crate) completeness: bool,
 }
 
-/// #1688: the internal argument an MCP `trellis_references` read passes to ask for the
-/// answer's `completeness`. MCP input validation rejects it from a client.
+/// #1688: the internal argument that asks a references read for the answer's
+/// `completeness`. No client can pass it.
 pub(crate) const COMPLETENESS_ARGUMENT: &str = "_answerCompleteness";
 
 impl ArchitectureArguments {
@@ -982,7 +982,7 @@ impl ArchitectureCore {
         let interfaces = match (config, &app_candidates) {
             // Authored apps can split one manifest's checkout (#794), so they count too: an
             // upper bound of the effective inventory. Without a rules file every detected
-            // manifest is an app (#851: `trellis_endpoints` reads them too).
+            // manifest is an app (#851: endpoint reads take them too).
             (config, Ok(candidates)) if interfaces_extracted(config, candidates) => {
                 let mut work =
                     crate::references::work::Work::new(crate::references::work::rules_limit(

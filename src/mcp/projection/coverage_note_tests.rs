@@ -1,4 +1,4 @@
-//! #1255: the coverage note each call tool returns names a language's semantic state.
+//! #1255: the coverage note each call section returns names a language's semantic state.
 //! A language whose evidence needs re-import or is catching up says so, worded as status and
 //! describe word it; "does not cover this language" is only for a language that no published
 //! producer covers.
@@ -97,7 +97,7 @@ impl Checkout {
             .unwrap();
     }
 
-    /// The `syntaxOnly` message of each call tool and the note of the Files view's sequence
+    /// The `syntaxOnly` message of each call section and the note of the Files view's sequence
     /// and the CLI view, all read under `labels`.
     fn notes(&self, labels: &AutoRunLabels) -> Notes {
         let response = self
@@ -111,7 +111,6 @@ impl Checkout {
         };
         let (a, b) = (id("a"), id("b"));
         let tiers = response.mcp_language_tiers().unwrap();
-        let root = std::path::Path::new("/workspace");
         let syntax_only = |envelope: Value| -> Option<String> {
             envelope["warnings"]
                 .as_array()
@@ -121,98 +120,39 @@ impl Checkout {
                 .map(|w| w["message"].as_str().unwrap().to_owned())
         };
 
-        // The unscoped answer the MCP read projects (#1687).
-        let mut answer = response
-            .graph_query_reading(
-                &crate::graph_query::GraphQuery {
-                    root_syntax_id: a.clone(),
-                    semantic_producer_id: None,
-                    depth: 2,
-                    max_nodes: 50,
-                    max_calls: 50,
-                    include_external: true,
-                    include_tests: true,
-                    app_paths: None,
-                },
-                crate::graph_query::GraphDirection::Callees,
-                None,
-                &mut || Ok(()),
-                false,
-            )
-            .unwrap();
-        let graph = call_graph(
-            &json!(1),
-            &mut answer,
-            &Default::default(),
-            None,
-            &Default::default(),
-            &tiers,
-            false,
-            root,
-            false,
-            true,
-        )
-        .unwrap()
-        .unwrap();
-
         let deadline = std::time::Instant::now() + crate::mcp::CALL_DEADLINE;
         let found = response
-            .mcp_outgoing_with_lines_excluding(
+            .mcp_native_outgoing(
                 &a,
-                0,
-                20,
-                None,
                 None,
                 None,
                 &std::time::Instant::now,
                 deadline,
+                &mut || Ok(()),
             )
             .unwrap()
             .unwrap();
+        let document = &found.owner.selected.declaration.document;
         let semantic = response
-            .mcp_call_semantics(
+            .mcp_native_call_semantics(
                 None,
-                &found.owner.selected.declaration.document,
+                document,
                 found.calls.iter().map(|call| &call.selected.call),
+                std::iter::once(&**document),
+                &mut || Ok(()),
             )
             .unwrap();
-        let outgoing = outgoing(
-            &json!(1),
-            found,
-            &semantic,
-            &tiers,
-            false,
-            root,
-            false,
-            true,
-        )
-        .unwrap()
-        .unwrap();
+        let outgoing = super::test_support::outgoing(&found, &semantic, &tiers).unwrap();
 
-        let found = response
-            .mcp_incoming_excluding_bound_elsewhere(&b, 0, 20, None, None, false, &mut || Ok(()))
+        let mut found = response
+            .mcp_native_incoming(&b, None, None, None, &mut || Ok(()))
             .unwrap()
             .unwrap();
-        assert_eq!(found.calls.len(), 1, "a calls b");
+        assert_eq!(found.relation.calls.len(), 1, "a calls b");
         let semantic = response
-            .mcp_call_semantics(
-                None,
-                &found.selected.selected.declaration.document,
-                found.calls.iter().map(|call| &call.call),
-            )
+            .mcp_native_incoming_semantics(&mut found, &mut || Ok(()))
             .unwrap();
-        let incoming = incoming(
-            &json!(1),
-            found,
-            &semantic,
-            &tiers,
-            false,
-            root,
-            false,
-            true,
-        )
-        .unwrap()
-        .unwrap();
+        let incoming = super::test_support::incoming(&found.relation, &semantic, &tiers);
 
         let pin = response.status().unwrap().revision;
         let sequence = response.sequence_at(&a, pin, false).unwrap().unwrap();
@@ -229,7 +169,6 @@ impl Checkout {
             .unwrap()
             .unwrap();
         Notes {
-            call_graph: syntax_only(graph),
             outgoing: syntax_only(outgoing),
             incoming: syntax_only(incoming),
             sequence: sequence.semantic.reason,
@@ -241,7 +180,6 @@ impl Checkout {
 
 #[derive(Debug, PartialEq, Eq)]
 struct Notes {
-    call_graph: Option<String>,
     outgoing: Option<String>,
     incoming: Option<String>,
     /// The Files view's sequence.
@@ -256,7 +194,6 @@ impl Notes {
     fn all(note: &str) -> Self {
         let note = Some(note.to_owned());
         Self {
-            call_graph: note.clone(),
             outgoing: note.clone(),
             incoming: note.clone(),
             sequence: note.clone(),

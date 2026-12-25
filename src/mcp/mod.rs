@@ -11,7 +11,6 @@ mod input_envelope;
 #[cfg(test)]
 mod input_envelope_tests;
 mod lookup_candidates;
-mod metrics;
 mod output_envelope;
 mod projection;
 mod readers;
@@ -42,7 +41,6 @@ pub struct OpenedWorkspace {
     call_deadline: std::time::Duration,
     /// What this connection's `tools/list` advertises (#1590).
     output_schemas: catalog::OutputSchemas,
-    tool_set: catalog::ToolSet,
     text_results: bool,
     #[cfg(feature = "test-support")]
     hooks: TransportHooksForTests,
@@ -138,7 +136,6 @@ impl OpenedWorkspace {
             label,
             call_deadline: CALL_DEADLINE,
             output_schemas: catalog::OutputSchemas::default(),
-            tool_set: catalog::ToolSet::default(),
             text_results: false,
             #[cfg(feature = "test-support")]
             hooks: TransportHooksForTests::default(),
@@ -153,10 +150,6 @@ impl OpenedWorkspace {
         self
     }
 
-    pub fn with_tool_set(mut self, tool_set: catalog::ToolSet) -> Self {
-        self.tool_set = tool_set;
-        self
-    }
     /// Fit compact Explore pages for a client whose relay shows the model the result's text:
     /// `trellis mcp --text-results` (#1852).
     pub fn with_text_results(mut self, text_results: bool) -> Self {
@@ -451,47 +444,10 @@ pub(crate) fn mcp_read_error(error: &anyhow::Error) -> &'static str {
     }
 }
 
-/// A rooted call-graph contract failure's wire envelope. The closed failure-code set is shared
-/// with every other tool, so the two `not_found` causes differ only by message.
-fn call_graph_failure(
-    id: &serde_json::Value,
-    error: &crate::graph_query::GraphError,
-) -> serde_json::Value {
-    use crate::graph_query::GraphErrorCode::*;
-    let (code, message) = match error.code {
-        InvalidRequest => ("invalid_request", None),
-        RootMissing => (
-            "not_found",
-            Some("Call graph root not found in the admitted snapshot"),
-        ),
-        ProducerUnavailable => (
-            "not_found",
-            Some("Semantic producer not published for the admitted revision"),
-        ),
-        InvalidRecord | InvalidRange | InvalidDigest | UnsupportedEncoding | SourceSetDenied
-        | RevisionUnavailable => ("store_unavailable", None),
-    };
-    let mut envelope = tools::failure(id, code);
-    if let Some(message) = message {
-        envelope["error"]["message"] = serde_json::json!(message);
-    }
-    envelope
-}
-
-/// An explicit `semanticProducerId` the admitted revision does not publish (#467), typed
-/// as `trellis_call_graph` types its unpublished producer.
-fn producer_failure(id: &serde_json::Value) -> serde_json::Value {
-    let mut envelope = tools::failure(id, "not_found");
-    envelope["error"]["message"] =
-        serde_json::json!("Semantic producer not published for the admitted revision");
-    envelope
-}
-
-/// The files of the apps a find, search or call graph `app` argument names (#851), or the
-/// typed failure that answers instead: `not_found` for an unknown app, and the rules check's
-/// `invalid_rules` and `bounded_work`. Contention and a building core return as errors, so
-/// the read retries, or waits for the owner and answers `building` as the architecture tools
-/// do (#1278).
+/// The files of the apps a search's `app` argument names (#851), or the typed failure that
+/// answers instead: `not_found` for an unknown app, and the rules' `invalid_rules` and
+/// `bounded_work`. Contention and a building core return as errors, so the read retries, or
+/// waits for the owner and answers `building` as Explore does (#1278).
 fn app_files(
     runtime: &crate::daemon::registry::CheckoutRuntime,
     response: &crate::daemon::registry::CheckoutEvidence,
@@ -563,42 +519,6 @@ type EvidenceToolReadFn<'a> = dyn Fn(
     + 'a;
 type EvidenceToolRead<'a> = Box<EvidenceToolReadFn<'a>>;
 
-/// Resolve a selector only inside the operation's admitted snapshot.
-#[allow(clippy::too_many_arguments)]
-fn lookup_root(
-    response: &crate::daemon::registry::CheckoutEvidence,
-    check: &mut dyn FnMut() -> anyhow::Result<()>,
-    id: &serde_json::Value,
-    name: &str,
-    key: &str,
-    expected: Option<crate::model::IndexPin>,
-    root: &std::path::Path,
-    sampled: bool,
-    modern: bool,
-) -> anyhow::Result<Result<String, serde_json::Value>> {
-    let found = response.mcp_resolve_lookup_with_lines(key, expected)?;
-    match found.symbols.as_slice() {
-        // #1702: a miss carries the same labelled symbol candidates as Explore's.
-        [] => {
-            let mut envelope = tools::failure(id, "not_found");
-            let candidates = lookup_candidates::candidates(key, response, None, check)?;
-            if !candidates.is_empty() {
-                envelope["error"]["candidates"] = serde_json::Value::Array(candidates);
-            }
-            Ok(Err(envelope))
-        }
-        [symbol] => Ok(Ok(symbol.symbol.declaration.syntax_id.clone())),
-        _ => {
-            let tiers = response.mcp_language_tiers()?;
-            let envelope =
-                projection::lookup_candidates(id, name, key, found, &tiers, root, sampled, modern)
-                    .map_err(|error| anyhow::anyhow!(error))?
-                    .unwrap_or_else(|| tools::failure(id, "range_too_large"));
-            Ok(Err(envelope))
-        }
-    }
-}
-
 #[cfg(feature = "test-support")]
 fn capture_evidence_error(
     hook: Option<&EvidenceErrorHook>,
@@ -662,7 +582,6 @@ fn evidence_read(
     id: &serde_json::Value,
     #[cfg(feature = "test-support")] evidence_error: Option<&EvidenceErrorHook>,
     query: Option<&str>,
-    architecture: bool,
     published_only: bool,
     explicit_workspace: bool,
     read: &EvidenceToolReadFn<'_>,
@@ -830,15 +749,10 @@ fn evidence_read(
         // next attempt answers from what the owner published.
         #[cfg(feature = "test-support")]
         runtime.run_mcp_building_gate_for_tests();
-        let reserve = if architecture {
-            ARCHITECTURE_ANSWER_TIME
-        } else {
-            std::time::Duration::ZERO
-        };
         let left = || {
             deadline
                 .saturating_duration_since(runtime.mcp_clock_now())
-                .saturating_sub(reserve)
+                .saturating_sub(ARCHITECTURE_ANSWER_TIME)
         };
         let basis = building.pin;
         let mut waiting = building;
@@ -866,11 +780,11 @@ fn evidence_read(
                 still => break still,
             }
         };
-        match (still, architecture) {
+        match still {
             // #1252: answered from the owner's state, with the admitted read's basis. Another
             // admitted read could outlast the deadline on a loaded host or behind a
             // publication's COMMIT, also once the head moved during the wait (#1329).
-            (Some(still), true) => {
+            Some(still) => {
                 // Explore's basis is the building state's own, so progress and basis agree.
                 let basis = if published_only { still.pin } else { basis };
                 let mut envelope = architecture::failure(id, &anyhow::Error::new(still));
@@ -880,23 +794,9 @@ fn evidence_read(
                 });
                 return Ok((envelope, last_sampled));
             }
-            (Some(_), _) => anyhow::bail!("deadline_exceeded: MCP selected read deadline"),
-            (None, _) => std::thread::sleep(std::time::Duration::from_millis(1)),
+            None => std::thread::sleep(std::time::Duration::from_millis(1)),
         }
     }
-}
-
-struct DescribedSnapshot {
-    data: Option<(crate::model::IndexStatus, projection::LanguageCounts)>,
-    /// The failed and partial semantic documents, when the call asked for them (#780).
-    coverage_documents: Option<Vec<crate::store::CoverageDocument>>,
-    /// Head retrieval coverage from the same selected snapshot (#777).
-    search_head: Option<crate::search_model::SearchHeadCoverage>,
-    catching_up: bool,
-    state: &'static str,
-    progress: Option<serde_json::Value>,
-    /// #851: the head's apps, from its architecture core when the owner has it.
-    apps: Option<serde_json::Value>,
 }
 
 /// Every admitted tool call has this work deadline; describe reports it as
@@ -908,99 +808,8 @@ const ARCHITECTURE_ANSWER_TIME: std::time::Duration = std::time::Duration::from_
 /// the call's deadline, and answers `rebuild_in_progress` (#905).
 const SPILL_ANSWER_TIME: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Outgoing and incoming calls emit this many items unless `limit` says otherwise (#528):
-/// six semantic bindings with their proofs measured about 23.5 KB on this repository's
-/// wide caller list (`index_workspace`); twenty `compact` callers measured about 18 KB.
-pub const CALL_DEFAULT_LIMIT: usize = 6;
-
 /// Keep mandatory lexical/projection work inside the original call deadline.
 const SEARCH_LEXICAL_RESERVE: std::time::Duration = std::time::Duration::from_millis(2000);
-
-/// Retry only direct Store contention. Every failed attempt drops its selected
-/// response; the one successful answer is materialized and finished in one snapshot.
-fn read_describe(
-    runtime: &crate::daemon::registry::CheckoutRuntime,
-    selected: Option<&crate::daemon::registry::SelectedCheckout>,
-    coverage_documents: Option<Option<&str>>,
-    deadline: std::time::Instant,
-    cancel: &std::sync::atomic::AtomicBool,
-    admitted: &dyn Fn(bool),
-) -> anyhow::Result<DescribedSnapshot> {
-    #[cfg(feature = "test-support")]
-    runtime.run_mcp_read_hook_for_tests();
-    loop {
-        if cancel.load(std::sync::atomic::Ordering::Acquire) {
-            anyhow::bail!("deadline_exceeded: MCP call reached its deadline");
-        }
-        let attempt =
-            runtime
-                .mcp_describe(selected)
-                .and_then(|(response, catching_up, state, progress)| {
-                    // Read admission sampled catchingUp: from here a deadline
-                    // answer uses the resolved shape (Decision 0009 §7).
-                    admitted(catching_up);
-                    #[cfg(feature = "test-support")]
-                    runtime.run_mcp_admitted_gate_for_tests();
-                    let read = response
-                        .map(|response| {
-                            let (data, documents) = (|| {
-                                let status = response.status()?;
-                                let counts = response.mcp_language_counts()?;
-                                let tiers = response.mcp_language_tiers()?;
-                                let documents = coverage_documents
-                                    .map(|language| {
-                                        response.mcp_coverage_documents(&tiers, language)
-                                    })
-                                    .transpose()?;
-                                Ok(((status, (counts, tiers)), documents))
-                            })()
-                            .map_err(|error| response.report_index_failure(error))?;
-                            let mut check = || {
-                                if cancel.load(std::sync::atomic::Ordering::Acquire)
-                                    || runtime.mcp_clock_now() >= deadline
-                                {
-                                    anyhow::bail!(
-                                        "deadline_exceeded: MCP call reached its deadline"
-                                    );
-                                }
-                                Ok(())
-                            };
-                            let search_head = runtime.search_head_coverage(
-                                &response,
-                                data.0.revision,
-                                &mut check,
-                            )?;
-                            let apps = runtime.mcp_describe_apps(&response, &mut check)?;
-                            response.finish((data, documents, search_head, apps))
-                        })
-                        .transpose()?;
-                    let (data, documents, search_head, apps) = match read {
-                        Some((data, documents, search_head, apps)) => {
-                            (Some(data), documents, search_head, Some(apps))
-                        }
-                        None => (None, None, None, None),
-                    };
-                    Ok(DescribedSnapshot {
-                        data,
-                        coverage_documents: documents,
-                        search_head,
-                        catching_up,
-                        state,
-                        progress,
-                        apps,
-                    })
-                });
-        match attempt {
-            Err(error) if crate::store::cli_read_retryable_contention(&error) => {
-                if runtime.mcp_clock_now() >= deadline {
-                    anyhow::bail!("deadline_exceeded: MCP selected read was busy");
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            answer => return answer,
-        }
-    }
-}
 
 fn catching_up(
     registry: &Option<(
@@ -1482,42 +1291,12 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 Ok(selected_workspace) => selected_workspace,
             };
             let answering = selected_workspace.as_ref().unwrap_or(&workspace);
-            let mut tool = tools::prepare(
-                &name,
-                arguments.as_ref(),
-                &id,
-                modern,
-                workspace.tool_set,
-                answering,
-            );
+            let tool = tools::prepare(&name, arguments.as_ref(), &id, modern, answering);
             let mut sampled_catching_up = catching_up;
             let mut envelope = tool.response["structuredContent"].clone();
-            let mut pending_coverage = None;
-            if name == "trellis_workspace_describe"
-                && tool.valid_arguments
-                && let Some((registry, _)) = &registry
-            {
-                (envelope, sampled_catching_up, pending_coverage) = describe_envelope(
-                    registry,
-                    key,
-                    &selected,
-                    &arguments,
-                    answering,
-                    &daemon_handle,
-                    deadline,
-                    &cancel,
-                    &resolved,
-                    &id,
-                    catching_up,
-                )?;
-            }
             let args = arguments.as_ref().and_then(serde_json::Value::as_object);
             let root = answering.root();
             let id = &id;
-            // The coordinator stamped `deadline = accepted + call_deadline`.
-            let accepted = deadline
-                .checked_sub(workspace.call_deadline)
-                .unwrap_or(deadline);
             let cancel = &cancel;
             // The target `trellis_show` checked in its admitted read, recorded once that read
             // has finished (#818). Each read attempt sets or clears it.
@@ -1535,7 +1314,6 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 modern,
                 text_results: workspace.text_results,
                 deadline,
-                accepted,
                 cancel,
                 show_target,
             };
@@ -1543,25 +1321,9 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 _ if !tool.valid_arguments || envelope["error"]["code"] != "index_not_ready" => {
                     None
                 }
-                (name, Some(args))
-                    if architecture::is_tool(name) || name == architecture::PROMPT_NAME =>
-                {
-                    readers::architecture_read(cx, name, args)
-                }
-                (architecture::RULES_FOR, Some(args)) => readers::rules_for_read(cx, args),
-                ("trellis_search_symbols", Some(args)) => search::search_read(cx, args),
+                (architecture::PROMPT_NAME, Some(args)) => readers::prompt_read(cx, args),
                 (target_search::NAME, Some(args)) => target_search::reader(cx, args),
-                (metrics::NAME, Some(args)) => readers::metrics_read(cx, args),
-                ("trellis_find_symbols", Some(args)) => readers::find_read(cx, args),
-                ("trellis_declaration", Some(args)) => readers::declaration_read(cx, args),
-                ("trellis_outgoing_calls", Some(args)) => readers::outgoing_read(cx, args),
-                ("trellis_incoming_calls", Some(args)) => readers::incoming_read(cx, args),
-                ("trellis_call_graph", Some(args)) => readers::call_graph_read(cx, args),
-                (show::NAME, Some(args)) if workspace.tool_set.shows_targets() => {
-                    show_target::reader(cx, args)
-                }
-                (show::NAME, Some(args)) => readers::show_read(cx, args),
-                ("trellis_read_source", Some(args)) => readers::source_read(cx, args),
+                (show::NAME, Some(args)) => show_target::reader(cx, args),
                 (explore::NAME, Some(args)) => explore::reader(
                     cx,
                     args,
@@ -1573,16 +1335,8 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
             if let Some(tool_read) = tool_read
                 && let Some((registry, _)) = &registry
             {
-                // An architecture read waits for the owner, leaving its deadline's last
-                // second for the `building` answer. A find, search or call graph `app` filter
-                // reads the head's core too (#851), and answers alike (#1278).
                 // Explore, and a show of an Explore target (#1869), resolve from the published core.
-                let explores = name == explore::NAME
-                    || (name == show::NAME && workspace.tool_set.shows_targets());
-                let architecture_read = architecture::is_tool(&name)
-                    || explores
-                    || name == architecture::PROMPT_NAME
-                    || args.is_some_and(|args| args.contains_key("app"));
+                let explores = matches!(name.as_str(), explore::NAME | show::NAME);
                 let publish = |sampled: bool| {
                     *resolved.lock().unwrap() = Some((root.to_owned(), sampled));
                 };
@@ -1599,15 +1353,9 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                     #[cfg(feature = "test-support")]
                     workspace.hooks.evidence_error.as_ref(),
                     match name.as_str() {
-                        "trellis_search_symbols" => Some(
-                            args.expect("validated search arguments")["query"]
-                                .as_str()
-                                .expect("validated search query"),
-                        ),
                         target_search::NAME => args.and_then(target_search::ranked_text),
                         _ => None,
                     },
-                    architecture_read,
                     explores,
                     name == explore::NAME
                         && args.is_some_and(|args| {
@@ -1660,17 +1408,14 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                     }
                 }
             }
-            tool.response = finish_envelope(
+            let result = finish_envelope(
                 &resolved,
                 answering,
                 &name,
-                &arguments,
                 id,
                 modern,
-                workspace.tool_set,
                 envelope,
                 sampled_catching_up,
-                pending_coverage,
             );
             let finals = match selected {
                 Some(witness) => Finals::Selected {
@@ -1682,7 +1427,7 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 },
             };
             Ok(CallOutcome {
-                result: tool.response,
+                result,
                 finals,
                 show: pending_show,
             })
@@ -1707,20 +1452,17 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
     }
 }
 
-/// A resolved call's result: publish the answering root, stamp it on the envelope, page
-/// describe's coverage documents, apply describe's response cap, and build the tool result.
+/// A resolved call's result: publish the answering root, stamp it on the envelope and build
+/// the tool result.
 #[allow(clippy::too_many_arguments)]
 fn finish_envelope(
     resolved: &Resolved,
     answering: &OpenedWorkspace,
     name: &str,
-    arguments: &Option<serde_json::Value>,
     id: &serde_json::Value,
     modern: bool,
-    tool_set: catalog::ToolSet,
     mut envelope: serde_json::Value,
     sampled_catching_up: bool,
-    pending_coverage: PendingCoverage<'_>,
 ) -> serde_json::Value {
     *resolved.lock().unwrap() = Some((answering.root().to_owned(), sampled_catching_up));
     envelope["workspace"] = serde_json::json!(answering.root());
@@ -1728,39 +1470,9 @@ fn finish_envelope(
     if sampled_catching_up || name != explore::NAME || envelope.get("data").is_none() {
         envelope["catchingUp"] = serde_json::json!(sampled_catching_up);
     }
-    // #1376 part 2: a patch that does not apply at the head may apply once the workspace
-    // has caught up with the caller's tree.
-    if envelope["error"]["code"] == "patch_conflict" {
-        envelope["error"]["retryable"] = serde_json::json!(sampled_catching_up);
-    }
-    if let Some((documents, request)) = pending_coverage
-        && envelope.get("data").is_some()
-    {
-        envelope = projection::coverage_documents(id, envelope, documents, request, modern);
-    }
-    // #930: describe fits its final answer like the other tools; one over the
-    // response cap is that call's typed failure.
-    if name == "trellis_workspace_describe"
-        && envelope.get("data").is_some()
-        && projection::line_bytes(id, &envelope, modern) > wire::RESPONSE_BYTES
-    {
-        envelope = tools::response_too_large(id, &envelope);
-    }
-    if name == metrics::NAME {
-        metrics::capped(id, envelope, modern)
-    // #1376: a rules_for answer is whole: it fits the response cap or fails typed.
-    } else if architecture::is_tool(name)
-        || name == architecture::PROMPT_NAME
-        || name == architecture::RULES_FOR
-    {
-        // Tools page their arrays into the response cap; the prompt never pages.
-        let paging = architecture::is_tool(name)
-            .then(|| architecture::Paging::from_arguments(name, arguments.as_ref()));
-        if name == architecture::PROMPT_NAME {
-            architecture::capped_prompt(id, envelope, modern, tool_set)
-        } else {
-            architecture::capped(id, name, envelope, paging, modern)
-        }
+    // The prompt never pages: it fits the response cap or fails typed.
+    if name == architecture::PROMPT_NAME {
+        architecture::capped_prompt(id, envelope, modern)
     } else {
         tools::result(name, envelope, modern)
     }
@@ -1816,177 +1528,6 @@ fn capacity_outcome(
             show: None,
         }),
     }
-}
-
-/// Activation, the selected read and published watcher health for one
-/// describe call, on the call's own worker.
-struct DescribeResult {
-    read: anyhow::Result<DescribedSnapshot>,
-    degraded: anyhow::Result<bool>,
-    search_availability: crate::search_model::SearchAvailability,
-}
-
-/// What one describe call reads: the selected worktree, if any, and the coverage document
-/// language filter when the call asked for documents (#780).
-struct DescribeTarget<'a> {
-    selected: Option<&'a crate::daemon::registry::SelectedCheckout>,
-    coverage_documents: Option<Option<&'a str>>,
-}
-
-fn describe(
-    registry: &std::sync::Arc<tokio::sync::Mutex<crate::daemon::registry::CheckoutRegistry>>,
-    key: &str,
-    target: DescribeTarget<'_>,
-    daemon_handle: Option<&tokio::runtime::Handle>,
-    deadline: std::time::Instant,
-    cancel: &std::sync::atomic::AtomicBool,
-    admitted: &dyn Fn(bool),
-) -> anyhow::Result<DescribeResult> {
-    let existing = registry.blocking_lock().runtime(key);
-    let runtime = match existing {
-        Some(runtime) => runtime,
-        None => match daemon_handle {
-            Some(handle) => handle.block_on(async { registry.lock().await.activate(key) })?,
-            None => anyhow::bail!("index_not_ready: checkout not activated"),
-        },
-    };
-    let read = read_describe(
-        &runtime,
-        target.selected,
-        target.coverage_documents,
-        deadline,
-        cancel,
-        admitted,
-    );
-    Ok(DescribeResult {
-        read,
-        degraded: runtime.mcp_watcher_degraded(),
-        search_availability: runtime.search_availability(),
-    })
-}
-
-/// What describe still pages into its final answer: the failed and partial documents and
-/// the call's `coverageDocuments` request (#780).
-type PendingCoverage<'a> = Option<(Vec<crate::store::CoverageDocument>, &'a serde_json::Value)>;
-
-/// `trellis_workspace_describe` on a daemon checkout: its envelope, the `catchingUp` its
-/// read sampled (else the caller's) and the coverage documents to page last.
-#[allow(clippy::too_many_arguments)]
-fn describe_envelope<'a>(
-    registry: &std::sync::Arc<tokio::sync::Mutex<crate::daemon::registry::CheckoutRegistry>>,
-    key: &str,
-    selected: &Option<crate::daemon::registry::SelectedCheckout>,
-    arguments: &'a Option<serde_json::Value>,
-    answering: &OpenedWorkspace,
-    daemon_handle: &Option<tokio::runtime::Handle>,
-    deadline: std::time::Instant,
-    cancel: &std::sync::atomic::AtomicBool,
-    resolved: &Resolved,
-    id: &serde_json::Value,
-    catching_up: bool,
-) -> std::io::Result<(serde_json::Value, bool, PendingCoverage<'a>)> {
-    let mut sampled_catching_up = catching_up;
-    // Declared without a value: every path below assigns it.
-    let mut envelope;
-    let mut pending_coverage = None;
-    // #780: the failed and partial document page the call asked for.
-    let coverage_request = arguments
-        .as_ref()
-        .and_then(|arguments| arguments.get("coverageDocuments"));
-    let answering_root = answering.root().to_owned();
-    let publish = |catching_up: bool| {
-        *resolved.lock().unwrap() = Some((answering_root.clone(), catching_up));
-    };
-    match describe(
-        registry,
-        key,
-        DescribeTarget {
-            selected: selected.as_ref(),
-            coverage_documents: coverage_request.map(|request| request["language"].as_str()),
-        },
-        daemon_handle.as_ref(),
-        deadline,
-        cancel,
-        &publish,
-    ) {
-        Ok(DescribeResult {
-            read,
-            degraded,
-            search_availability,
-        }) => {
-            let mut search_head = None;
-            match read {
-                Ok(DescribedSnapshot {
-                    data: Some((status, counts)),
-                    coverage_documents,
-                    search_head: head,
-                    catching_up: sampled,
-                    state,
-                    progress,
-                    apps,
-                }) => {
-                    search_head = head;
-                    sampled_catching_up = sampled;
-                    envelope = projection::describe(
-                        id,
-                        answering.label(),
-                        state,
-                        progress,
-                        Some(counts),
-                        Some(serde_json::json!({
-                            "indexGeneration": status.revision.index_generation.to_string(),
-                            "indexRevision": status.revision.index_revision
-                        })),
-                        false,
-                    );
-                    if let Some(apps) = apps {
-                        envelope["data"]["apps"] = apps;
-                    }
-                    // Paged last, against the final answer (#780).
-                    if let (Some(request), Some(documents)) = (coverage_request, coverage_documents)
-                    {
-                        pending_coverage = Some((documents, request));
-                    }
-                }
-                Ok(DescribedSnapshot {
-                    data: None,
-                    coverage_documents: _,
-                    search_head: _,
-                    catching_up: sampled,
-                    state,
-                    progress,
-                    apps: _,
-                }) => {
-                    sampled_catching_up = sampled;
-                    envelope = projection::describe(
-                        id,
-                        answering.label(),
-                        state,
-                        progress,
-                        None,
-                        None,
-                        false,
-                    );
-                }
-                Err(error) => {
-                    envelope = tools::failure(id, mcp_read_error(&error));
-                }
-            }
-            match degraded {
-                Ok(degraded) if envelope.get("data").is_some() => {
-                    envelope["data"]["watcherDegraded"] = serde_json::json!(degraded);
-                    envelope["data"]["searchIndex"] =
-                        serde_json::to_value(search_availability.with_head(search_head))?;
-                }
-                Err(error) => envelope = tools::failure(id, mcp_read_error(&error)),
-                _ => {}
-            }
-        }
-        Err(error) => {
-            envelope = tools::failure(id, mcp_read_error(&error));
-        }
-    }
-    Ok((envelope, sampled_catching_up, pending_coverage))
 }
 
 /// Outstanding non-call requests per connection; more are refused at once
@@ -2360,7 +1901,7 @@ impl<W: std::io::Write> Connection<W> {
             #[cfg(feature = "test-support")]
             waiting_hook: workspace.hooks.settle_waiting.clone(),
         };
-        let session = session::Session::new().with_tool_set(workspace.tool_set);
+        let session = session::Session::new();
         let admission = workspace.call_admission();
         let admission_wake =
             std::task::Waker::from(std::sync::Arc::new(AdmissionWake(sender.clone())));
@@ -2411,7 +1952,6 @@ impl<W: std::io::Write> Connection<W> {
                         frame,
                         relay,
                         accepted,
-                        self.workspace.tool_set,
                         &mut self.session,
                         &mut self.arrivals,
                     ) {
@@ -2483,7 +2023,6 @@ impl<W: std::io::Write> Connection<W> {
                         frame,
                         relay,
                         accepted,
-                        self.workspace.tool_set,
                         &mut self.session,
                         &mut self.arrivals,
                     ) {
@@ -3021,8 +2560,7 @@ impl<W: std::io::Write> Connection<W> {
                 session::Action::Unknown => None,
                 session::Action::Call { name, arguments } => {
                     if name != architecture::PROMPT_NAME
-                        && tools::validate_in(&name, arguments.as_ref(), self.workspace.tool_set)
-                            .is_err()
+                        && tools::validate(&name, arguments.as_ref()).is_err()
                     {
                         // Invalid calls never enter the FIFO. Their immediate
                         // outcome retains the original acceptance deadline.
@@ -3046,7 +2584,6 @@ impl<W: std::io::Write> Connection<W> {
                                 arguments.as_ref(),
                                 &admission.id,
                                 modern,
-                                self.workspace.tool_set,
                                 &self.workspace,
                             )
                             .response
@@ -3127,13 +2664,9 @@ impl<W: std::io::Write> Connection<W> {
                         session::Action::Discover => catalog::discover(),
                         session::Action::Initialize => catalog::initialize(),
                         session::Action::PromptList => architecture::list(modern),
-                        session::Action::EventsList => events::list_for(self.workspace.tool_set),
+                        session::Action::EventsList => events::list(),
                         session::Action::Skills(method) => skills::answer(method),
-                        _ => catalog::list(
-                            modern,
-                            self.workspace.output_schemas,
-                            self.workspace.tool_set,
-                        ),
+                        _ => catalog::list(modern, self.workspace.output_schemas),
                     })
                 }
             };
@@ -3276,8 +2809,10 @@ fn send_call(
                 Some((root, catching_up)) => {
                     let mut answer =
                         tools::attributed_root(serde_json::json!({}), root, *catching_up);
+                    let sent = &response["result"]["structuredContent"];
+                    // Explore calls it `basis`.
                     answer["evidenceBasis"] =
-                        response["result"]["structuredContent"]["evidenceBasis"].clone();
+                        sent.get("evidenceBasis").unwrap_or(&sent["basis"]).clone();
                     tools::response_too_large(&call.id, &answer)
                 }
                 None => {
@@ -3315,7 +2850,6 @@ fn receive(
     frame: wire::Frame,
     relay: Option<u64>,
     accepted: std::time::Instant,
-    tool_set: catalog::ToolSet,
     session: &mut session::Session,
     outcomes: &mut std::collections::VecDeque<impl_receive::Outcome>,
 ) -> bool {
@@ -3329,7 +2863,7 @@ fn receive(
             session.eof();
             return true;
         }
-        Ok(Some(request)) => match session.accept(request, |name| tool_set.allows(name)) {
+        Ok(Some(request)) => match session.accept(request, catalog::known) {
             session::Event::Error(error) => {
                 outcomes.push_back(impl_receive::Outcome::Error(error, relay))
             }
@@ -3358,11 +2892,7 @@ mod w1_error_tests {
         let error = anyhow::Error::new(crate::store::topology::StorageBusy);
         let code = super::mcp_read_error(&error);
         assert_eq!(code, "deadline_exceeded");
-        let catalog = super::catalog::list(
-            true,
-            super::catalog::OutputSchemas::Full,
-            Default::default(),
-        );
+        let catalog = super::catalog::list(true, super::catalog::OutputSchemas::Full);
         let failure = catalog["tools"][0]["outputSchema"]["oneOf"]
             .as_array()
             .unwrap();
@@ -3384,11 +2914,7 @@ mod w1_error_tests {
         let error = anyhow::Error::new(rebuild).context("selected read");
         let code = super::mcp_read_error(&error);
         assert_eq!(code, "rebuild_in_progress");
-        let catalog = super::catalog::list(
-            true,
-            super::catalog::OutputSchemas::Full,
-            Default::default(),
-        );
+        let catalog = super::catalog::list(true, super::catalog::OutputSchemas::Full);
         let failure = catalog["tools"][0]["outputSchema"]["oneOf"]
             .as_array()
             .unwrap();
@@ -3399,40 +2925,6 @@ mod w1_error_tests {
         let resolved = super::tools::failure(&serde_json::json!(1), code);
         assert_eq!(resolved["error"]["retryable"], true);
         assert!(!crate::store::cli_read_retryable_contention(&error));
-    }
-}
-
-#[cfg(test)]
-mod tool_set_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn default_daemon_refuses_source_call_before_dispatch() {
-        let mut session = session::Session::new();
-        let mut outcomes = std::collections::VecDeque::new();
-        let frame = wire::Frame::Line(
-            serde_json::to_vec(&json!({
-                "jsonrpc":"2.0", "id":1, "method":"tools/call",
-                "params":{"name":"trellis_read_source",
-                    "arguments":{"schemaVersion":1,"path":"a.rs","startLine":1,"endLine":1},
-                    "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
-                        "io.modelcontextprotocol/clientCapabilities":{}}}
-            }))
-            .unwrap(),
-        );
-        receive(
-            frame,
-            None,
-            std::time::Instant::now(),
-            catalog::ToolSet::Default,
-            &mut session,
-            &mut outcomes,
-        );
-        let Some(impl_receive::Outcome::Error(error, None)) = outcomes.pop_front() else {
-            panic!("disabled source tool reached dispatch");
-        };
-        assert_eq!(error.response()["error"]["code"], -32602);
     }
 }
 

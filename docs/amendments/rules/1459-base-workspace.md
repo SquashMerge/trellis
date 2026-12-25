@@ -68,6 +68,7 @@ The answer is #1373's, with these differences when the base is another worktree:
 - `base` is the base worktree's pin, in its own index's generation.
 - Every `nextCall` names its side's worktree as `workspace`, beside its side's pin, so the
   hint explains the row in the index it came from.
+  *Amended by [#1744: usage text for Explore, search and show](../mcp-readonly-pilot-contract/1744-usage-text.md): the call is `trellis_explore` on the rule, and a later side older than its checkout's head has none.*
 - The first `limitations` entry says that each worktree's revision is evaluated under its own
   rules file.
   *Amended by [#1908: a declaration rule's instances pair across worktrees](1908-declarations-across-worktrees.md): it also says how a declaration-rule instance is compared.*

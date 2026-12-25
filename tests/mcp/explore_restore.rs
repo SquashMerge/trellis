@@ -722,11 +722,7 @@ fn summary(direction: &Value) -> Value {
     if places > listed {
         summary["gapCandidateCount"] = json!(places);
     }
-    for omitted in [
-        "boundElsewhereOmitted",
-        "pointsElsewhereOmitted",
-        "externalOmitted",
-    ] {
+    for omitted in ["boundElsewhereOmitted", "pointsElsewhereOmitted"] {
         if direction[omitted].as_u64().is_some_and(|count| count > 0) {
             summary[omitted] = direction[omitted].clone();
         }

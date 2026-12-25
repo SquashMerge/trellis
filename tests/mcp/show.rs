@@ -60,261 +60,6 @@ impl Session {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn show_checks_targets_records_one_latest_request_and_answers_typed_outcomes() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("checkout");
-    std::fs::create_dir_all(root.join(".git")).unwrap();
-    std::fs::write(
-        root.join("a.js"),
-        "function Owner() { return Target(); }\nfunction Target() { return 1; }\nclass Shape {\n  area() { return 2; }\n}\n",
-    )
-    .unwrap();
-    let identity = WorkspaceIdentity::discover(Some(&root), &root).unwrap();
-    let roots =
-        TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
-    let mut registry = CheckoutRegistry::with_roots(roots);
-    registry
-        .register(&identity, CheckoutOptions(json!({})))
-        .unwrap();
-    registry.attach_launch(1, &identity).unwrap();
-    let registry = Arc::new(tokio::sync::Mutex::new(registry));
-    let app = trellis::http::ProvisionedBrowser::new(
-        registry.clone(),
-        TOKEN.to_owned(),
-        "127.0.0.1:7331".parse().unwrap(),
-    )
-    .unwrap()
-    .router();
-    let prefix = format!("/api/checkouts/{}", identity.root_key);
-    let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
-    // This session's own `launch_final` barrier, armed only while a call is
-    // held there: never process environment that the other tests in this
-    // binary read (#869).
-    let phase = temp.path().join("phase.sock");
-    let barrier = trellis::testing::PhaseBarrier::new("", &phase);
-    let workspace = trellis::mcp::OpenedWorkspace::new(identity)
-        .with_transport_hooks_for_tests(trellis::mcp::TransportHooksForTests {
-            scope: trellis::testing::FixtureScope {
-                phase: Some(barrier.clone()),
-                git: None,
-            },
-            ..Default::default()
-        })
-        .with_call_workers_for_tests(Default::default());
-    let handle = tokio::runtime::Handle::current();
-    let served = {
-        let registry = registry.clone();
-        tokio::task::spawn_blocking(move || {
-            trellis::mcp::run_socket(workspace, server, registry, 1, handle)
-        })
-    };
-    let pairs = tokio::task::spawn_blocking(move || {
-        let mut mcp = Session {
-            writer: client.try_clone().unwrap(),
-            reader: BufReader::new(client),
-            next: 0,
-        };
-        mcp.ask(
-            "initialize",
-            json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"show-test","version":"1"}}),
-        );
-        mcp.writer
-            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
-            .unwrap();
-        // Describe starts indexing. Wait for the first published head over MCP only: no
-        // viewer has read status yet.
-        mcp.ask(
-            "tools/call",
-            json!({"name":"trellis_workspace_describe","arguments":{"schemaVersion":1}}),
-        );
-        let started = std::time::Instant::now();
-        // Each name is found by its own query: a shared substring query may rank one out.
-        let mut id = |name: &str| loop {
-            let found = mcp.ask(
-                "tools/call",
-                json!({"name":"trellis_find_symbols","arguments":{"schemaVersion":1,"query":name}}),
-            )["result"]["structuredContent"]
-                .clone();
-            let symbol = found["data"]["symbols"]
-                .as_array()
-                .and_then(|symbols| symbols.iter().find(|symbol| symbol["name"] == name))
-                .map(|symbol| symbol["symbolId"].as_str().unwrap().to_owned());
-            if found["catchingUp"] == false
-                && let Some(symbol) = symbol
-            {
-                break symbol;
-            }
-            assert!(started.elapsed() < trellis::testing::HANG_BACKSTOP, "{found}");
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        };
-        let (owner, shape, area) = (id("Owner"), id("Shape"), id("area"));
-        let mut pairs = Vec::new();
-        let mut show = |mcp: &mut Session, arguments: Value| {
-            let answer = mcp.show(arguments);
-            pairs.push(json!({"name":"trellis_show","structuredContent":answer.clone()}));
-            answer
-        };
-        let sequence = json!({"schemaVersion":1,"view":"sequence","symbolId":owner});
-        let no_viewer = show(&mut mcp, sequence.clone());
-        (mcp, owner, shape, area, sequence, no_viewer, pairs)
-    })
-    .await
-    .unwrap();
-    let (mut mcp, owner, shape, area, sequence, no_viewer, mut pairs) = pairs;
-    assert_eq!(no_viewer["data"]["outcome"], "no_viewer", "{no_viewer}");
-    assert_eq!(no_viewer["data"]["generation"], Value::Null);
-    let basis = no_viewer["evidenceBasis"].clone();
-    // The browser's first poll is a viewer; no_viewer recorded nothing.
-    let status = browser(&app, &format!("{prefix}/status")).await;
-    assert_eq!(status["viewRequest"], Value::Null, "{status}");
-    assert_eq!(status["revision"], basis);
-
-    let mut ask = |mcp: Session, arguments: Value| {
-        let (answer, mcp) = std::thread::spawn(move || {
-            let mut mcp = mcp;
-            (mcp.show(arguments), mcp)
-        })
-        .join()
-        .unwrap();
-        pairs.push(json!({"name":"trellis_show","structuredContent":answer.clone()}));
-        (answer, mcp)
-    };
-    let (shown, next) = ask(mcp, sequence.clone());
-    mcp = next;
-    assert_eq!(shown["data"]["outcome"], "recorded", "{shown}");
-    let first = shown["data"]["generation"].as_u64().unwrap();
-    let head = browser(&app, &format!("{prefix}/status/head")).await;
-    assert_eq!(
-        head["viewRequest"],
-        json!({"generation":first,"view":"sequence","symbolId":owner,"revision":basis}),
-        "status/head publishes the request"
-    );
-
-    // Each later target replaces it under a newer generation.
-    let (class, next) = ask(
-        mcp,
-        json!({"schemaVersion":1,"view":"class","symbolId":area}),
-    );
-    mcp = next;
-    assert_eq!(class["data"]["outcome"], "recorded", "{class}");
-    let second = class["data"]["generation"].as_u64().unwrap();
-    assert!(second > first);
-    let (source, next) = ask(
-        mcp,
-        json!({"schemaVersion":1,"view":"source","path":"a.js","line":3,"expectedBasis":basis}),
-    );
-    mcp = next;
-    assert_eq!(source["data"]["outcome"], "recorded", "{source}");
-    let third = source["data"]["generation"].as_u64().unwrap();
-    assert!(third > second);
-    let status = browser(&app, &format!("{prefix}/status")).await;
-    assert_eq!(
-        status["viewRequest"],
-        json!({"generation":third,"view":"source","path":"a.js","line":3,"revision":basis})
-    );
-
-    // Typed refusals record nothing.
-    let other = json!({"indexGeneration":basis["indexGeneration"],
-        "indexRevision":basis["indexRevision"].as_u64().unwrap() + 1});
-    let refusals = [
-        (
-            json!({"schemaVersion":1,"view":"sequence","symbolId":owner,"expectedBasis":other}),
-            "stale",
-        ),
-        (
-            json!({"schemaVersion":1,"view":"sequence","symbolId":format!("sid:v1:{}", "0".repeat(32))}),
-            "not_found",
-        ),
-        (
-            json!({"schemaVersion":1,"view":"class","lookupKey":"a.js::Missing"}),
-            "not_found",
-        ),
-        (
-            json!({"schemaVersion":1,"view":"source","path":"missing.js","line":1}),
-            "not_found",
-        ),
-        (
-            json!({"schemaVersion":1,"view":"sequence","symbolId":shape}),
-            "invalid",
-        ),
-        (
-            json!({"schemaVersion":1,"view":"class","symbolId":owner}),
-            "invalid",
-        ),
-        (
-            json!({"schemaVersion":1,"view":"source","path":"a.js","line":99}),
-            "invalid",
-        ),
-    ];
-    for (arguments, outcome) in refusals {
-        let (answer, next) = ask(mcp, arguments.clone());
-        mcp = next;
-        assert_eq!(answer["data"]["outcome"], outcome, "{arguments}: {answer}");
-        assert_eq!(answer["data"]["generation"], Value::Null);
-        assert_eq!(
-            answer["evidenceBasis"], basis,
-            "the admitted basis, to read again at"
-        );
-    }
-    // #824: the launch root's final identity check runs at the call's send. A root that
-    // changed there is `root_changed`, and the show it would have answered is never
-    // recorded. The control releases the same pause with the root intact.
-    let marker = root.join(".git/trellis/workspace-id");
-    let target = json!({"schemaVersion":1,"view":"source","path":"a.js","line":2});
-    for drift in [true, false] {
-        // The marker is moved aside and back, so the restored checkout keeps its identity.
-        let aside = marker.with_extension("aside");
-        let arguments = target.clone();
-        let call = move || (mcp.show(arguments), mcp);
-        let (answer, next) = paused_at_launch_final(call, (&phase, &barrier), || {
-            if drift {
-                std::fs::rename(&marker, &aside).unwrap();
-            }
-        });
-        if drift {
-            std::fs::rename(&aside, &marker).unwrap();
-        }
-        mcp = next;
-        let status = browser(&app, &format!("{prefix}/status")).await;
-        if drift {
-            assert_eq!(answer["error"]["code"], "root_changed", "{answer}");
-            assert!(answer.get("data").is_none());
-            assert_eq!(
-                status["viewRequest"]["generation"], third,
-                "a failed call records nothing"
-            );
-        } else {
-            assert_eq!(answer["data"]["outcome"], "recorded", "{answer}");
-            let generation = answer["data"]["generation"].as_u64().unwrap();
-            assert!(generation > third);
-            assert_eq!(status["viewRequest"]["generation"], generation);
-            assert_eq!(status["viewRequest"]["line"], 2);
-        }
-        pairs.push(json!({"name":"trellis_show","structuredContent":answer}));
-    }
-    // A malformed target is the shared argument failure, before any read.
-    let malformed = std::thread::spawn(move || {
-        let answer = mcp.show(json!({"schemaVersion":1,"view":"source","symbolId":owner}));
-        (answer, mcp)
-    })
-    .join()
-    .unwrap();
-    assert_eq!(malformed.0["error"]["code"], "invalid_request");
-    pairs.push(json!({"name":"trellis_show","structuredContent":malformed.0.clone()}));
-    drop(malformed.1);
-    let status = browser(&app, &format!("{prefix}/status")).await;
-    assert_eq!(
-        status["viewRequest"]["line"], 2,
-        "only the control's show replaced the request; no refusal did"
-    );
-    assert!(status["viewRequest"]["generation"].as_u64().unwrap() > third);
-
-    // Every answer validates against the catalog's closed output schema.
-    crate::mcp_protocol::validate_structured_content(&pairs);
-    served.await.unwrap().unwrap();
-}
-
 /// One `trellis_show` call held at the coordinator's `launch_final` phase, the send-time root
 /// check; `mutate` runs while the call is held.
 fn paused_at_launch_final<Answer: Send + 'static>(
@@ -426,21 +171,23 @@ async fn show_records_only_at_a_successful_send_decision() {
         mcp.writer
             .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
             .unwrap();
+        // Explore of the workspace activates a checkout that has no index yet; a search does not.
         mcp.ask(
             "tools/call",
-            json!({"name":"trellis_workspace_describe","arguments":{"schemaVersion":1}}),
+            json!({"name":"trellis_explore","arguments":crate::mcp_protocol::workspace_arguments()}),
         );
         let started = Instant::now();
         loop {
             let found = mcp.ask(
                 "tools/call",
-                json!({"name":"trellis_find_symbols","arguments":{"schemaVersion":1,"query":"Short"}}),
+                json!({"name":"trellis_search","arguments":
+                    {"schemaVersion":1,"query":"Short","match":"name"}}),
             )["result"]["structuredContent"]
                 .clone();
             if found["catchingUp"] == false
-                && found["data"]["symbols"]
+                && found["data"]["hits"]
                     .as_array()
-                    .is_some_and(|symbols| !symbols.is_empty())
+                    .is_some_and(|hits| !hits.is_empty())
             {
                 break;
             }
@@ -452,17 +199,17 @@ async fn show_records_only_at_a_successful_send_decision() {
         let requests = || runtime.view_requests().status_json();
 
         // Long line: typed `invalid`, not a range failure; the control's next line shows.
-        let long = mcp.show(json!({"schemaVersion":1,"view":"source","path":"long.js","line":1}));
+        let long = mcp.show(json!({"schemaVersion":1,"target":"long.js","line":1}));
         assert_eq!(long["data"]["outcome"], "invalid", "{long}");
         assert!(long.get("error").is_none());
         assert_eq!(requests(), Value::Null);
-        let short = mcp.show(json!({"schemaVersion":1,"view":"source","path":"long.js","line":2}));
+        let short = mcp.show(json!({"schemaVersion":1,"target":"long.js","line":2}));
         assert_eq!(short["data"]["outcome"], "recorded", "{short}");
         let before = requests();
         assert_eq!(before["generation"], short["data"]["generation"]);
 
         let target = json!({"name":"trellis_show","arguments":
-            {"schemaVersion":1,"view":"source","path":"a.js","line":1}});
+            {"schemaVersion":1,"target":"a.js","line":1}});
         let held = |mcp: &mut Session| {
             mcp.next += 1;
             let frame = json!({"jsonrpc":"2.0","id":mcp.next,"method":"tools/call","params":target});
@@ -530,13 +277,13 @@ async fn show_records_only_at_a_successful_send_decision() {
     served.await.unwrap().unwrap();
 }
 
-/// #1869: `preview`'s show takes an Explore target, with #818's outcomes and side effect. A
+/// #1869: `trellis_show` takes an Explore target, with #818's outcomes and side effect. A
 /// missed or ambiguous target carries candidates that a call can pass back, and records
 /// nothing; so does a file that is not indexed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn preview_shows_explore_targets_with_the_same_outcomes_and_side_effect() {
+async fn show_explore_targets_with_the_same_outcomes_and_side_effect() {
     use crate::explore_catalog::Checkout;
-    use trellis::mcp::catalog::{OutputSchemas, ToolSet, advertised};
+    use trellis::mcp::catalog::{OutputSchemas, advertised};
     let mut files = vec![
         (
             "a.js".to_owned(),
@@ -560,16 +307,13 @@ async fn preview_shows_explore_targets_with_the_same_outcomes_and_side_effect() 
     let phases = tempfile::tempdir().unwrap();
     let phase = phases.path().join("phase.sock");
     let barrier = trellis::testing::PhaseBarrier::new("", &phase);
-    let mut session = checkout.hooked(
-        ToolSet::Preview,
-        trellis::mcp::TransportHooksForTests {
-            scope: trellis::testing::FixtureScope {
-                phase: Some(barrier.clone()),
-                git: None,
-            },
-            ..Default::default()
+    let mut session = checkout.hooked(trellis::mcp::TransportHooksForTests {
+        scope: trellis::testing::FixtureScope {
+            phase: Some(barrier.clone()),
+            git: None,
         },
-    );
+        ..Default::default()
+    });
     let app = trellis::http::ProvisionedBrowser::new(
         checkout.registry.clone(),
         TOKEN.to_owned(),
@@ -579,7 +323,7 @@ async fn preview_shows_explore_targets_with_the_same_outcomes_and_side_effect() 
     .router();
     let status_path = format!("/api/checkouts/{}/status", checkout.identity.root_key);
     let schema = |schemas| {
-        advertised(schemas, ToolSet::Preview)
+        advertised(schemas)
             .into_iter()
             .find(|entry| entry["name"] == "trellis_show")
             .unwrap()["outputSchema"]
@@ -593,7 +337,7 @@ async fn preview_shows_explore_targets_with_the_same_outcomes_and_side_effect() 
             arguments[key] = value.clone();
         }
         let answer = session.ask("trellis_show", arguments);
-        // `preview` lacks every classic tool, so no message may name one (#1744 §5).
+        // No message names a tool the session does not list (#1744 §5).
         crate::explore_rules::names_only_explore(&answer);
         pairs.push(
             json!({"name":"trellis_show","structuredContent":answer.clone(),
@@ -778,31 +522,30 @@ async fn preview_shows_explore_targets_with_the_same_outcomes_and_side_effect() 
     let request = browser(&app, &status_path).await["viewRequest"].clone();
     assert_eq!(request["generation"], last, "a failed call records nothing");
 
-    // Each set takes its own contract's arguments only.
-    let classic = json!({"view":"source","path":"a.js","line":2});
-    let refused = show(&mut session, classic.clone());
+    // With the root back, the same call is recorded, and `status/head` publishes it.
+    let shown = show(&mut session, json!({"target":"a.js","line":2}));
+    assert_eq!(shown["data"]["outcome"], "recorded", "{shown}");
+    let head = browser(&app, &format!("{status_path}/head")).await;
+    assert_eq!(
+        head["viewRequest"],
+        json!({"generation":shown["data"]["generation"],"view":"source","path":"a.js",
+            "line":2,"revision":basis})
+    );
+
+    // The arguments of the older contract are refused.
+    let refused = show(
+        &mut session,
+        json!({"view":"source","path":"a.js","line":2}),
+    );
     assert_eq!(refused["error"]["code"], "invalid_request", "{refused}");
-    let mut classic = classic;
-    classic["schemaVersion"] = json!(1);
-    for set in [ToolSet::Default, ToolSet::All] {
-        let mut session = checkout.session(set);
-        let shown = session.ask("trellis_show", classic.clone());
-        assert_eq!(shown["data"]["outcome"], "recorded", "{set:?}: {shown}");
-        let refused = session.ask(
-            "trellis_show",
-            json!({"schemaVersion":1,"target":"a.js","line":2}),
-        );
-        assert_eq!(refused["error"]["code"], "invalid_request", "{set:?}");
-    }
     crate::mcp_protocol::validate_structured_content(&pairs);
 }
 
 /// #1869: only a module path needs the architecture core, so an invalid rules file fails it as
 /// it fails Explore, and leaves every other target showable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn preview_shows_plain_targets_with_an_invalid_rules_file() {
+async fn show_plain_targets_with_an_invalid_rules_file() {
     use crate::explore_catalog::Checkout;
-    use trellis::mcp::catalog::ToolSet;
     let checkout = Checkout::with_files(&[
         (
             "Cargo.toml",
@@ -813,7 +556,7 @@ async fn preview_shows_plain_targets_with_an_invalid_rules_file() {
         (".trellis/rules.toml", "version = 1\n[layers.\n"),
     ])
     .await;
-    let mut session = checkout.session(ToolSet::Preview);
+    let mut session = checkout.session();
     let mut ask = |name: &str, arguments: Value| session.ask(name, arguments);
     let plain = ask(
         "trellis_show",
@@ -839,11 +582,11 @@ async fn preview_shows_plain_targets_with_an_invalid_rules_file() {
     matches_both_schemas(&failed);
 }
 
-/// Each answer of a `preview` tool satisfies its full and its advertised output schema.
+/// Each answer satisfies its full and its advertised output schema.
 pub(crate) fn matches_both_schemas(answers: &[(&str, Value)]) {
-    use trellis::mcp::catalog::{OutputSchemas, ToolSet, advertised};
+    use trellis::mcp::catalog::{OutputSchemas, advertised};
     let schema = |schemas, name: &str| {
-        advertised(schemas, ToolSet::Preview)
+        advertised(schemas)
             .into_iter()
             .find(|entry| entry["name"] == name)
             .unwrap()["outputSchema"]
@@ -863,9 +606,8 @@ pub(crate) fn matches_both_schemas(answers: &[(&str, Value)]) {
 /// #1869: while the head's core is not built, a module path answers `building`, and a target
 /// that needs no core is shown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn preview_shows_plain_targets_while_the_core_is_building() {
+async fn show_plain_targets_while_the_core_is_building() {
     use crate::explore_catalog::Checkout;
-    use trellis::mcp::catalog::ToolSet;
     let temp = tempfile::tempdir().unwrap();
     let (identity, topology) = crate::mcp_protocol::published_inactive_checkout(
         temp.path(),
@@ -889,13 +631,10 @@ async fn preview_shows_plain_targets_while_the_core_is_building() {
             .advance_mcp_clock_for_tests(std::time::Duration::from_secs(4));
     }));
     let clock = runtime.clone();
-    let mut session = checkout.hooked(
-        ToolSet::Preview,
-        trellis::mcp::TransportHooksForTests {
-            paused_clock_for_tests: Some(Arc::new(move || clock.mcp_call_clock_now_for_tests())),
-            ..Default::default()
-        },
-    );
+    let mut session = checkout.hooked(trellis::mcp::TransportHooksForTests {
+        paused_clock_for_tests: Some(Arc::new(move || clock.mcp_call_clock_now_for_tests())),
+        ..Default::default()
+    });
     let mut show =
         |target: &str| session.ask("trellis_show", json!({"schemaVersion":1,"target":target}));
     let building = show("outside::outside");
@@ -906,11 +645,10 @@ async fn preview_shows_plain_targets_while_the_core_is_building() {
     matches_both_schemas(&[("trellis_show", building), ("trellis_show", plain)]);
 }
 
-/// #1869: a `preview` call that selects a checkout with `workspace` keeps its connection's
+/// #1869: a call that selects a checkout with `workspace` keeps its connection's
 /// contract, and its request goes to the selected checkout only.
-async fn preview_shows_in(other: bool) {
+async fn show_in(other: bool) {
     use crate::explore_catalog::Checkout;
-    use trellis::mcp::catalog::ToolSet;
     let checkout = Checkout::with_files(&[("a.js", "function Owner() {}\n")]).await;
     let launch = &checkout.identity;
     let root = launch.root.parent().unwrap().join("selected");
@@ -955,7 +693,7 @@ async fn preview_shows_in(other: bool) {
     } else {
         ("a.js", launch, &selected)
     };
-    let answer = checkout.session(ToolSet::Preview).ask(
+    let answer = checkout.session().ask(
         "trellis_show",
         json!({"schemaVersion":1,"target":target,"line":1,"workspace":shown.root}),
     );
@@ -969,11 +707,11 @@ async fn preview_shows_in(other: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn preview_shows_targets_with_the_launch_root_as_workspace() {
-    preview_shows_in(false).await;
+async fn show_targets_with_the_launch_root_as_workspace() {
+    show_in(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn preview_shows_targets_in_another_selected_workspace() {
-    preview_shows_in(true).await;
+async fn show_targets_in_another_selected_workspace() {
+    show_in(true).await;
 }

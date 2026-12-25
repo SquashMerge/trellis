@@ -156,6 +156,7 @@ opens the group. Only its type, `view` and an external target's shared fields ca
   Its truncation is the section's, except that `closureCallsLeftOut` and `closureTarget` each
   mean `completeness.truncated: true` in full detail. A first row's `list` marker (#1790) is
   unchanged.
+  *Amended by [#1744: the 15 older tools are removed](1744-remove-legacy-catalog.md): `externalOmitted` is gone.*
 - **`gapCandidates`** keeps `path`, `line`, `cause` and `producerCall`, for at most eight
   places. `gapCandidateCount` is the number of documents with such a place, when there are more
   than are listed. By owner ruling of 2026-12-24

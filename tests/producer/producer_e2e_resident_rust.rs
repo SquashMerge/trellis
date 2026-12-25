@@ -8,7 +8,7 @@
 //! variant that fails instead. Nothing is installed.
 #![cfg(feature = "test-support")]
 
-use crate::producer_auto::Mcp;
+use crate::producer_auto::{Mcp, explored, indexed_symbol};
 use crate::real::{self, Availability};
 use crate::support::{self, start_checkout};
 use serde_json::{Value, json};
@@ -159,20 +159,8 @@ fn evidence(value: &Value) -> Value {
 }
 
 fn outgoing(mcp: &mut Mcp, name: &str) -> Value {
-    let mut symbol = Value::Null;
-    trellis::testing::wait_until("the symbol is indexed", || {
-        let found = mcp.tool(
-            "trellis_find_symbols",
-            json!({"schemaVersion": 1, "query": name, "limit": 5}),
-        );
-        symbol = found["data"]["symbols"][0]["symbolId"].clone();
-        symbol.is_string()
-    });
-    let answer = mcp.tool(
-        "trellis_outgoing_calls",
-        json!({"schemaVersion": 1, "symbolId": symbol, "limit": 50}),
-    );
-    evidence(&answer["data"])
+    let symbol = indexed_symbol(mcp, name);
+    evidence(&explored(mcp, &symbol, "callees")["data"])
 }
 
 /// A daemon's automatic runs of real rust-analyzer through its resident server, and the
@@ -266,19 +254,14 @@ fn automatic_runs_use_the_resident_rust_analyzer_driver_strict() {
 
 /// Waits until the callers of `target` include `count` that only the producer names.
 fn producer_callers(mcp: &mut Mcp, count: u64) {
-    let found = mcp.tool(
-        "trellis_find_symbols",
-        json!({"schemaVersion": 1, "query": "target", "limit": 5}),
-    );
-    let symbol = found["data"]["symbols"][0]["symbolId"].clone();
-    let mut answer = Value::Null;
+    let symbol = indexed_symbol(mcp, "target");
     trellis::testing::wait_until(&format!("{count} producer callers"), || {
-        answer = mcp.tool(
-            "trellis_incoming_calls",
-            json!({"schemaVersion": 1, "symbolId": symbol, "limit": 50}),
-        )["data"]
-            .clone();
-        answer["producerCalls"]["total"].as_u64().unwrap_or(0) == count
+        let answer = explored(mcp, &symbol, "callers");
+        let rows = answer["data"]["sections"][0]["rows"].as_array().unwrap();
+        rows.iter()
+            .filter(|row| row["type"] == "producerCalls")
+            .count() as u64
+            == count
     });
 }
 

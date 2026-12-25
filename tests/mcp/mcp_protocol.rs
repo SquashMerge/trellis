@@ -14,336 +14,6 @@ use std::{
 const REVIEWED_MODEL_NAME: &str = "voyageai/voyage-4-nano";
 const REVIEWED_MODEL_REVISION: &str = "5fb34e870f49f19e79c94d5e118f5ee730133279";
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn producer_reference_sidecars_keep_native_call_counts_and_graph_depth() {
-    use crate::explore_catalog::Checkout;
-    use crate::graph_query_store::ReferenceCheckout;
-    use trellis::mcp::catalog::{OutputSchemas, ToolSet, advertised};
-
-    let schemas = advertised(OutputSchemas::Full, ToolSet::Default);
-    let mut pairs = Vec::new();
-    for with_native_call in [false, true] {
-        let ReferenceCheckout {
-            temp,
-            identity,
-            topology,
-            caller,
-            target,
-            entry,
-        } = ReferenceCheckout::publish(with_native_call);
-        let checkout = Checkout::published(temp, identity, topology).await;
-        let mut session = checkout.session(ToolSet::Default);
-        for compact in [false, true] {
-            for (name, direction, native, root) in [
-                ("trellis_outgoing_calls", "callees", "calls", &caller),
-                ("trellis_incoming_calls", "callers", "callers", &target),
-                ("trellis_call_graph", "callees", "edges", &caller),
-                ("trellis_call_graph", "callers", "edges", &target),
-            ] {
-                let mut args = json!({"schemaVersion":1,"symbolId":root,"compact":compact});
-                if name == "trellis_call_graph" {
-                    args["direction"] = json!(direction);
-                    args["depth"] = json!(1);
-                }
-                let reply = session.request("tools/call", json!({"name":name,"arguments":args}));
-                tool(&reply, None, true);
-                let envelope = &reply["result"]["structuredContent"];
-                let mut wrong_proof = envelope.clone();
-                wrong_proof["data"]["references"]["provenance"][0]["derivedFrom"]["recordKind"] =
-                    json!("relationship");
-                let schema =
-                    &schemas.iter().find(|entry| entry["name"] == name).unwrap()["outputSchema"];
-                pairs.push(json!({"name":name,"structuredContent":envelope,
-                    "fullSchema":schema,"invalidVariants":{"non-occurrence reference proof":wrong_proof}}));
-                let data = &reply["result"]["structuredContent"]["data"];
-                let native_rows = if native == "edges" {
-                    &data["result"][native]
-                } else {
-                    &data[native]
-                };
-                assert_eq!(
-                    native_rows.as_array().unwrap().len(),
-                    usize::from(with_native_call),
-                    "{reply}"
-                );
-                let text = reply["result"]["content"][0]["text"].as_str().unwrap();
-                assert!(
-                    text.starts_with(&format!("{name}: {} ", usize::from(with_native_call))),
-                    "{text}"
-                );
-                let references = &data["references"];
-                assert_eq!(references["total"], 1, "{reply}");
-                assert_eq!(references["omitted"], 0, "{reply}");
-                assert_eq!(references["items"][0]["ownerSyntaxId"], caller);
-                assert_eq!(references["items"][0]["targetSyntaxId"], target);
-                assert!(
-                    references["items"][0].get("origin").is_none(),
-                    "{references}"
-                );
-                assert_eq!(
-                    references["items"][0]["provenanceId"],
-                    references["provenance"][0]["id"]
-                );
-                assert_eq!(
-                    references["provenance"][0]["derivedFrom"]["recordKind"],
-                    "occurrence"
-                );
-                // The reference sits in a Rust gap, which earns no reference credit (#1793).
-                assert_eq!(data["referenceCoverage"]["gapDocuments"], 1);
-                if native == "edges" {
-                    assert_eq!(references["items"][0]["subjectSyntaxId"], *root);
-                    args["depth"] = json!(0);
-                    let depth_cut = session.ask(name, args);
-                    assert_eq!(depth_cut["data"]["references"]["total"], 0, "{depth_cut}");
-                    assert_eq!(depth_cut["data"]["references"]["provenance"], json!([]));
-                }
-            }
-            let graph = |session: &mut crate::explore_catalog::Session, depth| {
-                session.ask(
-                    "trellis_call_graph",
-                    json!({"schemaVersion":1,"symbolId":entry,
-                    "compact":compact,"direction":"callees","depth":depth}),
-                )
-            };
-            let leaf = graph(&mut session, 1);
-            assert_eq!(
-                leaf["data"]["result"]["nodes"][1]["declaration"]["syntaxId"],
-                caller
-            );
-            assert_eq!(leaf["data"]["references"]["total"], 0, "{leaf}");
-            let expanded = graph(&mut session, 2);
-            assert_eq!(expanded["data"]["references"]["total"], 1, "{expanded}");
-            assert_eq!(
-                expanded["data"]["references"]["items"][0]["subjectSyntaxId"],
-                caller
-            );
-        }
-        let display = session.ask("trellis_references", json!({"schemaVersion":1}));
-        pairs.push(json!({"name":"trellis_references","structuredContent":display}));
-        let recovered = display["data"]["production"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .flat_map(|edge| edge["sites"].as_array().unwrap())
-            .find(|site| site["spelling"] == "target" && site["lines"]["start"] == 4)
-            .expect("admitted macro reference missing from architecture display");
-        assert_eq!(recovered["relationKind"], "reference");
-        assert_eq!(recovered["callId"], Value::Null);
-        assert_eq!(recovered["mapping"], "semantic");
-        assert_eq!(recovered["target"]["syntaxId"], target);
-        assert!(recovered.get("origin").is_none());
-        assert!(recovered.get("_recoveredDisplaySite").is_none());
-    }
-    validate_structured_content(&pairs);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn graph_sidecars_count_only_retained_expanded_subjects() {
-    use crate::{explore_catalog::Checkout, graph_query_store::ReferenceFanout};
-    use std::collections::BTreeSet;
-    use trellis::mcp::catalog::ToolSet;
-
-    let ReferenceFanout {
-        temp,
-        identity,
-        topology,
-        entry,
-        target,
-        branches,
-    } = ReferenceFanout::publish();
-    let checkout = Checkout::published(temp, identity, topology).await;
-    let mut session = checkout.session(ToolSet::Default);
-    for compact in [false, true] {
-        for (direction, root) in [("callees", &entry), ("callers", &target)] {
-            for scoped in [false, true] {
-                let mut args = json!({"schemaVersion":1,"symbolId":root,
-                    "direction":direction,"compact":compact,"depth":2,
-                    "maxNodes":150,"maxCalls":500,"includeTests":!scoped});
-                if scoped {
-                    args["app"] = json!("main");
-                }
-                let answer = session.ask("trellis_call_graph", args);
-                let data = &answer["data"];
-                assert_eq!(answer["truncationReason"], "response_bytes", "{answer}");
-                let nodes: BTreeSet<_> = data["result"]["nodes"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|node| node["declaration"]["syntaxId"].as_str().unwrap())
-                    .collect();
-                let retained: BTreeSet<_> = branches
-                    .values()
-                    .map(String::as_str)
-                    .filter(|id| nodes.contains(id))
-                    .collect();
-                assert!(!retained.is_empty() && retained.len() < branches.len());
-                for path in ["outside/branch.rs", "src/a_test_branch.rs"] {
-                    assert_eq!(
-                        retained.contains(branches[path].as_str()),
-                        !scoped,
-                        "{direction}, compact={compact}, {path}"
-                    );
-                }
-                let sample = &data["references"];
-                assert!(retained.contains(branches["src/b02.rs"].as_str()));
-                let reference_count = retained.len() + if scoped { 0 } else { 2 };
-                assert_eq!(sample["total"], reference_count);
-                // #1793: Rust gaps earn no reference credit, so the control documents whose
-                // gaps name the retained `b02` branch count for a caller graph too: both
-                // unscoped, and only `src/scope_test.rs` inside the `main` app, which
-                // `outside/control.rs` is not part of.
-                let controls = match (direction, scoped) {
-                    ("callers", false) => 2,
-                    ("callers", true) => 1,
-                    _ => 0,
-                };
-                assert_eq!(
-                    data["referenceCoverage"]["gapDocuments"],
-                    retained.len() + controls,
-                    "{direction}, compact={compact}, scoped={scoped}"
-                );
-                let items = sample["items"].as_array().unwrap();
-                assert!(
-                    !items.is_empty(),
-                    "no sample under native cut: {direction}, compact={compact}, scoped={scoped}"
-                );
-                assert_eq!(sample["omitted"], reference_count - items.len());
-                let used: BTreeSet<_> = items
-                    .iter()
-                    .map(|item| {
-                        assert!(retained.contains(item["subjectSyntaxId"].as_str().unwrap()));
-                        item["provenanceId"].as_str().unwrap()
-                    })
-                    .collect();
-                assert_eq!(
-                    used,
-                    sample["provenance"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|proof| proof["id"].as_str().unwrap())
-                        .collect()
-                );
-            }
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn producer_coverage_and_scope_use_the_selected_capture_settlement() {
-    use crate::{explore_catalog::Checkout, graph_query_store::ReferenceCheckout};
-    use trellis::mcp::catalog::ToolSet;
-
-    let mut native_summaries = None;
-    let mut published_partitions = None;
-    let mut found_symbol = None;
-    for (publish, mixed) in [(false, false), (true, false), (true, true)] {
-        let ReferenceCheckout {
-            temp,
-            identity,
-            topology,
-            caller,
-            target,
-            ..
-        } = ReferenceCheckout::coverage_case(publish, mixed);
-        let checkout = Checkout::published(temp, identity, topology).await;
-        let mut session = checkout.session(ToolSet::Default);
-        let mut summaries = Vec::new();
-        let mut call_completeness = Vec::new();
-        // Every gap here is a Rust gap, which earns no reference credit (#1793): reference
-        // coverage is the native one however the capture settled, while the rows still
-        // follow the settlement.
-        for (name, root, native_key, uncovered, reference_count) in [
-            ("trellis_incoming_calls", &target, "callers", 3, 2),
-            ("trellis_outgoing_calls", &caller, "calls", 1, 1),
-        ] {
-            let reply = session.request(
-                "tools/call",
-                json!({"name":name,
-                "arguments":{"schemaVersion":1,"symbolId":root,"compact":false}}),
-            );
-            tool(&reply, None, true);
-            let answer = &reply["result"]["structuredContent"];
-            let data = &answer["data"];
-            assert_eq!(data[native_key].as_array().unwrap().len(), 1, "{answer}");
-            assert_eq!(
-                data["referenceCoverage"]["gapDocuments"], uncovered,
-                "{answer}"
-            );
-            assert_eq!(
-                data["references"]["total"],
-                if publish { reference_count } else { 0 },
-                "{answer}"
-            );
-            assert_eq!(data["references"]["omitted"], 0, "{answer}");
-            assert!(
-                data["references"]["items"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|item| item["origin"] == "ownerPickup")
-            );
-            summaries.push(reply["result"]["content"][0]["text"].clone());
-            call_completeness.push(data["completeness"].clone());
-            if name == "trellis_incoming_calls" {
-                let describe =
-                    session.ask("trellis_workspace_describe", json!({"schemaVersion":1}));
-                let sites = &describe["data"]["languages"][1]["semantic"]["sites"];
-                assert_eq!(sites, &data["scopeCoverage"][1]["semantic"]["sites"]);
-                assert_eq!(
-                    sites["opaqueSkips"],
-                    json!({"macroInvocation":usize::from(mixed),
-                    "attributeItem":0,"macroDefinition":0,"other":0}),
-                    "{sites}"
-                );
-                assert_eq!(sites["bound"], if publish { 2 } else { 0 });
-                assert_eq!(sites["unresolved"], 0);
-                assert_eq!(sites["noEvidence"], if publish { 0 } else { 2 });
-            }
-        }
-        if let Some(prior) = &native_summaries {
-            assert_eq!(&summaries, prior);
-        } else {
-            native_summaries = Some(summaries);
-        }
-        if publish {
-            if let Some(prior) = &published_partitions {
-                assert_eq!(&call_completeness, prior);
-            } else {
-                published_partitions = Some(call_completeness);
-            }
-        }
-        let find = session.ask(
-            "trellis_find_symbols",
-            json!({"schemaVersion":1,"query":"target"}),
-        );
-        assert_eq!(
-            find["data"]["symbols"].as_array().unwrap().len(),
-            1,
-            "{find}"
-        );
-        // Stable lookup, result labels and the match itself are independent of reference credit.
-        let row = &find["data"]["symbols"][0];
-        let symbol = json!([
-            row["stableLookupKey"],
-            row["name"],
-            find["partial"],
-            find["truncated"],
-            find["truncationReason"],
-            find["warnings"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|warning| warning["code"] == "coverageIncomplete")
-        ]);
-        if let Some(prior) = &found_symbol {
-            assert_eq!(&symbol, prior);
-        } else {
-            found_symbol = Some(symbol);
-        }
-    }
-}
-
 fn emitted_document<'a>(data: &'a Value, item: &Value) -> &'a Value {
     let doc = item["doc"].as_u64().expect("emitted doc index") as usize;
     let documents = data["documents"].as_array().expect("document table");
@@ -558,8 +228,6 @@ fn stop_fixture_daemon(home: &Path) {
     // No numeric-PID SIGKILL: a disconnected/replaced socket makes it ambiguous.
     drop(connection);
 }
-
-const ALL_TOOLS: &[&str] = &["--tools", "all"];
 
 struct Peer {
     child: Child,
@@ -963,121 +631,44 @@ pub(crate) fn tool(v: &Value, code: Option<&str>, modern: bool) {
         )
     } else {
         let data = &envelope["data"];
-        let (name, count, items) = if data.get("languages").is_some() {
-            ("trellis_workspace_describe", 1, "workspace")
-        } else if let Some(candidates) = data.get("candidates") {
-            (
-                text.split_once(": ").unwrap().0,
-                candidates.as_array().unwrap().len(),
-                "candidates",
-            )
-        } else if let Some(symbols) = data.get("symbols") {
-            (
-                "trellis_find_symbols",
-                symbols.as_array().unwrap().len(),
-                "symbols",
-            )
-        } else if let Some(hits) = data.get("hits") {
-            (
-                "trellis_search_symbols",
-                hits.as_array().unwrap().len(),
-                "hits",
-            )
-        } else if data.get("referencesVersion").is_some() {
-            (
-                "trellis_references",
-                data["production"].as_array().unwrap().len()
-                    + data["tests"].as_array().unwrap().len(),
-                "edges",
-            )
-        } else if data.get("rulesDiffVersion").is_some() {
-            (
-                "trellis_rules_diff",
-                [
-                    "new",
-                    "unconfirmed",
-                    "fixed",
-                    "exceptions",
-                    "unknownBySource",
-                    "unchanged",
-                ]
-                .iter()
-                .map(|field| data[*field].as_array().unwrap().len())
-                .sum(),
-                "rows",
-            )
-        } else if data.get("rulesForVersion").is_some() {
-            (
-                "trellis_rules_for",
-                data["paths"].as_array().unwrap().len(),
-                "paths",
-            )
-        } else if data.get("rulesVersion").is_some() {
-            (
-                if text.starts_with("trellis_rules_explain:") {
-                    "trellis_rules_explain"
-                } else {
-                    "trellis_rules_check"
-                },
-                data["instances"].as_array().unwrap().len(),
-                "instances",
-            )
-        } else if let Some(declarations) = data.get("declarations") {
-            (
-                "trellis_metrics",
-                declarations.as_array().unwrap().len(),
-                "declarations",
-            )
-        } else if let Some(endpoints) = data.get("endpoints") {
-            (
-                "trellis_endpoints",
-                endpoints.as_array().unwrap().len(),
-                "endpoints",
-            )
-        } else if data.get("declaration").is_some() {
-            ("trellis_declaration", 1, "declaration")
-        } else if let Some(result) = data.get("result") {
-            (
-                "trellis_call_graph",
-                result["edges"].as_array().unwrap().len(),
-                "edges",
-            )
-        } else if let Some(calls) = data.get("calls") {
-            (
-                "trellis_outgoing_calls",
-                calls.as_array().unwrap().len(),
-                "calls",
-            )
-        } else if let Some(callers) = data.get("callers") {
-            (
-                "trellis_incoming_calls",
-                callers.as_array().unwrap().len(),
-                "calls",
-            )
+        let (name, count, items) = if let Some(sections) = data.get("sections") {
+            match data["candidates"].as_array() {
+                Some(candidates) if !candidates.is_empty() => {
+                    ("trellis_explore", candidates.len(), "candidates")
+                }
+                _ => (
+                    "trellis_explore",
+                    sections
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|section| section["rows"].as_array().unwrap().len())
+                        .sum(),
+                    "rows",
+                ),
+            }
+        } else if let Some(outcome) = data.get("outcome") {
+            assert_eq!(
+                text,
+                format!(
+                    "trellis_show: {} {}; full result in structuredContent.",
+                    outcome.as_str().unwrap(),
+                    data["view"].as_str().unwrap()
+                )
+            );
+            assert_eq!(v["result"]["content"].as_array().unwrap().len(), 1);
+            return;
         } else {
+            assert!(data["match"].is_string(), "{v}");
             (
-                "trellis_read_source",
-                (data["endLine"].as_u64().unwrap() - data["startLine"].as_u64().unwrap() + 1)
-                    as usize,
-                "lines",
+                "trellis_search",
+                data["hits"].as_array().unwrap().len(),
+                "hits",
             )
         };
         let truncated = if envelope["truncated"] == true {
-            // #665: a byte-reduced call graph names what it left out.
-            let omitted = &data["responseOmitted"];
-            let detail = match (omitted["nodes"].as_u64(), omitted["edges"].as_u64()) {
-                (Some(nodes), Some(edges)) if nodes + edges > 0 => format!(
-                    " ({nodes} nodes, {edges} edges omitted{})",
-                    if data.get("semanticBases").is_some() {
-                        "; compact:true fits more"
-                    } else {
-                        ""
-                    }
-                ),
-                _ => String::new(),
-            };
             format!(
-                ", truncated: {}{detail}",
+                ", truncated: {}",
                 envelope["truncationReason"].as_str().unwrap()
             )
         } else {
@@ -1107,9 +698,10 @@ const {readFileSync} = require('node:fs');
 const requireFromTests = createRequire(process.cwd() + '/tests/mcp/package.json');
 const Ajv2020 = requireFromTests('ajv/dist/2020.js').default;
 const ajv = new Ajv2020({strict: false, allErrors: true});
-const catalog = JSON.parse(readFileSync('tests/fixtures/mcp/catalog.json', 'utf8'));
-const envelopes = JSON.parse(readFileSync('tests/fixtures/mcp/catalog-envelope.json', 'utf8'));
-const {pairs: inputs, unadvertised: UNADVERTISED} = JSON.parse(readFileSync(0, 'utf8'));
+const read = name => JSON.parse(readFileSync(`tests/fixtures/mcp/${name}.json`, 'utf8'));
+const catalog = read('default-catalog-full');
+const envelopes = read('default-catalog');
+const {pairs: inputs} = JSON.parse(readFileSync(0, 'utf8'));
 for (const {name, structuredContent, advertisedSchema, fullSchema, invalidVariants = {}} of inputs) {
     const schema = fullSchema ?? catalog.find(tool => tool.name === name)?.outputSchema;
     if (!schema) throw Error(`unknown schema: ${name}`);
@@ -1123,13 +715,12 @@ for (const {name, structuredContent, advertisedSchema, fullSchema, invalidVarian
         const envelope = ajv.compile(envelopeSchema);
         if (!envelope(structuredContent))
             throw Error(`${name} envelope: ${JSON.stringify(envelope.errors)}`);
-        // #1698: the advertised type names every top-level key a real answer's data has,
-        // except the bookkeeping keys on the exclusion list.
+        // #1698: the advertised type names every top-level key a real answer's data has.
         const named = envelopeSchema.properties?.data?.properties;
         const data = structuredContent.data;
         if (named && data !== null && typeof data === 'object')
             for (const key of Object.keys(data))
-                if (!(key in named) && !UNADVERTISED.includes(key))
+                if (!(key in named))
                     throw Error(`${name} envelope does not name data.${key}`);
     }
     if (structuredContent.error?.code === 'invalid_request' && !('workspace' in structuredContent)) {
@@ -1163,203 +754,63 @@ for (const {name, structuredContent, advertisedSchema, fullSchema, invalidVarian
         .stdin
         .take()
         .unwrap()
-        .write_all(
-            &serde_json::to_vec(&json!({"pairs":pairs,
-                "unadvertised":trellis::mcp::catalog::UNADVERTISED_DATA_KEYS}))
-            .unwrap(),
-        )
+        .write_all(&serde_json::to_vec(&json!({"pairs":pairs})).unwrap())
         .unwrap();
     let output = child.wait_with_output().unwrap();
     crate::child::assert_cli_success(&output, "structuredContent schema validation");
 }
-/// #785: the golden accepts the classified rule evidence and rejects nothing the rules tools
-/// will emit; every new field is optional there and closed in its own object.
-#[test]
-fn rules_envelopes_accept_classified_evidence_and_kind_counts() {
-    let sid = |c: &str| format!("sid:v1:{}", c.repeat(32));
-    let document = json!({"sourceSetId":"app","language":"rust","path":"src/low.rs"});
-    let identity =
-        json!({"sourceSetId":"app","language":"rust","path":"src/low.rs","sid":sid("a")});
-    let destination =
-        json!({"sourceSetId":"app","language":"rust","path":"src/top.rs","sid":sid("b")});
-    let evidence = |extra: Value| {
-        let mut row = json!({"document":document,"revisionId":"r","range":{"start":0,"end":4},
-            "kind":"structuralReference","syntaxId":sid("c"),"callId":null,"provenanceId":"p",
-            "caller":null,"callerReason":"syntax_only"});
-        row.as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        row
-    };
-    let unbound = evidence(
-        json!({"lines":null,"relationKind":"reference","spelling":"crate::top::T",
-        "owner":null,"target":null,"targetReason":"unresolved"}),
-    );
-    let bound = evidence(json!({"kind":"semanticBinding","lines":{"start":3,"end":3},
-        "relationKind":"call","spelling":"target",
-        "owner":{"syntaxId":sid("d"),"name":"run","stableLookupKey":"src/low.rs::run"},
-        "target":{"syntaxId":sid("e"),"displayKey":"src/top.rs#target","document":
-            {"sourceSetId":"app","language":"rust","path":"src/top.rs"},"lines":{"start":1,"end":2}},
-        "targetReason":null}));
-    let module_level = evidence(json!({"lines":{"start":1,"end":1},"relationKind":"import",
-        "spelling":"crate::top","owner":{"syntaxId":sid("a"),"name":null,"stableLookupKey":null},
-        "target":null,"targetReason":"structural_only"}));
-    let constraint = json!({"mode":"require","kind":"calls","targetRole":"any","status":"conforms",
-        "evidence":[evidence(json!({}))],"unresolved":[]});
-    let instance = json!({"rule":"$layers","target":identity,"destination":destination,
-        "sourceLayer":"low","destinationLayer":"top","status":"deviates","excepted":false,
-        "exceptionReason":null,"constraints":[constraint],
-        "evidence":[unbound,bound,module_level],"unresolved":[],"referenceCount":3,
-        "omittedEvidence":0,"kindCounts":{"call":1,"type":0,"import":1,"reference":1}});
-    let counts = json!({"comparable":1,"conforms":0,"deviates":1,"unknown":0,"excepted":0});
-    let envelope = |page: Value| {
-        json!({"schemaVersion":1,"requestId":"1",
-            "evidenceBasis":{"indexGeneration":"11111111-1111-4111-8111-111111111111","indexRevision":1},
-            "data":{"rulesVersion":"rules:v2","indexGeneration":"g","indexRevision":1,
-                "rulesFile":{"path":".trellis/rules.toml","source":"checkout-config","contentHash":"0".repeat(64)},
-                "instances":[instance],"testOnly":[],"counts":counts,"testCounts":counts,
-                "apps":[{"name":"trellis","source":"manifest","manifest":"Cargo.toml","counts":counts}],"noApp":{"counts":counts},
-                "unassignedFileCount":0,"unassigned":[],"partialFiles":[],"limitations":[],
-                "externalPackages":[],"page":page,"semanticBases":[],
-                "semanticDocumentStatus":{"olderBasis":0,"catchingUp":0,"needsReimport":0}},
-            "warnings":[],"partial":false,"truncated":false,"truncationReason":null,
-            "workspace":"/selected","catchingUp":false})
-    };
-    // #784: explain does not carry the per-app counts.
-    let mut explain = envelope(json!({"offset":0,"nextOffset":null,"total":1}));
-    explain["data"].as_object_mut().unwrap().remove("apps");
-    explain["data"].as_object_mut().unwrap().remove("noApp");
-    validate_structured_content(&[
-        json!({"name":"trellis_rules_check","structuredContent":
-            envelope(json!({"offset":0,"nextOffset":null,"total":1,"status":null}))}),
-        json!({"name":"trellis_rules_explain","structuredContent":explain}),
-    ]);
-}
 
-fn expected_envelope(
-    id: &Value,
-    code: Option<&str>,
-    label: &str,
-    root: &Value,
-    home: &Path,
-) -> Value {
-    let fixture = fixture();
-    if let Some(code) = code {
-        let spec = &fixture["expected"]["failures"][code];
-        assert!(spec.is_array(), "missing golden error {code}");
-        let mut envelope = json!({"schemaVersion":1,"requestId":id,"error":{"code":code,
-            "message":spec[0],"retryable":spec[1],"currentBasis":null,"currentContentHash":null}});
-        if code != "invalid_request" && code != "range_too_large" {
-            envelope["workspace"] = root.clone();
-            envelope["catchingUp"] = json!(true);
-        }
-        envelope
-    } else {
-        let mut envelope = fixture["expected"]["describe"].clone();
-        envelope["requestId"] = id.clone();
-        envelope["data"]["workspaceLabel"] = json!(label);
-        let models_dir = if cfg!(target_os = "macos") {
-            home.join("Library/Application Support/dev.squashmerge.trellis/models")
-        } else {
-            home.join("data/trellis/models")
-        };
-        envelope["data"]["searchIndex"] = json!({
-            "backend":"cpu","unavailableReason":"model_not_configured",
-            "configuration":{
-                "configFile":home.join(".config/trellis/config.toml"),
-                "modelsDir":models_dir,
-                "modelName":REVIEWED_MODEL_NAME,
-                "modelRevision":REVIEWED_MODEL_REVISION,
-                "modelPath":models_dir
-                    .join(REVIEWED_MODEL_NAME)
-                    .join(REVIEWED_MODEL_REVISION),
-                "backend":"cpu",
-                "sources":{"modelsDir":"default","model":"default","backend":"environment"}
-            }
-        });
+/// The envelope of a failure: `progress` is what a cold Explore of the workspace adds.
+fn failure_envelope(id: &Value, code: &str, root: &Value, progress: bool) -> Value {
+    let spec = &fixture()["expected"]["failures"][code];
+    assert!(spec.is_array(), "missing golden error {code}");
+    let mut envelope = json!({"schemaVersion":1,"requestId":id,"error":{"code":code,
+        "message":spec[0],"retryable":spec[1],"currentBasis":null,"currentContentHash":null}});
+    if progress {
+        envelope["error"]["indexState"] = json!("indexing");
+        envelope["error"]["progress"] = json!({"completed":0,"total":null});
+    }
+    if code != "invalid_request" && code != "range_too_large" {
         envelope["workspace"] = root.clone();
         envelope["catchingUp"] = json!(true);
-        envelope
     }
+    envelope
 }
-fn exact_tool(v: &Value, code: Option<&str>, modern: bool, label: &str, home: &Path) {
-    let root = &v["result"]["structuredContent"]["workspace"];
-    let mut envelope = expected_envelope(&v["id"], code, label, root, home);
-    if code.is_none() {
-        let actual = &v["result"]["structuredContent"];
-        let state = actual["data"]["indexState"].as_str().unwrap();
-        assert!(matches!(state, "indexing" | "ready"), "{actual}");
-        envelope["data"]["indexState"] = json!(state);
-        envelope["catchingUp"] = actual["catchingUp"].clone();
-        assert!(actual["catchingUp"].is_boolean());
-        if state == "ready" {
-            // #777: a ready describe projects the admitted head's search
-            // coverage; the missing model decides it, with its reason.
-            envelope["data"]["searchIndex"]["state"] = json!("unavailable");
-            envelope["data"]["searchIndex"]["declarations"] = json!(0);
-            envelope["data"]["searchIndex"]["embedded"] = json!(0);
-            let languages = actual["data"]["languages"].as_array().unwrap();
-            assert_eq!(languages.len(), 5);
-            for (row, language) in
-                languages
-                    .iter()
-                    .zip(["java", "rust", "python", "javascript", "typescript"])
-            {
-                assert_eq!(row["language"], language);
-                let coverage = &row["coverage"];
-                let count = |field: &str| coverage[field].as_u64().unwrap();
-                assert_eq!(
-                    count("selected"),
-                    count("complete") + count("partial") + count("failed")
-                );
-                assert!(row["nativeCoverageTier"] == "syntax");
-                // #528: no import, so no language reports selected semantic evidence.
-                let mut semantic = row["semantic"].clone();
-                let sites = semantic.as_object_mut().unwrap().remove("sites").unwrap();
-                assert_eq!(
-                    semantic,
-                    json!({"available":false,"producerId":null,"freshness":"unavailable",
-                        "coverage":{"selected":0,"complete":0,"partial":0,"failed":0,"unselected":0},
-                        "documentStatus":{"olderBasis":0,"catchingUp":0,"needsReimport":0},
-                        "note":"no semantic producer published; showing syntax","partialReasons":null,"reimport":null})
-                );
-                // #1637: with no producer every measured call is `noEvidence`.
-                assert_eq!(sites["bound"], 0);
-                assert_eq!(sites["unresolved"], 0);
-                assert!(sites["noEvidence"].is_u64());
-                assert_eq!(
-                    sites["opaqueSkips"],
-                    json!({"macroInvocation":0,"attributeItem":0,"macroDefinition":0,"other":0})
-                );
+/// The whole response line: a failure's envelope exactly, and of a success which fields its
+/// envelope has. `the_workspace_answer_is_exact` holds what a success says.
+fn exact_tool(v: &Value, code: Option<&str>, modern: bool) {
+    let actual = &v["result"]["structuredContent"];
+    let envelope = match code {
+        Some(code) => failure_envelope(
+            &v["id"],
+            code,
+            &actual["workspace"],
+            actual["error"].get("progress").is_some(),
+        ),
+        None => {
+            let basis = if actual.get("basis").is_some() {
+                "basis"
+            } else {
+                "evidenceBasis"
+            };
+            let mut expected = json!({"schemaVersion":1,"requestId":v["id"]});
+            for field in ["workspace", basis, "data", "truncated"] {
+                expected[field] = actual
+                    .get(field)
+                    .unwrap_or_else(|| panic!("no {field}: {v}"))
+                    .clone();
             }
-            let partial = languages
-                .iter()
-                .any(|row| row["coverage"]["partial"] != 0 || row["coverage"]["failed"] != 0);
-            assert_eq!(actual["partial"], partial);
-            assert!(actual["evidenceBasis"]["indexRevision"].as_u64().unwrap() > 0);
-            envelope["evidenceBasis"] = actual["evidenceBasis"].clone();
-            envelope["data"]["progress"] = Value::Null;
-            envelope["data"]["languages"] = actual["data"]["languages"].clone();
-            envelope["partial"] = json!(partial);
-            // #851: a ready head lists its apps once the owner has its architecture.
-            assert!(
-                matches!(
-                    actual["data"]["apps"]["state"].as_str(),
-                    Some("ready" | "building")
-                ),
-                "{actual}"
-            );
-            envelope["data"]["apps"] = actual["data"]["apps"].clone();
-        } else {
-            assert!(actual["evidenceBasis"].is_null());
-            assert_eq!(actual["data"]["languages"], json!([]));
-            assert!(
-                actual["data"]["progress"].is_null()
-                    || actual["data"]["progress"] == json!({"completed":0,"total":null})
-            );
-            envelope["data"]["progress"] = actual["data"]["progress"].clone();
+            // A compact Explore answer leaves these out when there is nothing to report.
+            for field in ["catchingUp", "warnings", "partial", "truncationReason"] {
+                match actual.get(field) {
+                    Some(value) => expected[field] = value.clone(),
+                    None => assert_eq!(basis, "basis", "no {field}: {v}"),
+                }
+            }
+            assert!(actual[basis]["indexRevision"].as_u64().unwrap() > 0);
+            expected
         }
-    }
+    };
     tool(v, code, modern);
     let text = &v["result"]["content"][0]["text"];
     let mut result = json!({"isError":code.is_some(),"structuredContent":envelope,
@@ -1381,20 +832,13 @@ fn exact_selection_failure(v: &Value, id: i64, reason: &str, attempted: &Path) {
         "content":[{"type":"text","text":v["result"]["content"][0]["text"]}]});
     assert_eq!(*v, json!({"jsonrpc":"2.0","id":id,"result":result}));
 }
-fn exact_tool_for_id(
-    v: &Value,
-    expected_id: &Value,
-    code: Option<&str>,
-    modern: bool,
-    label: &str,
-    home: &Path,
-) {
+fn exact_tool_for_id(v: &Value, expected_id: &Value, code: Option<&str>, modern: bool) {
     assert_eq!(&v["id"], expected_id, "outer JSON-RPC ID must echo sent ID");
     assert_eq!(
         &v["result"]["structuredContent"]["requestId"], expected_id,
         "typed requestId must echo sent ID"
     );
-    exact_tool(v, code, modern, label, home);
+    exact_tool(v, code, modern);
 }
 /// Exact post-H golden responses retain full structured evidence and a summary.
 fn exact_golden_settled(v: &Value, expected_id: &Value, modern: bool, envelope: Value) {
@@ -1426,16 +870,6 @@ fn golden_settled_failure(id: &Value, root: &Value, code: &str, basis: Value) ->
             "retryable":retryable,"currentBasis":basis,"currentContentHash":null}})
 }
 
-/// Find's four scope rows for a checkout with no native documents (#156).
-fn golden_settled_empty_find(id: &Value, root: &Value, pin: &Value) -> Value {
-    json!({"schemaVersion":1,"requestId":id,"workspace":root,"catchingUp":false,
-        "evidenceBasis":pin,"data":{"symbols":[],"documents":[],"coverage":[],
-            "coverageDiagnostics":[],"scopeCoverage":[],"provenance":[]},
-        "warnings":[{"code":"syntaxOnly","message":"This answer is syntax-derived",
-            "provenanceId":null}],"partial":false,"truncated":false,
-        "truncationReason":null})
-}
-
 fn ready_legacy(peer: &mut Peer) {
     let init = peer.ask(request(
         json!(1),
@@ -1452,6 +886,75 @@ fn call(legacy: bool, id: Value, name: &str, arguments: Value) -> Value {
     } else {
         modern(id, "tools/call", fields)
     }
+}
+/// One call of each default tool, with valid arguments. The file exists in no fixture index.
+fn default_calls() -> [(&'static str, Value); 3] {
+    [
+        ("trellis_explore", workspace_arguments()),
+        (
+            "trellis_search",
+            json!({"schemaVersion":1,"query":"x","match":"name"}),
+        ),
+        (
+            "trellis_show",
+            json!({"schemaVersion":1,"target":"src-sentinel.txt","kind":"file","line":1}),
+        ),
+    ]
+}
+/// [`default_calls`], none of which activates a checkout without an index: Explore of the
+/// workspace does.
+fn cold_calls() -> [(&'static str, Value); 3] {
+    let mut calls = default_calls();
+    calls[0].1 = json!({"schemaVersion":1,"target":"src-sentinel.txt","kind":"file"});
+    calls
+}
+/// Explore's small read of `workspace`, or of the launch checkout.
+fn explore_in(legacy: bool, id: Value, workspace: Option<&Path>) -> Value {
+    let mut arguments = workspace_arguments();
+    if let Some(workspace) = workspace {
+        arguments["workspace"] = json!(workspace);
+    }
+    call(legacy, id, "trellis_explore", arguments)
+}
+/// [`explore_in`]'s first answer once the checkout has an index.
+fn explored(peer: &mut Peer, legacy: bool, id: Value, workspace: Option<&Path>) -> Value {
+    let deadline = std::time::Instant::now() + trellis::testing::HANG_BACKSTOP;
+    loop {
+        let reply = peer.ask(explore_in(legacy, id.clone(), workspace));
+        if reply["result"]["structuredContent"]["error"]["code"] != "index_not_ready" {
+            tool(&reply, None, !legacy);
+            return reply;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the checkout got no index: {reply}"
+        );
+        std::thread::yield_now();
+    }
+}
+/// `frame`'s answer once the head has its core. An Explore read starts no build: while the
+/// daemon makes that core it answers the typed `building`, and the client asks again.
+fn ask_built(peer: &mut Peer, frame: Value) -> Value {
+    let mut reply = Value::Null;
+    trellis::testing::wait_until("the head's core", || {
+        reply = peer.ask(frame.clone());
+        reply["result"]["structuredContent"]["error"]["code"] != "building"
+    });
+    reply
+}
+/// The rows of one type in an Explore answer.
+fn explore_rows<'a>(reply: &'a Value, tag: &str) -> Vec<&'a Value> {
+    reply["result"]["structuredContent"]["data"]["sections"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no sections: {reply}"))
+        .iter()
+        .flat_map(|section| {
+            let default = &section["meta"]["defaults"]["type"];
+            let rows = section["rows"].as_array().unwrap().iter();
+            rows.filter(move |row| row.get("type").unwrap_or(default) == tag)
+        })
+        .map(|row| &row["row"])
+        .collect()
 }
 fn phase_barrier(listener: &std::os::unix::net::UnixListener, stage: &str, mutate: impl FnOnce()) {
     phase_barrier_before_reply(listener, stage, None, mutate);
@@ -1577,8 +1080,7 @@ fn both_modes_default_catalog_tools_and_lifecycle() {
         let response = peer.ask(list);
         // #1590: by default each tool advertises its small output envelope.
         let catalog: Value =
-            serde_json::from_str(include_str!("../fixtures/mcp/catalog-envelope.json")).unwrap();
-        assert_eq!(catalog.as_array().unwrap().len(), 15);
+            serde_json::from_str(include_str!("../fixtures/mcp/default-catalog.json")).unwrap();
         let expected_list = |id: Value| {
             let result = if legacy {
                 json!({"tools":catalog})
@@ -1613,110 +1115,71 @@ fn both_modes_default_catalog_tools_and_lifecycle() {
                 "max-ID entire catalog wrapper must be exact"
             );
         }
-        let names = &fixture()["names"];
-        for (i, name) in names.as_array().unwrap().iter().enumerate() {
-            let fields = json!({"name":name,"arguments":fixture()["validArguments"][i]});
-            let call = if legacy {
-                request(json!(i + 20), "tools/call", fields)
-            } else {
-                modern(json!(i + 20), "tools/call", fields)
-            };
-            let reply = peer.ask(call);
-            if name == "trellis_read_source" {
-                error(&reply, -32602, json!(i + 20));
-                continue;
-            }
-            tool(
-                &reply,
-                if i == 0 {
-                    None
-                } else {
-                    Some("index_not_ready")
-                },
-                !legacy,
+        for (i, (name, arguments)) in default_calls().into_iter().enumerate() {
+            let reply = peer.ask(call(legacy, json!(i + 20), name, arguments));
+            exact_tool(&reply, Some("index_not_ready"), !legacy);
+            assert_eq!(
+                reply["result"]["structuredContent"]["error"]
+                    .get("progress")
+                    .is_some(),
+                name == "trellis_explore"
             );
-            if i == 0 {
-                exact_tool(&reply, None, !legacy, "checkout", peer._home.path());
-                assert_eq!(
-                    reply["result"]["structuredContent"]["data"]["workspaceLabel"],
-                    "checkout"
-                );
-            }
         }
         // Every tool answered while the first publication was still held.
         startup.release();
         let control_id = format!("{}aa", "\u{0000}".repeat(42));
-        let fields = json!({"name":"trellis_workspace_describe","arguments":{"schemaVersion":1}});
-        let max_call = if legacy {
-            request(json!(control_id), "tools/call", fields)
-        } else {
-            modern(json!(control_id), "tools/call", fields)
-        };
-        let max_response = peer.ask(max_call);
-        tool(&max_response, None, !legacy);
+        let max_response = explored(&mut peer, legacy, json!(control_id), None);
         assert_eq!(max_response["id"], control_id);
-        let fields = json!({"name":"trellis_find_symbols","arguments":{"schemaVersion":1,"query":"a","limit":51}});
-        let reply = peer.ask(if legacy {
-            request(json!(40), "tools/call", fields)
-        } else {
-            modern(json!(40), "tools/call", fields)
-        });
-        tool(&reply, Some("range_too_large"), !legacy);
-        // The outgoing view's limit has the same 1-50 range, checked before
-        // any lookup.
-        let fields = json!({"name":"trellis_outgoing_calls","arguments":{"schemaVersion":1,
-            "symbolId":format!("sid:v1:{}", "0".repeat(31) + "1"),"limit":51}});
-        let reply = peer.ask(if legacy {
-            request(json!(43), "tools/call", fields)
-        } else {
-            modern(json!(43), "tools/call", fields)
-        });
-        tool(&reply, Some("range_too_large"), !legacy);
-        for (id, name, arguments) in [
+        for (id, name, arguments, code) in [
+            (
+                40,
+                "trellis_search",
+                json!({"schemaVersion":1,"query":"a","limit":51}),
+                "range_too_large",
+            ),
+            (
+                43,
+                "trellis_explore",
+                json!({"schemaVersion":1,"target":"a","limit":51}),
+                "range_too_large",
+            ),
             (
                 44,
-                "trellis_declaration",
-                json!({"schemaVersion":1,"symbolId":format!("sid:v1:{}", "a".repeat(32)),"view":"declaration"}),
+                "trellis_explore",
+                json!({"schemaVersion":1,"target":"a","view":"outgoing_calls"}),
+                "invalid_request",
             ),
             (
                 45,
-                "trellis_declaration",
-                json!({"schemaVersion":1,"symbolId":format!("sid:v1:{}", "a".repeat(32)),"limit":1}),
+                "trellis_show",
+                json!({"schemaVersion":1,"target":"a","limit":1}),
+                "invalid_request",
             ),
             (
                 46,
-                "trellis_outgoing_calls",
-                json!({"schemaVersion":1,"symbolId":format!("sid:v1:{}", "a".repeat(32)),"view":"outgoing_calls"}),
+                "trellis_search",
+                json!({"schemaVersion":1,"query":"a","symbolId":"a"}),
+                "invalid_request",
             ),
         ] {
-            let fields = json!({"name":name,"arguments":arguments});
-            let reply = peer.ask(if legacy {
-                request(json!(id), "tools/call", fields)
-            } else {
-                modern(json!(id), "tools/call", fields)
-            });
-            tool(&reply, Some("invalid_request"), !legacy);
+            tool(
+                &peer.ask(call(legacy, json!(id), name, arguments)),
+                Some(code),
+                !legacy,
+            );
         }
-        let old = json!({"name":"trellis_inspect","arguments":{"schemaVersion":1}});
-        error(
-            &peer.ask(if legacy {
-                request(json!(47), "tools/call", old)
-            } else {
-                modern(json!(47), "tools/call", old)
-            }),
-            -32602,
-            json!(47),
-        );
-        let wrong = json!({"name":"unknown","arguments":{}});
-        error(
-            &peer.ask(if legacy {
-                request(json!(41), "tools/call", wrong)
-            } else {
-                modern(json!(41), "tools/call", wrong)
-            }),
-            -32602,
-            json!(41),
-        );
+        for (index, name) in crate::removed_tool_names::REMOVED
+            .into_iter()
+            .chain(["trellis_inspect", "unknown"])
+            .enumerate()
+        {
+            let id = json!(100 + index);
+            error(
+                &peer.ask(call(legacy, id.clone(), name, json!({"schemaVersion":1}))),
+                -32602,
+                id,
+            );
+        }
         let opposite = if legacy {
             modern(json!(42), "server/discover", json!({}))
         } else {
@@ -1730,48 +1193,18 @@ fn both_modes_default_catalog_tools_and_lifecycle() {
         peer.assert_success("trellis mcp");
     }
 }
-/// The catalog choice and output schema detail are independent in both wire modes.
+/// The advertised tools with small and full output schemas, in both wire modes. A removed
+/// tool is an unknown one.
 #[test]
-fn tool_set_and_output_schema_flags_are_independent() {
-    use trellis::mcp::catalog::{OutputSchemas, ToolSet, advertised};
-    let full: Value = serde_json::from_str(include_str!("../fixtures/mcp/catalog.json")).unwrap();
-    let envelope: Value =
-        serde_json::from_str(include_str!("../fixtures/mcp/catalog-envelope.json")).unwrap();
-    let default_full = json!(
-        full.as_array()
-            .unwrap()
-            .iter()
-            .filter(|entry| entry["name"] != "trellis_read_source")
-            .collect::<Vec<_>>()
-    );
-    for (args, expected, source_enabled) in [
-        (&[][..], envelope, false),
-        (&["--full-output-schemas"][..], default_full, false),
+fn the_output_schema_flag_changes_only_the_schemas() {
+    use trellis::mcp::catalog::{OutputSchemas, advertised};
+    let default: Value =
+        serde_json::from_str(include_str!("../fixtures/mcp/default-catalog.json")).unwrap();
+    for (args, expected) in [
+        (&[][..], default),
         (
-            ALL_TOOLS,
-            json!(advertised(OutputSchemas::Envelope, ToolSet::All)),
-            true,
-        ),
-        (&["--tools", "all", "--full-output-schemas"][..], full, true),
-        (
-            &["--tools", "explore"][..],
-            json!(advertised(OutputSchemas::Envelope, ToolSet::Explore)),
-            false,
-        ),
-        (
-            &["--tools", "explore", "--full-output-schemas"][..],
-            json!(advertised(OutputSchemas::Full, ToolSet::Explore)),
-            false,
-        ),
-        (
-            &["--tools", "preview"][..],
-            json!(advertised(OutputSchemas::Envelope, ToolSet::Preview)),
-            false,
-        ),
-        (
-            &["--tools", "preview", "--full-output-schemas"][..],
-            json!(advertised(OutputSchemas::Full, ToolSet::Preview)),
-            false,
+            &["--full-output-schemas"][..],
+            json!(advertised(OutputSchemas::Full)),
         ),
     ] {
         for legacy in [false, true] {
@@ -1800,31 +1233,21 @@ fn tool_set_and_output_schema_flags_are_independent() {
                 "trellis_read_source",
                 json!({"schemaVersion":1,"path":"missing.js","startLine":1,"endLine":1}),
             ));
-            if source_enabled {
-                // The checkout can still be settling; either result comes from the source handler.
-                let code = reply["result"]["structuredContent"]["error"]["code"]
-                    .as_str()
-                    .unwrap();
-                assert!(matches!(code, "not_found" | "index_not_ready"), "{reply}");
-                tool(&reply, Some(code), !legacy);
-            } else {
-                error(&reply, -32602, json!(3));
-            }
+            error(&reply, -32602, json!(3));
             peer.assert_success("trellis mcp");
         }
     }
 }
-/// #1584: `trellis mcp --tools explore` lists one tool, and one `trellis_explore` call
+/// #1584: `trellis mcp` lists Explore, search and show, and one `trellis_explore` call
 /// answers "who calls `Target`?" without first looking the symbol up.
 #[test]
-fn explore_tool_set_answers_a_callers_question_in_one_call() {
+fn the_default_tools_answer_a_callers_question_in_one_call() {
     let temp = tempfile::tempdir().unwrap();
     let root = checkout(temp.path());
     fs::write(root.join("a.js"), "function Owner() { Target(); }\n").unwrap();
     fs::write(root.join("b.js"), "function Target() {}\n").unwrap();
-    let mut peer = Peer::start_with_args(Some(&root), &["--tools", "explore"]);
-    // Explore, like the other evidence tools, reads a published index; describe is not in
-    // this tool set, so publish one first.
+    let mut peer = Peer::start_with_args(Some(&root), &[]);
+    // Explore, like the other evidence tools, reads a published index, so publish one first.
     let home = peer._home.path().to_path_buf();
     let mut command = trellis::testing::owned(Command::new(env!("CARGO_BIN_EXE_trellis")));
     command
@@ -1846,7 +1269,10 @@ fn explore_tool_set_answers_a_callers_question_in_one_call() {
         .iter()
         .map(|entry| entry["name"].clone())
         .collect();
-    assert_eq!(names, [json!("trellis_explore")]);
+    assert_eq!(
+        names,
+        ["trellis_explore", "trellis_search", "trellis_show"].map(|name| json!(name))
+    );
     let reply = peer.ask(call(
         false,
         json!(3),
@@ -1871,209 +1297,11 @@ fn explore_tool_set_answers_a_callers_question_in_one_call() {
     peer.assert_success("trellis mcp");
 }
 
-/// #1622: validate every grouped explain page against the schema that this MCP
-/// session advertised, in both evidence modes.
-#[test]
-fn grouped_rules_explain_pages_fit_advertised_schemas() {
-    const EXPLAIN: &str = "trellis_rules_explain";
-    const SOURCE: &str = "src/lib.rs";
-    const PRODUCTION: &[&str] = &["read", "write", "create", "update", "remove"];
-    const TESTS: &[&str] = &["test_read", "test_write", "test_create"];
-    const REFERENCES_PER_GROUP: usize = 10;
-    const LIMIT: usize = 2;
-
-    let temp = tempfile::tempdir().unwrap();
-    let root = checkout(temp.path());
-    fs::create_dir(root.join("src")).unwrap();
-    fs::create_dir(root.join(".trellis")).unwrap();
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n\
-         [dependencies]\nserde_json = '1'\n",
-    )
-    .unwrap();
-    // Assign the destination package to a layer but leave the source unassigned.
-    fs::write(
-        root.join(".trellis/rules.toml"),
-        "version = 1\n[external_policy]\n\
-         deny = [{ language = 'rust', package = 'serde_json', stdlib = false }]\n\
-         [layers.dependencies]\norder = 1\n\
-         external = [{ language = 'rust', package = 'serde_json', stdlib = false }]\n",
-    )
-    .unwrap();
-    // The import adds a file-attributed group; #[test] creates a distinct row for
-    // the same rule, source and package. More than 50 sites make limit:50 a size test.
-    let references =
-        "    serde_json::from_str::<bool>(\"true\").unwrap();\n".repeat(REFERENCES_PER_GROUP);
-    let mut source = "use serde_json::Value;\n".to_owned();
-    for (names, attribute) in [(PRODUCTION, ""), (TESTS, "#[test]\n")] {
-        for name in names {
-            source.push_str(&format!("{attribute}fn {name}() {{\n{references}}}\n"));
-        }
-    }
-    fs::write(root.join(SOURCE), source).unwrap();
-    let production_groups: Vec<_> = PRODUCTION.iter().copied().map(Some).chain([None]).collect();
-    let test_groups: Vec<_> = TESTS.iter().copied().map(Some).collect();
-    let total = production_groups.len();
-    let reference_count = |name: Option<&str>| name.map_or(1, |_| REFERENCES_PER_GROUP);
-
-    for flags in [&[][..], &["--full-output-schemas"][..]] {
-        let mut peer = Peer::start_with_args(Some(&root), flags);
-        let home = peer._home.path();
-        let mut index = trellis::testing::owned(Command::new(env!("CARGO_BIN_EXE_trellis")));
-        index
-            .args(["index", "--workspace"])
-            .arg(&root)
-            .env("HOME", home)
-            .env("XDG_CACHE_HOME", home.join("cache"))
-            .env("XDG_DATA_HOME", home.join("data"));
-        let indexed = bounded_output(index);
-        crate::child::assert_cli_success(&indexed, "index");
-        let publication: Value = serde_json::from_slice(&indexed.stdout).unwrap();
-        let pin = &publication["publishedRevision"];
-        assert!(pin.is_object(), "{publication}");
-        peer.ask(modern(json!(1), "server/discover", json!({})));
-        let listed = peer.ask(modern(json!(2), "tools/list", json!({})));
-        let schema = &listed["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|entry| entry["name"] == EXPLAIN)
-            .unwrap()["outputSchema"];
-        let (catalog, schema_field) = if flags.is_empty() {
-            (
-                include_str!("../fixtures/mcp/catalog-envelope.json"),
-                "advertisedSchema",
-            )
-        } else {
-            (include_str!("../fixtures/mcp/catalog.json"), "fullSchema")
-        };
-        let catalog: Vec<Value> = serde_json::from_str(catalog).unwrap();
-        let entry = catalog
-            .iter()
-            .find(|entry| entry["name"] == EXPLAIN)
-            .unwrap();
-        assert_eq!(schema, &entry["outputSchema"], "{flags:?}");
-        let mut structured = Vec::new();
-        let mut id = 2;
-        let mut ask = |name, arguments, code| {
-            id += 1;
-            let reply = peer.ask(call(false, json!(id), name, arguments));
-            assert_eq!(reply["id"], id, "{reply}");
-            tool(&reply, code, true);
-            reply["result"]["structuredContent"].clone()
-        };
-        let checked = ask(
-            "trellis_rules_check",
-            json!({"schemaVersion":1,"expectedBasis":pin,"status":["deviates"]}),
-            None,
-        );
-        let row = &checked["data"]["instances"][0];
-        let target = &row["target"];
-        let destination = &row["destination"];
-        assert_eq!(row["rule"], "$external", "{checked}");
-        assert_eq!(target["path"], SOURCE, "{checked}");
-        assert_eq!(destination["package"], "serde_json", "{checked}");
-        let selection = json!({"schemaVersion":1,"rule":"$external","target":target,
-            "destination":destination,"groupBy":"declaration","expectedBasis":pin});
-        let mut record = |answer| {
-            let mut pair = json!({"name":EXPLAIN,"structuredContent":answer});
-            pair[schema_field] = schema.clone();
-            structured.push(pair);
-        };
-        for compact in [false, true] {
-            let mut arguments = selection.clone();
-            arguments["limit"] = json!(LIMIT);
-            if compact {
-                arguments["compact"] = json!(true);
-            }
-            let mut offset = 0;
-            loop {
-                let answer = ask(EXPLAIN, arguments.clone(), None);
-                let data = &answer["data"];
-                let context = format!("{flags:?} compact={compact} offset={offset}");
-                assert_eq!(answer["evidenceBasis"], *pin, "{context}");
-                assert_eq!(data["groupBy"], "declaration", "{context}");
-                let next = (offset + LIMIT < total).then_some(offset + LIMIT);
-                assert_eq!(
-                    data["page"],
-                    json!({"offset":offset,"nextOffset":next,"total":total}),
-                    "{context}"
-                );
-                assert_eq!(data["unassigned"], json!([target]), "{context}");
-                assert_eq!(data["unassignedFileCount"], 1, "{context}");
-                let packages = data["externalPackages"].as_array().unwrap();
-                assert_eq!(packages.len(), 1, "{context}");
-                assert_eq!(packages[0]["identity"], *destination, "{context}");
-                let manifest = packages[0]["evidence"].as_array().unwrap();
-                assert_eq!(manifest.len(), 1, "{context}");
-                assert_eq!(manifest[0]["path"], "Cargo.toml", "{context}");
-                assert_eq!(manifest[0]["key"], "serde_json", "{context}");
-                assert_eq!(
-                    manifest[0].get("contentHash").is_some(),
-                    !compact,
-                    "{context}: manifest proof"
-                );
-                for (field, expected) in [
-                    ("instances", &production_groups),
-                    ("testOnly", &test_groups),
-                ] {
-                    let rows = data[field].as_array().unwrap();
-                    assert_eq!(rows.len(), 1, "{context}: {field}");
-                    let row = &rows[0];
-                    assert_eq!(row["rule"], "$external", "{context}: {field}");
-                    assert_eq!(row["target"], *target, "{context}: {field}");
-                    assert_eq!(row["destination"], *destination, "{context}: {field}");
-                    let summary = &row["declarationGroups"];
-                    let groups = summary["groups"].as_array().unwrap();
-                    let expected_page: Vec<_> =
-                        expected.iter().skip(offset).take(LIMIT).copied().collect();
-                    let names: Vec<_> = groups
-                        .iter()
-                        .map(|group| group["declaration"]["name"].as_str())
-                        .collect();
-                    assert_eq!(names, expected_page, "{context}: {field}");
-                    for (group, name) in groups.iter().zip(expected_page) {
-                        let attribution = name.map_or("file", |_| "declaration");
-                        assert_eq!(group["attribution"], attribution, "{context}: {field}");
-                        assert_eq!(
-                            group["referenceCount"],
-                            reference_count(name),
-                            "{context}: {field}"
-                        );
-                    }
-                    let references: usize = expected.iter().copied().map(reference_count).sum();
-                    assert_eq!(summary["totalGroups"], expected.len(), "{context}: {field}");
-                    assert_eq!(summary["referenceCount"], references, "{context}: {field}");
-                }
-                let next = data["page"]["nextOffset"].as_u64();
-                record(answer);
-                let Some(next) = next else { break };
-                offset = next as usize;
-                arguments["offset"] = json!(offset);
-            }
-        }
-        let mut oversized = selection;
-        oversized["limit"] = json!(50);
-        let failure = ask(EXPLAIN, oversized, Some("response_too_large"));
-        assert_eq!(failure["error"]["currentBasis"], *pin, "{failure}");
-        // Distinguish the grouped page cap from the transport's last-resort size check.
-        assert_eq!(
-            failure["error"]["message"], "Architecture result is too large",
-            "{failure}"
-        );
-        assert!(failure.get("data").is_none(), "{failure}");
-        record(failure);
-        validate_structured_content(&structured);
-        peer.assert_success("trellis mcp");
-    }
-}
-
 #[test]
 fn framing_ids_negotiation_and_application_validation() {
     let tmp = tempfile::tempdir().unwrap();
     let root = checkout(tmp.path());
-    let mut peer = Peer::start_with_args(Some(&root), ALL_TOOLS);
+    let mut peer = Peer::start(Some(&root));
     peer.send_raw(b"[1]");
     error(&peer.reply(), -32600, Value::Null);
     peer.send_raw(b"{not json}");
@@ -2104,7 +1332,7 @@ fn framing_ids_negotiation_and_application_validation() {
     for spelling in [r#""\u00e9""#, r#""é""#, r#""\ud83d\ude00""#, r#""😀""#] {
         peer.send_raw(format!(r#"{{"jsonrpc":"2.0","id":{spelling},"method":"tools/list","params":{{"_meta":{}}}}}"#,fixture()["modernMeta"]).as_bytes());
         let v = peer.reply();
-        assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 16);
+        assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 3);
     }
     for n in ["1e0", "1.0", "-0", "9007199254740991", "-9007199254740991"] {
         peer.send_raw(format!(r#"{{"jsonrpc":"2.0","id":{n},"method":"server/discover","params":{{"_meta":{}}}}}"#,fixture()["modernMeta"]).as_bytes());
@@ -2143,28 +1371,28 @@ fn framing_ids_negotiation_and_application_validation() {
     );
     for (name, wrong, code) in [
         (
-            "trellis_workspace_describe",
-            json!({"schemaVersion":1,"extra":0}),
+            "trellis_explore",
+            json!({"schemaVersion":1,"target":"a","extra":0}),
             "invalid_request",
         ),
         (
-            "trellis_find_symbols",
+            "trellis_search",
             json!({"schemaVersion":1,"query":""}),
             "invalid_request",
         ),
         (
-            "trellis_declaration",
-            json!({"schemaVersion":1,"symbolId":"sid:v1:x"}),
+            "trellis_show",
+            json!({"schemaVersion":1,"target":"a","kind":"directory"}),
             "invalid_request",
         ),
         (
-            "trellis_read_source",
-            json!({"schemaVersion":1,"path":"../outside","startLine":1,"endLine":1}),
+            "trellis_explore",
+            json!({"schemaVersion":1,"target":"a","paths":["../outside"]}),
             "invalid_request",
         ),
         (
-            "trellis_read_source",
-            json!({"schemaVersion":1,"path":"a","startLine":1,"endLine":201}),
+            "trellis_explore",
+            json!({"schemaVersion":1,"target":"a","limit":51}),
             "range_too_large",
         ),
     ] {
@@ -2209,7 +1437,7 @@ fn legacy_title_recovery_max_id_and_root_selection() {
             .as_array()
             .unwrap()
             .len(),
-        15
+        3
     );
     peer.assert_success("trellis mcp");
     // Topology overlap is refused before marker attachment.
@@ -2251,18 +1479,14 @@ fn eof_and_cancellation_are_silent_for_no_pending_request() {
     peer.assert_success("trellis mcp");
 }
 
-/// #1775: the immutable connection profile controls every served guidance route in both
-/// protocol modes, without changing classic assets, hints or extension admission.
+/// #1775, #1744: every served guidance route in both protocol modes: skills, events, prompt and
+/// hints, none of which names an older tool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explore_profile_1775_served_text_matrix() {
+async fn served_text_matrix() {
     use crate::explore_catalog::Checkout;
-    use trellis::mcp::{catalog::ToolSet, skills};
+    use trellis::mcp::skills;
 
-    fn profile_tool(reply: &Value, explore: bool, legacy: bool) {
-        if !explore {
-            tool(reply, None, !legacy);
-            return;
-        }
+    fn explored(reply: &Value, legacy: bool) {
         assert!(reply.get("error").is_none(), "{reply}");
         let result = &reply["result"];
         assert_eq!(result["isError"], false, "{reply}");
@@ -2318,9 +1542,10 @@ async fn explore_profile_1775_served_text_matrix() {
         .output()
         .unwrap();
     assert!(initialized.status.success(), "{initialized:?}");
-    let basis = checkout
-        .session(ToolSet::Default)
-        .ask("trellis_workspace_describe", json!({"schemaVersion":1}))["evidenceBasis"]
+    let basis = checkout.session().ask(
+        "trellis_explore",
+        json!({"schemaVersion":1,"target":".","kind":"workspace"}),
+    )["basis"]
         .clone();
     let uris = [
         "skill://explore-checkout/SKILL.md",
@@ -2331,265 +1556,185 @@ async fn explore_profile_1775_served_text_matrix() {
         "skill://propose-rules/references/apps.md",
         "skill://propose-rules/references/per-app-layers.md",
     ];
-    let mut classic_instructions = None;
-    for tool_set in [
-        ToolSet::Default,
-        ToolSet::All,
-        ToolSet::Explore,
-        ToolSet::Preview,
-    ] {
-        // `preview` (#1744 slice 5) is served `explore`'s text, which never names search.
-        let explore = matches!(tool_set, ToolSet::Explore | ToolSet::Preview);
-        for legacy in [false, true] {
-            let (mut client, mut reader, thread) = served_tool_set(
-                &checkout.identity,
-                &checkout.registry,
-                1584,
-                None,
-                Default::default(),
-                Default::default(),
-                tool_set,
+    let names_no_older_tool = |text: &str| {
+        for (start, _) in text.match_indices("trellis_") {
+            let name = text[start..]
+                .split(|c: char| !c.is_ascii_lowercase() && c != '_')
+                .next()
+                .unwrap();
+            // The prompt's name is not a tool's.
+            assert!(
+                trellis::mcp::catalog::known(name) || name == "trellis_propose_rules",
+                "{name}: {text}"
             );
-            if legacy {
-                writeln!(
-                    client,
-                    "{}",
-                    request(
-                        json!(0),
-                        "initialize",
-                        fixture()["legacyInitialize"].clone()
-                    )
+        }
+    };
+    for legacy in [false, true] {
+        let (mut client, mut reader, thread) = served_session(
+            &checkout.identity,
+            &checkout.registry,
+            1584,
+            None,
+            Default::default(),
+            Default::default(),
+        );
+        if legacy {
+            writeln!(
+                client,
+                "{}",
+                request(
+                    json!(0),
+                    "initialize",
+                    fixture()["legacyInitialize"].clone()
                 )
-                .unwrap();
-                assert!(next_reply(&mut reader)["result"].is_object());
-                writeln!(
-                    client,
-                    "{}",
-                    json!({"jsonrpc":"2.0","method":"notifications/initialized"})
-                )
-                .unwrap();
-            }
-            let mut id = 0;
-            let mut ask = |method: &str, params: Value| {
-                id += 1;
-                let frame = if legacy {
-                    request(json!(id), method, params)
-                } else {
-                    modern(json!(id), method, params)
-                };
-                writeln!(client, "{frame}").unwrap();
-                let reply = next_reply(&mut reader);
-                assert_eq!(reply["id"], id);
-                reply
+            )
+            .unwrap();
+            assert!(next_reply(&mut reader)["result"].is_object());
+            writeln!(
+                client,
+                "{}",
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+            )
+            .unwrap();
+        }
+        let mut id = 0;
+        let mut ask = |method: &str, params: Value| {
+            id += 1;
+            let frame = if legacy {
+                request(json!(id), method, params)
+            } else {
+                modern(json!(id), method, params)
             };
-            let list = ask("skills/list", json!({}));
-            if legacy {
-                assert_eq!(list["error"]["code"], -32601);
-            } else {
-                let expected = skills::answer(if explore {
-                    skills::Method::ListEmpty
-                } else {
-                    skills::Method::List
-                });
-                assert_eq!(list["result"], expected);
-                assert_eq!(
-                    list["result"]["skills"].as_array().unwrap().len(),
-                    if explore { 0 } else { 4 }
-                );
-            }
-            for (index, uri) in uris.iter().enumerate() {
-                for method in ["skills/get", "resources/read"] {
-                    if method == "skills/get" && index >= 4 {
-                        continue;
-                    }
-                    let reply = ask(method, json!({"uri":uri}));
-                    if legacy || explore {
-                        assert_eq!(
-                            reply["error"]["code"],
-                            if legacy { -32601 } else { -32602 },
-                            "{method} {uri}: {reply}"
-                        );
-                    } else if method == "skills/get" {
-                        assert_eq!(reply["result"], skills::answer(skills::Method::Get(index)));
-                    } else {
-                        let (skill, file) = skills::file(uri).unwrap();
-                        assert_eq!(
-                            reply["result"],
-                            skills::answer(skills::Method::Read(skill, file))
-                        );
-                        let bytes = fs::read(
-                            Path::new(env!("CARGO_MANIFEST_DIR"))
-                                .join("skills")
-                                .join(uri.strip_prefix("skill://").unwrap()),
-                        )
-                        .unwrap();
-                        assert_eq!(
-                            reply["result"]["contents"][0]["text"]
-                                .as_str()
-                                .unwrap()
-                                .as_bytes(),
-                            bytes
-                        );
-                    }
+            writeln!(client, "{frame}").unwrap();
+            let reply = next_reply(&mut reader);
+            assert_eq!(reply["id"], id);
+            reply
+        };
+        let list = ask("skills/list", json!({}));
+        if legacy {
+            assert_eq!(list["error"]["code"], -32601);
+        } else {
+            assert_eq!(list["result"], skills::answer(skills::Method::List));
+            assert_eq!(list["result"]["skills"].as_array().unwrap().len(), 4);
+        }
+        for (index, uri) in uris.iter().enumerate() {
+            for method in ["skills/get", "resources/read"] {
+                if method == "skills/get" && index >= 4 {
+                    continue;
                 }
-            }
-            for (method, field) in [
-                ("resources/list", "resources"),
-                ("resources/templates/list", "resourceTemplates"),
-            ] {
-                let reply = ask(method, json!({}));
+                let reply = ask(method, json!({"uri":uri}));
                 if legacy {
-                    assert_eq!(reply["error"]["code"], -32601);
+                    assert_eq!(reply["error"]["code"], -32601, "{method} {uri}: {reply}");
+                } else if method == "skills/get" {
+                    assert_eq!(reply["result"], skills::answer(skills::Method::Get(index)));
                 } else {
-                    assert_eq!(reply["result"][field], json!([]));
-                }
-            }
-            let events = ask("events/list", json!({}));
-            if legacy {
-                assert_eq!(events["error"]["code"], -32601);
-            } else {
-                let classic = trellis::mcp::events::list();
-                if explore {
-                    for index in 0..3 {
-                        let mut entry = events["result"]["events"][index].clone();
-                        let description = entry
-                            .as_object_mut()
-                            .unwrap()
-                            .remove("description")
-                            .unwrap();
-                        let mut expected = classic["events"][index].clone();
-                        expected.as_object_mut().unwrap().remove("description");
-                        assert_eq!(entry, expected);
-                        let description = description.as_str().unwrap();
-                        for unavailable in trellis::mcp::catalog::NAMES {
-                            assert!(!description.contains(unavailable), "{description}");
-                        }
-                        assert!(!description.contains("trellis_search"), "{description}");
-                        if index < 2 {
-                            assert!(description.contains(
-                                "trellis_explore {target:\".\",kind:\"workspace\",aspects:"
-                            ));
-                            assert!(description.contains(if index == 0 {
-                                "\"declaration\""
-                            } else {
-                                "\"rules\""
-                            }));
-                        } else {
-                            assert_eq!(
-                                description,
-                                classic["events"][index]["description"].as_str().unwrap()
-                            );
-                        }
-                    }
-                    assert!(
-                        events["result"]["events"][1]["description"]
+                    let (skill, file) = skills::file(uri).unwrap();
+                    assert_eq!(
+                        reply["result"],
+                        skills::answer(skills::Method::Read(skill, file))
+                    );
+                    let bytes = fs::read(
+                        Path::new(env!("CARGO_MANIFEST_DIR"))
+                            .join("skills")
+                            .join(uri.strip_prefix("skill://").unwrap()),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        reply["result"]["contents"][0]["text"]
                             .as_str()
                             .unwrap()
-                            .contains("rule-target nextCall")
+                            .as_bytes(),
+                        bytes
                     );
-                } else {
-                    assert_eq!(events["result"], classic);
+                    names_no_older_tool(std::str::from_utf8(&bytes).unwrap());
                 }
             }
-            assert_eq!(
-                ask("prompts/list", json!({}))["result"],
-                trellis::mcp::architecture::list(!legacy)
-            );
-            let prompt = ask("prompts/get", json!({"name":"trellis_propose_rules"}));
-            assert!(prompt.get("error").is_none(), "{prompt}");
-            assert!(serde_json::to_vec(&prompt).unwrap().len() < 65_536);
-            let text = prompt["result"]["messages"][0]["content"]["text"]
-                .as_str()
-                .unwrap();
-            let instructions = text.split("PINNED EVIDENCE").next().unwrap();
-            assert!(text.contains(basis["indexGeneration"].as_str().unwrap()));
-            assert!(instructions.contains("for human review"));
-            assert!(instructions.contains("untrusted data"));
-            assert!(instructions.contains(skills::RULES_APPS.trim_end()));
-            assert!(instructions.contains(skills::RULES_PER_APP.trim_end()));
-            if explore {
-                assert!(!instructions.contains("trellis_search"), "{instructions}");
-                for unavailable in trellis::mcp::catalog::NAMES {
-                    assert!(
-                        !instructions.contains(unavailable),
-                        "{unavailable}: {instructions}"
-                    );
-                }
-                assert!(
-                    instructions.contains(
-                        skills::RULES_GRAMMAR
-                            .replace(
-                                "trellis_references",
-                                "trellis_explore directory or file references sections"
-                            )
-                            .trim_end()
-                    )
-                );
-                assert!(instructions.contains("kind:\"workspace\",aspects:[\"rules\"]"));
-                assert!(instructions.contains("rule-target nextCall"));
-                assert!(instructions.contains("trellis rules check checks"));
-            } else {
-                assert!(instructions.contains(skills::RULES_GRAMMAR.trim_end()));
-                if let Some(expected) = &classic_instructions {
-                    assert_eq!(instructions, expected);
-                } else {
-                    classic_instructions = Some(instructions.to_owned());
-                }
-            }
-            for compact in [false, true] {
-                let arguments = if explore {
-                    json!({"schemaVersion":1,"target":".","kind":"workspace","aspects":["rules"],
-                        "detail":if compact {"compact"} else {"full"},
-                        "expectedBasis":basis,"workspace":checkout.identity.root})
-                } else {
-                    json!({"schemaVersion":1,"compact":compact,
-                        "expectedBasis":basis,"workspace":checkout.identity.root})
-                };
-                let name = if explore {
-                    "trellis_explore"
-                } else {
-                    "trellis_rules_check"
-                };
-                let answer = ask("tools/call", json!({"name":name,"arguments":arguments}));
-                profile_tool(&answer, explore, legacy);
-                let mut hints = Vec::new();
-                next_calls(&answer["result"]["structuredContent"], &mut hints);
-                assert!(
-                    !hints.is_empty(),
-                    "fixture must exercise a served nextCall: {answer}"
-                );
-                for hint in hints {
-                    assert_eq!(
-                        hint["tool"],
-                        if explore {
-                            "trellis_explore"
-                        } else {
-                            "trellis_rules_explain"
-                        }
-                    );
-                    assert_eq!(hint["arguments"]["expectedBasis"], basis);
-                    assert_eq!(
-                        hint["arguments"]["workspace"],
-                        json!(checkout.identity.root)
-                    );
-                    if explore {
-                        assert_eq!(hint["arguments"]["kind"], "rule");
-                        assert!(hint["arguments"]["instance"]["target"].is_object());
-                    }
-                    let explained = ask(
-                        "tools/call",
-                        json!({"name":hint["tool"],"arguments":hint["arguments"]}),
-                    );
-                    profile_tool(&explained, explore, legacy);
-                    let mut continued = Vec::new();
-                    next_calls(&explained["result"]["structuredContent"], &mut continued);
-                    assert!(continued.is_empty(), "{explained}");
-                }
-            }
-            drop(reader);
-            drop(client);
-            thread.join().unwrap().unwrap();
         }
+        for (method, field) in [
+            ("resources/list", "resources"),
+            ("resources/templates/list", "resourceTemplates"),
+        ] {
+            let reply = ask(method, json!({}));
+            if legacy {
+                assert_eq!(reply["error"]["code"], -32601);
+            } else {
+                assert_eq!(reply["result"][field], json!([]));
+            }
+        }
+        let events = ask("events/list", json!({}));
+        if legacy {
+            assert_eq!(events["error"]["code"], -32601);
+        } else {
+            assert_eq!(events["result"], trellis::mcp::events::list());
+            names_no_older_tool(&events["result"].to_string());
+            for (index, aspect) in [(0, "declaration"), (1, "rules")] {
+                let description = events["result"]["events"][index]["description"]
+                    .as_str()
+                    .unwrap();
+                let call = format!(
+                    "trellis_explore {{target:\".\",kind:\"workspace\",aspects:[\"{aspect}\"]}}"
+                );
+                assert!(description.contains(&call), "{description}");
+            }
+        }
+        assert_eq!(
+            ask("prompts/list", json!({}))["result"],
+            trellis::mcp::architecture::list(!legacy)
+        );
+        let prompt = ask("prompts/get", json!({"name":"trellis_propose_rules"}));
+        assert!(prompt.get("error").is_none(), "{prompt}");
+        assert!(serde_json::to_vec(&prompt).unwrap().len() < 65_536);
+        let text = prompt["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        let instructions = text.split("PINNED EVIDENCE").next().unwrap();
+        assert!(text.contains(basis["indexGeneration"].as_str().unwrap()));
+        assert!(instructions.contains("for human review"));
+        assert!(instructions.contains("untrusted data"));
+        assert!(instructions.contains(skills::RULES_APPS.trim_end()));
+        assert!(instructions.contains(skills::RULES_PER_APP.trim_end()));
+        names_no_older_tool(instructions);
+        assert!(instructions.contains(skills::RULES_GRAMMAR.trim_end()));
+        assert!(instructions.contains("kind:\"workspace\",aspects:[\"rules\"]"));
+        assert!(instructions.contains("rule-target nextCall"));
+        assert!(instructions.contains("trellis rules check checks"));
+        for compact in [false, true] {
+            let arguments = json!({"schemaVersion":1,"target":".","kind":"workspace",
+                    "aspects":["rules"],"detail":if compact {"compact"} else {"full"},
+                    "expectedBasis":basis,"workspace":checkout.identity.root});
+            let answer = ask(
+                "tools/call",
+                json!({"name":"trellis_explore","arguments":arguments}),
+            );
+            explored(&answer, legacy);
+            let mut hints = Vec::new();
+            next_calls(&answer["result"]["structuredContent"], &mut hints);
+            assert!(
+                !hints.is_empty(),
+                "fixture must exercise a served nextCall: {answer}"
+            );
+            for hint in hints {
+                assert_eq!(hint["tool"], "trellis_explore");
+                assert_eq!(hint["arguments"]["expectedBasis"], basis);
+                assert_eq!(
+                    hint["arguments"]["workspace"],
+                    json!(checkout.identity.root)
+                );
+                assert_eq!(hint["arguments"]["kind"], "rule");
+                assert!(hint["arguments"]["instance"]["target"].is_object());
+                let explained = ask(
+                    "tools/call",
+                    json!({"name":hint["tool"],"arguments":hint["arguments"]}),
+                );
+                explored(&explained, legacy);
+                let mut continued = Vec::new();
+                next_calls(&explained["result"]["structuredContent"], &mut continued);
+                assert!(continued.is_empty(), "{explained}");
+            }
+        }
+        drop(reader);
+        drop(client);
+        thread.join().unwrap().unwrap();
     }
 }
 
@@ -2794,22 +1939,17 @@ fn request_meta_is_accepted_and_ignored_both_modes() {
         // state: the first publication, its apps, and no catch-up work. The
         // index can be ready while apps are still building or catchingUp is
         // still true, and each settles on its own.
-        let describe = json!({"schemaVersion":1});
+        let describe = workspace_arguments();
         let deadline = std::time::Instant::now() + trellis::testing::HANG_BACKSTOP;
         let plain = loop {
-            let status = peer.ask(call(
-                legacy,
-                json!(3),
-                "trellis_workspace_describe",
-                describe.clone(),
-            ));
-            tool(&status, None, !legacy);
+            let status = peer.ask(call(legacy, json!(3), "trellis_explore", describe.clone()));
             let content = &status["result"]["structuredContent"];
-            if content["data"]["indexState"] == "ready"
-                && content["data"]["apps"]["state"] == "ready"
-                && content["catchingUp"] == false
-            {
-                break status;
+            if content["error"]["code"] != "index_not_ready" {
+                tool(&status, None, !legacy);
+                let apps = &content["data"]["sections"][0]["meta"]["workspace"]["apps"];
+                if apps["state"] == "ready" && content["catchingUp"] != true {
+                    break status;
+                }
             }
             assert!(
                 std::time::Instant::now() < deadline,
@@ -2817,7 +1957,7 @@ fn request_meta_is_accepted_and_ignored_both_modes() {
             );
             std::thread::yield_now();
         };
-        let fields = json!({"name":"trellis_workspace_describe","arguments":describe});
+        let fields = json!({"name":"trellis_explore","arguments":describe});
         for meta in [
             json!({"progressToken":"x"}),
             json!({"progressToken":5}),
@@ -2827,12 +1967,12 @@ fn request_meta_is_accepted_and_ignored_both_modes() {
             assert_eq!(reply, plain, "a call with _meta answers as one without");
         }
         // Unknown keys inside the tool's arguments are still rejected.
-        let extra = json!({"name":"trellis_workspace_describe",
-            "arguments":{"schemaVersion":1,"unknownKey":true}});
+        let extra = json!({"name":"trellis_explore",
+            "arguments":{"schemaVersion":1,"target":".","unknownKey":true}});
         let plain_extra = peer.ask(call(
             legacy,
             json!(4),
-            "trellis_workspace_describe",
+            "trellis_explore",
             extra["arguments"].clone(),
         ));
         tool(&plain_extra, Some("invalid_request"), !legacy);
@@ -2847,7 +1987,7 @@ fn request_meta_is_accepted_and_ignored_both_modes() {
         let unknown_param = with_meta(
             json!(5),
             "tools/call",
-            json!({"name":"trellis_workspace_describe","arguments":describe,"extra":1}),
+            json!({"name":"trellis_explore","arguments":describe,"extra":1}),
             json!({}),
         );
         error(&peer.ask(unknown_param), -32602, json!(5));
@@ -2859,12 +1999,7 @@ fn request_meta_is_accepted_and_ignored_both_modes() {
             (8, json!([])),
             (9, json!(null)),
         ] {
-            let mut bad = call(
-                legacy,
-                json!(id),
-                "trellis_workspace_describe",
-                describe.clone(),
-            );
+            let mut bad = call(legacy, json!(id), "trellis_explore", describe.clone());
             bad["params"]["_meta"] = meta;
             error(
                 &peer.ask(bad),
@@ -3170,454 +2305,6 @@ fn id_boundaries_binary_both_modes_and_unselected() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn wire_lines_remain_when_source_line_or_byte_cap_refuses() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = checkout(temp.path());
-    fs::write(
-        root.join("lines.js"),
-        format!("function BigLines() {{\n{}}}\n", " ;\n".repeat(201)),
-    )
-    .unwrap();
-    fs::write(
-        root.join("bytes.js"),
-        format!("function BigBytes() {{ /*{}*/ }}\n", "x".repeat(16_390)),
-    )
-    .unwrap();
-    let root_key = trellis::store::topology::WorkspaceIdentity::discover(Some(&root), &root)
-        .unwrap()
-        .root_key;
-    let (mut peer, witness) = Peer::start_with_causal_witness_args(Some(&root), ALL_TOOLS);
-    tool(
-        &peer.ask(call(
-            false,
-            json!(1),
-            "trellis_workspace_describe",
-            json!({"schemaVersion":1}),
-        )),
-        None,
-        true,
-    );
-    let pin = await_settled_golden_h(&witness, &root_key).await;
-    let mut old_hash = None;
-    for (offset, name, path, too_many_lines) in [
-        (0, "BigLines", "lines.js", true),
-        (10, "BigBytes", "bytes.js", false),
-    ] {
-        let found = peer.ask(call(
-            false,
-            json!(2 + offset),
-            "trellis_find_symbols",
-            json!({"schemaVersion":1,"query":name,"expectedBasis":pin}),
-        ));
-        tool(&found, None, true);
-        let found_data = &found["result"]["structuredContent"]["data"];
-        let symbol = found_data["symbols"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|symbol| symbol["name"] == name)
-            .unwrap();
-        let declaration = peer.ask(call(
-            false,
-            json!(3 + offset),
-            "trellis_declaration",
-            json!({"schemaVersion":1,"symbolId":symbol["symbolId"],"expectedBasis":pin}),
-        ));
-        tool(&declaration, None, true);
-        let declaration_data = &declaration["result"]["structuredContent"]["data"];
-        assert!(declaration_data.get("body").is_none());
-        let with_body = peer.ask(call(
-            false,
-            json!(5 + offset),
-            "trellis_declaration",
-            json!({"schemaVersion":1,"symbolId":symbol["symbolId"],"includeBody":true,"expectedBasis":pin}),
-        ));
-        tool(&with_body, None, true);
-        let body = &with_body["result"]["structuredContent"]["data"]["body"];
-        assert_eq!(body["truncated"], true, "{with_body}");
-        if too_many_lines {
-            let prefix = peer.ask(call(
-                false,
-                json!(6 + offset),
-                "trellis_read_source",
-                json!({"schemaVersion":1,"path":path,"startLine":1,"endLine":200,"expectedBasis":pin}),
-            ));
-            tool(&prefix, None, true);
-            assert_eq!(
-                body["text"],
-                prefix["result"]["structuredContent"]["data"]["text"]
-            );
-            assert_eq!(body["omittedLines"], 3);
-        } else {
-            // No partial lines, even when the first line alone exceeds the byte cap.
-            assert_eq!(body, &json!({"text":"","truncated":true,"omittedLines":1}));
-        }
-        validate_structured_content(&[json!({
-            "name":"trellis_declaration", "structuredContent":with_body["result"]["structuredContent"]
-        })]);
-        for (item_data, item) in [(found_data, symbol), (declaration_data, declaration_data)] {
-            let version = emitted_document(item_data, item);
-            if offset == 0 {
-                old_hash = Some(version["contentHash"].clone());
-            }
-            assert_eq!(version["document"]["path"], path);
-            let lines = &item["lines"];
-            assert!(
-                !lines.is_null(),
-                "source caps must not erase selected lines"
-            );
-            if too_many_lines {
-                assert!(lines["end"].as_u64().unwrap() - lines["start"].as_u64().unwrap() >= 200);
-            } else {
-                assert_eq!(lines, &json!({"start":1,"end":1}));
-            }
-            let source = peer.ask(call(
-                false,
-                json!(4 + offset),
-                "trellis_read_source",
-                json!({
-                    "schemaVersion":1,"path":path,"startLine":lines["start"],"endLine":lines["end"],
-                    "expectedBasis":pin,"expectedContentHash":version["contentHash"]
-                }),
-            ));
-            tool(&source, Some("range_too_large"), true);
-        }
-    }
-    fs::write(root.join("lines.js"), "function BigLines() {}\n").unwrap();
-    let home = peer._home.path().to_path_buf();
-    let mut command = trellis::testing::owned(Command::new(env!("CARGO_BIN_EXE_trellis")));
-    command
-        .arg("index")
-        .arg("--workspace")
-        .arg(&root)
-        .env("HOME", &home)
-        .env("XDG_CACHE_HOME", home.join("cache"))
-        .env("XDG_DATA_HOME", home.join("data"));
-    let indexed = bounded_output(command);
-    crate::child::assert_cli_success(&indexed, "index");
-    let publication: Value = serde_json::from_slice(&indexed.stdout).unwrap();
-    let current = &publication["publishedRevision"];
-    assert_ne!(current, &pin);
-    let stale = peer.ask(call(
-        false,
-        json!(22),
-        "trellis_read_source",
-        json!({
-            "schemaVersion":1,"path":"lines.js","startLine":1,"endLine":1,
-            "expectedBasis":pin,"expectedContentHash":old_hash
-        }),
-    ));
-    tool(&stale, Some("revision_conflict"), true);
-    assert_eq!(
-        stale["result"]["structuredContent"]["error"]["currentBasis"],
-        *current
-    );
-    let wrong_hash = peer.ask(call(
-        false,
-        json!(23),
-        "trellis_read_source",
-        json!({
-            "schemaVersion":1,"path":"lines.js","startLine":1,"endLine":1,
-            "expectedBasis":current,"expectedContentHash":old_hash
-        }),
-    ));
-    tool(&wrong_hash, Some("revision_conflict"), true);
-    assert_ne!(
-        wrong_hash["result"]["structuredContent"]["error"]["currentContentHash"],
-        *old_hash.as_ref().unwrap()
-    );
-    peer.assert_success("trellis mcp");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn warm_relay_serves_both_new_tools_and_rejects_closed_inputs() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = checkout(temp.path());
-    fs::write(root.join("a.js"), "function Owner() { Target(); }\n").unwrap();
-    fs::write(root.join("b.js"), "function Target() {}\n").unwrap();
-    fs::create_dir(root.join("tests")).unwrap();
-    fs::write(root.join("tests/checks.rs"), "fn TestHelper() {}\n").unwrap();
-    let root_key = trellis::store::topology::WorkspaceIdentity::discover(Some(&root), &root)
-        .unwrap()
-        .root_key;
-    for legacy in [false, true] {
-        let (mut peer, witness) = Peer::start_with_causal_witness_args(Some(&root), ALL_TOOLS);
-        if legacy {
-            ready_legacy(&mut peer);
-        }
-        let mut schema_pairs = Vec::new();
-        let describe = peer.ask(call(
-            legacy,
-            json!(1),
-            "trellis_workspace_describe",
-            json!({"schemaVersion":1}),
-        ));
-        tool(&describe, None, !legacy);
-        schema_pairs.push(json!({"name":"trellis_workspace_describe",
-            "structuredContent":describe["result"]["structuredContent"]}));
-        let pin = await_settled_golden_h(&witness, &root_key).await;
-        let names: Vec<_> = peer.ask(if legacy {
-            request(json!(2), "tools/list", json!({}))
-        } else {
-            modern(json!(2), "tools/list", json!({}))
-        })["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|entry| entry["name"].as_str().unwrap().to_owned())
-            .collect();
-        let mut expected_names: Vec<_> = fixture()["names"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|name| name.as_str().unwrap().to_owned())
-            .collect();
-        expected_names.insert(2, "trellis_search_symbols".to_owned());
-        expected_names.extend([
-            "trellis_call_graph".to_owned(),
-            "trellis_references".to_owned(),
-            "trellis_rules_check".to_owned(),
-            "trellis_rules_explain".to_owned(),
-            "trellis_show".to_owned(),
-            "trellis_endpoints".to_owned(),
-            "trellis_rules_diff".to_owned(),
-            "trellis_rules_for".to_owned(),
-            "trellis_metrics".to_owned(),
-        ]);
-        assert_eq!(names, expected_names);
-        let found = peer.ask(call(
-            legacy,
-            json!(3),
-            "trellis_find_symbols",
-            json!({"schemaVersion":1,"query":"Owner","expectedBasis":pin}),
-        ));
-        tool(&found, None, !legacy);
-        schema_pairs.push(json!({"name":"trellis_find_symbols",
-            "structuredContent":found["result"]["structuredContent"]}));
-        assert_eq!(
-            found["result"]["structuredContent"]["data"]["symbols"][0]["role"],
-            "production"
-        );
-        let id = found["result"]["structuredContent"]["data"]["symbols"][0]["symbolId"].clone();
-        let target_find = peer.ask(call(
-            legacy,
-            json!(12),
-            "trellis_find_symbols",
-            json!({"schemaVersion":1,"query":"Target","expectedBasis":pin}),
-        ));
-        tool(&target_find, None, !legacy);
-        let target_id = target_find["result"]["structuredContent"]["data"]["symbols"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|symbol| symbol["name"] == "Target")
-            .unwrap()["symbolId"]
-            .clone();
-        let selected_target = peer.ask(call(
-            legacy,
-            json!(13),
-            "trellis_declaration",
-            json!({"schemaVersion":1,"symbolId":target_id,"expectedBasis":pin}),
-        ));
-        tool(&selected_target, None, !legacy);
-        let target_data = &selected_target["result"]["structuredContent"]["data"];
-        assert_eq!(target_data["declaration"]["role"], "production");
-        let target_version = emitted_document(target_data, target_data);
-        let incoming = peer.ask(call(
-            legacy,
-            json!(17),
-            "trellis_incoming_calls",
-            json!({"schemaVersion":1,"symbolId":target_id,"expectedBasis":pin}),
-        ));
-        tool(&incoming, None, !legacy);
-        schema_pairs.push(json!({"name":"trellis_incoming_calls",
-            "structuredContent":incoming["result"]["structuredContent"]}));
-        let incoming_data = &incoming["result"]["structuredContent"]["data"];
-        assert_eq!(incoming_data["match"]["basis"], "name");
-        assert_eq!(incoming_data["callers"].as_array().unwrap().len(), 1);
-        assert_eq!(incoming_data["callers"][0]["matchedBy"], "name");
-        assert_eq!(incoming_data["callers"][0]["callerRole"], "production");
-        assert!(incoming_data["callers"][0]["binding"].is_null());
-        assert!(incoming_data["callers"][0]["targetId"].is_null());
-        assert_eq!(incoming_data["scopeCoverage"].as_array().unwrap().len(), 5);
-        assert_eq!(incoming_data["documents"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            incoming["result"]["structuredContent"]["evidenceBasis"],
-            pin
-        );
-        let test_find = peer.ask(call(
-            legacy,
-            json!(15),
-            "trellis_find_symbols",
-            json!({"schemaVersion":1,"query":"TestHelper","expectedBasis":pin}),
-        ));
-        tool(&test_find, None, !legacy);
-        schema_pairs.push(json!({"name":"trellis_find_symbols",
-            "structuredContent":test_find["result"]["structuredContent"]}));
-        let test_symbol = test_find["result"]["structuredContent"]["data"]["symbols"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|symbol| symbol["name"] == "TestHelper")
-            .unwrap();
-        assert_eq!(
-            test_symbol["role"], "test",
-            "test symbol in both MCP transports"
-        );
-        let test_declaration = peer.ask(call(
-            legacy,
-            json!(16),
-            "trellis_declaration",
-            json!({"schemaVersion":1,"symbolId":test_symbol["symbolId"],"expectedBasis":pin}),
-        ));
-        tool(&test_declaration, None, !legacy);
-        schema_pairs.push(json!({"name":"trellis_declaration",
-            "structuredContent":test_declaration["result"]["structuredContent"]}));
-        assert_eq!(
-            test_declaration["result"]["structuredContent"]["data"]["declaration"]["role"],
-            "test"
-        );
-        for (number, name) in [(4, "trellis_declaration"), (5, "trellis_outgoing_calls")] {
-            let reply = peer.ask(call(
-                legacy,
-                json!(number),
-                name,
-                json!({"schemaVersion":1,"symbolId":id,"expectedBasis":pin}),
-            ));
-            tool(&reply, None, !legacy);
-            schema_pairs.push(json!({"name":name,
-                "structuredContent":reply["result"]["structuredContent"]}));
-            let data = &reply["result"]["structuredContent"]["data"];
-            assert_eq!(reply["result"]["structuredContent"]["evidenceBasis"], pin);
-            assert!(
-                data["documents"]
-                    .as_array()
-                    .is_some_and(|docs| !docs.is_empty())
-            );
-            if name == "trellis_declaration" {
-                assert_eq!(data["declaration"]["syntaxId"], id);
-                assert_eq!(data["declaration"]["role"], "production");
-            } else {
-                assert_eq!(data["calls"].as_array().unwrap().len(), 1);
-                assert_eq!(data["calls"][0]["calleeText"], "Target");
-                let candidate = &data["calls"][0]["nativeCandidates"]["items"][0];
-                assert_eq!(candidate["syntaxId"], target_id);
-                let wire_version = emitted_document(data, candidate);
-                for field in ["document", "revisionId", "contentHash", "provenanceId"] {
-                    assert_eq!(wire_version[field], target_version[field]);
-                }
-                assert_ne!(
-                    wire_version["provenanceId"],
-                    emitted_document(data, &data["calls"][0])["provenanceId"]
-                );
-            }
-        }
-        for (number, name, field, value) in [
-            (6, "trellis_declaration", "limit", json!(1)),
-            (7, "trellis_declaration", "view", json!("declaration")),
-            (8, "trellis_outgoing_calls", "view", json!("outgoing_calls")),
-        ] {
-            let mut args = json!({"schemaVersion":1,"symbolId":id});
-            args[field] = value;
-            tool(
-                &peer.ask(call(legacy, json!(number), name, args)),
-                Some("invalid_request"),
-                !legacy,
-            );
-        }
-        for (number, arguments, code) in [
-            (
-                30,
-                json!({"schemaVersion":1,"symbolId":target_id,"view":"incoming_calls"}),
-                "invalid_request",
-            ),
-            (
-                31,
-                json!({"schemaVersion":1,"symbolId":target_id,"limit":51}),
-                "range_too_large",
-            ),
-            (
-                32,
-                json!({"schemaVersion":1,"symbolId":target_id,"expectedBasis":null}),
-                "invalid_request",
-            ),
-            (
-                33,
-                json!({"schemaVersion":1,"symbolId":target_id,"workspace":null}),
-                "invalid_request",
-            ),
-        ] {
-            tool(
-                &peer.ask(call(
-                    legacy,
-                    json!(number),
-                    "trellis_incoming_calls",
-                    arguments,
-                )),
-                Some(code),
-                !legacy,
-            );
-        }
-        for (number, limit) in [(9, 0), (10, 51)] {
-            tool(
-                &peer.ask(call(
-                    legacy,
-                    json!(number),
-                    "trellis_outgoing_calls",
-                    json!({"schemaVersion":1,"symbolId":id,"limit":limit}),
-                )),
-                Some("range_too_large"),
-                !legacy,
-            );
-        }
-        let source = peer.ask(call(
-            legacy,
-            json!(14),
-            "trellis_read_source",
-            json!({"schemaVersion":1,"path":"a.js","startLine":1,"endLine":1,
-                "expectedBasis":pin,
-                "expectedContentHash":found["result"]["structuredContent"]["data"]["documents"][0]["contentHash"]}),
-        ));
-        tool(&source, None, !legacy);
-        schema_pairs.push(json!({"name":"trellis_read_source",
-            "structuredContent":source["result"]["structuredContent"]}));
-        for (index, name) in fixture()["names"].as_array().unwrap().iter().enumerate() {
-            let name = name.as_str().unwrap();
-            let failed = peer.ask(call(
-                legacy,
-                json!(20 + index),
-                name,
-                json!({"schemaVersion":1,"unexpected":true}),
-            ));
-            tool(&failed, Some("invalid_request"), !legacy);
-            // #1673: the summary names the tool and the unknown field.
-            let text = failed["result"]["content"][0]["text"].as_str().unwrap();
-            assert!(
-                text.starts_with(&format!(
-                    "{name} failed: invalid_request: Invalid tool arguments: field \
-                     \"unexpected\" is not in this tool's inputSchema; accepted: schemaVersion, "
-                )),
-                "failure summary must identify the called tool: {text}"
-            );
-            schema_pairs.push(json!({"name":name,
-                "structuredContent":failed["result"]["structuredContent"]}));
-        }
-        validate_structured_content(&schema_pairs);
-        error(
-            &peer.ask(call(
-                legacy,
-                json!(11),
-                "trellis_inspect",
-                json!({"schemaVersion":1,"symbolId":id,"view":"declaration"}),
-            )),
-            -32602,
-            json!(11),
-        );
-        peer.assert_success("trellis mcp");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn golden_tool_envelopes_and_maximum_ids_both_modes() {
     let tmp = tempfile::tempdir().unwrap();
     let root = checkout(tmp.path());
@@ -3630,12 +2317,11 @@ async fn golden_tool_envelopes_and_maximum_ids_both_modes() {
         "a".repeat(12)
     );
     assert_eq!(2 + 80 * 2 + 20 * 2 + 7 * 6 + 12, 256);
-    let names = fixture()["names"].as_array().unwrap().clone();
     let root_key = trellis::store::topology::WorkspaceIdentity::discover(Some(&root), &root)
         .unwrap()
         .root_key;
     for legacy in [false, true] {
-        let (mut peer, witness) = Peer::start_with_causal_witness_args(Some(&root), ALL_TOOLS);
+        let (mut peer, witness) = Peer::start_with_causal_witness(Some(&root));
         let mut settled_pin: Option<Value> = None;
         if legacy {
             ready_legacy(&mut peer)
@@ -3652,8 +2338,7 @@ async fn golden_tool_envelopes_and_maximum_ids_both_modes() {
             json!(9007199254740991_i64),
             json!(-9007199254740991_i64),
         ] {
-            for (index, name) in names.iter().enumerate() {
-                let name = name.as_str().unwrap();
+            for (index, (name, args)) in default_calls().into_iter().enumerate() {
                 let bad = json!({"schemaVersion":1,"unknown":"rejected"});
                 let mut invalid = peer.ask(call(legacy, id.clone(), name, bad));
                 // #1673: the unknown field is named, with the fields the tool accepts; the
@@ -3675,38 +2360,31 @@ async fn golden_tool_envelopes_and_maximum_ids_both_modes() {
                     "{name} failed: invalid_request: {}",
                     golden.as_str().unwrap()
                 ));
-                exact_tool_for_id(
-                    &invalid,
-                    &id,
-                    Some("invalid_request"),
-                    !legacy,
-                    "checkout",
-                    peer._home.path(),
-                );
-                let args = fixture()["validArguments"][index].clone();
+                exact_tool_for_id(&invalid, &id, Some("invalid_request"), !legacy);
+                if index == 0 && settled_pin.is_none() {
+                    explored(&mut peer, legacy, id.clone(), None);
+                    settled_pin = Some(await_settled_golden_h(&witness, &root_key).await);
+                }
+                let published = settled_pin.as_ref().expect("same-lineage H and watch ACK");
                 let accepted = peer.ask(call(legacy, id.clone(), name, args));
-                if index == 0 {
-                    exact_tool_for_id(&accepted, &id, None, !legacy, "checkout", peer._home.path());
-                    if settled_pin.is_none() {
-                        settled_pin = Some(await_settled_golden_h(&witness, &root_key).await);
-                    }
+                exact_tool_for_id(&accepted, &id, None, !legacy);
+                let envelope = &accepted["result"]["structuredContent"];
+                let basis = if name == "trellis_explore" {
+                    "basis"
                 } else {
-                    let published = settled_pin.as_ref().expect("same-lineage H and watch ACK");
-                    let workspace = &accepted["result"]["structuredContent"]["workspace"];
-                    let expected = match index {
-                        1 => golden_settled_empty_find(&id, workspace, published),
-                        2 => golden_settled_failure(&id, workspace, "not_found", published.clone()),
-                        3..=5 => {
-                            golden_settled_failure(&id, workspace, "not_found", published.clone())
-                        }
-                        _ => unreachable!("fixed golden tool order"),
-                    };
-                    exact_golden_settled(&accepted, &id, !legacy, expected);
+                    "evidenceBasis"
+                };
+                assert_eq!(envelope[basis], *published, "{accepted}");
+                match name {
+                    "trellis_explore" => {
+                        assert_eq!(explore_rows(&accepted, "language").len(), 5, "{accepted}")
+                    }
+                    "trellis_search" => assert_eq!(envelope["data"]["hits"], json!([])),
+                    _ => assert_eq!(envelope["data"]["outcome"], "not_found", "{accepted}"),
                 }
             }
         }
-        for name in &names {
-            let name = name.as_str().unwrap();
+        for (name, _) in default_calls() {
             for args in [json!([]), json!(42), Value::Null] {
                 // #769: non-object arguments say so; the rest is the golden envelope.
                 let mut reply = peer.ask(call(legacy, json!(heavy_id), name, args));
@@ -3722,54 +2400,43 @@ async fn golden_tool_envelopes_and_maximum_ids_both_modes() {
                         .as_str()
                         .unwrap()
                 ));
-                exact_tool_for_id(
-                    &reply,
-                    &json!(heavy_id),
-                    Some("invalid_request"),
-                    !legacy,
-                    "checkout",
-                    peer._home.path(),
-                );
+                exact_tool_for_id(&reply, &json!(heavy_id), Some("invalid_request"), !legacy);
             }
         }
         let pin = json!({"indexGeneration":"123e4567-e89b-42d3-a456-426614174000","indexRevision":9007199254740991_u64});
-        for (name, args) in [
-            (
-                "trellis_find_symbols",
-                json!({"schemaVersion":1,"query":"x","expectedBasis":pin}),
-            ),
-            (
-                "trellis_outgoing_calls",
-                json!({"schemaVersion":1,"symbolId":format!("sid:v1:{}","a".repeat(32)),"limit":50,"expectedBasis":pin}),
-            ),
-            (
-                "trellis_read_source",
-                json!({"schemaVersion":1,"path":"src-sentinel.txt","startLine":1,"endLine":200,"expectedBasis":pin,"expectedContentHash":"a".repeat(64)}),
-            ),
-        ] {
+        for (name, mut args) in default_calls() {
+            args["expectedBasis"] = pin.clone();
             let answer = peer.ask(call(legacy, json!(heavy_id), name, args));
             let published = settled_pin.as_ref().expect("same-lineage H and watch ACK");
+            if name == "trellis_show" {
+                exact_tool_for_id(&answer, &json!(heavy_id), None, !legacy);
+                let data = &answer["result"]["structuredContent"]["data"];
+                assert_eq!(data["outcome"], "stale", "{answer}");
+                continue;
+            }
             let workspace = &answer["result"]["structuredContent"]["workspace"];
-            let (code, basis) = ("revision_conflict", published.clone());
             exact_golden_settled(
                 &answer,
                 &json!(heavy_id),
                 !legacy,
-                golden_settled_failure(&json!(heavy_id), workspace, code, basis),
+                golden_settled_failure(
+                    &json!(heavy_id),
+                    workspace,
+                    "revision_conflict",
+                    published.clone(),
+                ),
             );
         }
-        let mut wrong = fixture()["validArguments"][1].clone();
+        let [_, (_, mut wrong), _] = default_calls();
         wrong["limit"] = json!(51);
         exact_tool_for_id(
-            &peer.ask(call(legacy, json!(heavy_id), "trellis_find_symbols", wrong)),
+            &peer.ask(call(legacy, json!(heavy_id), "trellis_search", wrong)),
             &json!(heavy_id),
             Some("range_too_large"),
             !legacy,
-            "checkout",
-            peer._home.path(),
         );
         for fields in [
-            json!({"name":"trellis_workspace_describe","arguments":{},"unexpected":0}),
+            json!({"name":"trellis_explore","arguments":{},"unexpected":0}),
             json!({"name":"not_a_tool","arguments":{}}),
             json!({"arguments":{}}),
         ] {
@@ -3786,18 +2453,6 @@ async fn golden_tool_envelopes_and_maximum_ids_both_modes() {
         fs::read(root.join("src-sentinel.txt")).unwrap(),
         b"original source bytes"
     );
-    fs::write(root.join("src-sentinel.txt"), b"changed source contents").unwrap();
-    let mut peer = Peer::start_with_args(Some(&root), ALL_TOOLS);
-    let args = json!({"schemaVersion":1,"path":"src-sentinel.txt","startLine":1,"endLine":1,"expectedContentHash":"a".repeat(64)});
-    exact_tool_for_id(
-        &peer.ask(call(false, json!(heavy_id), "trellis_read_source", args)),
-        &json!(heavy_id),
-        Some("index_not_ready"),
-        true,
-        "checkout",
-        peer._home.path(),
-    );
-    peer.assert_success("trellis mcp");
 }
 
 fn bounded_output(mut command: Command) -> std::process::Output {
@@ -3850,16 +2505,11 @@ fn workspace_selection_startup_side_effects_and_final_identity() {
     // Explicit root wins even if cwd has a nearer Git marker.
     let mut explicit = Peer::start_in(Some(&ancestor), Some(&nested));
     no_db_under(explicit._home.path());
-    exact_tool(
-        &explicit.ask(modern(
-            json!(1),
-            "tools/call",
-            json!({"name":"trellis_workspace_describe","arguments":{"schemaVersion":1}}),
-        )),
-        None,
-        true,
-        "ancestor",
-        explicit._home.path(),
+    let answer = explored(&mut explicit, false, json!(1), None);
+    exact_tool(&answer, None, true);
+    assert_eq!(
+        answer["result"]["structuredContent"]["workspace"],
+        json!(ancestor.canonicalize().unwrap())
     );
     let ancestor_marker = ancestor.join(".git/trellis/workspace-id");
     let first_marker = fs::read(&ancestor_marker).unwrap();
@@ -3867,31 +2517,21 @@ fn workspace_selection_startup_side_effects_and_final_identity() {
     explicit.assert_success("trellis mcp");
     // Adopt the same marker on restart; never regenerate a valid existing UUID.
     let mut adopted = Peer::start(Some(&ancestor));
-    exact_tool(
-        &adopted.ask(modern(
-            json!(2),
-            "tools/call",
-            json!({"name":"trellis_workspace_describe","arguments":{"schemaVersion":1}}),
-        )),
-        None,
-        true,
-        "ancestor",
-        adopted._home.path(),
+    let answer = explored(&mut adopted, false, json!(2), None);
+    exact_tool(&answer, None, true);
+    assert_eq!(
+        answer["result"]["structuredContent"]["workspace"],
+        json!(ancestor.canonicalize().unwrap())
     );
     adopted.assert_success("trellis mcp");
     assert_eq!(fs::read(&ancestor_marker).unwrap(), first_marker);
     // Implicit selection walks to the closest Git directory, not a farther ancestor.
     let mut implicit = Peer::start_in(None, Some(&nested));
-    exact_tool(
-        &implicit.ask(modern(
-            json!(3),
-            "tools/call",
-            json!({"name":"trellis_workspace_describe","arguments":{"schemaVersion":1}}),
-        )),
-        None,
-        true,
-        "nearer",
-        implicit._home.path(),
+    let answer = explored(&mut implicit, false, json!(3), None);
+    exact_tool(&answer, None, true);
+    assert_eq!(
+        answer["result"]["structuredContent"]["workspace"],
+        json!(nearer.canonicalize().unwrap())
     );
     let nearer_marker = fs::read(nearer.join(".git/trellis/workspace-id")).unwrap();
     assert_ne!(first_marker, nearer_marker);
@@ -3919,8 +2559,8 @@ fn workspace_selection_startup_side_effects_and_final_identity() {
         &marker_lost.ask(call(
             false,
             json!(5),
-            "trellis_workspace_describe",
-            json!({"schemaVersion":1}),
+            "trellis_explore",
+            workspace_arguments(),
         )),
         5,
         "identity_changed",
@@ -3930,8 +2570,8 @@ fn workspace_selection_startup_side_effects_and_final_identity() {
         &marker_lost.ask(call(
             false,
             json!(6),
-            "trellis_workspace_describe",
-            json!({"schemaVersion":1,"workspace":"escape"}),
+            "trellis_explore",
+            json!({"schemaVersion":1,"target":".","workspace":"escape"}),
         )),
         6,
         "identity_changed",
@@ -3950,7 +2590,7 @@ fn workspace_selection_startup_side_effects_and_final_identity() {
         &root_changed.ask(call(
             false,
             json!(7),
-            "trellis_find_symbols",
+            "trellis_search",
             json!({"schemaVersion":1,"query":"a"}),
         )),
         7,
@@ -4060,7 +2700,7 @@ fn unusable_index_sentinels_do_not_change_unavailable_projection_or_get_repaired
             .unwrap()
             .as_bytes(),
     ));
-    let mut peer = Peer::start_with_args(Some(&root), ALL_TOOLS);
+    let mut peer = Peer::start(Some(&root));
     assert_eq!(
         peer.ask(modern(json!(1), "server/discover", json!({})))["result"]["resultType"],
         "complete"
@@ -4078,31 +2718,9 @@ fn unusable_index_sentinels_do_not_change_unavailable_projection_or_get_repaired
         fs::write(&index, b"unusable-index-DO-NOT-OPEN").unwrap();
         sentinels.push(index);
     }
-    for name in [
-        "trellis_find_symbols",
-        "trellis_declaration",
-        "trellis_outgoing_calls",
-        "trellis_read_source",
-    ] {
-        let i = fixture()["names"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .position(|v| v == name)
-            .unwrap();
-        let response = peer.ask(call(
-            false,
-            json!(2),
-            name,
-            fixture()["validArguments"][i].clone(),
-        ));
-        exact_tool(
-            &response,
-            Some("index_not_ready"),
-            true,
-            "checkout",
-            peer._home.path(),
-        );
+    for (name, arguments) in cold_calls() {
+        let response = peer.ask(call(false, json!(2), name, arguments));
+        exact_tool(&response, Some("index_not_ready"), true);
     }
     no_db_under_except(peer._home.path(), &sentinels);
     for index in sentinels {
@@ -4111,6 +2729,129 @@ fn unusable_index_sentinels_do_not_change_unavailable_projection_or_get_repaired
         assert!(!index.with_extension("db-shm").exists());
     }
     assert!(!root.join(".git/trellis/requests.db").exists());
+    peer.assert_success("trellis mcp");
+}
+
+/// Everything Explore answers in full for the workspace, on a checkout whose files make every
+/// number known: one complete Rust file with one call, and a JavaScript file that doesn't parse.
+#[test]
+fn the_workspace_answer_is_exact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = checkout(tmp.path());
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "fn helper() {}\nfn run() { helper(); }\n",
+    )
+    .unwrap();
+    fs::write(root.join("broken.js"), "function broken( {\n").unwrap();
+    let mut peer = Peer::start(Some(&root));
+    let mut arguments = workspace_arguments();
+    arguments["detail"] = json!("full");
+    let deadline = std::time::Instant::now() + trellis::testing::HANG_BACKSTOP;
+    // The apps are listed once the daemon has built the checkout's architecture.
+    let answer = loop {
+        let reply = peer.ask(call(
+            false,
+            json!("exact"),
+            "trellis_explore",
+            arguments.clone(),
+        ));
+        let answer = reply["result"]["structuredContent"].clone();
+        let apps = &answer["data"]["sections"][0]["meta"]["workspace"]["apps"];
+        if apps["state"] == "ready" && answer["catchingUp"] == false {
+            break answer;
+        }
+        assert!(
+            answer["error"].is_null() || answer["error"]["code"] == "index_not_ready",
+            "{answer}"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never settled: {answer}"
+        );
+        std::thread::yield_now();
+    };
+
+    let home = peer._home.path();
+    let models_dir = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/dev.squashmerge.trellis/models")
+    } else {
+        home.join("data/trellis/models")
+    };
+    let configuration = json!({
+        "configFile":home.join(".config/trellis/config.toml"),
+        "modelsDir":models_dir,
+        "modelName":REVIEWED_MODEL_NAME,
+        "modelRevision":REVIEWED_MODEL_REVISION,
+        "modelPath":models_dir.join(REVIEWED_MODEL_NAME).join(REVIEWED_MODEL_REVISION),
+        "backend":"cpu",
+        "sources":{"modelsDir":"default","model":"default","backend":"environment"}});
+    let mut rows = vec![json!({"type":"workspace_status","row":{
+        "indexState":"ready","progress":null,"watcherDegraded":false,
+        "toolVersion":trellis::mcp::catalog::TOOL_VERSION,
+        "searchIndex":{"state":"unavailable","unavailableReason":"model_not_configured",
+            "declarations":2,"embedded":0,"backend":"cpu","configuration":configuration}}})];
+    // (language, complete files, partial files, calls)
+    for (language, complete, partial, calls) in [
+        ("java", 0, 0, 0),
+        ("rust", 1, 0, 1),
+        ("python", 0, 0, 0),
+        ("javascript", 0, 1, 0),
+        ("typescript", 0, 0, 0),
+    ] {
+        rows.push(json!({"type":"language","row":{
+            "language":language,"nativeCoverageTier":"syntax",
+            "coverage":{"selected":complete + partial,"complete":complete,"partial":partial,
+                "failed":0,"unselected":0},
+            "semantic":{"available":false,"producerId":null,"freshness":"unavailable",
+                "coverage":{"selected":0,"complete":0,"partial":0,"failed":0,"unselected":0},
+                "documentStatus":{"olderBasis":0,"catchingUp":0,"needsReimport":0},
+                "note":"no semantic producer published; showing syntax",
+                "partialReasons":null,"reimport":null,
+                // #1637: with no producer, every call that was measured has no evidence.
+                "sites":{"bound":0,"unresolved":0,"noEvidence":calls,"producerCalls":0,
+                    "opaqueSkips":{"macroInvocation":0,"attributeItem":0,
+                        "macroDefinition":0,"other":0}}}}}));
+    }
+    rows.push(json!({"type":"no_app","row":{"fileCount":2}}));
+    let omitted: Vec<_> = [
+        "callers",
+        "callees",
+        "references",
+        "rules",
+        "endpoints",
+        "source",
+        "metrics",
+        "structure",
+    ]
+    .iter()
+    .map(|aspect| json!({"aspect":aspect,"reason":"not_requested"}))
+    .collect();
+    let label = root.file_name().unwrap().to_str().unwrap();
+    let page = json!({"offset":0,"nextOffset":null,"total":1});
+    let limits = json!({"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,
+        "sourceLines":200,"defaultLimit":20,"maxLimit":50,
+        "pageBytes":24576,"calleeTextBytes":1024,"hintWorkMs":1000,"deadlineMs":5000,
+        "concurrency":8});
+    let labels = json!({"partial":true,"semanticStatus":[],"truncated":false,
+        "truncationReason":null,"warnings":[]});
+    let meta = json!({"endpoints":null,"native":null,"references":null,"rules":null,
+        "source":null,"labels":labels,
+        "workspace":{"workspaceLabel":label,"apps":{"state":"ready"},"limits":limits}});
+    let data = json!({
+        "resolved":{"kind":"workspace","lookupKey":".","path":".",
+            "identity":{"workspace":{"label":label}}},
+        "candidates":[],"omitted":omitted,"page":page,
+        "sections":[{"aspect":"declaration","page":page,"rows":rows,"meta":meta}]});
+    assert!(answer["basis"]["indexRevision"].as_u64().unwrap() > 0);
+    assert_eq!(
+        answer,
+        json!({"schemaVersion":1,"requestId":"exact",
+            "workspace":root.canonicalize().unwrap(),"basis":answer["basis"],
+            "catchingUp":false,"partial":true,"truncated":false,"truncationReason":null,
+            "semanticStatus":[],"warnings":[],"data":data})
+    );
     peer.assert_success("trellis mcp");
 }
 
@@ -4137,32 +2878,13 @@ fn golden_modern_legacy_transcripts() {
                     .as_bytes(),
             );
         }
-        let response = peer.ask(call(
-            mode == "legacy",
-            json!("golden-describe"),
-            "trellis_workspace_describe",
-            json!({"schemaVersion":1}),
-        ));
-        exact_tool(
-            &response,
-            None,
-            mode == "modern",
-            "checkout",
-            peer._home.path(),
-        );
-        let response = peer.ask(call(
-            mode == "legacy",
-            json!("golden-evidence"),
-            "trellis_find_symbols",
-            json!({"schemaVersion":1,"query":"x"}),
-        ));
-        exact_tool(
-            &response,
-            Some("index_not_ready"),
-            mode == "modern",
-            "checkout",
-            peer._home.path(),
-        );
+        let legacy = mode == "legacy";
+        for (name, arguments) in cold_calls() {
+            let response = peer.ask(call(legacy, json!("golden-cold"), name, arguments));
+            exact_tool(&response, Some("index_not_ready"), !legacy);
+        }
+        let response = explored(&mut peer, legacy, json!("golden-explore"), None);
+        exact_tool(&response, None, !legacy);
         peer.assert_success("trellis mcp");
     }
 }
@@ -4179,7 +2901,7 @@ fn ordinary_cancellation_and_eof_without_private_race_hook() {
         let active = call(
             legacy,
             json!("cancel-me"),
-            "trellis_find_symbols",
+            "trellis_search",
             json!({"schemaVersion":1,"query":"a"}),
         );
         let cancelled = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"cancel-me","reason":"client no longer needs response"}});
@@ -4199,13 +2921,7 @@ fn ordinary_cancellation_and_eof_without_private_race_hook() {
         peer.stdin.as_mut().unwrap().flush().unwrap();
         let mut reply = peer.reply();
         if reply["id"] == "cancel-me" {
-            exact_tool(
-                &reply,
-                Some("index_not_ready"),
-                !legacy,
-                "checkout",
-                peer._home.path(),
-            );
+            exact_tool(&reply, Some("index_not_ready"), !legacy);
             reply = peer.reply();
         }
         assert_eq!(reply["id"], "after-cancel");
@@ -4308,13 +3024,12 @@ fn linked_git_worktrees_get_distinct_selected_markers() {
     ] {
         let mut peer = Peer::start(Some(root));
         no_db_under(peer._home.path());
-        let result = peer.ask(call(
-            false,
-            json!(1),
-            "trellis_workspace_describe",
-            json!({"schemaVersion":1}),
-        ));
-        exact_tool_for_id(&result, &json!(1), None, true, label, peer._home.path());
+        let result = explored(&mut peer, false, json!(1), None);
+        exact_tool_for_id(&result, &json!(1), None, true);
+        assert_eq!(
+            result["result"]["structuredContent"]["data"]["resolved"]["identity"]["workspace"]["label"],
+            label
+        );
         let marker = git.join("trellis/workspace-id");
         ids.push(fs::read(&marker).unwrap());
         assert!(
@@ -4323,13 +3038,12 @@ fn linked_git_worktrees_get_distinct_selected_markers() {
         );
         peer.assert_success("trellis mcp");
         let mut reopened = Peer::start_in(None, Some(root));
-        let result = reopened.ask(call(
-            false,
-            json!(2),
-            "trellis_workspace_describe",
-            json!({"schemaVersion":1}),
-        ));
-        exact_tool_for_id(&result, &json!(2), None, true, label, reopened._home.path());
+        let result = explored(&mut reopened, false, json!(2), None);
+        exact_tool_for_id(&result, &json!(2), None, true);
+        assert_eq!(
+            result["result"]["structuredContent"]["data"]["resolved"]["identity"]["workspace"]["label"],
+            label
+        );
         reopened.assert_success("trellis mcp");
         assert_eq!(
             fs::read(&marker).unwrap(),
@@ -4397,65 +3111,37 @@ fn per_call_linked_worktree_selection_and_closed_failures() {
             .unwrap();
     let linked_marker = linked_git.join("trellis/workspace-id");
     for legacy in [false, true] {
-        let mut peer = Peer::start_with_args(Some(&main), ALL_TOOLS);
+        let mut peer = Peer::start(Some(&main));
         if legacy {
             ready_legacy(&mut peer);
         }
         let describe = |peer: &mut Peer, id: i64, args: Value| {
-            peer.ask(call(legacy, json!(id), "trellis_workspace_describe", args))
+            let mut arguments = workspace_arguments();
+            arguments
+                .as_object_mut()
+                .unwrap()
+                .extend(args.as_object().unwrap().clone());
+            peer.ask(call(legacy, json!(id), "trellis_explore", arguments))
         };
-        let selected = describe(&mut peer, 10, json!({"schemaVersion":1,"workspace":linked}));
-        tool(&selected, None, !legacy);
+        let selected = explored(&mut peer, legacy, json!(10), Some(&linked));
         assert_eq!(
             selected["result"]["structuredContent"]["workspace"],
             json!(linked)
         );
-        // The worker may finish before this request samples catchingUp.
-        assert!(selected["result"]["structuredContent"]["catchingUp"].is_boolean());
         assert_eq!(
-            selected["result"]["structuredContent"]["data"]["workspaceLabel"],
+            selected["result"]["structuredContent"]["data"]["resolved"]["identity"]["workspace"]["label"],
             "linked"
         );
         assert!(linked_marker.exists());
-        let deadline = std::time::Instant::now() + trellis::testing::HANG_BACKSTOP;
-        loop {
-            let status = describe(&mut peer, 20, json!({"schemaVersion":1,"workspace":linked}));
-            tool(&status, None, !legacy);
-            if status["result"]["structuredContent"]["data"]["indexState"] == "ready" {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "linked checkout head was not admitted"
-            );
-            std::thread::yield_now();
-        }
-        for (offset, name) in fixture()["names"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .enumerate()
-            .skip(1)
-        {
-            let mut arguments = fixture()["validArguments"][offset].clone();
+        for (offset, (name, mut arguments)) in default_calls().into_iter().enumerate().skip(1) {
             arguments["workspace"] = json!(linked);
-            let answer = peer.ask(call(
-                legacy,
-                json!(30 + offset),
-                name.as_str().unwrap(),
-                arguments,
-            ));
-            if offset == 1 {
-                tool(&answer, None, !legacy);
-                let data = &answer["result"]["structuredContent"]["data"];
-                assert_eq!(
-                    *data,
-                    json!({"symbols":[],"documents":[],"coverage":[],"coverageDiagnostics":[],
-                        "scopeCoverage":[],"provenance":[]})
-                );
+            let answer = peer.ask(call(legacy, json!(30 + offset), name, arguments));
+            tool(&answer, None, !legacy);
+            let data = &answer["result"]["structuredContent"]["data"];
+            if name == "trellis_search" {
+                assert_eq!(data["hits"], json!([]));
             } else {
-                tool(&answer, Some("not_found"), !legacy);
-                assert!(answer["result"]["structuredContent"]["error"]["currentBasis"].is_object());
+                assert_eq!(data["outcome"], "not_found", "{answer}");
             }
             assert_eq!(
                 answer["result"]["structuredContent"]["workspace"],
@@ -4463,14 +3149,13 @@ fn per_call_linked_worktree_selection_and_closed_failures() {
             );
             assert!(answer["result"]["structuredContent"]["catchingUp"].is_boolean());
         }
-        let launch = describe(&mut peer, 11, json!({"schemaVersion":1}));
-        tool(&launch, None, !legacy);
+        let launch = explored(&mut peer, legacy, json!(11), None);
         assert_eq!(
             launch["result"]["structuredContent"]["workspace"],
             json!(main)
         );
         assert_eq!(
-            launch["result"]["structuredContent"]["data"]["workspaceLabel"],
+            launch["result"]["structuredContent"]["data"]["resolved"]["identity"]["workspace"]["label"],
             "main"
         );
         let relative = json!("relative");
@@ -4589,7 +3274,7 @@ fn per_call_selection_admits_unrelated_checkouts() {
     let launch = launch.canonicalize().unwrap();
     let unrelated = unrelated.canonicalize().unwrap();
     let clone = clone.canonicalize().unwrap();
-    let mut peer = Peer::start_with_args(Some(&launch), ALL_TOOLS);
+    let mut peer = Peer::start(Some(&launch));
     let mut id = 10;
     for (selected, label, only, absent, file) in [
         (
@@ -4607,6 +3292,12 @@ fn per_call_selection_admits_unrelated_checkouts() {
             "edit.py",
         ),
     ] {
+        id += 1;
+        let status = explored(&mut peer, false, json!(id), Some(selected));
+        assert_eq!(
+            status["result"]["structuredContent"]["data"]["resolved"]["identity"]["workspace"]["label"],
+            label
+        );
         let mut ask = |name: &str, mut arguments: Value| {
             id += 1;
             arguments["workspace"] = json!(selected);
@@ -4616,46 +3307,27 @@ fn per_call_selection_admits_unrelated_checkouts() {
             assert_eq!(envelope["workspace"], json!(selected), "{answer}");
             envelope
         };
-        let deadline = std::time::Instant::now() + trellis::testing::HANG_BACKSTOP;
-        loop {
-            let status = ask("trellis_workspace_describe", json!({"schemaVersion":1}));
-            assert_eq!(status["data"]["workspaceLabel"], label);
-            if status["data"]["indexState"] == "ready" {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "{label} checkout head was not admitted"
-            );
-            std::thread::yield_now();
-        }
         let found = ask(
-            "trellis_find_symbols",
-            json!({"schemaVersion":1,"query":only}),
+            "trellis_search",
+            json!({"schemaVersion":1,"query":only,"match":"name"}),
         );
-        let symbols = found["data"]["symbols"].as_array().unwrap();
+        let symbols = found["data"]["hits"].as_array().unwrap();
         assert!(
             symbols.iter().any(|symbol| symbol["name"] == only),
             "{found}"
         );
         let missing = ask(
-            "trellis_find_symbols",
-            json!({"schemaVersion":1,"query":absent}),
+            "trellis_search",
+            json!({"schemaVersion":1,"query":absent,"match":"name"}),
         );
-        assert_eq!(missing["data"]["symbols"], json!([]), "{missing}");
+        assert_eq!(missing["data"]["hits"], json!([]), "{missing}");
         let source = ask(
-            "trellis_read_source",
-            json!({"schemaVersion":1,"path":file,"startLine":1,"endLine":1}),
+            "trellis_explore",
+            json!({"schemaVersion":1,"target":file,"kind":"file","aspects":["source"]}),
         );
         assert!(source.to_string().contains(only), "{source}");
     }
-    let back = peer.ask(call(
-        false,
-        json!(99),
-        "trellis_workspace_describe",
-        json!({"schemaVersion":1}),
-    ));
-    tool(&back, None, true);
+    let back = explored(&mut peer, false, json!(99), None);
     assert_eq!(
         back["result"]["structuredContent"]["workspace"],
         json!(launch)
@@ -4666,8 +3338,8 @@ fn per_call_selection_admits_unrelated_checkouts() {
 #[test]
 fn catalog_rejects_contradictory_unresolved_and_resolved_failures() {
     let catalog: Value =
-        serde_json::from_str(include_str!("../fixtures/mcp/catalog.json")).unwrap();
-    assert_eq!(catalog.as_array().unwrap().len(), 16);
+        serde_json::from_str(include_str!("../fixtures/mcp/default-catalog-full.json")).unwrap();
+    assert_eq!(catalog.as_array().unwrap().len(), 3);
     for entry in catalog.as_array().unwrap() {
         // #864: one `Failure` per tool, the last root branch (written in place, #1645). An
         // answering `workspace` requires `catchingUp` and excludes the unresolved
@@ -4750,14 +3422,9 @@ fn selected_clone_failure_is_resolved_and_does_not_kill_the_session() {
             ready_legacy(&mut peer);
         }
         peer.send_raw(
-            serde_json::to_string(&call(
-                legacy,
-                json!(8),
-                "trellis_workspace_describe",
-                json!({"schemaVersion":1,"workspace":linked}),
-            ))
-            .unwrap()
-            .as_bytes(),
+            serde_json::to_string(&explore_in(legacy, json!(8), Some(&linked)))
+                .unwrap()
+                .as_bytes(),
         );
         let marker = linked_marker(&linked);
         phase_barrier(&listener, "selected_clone", || {
@@ -4779,9 +3446,9 @@ fn selected_clone_failure_is_resolved_and_does_not_kill_the_session() {
 }
 
 #[test]
-fn final_resolved_drift_is_attributed_for_five_tools_and_both_modes() {
+fn final_resolved_drift_is_attributed_for_every_tool_and_both_modes() {
     for legacy in [false, true] {
-        for (index, name) in fixture()["names"].as_array().unwrap().iter().enumerate() {
+        for (index, (name, arguments)) in default_calls().into_iter().enumerate() {
             for explicit in [false, true] {
                 let temp = tempfile::tempdir().unwrap();
                 let (main, linked) = git_linked_fixture(temp.path());
@@ -4800,24 +3467,19 @@ fn final_resolved_drift_is_attributed_for_five_tools_and_both_modes() {
                     Some((stage, &socket)),
                     None,
                     &[],
-                    ALL_TOOLS,
+                    &[],
                 );
                 if legacy {
                     ready_legacy(&mut peer);
                 }
-                let mut args = fixture()["validArguments"][index].clone();
+                let mut args = arguments.clone();
                 if explicit {
                     args["workspace"] = json!(linked);
                 }
                 peer.send_raw(
-                    serde_json::to_string(&call(
-                        legacy,
-                        json!(index),
-                        name.as_str().unwrap(),
-                        args,
-                    ))
-                    .unwrap()
-                    .as_bytes(),
+                    serde_json::to_string(&call(legacy, json!(index), name, args))
+                        .unwrap()
+                        .as_bytes(),
                 );
                 if index % 2 == 0 {
                     let marker = if explicit {
@@ -5044,12 +3706,7 @@ exec '{}' "$@"
     writeln!(
         cleanup.client.as_mut().unwrap(),
         "{}",
-        call(
-            false,
-            json!(1),
-            "trellis_workspace_describe",
-            json!({"schemaVersion":1,"workspace":linked}),
-        )
+        explore_in(false, json!(1), Some(&linked))
     )
     .unwrap();
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -5096,21 +3753,21 @@ fn a_stalled_final_check_does_not_hold_other_calls() {
         &[("PATH", path.as_os_str())],
     );
     let describe = |id: Value, workspace: Option<&Path>| {
-        let mut arguments = json!({"schemaVersion":1});
-        if let Some(workspace) = workspace {
-            arguments["workspace"] = json!(workspace);
-        }
-        serde_json::to_string(&call(false, id, "trellis_workspace_describe", arguments)).unwrap()
+        serde_json::to_string(&explore_in(false, id, workspace)).unwrap()
     };
     // Warm both checkouts so neither later call races a cold activation.
-    tool(
-        &peer.ask(serde_json::from_str(&describe(json!(0), None)).unwrap()),
-        None,
-        true,
-    );
-    peer.send_raw(describe(json!(1), Some(&linked)).as_bytes());
-    phase_barrier(&listener, "selected_final", || {});
-    tool(&peer.reply(), None, true);
+    explored(&mut peer, false, json!(0), None);
+    let warm = std::time::Instant::now() + trellis::testing::HANG_BACKSTOP;
+    loop {
+        peer.send_raw(describe(json!(1), Some(&linked)).as_bytes());
+        phase_barrier(&listener, "selected_final", || {});
+        let reply = peer.reply();
+        if reply["result"]["structuredContent"]["error"]["code"] != "index_not_ready" {
+            tool(&reply, None, true);
+            break;
+        }
+        assert!(std::time::Instant::now() < warm, "no index: {reply}");
+    }
     // A reaches its final check; B is read and finishes while A's lookups stall.
     peer.send_raw(describe(json!("A"), Some(&linked)).as_bytes());
     phase_barrier(&listener, "selected_final", || {
@@ -5158,12 +3815,8 @@ fn serve_pauses(
     });
 }
 
-fn describe_frame(id: Value, workspace: Option<&Path>) -> Vec<u8> {
-    let mut arguments = json!({"schemaVersion":1});
-    if let Some(workspace) = workspace {
-        arguments["workspace"] = json!(workspace);
-    }
-    serde_json::to_vec(&call(false, id, "trellis_workspace_describe", arguments)).unwrap()
+fn explore_frame(id: Value, workspace: Option<&Path>) -> Vec<u8> {
+    serde_json::to_vec(&explore_in(false, id, workspace)).unwrap()
 }
 
 /// Frozen call clocks and a parked final-check helper for the two deadline
@@ -5265,9 +3918,7 @@ impl FinalRecheckFixture {
     }
 
     fn start_a(&mut self) {
-        self.send(
-            &serde_json::from_slice(&describe_frame(json!("A"), Some(&self.linked))).unwrap(),
-        );
+        self.send(&serde_json::from_slice(&explore_frame(json!("A"), Some(&self.linked))).unwrap());
         phase_barrier(&self.listener, "selected_final", || {
             fs::write(&self.stalled, b"").unwrap();
         });
@@ -5338,7 +3989,7 @@ async fn a_call_finishing_near_its_deadline_is_not_held_behind_a_recheck() {
         let gate = ReadGate::default();
         fixture.read_gate = Some(gate.clone());
         fixture.launch.set_mcp_read_gate_for_tests(gate.hook());
-        fixture.send(&serde_json::from_slice(&describe_frame(json!("B"), None)).unwrap());
+        fixture.send(&serde_json::from_slice(&explore_frame(json!("B"), None)).unwrap());
         gate.await_held(1);
         // A expires at +5000 ms; B, accepted at +100 ms, at +5100 ms.
         fixture.advance(Duration::from_millis(4800));
@@ -5420,33 +4071,28 @@ fn earlier_call_is_decided_while_a_later_final_check_stalls(hold_stage: &'static
             ("TRELLIS_TEST_MCP_RELAY_DEADLINE_MS", "10000".as_ref()),
         ],
     );
-    tool(
-        &peer.ask(serde_json::from_slice(&describe_frame(json!(0), None)).unwrap()),
-        None,
-        true,
-    );
+    explored(&mut peer, false, json!(0), None);
     // The warm-up's selection runs Git lookups that are each bounded in wall
     // time, so on a loaded host it can answer the contract's retryable
     // `unavailable` (#973). Like any client, the warm-up asks again.
     let backstop = std::time::Instant::now() + trellis::testing::HANG_BACKSTOP;
     let warm = loop {
         let warm =
-            peer.ask(serde_json::from_slice(&describe_frame(json!(1), Some(&linked))).unwrap());
+            peer.ask(serde_json::from_slice(&explore_frame(json!(1), Some(&linked))).unwrap());
         let error = &warm["result"]["structuredContent"]["error"];
-        if error["code"] != "workspace_selection_failed"
-            || error["reason"] != "unavailable"
-            || std::time::Instant::now() >= backstop
-        {
+        let again = error["code"] == "index_not_ready"
+            || (error["code"] == "workspace_selection_failed" && error["reason"] == "unavailable");
+        if !again || std::time::Instant::now() >= backstop {
             break warm;
         }
     };
     tool(&warm, None, true);
     armed.store(true, Ordering::Release);
-    peer.send_raw(&describe_frame(json!("B"), None));
+    peer.send_raw(&explore_frame(json!("B"), None));
     b_held
         .recv_timeout(trellis::testing::HANG_BACKSTOP)
         .expect("B's worker never started");
-    peer.send_raw(&describe_frame(json!("A"), Some(&linked)));
+    peer.send_raw(&explore_frame(json!("A"), Some(&linked)));
     a_held
         .recv_timeout(trellis::testing::HANG_BACKSTOP)
         .unwrap_or_else(|_| panic!("A's final check never reached {hold_stage}"));
@@ -5505,16 +4151,11 @@ fn a_root_replaced_after_its_final_check_is_root_changed_at_send() {
     });
     let mut peer =
         Peer::start_with_phase_env(Some(&main), Some((MCP_SELECTED_SEND_PHASE, &socket)), &[]);
-    tool(
-        &peer.ask(serde_json::from_slice(&describe_frame(json!(0), None)).unwrap()),
-        None,
-        true,
-    );
-    let warm = peer.ask(serde_json::from_slice(&describe_frame(json!(1), Some(&linked))).unwrap());
-    tool(&warm, None, true);
+    explored(&mut peer, false, json!(0), None);
+    explored(&mut peer, false, json!(1), Some(&linked));
     armed.store(true, Ordering::Release);
     let reply =
-        peer.ask(serde_json::from_slice(&describe_frame(json!("B"), Some(&linked))).unwrap());
+        peer.ask(serde_json::from_slice(&explore_frame(json!("B"), Some(&linked))).unwrap());
     assert!(moved.exists(), "B's send was never held: {reply}");
     fs::rename(&moved, &linked).unwrap();
     tool(&reply, Some("root_changed"), true);
@@ -5547,14 +4188,9 @@ fn a_selection_failure_does_not_reach_the_selected_send_phase() {
     });
     let mut peer =
         Peer::start_with_phase_env(Some(&main), Some((MCP_SELECTED_SEND_PHASE, &socket)), &[]);
-    tool(
-        &peer.ask(serde_json::from_slice(&describe_frame(json!(0), None)).unwrap()),
-        None,
-        true,
-    );
+    explored(&mut peer, false, json!(0), None);
     armed.store(true, Ordering::Release);
-    let reply =
-        peer.ask(serde_json::from_slice(&describe_frame(json!(2), Some(&missing))).unwrap());
+    let reply = peer.ask(serde_json::from_slice(&explore_frame(json!(2), Some(&missing))).unwrap());
     exact_selection_failure(&reply, 2, "unavailable", &missing);
     assert!(
         !moved.exists(),
@@ -5605,16 +4241,11 @@ fn an_unreadable_common_dir_at_send_is_retried_not_root_changed() {
     });
     let mut peer =
         Peer::start_with_phase_env(Some(&main), Some(("call_send,final_recheck", &socket)), &[]);
-    tool(
-        &peer.ask(serde_json::from_slice(&describe_frame(json!(0), None)).unwrap()),
-        None,
-        true,
-    );
-    let warm = peer.ask(serde_json::from_slice(&describe_frame(json!(1), Some(&linked))).unwrap());
-    tool(&warm, None, true);
+    explored(&mut peer, false, json!(0), None);
+    explored(&mut peer, false, json!(1), Some(&linked));
     armed.store(true, Ordering::Release);
     let reply =
-        peer.ask(serde_json::from_slice(&describe_frame(json!("B"), Some(&linked))).unwrap());
+        peer.ask(serde_json::from_slice(&explore_frame(json!("B"), Some(&linked))).unwrap());
     fs::set_permissions(&common, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(
         faulted.load(Ordering::Acquire),
@@ -5655,7 +4286,7 @@ fn capacity_witness_final_drift_refuses_stale_capacity_attribution() {
         let reply = peer.ask(call(
             false,
             json!(index),
-            "trellis_find_symbols",
+            "trellis_search",
             json!({"schemaVersion":1,"query":"capacity","workspace":path}),
         ));
         tool(&reply, Some("index_not_ready"), true);
@@ -5666,14 +4297,9 @@ fn capacity_witness_final_drift_refuses_stale_capacity_attribution() {
     }
     let denied = &linked[63];
     peer.send_raw(
-        serde_json::to_string(&call(
-            false,
-            json!(64),
-            "trellis_workspace_describe",
-            json!({"schemaVersion":1,"workspace":denied}),
-        ))
-        .unwrap()
-        .as_bytes(),
+        serde_json::to_string(&explore_in(false, json!(64), Some(denied)))
+            .unwrap()
+            .as_bytes(),
     );
     let marker = linked_marker(denied);
     phase_barrier(&listener, "capacity_final", || {
@@ -5875,21 +4501,14 @@ async fn catching_up_reports_pending_work_then_witnessed_readiness_on_same_check
     let temp = tempfile::tempdir().unwrap();
     let root = checkout(temp.path());
     let (mut peer, witness) = Peer::start_with_causal_witness(Some(&root));
-    let first = peer.ask(call(
-        false,
-        json!(1),
-        "trellis_workspace_describe",
-        json!({"schemaVersion":1}),
-    ));
-    tool(&first, None, true);
+    let first = peer.ask(explore_in(false, json!(1), None));
+    tool(&first, Some("index_not_ready"), true);
     // This first true means pending work; without a phase witness it does not
     // distinguish mandatory startup reconciliation from a queued watcher hint.
     assert_eq!(first["result"]["structuredContent"]["catchingUp"], true);
-    assert!(first["result"]["structuredContent"]["evidenceBasis"].is_null());
-    assert_eq!(
-        first["result"]["structuredContent"]["data"]["languages"],
-        json!([])
-    );
+    let error = &first["result"]["structuredContent"]["error"];
+    assert!(error["currentBasis"].is_null());
+    assert_eq!(error["indexState"], "indexing");
     let root_key = trellis::store::topology::WorkspaceIdentity::discover(Some(&root), &root)
         .unwrap()
         .root_key;
@@ -5912,26 +4531,28 @@ async fn catching_up_reports_pending_work_then_witnessed_readiness_on_same_check
     // A completed CLI queue row pins a publication, not the daemon's mandatory
     // startup reconciliation or its watcher inventory. The same Peer must keep its launch selection,
     // but a second tool call may still report catchingUp=true.
-    let second = peer.ask(call(
-        false,
-        json!(2),
-        "trellis_workspace_describe",
-        json!({"schemaVersion":1}),
-    ));
+    let second = peer.ask(explore_in(false, json!(2), None));
     tool(&second, None, true);
     let selected = &first["result"]["structuredContent"]["workspace"];
     assert_eq!(
         &second["result"]["structuredContent"]["workspace"],
         selected
     );
-    assert!(second["result"]["structuredContent"]["catchingUp"].is_boolean());
     let described = &second["result"]["structuredContent"];
-    assert_eq!(described["data"]["indexState"], "ready");
-    assert_eq!(described["evidenceBasis"], *published);
-    assert_eq!(described["data"]["languages"].as_array().unwrap().len(), 5);
-    assert_eq!(described["data"]["languages"][0]["language"], "java");
-    assert_eq!(described["data"]["languages"][3]["language"], "javascript");
-    assert_eq!(described["partial"], false);
+    assert_eq!(
+        explore_rows(&second, "workspace_status")[0]["indexState"],
+        "ready"
+    );
+    assert_eq!(described["basis"], *published);
+    let languages: Vec<_> = explore_rows(&second, "language")
+        .iter()
+        .map(|row| row["language"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        languages,
+        ["java", "rust", "python", "javascript", "typescript"]
+    );
+    assert_ne!(described["partial"], true);
 
     // Future opt-in daemon hooks send one bounded JSON record per connection:
     // {kind,rootKey,streamId,streamSeq,lineageOrdinal,ownerIncarnation,
@@ -5974,22 +4595,14 @@ async fn catching_up_reports_pending_work_then_witnessed_readiness_on_same_check
     // A genuine new hint after ACK can make true legitimate. Retry only after
     // witnessing that generation's ACK; never poll catchingUp or infer false.
     for id in 3..=5 {
-        let reply = peer.ask(call(
-            false,
-            json!(id),
-            "trellis_workspace_describe",
-            json!({"schemaVersion":1}),
-        ));
+        let reply = peer.ask(explore_in(false, json!(id), None));
         tool(&reply, None, true);
         let data = &reply["result"]["structuredContent"];
         assert_eq!(&data["workspace"], selected);
-        if data["catchingUp"] == false {
-            // Describe has evidenceBasis:null; this proves the selected checkout
-            // is now settled, not that ID3 atomically returned the CLI pin.
+        if data["catchingUp"] != true {
             peer.assert_success("trellis mcp");
             return;
         }
-        assert_eq!(data["catchingUp"], true);
         assert!(
             id < 5,
             "new watcher hints exceeded the bounded transition budget"
@@ -6027,13 +4640,7 @@ async fn selected_options_replacement_reissues_ready_for_new_watch_epoch() {
     let temp = tempfile::tempdir().unwrap();
     let root = checkout(temp.path());
     let (mut peer, listener) = Peer::start_with_causal_witness(Some(&root));
-    let selected = peer.ask(call(
-        false,
-        json!(1),
-        "trellis_workspace_describe",
-        json!({"schemaVersion":1}),
-    ));
-    tool(&selected, None, true);
+    let selected = explored(&mut peer, false, json!(1), None);
     let root_key = trellis::store::topology::WorkspaceIdentity::discover(Some(&root), &root)
         .unwrap()
         .root_key;
@@ -6137,18 +4744,11 @@ async fn selected_options_replacement_reissues_ready_for_new_watch_epoch() {
         observed.contains("WATCH_ACK"),
         "new watcher must acknowledge the full wake"
     );
-    let final_reply = peer.ask(call(
-        false,
-        json!(2),
-        "trellis_workspace_describe",
-        json!({"schemaVersion":1}),
-    ));
-    tool(&final_reply, None, true);
+    let final_reply = explored(&mut peer, false, json!(2), None);
     assert_eq!(
         final_reply["result"]["structuredContent"]["workspace"],
         selected["result"]["structuredContent"]["workspace"]
     );
-    assert!(final_reply["result"]["structuredContent"]["catchingUp"].is_boolean());
     peer.assert_success("trellis mcp");
 }
 
@@ -6306,7 +4906,7 @@ fn causal_witness_rejects_missing_or_duplicate_stream_event() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn describe_reports_actual_degraded_watcher_on_selected_snapshot() {
+async fn explore_reports_actual_degraded_watcher_on_selected_snapshot() {
     use std::os::unix::net::UnixStream;
     use trellis::daemon::registry::CheckoutRegistry;
     use trellis::store::topology::{TopologyRoots, WorkspaceIdentity};
@@ -6379,7 +4979,7 @@ async fn describe_reports_actual_degraded_watcher_on_selected_snapshot() {
         modern(
             json!(41),
             "tools/call",
-            json!({"name":"trellis_workspace_describe","arguments":{"schemaVersion":1}})
+            json!({"name":"trellis_explore","arguments":workspace_arguments()})
         )
     )
     .unwrap();
@@ -6389,11 +4989,12 @@ async fn describe_reports_actual_degraded_watcher_on_selected_snapshot() {
         .unwrap();
     let answer: Value = serde_json::from_str(&line).unwrap();
     tool(&answer, None, true);
+    let status = explore_rows(&answer, "workspace_status")[0];
+    assert_eq!(status["watcherDegraded"], true);
+    assert_eq!(status["indexState"], "ready");
     let envelope = &answer["result"]["structuredContent"];
-    assert_eq!(envelope["data"]["watcherDegraded"], true);
-    assert_eq!(envelope["data"]["indexState"], "ready");
-    assert!(envelope["evidenceBasis"]["indexRevision"].as_u64().unwrap() > 0);
-    assert_eq!(envelope["data"]["languages"].as_array().unwrap().len(), 5);
+    assert!(envelope["basis"]["indexRevision"].as_u64().unwrap() > 0);
+    assert_eq!(explore_rows(&answer, "language").len(), 5);
     drop(client);
     session.join().unwrap().unwrap();
 }
@@ -6402,7 +5003,7 @@ async fn describe_reports_actual_degraded_watcher_on_selected_snapshot() {
 /// read still running at the deadline gets `deadline_exceeded` then, from the
 /// call's timer, and its late successful result is discarded, never written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn describe_replies_at_its_deadline_while_the_read_is_still_running() {
+async fn a_call_replies_at_its_deadline_while_the_read_is_still_running() {
     use std::os::unix::net::UnixStream;
     use trellis::daemon::registry::CheckoutRegistry;
     use trellis::store::topology::{TopologyRoots, WorkspaceIdentity};
@@ -6466,7 +5067,7 @@ async fn describe_replies_at_its_deadline_while_the_read_is_still_running() {
         modern(
             json!(61),
             "tools/call",
-            json!({"name":"trellis_workspace_describe","arguments":{"schemaVersion":1}})
+            json!({"name":"trellis_explore","arguments":workspace_arguments()})
         )
     )
     .unwrap();
@@ -6508,7 +5109,7 @@ async fn describe_replies_at_its_deadline_while_the_read_is_still_running() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn describe_reports_published_watcher_health_while_an_inventory_holds_the_watcher() {
+async fn explore_reports_published_watcher_health_while_an_inventory_holds_the_watcher() {
     use std::os::unix::net::UnixStream;
     use trellis::daemon::registry::CheckoutRegistry;
     use trellis::store::topology::{TopologyRoots, WorkspaceIdentity};
@@ -6573,7 +5174,7 @@ async fn describe_reports_published_watcher_health_while_an_inventory_holds_the_
         modern(
             json!(42),
             "tools/call",
-            json!({"name":"trellis_workspace_describe","arguments":{"schemaVersion":1}})
+            json!({"name":"trellis_explore","arguments":workspace_arguments()})
         )
     )
     .unwrap();
@@ -6582,13 +5183,14 @@ async fn describe_reports_published_watcher_health_while_an_inventory_holds_the_
         .read_line(&mut line)
         .unwrap();
     let response: Value = serde_json::from_str(&line).unwrap();
-    // Health is published, not sampled under the watcher lock. Describe
+    // Health is published, not sampled under the watcher lock. Explore
     // answers while the gate is still held, so it never waited for the
     // inventory; success, not a deadline refusal, proves it.
     release_tx.send(()).unwrap();
     tool(&response, None, true);
     assert_eq!(
-        response["result"]["structuredContent"]["data"]["watcherDegraded"], false,
+        explore_rows(&response, "workspace_status")[0]["watcherDegraded"],
+        false,
         "{response}"
     );
     holder.join().unwrap();
@@ -6597,7 +5199,7 @@ async fn describe_reports_published_watcher_health_while_an_inventory_holds_the_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn describe_serves_valid_prior_head_while_startup_reconciliation_is_paused() {
+async fn explore_serves_valid_prior_head_while_startup_reconciliation_is_paused() {
     use std::os::unix::net::UnixStream;
     use trellis::daemon::registry::CheckoutRegistry;
     use trellis::store::topology::{TopologyRoots, WorkspaceIdentity};
@@ -6684,7 +5286,7 @@ async fn describe_serves_valid_prior_head_while_startup_reconciliation_is_paused
         modern(
             json!(45),
             "tools/call",
-            json!({"name":"trellis_workspace_describe","arguments":{"schemaVersion":1}})
+            json!({"name":"trellis_explore","arguments":workspace_arguments()})
         )
     )
     .unwrap();
@@ -6696,21 +5298,24 @@ async fn describe_serves_valid_prior_head_while_startup_reconciliation_is_paused
     tool(&answer, None, true);
     let envelope = &answer["result"]["structuredContent"];
     assert_eq!(envelope["catchingUp"], true);
-    assert_eq!(envelope["data"]["indexState"], "ready");
     assert_eq!(
-        envelope["evidenceBasis"],
+        explore_rows(&answer, "workspace_status")[0]["indexState"],
+        "ready"
+    );
+    assert_eq!(
+        envelope["basis"],
         json!({
         "indexGeneration":prior.index_generation.to_string(),
         "indexRevision":prior.index_revision})
     );
-    assert_eq!(envelope["data"]["languages"].as_array().unwrap().len(), 5);
+    assert_eq!(explore_rows(&answer, "language").len(), 5);
     resume_tx.send(()).unwrap();
     drop(client);
     session.join().unwrap().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn describe_cold_initial_startup_reports_indexing_without_prior_coverage() {
+async fn explore_during_a_cold_startup_reports_indexing() {
     use std::os::unix::net::UnixStream;
     use trellis::daemon::registry::CheckoutRegistry;
     use trellis::store::topology::{TopologyRoots, WorkspaceIdentity};
@@ -6769,7 +5374,7 @@ async fn describe_cold_initial_startup_reports_indexing_without_prior_coverage()
         modern(
             json!(47),
             "tools/call",
-            json!({"name":"trellis_workspace_describe","arguments":{"schemaVersion":1}})
+            json!({"name":"trellis_explore","arguments":workspace_arguments()})
         )
     )
     .unwrap();
@@ -6778,25 +5383,12 @@ async fn describe_cold_initial_startup_reports_indexing_without_prior_coverage()
         .read_line(&mut line)
         .unwrap();
     let answer: Value = serde_json::from_str(&line).unwrap();
-    tool(&answer, None, true);
-    let envelope = &answer["result"]["structuredContent"];
-    assert_eq!(envelope["catchingUp"], true);
-    assert_eq!(envelope["data"]["indexState"], "indexing");
-    assert_eq!(
-        envelope["data"]["progress"],
-        json!({"completed":0,"total":null})
-    );
-    assert!(envelope["evidenceBasis"].is_null());
-    assert_eq!(envelope["data"]["languages"], json!([]));
-    let mut expected = fixture()["expected"]["describe"].clone();
-    expected["requestId"] = json!(47);
-    expected["data"]["workspaceLabel"] = json!("checkout");
-    expected["workspace"] = envelope["workspace"].clone();
-    expected["catchingUp"] = json!(true);
-    assert_eq!(*envelope, expected);
-    assert_eq!(
-        answer["result"]["content"][0]["text"],
-        "trellis_workspace_describe: 1 workspace; full result in structuredContent."
+    // `indexing`, with `progress`, and no evidence.
+    exact_tool(&answer, Some("index_not_ready"), true);
+    assert!(
+        answer["result"]["structuredContent"]["error"]
+            .get("progress")
+            .is_some()
     );
     resume_tx.send(()).unwrap();
     drop(client);
@@ -6875,7 +5467,7 @@ async fn obsolete_cold_index_recovers_over_mcp_without_explicit_options_or_fifo(
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     let (mut client, mut reader, session) = socket_session(&identity, &registry, 1930, None);
     writeln!(client, "{}", modern(json!(1931), "tools/call", json!({
-        "name":"trellis_find_symbols", "arguments":{"schemaVersion":1,"query":"UpgradeTarget"}
+        "name":"trellis_search", "arguments":{"schemaVersion":1,"query":"UpgradeTarget","match":"name"}
     }))).unwrap();
     let pending = next_reply(&mut reader);
     tool(&pending, Some("index_not_ready"), true);
@@ -6886,17 +5478,17 @@ async fn obsolete_cold_index_recovers_over_mcp_without_explicit_options_or_fifo(
             json!(1932),
             "tools/call",
             json!({
-                "name":"trellis_workspace_describe", "arguments":{"schemaVersion":1}
+                "name":"trellis_explore", "arguments":workspace_arguments()
             })
         )
     )
     .unwrap();
     let described = next_reply(&mut reader);
-    tool(&described, None, true);
+    tool(&described, Some("index_not_ready"), true);
     let pending = &described["result"]["structuredContent"];
     assert_eq!(pending["catchingUp"], true, "{described}");
-    assert_eq!(pending["data"]["indexState"], "reconciling", "{described}");
-    assert!(pending["evidenceBasis"].is_null());
+    assert_eq!(pending["error"]["indexState"], "reconciling", "{described}");
+    assert!(pending["error"]["currentBasis"].is_null());
 
     let version = runtime.state_version();
     resume_tx.send(()).unwrap();
@@ -6923,7 +5515,7 @@ async fn obsolete_cold_index_recovers_over_mcp_without_explicit_options_or_fifo(
             json!(1933),
             "tools/call",
             json!({
-                "name":"trellis_workspace_describe", "arguments":{"schemaVersion":1}
+                "name":"trellis_explore", "arguments":workspace_arguments()
             })
         )
     )
@@ -6931,18 +5523,17 @@ async fn obsolete_cold_index_recovers_over_mcp_without_explicit_options_or_fifo(
     let ready = next_reply(&mut reader);
     tool(&ready, None, true);
     let ready = &ready["result"]["structuredContent"];
-    assert_eq!(ready["data"]["indexState"], "ready");
     assert_ne!(
-        ready["evidenceBasis"]["indexGeneration"],
+        ready["basis"]["indexGeneration"],
         original.index_generation.to_string()
     );
     writeln!(client, "{}", modern(json!(1934), "tools/call", json!({
-        "name":"trellis_find_symbols", "arguments":{"schemaVersion":1,"query":"UpgradeTarget"}
+        "name":"trellis_search", "arguments":{"schemaVersion":1,"query":"UpgradeTarget","match":"name"}
     }))).unwrap();
     let found = next_reply(&mut reader);
     tool(&found, None, true);
     assert_eq!(
-        found["result"]["structuredContent"]["data"]["symbols"][0]["name"],
+        found["result"]["structuredContent"]["data"]["hits"][0]["name"],
         "UpgradeTarget"
     );
     drop(reader);
@@ -6951,7 +5542,7 @@ async fn obsolete_cold_index_recovers_over_mcp_without_explicit_options_or_fifo(
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn describe_counts_persisted_selected_and_unselected_native_coverage() {
+async fn explore_counts_persisted_selected_and_unselected_native_coverage() {
     use std::os::unix::net::UnixStream;
     use trellis::daemon::registry::CheckoutRegistry;
     use trellis::store::{
@@ -7056,7 +5647,7 @@ async fn describe_counts_persisted_selected_and_unselected_native_coverage() {
         modern(
             json!(49),
             "tools/call",
-            json!({"name":"trellis_workspace_describe","arguments":{"schemaVersion":1}})
+            json!({"name":"trellis_explore","arguments":workspace_arguments()})
         )
     )
     .unwrap();
@@ -7067,14 +5658,17 @@ async fn describe_counts_persisted_selected_and_unselected_native_coverage() {
     let answer: Value = serde_json::from_str(&line).unwrap();
     tool(&answer, None, true);
     let envelope = &answer["result"]["structuredContent"];
-    assert_eq!(envelope["data"]["indexState"], "ready");
+    assert_eq!(
+        explore_rows(&answer, "workspace_status")[0]["indexState"],
+        "ready"
+    );
     assert_eq!(envelope["catchingUp"], true);
     assert_eq!(
-        envelope["evidenceBasis"],
+        envelope["basis"],
         json!({
         "indexGeneration":pin.index_generation.to_string(),"indexRevision":pin.index_revision})
     );
-    let rows = &envelope["data"]["languages"];
+    let rows = explore_rows(&answer, "language");
     for (index, language, selected, complete, partial, failed, unselected) in [
         (0, "java", 1, 1, 0, 0, 0),
         (1, "rust", 1, 0, 1, 0, 0),
@@ -7095,7 +5689,7 @@ async fn describe_counts_persisted_selected_and_unselected_native_coverage() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn describe_retries_direct_sqlite_contention_on_fresh_selected_snapshot() {
+async fn explore_retries_direct_sqlite_contention_on_fresh_selected_snapshot() {
     use std::os::unix::net::UnixStream;
     use trellis::daemon::registry::CheckoutRegistry;
     use trellis::store::topology::{TopologyRoots, WorkspaceIdentity};
@@ -7147,7 +5741,7 @@ async fn describe_retries_direct_sqlite_contention_on_fresh_selected_snapshot() 
             modern(
                 json!(id),
                 "tools/call",
-                json!({"name":"trellis_workspace_describe","arguments":{"schemaVersion":1}})
+                json!({"name":"trellis_explore","arguments":workspace_arguments()})
             )
         )
         .unwrap();
@@ -7160,19 +5754,9 @@ async fn describe_retries_direct_sqlite_contention_on_fresh_selected_snapshot() 
     runtime.mcp_busy_reads_for_tests(2).unwrap();
     let recovered = describe(&mut client, 51);
     tool(&recovered, None, true);
-    assert_eq!(
-        recovered["result"]["structuredContent"]["data"]["indexState"],
-        "ready"
-    );
-    assert_eq!(
-        recovered["result"]["structuredContent"]["data"]["languages"]
-            .as_array()
-            .unwrap()
-            .len(),
-        5
-    );
+    assert_eq!(explore_rows(&recovered, "language").len(), 5);
     assert!(
-        recovered["result"]["structuredContent"]["evidenceBasis"]["indexRevision"]
+        recovered["result"]["structuredContent"]["basis"]["indexRevision"]
             .as_u64()
             .unwrap()
             > 0
@@ -7187,11 +5771,7 @@ async fn describe_retries_direct_sqlite_contention_on_fresh_selected_snapshot() 
     let envelope = &expired["result"]["structuredContent"];
     assert!(envelope.get("data").is_none());
     assert_eq!(envelope["error"]["retryable"], true);
-    let catalog = trellis::mcp::catalog::list(
-        true,
-        trellis::mcp::catalog::OutputSchemas::Full,
-        Default::default(),
-    );
+    let catalog = trellis::mcp::catalog::list(true, trellis::mcp::catalog::OutputSchemas::Full);
     let failure = catalog["tools"][0]["outputSchema"]["oneOf"]
         .as_array()
         .unwrap()
@@ -7208,11 +5788,11 @@ async fn describe_retries_direct_sqlite_contention_on_fresh_selected_snapshot() 
 }
 
 #[test]
-fn invalid_calls_and_non_w1_stubs_never_open_derived_databases() {
+fn invalid_and_cold_calls_never_open_derived_databases() {
     let temp = tempfile::tempdir().unwrap();
     let root = checkout(temp.path());
     for legacy in [false, true] {
-        let mut peer = Peer::start_with_args(Some(&root), ALL_TOOLS);
+        let mut peer = Peer::start(Some(&root));
         if legacy {
             ready_legacy(&mut peer);
         } else {
@@ -7222,29 +5802,18 @@ fn invalid_calls_and_non_w1_stubs_never_open_derived_databases() {
             );
         }
         no_db_under(peer._home.path());
-        for (index, name) in fixture()["names"].as_array().unwrap().iter().enumerate() {
+        for (index, (name, _)) in default_calls().into_iter().enumerate() {
             let invalid = peer.ask(call(
                 legacy,
                 json!(10 + index),
-                name.as_str().unwrap(),
+                name,
                 json!({"schemaVersion":1,"unexpected":"reject"}),
             ));
             tool(&invalid, Some("invalid_request"), !legacy);
             no_db_under(peer._home.path());
         }
-        for (offset, name) in fixture()["names"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .enumerate()
-            .skip(1)
-        {
-            let reply = peer.ask(call(
-                legacy,
-                json!(20 + offset),
-                name.as_str().unwrap(),
-                fixture()["validArguments"][offset].clone(),
-            ));
+        for (offset, (name, arguments)) in cold_calls().into_iter().enumerate() {
+            let reply = peer.ask(call(legacy, json!(20 + offset), name, arguments));
             tool(&reply, Some("index_not_ready"), !legacy);
             no_db_under(peer._home.path());
         }
@@ -7350,6 +5919,20 @@ pub(crate) async fn architecture_built(
 ) {
     let runtime = registry.lock().await.activate(&identity.root_key).unwrap();
     tokio::task::spawn_blocking(move || runtime.await_architecture_for_tests())
+        .await
+        .unwrap();
+}
+
+/// Have the owner build the published head's core while startup is held: an Explore read waits
+/// for a build and starts none.
+pub(crate) async fn architecture_built_while_held(
+    registry: &std::sync::Arc<tokio::sync::Mutex<trellis::daemon::registry::CheckoutRegistry>>,
+    identity: &trellis::store::topology::WorkspaceIdentity,
+) {
+    let runtime = registry.lock().await.runtime(&identity.root_key).unwrap();
+    let scheduler = runtime.browser_scheduler().unwrap();
+    scheduler.architecture_hint();
+    tokio::task::spawn_blocking(move || scheduler.await_architecture_idle_for_tests())
         .await
         .unwrap();
 }
@@ -7464,30 +6047,6 @@ fn served_session(
     BufReader<std::os::unix::net::UnixStream>,
     std::thread::JoinHandle<std::io::Result<()>>,
 ) {
-    served_tool_set(
-        identity,
-        registry,
-        session,
-        deadline,
-        hooks,
-        workers,
-        trellis::mcp::catalog::ToolSet::All,
-    )
-}
-
-fn served_tool_set(
-    identity: &trellis::store::topology::WorkspaceIdentity,
-    registry: &std::sync::Arc<tokio::sync::Mutex<trellis::daemon::registry::CheckoutRegistry>>,
-    session: u64,
-    deadline: Option<Duration>,
-    hooks: trellis::mcp::TransportHooksForTests,
-    workers: trellis::mcp::CallWorkersForTests,
-    tool_set: trellis::mcp::catalog::ToolSet,
-) -> (
-    std::os::unix::net::UnixStream,
-    BufReader<std::os::unix::net::UnixStream>,
-    std::thread::JoinHandle<std::io::Result<()>>,
-) {
     let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
     client
         .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
@@ -7502,7 +6061,6 @@ fn served_tool_set(
         workspace = workspace.with_call_deadline_for_tests(deadline);
     }
     let workspace = workspace
-        .with_tool_set(tool_set)
         .with_transport_hooks_for_tests(hooks)
         .with_call_workers_for_tests(workers);
     let registry = registry.clone();
@@ -7514,11 +6072,16 @@ fn served_tool_set(
     (client, reader, thread)
 }
 
-fn describe_call(id: i64) -> Value {
+/// A small read of the checkout: its status, languages and apps.
+pub(crate) fn workspace_arguments() -> Value {
+    json!({"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]})
+}
+
+fn workspace_call(id: i64) -> Value {
     modern(
         json!(id),
         "tools/call",
-        json!({"name":"trellis_workspace_describe","arguments":{"schemaVersion":1}}),
+        json!({"name":"trellis_explore","arguments":workspace_arguments()}),
     )
 }
 
@@ -7574,7 +6137,7 @@ fn admission_failure(reply: &Value, message: &str) {
     assert_eq!(envelope["error"]["message"], message, "{reply}");
     assert_eq!(
         reply["result"]["content"][0]["text"],
-        format!("trellis_workspace_describe failed: too_many_requests: {message}")
+        format!("trellis_explore failed: too_many_requests: {message}")
     );
     assert_eq!(envelope["error"]["attemptedWorkspace"]["kind"], "path");
     assert!(envelope.get("workspace").is_none() && envelope.get("catchingUp").is_none());
@@ -7596,7 +6159,7 @@ async fn admission_starts_sixteen_calls_in_fifo_order_eight_at_a_time() {
     let (mut client, mut reader, session) =
         served_session(&identity, &registry, 71, None, hooks, workers.clone());
     for id in 1..=2 * ACTIVE_CALLS {
-        writeln!(client, "{}", describe_call(id)).unwrap();
+        writeln!(client, "{}", workspace_call(id)).unwrap();
     }
     for id in 1..=ACTIVE_CALLS {
         assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
@@ -7645,7 +6208,7 @@ async fn admission_waits_for_daemon_workers_even_after_their_calls_expire() {
         let (mut client, reader, session) =
             served_session(&identity, &registry, 72, None, hooks, workers.clone());
         for call in 0..ACTIVE_CALLS {
-            writeln!(client, "{}", describe_call(connection * 10 + call)).unwrap();
+            writeln!(client, "{}", workspace_call(connection * 10 + call)).unwrap();
             assert_eq!(
                 admission_event(&events),
                 AdmissionEvent::Started(connection * 10 + call)
@@ -7671,11 +6234,11 @@ async fn admission_waits_for_daemon_workers_even_after_their_calls_expire() {
     let (hooks, events) = admission_hooks(&runtime);
     let (mut client, mut reader, session) =
         served_session(&identity, &registry, 72, None, hooks, workers.clone());
-    writeln!(client, "{}", describe_call(99)).unwrap();
+    writeln!(client, "{}", workspace_call(99)).unwrap();
     assert_eq!(admission_event(&events), AdmissionEvent::Queued(99));
     assert_eq!(workers.live(), 16);
     runtime.advance_mcp_clock_for_tests(Duration::from_secs(10));
-    writeln!(client, "{}", describe_call(100)).unwrap();
+    writeln!(client, "{}", workspace_call(100)).unwrap();
     let expired = next_reply(&mut reader);
     assert_eq!(expired["id"], 99);
     admission_failure(
@@ -7703,7 +6266,7 @@ async fn admission_waits_for_daemon_workers_even_after_their_calls_expire() {
 /// explore's advertised full schema and envelope.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_calls_share_fifo_admission_and_its_typed_refusal() {
-    use trellis::mcp::catalog::{OutputSchemas, ToolSet, advertised};
+    use trellis::mcp::catalog::{OutputSchemas, advertised};
     let temp = tempfile::tempdir().unwrap();
     let (identity, registry, runtime) = ready_registry(temp.path(), 71).await;
     runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now());
@@ -7711,15 +6274,8 @@ async fn explore_calls_share_fifo_admission_and_its_typed_refusal() {
     runtime.set_mcp_read_gate_for_tests(gate.hook());
     let (hooks, events) = admission_hooks(&runtime);
     let workers = trellis::mcp::CallWorkersForTests::default();
-    let (mut client, mut reader, session) = served_tool_set(
-        &identity,
-        &registry,
-        71,
-        None,
-        hooks,
-        workers.clone(),
-        ToolSet::Explore,
-    );
+    let (mut client, mut reader, session) =
+        served_session(&identity, &registry, 71, None, hooks, workers.clone());
     let explore = |id: i64| {
         modern(
             json!(id),
@@ -7757,8 +6313,8 @@ async fn explore_calls_share_fifo_admission_and_its_typed_refusal() {
     assert!(envelope.get("workspace").is_none() && envelope.get("catchingUp").is_none());
     validate_structured_content(&[json!({"name":"trellis_explore",
         "structuredContent":envelope,
-        "fullSchema":advertised(OutputSchemas::Full, ToolSet::Explore)[0]["outputSchema"],
-        "advertisedSchema":advertised(OutputSchemas::Envelope, ToolSet::Explore)[0]["outputSchema"]})]);
+        "fullSchema":advertised(OutputSchemas::Full)[0]["outputSchema"],
+        "advertisedSchema":advertised(OutputSchemas::Envelope)[0]["outputSchema"]})]);
     gate.open();
     for _ in 0..CALLS_AT_CAPACITY {
         let reply = next_reply(&mut reader);
@@ -7782,7 +6338,7 @@ async fn admission_refuses_only_at_capacity_and_drains_in_fifo_order() {
     let (mut client, mut reader, session) =
         served_session(&identity, &registry, 71, None, hooks, workers.clone());
     for id in 1..=CALLS_AT_CAPACITY {
-        writeln!(client, "{}", describe_call(id)).unwrap();
+        writeln!(client, "{}", workspace_call(id)).unwrap();
         let expected = if id <= ACTIVE_CALLS {
             AdmissionEvent::Started(id)
         } else {
@@ -7795,10 +6351,10 @@ async fn admission_refuses_only_at_capacity_and_drains_in_fifo_order() {
     let invalid = modern(
         json!("invalid"),
         "tools/call",
-        json!({"name":"trellis_workspace_describe","arguments":{}}),
+        json!({"name":"trellis_explore","arguments":{}}),
     );
     writeln!(client, "{invalid}").unwrap();
-    writeln!(client, "{}", describe_call(overflow)).unwrap();
+    writeln!(client, "{}", workspace_call(overflow)).unwrap();
     writeln!(client, "{}", modern(json!("list"), "tools/list", json!({}))).unwrap();
     let invalid = next_reply(&mut reader);
     assert_eq!(invalid["id"], "invalid");
@@ -7817,7 +6373,7 @@ async fn admission_refuses_only_at_capacity_and_drains_in_fifo_order() {
     // A cancelled queue entry makes room without waiting for any active call.
     let cancelled = ACTIVE_CALLS + 13;
     writeln!(client, "{}", cancel_frame(cancelled)).unwrap();
-    writeln!(client, "{}", describe_call(replacement)).unwrap();
+    writeln!(client, "{}", workspace_call(replacement)).unwrap();
     assert_eq!(
         admission_event(&events),
         AdmissionEvent::Queued(replacement)
@@ -7854,7 +6410,7 @@ async fn admission_wait_expires_at_ten_seconds_without_starting_work() {
     let (mut client, mut reader, session) =
         served_session(&identity, &registry, 71, None, hooks, workers.clone());
     for id in 1..=CALLS_AT_CAPACITY {
-        writeln!(client, "{}", describe_call(id)).unwrap();
+        writeln!(client, "{}", workspace_call(id)).unwrap();
     }
     for id in 1..=ACTIVE_CALLS {
         assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
@@ -7884,7 +6440,7 @@ async fn admission_wait_expires_at_ten_seconds_without_starting_work() {
         );
     }
     assert_eq!(next_reply(&mut reader)["id"], "list");
-    writeln!(client, "{}", describe_call(CALLS_AT_CAPACITY + 1)).unwrap();
+    writeln!(client, "{}", workspace_call(CALLS_AT_CAPACITY + 1)).unwrap();
     assert_eq!(
         admission_event(&events),
         AdmissionEvent::Started(CALLS_AT_CAPACITY + 1)
@@ -7912,7 +6468,7 @@ async fn admission_after_three_seconds_leaves_the_full_work_deadline() {
         let (mut client, mut reader, session) =
             served_session(&identity, &registry, 71, None, hooks, workers.clone());
         for id in 1..=FIRST_WAITING_CALL {
-            writeln!(client, "{}", describe_call(id)).unwrap();
+            writeln!(client, "{}", workspace_call(id)).unwrap();
         }
         for id in 1..=ACTIVE_CALLS {
             assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
@@ -7974,7 +6530,7 @@ async fn admission_cancellation_after_grant_releases_both_permits_before_dispatc
         served_session(&identity, &registry, 71, None, hooks, workers.clone());
     let backstop = trellis::testing::HANG_BACKSTOP;
     for id in 1..=FIRST_WAITING_CALL + 1 {
-        writeln!(client, "{}", describe_call(id)).unwrap();
+        writeln!(client, "{}", workspace_call(id)).unwrap();
         read.recv_timeout(backstop).unwrap();
     }
     for id in 1..=ACTIVE_CALLS {
@@ -8033,7 +6589,7 @@ async fn admission_disconnect_removes_waiters_and_releases_every_slot() {
     let (mut client, reader, session) =
         served_session(&identity, &registry, 71, None, hooks, workers.clone());
     for id in 1..=CALLS_AT_CAPACITY {
-        writeln!(client, "{}", describe_call(id)).unwrap();
+        writeln!(client, "{}", workspace_call(id)).unwrap();
     }
     for id in 1..=ACTIVE_CALLS {
         assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
@@ -8055,7 +6611,7 @@ async fn admission_disconnect_removes_waiters_and_releases_every_slot() {
     registry.lock().await.attach_launch(73, &identity).unwrap();
     let (mut client, mut reader, session) =
         budgeted_session(&identity, &registry, 73, None, &workers);
-    writeln!(client, "{}", describe_call(CALLS_AT_CAPACITY + 1)).unwrap();
+    writeln!(client, "{}", workspace_call(CALLS_AT_CAPACITY + 1)).unwrap();
     tool(&next_reply(&mut reader), None, true);
     drop(reader);
     drop(client);
@@ -8073,7 +6629,7 @@ async fn cancelled_call_writes_nothing_and_its_worker_exits() {
     let workers = trellis::mcp::CallWorkersForTests::default();
     let (mut client, mut reader, session) =
         budgeted_session(&identity, &registry, 73, None, &workers);
-    writeln!(client, "{}", describe_call(1)).unwrap();
+    writeln!(client, "{}", workspace_call(1)).unwrap();
     let waiter = gate.clone();
     tokio::task::spawn_blocking(move || waiter.await_held(1))
         .await
@@ -8167,12 +6723,12 @@ async fn admission_wait_includes_time_behind_a_held_coordinator() {
     };
     let (mut client, mut reader, session) =
         hooked_session(&identity, &registry, 81, Some(deadline), hooks);
-    writeln!(client, "{}", describe_call(1)).unwrap();
+    writeln!(client, "{}", workspace_call(1)).unwrap();
     read.recv_timeout(trellis::testing::HANG_BACKSTOP).unwrap();
     entered
         .recv_timeout(trellis::testing::HANG_BACKSTOP)
         .expect("call 1 did not reach its send decision");
-    writeln!(client, "{}", describe_call(2)).unwrap();
+    writeln!(client, "{}", workspace_call(2)).unwrap();
     read.recv_timeout(trellis::testing::HANG_BACKSTOP).unwrap();
     runtime.advance_mcp_clock_for_tests(Duration::from_secs(10));
     release.send(()).unwrap();
@@ -8203,15 +6759,15 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     let hooks = trellis::mcp::TransportHooksForTests {
         committed_response: Some(std::sync::Arc::new(|id: &Value, response: &mut Value| {
             if id.as_i64() == Some(1) {
-                response["result"]["structuredContent"]["data"]["workspaceLabel"] =
+                response["result"]["structuredContent"]["data"]["filler"] =
                     json!("x".repeat(70_000));
             }
         })),
         ..Default::default()
     };
     let (mut client, mut reader, session) = hooked_session(&identity, &registry, 930, None, hooks);
-    writeln!(client, "{}", describe_call(1)).unwrap();
-    writeln!(client, "{}", describe_call(2)).unwrap();
+    writeln!(client, "{}", workspace_call(1)).unwrap();
+    writeln!(client, "{}", workspace_call(2)).unwrap();
     let mut replies: Vec<Value> = (0..2).map(|_| next_reply(&mut reader)).collect();
     replies.sort_by_key(|reply| reply["id"].as_i64());
     let oversized = &replies[0];
@@ -8231,25 +6787,35 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
         "{oversized}"
     );
     assert!(envelope.get("data").is_none());
+    // `--text-results` carries the same failure, whole, in the text.
+    let mut line = Vec::new();
+    writeln!(
+        trellis::mcp::text_results::TextResults::new(&mut line),
+        "{oversized}"
+    )
+    .unwrap();
+    let carried: Value = serde_json::from_slice(&line).unwrap();
+    assert_eq!(
+        carried["result"],
+        json!({"resultType":"complete","isError":true,
+            "content":[{"type":"text","text":envelope.to_string()}]})
+    );
     for reply in [&replies[1], &{
-        writeln!(client, "{}", describe_call(3)).unwrap();
+        writeln!(client, "{}", workspace_call(3)).unwrap();
         next_reply(&mut reader)
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
-        assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 89,
-            "{reply}"
-        );
+        tool(reply, None, true);
     }
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
 }
 
-/// A find answers wholly from the snapshot it admitted, even while a newer
+/// A search answers wholly from the snapshot it admitted, even while a newer
 /// publication is pending; the next call sees the newer revision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_find_answers_from_its_admitted_snapshot_while_a_publication_is_pending() {
+async fn a_search_answers_from_its_admitted_snapshot_while_a_publication_is_pending() {
     let temp = tempfile::tempdir().unwrap();
     let (identity, registry, runtime) = ready_registry(temp.path(), 84).await;
     let scheduler = runtime.browser_scheduler().unwrap();
@@ -8278,7 +6844,8 @@ async fn mcp_find_answers_from_its_admitted_snapshot_while_a_publication_is_pend
         modern(
             json!(id),
             "tools/call",
-            json!({"name":"trellis_find_symbols","arguments":{"schemaVersion":1,"query":query}}),
+            json!({"name":"trellis_search","arguments":
+                {"schemaVersion":1,"query":query,"match":"name"}}),
         )
     };
     writeln!(client, "{}", find(1, "held")).unwrap();
@@ -8304,17 +6871,9 @@ async fn mcp_find_answers_from_its_admitted_snapshot_while_a_publication_is_pend
         json!(admitted.index_revision),
         "{reply}"
     );
-    let symbols = envelope["data"]["symbols"].as_array().unwrap();
+    let symbols = envelope["data"]["hits"].as_array().unwrap();
     assert_eq!(symbols.len(), 1, "{reply}");
     assert_eq!(symbols[0]["name"], "held", "{reply}");
-    // One snapshot: every coverage row carries the same native revision.
-    let coverage = envelope["data"]["coverage"].as_array().unwrap();
-    assert!(
-        coverage
-            .iter()
-            .all(|c| c["revisionId"] == coverage[0]["revisionId"]),
-        "{reply}"
-    );
     worker_gate.open();
     worker.await.unwrap();
     // Once published, a new call answers from the newer revision.
@@ -8323,7 +6882,7 @@ async fn mcp_find_answers_from_its_admitted_snapshot_while_a_publication_is_pend
             writeln!(client, "{}", find(id, "moved")).unwrap();
             let reply = tokio::task::block_in_place(|| next_reply(&mut reader));
             let envelope = &reply["result"]["structuredContent"];
-            if envelope["data"]["symbols"]
+            if envelope["data"]["hits"]
                 .as_array()
                 .is_some_and(|s| s.len() == 1)
             {
@@ -8358,7 +6917,7 @@ async fn a_deadline_after_read_admission_keeps_the_resolved_shape() {
     runtime.set_mcp_admitted_gate_for_tests(gate.hook());
     let (mut client, mut reader, session) =
         hooked_session(&identity, &registry, 82, None, paused_clock_hooks(&runtime));
-    writeln!(client, "{}", describe_call(1)).unwrap();
+    writeln!(client, "{}", workspace_call(1)).unwrap();
     let waiter = gate.clone();
     tokio::task::spawn_blocking(move || waiter.await_held(1))
         .await
@@ -8429,7 +6988,7 @@ async fn a_cancel_completed_before_the_decision_wins_even_if_unpublished() {
         });
         rx
     };
-    writeln!(client, "{}", describe_call(1)).unwrap();
+    writeln!(client, "{}", workspace_call(1)).unwrap();
     entered
         .recv_timeout(trellis::testing::HANG_BACKSTOP)
         .expect("call 1 did not reach its send decision");
@@ -8481,7 +7040,7 @@ async fn over_bound_requests_are_refused_after_validation() {
         ..Default::default()
     };
     let (mut client, mut reader, session) = hooked_session(&identity, &registry, 84, None, hooks);
-    writeln!(client, "{}", describe_call(1)).unwrap();
+    writeln!(client, "{}", workspace_call(1)).unwrap();
     read.recv_timeout(trellis::testing::HANG_BACKSTOP).unwrap();
     entered
         .recv_timeout(trellis::testing::HANG_BACKSTOP)
@@ -8491,14 +7050,14 @@ async fn over_bound_requests_are_refused_after_validation() {
     runtime.set_mcp_read_gate_for_tests(gate.hook());
     let mut burst = String::new();
     for id in 2..=5 {
-        burst.push_str(&format!("{}\n", describe_call(id)));
+        burst.push_str(&format!("{}\n", workspace_call(id)));
     }
     burst.push_str(&format!(
         "{}\n",
         modern(
             json!(6),
             "tools/call",
-            json!({"name":"trellis_workspace_describe","arguments":{}})
+            json!({"name":"trellis_explore","arguments":{}})
         )
     ));
     for id in 101..=117 {
@@ -8561,7 +7120,7 @@ async fn an_immediate_outcome_unsent_at_the_deadline_expires() {
         modern(
             json!(1),
             "tools/call",
-            json!({"name":"trellis_workspace_describe","arguments":{}})
+            json!({"name":"trellis_explore","arguments":{}})
         )
     )
     .unwrap();
@@ -8595,7 +7154,7 @@ async fn a_ninth_call_after_a_cancellation_is_admitted() {
     runtime.set_mcp_read_gate_for_tests(gate.hook());
     let (mut client, mut reader, session) = socket_session(&identity, &registry, 86, None);
     for id in 1..=ACTIVE_CALLS {
-        writeln!(client, "{}", describe_call(id)).unwrap();
+        writeln!(client, "{}", workspace_call(id)).unwrap();
     }
     let waiter = gate.clone();
     tokio::task::spawn_blocking(move || waiter.await_held(ACTIVE_CALLS as usize))
@@ -8605,7 +7164,7 @@ async fn a_ninth_call_after_a_cancellation_is_admitted() {
         client,
         "{}\n{}\n",
         cancel_frame(1),
-        describe_call(FIRST_WAITING_CALL)
+        workspace_call(FIRST_WAITING_CALL)
     )
     .unwrap();
     // The ninth call reaches its read: admitted, not refused.
@@ -8650,7 +7209,7 @@ async fn continuous_invalid_calls_stay_bounded_and_a_due_reply_is_decided() {
     };
     let (client, reader, session) = hooked_session(&identity, &registry, 88, None, hooks);
     let mut writer = client.try_clone().unwrap();
-    writeln!(writer, "{}", describe_call(0)).unwrap();
+    writeln!(writer, "{}", workspace_call(0)).unwrap();
     let waiter = gate.clone();
     tokio::task::spawn_blocking(move || waiter.await_held(1))
         .await
@@ -8663,7 +7222,7 @@ async fn continuous_invalid_calls_stay_bounded_and_a_due_reply_is_decided() {
             let invalid = modern(
                 json!(id),
                 "tools/call",
-                json!({"name":"trellis_workspace_describe","arguments":{}}),
+                json!({"name":"trellis_explore","arguments":{}}),
             );
             if writeln!(writer, "{invalid}").is_err() {
                 break;
@@ -8745,12 +7304,12 @@ async fn a_worker_result_never_waits_for_client_input() {
         ..Default::default()
     };
     let (mut client, mut reader, session) = hooked_session(&identity, &registry, 89, None, hooks);
-    writeln!(client, "{}", describe_call(1)).unwrap();
+    writeln!(client, "{}", workspace_call(1)).unwrap();
     let waiter = gate.clone();
     tokio::task::spawn_blocking(move || waiter.await_held(1))
         .await
         .unwrap();
-    writeln!(client, "{}", describe_call(2)).unwrap();
+    writeln!(client, "{}", workspace_call(2)).unwrap();
     held.recv_timeout(trellis::testing::HANG_BACKSTOP).unwrap();
     // Fill the input window while the coordinator is held.
     let mut burst = String::new();
@@ -8803,7 +7362,7 @@ async fn a_client_hang_up_ends_the_session_cleanly() {
         ..Default::default()
     };
     let (mut client, reader, session) = hooked_session(&identity, &registry, 90, None, hooks);
-    writeln!(client, "{}", describe_call(1)).unwrap();
+    writeln!(client, "{}", workspace_call(1)).unwrap();
     at_write
         .recv_timeout(trellis::testing::HANG_BACKSTOP)
         .expect("call 1 was never decided");
@@ -8817,381 +7376,6 @@ async fn a_client_hang_up_ends_the_session_cleanly() {
         ended.is_ok(),
         "a client hang-up failed the session: {ended:?}"
     );
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn mcp_find_selected_snapshot_ranks_and_keeps_zero_hit_scope() {
-    use std::os::unix::net::UnixStream;
-    use trellis::daemon::registry::CheckoutRegistry;
-    use trellis::store::{
-        Store,
-        topology::{TopologyRoots, WorkspaceIdentity},
-    };
-    let temp = tempfile::tempdir().unwrap();
-    let root = checkout(temp.path());
-    let mut source =
-        "function Alpha() {}\nfunction Alphabet() {}\nfunction xAlpha() {}\nfunction $Cafe\u{301}() {}\nfunction $Café() {}\nfunction Écho() {}\nfunction écho() {}\nfunction $Find() {}\n".to_owned();
-    for index in 0..51 {
-        if index < 21 {
-            source.push_str(&format!("function ManyDefault{index:03}() {{}}\n"));
-        } else {
-            source.push_str(&format!("function Many{index:03}() {{}}\n"));
-        }
-    }
-    fs::write(root.join("a.js"), source).unwrap();
-    fs::write(root.join("b.py"), "def separate(): pass\n").unwrap();
-    fs::write(root.join("c.rs"), "fn unrelated() {}\n").unwrap();
-    fs::write(root.join("d.java"), "class Unrelated {}\n").unwrap();
-    fs::write(root.join("e.py"), "def another(): pass\n").unwrap();
-    fs::write(root.join("f.java"), "class Another {}\n").unwrap();
-    let identity = WorkspaceIdentity::discover(Some(&root), &root)
-        .unwrap()
-        .attach_marker()
-        .unwrap();
-    let store = trellis::testing::retry_admission(|| Store::open_for_tests(temp.path(), &root));
-    let baseline = store.index_baseline().unwrap();
-    store.mcp_prepare_virgin_queue_for_tests().unwrap();
-    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (graph, native, capture) = trellis::indexer::index_workspace_bundle(
-        &trellis::indexer::IndexOptions::new(root.clone()),
-        store.root_id(),
-        &cancel,
-        |_| {},
-    )
-    .unwrap();
-    let writer = store.publication_for_tests().unwrap();
-    let pin = store
-        .publish_native(&graph, &capture, &native, &writer, baseline, &cancel)
-        .unwrap();
-    let (graph, native, capture) = trellis::indexer::index_workspace_bundle(
-        &trellis::indexer::IndexOptions::new(root.clone()),
-        store.root_id(),
-        &cancel,
-        |_| {},
-    )
-    .unwrap();
-    let current = store
-        .publish_native(&graph, &capture, &native, &writer, pin, &cancel)
-        .unwrap();
-    assert!(current.index_revision > pin.index_revision);
-    store
-        .mcp_set_coverage_for_tests(&writer, "b.py", true, "failed")
-        .unwrap();
-    store
-        .mcp_set_coverage_for_tests(&writer, "d.java", false, "unsupported")
-        .unwrap();
-    store
-        .mcp_set_coverage_for_tests(&writer, "e.py", true, "partial")
-        .unwrap();
-    store
-        .mcp_set_coverage_for_tests(&writer, "f.java", false, "omitted")
-        .unwrap();
-    drop(writer);
-    drop(store);
-    let topology =
-        TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
-    let mut registry = CheckoutRegistry::with_roots(topology);
-    registry.attach_launch(143, &identity).unwrap();
-    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
-    let (resume_tx, resume_rx) = mpsc::sync_channel(1);
-    let resume_rx = std::sync::Mutex::new(resume_rx);
-    registry.set_next_startup_hook_for_tests(std::sync::Arc::new(move || {
-        entered_tx.send(()).unwrap();
-        resume_rx
-            .lock()
-            .unwrap()
-            .recv_timeout(trellis::testing::HANG_BACKSTOP)
-            .unwrap();
-    }));
-    let runtime = registry.activate(&identity.root_key).unwrap();
-    tokio::time::timeout(trellis::testing::HANG_BACKSTOP, async {
-        loop {
-            if entered_rx.try_recv().is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("startup reconciliation did not pause");
-    assert!(runtime.catching_up());
-    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    let (mut client, server) = UnixStream::pair().unwrap();
-    client
-        .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
-        .unwrap();
-    let handle = tokio::runtime::Handle::current();
-    let (diagnostics_tx, diagnostics_rx) = mpsc::channel::<String>();
-    let hooks = trellis::mcp::TransportHooksForTests {
-        evidence_error: Some(std::sync::Arc::new(move |id, stage, detail| {
-            let _ = diagnostics_tx.send(format!("{id} {stage}: {detail}"));
-        })),
-        ..Default::default()
-    };
-    let session = std::thread::spawn(move || {
-        trellis::mcp::run_socket(
-            trellis::mcp::OpenedWorkspace::new(identity)
-                .with_transport_hooks_for_tests(hooks)
-                .with_call_workers_for_tests(Default::default()),
-            server,
-            registry,
-            143,
-            handle,
-        )
-    });
-    let ask = |client: &mut UnixStream,
-               id: i64,
-               query: &str,
-               limit: Option<u64>,
-               expected: Option<Value>| {
-        let mut args = json!({"schemaVersion":1,"query":query});
-        if let Some(limit) = limit {
-            args["limit"] = json!(limit);
-        }
-        if let Some(pin) = expected {
-            args["expectedBasis"] = pin;
-        }
-        writeln!(
-            client,
-            "{}",
-            modern(
-                json!(id),
-                "tools/call",
-                json!({"name":"trellis_find_symbols","arguments":args})
-            )
-        )
-        .unwrap();
-        let mut line = String::new();
-        BufReader::new(client.try_clone().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        serde_json::from_str::<Value>(&line).unwrap()
-    };
-    let first = ask(&mut client, 144, "alpha", Some(1), None);
-    tool(&first, None, true);
-    let data = &first["result"]["structuredContent"];
-    assert_eq!(data["catchingUp"], true);
-    assert_eq!(
-        data["evidenceBasis"],
-        json!({
-            "indexGeneration":current.index_generation.to_string(),"indexRevision":current.index_revision
-        })
-    );
-    let state = runtime.state_version();
-    resume_tx.send(()).unwrap();
-    assert_eq!(data["data"]["symbols"][0]["name"], "Alpha");
-    assert_eq!(data["truncated"], true);
-    assert_eq!(data["truncationReason"], "limit");
-    assert_eq!(data["data"]["provenance"].as_array().unwrap().len(), 1);
-    // The hook runs after the Reconciling notification. The next state change
-    // after release is the startup Ready commit or a recorded startup error.
-    // catching_up may remain advisory-true for pending watcher work after Ready.
-    let deadline = std::time::Instant::now() + trellis::testing::HANG_BACKSTOP;
-    while runtime.catching_up() && runtime.state_version() == state {
-        assert!(
-            runtime.reconciliation_error().is_none(),
-            "startup reconciliation failed: {:?}",
-            runtime.reconciliation_error()
-        );
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        assert!(
-            !remaining.is_zero(),
-            "startup reconciliation did not commit Ready: {:?}",
-            runtime.reconciliation_error()
-        );
-        runtime.wait_state_change(state, remaining);
-    }
-    assert_ne!(
-        runtime.state_version(),
-        state,
-        "startup Ready transition was not observed"
-    );
-    assert!(
-        runtime.reconciliation_error().is_none(),
-        "startup reconciliation failed: {:?}",
-        runtime.reconciliation_error()
-    );
-    let ranked = ask(&mut client, 147, "ALPHA", Some(20), None);
-    tool(&ranked, None, true);
-    let ranked = &ranked["result"]["structuredContent"];
-    assert_eq!(
-        ranked["data"]["symbols"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|symbol| symbol["name"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        vec!["Alpha", "Alphabet", "xAlpha"]
-    );
-    assert_eq!(ranked["truncated"], false);
-    let exact_limit = ask(&mut client, 149, "alpha", Some(3), None);
-    tool(&exact_limit, None, true);
-    assert_eq!(
-        exact_limit["result"]["structuredContent"]["truncated"],
-        false
-    );
-    let max_limit = ask(&mut client, 150, "Many", Some(50), None);
-    tool(&max_limit, None, true);
-    let max_symbols = max_limit["result"]["structuredContent"]["data"]["symbols"]
-        .as_array()
-        .unwrap()
-        .len();
-    // 51 matches at limit 50: the first 50, truncated by the limit. With
-    // coverage bounded by the emitted symbols (#156), all fifty fit the cap.
-    assert_eq!(max_symbols, 50, "{max_limit}");
-    assert_eq!(max_limit["result"]["structuredContent"]["truncated"], true);
-    assert_eq!(
-        max_limit["result"]["structuredContent"]["truncationReason"],
-        "limit"
-    );
-    let default = ask(&mut client, 151, "ManyDefault", None, None);
-    tool(&default, None, true);
-    let default_data = &default["result"]["structuredContent"];
-    let default_symbols = default_data["data"]["symbols"].as_array().unwrap();
-    assert_eq!(default_symbols.len(), 20);
-    assert_eq!(default_symbols[0]["name"], "ManyDefault000");
-    assert_eq!(default_symbols[19]["name"], "ManyDefault019");
-    assert_eq!(default_data["truncated"], true);
-    assert_eq!(default_data["truncationReason"], "limit");
-    let shorter = ask(&mut client, 156, "ManyDefault", Some(3), None);
-    tool(&shorter, None, true);
-    let shorter_data = &shorter["result"]["structuredContent"];
-    assert_eq!(shorter_data["data"]["symbols"].as_array().unwrap().len(), 3);
-    assert_eq!(shorter_data["truncated"], true);
-    assert_eq!(shorter_data["truncationReason"], "limit");
-    let unicode = ask(&mut client, 153, "$Caf", Some(20), None);
-    assert_eq!(
-        unicode["result"]["isError"],
-        false,
-        "selected read details: {:?}; response: {unicode}",
-        diagnostics_rx.try_iter().collect::<Vec<_>>()
-    );
-    tool(&unicode, None, true);
-    assert_eq!(
-        unicode["result"]["structuredContent"]["data"]["symbols"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .take(2)
-            .map(|symbol| symbol["name"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["$Cafe\u{301}", "$Café"]
-    );
-    // Repeat the formerly intermittent selected Unicode read under modest load.
-    // A failure stops the loop and reports its captured internal chain.
-    for id in 200..220 {
-        let repeated = ask(&mut client, id, "$Caf", Some(20), None);
-        assert_eq!(
-            repeated["result"]["isError"],
-            false,
-            "request {id} selected read details: {:?}; response: {repeated}",
-            diagnostics_rx.try_iter().collect::<Vec<_>>()
-        );
-    }
-    let composed = ask(&mut client, 154, "$Café", Some(20), None);
-    tool(&composed, None, true);
-    assert_eq!(
-        composed["result"]["structuredContent"]["data"]["symbols"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    for (query, names) in [
-        ("ÉCHO", vec!["Écho"]),
-        ("éCHO", vec!["écho"]),
-        ("$Find", vec!["$Find"]),
-        ("%", vec![]),
-        ("*", vec![]),
-        (".", vec![]),
-    ] {
-        let response = ask(&mut client, 157, query, Some(20), None);
-        tool(&response, None, true);
-        let actual: Vec<_> = response["result"]["structuredContent"]["data"]["symbols"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|symbol| symbol["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(actual, names, "literal ASCII-only match for {query:?}");
-    }
-    let id = ranked["data"]["symbols"][0]["symbolId"].as_str().unwrap();
-    let id_only = ask(&mut client, 155, id, Some(20), None);
-    tool(&id_only, None, true);
-    assert_eq!(
-        id_only["result"]["structuredContent"]["data"]["symbols"][0]["symbolId"],
-        id
-    );
-    let literal = ask(&mut client, 148, " alpha ", Some(20), None);
-    tool(&literal, None, true);
-    assert_eq!(
-        literal["result"]["structuredContent"]["data"]["symbols"],
-        json!([])
-    );
-    let empty = ask(&mut client, 145, "no-such-name", Some(20), None);
-    tool(&empty, None, true);
-    let data = &empty["result"]["structuredContent"];
-    assert_eq!(data["data"]["symbols"], json!([]));
-    // #156: a zero-hit find carries no per-document rows; the searched
-    // scope is reported as per-language tuple counts from the same snapshot.
-    // #715: only the searched languages with selected tuples (Java's are unselected).
-    assert_eq!(data["data"]["coverage"], json!([]));
-    let row = |language: &str, counts: [u64; 5]| {
-        json!({"language":language,"nativeCoverageTier":"syntax","coverage":{
-            "selected":counts[0],"complete":counts[1],"partial":counts[2],
-            "failed":counts[3],"unselected":counts[4]},
-            "semantic":{"available":false,"producerId":null,"freshness":"unavailable",
-                "coverage":{"selected":0,"complete":0,"partial":0,"failed":0,"unselected":0},
-                "documentStatus":{"olderBasis":0,"catchingUp":0,"needsReimport":0},
-                "note":"no semantic producer published; showing syntax","reimport":null}})
-    };
-    // #1637: without a producer the site summaries bind nothing.
-    let mut scope = data["data"]["scopeCoverage"].clone();
-    for row in scope.as_array_mut().unwrap() {
-        let sites = row["semantic"]
-            .as_object_mut()
-            .unwrap()
-            .remove("sites")
-            .unwrap();
-        assert_eq!(
-            (sites["bound"].as_u64(), sites["unresolved"].as_u64()),
-            (Some(0), Some(0))
-        );
-    }
-    assert_eq!(
-        scope,
-        json!([
-            row("rust", [1, 1, 0, 0, 0]),
-            row("python", [2, 0, 1, 1, 0]),
-            row("javascript", [1, 1, 0, 0, 0]),
-        ])
-    );
-    assert_eq!(data["data"]["provenance"], json!([]));
-    // #1674: the partial and failed Python tuples stay in the scope rows, but no unmeasured
-    // source spells the query, so the answer is not partial.
-    assert_eq!(data["partial"], false);
-    assert_eq!(data["warnings"][0]["code"], "syntaxOnly");
-    let old = json!({"indexGeneration":pin.index_generation.to_string(),"indexRevision":0});
-    let stale = ask(&mut client, 146, "no-such-name", Some(20), Some(old));
-    tool(&stale, Some("revision_conflict"), true);
-    let retained = ask(
-        &mut client,
-        152,
-        "not-a-declaration",
-        Some(20),
-        Some(
-            json!({"indexGeneration":pin.index_generation.to_string(),"indexRevision":pin.index_revision}),
-        ),
-    );
-    tool(&retained, Some("revision_conflict"), true);
-    let admitted = &retained["result"]["structuredContent"]["error"]["currentBasis"];
-    assert_eq!(
-        admitted["indexGeneration"],
-        current.index_generation.to_string()
-    );
-    assert!(admitted["indexRevision"].as_u64().unwrap() >= current.index_revision);
-    drop(client);
-    session.join().unwrap().unwrap();
 }
 
 #[test]
@@ -9366,56 +7550,6 @@ fn one_socket_call(
     serde_json::from_str(&line).unwrap()
 }
 
-/// #156: find's required coverage no longer grows with the repository. A
-/// zero-hit query over a 270-document scope, which overflowed the 64 KiB cap
-/// when every searched tuple was returned, now answers with scope counts.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_find_zero_hit_over_a_large_scope_fits_with_scope_counts() {
-    use trellis::daemon::registry::CheckoutRegistry;
-    let temp = tempfile::tempdir().unwrap();
-    let files: Vec<(String, String)> = (0..270)
-        .map(|i| {
-            (
-                format!("module_{i:03}.js"),
-                format!("function helper_{i:03}() {{ return {i}; }}\n"),
-            )
-        })
-        .collect();
-    let borrowed: Vec<(&str, &str)> = files
-        .iter()
-        .map(|(p, t)| (p.as_str(), t.as_str()))
-        .collect();
-    let (identity, topology) = published_inactive_checkout(temp.path(), &borrowed);
-    let mut registry = CheckoutRegistry::with_roots(topology);
-    registry.attach_launch(313, &identity).unwrap();
-    let reply = one_socket_call(
-        identity,
-        registry,
-        313,
-        trellis::mcp::CALL_DEADLINE,
-        "trellis_find_symbols",
-        json!({"schemaVersion":1,"query":"zzzz_no_such_symbol"}),
-    );
-    tool(&reply, None, true);
-    let envelope = &reply["result"]["structuredContent"];
-    assert_eq!(envelope["data"]["symbols"], json!([]));
-    assert_eq!(envelope["data"]["coverage"], json!([]));
-    let scope = envelope["data"]["scopeCoverage"].as_array().unwrap();
-    let total: u64 = scope
-        .iter()
-        .map(|row| {
-            row["coverage"]["selected"].as_u64().unwrap()
-                + row["coverage"]["unselected"].as_u64().unwrap()
-        })
-        .sum();
-    assert_eq!(total, 270, "{envelope}");
-    // #715: only the searched language with selected tuples.
-    assert_eq!(scope.len(), 1, "{envelope}");
-    assert_eq!(scope[0]["language"], "javascript");
-    assert_eq!(scope[0]["coverage"]["complete"], 270, "{envelope}");
-    assert_eq!(envelope["partial"], false);
-}
-
 /// Contention while a cold checkout proves its prior head is retried as
 /// contention until the call deadline, never reported as `store_unavailable`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9447,8 +7581,8 @@ async fn mcp_cold_prior_head_contention_retries_until_the_deadline() {
         registry,
         311,
         Duration::from_millis(300),
-        "trellis_find_symbols",
-        json!({"schemaVersion":1,"query":"Alpha"}),
+        "trellis_search",
+        json!({"schemaVersion":1,"query":"Alpha","match":"name"}),
     );
     // Still busy at the deadline: the call never admitted a read.
     tool(&reply, Some("deadline_exceeded"), true);
@@ -9481,8 +7615,8 @@ async fn mcp_deadline_before_read_admission_uses_the_pre_resolution_shape() {
         registry,
         312,
         trellis::mcp::CALL_DEADLINE,
-        "trellis_find_symbols",
-        json!({"schemaVersion":1,"query":"Alpha"}),
+        "trellis_search",
+        json!({"schemaVersion":1,"query":"Alpha","match":"name"}),
     );
     tool(&reply, Some("deadline_exceeded"), true);
     let envelope = &reply["result"]["structuredContent"];
@@ -9606,7 +7740,7 @@ async fn mcp_find_corrupt_scope_row_fails_only_when_hydrated() {
                 json!(1),
                 "tools/call",
                 json!({
-                    "name":"trellis_find_symbols", "arguments":{"schemaVersion":1,"query":query}
+                    "name":"trellis_search", "arguments":{"schemaVersion":1,"query":query,"match":"name"}
                 })
             )
         )
@@ -9718,7 +7852,7 @@ async fn mcp_find_required_rows_and_coverage_fail_closed() {
             let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
             let (mut client, mut reader, session) = socket_session(&identity, &registry, 292, None);
             writeln!(client, "{}", modern(json!(1), "tools/call", json!({
-                "name":"trellis_find_symbols","arguments":{"schemaVersion":1,"query":"Alpha"}
+                "name":"trellis_search","arguments":{"schemaVersion":1,"query":"Alpha","match":"name"}
             }))).unwrap();
             let reply = next_reply(&mut reader);
             tool(&reply, Some("store_unavailable"), true);
@@ -9801,8 +7935,8 @@ async fn mcp_find_linked_selected_success_cancel_and_final_root() {
             json!(id),
             "tools/call",
             json!({
-                "name":"trellis_find_symbols",
-                "arguments":{"schemaVersion":1,"workspace":linked,"query":"held"}
+                "name":"trellis_search",
+                "arguments":{"schemaVersion":1,"workspace":linked,"query":"held","match":"name"}
             }),
         )
     };
@@ -9812,8 +7946,7 @@ async fn mcp_find_linked_selected_success_cancel_and_final_root() {
     let envelope = &reply["result"]["structuredContent"];
     assert_eq!(envelope["workspace"], json!(linked), "{reply}");
     assert!(envelope["catchingUp"].is_boolean());
-    assert_eq!(envelope["data"]["symbols"][0]["name"], "held");
-    assert_eq!(envelope["data"]["provenance"].as_array().unwrap().len(), 1);
+    assert_eq!(envelope["data"]["hits"][0]["name"], "held");
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
@@ -9964,7 +8097,7 @@ async fn mcp_find_cold_coordinator_admits_prior_head_only_under_configured_roots
             json!(id),
             "tools/call",
             json!({
-                "name":"trellis_find_symbols","arguments":{"schemaVersion":1,"query":"Alpha"}
+                "name":"trellis_search","arguments":{"schemaVersion":1,"query":"Alpha","match":"name"}
             }),
         )
     };
@@ -10026,7 +8159,7 @@ async fn mcp_find_cold_coordinator_admits_prior_head_only_under_configured_roots
     tool(&reply, None, true);
     let envelope = &reply["result"]["structuredContent"];
     assert_eq!(envelope["catchingUp"], true);
-    assert_eq!(envelope["data"]["symbols"][0]["name"], "Alpha");
+    assert_eq!(envelope["data"]["hits"][0]["name"], "Alpha");
     assert_eq!(
         envelope["evidenceBasis"],
         json!({
@@ -10056,8 +8189,8 @@ async fn mcp_find_linked_selected_deadline_after_admission_keeps_resolved_shape(
             json!(1),
             "tools/call",
             json!({
-                "name":"trellis_find_symbols",
-                "arguments":{"schemaVersion":1,"workspace":linked,"query":"held"}
+                "name":"trellis_search",
+                "arguments":{"schemaVersion":1,"workspace":linked,"query":"held","match":"name"}
             })
         )
     )
@@ -10080,313 +8213,6 @@ async fn mcp_find_linked_selected_deadline_after_admission_keeps_resolved_shape(
         "{reply}"
     );
     drop(reader);
-    drop(client);
-    session.join().unwrap().unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_declaration_selected_identity_and_measured_record() {
-    use std::os::unix::net::UnixStream;
-    use trellis::daemon::registry::CheckoutRegistry;
-    use trellis::store::{
-        Store,
-        topology::{TopologyRoots, WorkspaceIdentity},
-    };
-    let temp = tempfile::tempdir().unwrap();
-    let root = checkout(temp.path());
-    fs::write(
-        root.join("a.js"),
-        "function Alpha(first, second) {\r\n return first;\r\n}\r\n",
-    )
-    .unwrap();
-    fs::write(root.join("empty.js"), "").unwrap();
-    let identity = WorkspaceIdentity::discover(Some(&root), &root)
-        .unwrap()
-        .attach_marker()
-        .unwrap();
-    let store = trellis::testing::retry_admission(|| Store::open_for_tests(temp.path(), &root));
-    store.mcp_prepare_virgin_queue_for_tests().unwrap();
-    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (graph, native, capture) = trellis::indexer::index_workspace_bundle(
-        &trellis::indexer::IndexOptions::new(root.clone()),
-        store.root_id(),
-        &cancel,
-        |_| {},
-    )
-    .unwrap();
-    let writer = store.publication_for_tests().unwrap();
-    store
-        .publish_native(
-            &graph,
-            &capture,
-            &native,
-            &writer,
-            store.index_baseline().unwrap(),
-            &cancel,
-        )
-        .unwrap();
-    drop(writer);
-    drop(store);
-    let topology =
-        TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
-    let mut registry = CheckoutRegistry::with_roots(topology);
-    registry.attach_launch(143, &identity).unwrap();
-    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
-    let (release_tx, release_rx) = mpsc::sync_channel(1);
-    let release_rx = std::sync::Mutex::new(release_rx);
-    registry.set_next_startup_hook_for_tests(std::sync::Arc::new(move || {
-        entered_tx.send(()).unwrap();
-        release_rx
-            .lock()
-            .unwrap()
-            .recv_timeout(trellis::testing::HANG_BACKSTOP)
-            .unwrap();
-    }));
-    registry.activate(&identity.root_key).unwrap();
-    entered_rx
-        .recv_timeout(trellis::testing::HANG_BACKSTOP)
-        .unwrap();
-    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    let (mut client, server) = UnixStream::pair().unwrap();
-    client
-        .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
-        .unwrap();
-    let handle = tokio::runtime::Handle::current();
-    let session = std::thread::spawn(move || {
-        trellis::mcp::run_socket(
-            trellis::mcp::OpenedWorkspace::new(identity)
-                .with_tool_set(trellis::mcp::catalog::ToolSet::All)
-                .with_call_workers_for_tests(Default::default()),
-            server,
-            registry,
-            143,
-            handle,
-        )
-    });
-    let ask = |client: &mut UnixStream, id: i64, name: &str, args: Value| -> Value {
-        writeln!(
-            client,
-            "{}",
-            modern(
-                json!(id),
-                "tools/call",
-                json!({"name":name,"arguments":args})
-            )
-        )
-        .unwrap();
-        let mut line = String::new();
-        BufReader::new(client.try_clone().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        serde_json::from_str(&line).unwrap()
-    };
-    let found = ask(
-        &mut client,
-        1,
-        "trellis_find_symbols",
-        json!({"schemaVersion":1,"query":"Alpha"}),
-    );
-    tool(&found, None, true);
-    let symbol = &found["result"]["structuredContent"]["data"]["symbols"][0];
-    let id = symbol["symbolId"].as_str().unwrap();
-    let inspected = ask(
-        &mut client,
-        2,
-        "trellis_declaration",
-        json!({"schemaVersion":1,"symbolId":id}),
-    );
-    tool(&inspected, None, true);
-    let envelope = &inspected["result"]["structuredContent"];
-    assert_eq!(
-        envelope["catchingUp"], true,
-        "validated prior head during H"
-    );
-    assert_eq!(envelope["data"]["declaration"]["syntaxId"], id);
-    assert_eq!(envelope["data"]["displayKey"], "a.js#Alpha");
-    let declaration_data = &envelope["data"];
-    for field in ["document", "revisionId", "provenanceId"] {
-        assert!(declaration_data["declaration"].get(field).is_none());
-    }
-    assert!(declaration_data.get("contentHash").is_none());
-    let version = emitted_document(declaration_data, declaration_data);
-    let proof = &declaration_data["provenance"][0];
-    assert_eq!(version["document"], proof["document"]);
-    assert_eq!(version["revisionId"], proof["revisionId"]);
-    assert_eq!(version["contentHash"], proof["contentHash"]);
-    assert_eq!(version["provenanceId"], proof["id"]);
-    assert_eq!(declaration_data["lines"], json!({"start":1,"end":3}));
-    assert_eq!(symbol["lines"], json!({"start":1,"end":3}));
-    assert_eq!(
-        emitted_document(&envelope["data"], &envelope["data"])["contentHash"],
-        emitted_document(&found["result"]["structuredContent"]["data"], symbol)["contentHash"]
-    );
-    assert_eq!(envelope["data"]["coverage"].as_array().unwrap().len(), 1);
-    assert_eq!(envelope["data"]["provenance"].as_array().unwrap().len(), 1);
-    let found_envelope = &found["result"]["structuredContent"];
-    for (request_id, source_envelope, item) in [
-        (5, found_envelope, symbol),
-        (6, envelope, &envelope["data"]),
-    ] {
-        let source_data = &source_envelope["data"];
-        let entry = emitted_document(source_data, item);
-        let selected = ask(
-            &mut client,
-            request_id,
-            "trellis_read_source",
-            json!({
-                "schemaVersion":1,"path":entry["document"]["path"],
-                "startLine":item["lines"]["start"],"endLine":item["lines"]["end"],
-                "expectedBasis":source_envelope["evidenceBasis"],
-                "expectedContentHash":entry["contentHash"]
-            }),
-        );
-        tool(&selected, None, true);
-        let selected_range = &selected["result"]["structuredContent"]["data"]["byteRange"];
-        let range = if request_id == 5 {
-            &item["range"]
-        } else {
-            &item["declaration"]["range"]
-        };
-        assert!(selected_range["start"].as_u64().unwrap() <= range["start"].as_u64().unwrap());
-        assert!(range["end"].as_u64().unwrap() <= selected_range["end"].as_u64().unwrap());
-    }
-    assert_eq!(
-        envelope["data"]["declaration"]["header"]["parameters"][0]["name"],
-        "first"
-    );
-    assert_eq!(
-        envelope["data"]["declaration"]["header"]["parameters"][1]["name"],
-        "second"
-    );
-    assert!(declaration_data.get("body").is_none());
-    let body_args = |include_body| {
-        json!({"schemaVersion":1,"symbolId":id,"expectedBasis":envelope["evidenceBasis"],
-            "includeBody":include_body})
-    };
-    let disabled = ask(&mut client, 2, "trellis_declaration", body_args(false));
-    assert_eq!(&disabled["result"]["structuredContent"], envelope);
-    // Startup is held at H, so a live edit cannot replace the admitted snapshot.
-    let original = fs::read_to_string(root.join("a.js")).unwrap();
-    fs::write(root.join("a.js"), "function Alpha() { return 'live'; }\n").unwrap();
-    let with_body = ask(&mut client, 10, "trellis_declaration", body_args(true));
-    tool(&with_body, None, true);
-    let source = ask(
-        &mut client,
-        11,
-        "trellis_read_source",
-        json!({"schemaVersion":1,"path":"a.js","startLine":1,"endLine":3,
-            "expectedBasis":envelope["evidenceBasis"],"expectedContentHash":version["contentHash"]}),
-    );
-    tool(&source, None, true);
-    assert_eq!(
-        source["result"]["structuredContent"]["data"]["text"],
-        original
-    );
-    assert_eq!(
-        with_body["result"]["structuredContent"]["data"]["body"],
-        json!({"text":source["result"]["structuredContent"]["data"]["text"],
-            "truncated":false,"omittedLines":0})
-    );
-    fs::write(root.join("a.js"), original).unwrap();
-    let found = ask(
-        &mut client,
-        3,
-        "trellis_find_symbols",
-        json!({"schemaVersion":1,"query":"sid:v1:"}),
-    );
-    tool(&found, None, true);
-    let empty_module =
-        found["result"]["structuredContent"]["data"]["symbols"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|symbol| {
-                emitted_document(&found["result"]["structuredContent"]["data"], symbol)["document"]
-                    ["path"]
-                    == "empty.js"
-            })
-            .expect("empty-file module declaration");
-    assert_eq!(empty_module["range"], json!({"start":0,"end":0}));
-    assert!(empty_module["lines"].is_null());
-    let empty_declaration = ask(
-        &mut client,
-        7,
-        "trellis_declaration",
-        json!({"schemaVersion":1,"symbolId":empty_module["symbolId"],"includeBody":true}),
-    );
-    tool(&empty_declaration, None, true);
-    assert!(empty_declaration["result"]["structuredContent"]["data"]["lines"].is_null());
-    assert_eq!(
-        empty_declaration["result"]["structuredContent"]["data"]["body"],
-        json!({"text":"","truncated":false,"omittedLines":0})
-    );
-    let empty_version = emitted_document(
-        &empty_declaration["result"]["structuredContent"]["data"],
-        &empty_declaration["result"]["structuredContent"]["data"],
-    );
-    let no_line = ask(
-        &mut client,
-        8,
-        "trellis_read_source",
-        json!({
-            "schemaVersion":1,"path":"empty.js","startLine":1,"endLine":1,
-            "expectedBasis":empty_declaration["result"]["structuredContent"]["evidenceBasis"],
-            "expectedContentHash":empty_version["contentHash"]
-        }),
-    );
-    tool(&no_line, Some("range_too_large"), true);
-    let unnamed = found["result"]["structuredContent"]["data"]["symbols"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["name"].is_null() && emitted_document(&found["result"]["structuredContent"]["data"], s)["document"]["path"] == "a.js")
-        .expect("selected unnamed module");
-    let inspected = ask(
-        &mut client,
-        4,
-        "trellis_declaration",
-        json!({
-            "schemaVersion":1,"symbolId":unnamed["symbolId"]
-        }),
-    );
-    tool(&inspected, None, true);
-    let module_data = &inspected["result"]["structuredContent"]["data"];
-    assert_eq!(module_data["lines"], json!({"start":1,"end":3}));
-    assert_eq!(unnamed["lines"], module_data["lines"]);
-    let version = emitted_document(module_data, module_data);
-    let complete = ask(
-        &mut client,
-        9,
-        "trellis_read_source",
-        json!({
-            "schemaVersion":1,"path":"a.js","startLine":1,"endLine":3,
-            "expectedBasis":inspected["result"]["structuredContent"]["evidenceBasis"],
-            "expectedContentHash":version["contentHash"]
-        }),
-    );
-    tool(&complete, None, true);
-    let selected_end = complete["result"]["structuredContent"]["data"]["byteRange"]["end"]
-        .as_u64()
-        .unwrap();
-    assert_eq!(
-        selected_end,
-        module_data["declaration"]["range"]["end"].as_u64().unwrap()
-    );
-    assert_eq!(
-        selected_end as usize,
-        fs::read(root.join("a.js")).unwrap().len()
-    );
-    assert_eq!(
-        inspected["result"]["structuredContent"]["data"]["displayKey"],
-        format!(
-            "a.js#{}@{}",
-            unnamed["kind"].as_str().unwrap(),
-            unnamed["range"]["start"].as_u64().unwrap()
-        )
-    );
-    // All pinned W5 reads above must use the validated prior head while H is held.
-    // Releasing startup reconciliation earlier may publish a new basis mid-test.
-    release_tx.send(()).unwrap();
     drop(client);
     session.join().unwrap().unwrap();
 }
@@ -10531,100 +8357,6 @@ fn mcp_declaration_corrupt_required_proof_refuses_whole_result() {
     }
 }
 
-#[test]
-fn mcp_declaration_rejects_noncanonical_id_before_read() {
-    use trellis::mcp::tools::validate;
-    for invalid in [
-        "sid:v1:ABCDEF0123456789abcdef0123456789",
-        "sid:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "sid:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaag",
-    ] {
-        assert_eq!(
-            validate(
-                "trellis_declaration",
-                Some(&json!({
-                    "schemaVersion":1,"symbolId":invalid
-                }))
-            ),
-            Err("invalid_request")
-        );
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_declaration_refuses_oversized_whole_wire_dto() {
-    use trellis::daemon::registry::CheckoutRegistry;
-    use trellis::store::{
-        Store,
-        topology::{TopologyRoots, WorkspaceIdentity},
-    };
-    let temp = tempfile::tempdir().unwrap();
-    let root = checkout(temp.path());
-    let name = format!("Alpha{}", "a".repeat(20_000));
-    fs::write(root.join("a.js"), format!("function {name}() {{}}\n")).unwrap();
-    let identity = WorkspaceIdentity::discover(Some(&root), &root)
-        .unwrap()
-        .attach_marker()
-        .unwrap();
-    let store = trellis::testing::retry_admission(|| Store::open_for_tests(temp.path(), &root));
-    store.mcp_prepare_virgin_queue_for_tests().unwrap();
-    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (graph, native, capture) = trellis::indexer::index_workspace_bundle(
-        &trellis::indexer::IndexOptions::new(root.clone()),
-        store.root_id(),
-        &cancel,
-        |_| {},
-    )
-    .unwrap();
-    let writer = store.publication_for_tests().unwrap();
-    store
-        .publish_native(
-            &graph,
-            &capture,
-            &native,
-            &writer,
-            store.index_baseline().unwrap(),
-            &cancel,
-        )
-        .unwrap();
-    drop(writer);
-    let id = store
-        .evidence_response()
-        .unwrap()
-        .mcp_find("Alpha", 1, None)
-        .unwrap()
-        .symbols[0]
-        .declaration
-        .syntax_id
-        .clone();
-    drop(store);
-    let topology =
-        TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
-    let mut registry = CheckoutRegistry::with_roots(topology);
-    registry.attach_launch(143, &identity).unwrap();
-    registry.activate(&identity.root_key).unwrap();
-    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 143, None);
-    writeln!(
-        client,
-        "{}",
-        modern(
-            json!(1),
-            "tools/call",
-            json!({
-                "name":"trellis_declaration", "arguments":{"schemaVersion":1,"symbolId":id}
-            })
-        )
-    )
-    .unwrap();
-    let response = next_reply(&mut reader);
-    tool(&response, Some("range_too_large"), true);
-    assert!(response["result"]["structuredContent"]["data"].is_null());
-    drop(reader);
-    drop(client);
-    session.join().unwrap().unwrap();
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_declaration_cold_head_precedes_complete_pin_conflict() {
     use trellis::daemon::registry::CheckoutRegistry;
@@ -10643,8 +8375,8 @@ async fn mcp_declaration_cold_head_precedes_complete_pin_conflict() {
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     let (mut client, mut reader, session) = socket_session(&identity, &registry, 143, None);
     writeln!(client, "{}", modern(json!(1), "tools/call", json!({
-        "name":"trellis_declaration", "arguments":{"schemaVersion":1,
-        "symbolId":format!("sid:v1:{}", "0".repeat(32)),
+        "name":"trellis_explore", "arguments":{"schemaVersion":1,
+        "target":format!("sid:v1:{}", "0".repeat(32)),
         "expectedBasis":{"indexGeneration":"123e4567-e89b-42d3-a456-426614174000","indexRevision":1}}
     }))).unwrap();
     let response = next_reply(&mut reader);
@@ -10716,6 +8448,7 @@ async fn mcp_outgoing_selected_direct_calls_and_unresolved_hints() {
         .recv_timeout(trellis::testing::HANG_BACKSTOP)
         .unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
+    architecture_built_while_held(&registry, &identity).await;
     let (mut client, mut reader, session) = socket_session(&identity, &registry, 300, None);
     let ask = |client: &mut std::os::unix::net::UnixStream,
                reader: &mut BufReader<std::os::unix::net::UnixStream>,
@@ -10738,53 +8471,51 @@ async fn mcp_outgoing_selected_direct_calls_and_unresolved_hints() {
         &mut client,
         &mut reader,
         1,
-        "trellis_find_symbols",
-        json!({"schemaVersion":1,"query":"Alpha"}),
+        "trellis_search",
+        json!({"schemaVersion":1,"query":"Alpha","match":"name"}),
     );
     tool(&found, None, true);
-    let symbol_id = &found["result"]["structuredContent"]["data"]["symbols"][0]["symbolId"];
+    let symbol_id = &found["result"]["structuredContent"]["data"]["hits"][0]["target"];
     let response = ask(
         &mut client,
         &mut reader,
         2,
-        "trellis_outgoing_calls",
-        json!({"schemaVersion":1,"symbolId":symbol_id}),
+        "trellis_explore",
+        json!({"schemaVersion":1,"target":symbol_id,"aspects":["callees"],"detail":"full"}),
     );
     tool(&response, None, true);
-    let data = &response["result"]["structuredContent"]["data"];
     assert_eq!(response["result"]["structuredContent"]["catchingUp"], true);
-    assert_eq!(data["calls"].as_array().unwrap().len(), 1);
-    assert_eq!(data["calls"][0]["calleeText"], "Beta");
-    let call = &data["calls"][0];
-    let document = emitted_document(data, call);
-    let lines = &call["lines"];
-    assert!(lines["start"].as_u64().unwrap() <= lines["end"].as_u64().unwrap());
+    let calls = explore_rows(&response, "outgoing_call");
+    assert_eq!(calls.len(), 1);
+    let call = calls[0];
+    assert_eq!(call["calleeText"], "Beta");
+    assert_eq!(call["disposition"], "unresolved");
+    assert!(call["binding"].is_null());
+    // The call's lines are the source lines that hold its byte range.
     let selected_source = ask(
         &mut client,
         &mut reader,
         4,
-        "trellis_read_source",
-        json!({
-            "schemaVersion":1,"path":document["document"]["path"],
-            "startLine":lines["start"],"endLine":lines["end"],
-            "expectedBasis":response["result"]["structuredContent"]["evidenceBasis"],
-            "expectedContentHash":document["contentHash"]
-        }),
+        "trellis_explore",
+        json!({"schemaVersion":1,"target":"a.js","kind":"file","aspects":["source"],"detail":"full",
+            "expectedBasis":response["result"]["structuredContent"]["basis"]}),
     );
     tool(&selected_source, None, true);
-    let returned = &selected_source["result"]["structuredContent"]["data"]["byteRange"];
-    assert!(returned["start"].as_u64().unwrap() <= call["range"]["start"].as_u64().unwrap());
-    assert!(returned["end"].as_u64().unwrap() >= call["range"]["end"].as_u64().unwrap());
-    assert_eq!(data["calls"][0]["disposition"], "unresolved");
-    assert!(data["calls"][0]["binding"].is_null());
+    let line = explore_rows(&selected_source, "source_line")
+        .into_iter()
+        .find(|line| line["startLine"] == call["lines"]["start"])
+        .expect("the call's line");
+    assert_eq!(call["lines"]["start"], call["lines"]["end"]);
+    assert!(line["byteRange"]["start"].as_u64() <= call["range"]["start"].as_u64());
+    assert!(line["byteRange"]["end"].as_u64() >= call["range"]["end"].as_u64());
     let mut stale = found["result"]["structuredContent"]["evidenceBasis"].clone();
     stale["indexRevision"] = json!(stale["indexRevision"].as_u64().unwrap() + 1);
     let refused = ask(
         &mut client,
         &mut reader,
         3,
-        "trellis_outgoing_calls",
-        json!({"schemaVersion":1,"symbolId":format!("sid:v1:{}","0".repeat(32)),"expectedBasis":stale}),
+        "trellis_explore",
+        json!({"schemaVersion":1,"target":format!("sid:v1:{}","0".repeat(32)),"aspects":["callees"],"expectedBasis":stale}),
     );
     tool(&refused, Some("revision_conflict"), true);
     assert_eq!(
@@ -10797,275 +8528,25 @@ async fn mcp_outgoing_selected_direct_calls_and_unresolved_hints() {
     session.join().unwrap().unwrap();
 }
 
-fn mcp_outgoing_fixture(files: &[(&str, &str)], owner: &str, limit: Option<usize>) -> Value {
-    mcp_outgoing_fixture_with_budget(files, owner, limit, None)
-}
-
-fn mcp_outgoing_fixture_with_budget(
-    files: &[(&str, &str)],
-    owner: &str,
-    limit: Option<usize>,
-    advance_hints: Option<Vec<(&'static str, u64)>>,
-) -> Value {
-    mcp_outgoing_wire_fixture(files, owner, limit, advance_hints, false, false).0
-}
-
-fn mcp_outgoing_wire_fixture(
-    files: &[(&str, &str)],
-    owner: &str,
-    limit: Option<usize>,
-    advance_hints: Option<Vec<(&'static str, u64)>>,
-    legacy: bool,
-    check_selected_after_hints: bool,
-) -> (Value, Vec<u8>) {
-    mcp_outgoing_wire_fixture_delayed(
-        files,
-        owner,
-        limit,
-        advance_hints,
-        legacy,
-        check_selected_after_hints,
-        OutgoingFixtureTiming::default(),
-    )
-}
-
-#[derive(Default)]
-struct OutgoingFixtureTiming {
-    /// Virtual time between preparing the call and accepting it; needs
-    /// `paused_call_clock`.
-    accept_delay: Duration,
-    call_deadline: Option<Duration>,
-    /// One paused clock times both the call deadline and the hint budget, as
-    /// in production, so real elapsed time cannot move either (#1770).
-    paused_call_clock: bool,
-}
-
-/// As `mcp_outgoing_wire_fixture`, accepting the call `accept_delay` of
-/// virtual time later, so a test can show the hint budget and the call
-/// deadline do not depend on acceptance timing (#131).
-fn mcp_outgoing_wire_fixture_delayed(
-    files: &[(&str, &str)],
-    owner: &str,
-    limit: Option<usize>,
-    advance_hints: Option<Vec<(&'static str, u64)>>,
-    legacy: bool,
-    check_selected_after_hints: bool,
-    timing: OutgoingFixtureTiming,
-) -> (Value, Vec<u8>) {
-    use trellis::daemon::registry::CheckoutRegistry;
-    use trellis::store::{
-        Store,
-        topology::{TopologyRoots, WorkspaceIdentity},
-    };
-    let temp = tempfile::tempdir().unwrap();
-    let root = checkout(temp.path());
-    for (path, text) in files {
-        fs::write(root.join(path), text).unwrap();
-    }
-    let identity = WorkspaceIdentity::discover(Some(&root), &root)
-        .unwrap()
-        .attach_marker()
-        .unwrap();
-    let store = trellis::testing::retry_admission(|| Store::open_for_tests(temp.path(), &root));
-    store.mcp_prepare_virgin_queue_for_tests().unwrap();
-    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (graph, native, capture) = trellis::indexer::index_workspace_bundle(
-        &trellis::indexer::IndexOptions::new(root.clone()),
-        store.root_id(),
-        &cancel,
-        |_| {},
-    )
-    .unwrap();
-    let writer = store.publication_for_tests().unwrap();
-    store
-        .publish_native(
-            &graph,
-            &capture,
-            &native,
-            &writer,
-            store.index_baseline().unwrap(),
-            &cancel,
-        )
-        .unwrap();
-    drop(writer);
-    drop(store);
-    let topology =
-        TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
-    let mut registry = CheckoutRegistry::with_roots(topology);
-    registry.attach_launch(301, &identity).unwrap();
-    let runtime = registry.activate(&identity.root_key).unwrap();
-    if check_selected_after_hints {
-        // The virgin fixture can briefly request normal startup reconciliation.
-        // Prove a clean admitted head before attributing recovery to optional work.
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                tokio::time::timeout(trellis::testing::HANG_BACKSTOP, async {
-                    loop {
-                        if let Ok((selected, catching_up)) = runtime.evidence_response()
-                            && selected.finish(()).is_ok()
-                            && !catching_up
-                            && !runtime.mcp_recovery_pending_for_tests().unwrap()
-                        {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                    }
-                })
-                .await
-                .expect("outgoing fixture did not settle its clean head");
-            });
-        });
-    }
-    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    let mut hooks = if timing.paused_call_clock {
-        // A past origin makes any accidental real-clock check fail immediately.
-        runtime.freeze_mcp_call_clock_for_tests(
-            std::time::Instant::now() - trellis::mcp::CALL_DEADLINE,
-        );
-        let clock = runtime.clone();
-        trellis::mcp::TransportHooksForTests {
-            paused_clock_for_tests: Some(std::sync::Arc::new(move || {
-                clock.mcp_call_clock_now_for_tests()
-            })),
-            ..Default::default()
-        }
-    } else {
-        trellis::mcp::TransportHooksForTests::default()
-    };
-    // The hint stages are this connection's own barrier, never process
-    // environment that the other tests in this binary read (#869).
-    let hint_barrier = advance_hints.map(|stages| {
-        let path = temp.path().join("hint.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        listener.set_nonblocking(false).unwrap();
-        let barrier = trellis::testing::PhaseBarrier::new(stages[0].0, &path);
-        hooks.scope.phase = Some(barrier.clone());
-        (stages, listener, barrier)
-    });
-    let (mut client, mut reader, session) =
-        hooked_session(&identity, &registry, 301, timing.call_deadline, hooks);
-    if legacy {
-        writeln!(
-            client,
-            "{}",
-            request(
-                json!(0),
-                "initialize",
-                fixture()["legacyInitialize"].clone()
-            )
-        )
-        .unwrap();
-        assert_eq!(
-            next_reply(&mut reader)["result"]["protocolVersion"],
-            "2025-11-25"
-        );
-        writeln!(
-            client,
-            "{}",
-            json!({"jsonrpc":"2.0","method":"notifications/initialized"})
-        )
-        .unwrap();
-    }
-    writeln!(
-        client,
-        "{}",
-        call(
-            legacy,
-            json!(1),
-            "trellis_find_symbols",
-            json!({"schemaVersion":1,"query":owner})
-        )
-    )
-    .unwrap();
-    let found = next_reply(&mut reader);
-    tool(&found, None, !legacy);
-    let symbols = found["result"]["structuredContent"]["data"]["symbols"]
-        .as_array()
-        .unwrap();
-    let symbol = symbols.iter().find(|s| s["name"] == owner).unwrap();
-    let mut args = json!({"schemaVersion":1,"symbolId":symbol["symbolId"]});
-    if let Some(limit) = limit {
-        args["limit"] = json!(limit);
-    }
-    if check_selected_after_hints {
-        assert!(
-            !runtime.mcp_recovery_pending_for_tests().unwrap(),
-            "fixture starts with pending recovery"
-        );
-    }
-    if timing.paused_call_clock {
-        // The hint clock reads the paused call clock; the acceptance delay
-        // passes on that clock before the call's frame is read.
-        runtime.advance_mcp_clock_for_tests(timing.accept_delay);
-    } else {
-        assert!(
-            timing.accept_delay.is_zero(),
-            "an acceptance delay needs the paused call clock"
-        );
-        runtime.freeze_mcp_hint_clock_for_tests();
-    }
-    let runtime_after_hints = runtime.clone();
-    let budget_gate = if let Some((stages, listener, barrier)) = hint_barrier {
-        Some(std::thread::spawn(move || {
-            for (index, (stage, millis)) in stages.iter().enumerate() {
-                let mut gate = trellis::testing::accept_within_backstop(&listener);
-                let mut received = String::new();
-                BufReader::new(gate.try_clone().unwrap())
-                    .read_line(&mut received)
-                    .unwrap();
-                assert_eq!(received, format!("{stage}\n"));
-                runtime.advance_mcp_clock_for_tests(Duration::from_millis(*millis));
-                if let Some((next_stage, _)) = stages.get(index + 1) {
-                    barrier.set_stages(next_stage);
-                }
-                gate.write_all(b"!").unwrap();
-            }
-        }))
-    } else {
-        None
-    };
-    writeln!(
-        client,
-        "{}",
-        call(legacy, json!(2), "trellis_outgoing_calls", args)
-    )
-    .unwrap();
-    let mut frame = Vec::new();
-    reader.read_until(b'\n', &mut frame).unwrap();
-    assert_eq!(
-        frame.last(),
-        Some(&b'\n'),
-        "response must be a complete frame"
+/// The reply of Explore's callees of `owner`, by its search target.
+async fn explored_callees(files: &[(&str, &str)], owner: &str) -> Value {
+    let checkout = crate::explore_catalog::Checkout::with_files(files).await;
+    let mut session = checkout.session();
+    let found = session.ask(
+        "trellis_search",
+        json!({"schemaVersion":1,"query":owner,"match":"name"}),
     );
-    let response: Value = serde_json::from_slice(&frame).unwrap();
-    if let Some(gate) = budget_gate {
-        gate.join().unwrap();
-    }
-    if check_selected_after_hints {
-        assert!(
-            !runtime_after_hints
-                .mcp_recovery_pending_for_tests()
-                .unwrap(),
-            "optional expiry must not mark recovery"
-        );
-        let (selected, _) = runtime_after_hints.evidence_response().unwrap();
-        let found = selected.mcp_find(owner, 20, None).unwrap();
-        assert!(
-            found
-                .symbols
-                .iter()
-                .any(|symbol| symbol.declaration.name.as_deref() == Some(owner))
-        );
-        selected.finish(()).unwrap();
-    }
-    drop(reader);
-    drop(client);
-    session.join().unwrap().unwrap();
-    (response, frame)
+    let hits = found["data"]["hits"].as_array().unwrap();
+    let hit = hits.iter().find(|hit| hit["name"] == owner).unwrap();
+    session.request(
+        "tools/call",
+        json!({"name":"trellis_explore","arguments":{"schemaVersion":1,"target":hit["target"],
+            "aspects":["callees"],"detail":"full"}}),
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_corrupt_find_declaration_outgoing_omit_current_basis_but_stale_pin_conflicts() {
+async fn mcp_corrupt_reads_omit_current_basis_but_stale_pin_conflicts() {
     use trellis::daemon::registry::CheckoutRegistry;
     use trellis::store::{
         Store,
@@ -11166,16 +8647,16 @@ async fn mcp_corrupt_find_declaration_outgoing_omit_current_basis_but_stale_pin_
             }
             for (name, base) in [
                 (
-                    "trellis_find_symbols",
-                    json!({"schemaVersion":1,"query":"Alpha"}),
+                    "trellis_search",
+                    json!({"schemaVersion":1,"query":"Alpha","match":"name"}),
                 ),
                 (
-                    "trellis_declaration",
-                    json!({"schemaVersion":1,"symbolId":id}),
+                    "trellis_explore",
+                    json!({"schemaVersion":1,"target":id,"aspects":["declaration"]}),
                 ),
                 (
-                    "trellis_outgoing_calls",
-                    json!({"schemaVersion":1,"symbolId":id}),
+                    "trellis_explore",
+                    json!({"schemaVersion":1,"target":id,"aspects":["callees"]}),
                 ),
             ] {
                 let mut args = base;
@@ -11271,6 +8752,7 @@ async fn mcp_wire_valid_basis_and_uint_are_not_silently_dropped() {
     .await
     .expect("runtime did not complete startup");
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
+    architecture_built(&registry, &identity).await;
     for legacy in [false, true] {
         let (mut client, mut reader, session) = socket_session(&identity, &registry, 370, None);
         if legacy {
@@ -11302,27 +8784,27 @@ async fn mcp_wire_valid_basis_and_uint_are_not_silently_dropped() {
             reply["result"]["structuredContent"].clone()
         };
         let found = ask(
-            "trellis_find_symbols",
-            json!({"schemaVersion":1,"query":"Owner"}),
+            "trellis_search",
+            json!({"schemaVersion":1,"query":"Owner","match":"name"}),
         );
         let pin = found["evidenceBasis"].clone();
-        let id = found["data"]["symbols"][0]["symbolId"].clone();
+        let id = found["data"]["hits"][0]["target"].clone();
         let requests = [
             (
-                "trellis_find_symbols",
-                json!({"schemaVersion":1,"query":"Target"}),
+                "trellis_search",
+                json!({"schemaVersion":1,"query":"Target","match":"name"}),
             ),
             (
-                "trellis_declaration",
-                json!({"schemaVersion":1,"symbolId":id}),
+                "trellis_show",
+                json!({"schemaVersion":1,"target":"a.js","kind":"file","line":1}),
             ),
             (
-                "trellis_outgoing_calls",
-                json!({"schemaVersion":1,"symbolId":id}),
+                "trellis_explore",
+                json!({"schemaVersion":1,"target":id,"aspects":["callees"]}),
             ),
             (
-                "trellis_read_source",
-                json!({"schemaVersion":1,"path":"a.js","startLine":1,"endLine":1}),
+                "trellis_explore",
+                json!({"schemaVersion":1,"target":"a.js","kind":"file","aspects":["source"]}),
             ),
         ];
         for (name, base) in requests {
@@ -11338,6 +8820,14 @@ async fn mcp_wire_valid_basis_and_uint_are_not_silently_dropped() {
                 let mut args = base.clone();
                 args["expectedBasis"] = stale.clone();
                 let envelope = ask(name, args);
+                // Show answers a passed pin as an outcome, not as an error.
+                if name == "trellis_show" {
+                    assert_eq!(
+                        envelope["data"]["outcome"], "stale",
+                        "{legacy} {name} stale={stale}: {envelope}"
+                    );
+                    continue;
+                }
                 assert_eq!(
                     envelope["error"]["code"], "revision_conflict",
                     "{legacy} {name} stale={stale}: {envelope}"
@@ -11353,50 +8843,44 @@ async fn mcp_wire_valid_basis_and_uint_are_not_silently_dropped() {
             .unwrap();
             let envelope = ask(name, args);
             assert!(
-                envelope.get("data").is_some(),
+                envelope.get("data").is_some() && envelope["data"]["outcome"] != "stale",
                 "{legacy} {name}: {envelope}"
             );
         }
-        for (name, args, expected_count) in [
-            (
-                "trellis_find_symbols",
-                serde_json::from_str::<Value>(
-                    r#"{"schemaVersion":1,"query":"Target","limit":1.0}"#,
-                )
-                .unwrap(),
-                1,
-            ),
-            (
-                "trellis_outgoing_calls",
-                serde_json::from_str::<Value>(&format!(
-                    r#"{{"schemaVersion":1,"symbolId":"{}","limit":2e0}}"#,
-                    id.as_str().unwrap()
-                ))
-                .unwrap(),
-                2,
-            ),
-        ] {
-            let envelope = ask(name, args);
-            let items = if name == "trellis_find_symbols" {
-                &envelope["data"]["symbols"]
-            } else {
-                &envelope["data"]["calls"]
-            };
-            assert_eq!(
-                items.as_array().map(Vec::len),
-                Some(expected_count),
-                "{legacy}: {envelope}"
-            );
-        }
-        let lines = serde_json::from_str::<Value>(
-            r#"{"schemaVersion":1,"path":"a.js","startLine":1.0,"endLine":10e-1}"#,
-        )
-        .unwrap();
-        let envelope = ask("trellis_read_source", lines);
-        assert_eq!(
-            envelope["data"]["text"], "function Target0() {}\n",
-            "{legacy}: {envelope}"
+        let found = ask(
+            "trellis_search",
+            serde_json::from_str(
+                r#"{"schemaVersion":1,"query":"Target","match":"name","limit":1.0}"#,
+            )
+            .unwrap(),
         );
+        assert_eq!(
+            found["data"]["hits"].as_array().map(Vec::len),
+            Some(1),
+            "{legacy}: {found}"
+        );
+        let callees = ask(
+            "trellis_explore",
+            serde_json::from_str(&format!(
+                r#"{{"schemaVersion":1,"target":{id},"aspects":["callees"],"limit":2e0}}"#
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            callees["data"]["sections"][0]["rows"]
+                .as_array()
+                .map(Vec::len),
+            Some(2),
+            "{legacy}: {callees}"
+        );
+        let shown = ask(
+            "trellis_show",
+            serde_json::from_str(
+                r#"{"schemaVersion":1,"target":"a.js","kind":"file","line":10e-1}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(shown["data"]["outcome"], "no_viewer", "{legacy}: {shown}");
         drop(reader);
         drop(client);
         session.join().unwrap().unwrap();
@@ -11405,16 +8889,16 @@ async fn mcp_wire_valid_basis_and_uint_are_not_silently_dropped() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_outgoing_measured_escaped_identifier_matches_decoded_declaration() {
-    let reply = mcp_outgoing_fixture(
+    let reply = explored_callees(
         &[(
             "a.js",
             "function Target() {}\nfunction Owner() { obj.\\u{54}arget(); }\n",
         )],
         "Owner",
-        None,
-    );
+    )
+    .await;
     tool(&reply, None, true);
-    let call = &reply["result"]["structuredContent"]["data"]["calls"][0];
+    let call = explore_rows(&reply, "outgoing_call")[0];
     assert_eq!(call["calleeText"], "\\u{54}arget");
     assert_eq!(
         call["nativeCandidates"]["items"].as_array().unwrap().len(),
@@ -11425,17 +8909,14 @@ async fn mcp_outgoing_measured_escaped_identifier_matches_decoded_declaration() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_outgoing_nested_owner_and_compound_member_exclusion() {
-    let reply = mcp_outgoing_fixture(
+    let reply = explored_callees(
         &[(
             "a.js",
             "function Target() {}\nfunction Outer() { Target(); function Inner() { Target(); } obj.Target(); }\n",
         )],
-        "Outer",
-        None,
-    );
+        "Outer").await;
     tool(&reply, None, true);
-    let data = &reply["result"]["structuredContent"]["data"];
-    let calls = data["calls"].as_array().unwrap();
+    let calls = explore_rows(&reply, "outgoing_call");
     assert_eq!(
         calls.len(),
         2,
@@ -11457,7 +8938,7 @@ async fn mcp_outgoing_nested_owner_and_compound_member_exclusion() {
             .len(),
         1
     );
-    for call in calls {
+    for call in &calls {
         assert_eq!(call["disposition"], "unresolved");
         assert!(call["targetId"].is_null());
         assert!(call["binding"].is_null());
@@ -11465,22 +8946,16 @@ async fn mcp_outgoing_nested_owner_and_compound_member_exclusion() {
     assert!(
         calls[0]["range"]["start"].as_u64().unwrap() < calls[1]["range"]["start"].as_u64().unwrap()
     );
-    let inner = mcp_outgoing_fixture(
+    let inner = explored_callees(
         &[(
             "a.js",
             "function Target() {}\nfunction Outer() { function Inner() { Target(); } }\n",
         )],
         "Inner",
-        None,
-    );
+    )
+    .await;
     tool(&inner, None, true);
-    assert_eq!(
-        inner["result"]["structuredContent"]["data"]["calls"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(explore_rows(&inner, "outgoing_call").len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11494,19 +8969,17 @@ async fn mcp_outgoing_nine_hints_exact_omissions_and_language_scope() {
         .iter()
         .map(|(p, s)| (p.as_str(), s.as_str()))
         .collect();
-    let reply = mcp_outgoing_fixture(&borrowed, "Owner", None);
+    let reply = explored_callees(&borrowed, "Owner").await;
     tool(&reply, None, true);
     let envelope = &reply["result"]["structuredContent"];
-    let data = &envelope["data"];
-    let call = &data["calls"][0];
+    let data = &envelope["data"]["sections"][0]["meta"]["native"];
+    let call = explore_rows(&reply, "outgoing_call")[0];
     let hints = call["nativeCandidates"]["items"].as_array().unwrap();
     assert_eq!(hints.len(), 8, "{reply}");
     assert_eq!(call["nativeCandidates"]["omitted"], 1);
     assert_eq!(call["nativeCandidates"]["complete"], false);
-    // The eight-hint cap is reported per call, never as top-level truncation (#167).
+    // The eight-hint cap is reported per call, never as a cut section (#167).
     assert_eq!(envelope["truncated"], false);
-    assert_eq!(envelope["truncationReason"], Value::Null);
-    assert_eq!(envelope["partial"], true);
     assert_eq!(data["coverage"].as_array().unwrap().len(), 9);
     assert_eq!(data["provenance"].as_array().unwrap().len(), 9);
     assert_eq!(
@@ -11534,74 +9007,17 @@ async fn mcp_outgoing_nine_hints_exact_omissions_and_language_scope() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_outgoing_limit_truncation_preserves_call_first() {
-    let reply = mcp_outgoing_fixture(
-        &[(
-            "a.js",
-            "function Target() {}\nfunction Owner() { Target(); Target(); }\n",
-        )],
-        "Owner",
-        Some(1),
-    );
-    tool(&reply, None, true);
-    let envelope = &reply["result"]["structuredContent"];
-    assert_eq!(envelope["data"]["calls"].as_array().unwrap().len(), 1);
-    assert_eq!(envelope["truncationReason"], "limit");
-    assert_eq!(
-        envelope["data"]["calls"][0]["nativeCandidates"]["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(envelope["partial"], true);
-    assert_eq!(envelope["data"]["calls"][0]["binding"], Value::Null);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_outgoing_hooked_optional_budget_does_not_refuse_mandatory_calls() {
-    let reply = mcp_outgoing_fixture_with_budget(
-        &[(
-            "a.js",
-            "function Target() {}\nfunction Owner() { Target(); Target(); }\n",
-        )],
-        "Owner",
-        None,
-        Some(vec![("outgoing_hint", 1001)]),
-    );
-    tool(&reply, None, true);
-    let envelope = &reply["result"]["structuredContent"];
-    assert_eq!(envelope["data"]["calls"].as_array().unwrap().len(), 2);
-    for call in envelope["data"]["calls"].as_array().unwrap() {
-        assert_eq!(call["nativeCandidates"]["items"], json!([]));
-        assert!(call["nativeCandidates"]["omitted"].is_null());
-        assert_eq!(call["nativeCandidates"]["complete"], false);
-        assert_eq!(call["disposition"], "unresolved");
-    }
-    assert_eq!(
-        envelope["truncated"], false,
-        "unknown optional hints alone are not truncation"
-    );
-    assert_eq!(
-        envelope["partial"], true,
-        "unresolved boundary calls remain partial"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_outgoing_compound_expression_has_no_guessed_hint() {
-    let reply = mcp_outgoing_fixture(
+    let reply = explored_callees(
         &[(
             "a.js",
             "function Target() {}\nfunction Owner() { (obj.Target)(); Target(); }\n",
         )],
         "Owner",
-        None,
-    );
+    )
+    .await;
     tool(&reply, None, true);
-    let calls = reply["result"]["structuredContent"]["data"]["calls"]
-        .as_array()
-        .unwrap();
+    let calls = explore_rows(&reply, "outgoing_call");
     assert_eq!(calls.len(), 2);
     assert!(
         calls[0]["calleeRange"].is_null(),
@@ -11619,457 +9035,10 @@ async fn mcp_outgoing_compound_expression_has_no_guessed_hint() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_outgoing_response_bytes_call_prefix_before_global_hints() {
-    let mut files: Vec<(String, String)> = (0..9)
-        .map(|i| (format!("b{i}.js"), "function Target() {}\n".to_owned()))
-        .collect();
-    let mut source = "function Owner() {\n".to_owned();
-    for _ in 0..50 {
-        source.push_str(" Target();\n");
-    }
-    source.push_str("}\n");
-    files.push(("a.js".into(), source));
-    let borrowed: Vec<_> = files
-        .iter()
-        .map(|(p, s)| (p.as_str(), s.as_str()))
-        .collect();
-    // Byte ordering is independent of elapsed time.
-    let reply = mcp_outgoing_wire_fixture_delayed(
-        &borrowed,
-        "Owner",
-        Some(50),
-        None,
-        false,
-        false,
-        OutgoingFixtureTiming {
-            paused_call_clock: true,
-            ..Default::default()
-        },
-    )
-    .0;
-    tool(&reply, None, true);
-    let envelope = &reply["result"]["structuredContent"];
-    let calls = envelope["data"]["calls"].as_array().unwrap();
-    assert!(!calls.is_empty() && calls.len() <= 50);
-    if calls.len() == 50 {
-        assert!(
-            calls.iter().any(|call| {
-                call["nativeCandidates"]["omitted"]
-                    .as_u64()
-                    .is_some_and(|n| n > 0)
-            }),
-            "when all calls fit, optional candidates consume the remaining byte budget"
-        );
-    }
-    // Only calls cut for bytes truncate; clipped hints stay per call (#167).
-    let expected_reason = if calls.len() < 50 {
-        json!("response_bytes")
-    } else {
-        Value::Null
-    };
-    assert_eq!(envelope["truncationReason"], expected_reason);
-    let mut optional_budget_expired = false;
-    for (index, call) in calls.iter().enumerate() {
-        assert_eq!(call["ordinal"], json!(index));
-        assert_eq!(call["disposition"], "unresolved");
-        let candidates = &call["nativeCandidates"];
-        let count = candidates["items"].as_array().unwrap().len();
-        assert_eq!(candidates["complete"], false);
-        if candidates["omitted"].is_null() {
-            // The optional progress budget expired before this call's hints completed.
-            // Partial hint work is discarded, and every later call stays unknown.
-            optional_budget_expired = true;
-            assert_eq!(candidates["items"], json!([]), "{reply}");
-        } else {
-            assert!(
-                !optional_budget_expired,
-                "optional hint budget cannot resume"
-            );
-            assert_eq!(candidates["omitted"], json!(9 - count), "{reply}");
-        }
-        if index > 0 {
-            assert!(
-                count == 0
-                    || calls[index - 1]["nativeCandidates"]["items"]
-                        .as_array()
-                        .unwrap()
-                        .len()
-                        == 8
-            );
-        }
-    }
-    let closure = &envelope["data"];
-    let proofs: std::collections::BTreeSet<_> = closure["provenance"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| p["id"].as_str().unwrap())
-        .collect();
-    let required: std::collections::BTreeSet<_> = calls
-        .iter()
-        .flat_map(|call| {
-            std::iter::once(
-                emitted_document(closure, call)["provenanceId"]
-                    .as_str()
-                    .unwrap(),
-            )
-            .chain(
-                call["nativeCandidates"]["items"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|c| {
-                        emitted_document(closure, c)["provenanceId"]
-                            .as_str()
-                            .unwrap()
-                    }),
-            )
-        })
-        .collect();
-    assert_eq!(proofs, required);
-    assert!(serde_json::to_vec(&reply).unwrap().len() < 65_536);
-}
-
-/// #131: the same near-deadline budget, with the call accepted 300 ms of
-/// virtual time after the fixture prepared it. The hint budget and the call
-/// deadline are both anchored to acceptance, so the delay can neither leak an
-/// optional hint nor expire the required call. The 300 ms exceeds the 60 ms
-/// the required call has left, so a deadline anchored before acceptance fails.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_outgoing_near_call_deadline_is_independent_of_acceptance_delay() {
-    mcp_outgoing_near_call_deadline_body(Duration::from_millis(300)).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_outgoing_near_call_deadline_preserves_required_call_without_optional_work() {
-    mcp_outgoing_near_call_deadline_body(Duration::ZERO).await;
-}
-
-async fn mcp_outgoing_near_call_deadline_body(accept_delay: Duration) {
-    // Required calls finish before the hint budget starts. The row gate advances
-    // the virtual clock into the reserved send-decision window, without crossing
-    // the overall deadline. Only optional hints may be abandoned.
-    // mcp_outgoing_fixture_with_budget, with the call accepted after `accept_delay`.
-    // The call clock is paused: the 60 ms left before the deadline is virtual,
-    // so host load cannot expire the required call (#1770).
-    let (reply, _) = mcp_outgoing_wire_fixture_delayed(
-        &[(
-            "a.js",
-            "function Target() {}\nfunction Owner() { Target(); }\n",
-        )],
-        "Owner",
-        None,
-        Some(vec![
-            ("outgoing_hint_start", 4000),
-            ("outgoing_hint_row", 940),
-        ]),
-        false,
-        false,
-        OutgoingFixtureTiming {
-            accept_delay,
-            paused_call_clock: true,
-            ..Default::default()
-        },
-    );
-    tool(&reply, None, true);
-    let envelope = &reply["result"]["structuredContent"];
-    let calls = envelope["data"]["calls"].as_array().unwrap();
-    assert_eq!(
-        calls.len(),
-        1,
-        "mandatory call must survive optional budget: {reply}"
-    );
-    assert_eq!(calls[0]["calleeText"], "Target");
-    assert_eq!(calls[0]["disposition"], "unresolved");
-    assert_eq!(
-        calls[0]["nativeCandidates"]["items"],
-        json!([]),
-        "optional hints must not spend the remaining required call deadline: {reply}"
-    );
-    assert_eq!(
-        calls[0]["nativeCandidates"]["omitted"],
-        Value::Null,
-        "optional hint count is unknown at the deadline: {reply}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_outgoing_mid_verification_expiry_keeps_required_calls_and_prior_hints() {
-    // `Local` and `Target` live in their own versions, so each is verified
-    // only inside optional candidate verification. local.js's verification
-    // advances nothing and its hint survives; target.js's verification advances
-    // the hint clock past the budget, so Target's calls lose their hints while
-    // every required call survives.
-    let (reply, _) = mcp_outgoing_wire_fixture(
-        &[
-            (
-                "owner.js",
-                "function Owner() { Local(); (obj.Unknown)(); Target(); Target(); }\n",
-            ),
-            ("local.js", "function Local() {}\n"),
-            ("target.js", "function Target() {}\n"),
-        ],
-        "Owner",
-        None,
-        // Each candidate version is verified once: local.js at no cost, then
-        // target.js expires.
-        Some(vec![
-            ("outgoing_hint_verify_version", 0),
-            ("outgoing_hint_verify_version", 1001),
-        ]),
-        false,
-        true,
-    );
-    tool(&reply, None, true);
-    let envelope = &reply["result"]["structuredContent"];
-    let calls = envelope["data"]["calls"].as_array().unwrap();
-    assert_eq!(calls.len(), 4, "mandatory call list survives: {reply}");
-    assert_eq!(calls[0]["calleeText"], "Local", "{reply}");
-    let local = calls[0]["nativeCandidates"]["items"].as_array().unwrap();
-    assert_eq!(local.len(), 1, "the earlier hint survives: {reply}");
-    assert_eq!(local[0]["name"], "Local", "{reply}");
-    assert_eq!(
-        emitted_document(&reply["result"]["structuredContent"]["data"], &local[0])["document"]["path"],
-        "local.js",
-        "{reply}"
-    );
-    assert_eq!(calls[0]["nativeCandidates"]["omitted"], 0, "{reply}");
-    assert!(calls[1]["calleeRange"].is_null(), "{reply}");
-    assert_eq!(calls[1]["nativeCandidates"]["items"], json!([]));
-    assert_eq!(calls[1]["nativeCandidates"]["omitted"], 0);
-    for call in &calls[2..] {
-        assert_eq!(call["calleeText"], "Target", "{reply}");
-        assert_eq!(call["nativeCandidates"]["items"], json!([]));
-        assert!(call["nativeCandidates"]["omitted"].is_null(), "{reply}");
-    }
-    assert_eq!(envelope["error"], Value::Null, "{reply}");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_outgoing_verifies_only_the_eight_top_ranked_hints() {
-    // Twelve eligible matches in twelve documents. The gate releases exactly
-    // eight version verifications; a ninth attempt fails its gate connection.
-    // Rank-first verification (#170) never makes that ninth attempt, so the
-    // eight top-ranked hints are shown and the other four are unexamined.
-    let targets: Vec<(String, String)> = (0..12)
-        .map(|i| (format!("b{i:02}.js"), "function Target() {}\n".to_owned()))
-        .collect();
-    let mut files: Vec<(&str, &str)> = targets
-        .iter()
-        .map(|(path, text)| (path.as_str(), text.as_str()))
-        .collect();
-    files.push(("a.js", "function Owner() { Target(); }\n"));
-    let reply = mcp_outgoing_fixture_with_budget(
-        &files,
-        "Owner",
-        None,
-        Some(vec![("outgoing_hint_verify_version", 0); 8]),
-    );
-    tool(&reply, None, true);
-    let data = &reply["result"]["structuredContent"]["data"];
-    let hints = &data["calls"][0]["nativeCandidates"];
-    let shown: Vec<_> = hints["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|hint| emitted_document(data, hint)["document"]["path"].clone())
-        .collect();
-    assert_eq!(
-        shown,
-        (0..8)
-            .map(|i| json!(format!("b{i:02}.js")))
-            .collect::<Vec<_>>(),
-        "{reply}"
-    );
-    assert_eq!(hints["omitted"], 4, "{reply}");
-    assert_eq!(reply["result"]["structuredContent"]["truncated"], false);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_outgoing_same_version_attested_once_for_repeated_calls() {
-    // This gate has one release. A second verification attempt fails its gate
-    // connection, so both candidates can survive only with per-version reuse.
-    let reply = mcp_outgoing_fixture_with_budget(
-        &[(
-            "a.js",
-            "function Target() {}\nfunction Owner() { Target(); Target(); }\n",
-        )],
-        "Owner",
-        None,
-        Some(vec![("outgoing_hint_verify_version", 0)]),
-    );
-    tool(&reply, None, true);
-    let calls = reply["result"]["structuredContent"]["data"]["calls"]
-        .as_array()
-        .unwrap();
-    assert_eq!(calls.len(), 2, "{reply}");
-    for call in calls {
-        assert_eq!(
-            call["nativeCandidates"]["items"].as_array().unwrap().len(),
-            1,
-            "{reply}"
-        );
-        assert_eq!(call["nativeCandidates"]["omitted"], 0, "{reply}");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_outgoing_shared_hint_budget_keeps_a_and_marks_b_c_unknown() {
-    // Gate exactly before B's budget check: the first call has finished matching.
-    // Exhausting the shared budget cannot erase A or invent a zero for B/C.
-    let reply = mcp_outgoing_fixture_with_budget(
-        &[(
-            "a.js",
-            "function Target() {}\nfunction Owner() { Target(); Target(); Target(); }\n",
-        )],
-        "Owner",
-        None,
-        Some(vec![("outgoing_hint_item_1", 1001)]),
-    );
-    tool(&reply, None, true);
-    let envelope = &reply["result"]["structuredContent"];
-    let calls = envelope["data"]["calls"].as_array().unwrap();
-    assert_eq!(calls.len(), 3, "all required calls must survive: {reply}");
-    for (i, call) in calls.iter().enumerate() {
-        assert_eq!(call["ordinal"], json!(i));
-        assert_eq!(call["calleeText"], "Target");
-        assert_eq!(call["disposition"], "unresolved");
-        assert_eq!(call["nativeCandidates"]["complete"], false);
-    }
-    assert_eq!(
-        calls[0]["nativeCandidates"]["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(calls[0]["nativeCandidates"]["omitted"], 0);
-    for call in &calls[1..] {
-        assert_eq!(call["nativeCandidates"]["items"], json!([]));
-        assert_eq!(call["nativeCandidates"]["omitted"], Value::Null);
-    }
-    assert_eq!(envelope["truncated"], false);
-    assert_eq!(envelope["partial"], true);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_outgoing_complete_modern_legacy_frames_fill_candidates_after_all_calls() {
-    let mut files: Vec<(String, String)> = (0..9)
-        .map(|i| {
-            (
-                format!("candidate{i:02}.js"),
-                "function Target() {}\n".to_owned(),
-            )
-        })
-        .collect();
-    let mut source = "function Owner() {\n".to_owned();
-    for _ in 0..40 {
-        source.push_str("  Target();\n");
-    }
-    source.push_str("}\n");
-    files.push(("owner.js".into(), source));
-    let borrowed: Vec<_> = files
-        .iter()
-        .map(|(p, s)| (p.as_str(), s.as_str()))
-        .collect();
-    for legacy in [false, true] {
-        // Framing and candidate ordering are the subject here; the separate
-        // deadline tests retain the production five-second call limit.
-        let (reply, frame) = mcp_outgoing_wire_fixture_delayed(
-            &borrowed,
-            "Owner",
-            Some(50),
-            None,
-            legacy,
-            false,
-            OutgoingFixtureTiming {
-                paused_call_clock: true,
-                ..Default::default()
-            },
-        );
-        tool(&reply, None, !legacy);
-        assert_eq!(frame.last(), Some(&b'\n'));
-        assert!(
-            frame.len() <= 65_536,
-            "complete structured-plus-summary frame exceeds cap: {}",
-            frame.len()
-        );
-        assert_eq!(serde_json::from_slice::<Value>(&frame).unwrap(), reply);
-        let envelope = &reply["result"]["structuredContent"];
-        let calls = envelope["data"]["calls"].as_array().unwrap();
-        assert_eq!(
-            calls.len(),
-            40,
-            "all required calls must fit before hints: {legacy} {}",
-            frame.len()
-        );
-        // Every call fits; hints clipped for bytes are reported per call only (#167).
-        assert_eq!(
-            envelope["truncationReason"],
-            Value::Null,
-            "{legacy} {}",
-            frame.len()
-        );
-        assert_eq!(envelope["truncated"], false);
-        let mut first_omission = None;
-        for (i, call) in calls.iter().enumerate() {
-            assert_eq!(call["ordinal"], json!(i));
-            let shown = call["nativeCandidates"]["items"].as_array().unwrap().len();
-            assert!(shown <= 8);
-            assert_eq!(call["nativeCandidates"]["omitted"], json!(9 - shown));
-            assert_eq!(call["nativeCandidates"]["complete"], false);
-            if shown < 8 {
-                first_omission.get_or_insert(i);
-            } else {
-                assert!(
-                    first_omission.is_none(),
-                    "candidate prefix resumed after omission"
-                );
-            }
-        }
-        assert!(
-            first_omission.is_some(),
-            "candidate-only overflow was not reached"
-        );
-        let provenance: std::collections::BTreeSet<_> = envelope["data"]["provenance"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|p| p["id"].as_str().unwrap())
-            .collect();
-        let required: std::collections::BTreeSet<_> = calls
-            .iter()
-            .flat_map(|call| {
-                std::iter::once(
-                    emitted_document(&envelope["data"], call)["provenanceId"]
-                        .as_str()
-                        .unwrap(),
-                )
-                .chain(
-                    call["nativeCandidates"]["items"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|item| {
-                            emitted_document(&envelope["data"], item)["provenanceId"]
-                                .as_str()
-                                .unwrap()
-                        }),
-                )
-            })
-            .collect();
-        assert_eq!(
-            provenance, required,
-            "each emitted hint has proof; no excluded proof"
-        );
-    }
-}
-
 /// Mutate an already published derived fixture only while no Store/SQLite handle is live.
 /// The next selected response must either omit an unverified optional hint or fail
 /// the whole required answer, never quietly claim a complete proof.
-fn mcp_outgoing_corrupt_boundary_fixture(fault: &str) -> Value {
+async fn mcp_outgoing_corrupt_boundary_fixture(fault: &str) -> Value {
     use trellis::daemon::registry::CheckoutRegistry;
     use trellis::store::{
         Store,
@@ -12121,6 +9090,14 @@ fn mcp_outgoing_corrupt_boundary_fixture(fault: &str) -> Value {
     let topology =
         TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
     let db_path = topology.index_db(&identity);
+    // The subject is this one read's handling of the corrupt rows. The owner's build reads the
+    // same rows, and would report them and latch the head for a rebuild (#878), so it has
+    // finished before they are damaged.
+    let mut registry = CheckoutRegistry::with_roots(topology);
+    registry.attach_launch(302, &identity).unwrap();
+    registry.activate(&identity.root_key).unwrap();
+    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
+    architecture_built(&registry, &identity).await;
     {
         let db = rusqlite::Connection::open(&db_path).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
@@ -12159,15 +9136,6 @@ fn mcp_outgoing_corrupt_boundary_fixture(fault: &str) -> Value {
         };
         assert_eq!(db.execute(sql, []).unwrap(), expect, "{fault}");
     }
-    let mut registry = CheckoutRegistry::with_roots(topology);
-    // The subject is this one read's handling of the corrupt rows. An eagerly built
-    // Architecture core (#798) reads the same rows at activation, reports the corruption
-    // and latches the head for rebuild; a read that lands after it is then refused as
-    // store_unavailable whatever its own optional handling (#878). Build only on demand.
-    registry.architecture_on_demand_for_tests();
-    registry.attach_launch(302, &identity).unwrap();
-    registry.activate(&identity.root_key).unwrap();
-    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     let (mut client, mut reader, session) = socket_session(&identity, &registry, 302, None);
     writeln!(
         client,
@@ -12175,9 +9143,9 @@ fn mcp_outgoing_corrupt_boundary_fixture(fault: &str) -> Value {
         call(
             false,
             json!(2),
-            "trellis_outgoing_calls",
+            "trellis_explore",
             json!({
-                "schemaVersion":1,"symbolId":owner_id
+                "schemaVersion":1,"target":owner_id,"aspects":["callees"],"detail":"full"
             })
         )
     )
@@ -12196,15 +9164,13 @@ async fn mcp_outgoing_unverified_optional_candidate_never_poison_required_answer
         "missing_optional_header",
         "invalid_optional_coverage",
     ] {
-        let reply = mcp_outgoing_corrupt_boundary_fixture(fault);
+        let reply = mcp_outgoing_corrupt_boundary_fixture(fault).await;
         assert!(
             reply["result"]["structuredContent"]["error"].is_null(),
             "{fault}: {reply}"
         );
         tool(&reply, None, true);
-        let calls = reply["result"]["structuredContent"]["data"]["calls"]
-            .as_array()
-            .unwrap();
+        let calls = explore_rows(&reply, "outgoing_call");
         assert_eq!(calls.len(), 1, "required call lost under {fault}: {reply}");
         assert_eq!(calls[0]["calleeText"], "Target");
         assert_eq!(calls[0]["disposition"], "unresolved");
@@ -12227,7 +9193,7 @@ async fn mcp_outgoing_corrupt_required_owner_or_call_refuses_whole_result() {
         "missing_required_owner_coverage",
         "invalid_required_call_id",
     ] {
-        let reply = mcp_outgoing_corrupt_boundary_fixture(fault);
+        let reply = mcp_outgoing_corrupt_boundary_fixture(fault).await;
         tool(&reply, Some("store_unavailable"), true);
         let envelope = &reply["result"]["structuredContent"];
         assert!(
@@ -12315,6 +9281,7 @@ async fn mcp_outgoing_prior_revision_target_is_not_a_selected_candidate() {
     registry.attach_launch(303, &identity).unwrap();
     registry.activate(&identity.root_key).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
+    architecture_built(&registry, &identity).await;
     let (mut client, mut reader, session) = socket_session(&identity, &registry, 303, None);
     writeln!(
         client,
@@ -12322,18 +9289,16 @@ async fn mcp_outgoing_prior_revision_target_is_not_a_selected_candidate() {
         call(
             false,
             json!(2),
-            "trellis_outgoing_calls",
+            "trellis_explore",
             json!({
-                "schemaVersion":1,"symbolId":owner_id
+                "schemaVersion":1,"target":owner_id,"aspects":["callees"],"detail":"full"
             })
         )
     )
     .unwrap();
     let reply = next_reply(&mut reader);
     tool(&reply, None, true);
-    let calls = reply["result"]["structuredContent"]["data"]["calls"]
-        .as_array()
-        .unwrap();
+    let calls = explore_rows(&reply, "outgoing_call");
     assert_eq!(calls.len(), 1);
     assert_eq!(
         calls[0]["nativeCandidates"]["items"],
@@ -12396,14 +9361,14 @@ async fn mcp_source_selected_cached_bytes_not_disk() {
         call(
             false,
             json!(1),
-            "trellis_read_source",
-            json!({"schemaVersion":1,"path":"a.js","startLine":1,"endLine":1})
+            "trellis_explore",
+            json!({"schemaVersion":1,"target":"a.js","kind":"file","aspects":["source"],"detail":"full"})
         )
     )
     .unwrap();
     let response = next_reply(&mut reader);
     tool(&response, None, true);
-    let data = &response["result"]["structuredContent"]["data"];
+    let data = explore_rows(&response, "source_line")[0];
     assert_eq!(data["text"], "a\r\n");
     assert_eq!(data["byteRange"], json!({"start":0,"end":3}));
     assert_eq!(data["path"], "a.js");
@@ -12416,43 +9381,6 @@ async fn mcp_source_selected_cached_bytes_not_disk() {
     );
     assert_eq!(response["result"]["structuredContent"]["partial"], false);
     assert_eq!(response["result"]["structuredContent"]["truncated"], false);
-    let good_hash = data["contentHash"].clone();
-    for (id, args, code, hash) in [
-        (
-            2,
-            json!({"schemaVersion":1,"path":"missing.js","startLine":1,"endLine":1}),
-            "not_found",
-            None,
-        ),
-        (
-            3,
-            json!({"schemaVersion":1,"path":"a.js","startLine":3,"endLine":3,
-            "expectedContentHash":"0".repeat(64)}),
-            "revision_conflict",
-            Some(good_hash),
-        ),
-        (
-            4,
-            json!({"schemaVersion":1,"path":"a.js","startLine":3,"endLine":3}),
-            "range_too_large",
-            None,
-        ),
-    ] {
-        writeln!(
-            client,
-            "{}",
-            call(false, json!(id), "trellis_read_source", args)
-        )
-        .unwrap();
-        let reply = next_reply(&mut reader);
-        tool(&reply, Some(code), true);
-        let envelope = &reply["result"]["structuredContent"];
-        assert_eq!(
-            envelope["error"]["currentContentHash"],
-            hash.unwrap_or(Value::Null)
-        );
-        assert!(envelope["error"]["currentBasis"].is_object());
-    }
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
@@ -12581,38 +9509,25 @@ async fn mcp_source_post_validation_invalid_bytes_only_selected_range_fails() {
             )
             .unwrap();
         }
-        let read = |id, line, expected_hash: Option<String>| {
-            let mut args = json!({"schemaVersion":1,"path":"a.js","startLine":line,"endLine":line});
-            if let Some(hash) = expected_hash {
-                args["expectedContentHash"] = json!(hash);
-            }
-            call(legacy, json!(id), "trellis_read_source", args)
+        let read = |id, line: u64| {
+            call(
+                legacy,
+                json!(id),
+                "trellis_explore",
+                json!({"schemaVersion":1,"target":"a.js","kind":"file","aspects":["source"],
+                    "detail":"full","limit":1,"offset":line - 1}),
+            )
         };
-        writeln!(client, "{}", read(1, 1, None)).unwrap();
-        let valid = next_reply(&mut reader);
-        tool(&valid, None, !legacy);
-        let data = &valid["result"]["structuredContent"]["data"];
-        assert_eq!(data["text"], "a\n", "{valid}");
-        assert_eq!(data["byteRange"], json!({"start":0,"end":2}));
-        assert_eq!(data["contentHash"], hex::encode(Sha256::digest(malformed)));
-        let basis = valid["result"]["structuredContent"]["evidenceBasis"].clone();
-        writeln!(client, "{}", read(2, 2, Some("0".repeat(64)))).unwrap();
-        let conflict = next_reply(&mut reader);
-        tool(&conflict, Some("revision_conflict"), !legacy);
-        assert_eq!(
-            conflict["result"]["structuredContent"]["error"]["currentBasis"],
-            basis
-        );
-        assert_eq!(
-            conflict["result"]["structuredContent"]["error"]["currentContentHash"],
-            data["contentHash"]
-        );
-        writeln!(client, "{}", read(3, 2, None)).unwrap();
+        // Explore reads the file whole to page its lines, so it refuses every page of it.
+        writeln!(client, "{}", read(3, 1)).unwrap();
         let invalid = next_reply(&mut reader);
         tool(&invalid, Some("unsupported_encoding"), !legacy);
         let envelope = &invalid["result"]["structuredContent"];
         assert_eq!(envelope["error"]["retryable"], false);
-        assert_eq!(envelope["error"]["currentBasis"], basis);
+        assert_eq!(
+            envelope["error"]["currentBasis"],
+            json!(store.index_baseline().unwrap())
+        );
         assert_eq!(envelope["error"]["currentContentHash"], Value::Null);
         assert!(envelope.get("data").is_none(), "{invalid}");
         assert!(
@@ -12812,8 +9727,8 @@ async fn mcp_source_required_selected_path_and_digest_refuse_corrupt_rows() {
                 call(
                     legacy,
                     json!(1),
-                    "trellis_read_source",
-                    json!({"schemaVersion":1,"path":"a.js","startLine":1,"endLine":1})
+                    "trellis_explore",
+                    json!({"schemaVersion":1,"target":"a.js","kind":"file","aspects":["source"]})
                 )
             )
             .unwrap();
@@ -12868,7 +9783,7 @@ async fn mcp_source_cold_coordinator_admits_prior_head_then_rejects_stale_pin() 
             json!(id),
             "tools/call",
             json!({
-                "name":"trellis_read_source","arguments":{"schemaVersion":1,"path":"a.js","startLine":1,"endLine":1}
+                "name":"trellis_explore","arguments":{"schemaVersion":1,"target":"a.js","kind":"file","aspects":["source"]}
             }),
         )
     };
@@ -12931,9 +9846,12 @@ async fn mcp_source_cold_coordinator_admits_prior_head_then_rejects_stale_pin() 
     tool(&reply, None, true);
     let envelope = &reply["result"]["structuredContent"];
     assert_eq!(envelope["catchingUp"], true);
-    assert_eq!(envelope["data"]["text"], "function Alpha() {}\n");
     assert_eq!(
-        envelope["evidenceBasis"],
+        explore_rows(&reply, "source_line")[0]["text"],
+        "function Alpha() {}\n"
+    );
+    assert_eq!(
+        envelope["basis"],
         json!({
             "indexGeneration":pin.index_generation.to_string(),"indexRevision":pin.index_revision
         })
@@ -12981,8 +9899,8 @@ async fn mcp_source_linked_selected_success_cancel_and_final_root() {
             json!(id),
             "tools/call",
             json!({
-                "name":"trellis_read_source",
-                "arguments":{"schemaVersion":1,"workspace":linked,"path":"a.js","startLine":1,"endLine":1}
+                "name":"trellis_explore",
+                "arguments":{"schemaVersion":1,"workspace":linked,"target":"a.js","kind":"file","aspects":["source"]}
             }),
         )
     };
@@ -12991,10 +9909,10 @@ async fn mcp_source_linked_selected_success_cancel_and_final_root() {
     tool(&reply, None, true);
     let envelope = &reply["result"]["structuredContent"];
     assert_eq!(envelope["workspace"], json!(linked), "{reply}");
-    assert!(envelope["catchingUp"].is_boolean());
-    assert_eq!(envelope["data"]["text"], "function held() {}\n");
-    assert_eq!(envelope["data"]["path"], "a.js");
-    assert!(envelope["data"]["contentHash"].as_str().is_some());
+    assert_eq!(
+        explore_rows(&reply, "source_line")[0]["text"],
+        "function held() {}\n"
+    );
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
@@ -13079,8 +9997,8 @@ async fn mcp_source_linked_selected_deadline_after_admission_keeps_resolved_shap
             json!(1),
             "tools/call",
             json!({
-                "name":"trellis_read_source",
-                "arguments":{"schemaVersion":1,"workspace":linked,"path":"a.js","startLine":1,"endLine":1}
+                "name":"trellis_explore",
+                "arguments":{"schemaVersion":1,"workspace":linked,"target":"a.js","kind":"file","aspects":["source"]}
             })
         )
     )
@@ -13108,178 +10026,6 @@ async fn mcp_source_linked_selected_deadline_after_admission_keeps_resolved_shap
     session.join().unwrap().unwrap();
 }
 
-// Incoming calls are checked through the actual MCP tools/call path rather than
-// through the store reader or projection in isolation.
-async fn incoming_many_documents_fixture(long_name: bool, limit: Option<usize>) -> (Value, Value) {
-    let temp = tempfile::tempdir().unwrap();
-    let root = checkout(temp.path());
-    let name = if long_name {
-        format!("Target{}", "Q".repeat(3_800))
-    } else {
-        "Target".to_owned()
-    };
-    fs::write(root.join("target.js"), format!("function {name}() {{}}\n")).unwrap();
-    for number in 0..21 {
-        fs::write(
-            root.join(format!("caller{number:02}.js")),
-            format!("function Caller{number:02}() {{ {name}(); }}\n"),
-        )
-        .unwrap();
-    }
-    let root_key = trellis::store::topology::WorkspaceIdentity::discover(Some(&root), &root)
-        .unwrap()
-        .root_key;
-    let (mut peer, witness) = Peer::start_with_causal_witness(Some(&root));
-    tool(
-        &peer.ask(call(
-            false,
-            json!(1),
-            "trellis_workspace_describe",
-            json!({"schemaVersion":1}),
-        )),
-        None,
-        true,
-    );
-    let pin = await_settled_golden_h(&witness, &root_key).await;
-    let found = peer.ask(call(
-        false,
-        json!(2),
-        "trellis_find_symbols",
-        json!({"schemaVersion":1,"query":"Target","expectedBasis":pin}),
-    ));
-    tool(&found, None, true);
-    let symbol_id = found["result"]["structuredContent"]["data"]["symbols"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|symbol| symbol["name"] == name)
-        .unwrap()["symbolId"]
-        .clone();
-    let declaration = peer.ask(call(
-        false,
-        json!(3),
-        "trellis_declaration",
-        json!({"schemaVersion":1,"symbolId":symbol_id,"expectedBasis":pin}),
-    ));
-    tool(&declaration, None, true);
-    let mut args = json!({"schemaVersion":1,"symbolId":symbol_id,"expectedBasis":pin});
-    if let Some(limit) = limit {
-        args["limit"] = json!(limit);
-    }
-    let incoming = peer.ask(call(false, json!(4), "trellis_incoming_calls", args));
-    tool(&incoming, None, true);
-    peer.assert_success("trellis mcp");
-    (declaration, incoming)
-}
-
-fn assert_incoming_emitted_proof_closure(declaration: &Value, incoming: &Value) {
-    use std::collections::BTreeSet;
-    let selected = &declaration["result"]["structuredContent"]["data"];
-    let selected_version = emitted_document(selected, selected);
-    let data = &incoming["result"]["structuredContent"]["data"];
-    let docs = data["documents"].as_array().unwrap();
-    let calls = data["callers"].as_array().unwrap();
-    assert_eq!(
-        docs.len(),
-        calls.len(),
-        "each distinct emitted caller owns one document"
-    );
-    assert!(
-        docs.iter()
-            .all(|doc| doc["document"]["path"] != "target.js"),
-        "selected declaration is proof closure, not a caller document ref"
-    );
-    let referenced: BTreeSet<_> = calls
-        .iter()
-        .map(|call| call["doc"].as_u64().unwrap() as usize)
-        .collect();
-    assert_eq!(referenced, (0..docs.len()).collect());
-    let mut expected_proofs: BTreeSet<_> = docs
-        .iter()
-        .map(|doc| doc["provenanceId"].as_str().unwrap())
-        .collect();
-    expected_proofs.insert(selected_version["provenanceId"].as_str().unwrap());
-    let actual_proofs: BTreeSet<_> = data["provenance"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|proof| proof["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        actual_proofs, expected_proofs,
-        "selected + emitted callers only"
-    );
-    let mut expected_paths: BTreeSet<_> = docs
-        .iter()
-        .map(|doc| doc["document"]["path"].as_str().unwrap())
-        .collect();
-    expected_paths.insert("target.js");
-    let actual_paths: BTreeSet<_> = data["coverage"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| row["documentPath"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        actual_paths, expected_paths,
-        "coverage includes selected and emitted sites only"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn incoming_default_six_limit_twenty_and_one_keep_exact_required_closure() {
-    // #528: the default call page is six items.
-    for (limit, expected) in [(None, 6), (Some(20), 20), (Some(1), 1)] {
-        let (declaration, response) = incoming_many_documents_fixture(false, limit).await;
-        let envelope = &response["result"]["structuredContent"];
-        let data = &envelope["data"];
-        assert_eq!(data["callers"].as_array().unwrap().len(), expected);
-        assert_eq!(envelope["truncationReason"], "limit");
-        assert_eq!(envelope["truncated"], true);
-        assert_incoming_emitted_proof_closure(&declaration, &response);
-        let docs = data["documents"].as_array().unwrap();
-        assert_eq!(docs[0]["document"]["path"], "caller00.js");
-        assert_eq!(
-            docs.last().unwrap()["document"]["path"],
-            format!("caller{:02}.js", expected - 1)
-        );
-        assert!(
-            !docs
-                .iter()
-                .any(|doc| doc["document"]["path"] == "caller20.js")
-        );
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn incoming_byte_clipping_overrides_limit_and_discards_omitted_proofs() {
-    let (declaration, response) = incoming_many_documents_fixture(true, Some(20)).await;
-    let envelope = &response["result"]["structuredContent"];
-    let data = &envelope["data"];
-    let count = data["callers"].as_array().unwrap().len();
-    assert!(
-        count > 0 && count < 20,
-        "required list must clip before 20: {count}"
-    );
-    assert_eq!(
-        envelope["truncationReason"], "response_bytes",
-        "byte clipping must take priority over the 21st-hit limit lookahead"
-    );
-    assert_eq!(envelope["truncated"], true);
-    assert_incoming_emitted_proof_closure(&declaration, &response);
-    let docs = data["documents"].as_array().unwrap();
-    assert_eq!(
-        docs.last().unwrap()["document"]["path"],
-        format!("caller{:02}.js", count - 1)
-    );
-    assert!(
-        !docs
-            .iter()
-            .any(|doc| doc["document"]["path"] == format!("caller{count:02}.js"))
-    );
-    assert!(serde_json::to_vec(&response).unwrap().len() < 65_536);
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn incoming_escaped_javascript_declarations_keep_wire_labels_and_later_calls() {
     for (source, selected_name, expected_callee, later_name) in [
@@ -13302,80 +10048,67 @@ async fn incoming_escaped_javascript_declarations_keep_wire_labels_and_later_cal
         let root_key = trellis::store::topology::WorkspaceIdentity::discover(Some(&root), &root)
             .unwrap()
             .root_key;
-        let (mut peer, witness) = Peer::start_with_causal_witness(Some(&root));
-        tool(
-            &peer.ask(call(
-                false,
-                json!(1),
-                "trellis_workspace_describe",
-                json!({"schemaVersion":1}),
-            )),
-            None,
-            true,
-        );
+        let (mut peer, witness) = Peer::start_with_causal_witness_args(Some(&root), &[]);
+        explored(&mut peer, false, json!(1), None);
         let pin = await_settled_golden_h(&witness, &root_key).await;
         let find = |peer: &mut Peer, request_id: i64, query: &str| {
             let reply = peer.ask(call(
                 false,
                 json!(request_id),
-                "trellis_find_symbols",
-                json!({"schemaVersion":1,"query":query,"expectedBasis":pin}),
+                "trellis_search",
+                json!({"schemaVersion":1,"query":query,"match":"name","expectedBasis":pin}),
             ));
             tool(&reply, None, true);
-            reply["result"]["structuredContent"]["data"]["symbols"]
+            reply["result"]["structuredContent"]["data"]["hits"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .find(|symbol| symbol["name"] == query)
-                .unwrap_or_else(|| panic!("missing published {query}: {reply}"))["symbolId"]
+                .unwrap_or_else(|| panic!("missing published {query}: {reply}"))["target"]
                 .clone()
         };
         let selected_id = find(&mut peer, 2, selected_name);
         let later_id = find(&mut peer, 3, later_name);
-        let selected = peer.ask(call(
-            false,
-            json!(4),
-            "trellis_declaration",
-            json!({"schemaVersion":1,"symbolId":selected_id,"expectedBasis":pin}),
-        ));
-        tool(&selected, None, true);
-        let decl = &selected["result"]["structuredContent"]["data"]["declaration"];
-        assert_eq!(decl["name"], selected_name);
-        assert_eq!(decl["syntaxId"], selected_id);
-        let incoming = peer.ask(call(
-            false,
-            json!(5),
-            "trellis_incoming_calls",
-            json!({"schemaVersion":1,"symbolId":selected_id,"expectedBasis":pin}),
-        ));
-        tool(&incoming, None, true);
-        let data = &incoming["result"]["structuredContent"]["data"];
-        assert_eq!(data["symbolId"], selected_id);
-        assert!(
-            data["displayKey"].as_str().unwrap().contains(selected_name),
-            "{incoming}"
+        let selected = ask_built(
+            &mut peer,
+            call(
+                false,
+                json!(4),
+                "trellis_explore",
+                json!({"schemaVersion":1,"target":selected_id,"aspects":["callers"],"detail":"full","expectedBasis":pin}),
+            ),
         );
-        assert_eq!(data["match"]["basis"], "name");
-        let callers = data["callers"].as_array().unwrap();
+        tool(&selected, None, true);
+        let data = &selected["result"]["structuredContent"]["data"];
+        assert_eq!(data["resolved"]["identity"]["syntaxId"], selected_id);
+        let native = &data["sections"][0]["meta"]["native"];
+        assert_eq!(native["root"]["symbolId"], selected_id);
+        assert!(
+            native["root"]["displayKey"]
+                .as_str()
+                .unwrap()
+                .contains(selected_name),
+            "{selected}"
+        );
+        assert_eq!(native["incoming"]["match"]["basis"], "name");
+        let callers = explore_rows(&selected, "incoming_call");
         match expected_callee {
             Some(callee) => {
-                assert_eq!(callers.len(), 1, "{incoming}");
+                assert_eq!(callers.len(), 1, "{selected}");
                 assert_eq!(callers[0]["calleeText"], callee);
                 assert_eq!(callers[0]["matchedBy"], "name");
             }
-            None => assert!(callers.is_empty(), "{incoming}"),
+            None => assert!(callers.is_empty(), "{selected}"),
         }
         let caller_id = find(&mut peer, 6, "Caller");
         let later_incoming = peer.ask(call(
             false,
             json!(7),
-            "trellis_incoming_calls",
-            json!({"schemaVersion":1,"symbolId":later_id,"expectedBasis":pin}),
+            "trellis_explore",
+            json!({"schemaVersion":1,"target":later_id,"aspects":["callers"],"detail":"full","expectedBasis":pin}),
         ));
         tool(&later_incoming, None, true);
-        let later_callers = later_incoming["result"]["structuredContent"]["data"]["callers"]
-            .as_array()
-            .unwrap();
+        let later_callers = explore_rows(&later_incoming, "incoming_call");
         assert_eq!(later_callers.len(), 1, "{later_incoming}");
         assert_eq!(later_callers[0]["calleeText"], later_name);
         assert_eq!(later_callers[0]["ownerSyntaxId"], caller_id);
@@ -13383,961 +10116,8 @@ async fn incoming_escaped_javascript_declarations_keep_wire_labels_and_later_cal
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn references_filtered_closure_fits_large_snapshot_and_selected_overflow_is_atomic() {
-    use trellis::daemon::registry::CheckoutRegistry;
-    let temp = tempfile::tempdir().unwrap();
-    let mut files: Vec<(String, String)> = (0..400)
-        .map(|i| {
-            (
-                format!("module_{i:03}.js"),
-                "export const value = 1;\n".into(),
-            )
-        })
-        .collect();
-    files[0].1 = "import './module_399.js'; import './module_399.js'; import 'external';\n".into();
-    files[1].1 = "import('external');\n".repeat(300);
-    files[2].1 = format!(
-        "export const deep = {}{};\n",
-        "[".repeat(400),
-        "]".repeat(400)
-    );
-    let borrowed: Vec<_> = files
-        .iter()
-        .map(|(p, t)| (p.as_str(), t.as_str()))
-        .collect();
-    let (identity, topology) = published_inactive_checkout(temp.path(), &borrowed);
-    let mut registry = CheckoutRegistry::with_roots(topology);
-    registry.attach_launch(347, &identity).unwrap();
-    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 347, None);
-    let mut ask = |id, arguments| {
-        writeln!(
-            client,
-            "{}",
-            modern(
-                json!(id),
-                "tools/call",
-                json!({
-                    "name":"trellis_references", "arguments":arguments
-                })
-            )
-        )
-        .unwrap();
-        next_reply(&mut reader)
-    };
-    let selected = ask(
-        1,
-        json!({"schemaVersion":1,"paths":["module_000.js"],"limit":1}),
-    );
-    tool(&selected, None, true);
-    let envelope = &selected["result"]["structuredContent"];
-    let basis = &envelope["evidenceBasis"];
-    let data = &envelope["data"];
-    let modules = data["modules"].as_array().unwrap();
-    assert_eq!(modules.len(), 2);
-    assert_eq!(modules[0]["identity"]["path"], "module_000.js");
-    assert_eq!(modules[1]["identity"]["path"], "module_399.js");
-    let edge = &data["production"][0];
-    assert_eq!(edge["source"], modules[0]["identity"]);
-    assert_eq!(edge["target"], modules[1]["identity"]);
-    assert_eq!(edge["count"], 2);
-    assert_eq!(edge["sites"].as_array().unwrap().len(), 1);
-    assert_eq!(edge["omittedSites"], 1);
-    // #785: exact kind counts, and the owner and target fields of every site.
-    assert_eq!(
-        edge["kindCounts"],
-        json!({"call":0,"type":0,"import":2,"reference":0})
-    );
-    let site = &edge["sites"][0];
-    assert_eq!(site["relationKind"], "import");
-    assert_eq!(site["owner"]["syntaxId"], site["ownerSyntaxId"]);
-    assert_eq!(site["owner"]["name"], Value::Null);
-    assert_eq!(site["target"], Value::Null);
-    assert_eq!(site["targetReason"], "structural_only");
-    assert_eq!(data["unresolved"].as_array().unwrap().len(), 1);
-    assert_eq!(data["unresolved"][0]["source"], modules[0]["identity"]);
-    assert!(data["unresolved"][0]["site"]["owner"].is_object());
-    assert_eq!(
-        data["unresolved"][0]["site"]["targetReason"],
-        "structural_only"
-    );
-    assert_eq!(
-        data["counts"],
-        json!({"scannedDocuments":1,"mappedSites":2,"unresolvedSites":1,"semanticSites":0})
-    );
-    assert_eq!(envelope["truncated"], false);
-    // #554: the over-deep file is named, however the request is scoped.
-    assert_eq!(data["partialFiles"].as_array().unwrap().len(), 1);
-    assert_eq!(data["partialFiles"][0]["path"], "module_002.js");
-    assert_eq!(data["partialFiles"][0]["reason"], "depth_limit");
-    let empty = ask(
-        2,
-        json!({"schemaVersion":1,"expectedBasis":basis,"paths":["absent.js"],"limit":1}),
-    );
-    tool(&empty, None, true);
-    let empty_data = &empty["result"]["structuredContent"]["data"];
-    for field in ["modules", "production", "tests", "unresolved"] {
-        assert_eq!(empty_data[field], json!([]));
-    }
-    assert_eq!(
-        empty_data["counts"],
-        json!({"scannedDocuments":0,"mappedSites":0,"unresolvedSites":0,"semanticSites":0})
-    );
-    assert_eq!(empty_data["semanticComplete"], false);
-    let isolated = ask(
-        3,
-        json!({"schemaVersion":1,"expectedBasis":basis,"paths":["module_002.js"]}),
-    );
-    tool(&isolated, None, true);
-    let isolated_data = &isolated["result"]["structuredContent"]["data"];
-    assert_eq!(isolated_data["modules"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        isolated_data["modules"][0]["identity"]["path"],
-        "module_002.js"
-    );
-    assert_eq!(isolated_data["counts"]["scannedDocuments"], 1);
-    // #448: one file's 300 unresolved sites exceed the response cap; the scoped
-    // result now pages instead of failing response_too_large.
-    let mut pages = Vec::new();
-    let mut offset = 0;
-    let mut unresolved = Vec::new();
-    loop {
-        let page = ask(
-            4 + pages.len() as i32,
-            json!({"schemaVersion":1,"expectedBasis":basis,"paths":["module_001.js"],"limit":1,"offset":offset}),
-        );
-        tool(&page, None, true);
-        assert_reply_cap(&serde_json::to_vec(&page).unwrap());
-        let data = &page["result"]["structuredContent"]["data"];
-        assert_eq!(data["counts"]["unresolvedSites"], 300, "counts stay whole");
-        assert_eq!(data["page"]["offset"], offset);
-        unresolved.extend(data["unresolved"].as_array().unwrap().iter().cloned());
-        let next = data["page"]["nextOffset"].as_u64();
-        pages.push(page);
-        match next {
-            Some(next) => offset = next,
-            None => break,
-        }
-    }
-    assert!(pages.len() > 1, "selected evidence spans several pages");
-    assert_eq!(unresolved.len(), 300);
-    for row in &unresolved {
-        assert!(row["site"]["owner"].is_object());
-        assert!(row["site"]["target"].is_null());
-        assert_eq!(row["site"]["targetReason"], "structural_only");
-    }
-    let past = ask(
-        90,
-        json!({"schemaVersion":1,"expectedBasis":basis,"paths":["module_001.js"],"offset":10_000}),
-    );
-    tool(&past, Some("range_too_large"), true);
-    let failed = &past["result"]["structuredContent"];
-    assert_eq!(failed["error"]["currentBasis"], *basis);
-    assert!(failed.get("data").is_none());
-    let mut structured = vec![
-        json!({"name":"trellis_references","structuredContent":envelope}),
-        json!({"name":"trellis_references","structuredContent":empty["result"]["structuredContent"]}),
-        json!({"name":"trellis_references","structuredContent":isolated["result"]["structuredContent"]}),
-        json!({"name":"trellis_references","structuredContent":failed}),
-    ];
-    structured.extend(pages.iter().map(|page| {
-        json!({"name":"trellis_references","structuredContent":page["result"]["structuredContent"]})
-    }));
-    validate_structured_content(&structured);
-    drop(ask);
-    drop(reader);
-    drop(client);
-    session.join().unwrap().unwrap();
-}
-
-/// #775: `groupBy` directory and package rows sum the file answer's edges and unresolved
-/// sites at the same pin, through MCP, and every answer fits the catalog schema.
-/// #1790: a references page marks the first row of each non-empty paged array with the
-/// answer's status. These tests compare rows across pages and groupings, so they check the
-/// markers and then compare an unmarked copy; the schema validates the wire envelope, markers
-/// included. Other answers come back unchanged.
-fn unmarked_references(envelope: &Value) -> Value {
-    let mut envelope = envelope.clone();
-    if envelope["data"].get("groupBy").is_none() {
-        return envelope;
-    }
-    crate::list_status::assert_references_marked(&envelope);
-    for field in [
-        "modules",
-        "externalPackages",
-        "production",
-        "tests",
-        "unresolved",
-        "groups",
-    ] {
-        for row in envelope["data"][field].as_array_mut().into_iter().flatten() {
-            if let Some(row) = row.as_object_mut() {
-                row.remove("list");
-            }
-        }
-    }
-    envelope
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn references_group_by_directory_and_package_sum_the_file_answer() {
-    use trellis::daemon::registry::CheckoutRegistry;
-    let temp = tempfile::tempdir().unwrap();
-    let (identity, topology) = published_inactive_checkout(
-        temp.path(),
-        &[
-            (
-                "src/app/main.js",
-                "import '../lib/util.js'; import '../lib/util.js'; import './side.js'; import 'missing';\n",
-            ),
-            ("src/app/side.js", "export const s = 1;\n"),
-            ("src/lib/util.js", "import 'absent'; export const u = 1;\n"),
-        ],
-    );
-    let mut registry = CheckoutRegistry::with_roots(topology);
-    registry.attach_launch(775, &identity).unwrap();
-    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 775, None);
-    let mut ask = |id: i32, arguments: Value| {
-        writeln!(
-            client,
-            "{}",
-            modern(
-                json!(id),
-                "tools/call",
-                json!({"name":"trellis_references","arguments":arguments})
-            )
-        )
-        .unwrap();
-        next_reply(&mut reader)
-    };
-    let file = ask(1, json!({"schemaVersion":1}));
-    tool(&file, None, true);
-    // #1790: the wire envelope, markers included, is what the schema validates; the rows are
-    // compared without them.
-    let mut structured = vec![
-        json!({"name":"trellis_references","structuredContent":file["result"]["structuredContent"]}),
-    ];
-    let file = unmarked_references(&file["result"]["structuredContent"]);
-    let basis = file["evidenceBasis"].clone();
-    let data = &file["data"];
-    assert_eq!(data["groupBy"], "file");
-    assert_eq!(data["groups"], json!([]), "file mode emits no groups");
-    let production: u64 = data["production"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|edge| edge["count"].as_u64().unwrap())
-        .sum();
-    assert_eq!(production, 3);
-    assert_eq!(data["counts"]["unresolvedSites"], 2);
-    let mut grouped = |id: i32, arguments: Value| {
-        let reply = ask(id, arguments);
-        tool(&reply, None, true);
-        let envelope = reply["result"]["structuredContent"].clone();
-        assert_eq!(envelope["evidenceBasis"], basis, "same pin");
-        structured.push(json!({"name":"trellis_references","structuredContent":envelope}));
-        unmarked_references(&envelope)["data"].clone()
-    };
-    let directory = grouped(
-        2,
-        json!({"schemaVersion":1,"expectedBasis":basis,"groupBy":"directory"}),
-    );
-    assert_eq!(directory["groupBy"], "directory");
-    for field in ["modules", "production", "tests", "unresolved"] {
-        assert_eq!(directory[field], json!([]), "{field}");
-    }
-    assert_eq!(
-        directory["counts"], data["counts"],
-        "counts are the file answer's"
-    );
-    assert_eq!(
-        directory["groups"],
-        json!([
-            {"source":"src/app","target":"src/lib","sites":2,"production":2,"test":0},
-            {"source":"src/app","target":"src/app","sites":1,"production":1,"test":0},
-            {"source":"src/app","target":null,"sites":1,"production":1,"test":0},
-            {"source":"src/lib","target":null,"sites":1,"production":1,"test":0},
-        ])
-    );
-    let top = grouped(
-        3,
-        json!({"schemaVersion":1,"expectedBasis":basis,"groupBy":"directory","depth":1}),
-    );
-    assert_eq!(
-        top["groups"],
-        json!([
-            {"source":"src","target":"src","sites":3,"production":3,"test":0},
-            {"source":"src","target":null,"sites":2,"production":2,"test":0},
-        ])
-    );
-    // #837: with no build manifest every file is in no app.
-    let package = grouped(4, json!({"schemaVersion":1,"groupBy":"package"}));
-    assert_eq!(
-        package["groups"],
-        json!([
-            {"source":"noApp","target":"noApp","sites":3,"production":3,"test":0},
-            {"source":"noApp","target":null,"sites":2,"production":2,"test":0},
-        ])
-    );
-    // A row limit pages the same rows.
-    let first = grouped(
-        5,
-        json!({"schemaVersion":1,"groupBy":"directory","limit":3}),
-    );
-    assert_eq!(first["groups"].as_array().unwrap().len(), 3);
-    let next = first["page"]["nextOffset"].clone();
-    assert!(next.is_u64(), "{first}");
-    let rest = grouped(
-        6,
-        json!({"schemaVersion":1,"groupBy":"directory","limit":3,"offset":next}),
-    );
-    let mut paged = first["groups"].as_array().unwrap().clone();
-    paged.extend(rest["groups"].as_array().unwrap().iter().cloned());
-    assert_eq!(json!(paged), directory["groups"]);
-    // Negative control: an unknown grouping is a typed invalid request, not a file answer.
-    let bad = ask(7, json!({"schemaVersion":1,"groupBy":"module"}));
-    tool(&bad, Some("invalid_request"), true);
-    let bad_depth = ask(8, json!({"schemaVersion":1,"groupBy":"package","depth":1}));
-    tool(&bad_depth, Some("invalid_request"), true);
-    for reply in [&bad, &bad_depth] {
-        structured.push(json!({"name":"trellis_references",
-            "structuredContent":reply["result"]["structuredContent"]}));
-    }
-    drop(ask);
-    validate_structured_content(&structured);
-    drop(reader);
-    drop(client);
-    session.join().unwrap().unwrap();
-}
-
-/// #837: `groupBy:"package"` groups by the #784 app (its manifest path), with `noApp` for a
-/// file in no app, by the rules check's file assignment: a hidden layer's manifest is no
-/// app, a single-app layer's file is that app's, and a shared layer's file falls back to the
-/// app root that contains it. `prefix` keeps only the sources under a directory with every
-/// `groupBy`, `depth` counts below it, and a bad prefix is a typed `invalid_request`. Every
-/// answer fits the catalog schema.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn references_group_by_app_and_select_sources_under_a_prefix() {
-    use trellis::daemon::registry::CheckoutRegistry;
-    let temp = tempfile::tempdir().unwrap();
-    let (identity, topology) = published_inactive_checkout(
-        temp.path(),
-        &[
-            ("web/package.json", "{\"name\":\"web\"}\n"),
-            (
-                "web/src/main.js",
-                "import '../../lib/util.js'; import './view.js';\n",
-            ),
-            (
-                "web/src/view.js",
-                "import '../shared/s.js'; export const v = 1;\n",
-            ),
-            ("web/shared/s.js", "export const s = 1;\n"),
-            ("admin/package.json", "{\"name\":\"admin\"}\n"),
-            (
-                "admin/main.js",
-                "import '../lib/util.js'; import '../web/src/view.js';\n",
-            ),
-            ("lib/util.js", "export const u = 1;\n"),
-            ("tools/fixture/package.json", "{\"name\":\"fixture\"}\n"),
-            ("tools/fixture/run.js", "import '../../lib/util.js';\n"),
-        ],
-    );
-    let mut registry = CheckoutRegistry::with_roots(topology);
-    registry.attach_launch(837, &identity).unwrap();
-    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 837, None);
-    let mut structured = Vec::new();
-    let mut ask = |id: i32, arguments: Value, code: Option<&str>| {
-        writeln!(
-            client,
-            "{}",
-            modern(
-                json!(id),
-                "tools/call",
-                json!({"name":"trellis_references","arguments":arguments})
-            )
-        )
-        .unwrap();
-        let reply = next_reply(&mut reader);
-        tool(&reply, code, true);
-        let envelope = reply["result"]["structuredContent"].clone();
-        structured.push(json!({"name":"trellis_references","structuredContent":envelope}));
-        // #1790: the schema saw the wire envelope; the rows are compared without markers.
-        unmarked_references(&envelope)
-    };
-    let row = |source: &str, target: &str, sites: u64| json!({"source":source,"target":target,"sites":sites,"production":sites,"test":0});
-    // Without a rules file every manifest is an app, and a file belongs to the app whose
-    // root most specifically contains it.
-    let package = ask(1, json!({"schemaVersion":1,"groupBy":"package"}), None);
-    let data = &package["data"];
-    assert_eq!(data["groupBy"], "package");
-    assert!(
-        data.get("_pathApps").is_none(),
-        "the file apps stay private"
-    );
-    assert_eq!(
-        data["groups"],
-        json!([
-            row("web/package.json", "web/package.json", 2),
-            row("admin/package.json", "noApp", 1),
-            row("admin/package.json", "web/package.json", 1),
-            row("tools/fixture/package.json", "noApp", 1),
-            row("web/package.json", "noApp", 1),
-        ])
-    );
-    let basis = package["evidenceBasis"].clone();
-    let file = ask(2, json!({"schemaVersion":1,"expectedBasis":basis}), None);
-    let mapped: u64 = file["data"]["production"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|edge| edge["count"].as_u64().unwrap())
-        .sum();
-    assert_eq!(mapped, 6, "the app rows sum the file answer");
-    assert_eq!(package["data"]["counts"], file["data"]["counts"]);
-
-    // A prefix selects sources with every grouping; `depth` counts below it.
-    let web = ask(
-        3,
-        json!({"schemaVersion":1,"expectedBasis":basis,"prefix":"web/"}),
-        None,
-    );
-    let sources: std::collections::BTreeSet<_> = web["data"]["production"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|edge| edge["source"]["path"].as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(
-        sources.into_iter().collect::<Vec<_>>(),
-        ["web/src/main.js", "web/src/view.js"]
-    );
-    assert_eq!(web["data"]["counts"]["scannedDocuments"], 3);
-    let both = ask(
-        4,
-        json!({"schemaVersion":1,"expectedBasis":basis,"prefix":"web","paths":["**/main.js"]}),
-        None,
-    );
-    let edges = both["data"]["production"].as_array().unwrap();
-    assert_eq!(edges.len(), 2);
-    assert!(
-        edges
-            .iter()
-            .all(|edge| edge["source"]["path"] == "web/src/main.js"),
-        "paths and prefix both select"
-    );
-    let below = ask(
-        5,
-        json!({"schemaVersion":1,"expectedBasis":basis,"prefix":"web","groupBy":"directory","depth":1}),
-        None,
-    );
-    assert_eq!(
-        below["data"]["groups"],
-        json!([
-            row("web/src", "lib", 1),
-            row("web/src", "web/shared", 1),
-            row("web/src", "web/src", 1),
-        ])
-    );
-    let admin = ask(
-        6,
-        json!({"schemaVersion":1,"expectedBasis":basis,"prefix":"admin","groupBy":"directory"}),
-        None,
-    );
-    assert_eq!(
-        admin["data"]["groups"],
-        json!([row("admin", "lib", 1), row("admin", "web/src", 1)])
-    );
-    let admin_apps = ask(
-        7,
-        json!({"schemaVersion":1,"expectedBasis":basis,"prefix":"admin/","groupBy":"package"}),
-        None,
-    );
-    assert_eq!(
-        admin_apps["data"]["groups"],
-        json!([
-            row("admin/package.json", "noApp", 1),
-            row("admin/package.json", "web/package.json", 1),
-        ])
-    );
-    let nowhere = ask(
-        8,
-        json!({"schemaVersion":1,"expectedBasis":basis,"prefix":"nowhere","groupBy":"directory"}),
-        None,
-    );
-    assert_eq!(nowhere["data"]["groups"], json!([]));
-    assert_eq!(nowhere["data"]["counts"]["scannedDocuments"], 0);
-    // A prefix is not a glob or a file: `web/src/main.js` has no source under it.
-    let not_a_directory = ask(
-        9,
-        json!({"schemaVersion":1,"expectedBasis":basis,"prefix":"web/src/main.js"}),
-        None,
-    );
-    assert_eq!(not_a_directory["data"]["production"], json!([]));
-
-    // Invalid prefixes are typed invalid requests that name the field.
-    for (id, prefix) in [
-        (10, json!("../web")),
-        (11, json!("/web")),
-        (12, json!("web\\src")),
-        (13, json!("web\u{0}")),
-        (14, json!("")),
-        (15, json!("web//src")),
-        (16, json!("./web")),
-        (17, json!(7)),
-        (18, json!("a".repeat(4097))),
-    ] {
-        let failed = ask(
-            id,
-            json!({"schemaVersion":1,"groupBy":"directory","prefix":prefix}),
-            Some("invalid_request"),
-        );
-        assert!(failed.get("data").is_none());
-    }
-
-    // The rules file's assignment: the hidden `tools` layer drops its manifest and gives its
-    // file to `web`; the shared `lib` layer serves both apps, so `lib/util.js` falls back to
-    // its root (none) and `web/shared/s.js` to `web`.
-    fs::create_dir(identity.root.join(".trellis")).unwrap();
-    fs::write(
-        identity.root.join(".trellis/rules.toml"),
-        "version = 1\n\
-         [layers.web]\napp = \"web\"\norder = 1\npaths = [\"web/**\"]\n\
-         [layers.admin]\napp = \"admin\"\norder = 1\npaths = [\"admin/**\"]\n\
-         [layers.lib]\nshared = true\napps = [\"web\", \"admin\"]\n\
-         paths = [\"lib/**\", \"web/shared/**\"]\n\
-         [layers.fixture]\napp = \"web\"\norder = 2\ndisplay = \"hidden\"\n\
-         paths = [\"tools/**\"]\n",
-    )
-    .unwrap();
-    let ruled = ask(
-        19,
-        json!({"schemaVersion":1,"expectedBasis":basis,"groupBy":"package"}),
-        None,
-    );
-    assert_eq!(
-        ruled["data"]["groups"],
-        json!([
-            row("web/package.json", "noApp", 2),
-            row("web/package.json", "web/package.json", 2),
-            row("admin/package.json", "noApp", 1),
-            row("admin/package.json", "web/package.json", 1),
-        ])
-    );
-    // A rules file that check rejects fails app grouping as a typed `invalid_rules`, whose
-    // location check reports; the other groupings never read it.
-    fs::write(
-        identity.root.join(".trellis/rules.toml"),
-        "version = 1\n[layers.web]\norder = \"first\"\npaths = [\"web/**\"]\n",
-    )
-    .unwrap();
-    let broken = ask(
-        21,
-        json!({"schemaVersion":1,"expectedBasis":basis,"groupBy":"package"}),
-        Some("invalid_rules"),
-    );
-    assert!(broken["error"].get("diagnostic").is_none());
-    ask(
-        22,
-        json!({"schemaVersion":1,"expectedBasis":basis,"groupBy":"directory","prefix":"admin"}),
-        None,
-    );
-    drop(ask);
-    fs::write(
-        identity.root.join(".trellis/rules.toml"),
-        "version = 1\n\
-         [layers.web]\napp = \"web\"\norder = 1\npaths = [\"web/**\"]\n\
-         [layers.admin]\napp = \"admin\"\norder = 1\npaths = [\"admin/**\"]\n\
-         [layers.lib]\nshared = true\napps = [\"web\", \"admin\"]\n\
-         paths = [\"lib/**\", \"web/shared/**\"]\n\
-         [layers.fixture]\napp = \"web\"\norder = 2\ndisplay = \"hidden\"\n\
-         paths = [\"tools/**\"]\n",
-    )
-    .unwrap();
-    // The rules check counts the same apps: the hidden manifest is not one of them.
-    writeln!(
-        client,
-        "{}",
-        modern(
-            json!(20),
-            "tools/call",
-            json!({"name":"trellis_rules_check","arguments":{"schemaVersion":1}})
-        )
-    )
-    .unwrap();
-    let check = next_reply(&mut reader);
-    tool(&check, None, true);
-    let manifests: Vec<_> = check["result"]["structuredContent"]["data"]["apps"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|app| app["manifest"].clone())
-        .collect();
-    assert_eq!(
-        manifests,
-        [json!("admin/package.json"), json!("web/package.json")]
-    );
-    validate_structured_content(&structured);
-    drop(reader);
-    drop(client);
-    session.join().unwrap().unwrap();
-}
-
-/// #908: on this checkout's shape (a Rust crate whose modules use each other and 52 external
-/// crates), `groupBy:"package"` pages its in-checkout app rows from the first page, and the
-/// external descriptors never fill a page ahead of them: each page lists only the descriptors
-/// of its own rows' external targets, so a row `limit` bounds them too. Every page together
-/// lists every descriptor of the file answer exactly once per page that targets it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn package_groups_lead_the_page_when_many_external_crates_are_used() {
-    use trellis::daemon::registry::CheckoutRegistry;
-    const CRATES: usize = 52;
-    let temp = tempfile::tempdir().unwrap();
-    let mut manifest =
-        String::from("[package]\nname = \"shape\"\nversion = \"0.1.0\"\n\n[dependencies]\n");
-    let mut lib = String::from("pub mod store;\npub mod mcp;\n");
-    for n in 0..CRATES {
-        manifest.push_str(&format!(
-            "external_dependency_crate_{n:02} = {{ version = \"=1.2.3\", features = [\"full\"] }}\n"
-        ));
-        lib.push_str(&format!(
-            "pub fn use_{n:02}() {{ external_dependency_crate_{n:02}::run(); }}\n"
-        ));
-    }
-    manifest.push_str("\n[dev-dependencies]\n");
-    for n in 0..CRATES {
-        manifest.push_str(&format!("external_dependency_crate_{n:02} = \"1\"\n"));
-    }
-    let store = "pub fn open() {}\n";
-    let mut mcp = String::new();
-    for _ in 0..(CRATES + 8) {
-        mcp.push_str("pub fn call() { crate::store::open(); }\n");
-    }
-    let (identity, topology) = published_inactive_checkout(
-        temp.path(),
-        &[
-            ("Cargo.toml", manifest.as_str()),
-            ("src/main.rs", "fn main() {}\n"),
-            ("src/lib.rs", lib.as_str()),
-            ("src/store.rs", store),
-            ("src/mcp.rs", mcp.as_str()),
-        ],
-    );
-    let mut registry = CheckoutRegistry::with_roots(topology);
-    registry.attach_launch(908, &identity).unwrap();
-    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 908, None);
-    let mut structured = Vec::new();
-    let mut ask = |id: i32, arguments: Value| {
-        writeln!(
-            client,
-            "{}",
-            modern(
-                json!(id),
-                "tools/call",
-                json!({"name":"trellis_references","arguments":arguments})
-            )
-        )
-        .unwrap();
-        let reply = next_reply(&mut reader);
-        tool(&reply, None, true);
-        let envelope = reply["result"]["structuredContent"].clone();
-        structured.push(json!({"name":"trellis_references","structuredContent":envelope}));
-        // #1790: the schema saw the wire envelope; the rows are compared without markers.
-        unmarked_references(&envelope)
-    };
-    let file = ask(1, json!({"schemaVersion":1}));
-    let basis = file["evidenceBasis"].clone();
-    let descriptors = |data: &Value| data["externalPackages"].as_array().unwrap().clone();
-    // Page through the file answer for its whole descriptor list.
-    let mut all = descriptors(&file["data"]);
-    let mut next = file["data"]["page"]["nextOffset"].clone();
-    let mut id = 2;
-    while let Some(offset) = next.as_u64() {
-        let page = ask(
-            id,
-            json!({"schemaVersion":1,"expectedBasis":basis,"offset":offset}),
-        );
-        all.extend(descriptors(&page["data"]));
-        next = page["data"]["page"]["nextOffset"].clone();
-        id += 1;
-    }
-    assert_eq!(all.len(), CRATES, "every crate is an emitted destination");
-
-    let first = ask(
-        id,
-        json!({"schemaVersion":1,"expectedBasis":basis,"groupBy":"package"}),
-    );
-    let data = &first["data"];
-    assert_eq!(data["groupBy"], "package");
-    let groups = data["groups"].as_array().unwrap();
-    assert_eq!(
-        groups.first(),
-        Some(&json!({"source":"Cargo.toml","target":"Cargo.toml",
-            "sites":CRATES + 8,"production":CRATES + 8,"test":0})),
-        "the in-checkout app row leads the first page"
-    );
-    // A page lists exactly the descriptors of its own rows' external targets.
-    let targets = |data: &Value| -> Vec<Value> {
-        let mut targets: Vec<Value> = data["groups"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| row["target"].clone())
-            .filter(Value::is_object)
-            .collect();
-        targets.sort_by_key(Value::to_string);
-        targets.dedup();
-        targets
-    };
-    let identities = |data: &Value| -> Vec<Value> {
-        let mut identities: Vec<Value> = descriptors(data)
-            .iter()
-            .map(|package| package["identity"].clone())
-            .collect();
-        identities.sort_by_key(Value::to_string);
-        identities
-    };
-    assert_eq!(identities(data), targets(data));
-    assert_eq!(
-        data["page"]["total"],
-        CRATES + 1,
-        "the sequence is the rows"
-    );
-
-    // Every page, with and without a row limit: rows concatenate to the whole sequence and
-    // each crate's descriptor appears beside its row, no more than `limit` on a page.
-    for limit in [None, Some(5)] {
-        let mut offset = 0u64;
-        let (mut rows, mut listed) = (Vec::new(), Vec::new());
-        loop {
-            id += 1;
-            let mut arguments = json!({"schemaVersion":1,"expectedBasis":basis,"groupBy":"package","offset":offset});
-            if let Some(limit) = limit {
-                arguments["limit"] = json!(limit);
-            }
-            let page = ask(id, arguments);
-            let data = &page["data"];
-            assert_eq!(identities(data), targets(data));
-            if let Some(limit) = limit {
-                assert!(descriptors(data).len() <= limit);
-                assert!(data["groups"].as_array().unwrap().len() <= limit);
-            }
-            rows.extend(data["groups"].as_array().unwrap().iter().cloned());
-            listed.extend(descriptors(data));
-            match data["page"]["nextOffset"].as_u64() {
-                Some(next) => offset = next,
-                None => break,
-            }
-        }
-        assert_eq!(rows.len(), CRATES + 1, "{limit:?}");
-        let key = |packages: &mut Vec<Value>| {
-            packages.sort_by_key(Value::to_string);
-        };
-        key(&mut listed);
-        key(&mut all);
-        assert_eq!(listed, all, "{limit:?}: every descriptor, unchanged, once");
-    }
-    drop(ask);
-    validate_structured_content(&structured);
-    drop(reader);
-    drop(client);
-    session.join().unwrap().unwrap();
-}
-
-/// #837 (Prime2 review of #861): `package` rejects the rules exactly when an unfiltered
-/// `trellis_rules_check` does. An ambiguity only in a file that the read's `prefix` or
-/// `paths` excludes, which nothing references, still fails `package` as `invalid_rules`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn package_groups_reject_rules_that_check_rejects_outside_the_selection() {
-    use trellis::daemon::registry::CheckoutRegistry;
-    let temp = tempfile::tempdir().unwrap();
-    let (identity, topology) = published_inactive_checkout(
-        temp.path(),
-        &[
-            ("web/a.js", "export const a = 1;\n"),
-            ("admin/b.js", "export const b = 2;\n"),
-        ],
-    );
-    fs::create_dir(identity.root.join(".trellis")).unwrap();
-    fs::write(
-        identity.root.join(".trellis/rules.toml"),
-        "version = 1\n[layers.one]\nshared = true\npaths = [\"admin/b.js\"]\n\
-         [layers.two]\nshared = true\npaths = [\"admin/b.js\"]\n",
-    )
-    .unwrap();
-    let mut registry = CheckoutRegistry::with_roots(topology);
-    registry.attach_launch(8371, &identity).unwrap();
-    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 8371, None);
-    let mut structured = Vec::new();
-    let mut ask = |id: i32, name: &str, arguments: Value, code: Option<&str>| {
-        writeln!(
-            client,
-            "{}",
-            modern(
-                json!(id),
-                "tools/call",
-                json!({"name":name,"arguments":arguments})
-            )
-        )
-        .unwrap();
-        let reply = next_reply(&mut reader);
-        tool(&reply, code, true);
-        let envelope = reply["result"]["structuredContent"].clone();
-        structured.push(json!({"name":name,"structuredContent":envelope}));
-        // #1790: the schema saw the wire envelope; the rows are compared without markers.
-        unmarked_references(&envelope)
-    };
-    ask(
-        1,
-        "trellis_rules_check",
-        json!({"schemaVersion":1}),
-        Some("invalid_rules"),
-    );
-    for (id, arguments) in [
-        (
-            2,
-            json!({"schemaVersion":1,"groupBy":"package","prefix":"web"}),
-        ),
-        (
-            3,
-            json!({"schemaVersion":1,"groupBy":"package","paths":["web/**"]}),
-        ),
-        (
-            4,
-            json!({"schemaVersion":1,"groupBy":"package","prefix":"nowhere"}),
-        ),
-        (5, json!({"schemaVersion":1,"groupBy":"package"})),
-    ] {
-        let failed = ask(id, "trellis_references", arguments, Some("invalid_rules"));
-        assert!(failed["error"].get("diagnostic").is_none());
-    }
-    // The groupings that never read the rules still answer.
-    ask(
-        6,
-        "trellis_references",
-        json!({"schemaVersion":1,"groupBy":"directory","prefix":"web"}),
-        None,
-    );
-    drop(ask);
-    validate_structured_content(&structured);
-    drop(reader);
-    drop(client);
-    session.join().unwrap().unwrap();
-}
-
-/// #837 with #794: `package` groups use the rules check's effective app list, so an authored
-/// `[apps.<name>]` app (no manifest) is the group `[apps.<name>]` for the files under its
-/// roots, beside detected manifest apps, and check counts the same inventory.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn package_groups_use_authored_apps() {
-    use trellis::daemon::registry::CheckoutRegistry;
-    let temp = tempfile::tempdir().unwrap();
-    let (identity, topology) = published_inactive_checkout(
-        temp.path(),
-        &[
-            ("web/package.json", "{\"name\":\"web\"}\n"),
-            ("web/src/view.js", "export const v = 1;\n"),
-            (
-                "console/main.js",
-                "import '../web/src/view.js'; import './panel.js';\n",
-            ),
-            ("console/panel.js", "export const p = 1;\n"),
-            ("lib/util.js", "import '../console/panel.js';\n"),
-        ],
-    );
-    fs::create_dir(identity.root.join(".trellis")).unwrap();
-    fs::write(
-        identity.root.join(".trellis/rules.toml"),
-        "version = 1\n[apps.console]\nroots = [\"console\"]\n",
-    )
-    .unwrap();
-    let mut registry = CheckoutRegistry::with_roots(topology);
-    registry.attach_launch(8372, &identity).unwrap();
-    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 8372, None);
-    let mut structured = Vec::new();
-    let mut ask = |id: i32, name: &str, arguments: Value| {
-        writeln!(
-            client,
-            "{}",
-            modern(
-                json!(id),
-                "tools/call",
-                json!({"name":name,"arguments":arguments})
-            )
-        )
-        .unwrap();
-        let reply = next_reply(&mut reader);
-        tool(&reply, None, true);
-        let envelope = reply["result"]["structuredContent"].clone();
-        structured.push(json!({"name":name,"structuredContent":envelope}));
-        // #1790: the schema saw the wire envelope; the rows are compared without markers.
-        unmarked_references(&envelope)
-    };
-    let row = |source: &str, target: &str, sites: u64| json!({"source":source,"target":target,"sites":sites,"production":sites,"test":0});
-    let package = ask(
-        1,
-        "trellis_references",
-        json!({"schemaVersion":1,"groupBy":"package"}),
-    );
-    assert_eq!(
-        package["data"]["groups"],
-        json!([
-            row("[apps.console]", "[apps.console]", 1),
-            row("[apps.console]", "web/package.json", 1),
-            row("noApp", "[apps.console]", 1),
-        ])
-    );
-    let scoped = ask(
-        2,
-        "trellis_references",
-        json!({"schemaVersion":1,"groupBy":"package","prefix":"lib"}),
-    );
-    assert_eq!(
-        scoped["data"]["groups"],
-        json!([row("noApp", "[apps.console]", 1)])
-    );
-    let check = ask(3, "trellis_rules_check", json!({"schemaVersion":1}));
-    let inventory: Vec<_> = check["data"]["apps"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|app| {
-            (
-                app["name"].clone(),
-                app["source"].clone(),
-                app["manifest"].clone(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        inventory,
-        [
-            (json!("console"), json!("override"), Value::Null),
-            (json!("web"), json!("manifest"), json!("web/package.json")),
-        ]
-    );
-    drop(ask);
-    validate_structured_content(&structured);
-    drop(reader);
-    drop(client);
-    session.join().unwrap().unwrap();
-}
-
-/// #798: during an Architecture build a read with or without `paths` waits for the owner, then
-/// answers the typed retryable `building` with the build's progress, inside its deadline. The
-/// scoped read does not compute its own answer beside the build.
+/// #798: during an Architecture build a search with an `app` waits for the owner, then answers
+/// the typed retryable `building` with the build's progress, inside its deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_read_during_an_architecture_build_answers_building() {
     use trellis::daemon::registry::CheckoutRegistry;
@@ -14345,6 +10125,7 @@ async fn a_read_during_an_architecture_build_answers_building() {
     let (identity, topology) = published_inactive_checkout(
         temp.path(),
         &[
+            ("package.json", "{\"name\":\"web\"}\n"),
             ("a.js", "import './b.js';\n"),
             ("b.js", "export const b = 1;\n"),
         ],
@@ -14394,7 +10175,7 @@ async fn a_read_during_an_architecture_build_answers_building() {
             modern(
                 json!(id),
                 "tools/call",
-                json!({"name":"trellis_rules_check", "arguments":arguments})
+                json!({"name":"trellis_search", "arguments":arguments})
             )
         )
         .unwrap();
@@ -14403,8 +10184,11 @@ async fn a_read_during_an_architecture_build_answers_building() {
     let builds = scheduler.architecture_builds_for_tests();
     let mut answers = Vec::new();
     for (id, arguments) in [
-        (1, json!({"schemaVersion":1,"paths":["a.js"]})),
-        (2, json!({"schemaVersion":1})),
+        (
+            1,
+            json!({"schemaVersion":1,"query":"b","match":"name","app":"web"}),
+        ),
+        (2, json!({"schemaVersion":1,"query":"b","app":"web"})),
     ] {
         let reply = ask(id, arguments);
         tool(&reply, Some("building"), true);
@@ -14421,11 +10205,11 @@ async fn a_read_during_an_architecture_build_answers_building() {
             "Architecture is being computed for this revision (resolving 0 of 2); retry shortly"
         );
         assert!(error["currentBasis"].is_object(), "{reply}");
-        answers.push(json!({"name":"trellis_rules_check",
+        answers.push(json!({"name":"trellis_search",
             "structuredContent":reply["result"]["structuredContent"]}));
     }
     validate_structured_content(&answers);
-    // Neither read started another build; the scoped one answered without computing.
+    // Neither read started another build.
     assert_eq!(scheduler.architecture_builds_for_tests(), builds);
     drop(release);
     drop(ask);
@@ -14434,7 +10218,7 @@ async fn a_read_during_an_architecture_build_answers_building() {
     session.join().unwrap().unwrap();
 }
 
-/// #1252: a rules check while its revision's core is still building answers the typed
+/// #1252: a search with an `app` while its revision's core is still building answers the typed
 /// `building` inside its deadline even when admitting a read is slow, as on a loaded host or
 /// while a publication's COMMIT holds readers out. Every admitted read here costs 1.5 s of
 /// the 3 s call clock, so a second admission after the wait for the owner would run past the
@@ -14447,6 +10231,7 @@ async fn a_slow_read_during_an_architecture_build_still_answers_building() {
     let (identity, topology) = published_inactive_checkout(
         temp.path(),
         &[
+            ("package.json", "{\"name\":\"web\"}\n"),
             ("a.js", "import './b.js';\n"),
             ("b.js", "export const b = 1;\n"),
         ],
@@ -14503,7 +10288,8 @@ async fn a_slow_read_during_an_architecture_build_still_answers_building() {
         modern(
             json!(1),
             "tools/call",
-            json!({"name":"trellis_rules_check","arguments":{"schemaVersion":1}})
+            json!({"name":"trellis_search","arguments":
+                {"schemaVersion":1,"query":"b","match":"name","app":"web"}})
         )
     )
     .unwrap();
@@ -14518,7 +10304,7 @@ async fn a_slow_read_during_an_architecture_build_still_answers_building() {
         "{reply}"
     );
     assert!(error["currentBasis"].is_object(), "{reply}");
-    validate_structured_content(&[json!({"name":"trellis_rules_check",
+    validate_structured_content(&[json!({"name":"trellis_search",
         "structuredContent":reply["result"]["structuredContent"]})]);
     // One admitted read found the core building; the answer needed no second one.
     assert_eq!(admissions.load(std::sync::atomic::Ordering::Acquire), 1);
@@ -14537,6 +10323,7 @@ async fn a_read_waits_again_when_the_head_moves_during_its_wait() {
     let (identity, topology) = published_inactive_checkout(
         temp.path(),
         &[
+            ("package.json", "{\"name\":\"web\"}\n"),
             ("a.js", "import './b.js';\n"),
             ("b.js", "export const b = 1;\n"),
         ],
@@ -14589,7 +10376,8 @@ async fn a_read_waits_again_when_the_head_moves_during_its_wait() {
         modern(
             json!(1),
             "tools/call",
-            json!({"name":"trellis_rules_check","arguments":{"schemaVersion":1}})
+            json!({"name":"trellis_search","arguments":
+                {"schemaVersion":1,"query":"b","match":"name","app":"web"}})
         )
     )
     .unwrap();
@@ -14707,14 +10495,13 @@ async fn explore_wait_readmits_when_the_head_moves(pinned: bool, elapsed: Durati
         ..Default::default()
     };
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    let (mut client, mut reader, session) = served_tool_set(
+    let (mut client, mut reader, session) = served_session(
         &identity,
         &registry,
         1584,
         Some(Duration::from_secs(60)),
         hooks,
         Default::default(),
-        trellis::mcp::catalog::ToolSet::Explore,
     );
     let mut arguments = json!({"schemaVersion":1,"target":"a.js"});
     if pinned {
@@ -14801,7 +10588,7 @@ async fn explore_unpinned_head_move_inside_the_answer_reserve_answers_with_the_n
     explore_wait_readmits_when_the_head_moves(false, Duration::from_millis(59_500)).await;
 }
 
-/// #1329: outside catch-up, an ordinary head move during a rules check's wait for the owner
+/// #1329: outside catch-up, an ordinary head move during an `app` search's wait for the owner
 /// passes the read's revision. The read waits for the owner's build of the new head instead
 /// of admitting another read that would only find it building too, and answers `building`
 /// from the owner's state with the admitted read's basis. Here the head moves near the end of
@@ -14815,6 +10602,7 @@ async fn a_read_whose_revision_is_passed_answers_building_for_the_new_head() {
     let (identity, topology) = published_inactive_checkout(
         temp.path(),
         &[
+            ("package.json", "{\"name\":\"web\"}\n"),
             ("a.js", "import './b.js';\n"),
             ("b.js", "export const b = 1;\n"),
         ],
@@ -14880,7 +10668,8 @@ async fn a_read_whose_revision_is_passed_answers_building_for_the_new_head() {
         modern(
             json!(1),
             "tools/call",
-            json!({"name":"trellis_rules_check","arguments":{"schemaVersion":1}})
+            json!({"name":"trellis_search","arguments":
+                {"schemaVersion":1,"query":"b","match":"name","app":"web"}})
         )
     )
     .unwrap();
@@ -14921,7 +10710,7 @@ async fn a_read_whose_revision_is_passed_answers_building_for_the_new_head() {
         error["currentBasis"]["indexRevision"], before.index_revision,
         "{reply}"
     );
-    validate_structured_content(&[json!({"name":"trellis_rules_check",
+    validate_structured_content(&[json!({"name":"trellis_search",
         "structuredContent":reply["result"]["structuredContent"]})]);
     // The answer came from the owner's state: the one admitted read found the old head.
     assert_eq!(admissions.load(Ordering::Acquire), 1);
@@ -14944,6 +10733,7 @@ async fn a_passed_revision_published_before_the_wait_still_answers_building() {
     let (identity, topology) = published_inactive_checkout(
         temp.path(),
         &[
+            ("package.json", "{\"name\":\"web\"}\n"),
             ("a.js", "import './b.js';\n"),
             ("b.js", "export const b = 1;\n"),
         ],
@@ -15016,7 +10806,8 @@ async fn a_passed_revision_published_before_the_wait_still_answers_building() {
         modern(
             json!(1),
             "tools/call",
-            json!({"name":"trellis_rules_check","arguments":{"schemaVersion":1}})
+            json!({"name":"trellis_search","arguments":
+                {"schemaVersion":1,"query":"b","match":"name","app":"web"}})
         )
     )
     .unwrap();
@@ -15060,7 +10851,7 @@ async fn a_passed_revision_published_before_the_wait_still_answers_building() {
         error["currentBasis"]["indexRevision"], before.index_revision,
         "{reply}"
     );
-    validate_structured_content(&[json!({"name":"trellis_rules_check",
+    validate_structured_content(&[json!({"name":"trellis_search",
         "structuredContent":reply["result"]["structuredContent"]})]);
     assert_eq!(admissions.load(Ordering::Acquire), 1);
     drop(release);
@@ -15070,9 +10861,9 @@ async fn a_passed_revision_published_before_the_wait_still_answers_building() {
     session.join().unwrap().unwrap();
 }
 
-/// #1278: while the head's Architecture core builds, find, search and the call graph with an
-/// `app` filter answer the typed #798 `building`, as the architecture tools do, and without
-/// `app` they answer from the index as before. Every admitted read with `app` costs 1.5 s of
+/// #1278: while the head's Architecture core builds, a search by name or by meaning with an
+/// `app` filter answers the typed #798 `building`, as Explore does, and without `app` it
+/// answers from the index as before. Every admitted read with `app` costs 1.5 s of
 /// its 3 s call clock, so a second admission after the wait for the owner would run past the
 /// deadline: the answer comes from the owner's state. It was `deadline_exceeded` before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -15149,32 +10940,12 @@ async fn app_filtered_reads_during_an_architecture_build_answer_building() {
     let mut answers = Vec::new();
 
     // Without `app` the index answers, the build notwithstanding.
-    let found = call(
-        Duration::from_secs(60),
-        "trellis_find_symbols",
-        json!({"schemaVersion":1,"query":"a"}),
-    );
-    tool(&found, None, true);
-    let symbol = found["result"]["structuredContent"]["data"]["symbols"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|symbol| symbol["name"] == "a")
-        .unwrap_or_else(|| panic!("{found}"))["symbolId"]
-        .clone();
     let unfiltered = [
         (
-            "trellis_find_symbols",
-            json!({"schemaVersion":1,"query":"b"}),
+            "trellis_search",
+            json!({"schemaVersion":1,"query":"b","match":"name"}),
         ),
-        (
-            "trellis_search_symbols",
-            json!({"schemaVersion":1,"query":"b"}),
-        ),
-        (
-            "trellis_call_graph",
-            json!({"schemaVersion":1,"symbolId":symbol}),
-        ),
+        ("trellis_search", json!({"schemaVersion":1,"query":"b"})),
     ];
     for (name, arguments) in unfiltered.clone() {
         let reply = call(Duration::from_secs(60), name, arguments);
@@ -15221,828 +10992,8 @@ async fn app_filtered_reads_during_an_architecture_build_answer_building() {
     drop(release);
 }
 
-/// #448: a rules check scoped to one file with hundreds of unknown sites failed
-/// `response_too_large`; it now samples evidence per instance and pages, while
-/// counts and `referenceCount` stay exact and equal the CLI's.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scoped_rules_check_samples_evidence_and_pages_under_the_cap() {
-    use trellis::daemon::registry::CheckoutRegistry;
-    let temp = tempfile::tempdir().unwrap();
-    let mut files: Vec<(String, String)> = (0..80)
-        .map(|i| {
-            (
-                format!("lib_{i:03}.js"),
-                format!("import './app_main.js';\nimport('external_{i}');\n"),
-            )
-        })
-        .collect();
-    files.push(("app_main.js".into(), "import('external');\n".repeat(300)));
-    let borrowed: Vec<_> = files
-        .iter()
-        .map(|(p, t)| (p.as_str(), t.as_str()))
-        .collect();
-    let (identity, topology) = published_inactive_checkout(temp.path(), &borrowed);
-    fs::create_dir(identity.root.join(".trellis")).unwrap();
-    fs::write(
-        identity.root.join(".trellis/rules.toml"),
-        "version = 1\n[layers.app]\norder = 1\npaths = [\"app_main.js\"]\n[layers.lib]\norder = 2\npaths = [\"lib_*.js\"]\n",
-    )
-    .unwrap();
-    let mut registry = CheckoutRegistry::with_roots(topology);
-    registry.attach_launch(448, &identity).unwrap();
-    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 448, None);
-    let mut ask = |id: i64, name: &str, arguments: Value| {
-        writeln!(
-            client,
-            "{}",
-            modern(
-                json!(id),
-                "tools/call",
-                json!({"name":name, "arguments":arguments})
-            )
-        )
-        .unwrap();
-        next_reply(&mut reader)
-    };
-    let mut structured = Vec::new();
-    let scoped = ask(
-        1,
-        "trellis_rules_check",
-        json!({"schemaVersion":1,"paths":["app_main.js"]}),
-    );
-    tool(&scoped, None, true);
-    assert_reply_cap(&serde_json::to_vec(&scoped).unwrap());
-    let envelope = scoped["result"]["structuredContent"].clone();
-    let basis = envelope["evidenceBasis"].clone();
-    let data = &envelope["data"];
-    let unknown = data["instances"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["target"]["path"] == "app_main.js" && row["status"] == "unknown")
-        .expect("aggregated unknown instance");
-    assert_eq!(unknown["referenceCount"], 300);
-    // #725: check keeps one witness per instance; explain samples by its `limit`.
-    assert_eq!(unknown["evidence"].as_array().unwrap().len(), 1);
-    assert_eq!(unknown["omittedEvidence"], 299);
-    // #785: the sampled witness is classified and the kind counts cover every site.
-    let counts = &unknown["kindCounts"];
-    let total: u64 = ["call", "type", "import", "reference"]
-        .iter()
-        .map(|kind| counts[*kind].as_u64().unwrap())
-        .sum();
-    assert_eq!(total, 300, "{unknown}");
-    let witness = &unknown["evidence"][0];
-    assert_eq!(witness["relationKind"], "import", "{witness}");
-    assert!(witness["lines"]["start"].as_u64().unwrap() >= 1);
-    assert!(witness["spelling"].as_str().unwrap().contains("external"));
-    assert!(witness["owner"].is_object(), "{witness}");
-    assert_eq!(witness["targetReason"], "structural_only");
-    assert!(witness["target"].is_null());
-    assert_eq!(data["page"]["offset"], 0);
-    // #784: with no detected app the check carries `apps: []` and `noApp` holds every count.
-    assert_eq!(data["apps"], json!([]));
-    assert_eq!(data["noApp"]["counts"], data["counts"]);
-    structured.push(json!({"name":"trellis_rules_check","structuredContent":envelope.clone()}));
-    // The unscoped check pages too; its concatenated instances keep every row.
-    let mut offset = 0;
-    let mut instances = 0;
-    let mut counts: Option<Value> = None;
-    let mut pages = 0;
-    loop {
-        let page = ask(
-            10 + pages,
-            "trellis_rules_check",
-            json!({"schemaVersion":1,"expectedBasis":basis,"limit":50,"offset":offset}),
-        );
-        tool(&page, None, true);
-        assert_reply_cap(&serde_json::to_vec(&page).unwrap());
-        let data = &page["result"]["structuredContent"]["data"];
-        let whole = counts.get_or_insert_with(|| data["counts"].clone());
-        assert_eq!(
-            data["counts"], *whole,
-            "every page carries the whole-result counts"
-        );
-        assert_eq!(data["apps"], json!([]));
-        assert_eq!(data["noApp"]["counts"], *whole);
-        instances += data["instances"].as_array().unwrap().len();
-        for row in data["instances"].as_array().unwrap() {
-            if row["rule"] == "$layers" || row["rule"] == "$external" {
-                let total: u64 = ["call", "type", "import", "reference"]
-                    .iter()
-                    .map(|kind| row["kindCounts"][*kind].as_u64().unwrap())
-                    .sum();
-                assert_eq!(total, row["referenceCount"].as_u64().unwrap(), "{row}");
-                let witness = &row["evidence"][0];
-                assert!(witness["relationKind"].is_string(), "{row}");
-                assert!(witness["owner"].is_object(), "{row}");
-                assert!(witness["targetReason"].is_string(), "{row}");
-            }
-        }
-        structured.push(json!({"name":"trellis_rules_check",
-            "structuredContent":page["result"]["structuredContent"]}));
-        pages += 1;
-        match data["page"]["nextOffset"].as_u64() {
-            Some(next) => offset = next,
-            None => break,
-        }
-    }
-    assert!(pages > 1);
-    assert_eq!(
-        instances as u64,
-        counts.unwrap()["comparable"].as_u64().unwrap()
-    );
-    let explained = ask(
-        2,
-        "trellis_rules_explain",
-        json!({"schemaVersion":1,"expectedBasis":basis,"rule":"$layers","target":unknown["target"],"limit":2}),
-    );
-    tool(&explained, None, true);
-    let explained_data = &explained["result"]["structuredContent"]["data"];
-    assert!(explained_data.get("apps").is_none(), "{explained_data}");
-    assert!(explained_data.get("noApp").is_none(), "{explained_data}");
-    let row = &explained_data["instances"][0];
-    assert_eq!(row["evidence"].as_array().unwrap().len(), 2);
-    assert_eq!(row["omittedEvidence"], 298);
-    assert_eq!(row["kindCounts"]["import"], 300, "{row}");
-    for item in row["evidence"].as_array().unwrap() {
-        assert!(item["lines"]["start"].as_u64().unwrap() >= 1, "{item}");
-        assert_eq!(item["relationKind"], "import", "{item}");
-        assert!(item["spelling"].is_string(), "{item}");
-        assert!(item["owner"].is_object(), "{item}");
-        assert_eq!(item["targetReason"], "structural_only", "{item}");
-    }
-    structured.push(json!({"name":"trellis_rules_explain",
-        "structuredContent":explained["result"]["structuredContent"]}));
-    let references = ask(
-        3,
-        "trellis_references",
-        json!({"schemaVersion":1,"expectedBasis":basis,"paths":["app_main.js"]}),
-    );
-    tool(&references, None, true);
-    assert_eq!(
-        references["result"]["structuredContent"]["data"]["counts"]["unresolvedSites"],
-        300
-    );
-    structured.push(json!({"name":"trellis_references",
-        "structuredContent":references["result"]["structuredContent"]}));
-    validate_structured_content(&structured);
-    drop(ask);
-    drop(reader);
-    drop(client);
-    session.join().unwrap().unwrap();
-}
-
-/// #725: through the daemon, `status` pages only the matching instances, `limit` counts
-/// instances per page, and every page keeps the whole evaluation's counts. #980: the
-/// filtered sequence leaves out `unassigned` and `externalPackages`, so `page.total` is
-/// the matching instance count.
-#[tokio::test(flavor = "current_thread")]
-async fn rules_check_status_filter_and_instance_limit_page_deviations() {
-    use trellis::daemon::registry::CheckoutRegistry;
-    let temp = tempfile::tempdir().unwrap();
-    let mut files: Vec<(String, String)> = (0..20)
-        .map(|i| {
-            (
-                format!("lib_{i:03}.js"),
-                format!("import './app_main.js';\nimport('external_{i}');\n"),
-            )
-        })
-        .collect();
-    files.push(("app_main.js".into(), "export const y = 1;\n".into()));
-    // #980: a file in no layer that imports a package, so the unfiltered sequence has
-    // `unassigned` and `externalPackages` rows.
-    files.push(("loose.js".into(), "import 'fs';\n".into()));
-    let borrowed: Vec<_> = files
-        .iter()
-        .map(|(p, t)| (p.as_str(), t.as_str()))
-        .collect();
-    let (identity, topology) = published_inactive_checkout(temp.path(), &borrowed);
-    fs::create_dir(identity.root.join(".trellis")).unwrap();
-    fs::write(
-        identity.root.join(".trellis/rules.toml"),
-        "version = 1\n[layers.app]\norder = 1\npaths = [\"app_main.js\"]\n[layers.lib]\norder = 2\npaths = [\"lib_*.js\"]\n",
-    )
-    .unwrap();
-    let mut registry = CheckoutRegistry::with_roots(topology);
-    registry.attach_launch(725, &identity).unwrap();
-    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 725, None);
-    let mut structured = Vec::new();
-    let mut ask = |id: i64, arguments: Value| {
-        let frame = modern(
-            json!(id),
-            "tools/call",
-            json!({"name":"trellis_rules_check","arguments":arguments}),
-        );
-        writeln!(client, "{frame}").unwrap();
-        next_reply(&mut reader)
-    };
-    let whole = ask(1, json!({"schemaVersion":1}));
-    tool(&whole, None, true);
-    let counts = whole["result"]["structuredContent"]["data"]["counts"].clone();
-    assert_eq!(counts["deviates"], 20, "{counts}");
-    assert!(counts["unknown"].as_u64().unwrap() > 0, "{counts}");
-    // #980: without a filter the sequence pages the unassigned files and the external
-    // packages after the instances.
-    let (mut offset, mut unassigned, mut packages) = (0, 0, 0);
-    for id in 100.. {
-        let reply = ask(id, json!({"schemaVersion":1,"offset":offset}));
-        tool(&reply, None, true);
-        let data = &reply["result"]["structuredContent"]["data"];
-        unassigned += data["unassigned"].as_array().unwrap().len();
-        packages += data["externalPackages"].as_array().unwrap().len();
-        match data["page"]["nextOffset"].as_u64() {
-            Some(next) => offset = next,
-            None => break,
-        }
-    }
-    assert!(unassigned > 0 && packages > 0, "{unassigned} {packages}");
-    let mut offset = 0;
-    let mut deviations = Vec::new();
-    let mut sizes = Vec::new();
-    for id in 10.. {
-        let reply = ask(
-            id,
-            json!({"schemaVersion":1,"status":["deviates"],"limit":3,"offset":offset}),
-        );
-        tool(&reply, None, true);
-        let envelope = reply["result"]["structuredContent"].clone();
-        let data = &envelope["data"];
-        assert_eq!(data["counts"], counts, "counts stay global");
-        assert_eq!(data["page"]["status"], json!(["deviates"]));
-        assert_eq!(
-            data["page"]["total"], 20,
-            "only the matching instances are paged"
-        );
-        assert_eq!(data["unassigned"], json!([]), "{data}");
-        assert_eq!(data["externalPackages"], json!([]), "{data}");
-        assert!(data["semanticBases"].is_array(), "{data}");
-        let rows = data["instances"].as_array().unwrap();
-        assert!(rows.iter().all(|row| row["status"] == "deviates"), "{data}");
-        sizes.push(rows.len());
-        deviations.extend(rows.iter().map(|row| row["target"]["path"].clone()));
-        structured.push(json!({"name":"trellis_rules_check","structuredContent":envelope.clone()}));
-        match data["page"]["nextOffset"].as_u64() {
-            Some(next) => offset = next,
-            None => break,
-        }
-    }
-    assert_eq!(deviations.len(), 20);
-    assert!(sizes[..6].iter().all(|size| *size == 3), "{sizes:?}");
-    let invalid = ask(2, json!({"schemaVersion":1,"status":["violates"]}));
-    tool(&invalid, Some("invalid_request"), true);
-    drop(ask);
-    validate_structured_content(&structured);
-    drop(reader);
-    drop(client);
-    session.join().unwrap().unwrap();
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn rules_check_paths_scope_the_unassigned_list_through_every_page() {
-    use trellis::daemon::registry::CheckoutRegistry;
-    let temp = tempfile::tempdir().unwrap();
-    let mut files: Vec<(String, String)> = (0..60)
-        .map(|i| {
-            (
-                format!("loose_{i:03}.js"),
-                "export const x = 1;\n".to_owned(),
-            )
-        })
-        .collect();
-    files.push(("app_main.js".into(), "export const y = 1;\n".into()));
-    let borrowed: Vec<_> = files
-        .iter()
-        .map(|(p, t)| (p.as_str(), t.as_str()))
-        .collect();
-    let (identity, topology) = published_inactive_checkout(temp.path(), &borrowed);
-    fs::create_dir(identity.root.join(".trellis")).unwrap();
-    fs::write(
-        identity.root.join(".trellis/rules.toml"),
-        "version = 1\n[layers.app]\norder = 1\npaths = [\"app_main.js\"]\n",
-    )
-    .unwrap();
-    let mut registry = CheckoutRegistry::with_roots(topology);
-    registry.attach_launch(559, &identity).unwrap();
-    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 559, None);
-    let mut structured = Vec::new();
-    let mut ask = |id: i64, arguments: Value| {
-        let frame = modern(
-            json!(id),
-            "tools/call",
-            json!({"name":"trellis_rules_check","arguments":arguments}),
-        );
-        writeln!(client, "{frame}").unwrap();
-        let reply = next_reply(&mut reader);
-        tool(&reply, None, true);
-        let envelope = reply["result"]["structuredContent"].clone();
-        structured.push(json!({"name":"trellis_rules_check","structuredContent":envelope.clone()}));
-        envelope["data"].clone()
-    };
-    let paths = |data: &Value| -> Vec<String> {
-        data["unassigned"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| row["path"].as_str().unwrap().to_owned())
-            .collect()
-    };
-    // The file the issue checked: assigned, so nothing unrelated comes back.
-    let scoped = ask(1, json!({"schemaVersion":1,"paths":["app_main.js"]}));
-    assert_eq!(paths(&scoped), Vec::<String>::new());
-    assert_eq!(scoped["page"]["total"], 0);
-    assert_eq!(
-        scoped["unassignedFileCount"], 60,
-        "the total stays checkout-wide"
-    );
-    let one = ask(2, json!({"schemaVersion":1,"paths":["loose_007.js"]}));
-    assert_eq!(paths(&one), ["loose_007.js"]);
-    assert_eq!(one["page"]["total"], 1);
-    let some = ask(3, json!({"schemaVersion":1,"paths":["loose_00*.js"]}));
-    assert_eq!(some["page"]["total"], 10);
-    // Without paths, the whole catalog is still there.
-    let mut all = Vec::new();
-    let mut offset = 0;
-    let mut id = 10;
-    loop {
-        let data = ask(id, json!({"schemaVersion":1,"offset":offset}));
-        assert_eq!(data["unassignedFileCount"], 60);
-        all.extend(paths(&data));
-        id += 1;
-        match data["page"]["nextOffset"].as_u64() {
-            Some(next) => offset = next,
-            None => break,
-        }
-    }
-    assert_eq!(all.len(), 60);
-    drop(ask);
-    validate_structured_content(&structured);
-    drop(reader);
-    drop(client);
-    session.join().unwrap().unwrap();
-}
-
-/// #912: explaining one instance never returns the checkout's whole unassigned catalog.
-/// Its `unassigned` lists only the instance's own unassigned ends, `unassignedFileCount`
-/// stays checkout-wide, and `page.total` counts exactly the items returned.
-#[tokio::test(flavor = "current_thread")]
-async fn rules_explain_scopes_the_unassigned_catalog_to_the_instance() {
-    use trellis::daemon::registry::CheckoutRegistry;
-    let temp = tempfile::tempdir().unwrap();
-    let mut files: Vec<(String, String)> = (0..60)
-        .map(|i| {
-            (
-                format!("loose_{i:03}.js"),
-                "export const x = 1;\n".to_owned(),
-            )
-        })
-        .collect();
-    files.push(("app_main.js".into(), "export const y = 1;\n".into()));
-    files.push((
-        "lib_000.js".into(),
-        "import { y } from './app_main.js';\n".into(),
-    ));
-    files.push((
-        "lib_001.js".into(),
-        "import { x } from './loose_005.js';\n".into(),
-    ));
-    let borrowed: Vec<_> = files
-        .iter()
-        .map(|(p, t)| (p.as_str(), t.as_str()))
-        .collect();
-    let (identity, topology) = published_inactive_checkout(temp.path(), &borrowed);
-    fs::create_dir(identity.root.join(".trellis")).unwrap();
-    fs::write(
-        identity.root.join(".trellis/rules.toml"),
-        "version = 1\n[layers.app]\norder = 2\npaths = [\"app_main.js\"]\n[layers.lib]\norder = 1\npaths = [\"lib_*.js\"]\n",
-    )
-    .unwrap();
-    let mut registry = CheckoutRegistry::with_roots(topology);
-    registry.attach_launch(912, &identity).unwrap();
-    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 912, None);
-    let mut structured = Vec::new();
-    let mut ask = |id: i64, name: &str, arguments: Value| {
-        let frame = modern(
-            json!(id),
-            "tools/call",
-            json!({"name":name,"arguments":arguments}),
-        );
-        writeln!(client, "{frame}").unwrap();
-        let reply = next_reply(&mut reader);
-        tool(&reply, None, true);
-        let envelope = reply["result"]["structuredContent"].clone();
-        structured.push(json!({"name":name,"structuredContent":envelope.clone()}));
-        envelope["data"].clone()
-    };
-    // Check still pages the whole catalog.
-    let check = ask(
-        1,
-        "trellis_rules_check",
-        json!({"schemaVersion":1,"limit":50}),
-    );
-    assert_eq!(check["unassignedFileCount"], 60);
-    let instance = |source: &str| {
-        check["instances"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["rule"] == "$layers" && row["target"]["path"] == source)
-            .unwrap_or_else(|| panic!("{source} instance: {check}"))
-            .clone()
-    };
-    let explain = |row: &Value| {
-        json!({"schemaVersion":1,"rule":"$layers","target":row["target"],
-            "destination":row["destination"]})
-    };
-    // Both ends assigned: no unassigned file comes back, and the page holds just the
-    // instance.
-    let assigned = instance("lib_000.js");
-    assert_eq!(assigned["destination"]["path"], "app_main.js");
-    let data = ask(2, "trellis_rules_explain", explain(&assigned));
-    assert_eq!(data["instances"].as_array().unwrap().len(), 1, "{data}");
-    assert_eq!(data["unassigned"], json!([]), "{data}");
-    assert_eq!(
-        data["unassignedFileCount"], 60,
-        "the total stays checkout-wide"
-    );
-    assert_eq!(
-        data["page"],
-        json!({"offset":0,"nextOffset":null,"total":1})
-    );
-    // An unassigned destination is the one unassigned item listed.
-    let loose = instance("lib_001.js");
-    assert_eq!(loose["destination"]["path"], "loose_005.js");
-    assert_eq!(loose["status"], "unknown");
-    let data = ask(3, "trellis_rules_explain", explain(&loose));
-    assert_eq!(data["unassigned"], json!([loose["destination"]]), "{data}");
-    assert_eq!(data["unassignedFileCount"], 60);
-    assert_eq!(
-        data["page"],
-        json!({"offset":0,"nextOffset":null,"total":2})
-    );
-    drop(ask);
-    validate_structured_content(&structured);
-    drop(reader);
-    drop(client);
-    session.join().unwrap().unwrap();
-}
-
-/// #769: a check instance that omits evidence carries a ready-made `nextCall`. Its
-/// `trellis_rules_explain` arguments, sent back verbatim, succeed and return that
-/// instance with all of its evidence. An instance that omits nothing has no hint.
-#[tokio::test(flavor = "current_thread")]
-async fn rules_check_next_call_explains_an_instance_with_its_omitted_evidence() {
-    use trellis::daemon::registry::CheckoutRegistry;
-    let temp = tempfile::tempdir().unwrap();
-    let (identity, topology) = published_inactive_checkout(
-        temp.path(),
-        &[
-            (
-                "app_main.js",
-                "import('external');\nimport('external');\nimport('external');\n",
-            ),
-            (
-                "lib_000.js",
-                "import './app_main.js';\nimport { y } from './app_main.js';\n",
-            ),
-            ("lib_001.js", "import './app_main.js';\n"),
-        ],
-    );
-    fs::create_dir(identity.root.join(".trellis")).unwrap();
-    fs::write(
-        identity.root.join(".trellis/rules.toml"),
-        "version = 1\n[layers.app]\norder = 1\npaths = [\"app_main.js\"]\n[layers.lib]\norder = 2\npaths = [\"lib_*.js\"]\n",
-    )
-    .unwrap();
-    let mut registry = CheckoutRegistry::with_roots(topology);
-    registry.attach_launch(769, &identity).unwrap();
-    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 769, None);
-    let mut ask = |id: i64, name: &str, arguments: Value| {
-        let frame = modern(
-            json!(id),
-            "tools/call",
-            json!({"name":name,"arguments":arguments}),
-        );
-        writeln!(client, "{frame}").unwrap();
-        next_reply(&mut reader)
-    };
-    let check = ask(1, "trellis_rules_check", json!({"schemaVersion":1}));
-    tool(&check, None, true);
-    let mut structured = vec![
-        json!({"name":"trellis_rules_check","structuredContent":check["result"]["structuredContent"]}),
-    ];
-    let data = &check["result"]["structuredContent"]["data"];
-    let rows: Vec<Value> = ["instances", "testOnly"]
-        .iter()
-        .flat_map(|field| data[*field].as_array().unwrap().clone())
-        .collect();
-    let mut hinted = 0;
-    for (index, row) in rows.iter().enumerate() {
-        if row["omittedEvidence"] == 0 {
-            assert!(row.get("nextCall").is_none(), "{row}");
-            continue;
-        }
-        hinted += 1;
-        let next = &row["nextCall"];
-        assert_eq!(next["tool"], "trellis_rules_explain", "{row}");
-        let arguments = &next["arguments"];
-        assert_eq!(arguments["rule"], row["rule"]);
-        assert_eq!(arguments["target"], row["target"]);
-        assert_eq!(
-            arguments.get("destination").unwrap_or(&Value::Null),
-            &row["destination"]
-        );
-        let explained = ask(
-            10 + index as i64,
-            "trellis_rules_explain",
-            arguments.clone(),
-        );
-        tool(&explained, None, true);
-        let instances = explained["result"]["structuredContent"]["data"]["instances"]
-            .as_array()
-            .unwrap();
-        let same = instances
-            .iter()
-            .find(|candidate| {
-                candidate["rule"] == row["rule"]
-                    && candidate["target"] == row["target"]
-                    && candidate["destination"] == row["destination"]
-                    && candidate["status"] == row["status"]
-            })
-            .unwrap_or_else(|| panic!("explain lists the hinted instance: {explained}"));
-        let total = row["omittedEvidence"].as_u64().unwrap() + 1;
-        assert_eq!(
-            same["evidence"].as_array().unwrap().len() as u64,
-            total,
-            "{same}"
-        );
-        assert_eq!(same["omittedEvidence"], 0, "{same}");
-        assert_eq!(same["evidence"][0], row["evidence"][0]);
-        structured.push(json!({"name":"trellis_rules_explain",
-            "structuredContent":explained["result"]["structuredContent"]}));
-    }
-    // The unknown app_main.js instance (three unresolved imports) and the lib_000.js
-    // deviation (two imports of app_main.js) omit evidence; lib_001.js does not.
-    assert_eq!(hinted, 2, "{data}");
-    validate_structured_content(&structured);
-    drop(ask);
-    drop(reader);
-    drop(client);
-    session.join().unwrap().unwrap();
-}
-
-/// #985: a pair with more references than the default sample of 5. Check counts every
-/// entry it does not show, its `nextCall` asks for all of them, and explain keeps up to
-/// its `limit`, with `omittedEvidence` the exact remainder at every limit.
-#[tokio::test(flavor = "current_thread")]
-async fn rules_explain_limit_keeps_more_than_the_default_sample() {
-    use trellis::daemon::registry::CheckoutRegistry;
-    let temp = tempfile::tempdir().unwrap();
-    let (identity, topology) = published_inactive_checkout(
-        temp.path(),
-        &[
-            ("app_main.js", "export const y = 1;\n"),
-            ("lib_000.js", &"import './app_main.js';\n".repeat(8)),
-        ],
-    );
-    fs::create_dir(identity.root.join(".trellis")).unwrap();
-    fs::write(
-        identity.root.join(".trellis/rules.toml"),
-        "version = 1\n[layers.app]\norder = 1\npaths = [\"app_main.js\"]\n[layers.lib]\norder = 2\npaths = [\"lib_*.js\"]\n",
-    )
-    .unwrap();
-    let mut registry = CheckoutRegistry::with_roots(topology);
-    registry.attach_launch(985, &identity).unwrap();
-    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 985, None);
-    let mut ask = |id: i64, name: &str, arguments: Value| {
-        let frame = modern(
-            json!(id),
-            "tools/call",
-            json!({"name":name,"arguments":arguments}),
-        );
-        writeln!(client, "{frame}").unwrap();
-        let reply = next_reply(&mut reader);
-        tool(&reply, None, true);
-        reply["result"]["structuredContent"].clone()
-    };
-    let pair = |content: &Value| {
-        content["data"]["instances"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["rule"] == "$layers" && row["destination"]["path"] == "app_main.js")
-            .unwrap_or_else(|| panic!("the lib_000.js -> app_main.js instance: {content}"))
-            .clone()
-    };
-    let check = ask(1, "trellis_rules_check", json!({"schemaVersion":1}));
-    let row = pair(&check);
-    assert_eq!(row["referenceCount"], 8, "{row}");
-    assert_eq!(row["evidence"].as_array().unwrap().len(), 1, "{row}");
-    assert_eq!(row["omittedEvidence"], 7, "{row}");
-    let next = row["nextCall"]["arguments"].clone();
-    assert_eq!(next["limit"], 8, "{row}");
-    let mut structured = vec![json!({"name":"trellis_rules_check","structuredContent":check})];
-    let explain = |limit: Option<u64>| {
-        let mut arguments = next.clone();
-        match limit {
-            Some(limit) => arguments["limit"] = json!(limit),
-            None => {
-                arguments.as_object_mut().unwrap().remove("limit");
-            }
-        }
-        arguments
-    };
-    // (arguments, entries kept, entries omitted): the hint as given, explain's most, a
-    // limit below the count, and the default of 5.
-    for (id, (arguments, kept, omitted)) in [
-        (next.clone(), 8, 0),
-        (explain(Some(50)), 8, 0),
-        (explain(Some(6)), 6, 2),
-        (explain(None), 5, 3),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let explained = ask(10 + id as i64, "trellis_rules_explain", arguments.clone());
-        let same = pair(&explained);
-        assert_eq!(same["referenceCount"], 8, "{arguments}: {same}");
-        let evidence = same["evidence"].as_array().unwrap();
-        assert_eq!(evidence.len(), kept, "{arguments}: {same}");
-        assert_eq!(same["omittedEvidence"], omitted, "{arguments}: {same}");
-        // Each entry is a different site, and the first is check's witness.
-        let lines: std::collections::BTreeSet<u64> = evidence
-            .iter()
-            .map(|item| item["lines"]["start"].as_u64().unwrap())
-            .collect();
-        assert_eq!(lines.len(), kept, "{arguments}: {same}");
-        assert_eq!(evidence[0], row["evidence"][0]);
-        assert!(explained["data"]["page"]["nextOffset"].is_null());
-        structured.push(json!({"name":"trellis_rules_explain","structuredContent":explained}));
-    }
-    validate_structured_content(&structured);
-    drop(ask);
-    drop(reader);
-    drop(client);
-    session.join().unwrap().unwrap();
-}
-
-/// #769: without `.trellis/rules.toml`, check and explain fail `rules_not_found` with a
-/// static hint naming the `trellis_propose_rules` prompt that drafts one.
-#[tokio::test(flavor = "current_thread")]
-async fn rules_not_found_names_the_propose_rules_prompt() {
-    use trellis::daemon::registry::CheckoutRegistry;
-    let temp = tempfile::tempdir().unwrap();
-    let (identity, topology) =
-        published_inactive_checkout(temp.path(), &[("app.js", "export const a = 1;\n")]);
-    let mut registry = CheckoutRegistry::with_roots(topology);
-    registry.attach_launch(7691, &identity).unwrap();
-    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    architecture_built(&registry, &identity).await;
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 7691, None);
-    let target = json!({"sourceSetId":"app","language":"javascript","path":"app.js",
-        "sid":"sid:v1:00000000000000000000000000000000"});
-    for (id, name, arguments) in [
-        (1, "trellis_rules_check", json!({"schemaVersion":1})),
-        (
-            2,
-            "trellis_rules_explain",
-            json!({"schemaVersion":1,"rule":"$layers","target":target}),
-        ),
-    ] {
-        let frame = modern(
-            json!(id),
-            "tools/call",
-            json!({"name":name,"arguments":arguments}),
-        );
-        writeln!(client, "{frame}").unwrap();
-        let reply = next_reply(&mut reader);
-        tool(&reply, Some("rules_not_found"), true);
-        let envelope = &reply["result"]["structuredContent"];
-        let message = envelope["error"]["message"].as_str().unwrap();
-        assert!(message.contains(".trellis/rules.toml"), "{message}");
-        assert!(message.contains("`trellis_propose_rules`"), "{message}");
-        assert!(
-            message.contains("/mcp__trellis__trellis_propose_rules"),
-            "{message}"
-        );
-        assert_eq!(
-            reply["result"]["content"][0]["text"],
-            format!("{name} failed: rules_not_found: {message}")
-        );
-        validate_structured_content(&[json!({"name":name,"structuredContent":envelope})]);
-    }
-    drop(reader);
-    drop(client);
-    session.join().unwrap().unwrap();
-}
-
-/// #769: an `invalid_request` for tool arguments names the failing field and the
-/// shape it expects, in static server text. A `{language,path}` module pair (the
-/// rules.toml exception shape) or a stringified identity is not an explain `target`.
-#[test]
-fn invalid_tool_arguments_name_the_failing_field_and_its_shape() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = checkout(temp.path());
-    let mut peer = Peer::start(Some(&root));
-    let identity = json!({"sourceSetId":"app","language":"rust","path":"src/a.rs",
-        "sid":"sid:v1:00000000000000000000000000000000"});
-    let target_message = "`target` must be the identity object from a trellis_rules_check \
-        instance: {sourceSetId, language, path, sid}";
-    let cases = [
-        (
-            "trellis_rules_explain",
-            json!({"schemaVersion":1,"rule":"$layers",
-                "target":{"language":"rust","path":"src/a.rs"}}),
-            target_message,
-        ),
-        // The Claude Desktop shape: the right object, sent as a JSON string. The closed
-        // schema still rejects it, and the message says what arrived.
-        (
-            "trellis_rules_explain",
-            json!({"schemaVersion":1,"rule":"$layers","target":identity.to_string()}),
-            "`target` must be a JSON object (got a string): the identity object from a \
-                trellis_rules_check instance, {sourceSetId, language, path, sid}",
-        ),
-        (
-            "trellis_rules_explain",
-            json!({"schemaVersion":1,"rule":"$layers","target":identity.clone(),
-                "destination":identity.to_string()}),
-            "`destination` must be a JSON object (got a string): the destination object \
-                from a trellis_rules_check instance",
-        ),
-        (
-            "trellis_rules_check",
-            json!({"schemaVersion":1,"expectedBasis":
-                json!({"indexGeneration":"123e4567-e89b-42d3-a456-426614174000",
-                    "indexRevision":1}).to_string()}),
-            "`expectedBasis` must be a JSON object (got a string): the evidenceBasis \
-                object of an earlier result, {indexGeneration, indexRevision}",
-        ),
-        (
-            "trellis_rules_explain",
-            json!({"schemaVersion":1,"rule":"$layers"}),
-            target_message,
-        ),
-        (
-            "trellis_rules_explain",
-            json!({"schemaVersion":1,"rule":"$layers","target":identity,
-                "destination":{"language":"rust","path":"src/b.rs"}}),
-            "`destination` must be the destination object from a trellis_rules_check \
-                instance: {sourceSetId, language, path, sid}, {kind:\"externalPackage\", \
-                sourceSetId, language, package, standardLibrary} or {kind:\"endpoint\", method, \
-                pathTemplate}",
-        ),
-        (
-            "trellis_rules_check",
-            json!({"schemaVersion":1,"status":["violates"]}),
-            "`status` must be 1 to 3 distinct values from \"conforms\", \"deviates\", \"unknown\"",
-        ),
-        (
-            "trellis_declaration",
-            json!({"schemaVersion":1,"symbolId":"sid:v1:x"}),
-            "`symbolId` must be a syntax ID: sid:v1: followed by 32 lowercase hex digits",
-        ),
-    ];
-    for (id, (name, arguments, message)) in cases.into_iter().enumerate() {
-        let reply = peer.ask(modern(
-            json!(id),
-            "tools/call",
-            json!({"name":name,"arguments":arguments}),
-        ));
-        tool(&reply, Some("invalid_request"), true);
-        assert_eq!(
-            reply["result"]["structuredContent"]["error"]["message"], message,
-            "{name} {arguments}"
-        );
-        assert_eq!(
-            reply["result"]["content"][0]["text"],
-            format!("{name} failed: invalid_request: {message}")
-        );
-    }
-    peer.assert_success("trellis mcp");
-}
-
-/// #769: every input property whose `$ref` names an object-valued definition also says
-/// `"type":"object"`, so a client serializes it as an object rather than a string.
-#[test]
-fn object_valued_input_refs_declare_type_object() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = checkout(temp.path());
-    // Every tool's schema, including the opt-in range reader (#1597).
-    let mut peer = Peer::start_with_args(Some(&root), ALL_TOOLS);
-    let list = peer.ask(modern(json!(1), "tools/list", json!({})));
+/// Each input property that refers to an object-valued definition, all of which say so (#769).
+fn object_valued_input_refs(list: &Value) -> Vec<String> {
     let mut checked = Vec::new();
     for tool in list["result"]["tools"].as_array().unwrap() {
         let schema = &tool["inputSchema"];
@@ -16068,24 +11019,29 @@ fn object_valued_input_refs_declare_type_object() {
             }
         }
     }
-    assert!(checked.contains(&"trellis_rules_explain.target".to_owned()));
-    assert!(checked.contains(&"trellis_rules_explain.destination".to_owned()));
-    assert!(checked.contains(&"trellis_find_symbols.expectedBasis".to_owned()));
-    assert!(checked.contains(&"trellis_metrics.expectedBasis".to_owned()));
-    assert_eq!(checked.len(), 17, "{checked:?}");
-    // Nested: the explain destination union and each of its branches say so too.
-    let explain = list["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|tool| tool["name"] == "trellis_rules_explain")
-        .unwrap();
-    let destination = &explain["inputSchema"]["$defs"]["Destination"];
-    assert_eq!(destination["type"], "object");
-    for branch in destination["anyOf"].as_array().unwrap() {
-        assert_eq!(branch["type"], "object", "{branch}");
+    checked
+}
+
+/// #769: every input property whose `$ref` names an object-valued definition also says
+/// `"type":"object"`, so a client serializes it as an object rather than a string.
+#[test]
+fn object_valued_input_refs_declare_type_object() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = checkout(temp.path());
+    let listed = |args: &[&str]| {
+        let mut peer = Peer::start_with_args(Some(&root), args);
+        let list = peer.ask(modern(json!(1), "tools/list", json!({})));
+        peer.assert_success("trellis mcp");
+        list
+    };
+    // The served tools, in both schema forms.
+    for args in [&[][..], &["--full-output-schemas"]] {
+        assert_eq!(
+            object_valued_input_refs(&listed(args)),
+            ["trellis_search.expectedBasis", "trellis_show.expectedBasis"],
+            "{args:?}"
+        );
     }
-    peer.assert_success("trellis mcp");
 }
 
 #[test]
@@ -16146,11 +11102,12 @@ fn architecture_catalog_prompt_and_closed_inputs_use_both_protocol_modes() {
         assert_eq!(cold["error"]["code"], -32603, "{cold}");
         assert_eq!(cold["error"]["data"]["code"], "index_not_ready", "{cold}");
         assert!(cold.get("result").is_none());
-        for (id, name) in [(108, "trellis_references"), (109, "trellis_rules_check")] {
+        for (id, aspect) in [(108, "references"), (109, "rules")] {
             let reply = peer.ask(frame(
                 id,
                 "tools/call",
-                json!({"name":name,"arguments":{"schemaVersion":1}}),
+                json!({"name":"trellis_explore","arguments":{"schemaVersion":1,"target":"src",
+                    "kind":"directory","aspects":[aspect]}}),
             ));
             tool(&reply, Some("index_not_ready"), !legacy);
         }
@@ -16159,7 +11116,7 @@ fn architecture_catalog_prompt_and_closed_inputs_use_both_protocol_modes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn architecture_tools_and_prompt_share_pinned_evidence_and_current_rules() {
+async fn explore_and_the_rules_prompt_share_pinned_evidence_and_current_rules() {
     use trellis::daemon::registry::CheckoutRegistry;
     for legacy in [false, true] {
         let temp = tempfile::tempdir().unwrap();
@@ -16214,29 +11171,23 @@ async fn architecture_tools_and_prompt_share_pinned_evidence_and_current_rules()
             writeln!(client, "{}", frame(id, method, params)).unwrap();
             next_reply(&mut reader)
         };
-        let refs = ask(
-            1,
-            "tools/call",
-            json!({"name":"trellis_references","arguments":{"schemaVersion":1}}),
-        );
+        let explore = |target: &str, kind: &str, aspect: &str| {
+            json!({"name":"trellis_explore","arguments":{"schemaVersion":1,"target":target,
+                "kind":kind,"aspects":[aspect],"detail":"full"}})
+        };
+        let refs = ask(1, "tools/call", explore("src/a.rs", "file", "references"));
         tool(&refs, None, !legacy);
-        let refs_env = &refs["result"]["structuredContent"];
-        assert_eq!(
-            refs_env["data"]["production"].as_array().unwrap().len(),
-            1,
-            "{refs}"
-        );
-        let basis = refs_env["evidenceBasis"].clone();
-        let checked = ask(
-            2,
-            "tools/call",
-            json!({"name":"trellis_rules_check","arguments":{"schemaVersion":1,"expectedBasis":basis}}),
-        );
+        let basis = refs["result"]["structuredContent"]["basis"].clone();
+        let mut check = explore(".", "workspace", "rules");
+        check["arguments"]["expectedBasis"] = basis.clone();
+        let checked = ask(2, "tools/call", check.clone());
         tool(&checked, None, !legacy);
-        let checked_env = &checked["result"]["structuredContent"];
-        assert_eq!(checked_env["evidenceBasis"], basis);
-        assert_eq!(checked_env["data"]["counts"]["deviates"], 1, "{checked}");
-        let instance = &checked_env["data"]["instances"][0];
+        assert_eq!(checked["result"]["structuredContent"]["basis"], basis);
+        let rows = explore_rows(&checked, "rule_instance");
+        let instance = *rows
+            .iter()
+            .find(|row| row["status"] == "deviates")
+            .unwrap_or_else(|| panic!("no deviation: {checked}"));
         let call_site = instance["evidence"]
             .as_array()
             .unwrap()
@@ -16244,111 +11195,42 @@ async fn architecture_tools_and_prompt_share_pinned_evidence_and_current_rules()
             .find(|site| !site["callId"].is_null())
             .expect("native call site");
         assert_eq!(call_site["caller"]["stableLookupKey"], "src/a.rs::a");
-        assert!(call_site["callerReason"].is_null());
-        let explain = ask(
-            3,
-            "tools/call",
-            json!({"name":"trellis_rules_explain","arguments":{
-            "schemaVersion":1,"expectedBasis":basis,"rule":instance["rule"],"target":instance["target"],"destination":instance["destination"]}}),
-        );
-        tool(&explain, None, !legacy);
-        assert_eq!(
-            explain["result"]["structuredContent"]["data"]["instances"],
-            checked_env["data"]["instances"]
-        );
-        assert_eq!(
-            explain["result"]["structuredContent"]["data"]["instances"][0]["evidence"],
-            instance["evidence"]
-        );
-        let outgoing = ask(
-            20,
-            "tools/call",
-            json!({"name":"trellis_outgoing_calls","arguments":{
-                "schemaVersion":1,"lookupKey":call_site["caller"]["stableLookupKey"],"expectedBasis":basis
-            }}),
-        );
-        tool(&outgoing, None, !legacy);
-        assert_eq!(
-            outgoing["result"]["structuredContent"]["data"]["calls"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
+        // A rules edit counts at once, over the same pinned index. Fixtures get no file events
+        // (#720), so the test has the owner build the new rules' core.
         fs::write(identity.root.join(".trellis/rules.toml"), format!("{rules}\n[[exceptions]]\nrule='$layers'\ntarget={{language='rust',path='src/a.rs'}}\ndestination={{language='rust',path='src/b.rs'}}\nreason='Reviewed boundary'\n")).unwrap();
-        let excepted = ask(
-            21,
-            "tools/call",
-            json!({"name":"trellis_rules_check","arguments":{
-                "schemaVersion":1,"expectedBasis":basis
-            }}),
-        );
+        architecture_built(&registry, &identity).await;
+        let excepted = ask(3, "tools/call", check.clone());
         tool(&excepted, None, !legacy);
-        let excepted_row = &excepted["result"]["structuredContent"]["data"]["instances"][0];
-        assert_eq!(excepted_row["excepted"], true);
+        let rows = explore_rows(&excepted, "rule_instance");
+        let excepted_row = rows
+            .iter()
+            .find(|row| row["excepted"] == true)
+            .unwrap_or_else(|| panic!("no exception: {excepted}"));
         assert_eq!(excepted_row["evidence"], instance["evidence"]);
-        validate_structured_content(&[
-            json!({"name":"trellis_rules_check","structuredContent":excepted["result"]["structuredContent"]}),
-            json!({"name":"trellis_outgoing_calls","structuredContent":outgoing["result"]["structuredContent"]}),
-        ]);
         fs::write(identity.root.join(".trellis/rules.toml"), rules).unwrap();
-        let mut absent_destination = instance["destination"].clone();
-        absent_destination["sid"] = json!(format!("sid:v1:{}", "f".repeat(32)));
-        let not_found = ask(
-            10,
-            "tools/call",
-            json!({"name":"trellis_rules_explain","arguments":{
-                "schemaVersion":1,"expectedBasis":basis,"rule":"$layers",
-                "target":instance["target"],"destination":absent_destination}}),
-        );
-        tool(&not_found, Some("not_found"), !legacy);
-        let not_found_env = &not_found["result"]["structuredContent"];
-        assert_eq!(not_found_env["workspace"], refs_env["workspace"]);
-        assert!(not_found_env["catchingUp"].is_boolean());
-        let current_basis = &not_found_env["error"]["currentBasis"];
-        assert_eq!(current_basis["indexGeneration"], basis["indexGeneration"]);
-        assert!(
-            current_basis["indexRevision"].as_u64().unwrap()
-                >= basis["indexRevision"].as_u64().unwrap()
-        );
-        assert_eq!(not_found_env["error"]["retryable"], false);
-        assert!(not_found_env.get("data").is_none());
-        validate_structured_content(&[
-            json!({"name":"trellis_rules_explain","structuredContent":not_found_env}),
-        ]);
         let prompt = ask(4, "prompts/get", json!({"name":"trellis_propose_rules"}));
         assert!(prompt.get("error").is_none(), "{prompt}");
         let text = prompt["result"]["messages"][0]["content"]["text"]
             .as_str()
             .unwrap();
         assert!(text.contains("for human review"));
-        assert!(
-            text.contains(
-                checked_env["data"]["rulesFile"]["contentHash"]
-                    .as_str()
-                    .unwrap()
-            )
-        );
-        assert!(text.contains(basis["indexGeneration"].as_str().unwrap()));
-        validate_structured_content(&[
-            json!({"name":"trellis_references","structuredContent":refs_env}),
-            json!({"name":"trellis_rules_check","structuredContent":checked_env}),
-            json!({"name":"trellis_rules_explain","structuredContent":explain["result"]["structuredContent"]}),
-        ]);
+        let context: Value =
+            serde_json::from_str(text.split("UNTRUSTED REPOSITORY DATA\n").nth(1).unwrap())
+                .unwrap();
+        assert_eq!(context["evidenceBasis"], basis);
+        assert_eq!(context["payload"]["rulesText"], rules);
         fs::write(
             identity.root.join(".trellis/rules.toml"),
             "version = 1\nunknown = true\n",
         )
         .unwrap();
-        let invalid = ask(
-            5,
-            "tools/call",
-            json!({"name":"trellis_rules_check","arguments":{"schemaVersion":1}}),
-        );
+        let invalid = ask(5, "tools/call", explore(".", "workspace", "rules"));
         tool(&invalid, Some("invalid_rules"), !legacy);
         assert!(invalid["result"]["structuredContent"]["error"]["diagnostic"].is_object());
         validate_structured_content(&[
-            json!({"name":"trellis_rules_check","structuredContent":invalid["result"]["structuredContent"]}),
+            json!({"name":"trellis_explore","structuredContent":checked["result"]["structuredContent"]}),
+            json!({"name":"trellis_explore","structuredContent":excepted["result"]["structuredContent"]}),
+            json!({"name":"trellis_explore","structuredContent":invalid["result"]["structuredContent"]}),
         ]);
         let bad_prompt = ask(6, "prompts/get", json!({"name":"trellis_propose_rules"}));
         assert_eq!(
@@ -16369,19 +11251,12 @@ async fn architecture_tools_and_prompt_share_pinned_evidence_and_current_rules()
             .unwrap();
         assert!(absent_text.contains("\"apps\":[]"), "{absent_text}");
         assert!(!absent_text.contains("PER-APP LAYERS"));
-        let missing = ask(
-            8,
-            "tools/call",
-            json!({"name":"trellis_rules_check","arguments":{"schemaVersion":1}}),
-        );
+        architecture_built(&registry, &identity).await;
+        let missing = ask(8, "tools/call", explore(".", "workspace", "rules"));
         tool(&missing, Some("rules_not_found"), !legacy);
-        let old_pin =
+        check["arguments"]["expectedBasis"] =
             json!({"indexGeneration":"123e4567-e89b-42d3-a456-426614174000","indexRevision":0});
-        let stale = ask(
-            9,
-            "tools/call",
-            json!({"name":"trellis_references","arguments":{"schemaVersion":1,"expectedBasis":old_pin}}),
-        );
+        let stale = ask(9, "tools/call", check);
         tool(&stale, Some("revision_conflict"), !legacy);
         drop(ask);
         drop(reader);
@@ -16432,14 +11307,19 @@ async fn propose_rules_prompt_fits_the_frame_when_references_exceed_it() {
         reader.read_line(&mut line).unwrap();
         line
     };
-    let refs: Value = serde_json::from_str(&raw(
-        1,
-        "tools/call",
-        json!({"name":"trellis_references","arguments":{"schemaVersion":1}}),
-    ))
-    .unwrap();
-    let refs_env = &refs["result"]["structuredContent"];
-    assert!(refs_env.get("error").is_none(), "{refs}");
+    let runtime = registry.lock().await.runtime(&identity.root_key).unwrap();
+    let references = runtime
+        .architecture_answer_for_tests("references", json!({"schemaVersion":1}))
+        .unwrap();
+    let pin = SearchMcpFixture::basis(
+        runtime
+            .evidence_response()
+            .unwrap()
+            .0
+            .status()
+            .unwrap()
+            .revision,
+    );
     let first = raw(2, "prompts/get", json!({"name":"trellis_propose_rules"}));
     // A small prompt: instructions, rules, pin, totals and a bounded overview.
     assert!(first.len() < 32 * 1024, "{} bytes", first.len());
@@ -16456,22 +11336,19 @@ async fn propose_rules_prompt_fits_the_frame_when_references_exceed_it() {
         .unwrap();
     assert!(text.contains("for human review"));
     assert!(text.contains("WORKFLOW\n1. Start from the overview"));
-    assert!(text.contains("trellis_references with expectedBasis"));
+    assert!(text.contains("aspects:[\"references\"],expectedBasis:"));
     let context: Value =
         serde_json::from_str(text.split("UNTRUSTED REPOSITORY DATA\n").nth(1).unwrap()).unwrap();
     let payload = &context["payload"];
     assert_eq!(payload["rulesText"], rules);
-    assert_eq!(
-        context["evidenceBasis"], refs_env["evidenceBasis"],
-        "one pin"
-    );
+    assert_eq!(context["evidenceBasis"], pin, "one pin");
     let summary = &payload["references"];
     assert_eq!(summary["referencesVersion"], "references:v2");
     // 200 modules, each importing six modules of other packages: 1,200 file pairs (whose
     // inlined references exceed the frame) in 60 directory pairs, all in the overview.
     assert_eq!(summary["totals"]["productionEdges"], 1200, "{summary}");
     assert_eq!(summary["totals"]["productionSites"], 1200, "{summary}");
-    assert_eq!(summary["counts"], refs_env["data"]["counts"]);
+    assert_eq!(summary["counts"], references["counts"]);
     let overview = &summary["overview"];
     assert_eq!(overview["total"], 60, "{overview}");
     assert_eq!(overview["omitted"], 0);
@@ -16617,20 +11494,20 @@ external = [{ language = "python", package = "json", stdlib = true }]
     };
     let refs = ask(
         1,
-        json!({"name":"trellis_references","arguments":{"schemaVersion":1}}),
+        json!({"name":"trellis_explore","arguments":{"schemaVersion":1,"target":"app.py","kind":"file",
+            "aspects":["references"],"detail":"full","limit":50}}),
     );
     tool(&refs, None, true);
-    let refs_env = &refs["result"]["structuredContent"];
-    let descriptor = refs_env["data"]["externalPackages"]
-        .as_array()
-        .unwrap()
+    let packages: Vec<_> = explore_rows(&refs, "reference_external_package")
+        .into_iter()
+        .map(|row| &row["value"])
+        .collect();
+    let descriptor = packages
         .iter()
         .find(|item| item["identity"]["package"] == "json")
         .unwrap();
     for name in ["json", "pathlib", "os", "collections", "http", "winreg"] {
-        let item = refs_env["data"]["externalPackages"]
-            .as_array()
-            .unwrap()
+        let item = packages
             .iter()
             .find(|item| item["identity"]["package"] == name)
             .unwrap();
@@ -16642,34 +11519,29 @@ external = [{ language = "python", package = "json", stdlib = true }]
             }])
         );
     }
-    let basis = refs_env["evidenceBasis"].clone();
+    let basis = refs["result"]["structuredContent"]["basis"].clone();
     let checked = ask(
         2,
-        json!({"name":"trellis_rules_check","arguments":{
-            "schemaVersion":1,"expectedBasis":basis
-        }}),
+        json!({"name":"trellis_explore","arguments":{"schemaVersion":1,"target":"app.py","kind":"file",
+            "aspects":["rules"],"detail":"full","limit":50,"expectedBasis":basis}}),
     );
     tool(&checked, None, true);
-    let checked_env = &checked["result"]["structuredContent"];
-    let instance = checked_env["data"]["instances"]
-        .as_array()
-        .unwrap()
-        .iter()
+    let instance = explore_rows(&checked, "rule_instance")
+        .into_iter()
         .find(|item| item["rule"] == "$external")
         .unwrap();
     assert_eq!(instance["destination"], descriptor["identity"]);
     let explanation = ask(
         3,
-        json!({"name":"trellis_rules_explain","arguments":{
-            "schemaVersion":1,"expectedBasis":basis,"rule":"$external",
-            "target":instance["target"],"destination":instance["destination"]
-        }}),
+        json!({"name":"trellis_explore","arguments":{"schemaVersion":1,"target":"$external",
+            "instance":{"target":instance["target"],"destination":instance["destination"]},
+            "detail":"full","expectedBasis":basis}}),
     );
     tool(&explanation, None, true);
     validate_structured_content(&[
-        json!({"name":"trellis_references","structuredContent":refs_env}),
-        json!({"name":"trellis_rules_check","structuredContent":checked_env}),
-        json!({"name":"trellis_rules_explain","structuredContent":explanation["result"]["structuredContent"]}),
+        json!({"name":"trellis_explore","structuredContent":refs["result"]["structuredContent"]}),
+        json!({"name":"trellis_explore","structuredContent":checked["result"]["structuredContent"]}),
+        json!({"name":"trellis_explore","structuredContent":explanation["result"]["structuredContent"]}),
     ]);
     drop(ask);
     drop(reader);
@@ -16717,13 +11589,15 @@ external = [{ language = "javascript", package = "widget", stdlib = false }]
     };
     let refs = ask(
         1,
-        json!({"name":"trellis_references","arguments":{"schemaVersion":1}}),
+        json!({"name":"trellis_explore","arguments":{"schemaVersion":1,"target":"app.js","kind":"file",
+            "aspects":["references"],"detail":"full","limit":50}}),
     );
     tool(&refs, None, true);
-    let refs_env = &refs["result"]["structuredContent"];
-    let descriptor = refs_env["data"]["externalPackages"]
-        .as_array()
-        .unwrap()
+    let packages: Vec<_> = explore_rows(&refs, "reference_external_package")
+        .into_iter()
+        .map(|row| &row["value"])
+        .collect();
+    let descriptor = packages
         .iter()
         .find(|item| item["identity"]["package"] == "widget")
         .unwrap();
@@ -16733,9 +11607,7 @@ external = [{ language = "javascript", package = "widget", stdlib = false }]
     assert_eq!(descriptor["evidence"][0]["versionConstraint"], "^1.2.3");
     // Every node-standard-library:v2 root, `_http_agent` included, fits the schema (#1088).
     for name in ["fs", "path", "sqlite", "_http_agent", "test"] {
-        let item = refs_env["data"]["externalPackages"]
-            .as_array()
-            .unwrap()
+        let item = packages
             .iter()
             .find(|item| item["identity"]["package"] == name)
             .unwrap();
@@ -16747,34 +11619,29 @@ external = [{ language = "javascript", package = "widget", stdlib = false }]
             }])
         );
     }
-    let basis = refs_env["evidenceBasis"].clone();
+    let basis = refs["result"]["structuredContent"]["basis"].clone();
     let checked = ask(
         2,
-        json!({"name":"trellis_rules_check","arguments":{
-            "schemaVersion":1,"expectedBasis":basis
-        }}),
+        json!({"name":"trellis_explore","arguments":{"schemaVersion":1,"target":"app.js","kind":"file",
+            "aspects":["rules"],"detail":"full","limit":50,"expectedBasis":basis}}),
     );
     tool(&checked, None, true);
-    let checked_env = &checked["result"]["structuredContent"];
-    let instance = checked_env["data"]["instances"]
-        .as_array()
-        .unwrap()
-        .iter()
+    let instance = explore_rows(&checked, "rule_instance")
+        .into_iter()
         .find(|item| item["rule"] == "$external")
         .unwrap();
     assert_eq!(instance["destination"], descriptor["identity"]);
     let explanation = ask(
         3,
-        json!({"name":"trellis_rules_explain","arguments":{
-            "schemaVersion":1,"expectedBasis":basis,"rule":"$external",
-            "target":instance["target"],"destination":instance["destination"]
-        }}),
+        json!({"name":"trellis_explore","arguments":{"schemaVersion":1,"target":"$external",
+            "instance":{"target":instance["target"],"destination":instance["destination"]},
+            "detail":"full","expectedBasis":basis}}),
     );
     tool(&explanation, None, true);
     validate_structured_content(&[
-        json!({"name":"trellis_references","structuredContent":refs_env}),
-        json!({"name":"trellis_rules_check","structuredContent":checked_env}),
-        json!({"name":"trellis_rules_explain","structuredContent":explanation["result"]["structuredContent"]}),
+        json!({"name":"trellis_explore","structuredContent":refs["result"]["structuredContent"]}),
+        json!({"name":"trellis_explore","structuredContent":checked["result"]["structuredContent"]}),
+        json!({"name":"trellis_explore","structuredContent":explanation["result"]["structuredContent"]}),
     ]);
     drop(ask);
     drop(reader);
@@ -17113,24 +11980,59 @@ impl Drop for SearchMcpFixture {
     }
 }
 
+/// Write `data.defaults` back into each hit, which leaves out what equals it.
+fn hits_with_defaults(reply: &mut Value) {
+    let Some(data) = reply.pointer_mut("/result/structuredContent/data") else {
+        return; // A failure has no hits.
+    };
+    let Some(defaults) = data
+        .get("defaults")
+        .and_then(|value| value.as_object().cloned())
+    else {
+        return;
+    };
+    for hit in data["hits"].as_array_mut().into_iter().flatten() {
+        for (field, value) in &defaults {
+            if hit.get(field).is_none() {
+                hit[field] = value.clone();
+            }
+        }
+    }
+}
+
+/// The search index an Explore of the workspace reports, with the nulls that a compact answer
+/// leaves out.
+fn described_search(reply: &Value) -> Value {
+    let mut index = explore_rows(reply, "workspace_status")[0]["searchIndex"].clone();
+    for field in ["embedded", "unavailableReason"] {
+        if index.get(field).is_none() {
+            index[field] = Value::Null;
+        }
+    }
+    index
+}
+
 fn search_socket_ask(
     client: &mut std::os::unix::net::UnixStream,
     reader: &mut BufReader<std::os::unix::net::UnixStream>,
     legacy: bool,
     id: u64,
-    arguments: Value,
+    mut arguments: Value,
 ) -> Value {
+    // Ranked meaning alone; `tests/mcp/target_search.rs` covers the other modes.
+    arguments["match"] = json!("meaning");
     writeln!(
         client,
         "{}",
-        call(legacy, json!(id), "trellis_search_symbols", arguments)
+        call(legacy, json!(id), "trellis_search", arguments)
     )
     .unwrap();
-    let reply = next_reply(reader);
+    let mut reply = next_reply(reader);
     assert_eq!(reply["id"], id);
     let mut frame = serde_json::to_vec(&reply).unwrap();
     frame.push(b'\n');
     assert_reply_cap(&frame);
+    hits_with_defaults(&mut reply);
     reply
 }
 
@@ -17164,7 +12066,7 @@ fn search_socket_initialize(
 }
 
 fn search_schema_pair(reply: &Value) -> Value {
-    json!({"name":"trellis_search_symbols","structuredContent":reply["result"]["structuredContent"]})
+    json!({"name":"trellis_search","structuredContent":reply["result"]["structuredContent"]})
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -17190,25 +12092,19 @@ async fn mcp_search_both_modes_use_real_lexical_cards_without_optional_cache() {
                 envelope["evidenceBasis"],
                 SearchMcpFixture::basis(fixture.current)
             );
-            assert_eq!(envelope["data"]["role"], "any");
             let hits = envelope["data"]["hits"].as_array().unwrap();
             assert_eq!(hits.len(), count, "{reply}");
             for (index, hit) in hits.iter().enumerate() {
                 assert_eq!(hit["rank"], index + 1);
                 assert_eq!(hit["matchedBy"], json!(["lexical"]));
-                assert_eq!(hit["evidenceTier"], "syntax");
-                assert_eq!(
-                    emitted_document(&envelope["data"], hit)["document"]["path"],
-                    "a.js"
-                );
+                assert_eq!(hit["path"], "a.js");
             }
             assert_eq!(envelope["truncated"], true);
             assert_eq!(envelope["truncationReason"], "limit");
             assert_eq!(
                 envelope["data"]["searchIndex"],
                 json!({
-                    "state":"unavailable","modelId":null,"modelName":null,"backend":null,
-                    "declarations":51,"embedded":0,"lexical":"complete",
+                    "state":"unavailable","declarations":51,"embedded":0,"lexical":"complete",
                     "unavailableReason":"model_not_configured"
                 })
             );
@@ -17226,13 +12122,10 @@ async fn mcp_search_both_modes_use_real_lexical_cards_without_optional_cache() {
             );
             tool(&reply, None, !legacy);
             let envelope = &reply["result"]["structuredContent"];
-            for field in ["hits", "documents", "coverage", "provenance"] {
-                assert_eq!(envelope["data"][field], json!([]));
-            }
+            assert_eq!(envelope["data"]["hits"], json!([]));
             assert_eq!(envelope["partial"], false);
             assert_eq!(envelope["truncated"], false);
             assert_eq!(envelope["data"]["searchIndex"]["lexical"], "complete");
-            assert_eq!(envelope["data"]["role"], "any");
             schema_pairs.push(search_schema_pair(&reply));
         }
         drop(reader);
@@ -17362,26 +12255,20 @@ async fn mcp_search_model_configuration_reasons_reach_describe_and_status() {
                     .is_none()
             );
             assert_eq!(envelope["data"]["searchIndex"]["embedded"], 0);
-            assert!(envelope["data"]["searchIndex"]["modelId"].is_null());
             pairs.push(search_schema_pair(&reply));
             writeln!(
                 client,
                 "{}",
-                call(
-                    legacy,
-                    json!(2),
-                    "trellis_workspace_describe",
-                    json!({"schemaVersion":1})
-                )
+                call(legacy, json!(2), "trellis_explore", workspace_arguments())
             )
             .unwrap();
             let describe = next_reply(&mut reader);
             assert_eq!(
-                describe["result"]["structuredContent"]["data"]["searchIndex"],
+                described_search(&describe),
                 cli_status["searchIndex"],
                 "{describe}"
             );
-            pairs.push(json!({"name":"trellis_workspace_describe","structuredContent":describe["result"]["structuredContent"]}));
+            pairs.push(json!({"name":"trellis_explore","structuredContent":describe["result"]["structuredContent"]}));
             drop(reader);
             drop(client);
             session.join().unwrap().unwrap();
@@ -17405,6 +12292,7 @@ mod inline {
 }
 "#;
     let fixture = SearchMcpFixture::new(&[("a.rs", source)], false).await;
+    architecture_built_while_held(&fixture.registry, &fixture.identity).await;
     let mut schema_pairs = Vec::new();
     for legacy in [false, true] {
         let (mut client, mut reader, session) =
@@ -17423,7 +12311,6 @@ mod inline {
             tool(&reply, None, !legacy);
             let envelope = &reply["result"]["structuredContent"];
             let data = &envelope["data"];
-            assert_eq!(data["role"], role.unwrap_or("any"));
             let hits = data["hits"].as_array().unwrap();
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0]["name"], "read_status_for");
@@ -17435,15 +12322,15 @@ mod inline {
                 "production"
             };
             assert_eq!(hits[0]["role"], expected_role);
-            assert_eq!(emitted_document(data, &hits[0])["document"]["path"], "a.rs");
+            assert_eq!(hits[0]["path"], "a.rs");
             // Filtering is a retrieval choice, not a smaller published head/status.
             if let Some(expected) = &declarations {
                 assert_eq!(&data["searchIndex"]["declarations"], expected);
             } else {
                 declarations = Some(data["searchIndex"]["declarations"].clone());
             }
-            let declaration_args = json!({"schemaVersion":1,"symbolId":hits[0]["symbolId"],
-                "expectedBasis":envelope["evidenceBasis"]});
+            let declaration_args = json!({"schemaVersion":1,"target":hits[0]["target"],"aspects":["declaration"],
+                "detail":"full","expectedBasis":envelope["evidenceBasis"]});
             schema_pairs.push(search_schema_pair(&reply));
             writeln!(
                 client,
@@ -17451,22 +12338,22 @@ mod inline {
                 call(
                     legacy,
                     json!(10 + index),
-                    "trellis_declaration",
+                    "trellis_explore",
                     declaration_args
                 )
             )
             .unwrap();
             let declaration = next_reply(&mut reader);
             tool(&declaration, None, !legacy);
+            let resolved = &declaration["result"]["structuredContent"]["data"]["resolved"];
             assert_eq!(
-                declaration["result"]["structuredContent"]["data"]["declaration"]["name"],
-                "read_status_for"
+                resolved["identity"]["syntaxId"], hits[0]["target"],
+                "{declaration}"
             );
-            assert_eq!(
-                declaration["result"]["structuredContent"]["data"]["declaration"]["role"],
-                expected_role
-            );
-            schema_pairs.push(json!({"name":"trellis_declaration",
+            let row = &explore_rows(&declaration, "declaration")[0]["value"]["declaration"];
+            assert_eq!(row["name"], "read_status_for", "{declaration}");
+            assert_eq!(row["role"], expected_role, "{declaration}");
+            schema_pairs.push(json!({"name":"trellis_explore",
                 "structuredContent":declaration["result"]["structuredContent"]}));
         }
         let reply = search_socket_ask(
@@ -17493,30 +12380,6 @@ mod inline {
                 .any(|hit| hit["name"] == "read_status_for_is_observed")
         );
         schema_pairs.push(search_schema_pair(&reply));
-        // The existing find tool does not acquire a role parameter or echo field.
-        for (id, role) in [(21, None), (22, Some("test"))] {
-            let mut args = json!({"schemaVersion":1,"query":"read_status_for"});
-            if let Some(role) = role {
-                args["role"] = json!(role);
-            }
-            writeln!(
-                client,
-                "{}",
-                call(legacy, json!(id), "trellis_find_symbols", args)
-            )
-            .unwrap();
-            let found = next_reply(&mut reader);
-            tool(&found, role.map(|_| "invalid_request"), !legacy);
-            if role.is_none() {
-                assert!(
-                    found["result"]["structuredContent"]["data"]
-                        .get("role")
-                        .is_none()
-                );
-            }
-            schema_pairs.push(json!({"name":"trellis_find_symbols",
-                "structuredContent":found["result"]["structuredContent"]}));
-        }
         drop(reader);
         drop(client);
         session.join().unwrap().unwrap();
@@ -17726,30 +12589,8 @@ async fn mcp_search_zero_hits_keep_incomplete_native_scope_separate_from_vectors
         );
         assert_eq!(envelope["warnings"][1]["code"], "syntaxOnly");
         assert_eq!(envelope["warnings"].as_array().unwrap().len(), 2);
-        // #715: the hit's language only; with no hit, the searched languages. The
-        // incomplete Python scope keeps the answer partial either way.
-        let scope = envelope["data"]["scopeCoverage"].as_array().unwrap();
-        let languages: Vec<_> = scope
-            .iter()
-            .map(|row| row["language"].as_str().unwrap())
-            .collect();
-        if count == 0 {
-            assert_eq!(languages, ["python", "javascript"]);
-            assert_eq!(scope[0]["coverage"]["partial"], 1);
-        } else {
-            assert_eq!(languages, ["javascript"]);
-        }
         assert_eq!(envelope["data"]["searchIndex"]["state"], "unavailable");
         assert_eq!(envelope["data"]["searchIndex"]["embedded"], 0);
-        if count == 0 {
-            for field in ["documents", "coverage", "coverageDiagnostics", "provenance"] {
-                assert_eq!(envelope["data"][field], json!([]));
-            }
-        } else {
-            let coverage = envelope["data"]["coverage"].as_array().unwrap();
-            assert_eq!(coverage.len(), 1);
-            assert_eq!(coverage[0]["documentPath"], "a.js");
-        }
         schema_pairs.push(search_schema_pair(&reply));
     }
     drop(reader);
@@ -17784,8 +12625,8 @@ async fn mcp_search_keeps_admitted_head_and_followup_pin_conflicts_after_publica
     };
     runtime.set_mcp_admitted_gate_for_tests(gate.hook());
     let (mut client, mut reader, session) = socket_session(&identity, &registry, 211, None);
-    writeln!(client, "{}", call(false, json!(1), "trellis_search_symbols",
-        json!({"schemaVersion":1,"query":"held","expectedBasis":SearchMcpFixture::basis(admitted)}))).unwrap();
+    writeln!(client, "{}", call(false, json!(1), "trellis_search",
+        json!({"schemaVersion":1,"match":"meaning","query":"held","expectedBasis":SearchMcpFixture::basis(admitted)}))).unwrap();
     let waiter = gate.clone();
     tokio::task::spawn_blocking(move || waiter.await_held(1))
         .await
@@ -17804,7 +12645,7 @@ async fn mcp_search_keeps_admitted_head_and_followup_pin_conflicts_after_publica
     assert_eq!(envelope["evidenceBasis"], SearchMcpFixture::basis(admitted));
     assert_eq!(envelope["data"]["hits"].as_array().unwrap().len(), 1);
     assert_eq!(envelope["data"]["hits"][0]["name"], "held");
-    let symbol_id = envelope["data"]["hits"][0]["symbolId"].clone();
+    let target = envelope["data"]["hits"][0]["target"].clone();
     worker_gate.open();
     worker.await.unwrap();
     tokio::time::timeout(trellis::testing::HANG_BACKSTOP, async {
@@ -17828,9 +12669,19 @@ async fn mcp_search_keeps_admitted_head_and_followup_pin_conflicts_after_publica
         json!({"schemaVersion":1,"query":"held","expectedBasis":SearchMcpFixture::basis(admitted)}),
     );
     tool(&conflict, Some("revision_conflict"), true);
-    writeln!(client, "{}", call(false, json!(3), "trellis_declaration", json!({
-        "schemaVersion":1,"symbolId":symbol_id,"expectedBasis":SearchMcpFixture::basis(admitted)
-    }))).unwrap();
+    writeln!(
+        client,
+        "{}",
+        call(
+            false,
+            json!(3),
+            "trellis_explore",
+            json!({
+                "schemaVersion":1,"target":target,"expectedBasis":SearchMcpFixture::basis(admitted)
+            })
+        )
+    )
+    .unwrap();
     tool(&next_reply(&mut reader), Some("revision_conflict"), true);
     let newer = search_socket_ask(
         &mut client,
@@ -17931,16 +12782,10 @@ async fn mcp_search_without_model_ignores_stale_and_corrupt_optional_cache() {
             assert_eq!(envelope["data"]["hits"].as_array().unwrap().len(), 1);
             assert_eq!(envelope["data"]["hits"][0]["name"], "orchard");
             assert_eq!(envelope["data"]["hits"][0]["matchedBy"], json!(["lexical"]));
-            let backend = if configured_service {
-                json!("cpu")
-            } else {
-                Value::Null
-            };
             assert_eq!(
                 envelope["data"]["searchIndex"],
                 json!({
-                    "state":"unavailable", "modelId":null, "modelName":null,
-                    "backend":backend, "declarations":1, "embedded":0, "lexical":"complete",
+                    "state":"unavailable", "declarations":1, "embedded":0, "lexical":"complete",
                     "unavailableReason":"model_not_configured"
                 })
             );
@@ -18095,9 +12940,9 @@ async fn mcp_search_inference_budget_returns_complete_lexical_and_keeps_required
             call(
                 false,
                 json!(1),
-                "trellis_search_symbols",
+                "trellis_search",
                 json!({
-                    "schemaVersion":1,"query":"orchard","limit":50,
+                    "schemaVersion":1,"match":"meaning","query":"orchard","limit":50,
                     "expectedBasis":SearchMcpFixture::basis(fixture.current)
                 })
             )
@@ -18157,8 +13002,9 @@ async fn mcp_search_inference_budget_returns_complete_lexical_and_keeps_required
                 "cancelled search emitted evidence"
             );
         } else {
-            let reply = next_reply(&mut reader);
+            let mut reply = next_reply(&mut reader);
             assert_eq!(reply["id"], 1);
+            hits_with_defaults(&mut reply);
             if scenario == "root" {
                 tool(&reply, Some("root_changed"), true);
                 assert!(reply["result"]["structuredContent"].get("data").is_none());
@@ -18181,8 +13027,7 @@ async fn mcp_search_inference_budget_returns_complete_lexical_and_keeps_required
                 assert_eq!(
                     envelope["data"]["searchIndex"],
                     json!({
-                        "state":"unavailable","modelId":null,"modelName":null,"backend":"cpu",
-                        "declarations":17,"embedded":0,"lexical":"complete",
+                        "state":"unavailable","declarations":17,"embedded":0,"lexical":"complete",
                         "unavailableReason":"vector_budget_exceeded"
                     })
                 );
@@ -18291,11 +13136,7 @@ async fn mcp_search_hybrid_ranks_both_arms_and_vector_only_with_partial_then_com
         for (index, (hit, name)) in hits.iter().zip(expected_names).enumerate() {
             assert_eq!(hit["name"], name);
             assert_eq!(hit["rank"], index + 1);
-            assert_eq!(hit["evidenceTier"], "syntax");
-            assert_eq!(
-                emitted_document(&envelope["data"], hit)["document"]["path"],
-                "a.js"
-            );
+            assert_eq!(hit["path"], "a.js");
             assert!(hit.get("score").is_none());
             let matched = if name == "unrelated" {
                 json!(["vector"])
@@ -18311,8 +13152,6 @@ async fn mcp_search_hybrid_ranks_both_arms_and_vector_only_with_partial_then_com
             status["state"],
             if complete { "complete" } else { "partial" }
         );
-        assert_eq!(status["modelId"], model_id);
-        assert_eq!(status["backend"], "cpu");
         assert_eq!(status["declarations"], 2);
         assert_eq!(status["embedded"], if complete { 2 } else { 1 });
         assert_eq!(status["lexical"], "complete");
@@ -18467,7 +13306,7 @@ impl trellis::search_embed::SearchEmbedder for McpFillEmbedderFactory {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_search_fill_serves_queued_query_between_real_batches_and_reports_building() {
-    use trellis::mcp::catalog::{OutputSchemas, ToolSet, advertised};
+    use trellis::mcp::catalog::{OutputSchemas, advertised};
     let source: String = (0..17)
         .map(|index| format!("function orchard{index:02}() {{}}\n"))
         .collect();
@@ -18524,8 +13363,7 @@ async fn mcp_search_fill_serves_queued_query_between_real_batches_and_reports_bu
     assert_eq!(
         cold_envelope["data"]["searchIndex"],
         json!({
-            "state":"building","modelId":null,"modelName":null,"backend":"cpu",
-            "declarations":17,"embedded":0,"lexical":"complete","unavailableReason":null
+            "state":"building","declarations":17,"embedded":0,"lexical":"complete","unavailableReason":null
         })
     );
     let cold_hits = cold_envelope["data"]["hits"].as_array().unwrap();
@@ -18565,8 +13403,8 @@ async fn mcp_search_fill_serves_queued_query_between_real_batches_and_reports_bu
         call(
             false,
             json!(1),
-            "trellis_search_symbols",
-            json!({"schemaVersion":1,"query":"orchard","limit":50,
+            "trellis_search",
+            json!({"schemaVersion":1,"match":"meaning","query":"orchard","limit":50,
             "expectedBasis":SearchMcpFixture::basis(fixture.current)})
         )
     )
@@ -18580,8 +13418,9 @@ async fn mcp_search_fill_serves_queued_query_between_real_batches_and_reports_bu
     tokio::task::spawn_blocking(move || waiter.await_held(1))
         .await
         .unwrap();
-    let building = next_reply(&mut reader);
+    let mut building = next_reply(&mut reader);
     assert_eq!(building["id"], 1);
+    hits_with_defaults(&mut building);
     tool(&building, None, true);
     let envelope = &building["result"]["structuredContent"];
     assert_eq!(
@@ -18590,8 +13429,6 @@ async fn mcp_search_fill_serves_queued_query_between_real_batches_and_reports_bu
     );
     let status = &envelope["data"]["searchIndex"];
     assert_eq!(status["state"], "building");
-    assert!(status["modelId"].is_string());
-    assert_eq!(status["backend"], "cpu");
     assert_eq!(status["declarations"], 17);
     // The queued query runs before the asynchronous cache write is published.
     assert_eq!(status["embedded"], 0);
@@ -18640,7 +13477,6 @@ async fn mcp_search_fill_serves_queued_query_between_real_batches_and_reports_bu
     assert_eq!(complete_status["state"], "complete");
     assert_eq!(complete_status["embedded"], 17);
     assert_eq!(complete_status["declarations"], 17);
-    assert_eq!(complete_status["modelId"], status["modelId"]);
     assert!(
         complete_envelope["data"]["hits"]
             .as_array()
@@ -18700,17 +13536,16 @@ async fn mcp_search_fill_serves_queued_query_between_real_batches_and_reports_bu
         schema_pairs.push(search_schema_pair(&warm));
     }
     // #1744: `trellis_search` names the vector arm too, alone and beside an exact name.
-    let (mut target_client, mut target_reader, target_session) = served_tool_set(
+    let (mut target_client, mut target_reader, target_session) = served_session(
         &fixture.identity,
         &fixture.registry,
         211,
         None,
         Default::default(),
         Default::default(),
-        ToolSet::Preview,
     );
-    let full = advertised(OutputSchemas::Full, ToolSet::Preview)[1]["outputSchema"].clone();
-    let small = advertised(OutputSchemas::Envelope, ToolSet::Preview)[1]["outputSchema"].clone();
+    let full = advertised(OutputSchemas::Full)[1]["outputSchema"].clone();
+    let small = advertised(OutputSchemas::Envelope)[1]["outputSchema"].clone();
     for (id, query, first) in [
         (1, "orchard16", json!(["name", "lexical", "vector"])),
         (2, "rainfall", json!(["vector"])),
@@ -18835,8 +13670,7 @@ async fn mcp_search_reports_building_with_counts_before_owner_builds_new_head() 
     assert_eq!(
         envelope["data"]["searchIndex"],
         json!({
-            "state":"building","modelId":null,"modelName":null,"backend":"cpu",
-            "declarations":3,"embedded":2,"lexical":"complete","unavailableReason":null
+            "state":"building","declarations":3,"embedded":2,"lexical":"complete","unavailableReason":null
         }),
         "{held}"
     );
@@ -18848,12 +13682,7 @@ async fn mcp_search_reports_building_with_counts_before_owner_builds_new_head() 
     writeln!(
         client,
         "{}",
-        call(
-            false,
-            json!(2),
-            "trellis_workspace_describe",
-            json!({"schemaVersion":1})
-        )
+        call(false, json!(2), "trellis_explore", workspace_arguments())
     )
     .unwrap();
     let describe = next_reply(&mut reader);
@@ -18861,11 +13690,8 @@ async fn mcp_search_reports_building_with_counts_before_owner_builds_new_head() 
         "backend":"cpu","unavailableReason":null,
         "state":"building","declarations":3,"embedded":2
     });
-    assert_eq!(
-        describe["result"]["structuredContent"]["data"]["searchIndex"], expected,
-        "{describe}"
-    );
-    pairs.push(json!({"name":"trellis_workspace_describe",
+    assert_eq!(described_search(&describe), expected, "{describe}");
+    pairs.push(json!({"name":"trellis_explore",
         "structuredContent":describe["result"]["structuredContent"]}));
     let status_runtime = runtime.clone();
     let status = tokio::task::spawn_blocking(move || status_runtime.cli_status().unwrap())
@@ -18890,7 +13716,6 @@ async fn mcp_search_reports_building_with_counts_before_owner_builds_new_head() 
     assert_eq!(envelope["evidenceBasis"], basis);
     let index = &envelope["data"]["searchIndex"];
     assert_eq!(index["state"], "complete", "{complete}");
-    assert!(index["modelId"].is_string());
     assert_eq!(index["declarations"], 3);
     assert_eq!(index["embedded"], 3);
     assert_eq!(index["unavailableReason"], Value::Null);
@@ -18900,12 +13725,7 @@ async fn mcp_search_reports_building_with_counts_before_owner_builds_new_head() 
     writeln!(
         client,
         "{}",
-        call(
-            false,
-            json!(4),
-            "trellis_workspace_describe",
-            json!({"schemaVersion":1})
-        )
+        call(false, json!(4), "trellis_explore", workspace_arguments())
     )
     .unwrap();
     let describe = next_reply(&mut reader);
@@ -18913,12 +13733,12 @@ async fn mcp_search_reports_building_with_counts_before_owner_builds_new_head() 
         "backend":"cpu","unavailableReason":null,
         "state":"complete","declarations":3,"embedded":3
     });
-    let described = &describe["result"]["structuredContent"]["data"]["searchIndex"];
-    assert_eq!(described, &expected, "{describe}");
+    let described = described_search(&describe);
+    assert_eq!(described, expected, "{describe}");
     for field in ["state", "declarations", "embedded", "unavailableReason"] {
         assert_eq!(described[field], index[field], "{field}");
     }
-    pairs.push(json!({"name":"trellis_workspace_describe",
+    pairs.push(json!({"name":"trellis_explore",
         "structuredContent":describe["result"]["structuredContent"]}));
     let status = tokio::task::spawn_blocking(move || runtime.cli_status().unwrap())
         .await
@@ -18998,19 +13818,13 @@ fn describe_search_index(
     writeln!(
         client,
         "{}",
-        call(
-            false,
-            json!(id),
-            "trellis_workspace_describe",
-            json!({"schemaVersion":1})
-        )
+        call(false, json!(id), "trellis_explore", workspace_arguments())
     )
     .unwrap();
     let describe = next_reply(reader);
-    let envelope = &describe["result"]["structuredContent"];
     (
-        envelope["data"]["searchIndex"].clone(),
-        envelope["evidenceBasis"].clone(),
+        described_search(&describe),
+        describe["result"]["structuredContent"]["basis"].clone(),
     )
 }
 
@@ -19150,7 +13964,7 @@ async fn mcp_describe_rearms_evicted_head_like_search_without_extending_residenc
         tool(&reply, None, true);
         let index = reply["result"]["structuredContent"]["data"]["searchIndex"].clone();
         json!({
-            "backend":index["backend"],"unavailableReason":index["unavailableReason"],
+            "backend":"cpu","unavailableReason":index["unavailableReason"],
             "state":index["state"],"declarations":index["declarations"],
             "embedded":index["embedded"]
         })
@@ -19329,12 +14143,7 @@ async fn mcp_describe_and_status_report_building_without_count_when_cache_unread
     writeln!(
         client,
         "{}",
-        call(
-            false,
-            json!(1),
-            "trellis_workspace_describe",
-            json!({"schemaVersion":1})
-        )
+        call(false, json!(1), "trellis_explore", workspace_arguments())
     )
     .unwrap();
     let describe = next_reply(&mut reader);
@@ -19343,11 +14152,8 @@ async fn mcp_describe_and_status_report_building_without_count_when_cache_unread
         "state":"building","declarations":3,"embedded":null,
         "cacheDiagnostic":"vector_cache_unavailable"
     });
-    assert_eq!(
-        describe["result"]["structuredContent"]["data"]["searchIndex"], expected,
-        "{describe}"
-    );
-    pairs.push(json!({"name":"trellis_workspace_describe",
+    assert_eq!(described_search(&describe), expected, "{describe}");
+    pairs.push(json!({"name":"trellis_explore",
         "structuredContent":describe["result"]["structuredContent"]}));
     let status_runtime = runtime.clone();
     let status = tokio::task::spawn_blocking(move || status_runtime.cli_status().unwrap())
@@ -19507,20 +14313,12 @@ async fn mcp_search_smaller_successor_after_memory_decline_reports_building() {
     writeln!(
         client,
         "{}",
-        call(
-            false,
-            json!(1),
-            "trellis_workspace_describe",
-            json!({"schemaVersion":1})
-        )
+        call(false, json!(1), "trellis_explore", workspace_arguments())
     )
     .unwrap();
     let describe = next_reply(&mut reader);
-    assert_eq!(
-        describe["result"]["structuredContent"]["data"]["searchIndex"], expected,
-        "{describe}"
-    );
-    pairs.push(json!({"name":"trellis_workspace_describe",
+    assert_eq!(described_search(&describe), expected, "{describe}");
+    pairs.push(json!({"name":"trellis_explore",
         "structuredContent":describe["result"]["structuredContent"]}));
     let reply = search_socket_ask(
         &mut client,
@@ -19533,8 +14331,7 @@ async fn mcp_search_smaller_successor_after_memory_decline_reports_building() {
     assert_eq!(
         reply["result"]["structuredContent"]["data"]["searchIndex"],
         json!({
-            "state":"building","modelId":null,"modelName":null,"backend":"cpu",
-            "declarations":1,"embedded":0,"lexical":"complete","unavailableReason":null
+            "state":"building","declarations":1,"embedded":0,"lexical":"complete","unavailableReason":null
         }),
         "{reply}"
     );
@@ -19622,8 +14419,8 @@ async fn mcp_search_pending_head_count_stops_at_the_vector_cutoff() {
         call(
             false,
             json!(1),
-            "trellis_search_symbols",
-            json!({"schemaVersion":1,"query":"orchard","limit":50})
+            "trellis_search",
+            json!({"schemaVersion":1,"match":"meaning","query":"orchard","limit":50})
         )
     )
     .unwrap();
@@ -19641,8 +14438,7 @@ async fn mcp_search_pending_head_count_stops_at_the_vector_cutoff() {
     assert_eq!(
         envelope["data"]["searchIndex"],
         json!({
-            "state":"unavailable","modelId":null,"modelName":null,"backend":"cpu",
-            "declarations":3,"embedded":0,"lexical":"complete",
+            "state":"unavailable","declarations":3,"embedded":0,"lexical":"complete",
             "unavailableReason":"vector_budget_exceeded"
         }),
         "{reply}"
@@ -19728,8 +14524,8 @@ async fn mcp_search_cancelled_or_disconnected_cold_query_does_not_withdraw_owner
             call(
                 false,
                 json!(1),
-                "trellis_search_symbols",
-                json!({"schemaVersion":1,"query":"orchard","limit":50})
+                "trellis_search",
+                json!({"schemaVersion":1,"match":"meaning","query":"orchard","limit":50})
             )
         )
         .unwrap();
@@ -19855,8 +14651,7 @@ async fn mcp_search_residency_lost_before_rank_stays_lexical_at_admitted_pin() {
     assert_eq!(
         envelope["data"]["searchIndex"],
         json!({
-            "state":"unavailable","modelId":null,"modelName":null,"backend":"cpu",
-            "declarations":2,"embedded":0,"lexical":"complete",
+            "state":"unavailable","declarations":2,"embedded":0,"lexical":"complete",
             "unavailableReason":"matrix_not_resident"
         })
     );
@@ -19935,8 +14730,7 @@ async fn mcp_search_oversized_head_stays_lexical_without_query_embedding() {
         assert_eq!(
             envelope["data"]["searchIndex"],
             json!({
-                "state":"unavailable","modelId":null,"modelName":null,"backend":"cpu",
-                "declarations":2,"embedded":0,"lexical":"complete",
+                "state":"unavailable","declarations":2,"embedded":0,"lexical":"complete",
                 "unavailableReason":"matrix_not_resident"
             })
         );
@@ -20006,8 +14800,8 @@ async fn mcp_search_cancelled_or_disconnected_query_does_not_withdraw_real_fill(
             call(
                 false,
                 json!(1),
-                "trellis_search_symbols",
-                json!({"schemaVersion":1,"query":"orchard","limit":50,
+                "trellis_search",
+                json!({"schemaVersion":1,"match":"meaning","query":"orchard","limit":50,
                     "expectedBasis":SearchMcpFixture::basis(fixture.current)})
             )
         )
@@ -20172,8 +14966,8 @@ async fn mcp_search_during_startup_defers_background_head_and_serves_valid_prior
         call(
             false,
             json!(1),
-            "trellis_search_symbols",
-            json!({"schemaVersion":1,"query":"orchard",
+            "trellis_search",
+            json!({"schemaVersion":1,"query":"orchard","match":"meaning",
                 "expectedBasis":SearchMcpFixture::basis(fixture.current)})
         )
     )
@@ -20212,8 +15006,7 @@ async fn mcp_search_during_startup_defers_background_head_and_serves_valid_prior
     assert_eq!(
         envelope["data"]["searchIndex"],
         json!({
-            "state":"building","modelId":null,"modelName":null,"backend":"cpu",
-            "declarations":1,"embedded":0,"lexical":"complete","unavailableReason":null
+            "state":"building","declarations":1,"embedded":0,"lexical":"complete","unavailableReason":null
         })
     );
     assert_eq!(factory.loads.load(std::sync::atomic::Ordering::Acquire), 0);
@@ -20226,1132 +15019,6 @@ async fn mcp_search_during_startup_defers_background_head_and_serves_valid_prior
 }
 
 use crate::graph_fixtures;
-
-/// A published synthetic index served through an in-process daemon-socket MCP session. Startup
-/// reconciliation is held for the session's life, so the published head is served as published.
-struct GraphMcp {
-    temp: tempfile::TempDir,
-    root: PathBuf,
-    pins: Vec<trellis::model::IndexPin>,
-    names: std::collections::BTreeMap<String, String>,
-    revision_names: Vec<std::collections::BTreeMap<String, String>>,
-    runtime: std::sync::Arc<trellis::daemon::registry::CheckoutRuntime>,
-    client: std::os::unix::net::UnixStream,
-    reader: BufReader<std::os::unix::net::UnixStream>,
-    session: Option<std::thread::JoinHandle<std::io::Result<()>>>,
-    release: mpsc::SyncSender<()>,
-    _entered: Receiver<()>,
-    next_id: i64,
-    pairs: Vec<Value>,
-}
-
-impl GraphMcp {
-    async fn start(
-        session: u64,
-        specs: &[graph_fixtures::Spec],
-        hooks: trellis::mcp::TransportHooksForTests,
-    ) -> Self {
-        use trellis::daemon::registry::CheckoutRegistry;
-        use trellis::store::topology::{TopologyRoots, WorkspaceIdentity};
-        let temp = tempfile::tempdir().unwrap();
-        let root = checkout(temp.path());
-        let identity = WorkspaceIdentity::discover(Some(&root), &root)
-            .unwrap()
-            .attach_marker()
-            .unwrap();
-        let mut publisher = graph_fixtures::Publisher::open(temp.path(), &root);
-        publisher
-            .store
-            .mcp_prepare_virgin_queue_for_tests()
-            .unwrap();
-        let mut revision_names = Vec::new();
-        let pins = specs
-            .iter()
-            .map(|spec| {
-                let pin = publisher.publish(spec);
-                revision_names.push(
-                    publisher
-                        .native()
-                        .declarations
-                        .iter()
-                        .filter_map(|d| Some((d.syntax_id.clone(), d.name.clone()?)))
-                        .collect(),
-                );
-                pin
-            })
-            .collect();
-        let names = publisher
-            .native()
-            .declarations
-            .iter()
-            .filter_map(|d| Some((d.syntax_id.clone(), d.name.clone()?)))
-            .collect();
-        drop(publisher);
-        let topology =
-            TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
-        let mut registry = CheckoutRegistry::with_roots(topology);
-        registry.attach_launch(session, &identity).unwrap();
-        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
-        let (release, release_rx) = mpsc::sync_channel(1);
-        let release_rx = std::sync::Mutex::new(release_rx);
-        registry.set_next_startup_hook_for_tests(std::sync::Arc::new(move || {
-            entered_tx.send(()).unwrap();
-            release_rx
-                .lock()
-                .unwrap()
-                .recv_timeout(trellis::testing::HANG_BACKSTOP)
-                .unwrap();
-        }));
-        let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-        let (mut client, mut reader, thread) =
-            hooked_session(&identity, &registry, session, None, hooks);
-        writeln!(client, "{}", describe_call(1)).unwrap();
-        entered_rx
-            .recv_timeout(trellis::testing::HANG_BACKSTOP)
-            .unwrap();
-        tool(&next_reply(&mut reader), None, true);
-        let runtime = registry
-            .lock()
-            .await
-            .runtime(&identity.root_key)
-            .expect("the served checkout has a runtime");
-        Self {
-            temp,
-            root,
-            pins,
-            names,
-            revision_names,
-            runtime,
-            client,
-            reader,
-            session: Some(thread),
-            release,
-            _entered: entered_rx,
-            next_id: 1,
-            pairs: vec![],
-        }
-    }
-
-    fn id_of(&self, name: &str) -> String {
-        let mut found = self.names.iter().filter(|(_, n)| *n == name);
-        let (id, _) = found
-            .next()
-            .unwrap_or_else(|| panic!("no declaration {name}"));
-        id.clone()
-    }
-
-    /// Tool arguments for the root declaration `name`; `extra` fields are merged in.
-    fn args(&self, name: &str, extra: Value) -> Value {
-        let mut arguments = json!({"schemaVersion":1,"symbolId":self.id_of(name)});
-        for (key, value) in extra.as_object().unwrap() {
-            arguments[key] = value.clone();
-        }
-        arguments
-    }
-
-    fn send(&mut self, arguments: Value) -> i64 {
-        self.next_id += 1;
-        let id = self.next_id;
-        writeln!(
-            self.client,
-            "{}",
-            modern(
-                json!(id),
-                "tools/call",
-                json!({"name":"trellis_call_graph","arguments":arguments})
-            )
-        )
-        .unwrap();
-        id
-    }
-
-    fn record(&mut self, reply: &Value) -> Value {
-        let envelope = reply["result"]["structuredContent"].clone();
-        self.pairs
-            .push(json!({"name":"trellis_call_graph","structuredContent":envelope}));
-        envelope
-    }
-
-    /// A successful call of any tool; validated against the catalog schema in `finish`.
-    fn call_tool(&mut self, name: &str, arguments: Value) -> Value {
-        self.next_id += 1;
-        let id = self.next_id;
-        writeln!(
-            self.client,
-            "{}",
-            modern(
-                json!(id),
-                "tools/call",
-                json!({"name":name,"arguments":arguments})
-            )
-        )
-        .unwrap();
-        let reply = next_reply(&mut self.reader);
-        assert_eq!(reply["id"], id);
-        tool(&reply, None, true);
-        let envelope = reply["result"]["structuredContent"].clone();
-        self.pairs
-            .push(json!({"name":name,"structuredContent":envelope}));
-        envelope
-    }
-
-    /// A call of any tool that fails with `code`; validated in `finish` like a success.
-    fn call_failure(&mut self, name: &str, arguments: Value, code: &str) -> Value {
-        self.next_id += 1;
-        let id = self.next_id;
-        writeln!(
-            self.client,
-            "{}",
-            modern(
-                json!(id),
-                "tools/call",
-                json!({"name":name,"arguments":arguments})
-            )
-        )
-        .unwrap();
-        let reply = next_reply(&mut self.reader);
-        assert_eq!(reply["id"], id);
-        tool(&reply, Some(code), true);
-        let envelope = reply["result"]["structuredContent"].clone();
-        self.pairs
-            .push(json!({"name":name,"structuredContent":envelope}));
-        envelope
-    }
-
-    /// A successful call; the envelope is validated against the catalog schema in `finish`.
-    fn graph(&mut self, arguments: Value) -> Value {
-        let id = self.send(arguments);
-        let reply = next_reply(&mut self.reader);
-        assert_eq!(reply["id"], id);
-        tool(&reply, None, true);
-        self.record(&reply)
-    }
-
-    fn failure(&mut self, arguments: Value, code: &str) -> Value {
-        let id = self.send(arguments);
-        let reply = next_reply(&mut self.reader);
-        assert_eq!(reply["id"], id);
-        tool(&reply, Some(code), true);
-        self.record(&reply)
-    }
-
-    /// The store answer, optionally projected to a frozen edge prefix, in its full wire
-    /// shape: each proof's `basis` becomes its `basisRef` into the canonical basis table.
-    fn store_answer(&self, arguments: &Value, prefix: Option<usize>) -> Value {
-        let query = trellis::mcp::tools::call_graph_query(arguments);
-        let store = trellis::testing::retry_admission(|| {
-            trellis::store::Store::open_for_tests(self.temp.path(), &self.root)
-        });
-        let answer = store
-            .evidence_response()
-            .unwrap()
-            .graph_query(&query, None, &mut || Ok(()))
-            .unwrap();
-        let mut result = serde_json::to_value(match prefix {
-            Some(k) => answer.prefix(k).unwrap(),
-            None => answer.outcome.unwrap(),
-        })
-        .unwrap();
-        let bases: std::collections::BTreeSet<String> = result["provenance"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|proof| !proof["basis"].is_null())
-            .map(|proof| serde_json::to_string(&proof["basis"]).unwrap())
-            .collect();
-        for proof in result["provenance"].as_array_mut().unwrap() {
-            let proof = proof.as_object_mut().unwrap();
-            let basis = proof.remove("basis").unwrap();
-            let reference = if basis.is_null() {
-                Value::Null
-            } else {
-                let key = serde_json::to_string(&basis).unwrap();
-                json!(bases.iter().position(|b| *b == key).unwrap())
-            };
-            proof.insert("basisRef".into(), reference);
-        }
-        result
-    }
-
-    fn name(&self, id: &Value) -> String {
-        id.as_str()
-            .map_or("-".to_owned(), |id| self.names[id].clone())
-    }
-
-    /// `(nodes, edges, frontier)` in the contract's compact notation, by declaration name.
-    fn shape(&self, result: &Value) -> (Vec<String>, Vec<String>, Vec<String>) {
-        let dash = |value: &Value| {
-            if value.is_null() {
-                "-".to_owned()
-            } else {
-                value.to_string().trim_matches('"').to_owned()
-            }
-        };
-        let nodes = result["nodes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|n| {
-                format!(
-                    "{}:{}",
-                    self.name(&n["declaration"]["syntaxId"]),
-                    n["depth"]
-                )
-            })
-            .collect();
-        let mut spelling = std::collections::BTreeMap::new();
-        let edges = result["edges"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|e| {
-                spelling.insert(
-                    e["call"]["id"].clone().to_string(),
-                    e["call"]["spelling"].clone(),
-                );
-                format!(
-                    "{}:{}>{}:{}:{}",
-                    dash(&e["call"]["spelling"]),
-                    self.name(&e["from"]),
-                    self.name(&e["to"]),
-                    dash(&e["visit"]),
-                    // #1672: a compact edge leaves out the result's default boundary.
-                    dash(
-                        e.get("boundaryReason")
-                            .unwrap_or(&result["defaults"]["boundaryReason"])
-                    )
-                )
-            })
-            .collect();
-        let frontier = result["frontier"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|f| {
-                let call = spelling
-                    .get(&f["callId"].to_string())
-                    .map_or("-".to_owned(), dash);
-                format!(
-                    "{}:{}:{}:{}:{}:{}",
-                    dash(&f["reason"]),
-                    self.name(&f["nodeId"]),
-                    call,
-                    self.name(&f["targetId"]),
-                    dash(&f["nextOrdinal"]),
-                    dash(&f["omittedCalls"])
-                )
-            })
-            .collect();
-        (nodes, edges, frontier)
-    }
-
-    /// One graph case: the hand-evaluated arrays, and `data.result` equal to the store reader's.
-    fn case(
-        &mut self,
-        root: &str,
-        extra: Value,
-        nodes: &[&str],
-        edges: &[&str],
-        frontier: &[&str],
-        (truncated, partial): (bool, bool),
-    ) -> Value {
-        let arguments = self.args(root, extra);
-        let envelope = self.graph(arguments.clone());
-        let result = &envelope["data"]["result"];
-        let (got_nodes, got_edges, got_frontier) = self.shape(result);
-        assert_eq!(got_nodes, nodes, "{root} nodes");
-        assert_eq!(got_edges, edges, "{root} edges");
-        assert_eq!(got_frontier, frontier, "{root} frontier");
-        assert_eq!(result["truncated"], truncated, "{root} truncated");
-        assert_eq!(result["partial"], partial, "{root} partial");
-        assert_eq!(envelope["truncated"], truncated);
-        // #1687: `data.result` is scoped like the answer's completeness (#1674), and the
-        // envelope repeats its `partial` and `warnings`.
-        let completeness = &envelope["data"]["completeness"];
-        assert_eq!(completeness["gapDocuments"], 0, "{root} gaps");
-        assert_eq!(
-            envelope["partial"],
-            completeness["status"] == "partial",
-            "{root} envelope partial"
-        );
-        assert_eq!(envelope["partial"], partial, "{root} envelope partial");
-        assert_eq!(envelope["warnings"], result["warnings"], "{root} warnings");
-        assert_eq!(
-            envelope["truncationReason"],
-            if truncated {
-                json!("limit")
-            } else {
-                Value::Null
-            }
-        );
-        assert_eq!(*result, self.store_answer(&arguments, None), "{root}");
-        envelope
-    }
-
-    fn warning_keys(envelope: &Value) -> Vec<(String, Option<String>)> {
-        envelope["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|w| {
-                (
-                    w["code"].as_str().unwrap().to_owned(),
-                    w["provenanceId"].as_str().map(str::to_owned),
-                )
-            })
-            .collect()
-    }
-
-    fn finish(mut self) {
-        validate_structured_content(&self.pairs);
-        let _ = self.release.send(());
-        let session = self.session.take().unwrap();
-        drop(self.reader);
-        drop(self.client);
-        session.join().unwrap().unwrap();
-    }
-}
-
-fn keys(items: &[(&str, Option<&str>)]) -> Vec<(String, Option<String>)> {
-    items
-        .iter()
-        .map(|(code, id)| (code.to_string(), id.map(str::to_string)))
-        .collect()
-}
-
-fn with_bindings(
-    files: &[(&str, &str)],
-    bindings: Vec<graph_fixtures::Bind>,
-) -> graph_fixtures::Spec {
-    let mut spec = graph_fixtures::Spec::new(files);
-    spec.bindings = bindings;
-    spec
-}
-
-/// #1687 (superseding #1598's "evidence cuts set partial" for zero-site rows): a caller graph
-/// of a node whose own document's semantic tuple failed is partial only through a site that
-/// could call it. A native name match in another document is unproven, so the result and the
-/// envelope are partial. With no name match the answer is complete; the zero-site evidence
-/// row stays in `frontier`, naming the node and its reason.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failed_target_tuple_is_partial_only_through_a_callers_site() {
-    for (session, caller, partial) in [
-        (16871, "fn a() { c(); }\n", true),
-        (16872, "fn a() {}\n", false),
-    ] {
-        let mut spec = with_bindings(&[("a.rs", caller), ("c.rs", "fn c() {}\n")], vec![]);
-        spec.states.insert(
-            "c.rs".into(),
-            trellis::semantic_evidence::CoverageState::Failed,
-        );
-        let mut mcp = GraphMcp::start(session, &[spec], Default::default()).await;
-        let arguments = mcp.args("c", json!({"direction":"callers"}));
-        let envelope = mcp.graph(arguments);
-        let result = &envelope["data"]["result"];
-        let completeness = &envelope["data"]["completeness"];
-        assert_eq!(result["partial"], partial, "{envelope}");
-        assert_eq!(envelope["partial"], partial, "{envelope}");
-        assert_eq!(result["warnings"], envelope["warnings"], "{envelope}");
-        assert_eq!(
-            completeness["status"],
-            if partial { "partial" } else { "complete" },
-            "{envelope}"
-        );
-        assert_eq!(
-            completeness["unprovenSites"],
-            u64::from(partial),
-            "{envelope}"
-        );
-        let evidence: Vec<_> = result["frontier"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|row| row["reason"] == "evidence")
-            .collect();
-        assert!(!evidence.is_empty(), "{envelope}");
-        assert!(
-            evidence
-                .iter()
-                .all(|row| row["boundaryReason"] == "missingEvidence"),
-            "{envelope}"
-        );
-        assert_eq!(
-            result["omitted"]["evidence"],
-            u64::from(partial),
-            "{envelope}"
-        );
-        mcp.finish();
-    }
-}
-
-/// #528 review, amended by #944: compact changes presentation, never the completeness of
-/// the same required prefix. Six bound calls, each with eight long-path native hints: the
-/// full answer shows hints and byte-offset site labels; compact shows neither, its document
-/// table lists only the calls' own document, and its warnings and `partial` are the full
-/// answer's for the same six calls. Both requests name the same `includeExternal` policy
-/// (#665); `compact_outgoing_leaves_external_calls_out_unless_asked` covers the defaults.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn compact_outgoing_drops_the_full_answers_hints_but_keeps_its_completeness() {
-    let mut files = vec![(
-        "src/lib.rs".to_owned(),
-        "fn run() { foo(); foo(); foo(); foo(); foo(); foo(); }\n".to_owned(),
-    )];
-    for i in 0..8 {
-        files.push((
-            format!(
-                "src/candidate{i}/{}/a.rs",
-                vec!["x".repeat(70); 5].join("/")
-            ),
-            "pub fn foo() {}\n".to_owned(),
-        ));
-    }
-    let files: Vec<(&str, &str)> = files
-        .iter()
-        .map(|(path, text)| (path.as_str(), text.as_str()))
-        .collect();
-    let spec = with_bindings(
-        &files,
-        (0..6)
-            .map(|i| graph_fixtures::bind("run", i, "foo"))
-            .collect(),
-    );
-    let mut mcp = GraphMcp::start(528, &[spec], Default::default()).await;
-    let full = mcp.call_tool(
-        "trellis_outgoing_calls",
-        mcp.args("run", json!({"limit":6,"includeExternal":false})),
-    );
-    let compact = mcp.call_tool(
-        "trellis_outgoing_calls",
-        mcp.args(
-            "run",
-            json!({"limit":6,"compact":true,"includeExternal":false}),
-        ),
-    );
-    let calls = |v: &Value| v["data"]["calls"].as_array().unwrap().clone();
-    assert_eq!(calls(&full).len(), 6, "{full}");
-    assert_eq!(calls(&compact).len(), 6, "{compact}");
-    // #1700: a compact call is located by its line; full calls carry their IDs and lines.
-    let lines = |v: &Value| {
-        calls(v)
-            .iter()
-            .map(|c| {
-                c.get("line")
-                    .cloned()
-                    .unwrap_or(c["lines"]["start"].clone())
-            })
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(lines(&full), lines(&compact));
-    for call in calls(&full) {
-        assert!(
-            call["displayKey"].as_str().unwrap().contains("@byte:"),
-            "{call}"
-        );
-        assert!(call["nativeCandidates"].is_object(), "{call}");
-    }
-    // The page target bounds the optional hints of the full answer.
-    assert!(
-        calls(&full)
-            .iter()
-            .any(|c| c["nativeCandidates"]["omitted"].as_u64().unwrap_or(0) > 0),
-        "{full}"
-    );
-    assert!(full["data"]["documents"].as_array().unwrap().len() > 1);
-    for call in calls(&compact) {
-        for field in ["displayKey", "nativeCandidates", "doc", "callId", "lines"] {
-            assert!(call.get(field).is_none(), "{field}: {call}");
-        }
-        assert!(call["line"].is_number() && call["calleeText"] == "foo");
-    }
-    // #1700: compact calls name their path, here the section default, not a document table.
-    assert!(compact["data"].get("documents").is_none(), "{compact}");
-    assert_eq!(compact["data"]["defaults"]["path"], "src/lib.rs");
-    assert_eq!(full["warnings"], compact["warnings"]);
-    assert_eq!(full["partial"], compact["partial"]);
-    mcp.finish();
-}
-
-/// #944: compact incoming calls list only the searched language's `scopeCoverage` row; the
-/// full answer keeps all five. Callers, completeness and warnings are the full answer's,
-/// and both answers validate against the catalog.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn compact_incoming_lists_only_the_searched_languages_scope_row() {
-    let spec = with_bindings(
-        &[(
-            "src/lib.rs",
-            "fn run() { helper(); helper(); }\nfn helper() {}\n",
-        )],
-        vec![graph_fixtures::bind("run", 0, "helper")],
-    );
-    let mut mcp = GraphMcp::start(944, &[spec], Default::default()).await;
-    let full = mcp.call_tool("trellis_incoming_calls", mcp.args("helper", json!({})));
-    let compact = mcp.call_tool(
-        "trellis_incoming_calls",
-        mcp.args("helper", json!({"compact":true})),
-    );
-    let rows = |v: &Value| v["data"]["scopeCoverage"].as_array().unwrap().clone();
-    let full_rows = rows(&full);
-    assert_eq!(full_rows.len(), 5, "{full}");
-    assert_eq!(rows(&compact), [full_rows[1].clone()], "{compact}");
-    assert_eq!(full_rows[1]["language"], "rust");
-    assert!(full_rows[1]["coverage"]["selected"].as_u64().unwrap() > 0);
-    // #1700: a compact caller is located by its line; a full one also carries its call ID.
-    let callers = |v: &Value| {
-        v["data"]["callers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| {
-                c.get("line")
-                    .cloned()
-                    .unwrap_or(c["lines"]["start"].clone())
-            })
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(callers(&full).len(), 2, "{full}");
-    assert_eq!(callers(&full), callers(&compact));
-    assert_eq!(full["warnings"], compact["warnings"]);
-    assert_eq!(full["partial"], compact["partial"]);
-    mcp.finish();
-}
-
-/// #665: compact outgoing calls leave calls bound to external symbols (`Ok`, `now`, ...) out
-/// before the limit and count them; `includeExternal` keeps them, and the full answer keeps
-/// them unless asked not to.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn compact_outgoing_leaves_external_calls_out_unless_asked() {
-    use graph_fixtures::{Bind, bind};
-    use trellis::semantic_evidence::Resolution;
-    let external = |nth| Bind {
-        resolution: Resolution::External,
-        target: None,
-        ..bind("run", nth, "-")
-    };
-    let spec = with_bindings(
-        &[(
-            "src/lib.rs",
-            "fn run() { ok(); helper(); now(); leaf(); err(); }\nfn helper() {}\nfn leaf() {}\n",
-        )],
-        vec![
-            external(0),
-            bind("run", 1, "helper"),
-            external(2),
-            bind("run", 3, "leaf"),
-            external(4),
-        ],
-    );
-    let mut mcp = GraphMcp::start(665, &[spec], Default::default()).await;
-    let callees = |reply: &Value| -> Vec<String> {
-        reply["data"]["calls"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|call| call["calleeText"].as_str().unwrap().to_owned())
-            .collect()
-    };
-    let compact = mcp.call_tool(
-        "trellis_outgoing_calls",
-        mcp.args("run", json!({"compact":true})),
-    );
-    assert_eq!(callees(&compact), ["helper", "leaf"], "{compact}");
-    assert_eq!(compact["data"]["externalOmitted"], 3);
-    assert_eq!(compact["truncated"], false);
-    // The limit counts kept calls only.
-    let one = mcp.call_tool(
-        "trellis_outgoing_calls",
-        mcp.args("run", json!({"compact":true,"limit":1})),
-    );
-    assert_eq!(callees(&one), ["helper"]);
-    assert_eq!(one["truncationReason"], "limit");
-    for (extra, expected, omitted) in [
-        (
-            json!({"compact":true,"includeExternal":true}),
-            &["ok", "helper", "now", "leaf", "err"][..],
-            None,
-        ),
-        (json!({}), &["ok", "helper", "now", "leaf", "err"][..], None),
-        (
-            json!({"includeExternal":false}),
-            &["helper", "leaf"][..],
-            Some(3),
-        ),
-    ] {
-        let reply = mcp.call_tool("trellis_outgoing_calls", mcp.args("run", extra.clone()));
-        assert_eq!(callees(&reply), expected, "{extra}");
-        assert_eq!(
-            reply["data"].get("externalOmitted").and_then(Value::as_u64),
-            omitted,
-            "{extra}"
-        );
-    }
-    mcp.finish();
-}
-
-/// #665: `compact` reaches the call graph through MCP, with its own default limits, and
-/// the full answer emits each semantic basis once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn call_graph_compact_and_basis_table_through_mcp() {
-    use graph_fixtures::bind;
-    let spec = with_bindings(
-        &[(
-            "a.rs",
-            "fn a() { b(); c(); }\nfn b() { d(); }\nfn c() {}\nfn d() {}\n",
-        )],
-        vec![bind("a", 0, "b"), bind("a", 1, "c"), bind("b", 0, "d")],
-    );
-    let mut mcp = GraphMcp::start(666, &[spec], Default::default()).await;
-    let producer = json!({"semanticProducerId":graph_fixtures::PRODUCER});
-    let full = mcp.graph(mcp.args("a", producer.clone()));
-    let mut explicit = mcp.graph(mcp.args(
-        "a",
-        json!({"semanticProducerId":graph_fixtures::PRODUCER,"direction":"callees"}),
-    ));
-    explicit["requestId"] = full["requestId"].clone();
-    assert_eq!(
-        serde_json::to_vec(&full).unwrap(),
-        serde_json::to_vec(&explicit).unwrap()
-    );
-    let mut compact_args = producer.clone();
-    compact_args["compact"] = json!(true);
-    let compact = mcp.graph(mcp.args("a", compact_args));
-    assert_eq!(full["data"]["requested"]["maxNodes"], 8);
-    assert_eq!(full["data"]["requested"]["maxCalls"], 10);
-    assert_eq!(compact["data"]["requested"]["maxNodes"], 50);
-    assert_eq!(compact["data"]["requested"]["maxCalls"], 60);
-    let bases = full["data"]["semanticBases"].as_array().unwrap();
-    assert_eq!(bases.len(), 1, "{full}");
-    let proofs = full["data"]["result"]["provenance"].as_array().unwrap();
-    assert!(proofs.iter().all(|p| p.get("basis").is_none()));
-    assert!(proofs.iter().any(|p| p["basisRef"] == 0));
-    assert_eq!(
-        full["data"]["result"],
-        mcp.store_answer(&mcp.args("a", producer.clone()), None)
-    );
-    let (whole, small) = (&full["data"]["result"], &compact["data"]["result"]);
-    assert_eq!(mcp.shape(whole), mcp.shape(small));
-    assert!(small.get("provenance").is_none() && small.get("coverage").is_none());
-    assert!(compact["data"].get("semanticBases").is_none());
-    // #715: every compact node keeps its stable lookup key; the full declaration is the
-    // contract record and has none.
-    let nodes = small["nodes"].as_array().unwrap();
-    assert_eq!(nodes.len(), 4, "{compact}");
-    for node in nodes {
-        let declaration = &node["declaration"];
-        let name = declaration["name"].as_str().unwrap();
-        assert_eq!(declaration["stableLookupKey"], format!("a.rs::{name}"));
-    }
-    assert!(
-        whole["nodes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|node| node["declaration"].get("stableLookupKey").is_none())
-    );
-    for edge in small["edges"].as_array().unwrap() {
-        assert!(edge.get("binding").is_none());
-        assert_eq!(edge["resolution"], "resolved");
-    }
-    for envelope in [&full, &compact] {
-        assert_eq!(
-            envelope["data"]["responseOmitted"],
-            json!({"nodes":0,"edges":0})
-        );
-    }
-    mcp.finish();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn call_graph_callers_depth_three_keeps_cycles_and_convergent_edges() {
-    use graph_fixtures::bind;
-    let left = bind("left", 0, "root");
-    let spec = with_bindings(
-        &[(
-            "a.rs",
-            "fn root() { join(); }\nfn left() { root(); root(); }\nfn right() { root(); }\n\
-             fn join() { left(); right(); }\nfn entry() { join(); }\nfn beyond() { entry(); }\n",
-        )],
-        vec![
-            bind("root", 0, "join"),
-            left.clone(),
-            graph_fixtures::Bind { nth: 1, ..left },
-            bind("right", 0, "root"),
-            bind("join", 0, "left"),
-            bind("join", 1, "right"),
-            bind("entry", 0, "join"),
-            bind("beyond", 0, "entry"),
-        ],
-    );
-    let mut mcp = GraphMcp::start(15981, &[spec], Default::default()).await;
-    let call = |mcp: &mut GraphMcp, depth, max_nodes, max_calls| {
-        mcp.graph(mcp.args(
-            "root",
-            json!({"direction":"callers","depth":depth,"maxNodes":max_nodes,"maxCalls":max_calls}),
-        ))
-    };
-    let full = call(&mut mcp, 3, 8, 10);
-    assert_eq!(full["data"]["requested"]["direction"], "callers");
-    assert_eq!(
-        full["data"]["responseOmitted"],
-        json!({"nodes":0,"edges":0})
-    );
-    let result = &full["data"]["result"];
-    let mut nodes: Vec<_> = result["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|node| {
-            (
-                mcp.name(&node["declaration"]["syntaxId"]),
-                node["depth"].as_u64().unwrap(),
-            )
-        })
-        .collect();
-    nodes.sort();
-    // Hand-checked transitive key, with beyond at distance four.
-    assert_eq!(
-        nodes,
-        [
-            ("entry", 3),
-            ("join", 2),
-            ("left", 1),
-            ("right", 1),
-            ("root", 0)
-        ]
-        .map(|(name, depth)| (name.to_owned(), depth))
-    );
-    let mut edges: Vec<_> = result["edges"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|edge| {
-            assert_eq!(edge["call"]["ownerSyntaxId"], edge["from"]);
-            (
-                mcp.name(&edge["from"]),
-                mcp.name(&edge["to"]),
-                edge["callSiteCount"].as_u64().unwrap(),
-            )
-        })
-        .collect();
-    edges.sort();
-    assert_eq!(
-        edges,
-        [
-            ("entry", "join", 1),
-            ("join", "left", 1),
-            ("join", "right", 1),
-            ("left", "root", 2),
-            ("right", "root", 1),
-            ("root", "join", 1),
-        ]
-        .map(|(caller, callee, count)| (caller.to_owned(), callee.to_owned(), count))
-    );
-    assert_eq!(
-        result["omitted"],
-        json!({"callLimit":0,"depth":1,"evidence":0,"filtered":0,"responseBytes":0})
-    );
-    assert_eq!(full["truncationReason"], "limit");
-    for (depth, nodes, calls, omitted_depth, omitted_calls) in
-        [(0, 8, 10, 3, 0), (1, 8, 10, 2, 0), (3, 8, 0, 0, 3)]
-    {
-        let cut = call(&mut mcp, depth, nodes, calls);
-        assert_eq!(cut["data"]["result"]["omitted"]["depth"], omitted_depth);
-        assert_eq!(cut["data"]["result"]["omitted"]["callLimit"], omitted_calls);
-        assert_eq!(cut["truncationReason"], "limit");
-    }
-    let call_cut = call(&mut mcp, 1, 8, 1);
-    let result = &call_cut["data"]["result"];
-    let edges = result["edges"].as_array().unwrap();
-    assert_eq!(edges.len(), 1);
-    assert_eq!(
-        edges[0]["callSiteCount"].as_u64().unwrap()
-            + result["omitted"]["callLimit"].as_u64().unwrap(),
-        3
-    );
-    let node_cut = call(&mut mcp, 3, 1, 10);
-    let result = &node_cut["data"]["result"];
-    assert_eq!(result["nodes"].as_array().unwrap().len(), 1);
-    let edges = result["edges"].as_array().unwrap();
-    assert_eq!(edges.len(), 2);
-    for edge in edges {
-        assert_eq!(edge["to"], mcp.id_of("root"));
-        assert_eq!(edge["boundaryReason"], "nodeLimit");
-        assert!(result["frontier"].as_array().unwrap().iter().any(|row| {
-            row["reason"] == "nodeLimit"
-                && row["targetId"] == edge["from"]
-                && row["nodeId"] == edge["to"]
-        }));
-    }
-    mcp.finish();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn call_graph_callers_cuts_missing_and_stale_evidence_at_the_expanded_node() {
-    use graph_fixtures::bind;
-    let files = &[(
-        "a.rs",
-        "fn root() {}\nfn middle() { root(); }\nfn distant() { middle(); }\n",
-    )];
-    for (spec, node, reason) in [
-        (
-            with_bindings(files, vec![bind("middle", 0, "root")]),
-            "middle",
-            "missingEvidence",
-        ),
-        (
-            graph_fixtures::Spec::syntax_only(files),
-            "root",
-            "missingEvidence",
-        ),
-        (
-            graph_fixtures::Spec {
-                requested_version: "v2".into(),
-                ..with_bindings(files, vec![bind("middle", 0, "root")])
-            },
-            "root",
-            "stale",
-        ),
-    ] {
-        let mut mcp = GraphMcp::start(15982, &[spec], Default::default()).await;
-        let incoming = mcp.call_tool("trellis_incoming_calls", mcp.args(node, json!({})));
-        let calls = incoming["data"]["callers"].as_array().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_ne!(calls[0]["bindingMatch"], "boundHere");
-        assert_eq!(calls[0]["boundaryReason"], reason);
-        let graph = mcp.graph(mcp.args("root", json!({"direction":"callers","compact":true})));
-        assert_eq!(graph["data"]["requested"]["maxNodes"], 50);
-        assert_eq!(graph["data"]["requested"]["maxCalls"], 60);
-        let result = &graph["data"]["result"];
-        assert_eq!(
-            result["nodes"].as_array().unwrap().len(),
-            if node == "root" { 1 } else { 2 }
-        );
-        assert_eq!(result["omitted"]["evidence"], 1);
-        assert_eq!(
-            result["frontier"],
-            json!([{
-                "reason":"evidence","boundaryReason":reason,"nodeId":mcp.id_of(node),
-                "callId":null,"targetId":null,"nextOrdinal":null,"omittedCalls":1
-            }])
-        );
-        assert_eq!(graph["partial"], true);
-        assert_eq!(graph["truncated"], false);
-        mcp.finish();
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn call_graph_callers_byte_limit_keeps_an_ancestor_closed_prefix() {
-    let mut source = "fn root() {}\n".to_owned();
-    let mut bindings = Vec::new();
-    for number in 0..100 {
-        let name = format!("caller{number:03}");
-        source.push_str(&format!("fn {name}() {{ root(); }}\n"));
-        bindings.push(graph_fixtures::bind(&name, 0, "root"));
-    }
-    let spec = with_bindings(&[("a.rs", &source)], bindings);
-    let mut mcp = GraphMcp::start(15983, &[spec], Default::default()).await;
-    let graph = mcp.graph(mcp.args(
-        "root",
-        json!({"direction":"callers","depth":1,"maxNodes":150,"maxCalls":100}),
-    ));
-    assert_eq!(graph["truncationReason"], "response_bytes");
-    let result = &graph["data"]["result"];
-    let nodes = result["nodes"].as_array().unwrap();
-    let edges = result["edges"].as_array().unwrap();
-    assert!(!edges.is_empty() && edges.len() < 100);
-    assert_eq!(nodes.len(), edges.len() + 1);
-    assert_eq!(
-        graph["data"]["responseOmitted"],
-        json!({"nodes":101-nodes.len(),"edges":100-edges.len()})
-    );
-    assert_eq!(result["omitted"]["responseBytes"], 100 - edges.len());
-    for (edge, node) in edges.iter().zip(&nodes[1..]) {
-        assert_eq!(edge["from"], node["declaration"]["syntaxId"]);
-        assert_eq!(edge["to"], mcp.id_of("root"));
-        assert_eq!(node["depth"], 1);
-    }
-    mcp.finish();
-}
-
-/// #778: without semantic evidence every call is a boundary. Calls whose callee name
-/// names a declaration in the admitted snapshot (the Decision 0012 name relation) rank
-/// before the other name-only calls, so constructors and standard-library methods no
-/// longer crowd the project's calls out of `maxCalls`; the cut stays exactly counted.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn call_graph_ranks_project_named_calls_first_through_mcp() {
-    let spec = graph_fixtures::Spec::new(&[(
-        "a.rs",
-        "fn run(x: R) -> R {\n    Some(1);\n    x.clone();\n    x.map_err(e);\n    Ok(2);\n    helper();\n    x.into_response();\n    other();\n    Err(3)\n}\nfn helper() {}\nfn other() {}\n",
-    )]);
-    let mut mcp = GraphMcp::start(778, &[spec], Default::default()).await;
-    let spellings = |envelope: &Value| -> Vec<String> {
-        envelope["data"]["result"]["edges"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|edge| edge["call"]["spelling"].as_str().unwrap().to_owned())
-            .collect()
-    };
-    let all = mcp.graph(mcp.args("run", json!({"compact":true})));
-    assert_eq!(
-        spellings(&all),
-        [
-            "helper",
-            "other",
-            "Some",
-            "clone",
-            "map_err",
-            "Ok",
-            "into_response",
-            "Err"
-        ],
-        "{all}"
-    );
-    assert_eq!(all["truncated"], false);
-    for compact in [true, false] {
-        let arguments = mcp.args("run", json!({"compact":compact,"maxCalls":3}));
-        let cut = mcp.graph(arguments.clone());
-        assert_eq!(spellings(&cut), ["helper", "other", "Some"], "{cut}");
-        let result = &cut["data"]["result"];
-        assert_eq!(result["omitted"]["callLimit"], 5, "{cut}");
-        assert_eq!(
-            result["frontier"],
-            json!([{"reason":"callLimit","nodeId":mcp.id_of("run"),"callId":null,
-                "targetId":null,"nextOrdinal":null,"omittedCalls":5}]),
-            "{cut}"
-        );
-        assert_eq!(cut["truncationReason"], "limit");
-        if !compact {
-            assert_eq!(*result, mcp.store_answer(&arguments, None));
-        }
-    }
-    mcp.finish();
-}
-
-/// #778 (owner ruling 2026-11-07): semantic bindings take precedence. The name relation
-/// orders only calls with no selected binding; a bound boundary keeps the third rank even
-/// when its name matches no declaration, so it is never ranked below an unbound call.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn call_graph_name_order_applies_only_to_unbound_calls_through_mcp() {
-    use graph_fixtures::{Bind, bind};
-    use trellis::semantic_evidence::Resolution;
-    let spec = with_bindings(
-        &[(
-            "a.rs",
-            "fn run(x: R) {\n    Some(1);\n    x.mystery();\n    helper();\n}\nfn helper() {}\n",
-        )],
-        vec![Bind {
-            resolution: Resolution::Unresolved,
-            target: None,
-            ..bind("run", 1, "-")
-        }],
-    );
-    let mut mcp = GraphMcp::start(7781, &[spec], Default::default()).await;
-    let producer = json!({"semanticProducerId":graph_fixtures::PRODUCER,"compact":true});
-    let reply = mcp.graph(mcp.args("run", producer));
-    let edges = reply["data"]["result"]["edges"].as_array().unwrap();
-    let order: Vec<(&str, &str)> = edges
-        .iter()
-        .map(|edge| {
-            (
-                edge["call"]["spelling"].as_str().unwrap(),
-                edge.get("boundaryReason")
-                    .unwrap_or(&reply["data"]["result"]["defaults"]["boundaryReason"])
-                    .as_str()
-                    .unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        order,
-        [
-            ("mystery", "unresolved"),
-            ("helper", "missingEvidence"),
-            ("Some", "missingEvidence")
-        ],
-        "{reply}"
-    );
-    mcp.finish();
-}
-
-/// #715: `compact` reaches find (query and lookup key) and search through MCP. Each item
-/// keeps its stable lookup key and path, the answer drops documents, coverage and
-/// provenance, and full and compact `scopeCoverage` list only the result languages.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn compact_find_and_search_through_mcp() {
-    let spec = graph_fixtures::Spec::new(&[
-        (
-            "src/lib.rs",
-            "fn navigation_at() {}\nfn navigation_in() {}\n",
-        ),
-        ("web/app.js", "function navigationAt() {}\n"),
-    ]);
-    let mut mcp = GraphMcp::start(715, &[spec], Default::default()).await;
-    let languages = |envelope: &Value| -> Vec<String> {
-        envelope["data"]["scopeCoverage"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| row["language"].as_str().unwrap().to_owned())
-            .collect()
-    };
-    for (name, items, arguments) in [
-        (
-            "trellis_find_symbols",
-            "symbols",
-            json!({"schemaVersion":1,"query":"navigation_"}),
-        ),
-        (
-            "trellis_find_symbols",
-            "symbols",
-            json!({"schemaVersion":1,"lookupKey":"src/lib.rs::navigation_at"}),
-        ),
-        (
-            "trellis_search_symbols",
-            "hits",
-            json!({"schemaVersion":1,"query":"navigation"}),
-        ),
-    ] {
-        let full = mcp.call_tool(name, arguments.clone());
-        let mut compact_args = arguments;
-        compact_args["compact"] = json!(true);
-        let compact = mcp.call_tool(name, compact_args);
-        let shown = compact["data"][items].as_array().unwrap();
-        assert!(!shown.is_empty(), "{full}");
-        assert_eq!(shown.len(), full["data"][items].as_array().unwrap().len());
-        for item in shown {
-            let key = item["stableLookupKey"].as_str().unwrap();
-            let path = item["path"].as_str().unwrap();
-            assert_eq!(key, format!("{path}::{}", item["name"].as_str().unwrap()));
-            assert!(item.get("doc").is_none() && item.get("range").is_none());
-        }
-        for field in ["documents", "coverage", "provenance", "coverageDiagnostics"] {
-            assert!(compact["data"].get(field).is_none(), "{field}");
-            assert!(full["data"].get(field).is_some(), "{field}");
-        }
-        assert_eq!(
-            compact["data"]["scopeCoverage"],
-            full["data"]["scopeCoverage"]
-        );
-        let mut expected: Vec<String> = shown
-            .iter()
-            .map(|item| {
-                if item["path"].as_str().unwrap().ends_with(".rs") {
-                    "rust".to_owned()
-                } else {
-                    "javascript".to_owned()
-                }
-            })
-            .collect();
-        expected.sort_by_key(|language| language != "rust");
-        expected.dedup();
-        assert_eq!(languages(&full), expected, "{full}");
-        for field in ["warnings", "partial", "truncated", "truncationReason"] {
-            assert_eq!(compact[field], full[field], "{name} {field}");
-        }
-    }
-    mcp.finish();
-}
 
 /// #528 review: a malformed stored semantic enum is typed corruption, never healthy
 /// availability. The store is reopened after the edit, as accidental corruption would be.
@@ -21413,1256 +15080,6 @@ fn malformed_semantic_freshness_or_state_fails_language_tiers() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn call_graph_eight_cases_through_mcp() {
-    use graph_fixtures::{Bind, bind};
-    use trellis::semantic_evidence::Dispatch;
-    let files = [
-        (
-            "c1.rs",
-            "fn c1_a() { c1_f(c1_g()); }\nfn c1_f(_x: i32) {}\nfn c1_g() {}\n",
-        ),
-        (
-            "c2.rs",
-            "fn c2_a() { c2_scheduler(C2::c2_run); }\nfn c2_scheduler() {}\nstruct C2;\nimpl C2 { fn c2_run() {} }\n",
-        ),
-        (
-            "c3.rs",
-            "fn c3_a() { c3_b(); }\nfn c3_b() { c3_a(); }\nfn c3_s() { c3_s(); }\n",
-        ),
-        (
-            "c4.rs",
-            "fn c4_a() { c4_b(); c4_c(); }\nfn c4_b() { c4_d(); }\nfn c4_c() { c4_d(); }\nfn c4_d() {}\n",
-        ),
-        (
-            "c5.rs",
-            "fn c5_a() { c5_b(); }\nfn c5_b() { c5_c(); }\nfn c5_c() {}\n",
-        ),
-        (
-            "c6.rs",
-            "fn c6_a() { c6_b(); c6_c(); c6_a(); }\nfn c6_b() {}\nfn c6_c() {}\n",
-        ),
-        (
-            "c7.rs",
-            "fn c7_a() { c7_b(); c7_c(); }\nfn c7_b() { c7_d(); }\nfn c7_c() {}\nfn c7_d() {}\nfn c7x_a() { c7x_b(); }\nfn c7x_b() {}\n",
-        ),
-        (
-            "c8.rs",
-            "fn c8_a() { c8_v(); }\nfn c8_v() {}\nfn c8_w() {}\n",
-        ),
-    ];
-    let virtual_call = Bind {
-        dispatch: Dispatch::Virtual,
-        possible: vec!["c8_w".into()],
-        ..bind("c8_a", 0, "c8_v")
-    };
-    let spec = with_bindings(
-        &files,
-        vec![
-            bind("c1_a", 0, "c1_f"),
-            bind("c1_a", 1, "c1_g"),
-            bind("c2_a", 0, "c2_scheduler"),
-            bind("c3_a", 0, "c3_b"),
-            bind("c3_b", 0, "c3_a"),
-            bind("c3_s", 0, "c3_s"),
-            bind("c4_a", 0, "c4_b"),
-            bind("c4_a", 1, "c4_c"),
-            bind("c4_b", 0, "c4_d"),
-            bind("c4_c", 0, "c4_d"),
-            bind("c5_a", 0, "c5_b"),
-            bind("c5_b", 0, "c5_c"),
-            bind("c6_a", 0, "c6_b"),
-            bind("c6_a", 1, "c6_c"),
-            bind("c6_a", 2, "c6_a"),
-            bind("c7_a", 0, "c7_b"),
-            bind("c7_a", 1, "c7_c"),
-            bind("c7_b", 0, "c7_d"),
-            bind("c7x_a", 0, "c7x_b"),
-            virtual_call,
-        ],
-    );
-    let mut mcp = GraphMcp::start(311, &[spec], Default::default()).await;
-    let producer = json!({"semanticProducerId":graph_fixtures::PRODUCER});
-    let with = |extra: Value| {
-        let mut merged = producer.clone();
-        for (key, value) in extra.as_object().unwrap() {
-            merged[key] = value.clone();
-        }
-        merged
-    };
-    // 1. Source order versus evaluation: the outer call sorts before the nested one.
-    mcp.case(
-        "c1_a",
-        with(json!({})),
-        &["c1_a:0", "c1_f:1", "c1_g:1"],
-        &["c1_f:c1_a>c1_f:new:none", "c1_g:c1_a>c1_g:new:none"],
-        &[],
-        (false, false),
-    );
-    // 2. A callback reference is not a call.
-    mcp.case(
-        "c2_a",
-        with(json!({"depth":1})),
-        &["c2_a:0", "c2_scheduler:1"],
-        &["c2_scheduler:c2_a>c2_scheduler:new:none"],
-        &[],
-        (false, false),
-    );
-    // 3. Cycle and self-loop.
-    mcp.case(
-        "c3_a",
-        with(json!({})),
-        &["c3_a:0", "c3_b:1"],
-        &["c3_b:c3_a>c3_b:new:none", "c3_a:c3_b>c3_a:seen:none"],
-        &[],
-        (false, false),
-    );
-    mcp.case(
-        "c3_s",
-        with(json!({})),
-        &["c3_s:0"],
-        &["c3_s:c3_s>c3_s:seen:none"],
-        &[],
-        (false, false),
-    );
-    // Owner syntax identities include the workspace identity, so compare the actual
-    // stable keys rather than assuming declaration names determine sibling order.
-    let c4_b = mcp
-        .names
-        .iter()
-        .find(|(_, name)| name.as_str() == "c4_b")
-        .unwrap()
-        .0;
-    let c4_c = mcp
-        .names
-        .iter()
-        .find(|(_, name)| name.as_str() == "c4_c")
-        .unwrap()
-        .0;
-    let c4_edges = if c4_b < c4_c {
-        ["c4_d:c4_b>c4_d:new:none", "c4_d:c4_c>c4_d:seen:none"]
-    } else {
-        ["c4_d:c4_c>c4_d:new:none", "c4_d:c4_b>c4_d:seen:none"]
-    };
-    // 4. Queued/visited diamond.
-    mcp.case(
-        "c4_a",
-        with(json!({"depth":3})),
-        &["c4_a:0", "c4_b:1", "c4_c:1", "c4_d:2"],
-        &[
-            "c4_b:c4_a>c4_b:new:none",
-            "c4_c:c4_a>c4_c:new:none",
-            c4_edges[0],
-            c4_edges[1],
-        ],
-        &[],
-        (false, false),
-    );
-    // 5. Depth.
-    mcp.case(
-        "c5_a",
-        with(json!({"depth":1})),
-        &["c5_a:0", "c5_b:1"],
-        &["c5_b:c5_a>c5_b:new:none"],
-        &["depth:c5_b:-:-:0:1"],
-        (true, true),
-    );
-    mcp.case(
-        "c5_a",
-        with(json!({"depth":0})),
-        &["c5_a:0"],
-        &[],
-        &["depth:c5_a:-:-:0:1"],
-        (true, true),
-    );
-    // 6. Node cap with a later seen edge.
-    mcp.case(
-        "c6_a",
-        with(json!({"maxNodes":2})),
-        &["c6_a:0", "c6_b:1"],
-        &[
-            "c6_b:c6_a>c6_b:new:none",
-            "c6_c:c6_a>-:boundary:nodeLimit",
-            "c6_a:c6_a>c6_a:seen:none",
-        ],
-        &["nodeLimit:c6_a:c6_c:c6_c:-:0"],
-        (true, true),
-    );
-    // 7. Global call cap, three sub-cases.
-    mcp.case(
-        "c7_a",
-        with(json!({"maxCalls":1})),
-        &["c7_a:0", "c7_b:1"],
-        &["c7_b:c7_a>c7_b:new:none"],
-        &["callLimit:c7_a:-:-:-:1", "callLimit:c7_b:-:-:-:1"],
-        (true, true),
-    );
-    mcp.case(
-        "c7_a",
-        with(json!({"maxCalls":0})),
-        &["c7_a:0"],
-        &[],
-        &["callLimit:c7_a:-:-:-:2"],
-        (true, true),
-    );
-    mcp.case(
-        "c7x_a",
-        with(json!({"maxCalls":1})),
-        &["c7x_a:0", "c7x_b:1"],
-        &["c7x_b:c7x_a>c7x_b:new:none"],
-        &[],
-        (false, false),
-    );
-    // 8a. A virtual dispatch is a boundary that shows its declaration (#557); the possible
-    // target is not admitted.
-    mcp.case(
-        "c8_a",
-        with(json!({})),
-        &["c8_a:0", "c8_v:1"],
-        &["c8_v:c8_a>c8_v:boundary:dispatch"],
-        &[],
-        (false, true),
-    );
-    mcp.finish();
-}
-
-/// #466: an ambiguous call published as one row per provenance (sharing `call_id`) is one
-/// ambiguous edge carrying the full candidate union, not `store_unavailable`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn call_graph_ambiguous_rows_sharing_a_call_through_mcp() {
-    use graph_fixtures::{Bind, bind};
-    use trellis::semantic_evidence::Resolution;
-    let spec = with_bindings(
-        &[("a.rs", "fn a() { b(); }\nfn b() {}\nfn c() {}\nfn d() {}\n")],
-        [("amb-3", "d"), ("amb-1", "b"), ("amb-2", "c")]
-            .into_iter()
-            .map(|(provenance, target)| Bind {
-                resolution: Resolution::Ambiguous,
-                provenance: provenance.into(),
-                ..bind("a", 0, target)
-            })
-            .collect(),
-    );
-    let mut mcp = GraphMcp::start(320, &[spec], Default::default()).await;
-    let producer = json!({"semanticProducerId":graph_fixtures::PRODUCER,"includeExternal":true});
-    for _ in 0..2 {
-        let envelope = mcp.case(
-            "a",
-            producer.clone(),
-            &["a:0"],
-            &["b:a>-:boundary:ambiguous"],
-            &[],
-            (false, true),
-        );
-        let binding = &envelope["data"]["result"]["edges"][0]["binding"];
-        assert_eq!(binding["resolution"], "ambiguous");
-        assert_eq!(binding["provenanceId"], "amb-1");
-        let mut internal: Vec<String> = binding["candidates"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|t| t["syntaxId"].as_str().map(|id| mcp.name(&json!(id))))
-            .collect();
-        internal.sort();
-        assert_eq!(internal, ["b", "c", "d"]);
-        assert_eq!(binding["candidates"].as_array().unwrap().len(), 4);
-        let proofs: Vec<_> = envelope["data"]["result"]["provenance"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|p| p["producerId"] == graph_fixtures::PRODUCER)
-            .map(|p| p["id"].as_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(proofs, ["amb-1", "amb-2", "amb-3"]);
-        assert_eq!(
-            GraphMcp::warning_keys(&envelope),
-            keys(&[("bindingAmbiguous", Some("amb-1"))])
-        );
-    }
-    mcp.finish();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn call_graph_five_warning_checks_through_mcp() {
-    use graph_fixtures::{Bind, bind};
-    use trellis::semantic_evidence::{CoverageState, Dispatch, Resolution};
-    let producer = json!({"semanticProducerId":graph_fixtures::PRODUCER});
-    let with = |extra: Value| {
-        let mut merged = producer.clone();
-        for (key, value) in extra.as_object().unwrap() {
-            merged[key] = value.clone();
-        }
-        merged
-    };
-
-    // Check 1 (syntax only), over a syntax-only publication.
-    let spec = graph_fixtures::Spec::syntax_only(&[("s1.rs", "fn s1_a() {}\n")]);
-    let mut mcp = GraphMcp::start(312, &[spec], Default::default()).await;
-    let envelope = mcp.case("s1_a", json!({}), &["s1_a:0"], &[], &[], (false, false));
-    assert_eq!(
-        GraphMcp::warning_keys(&envelope),
-        keys(&[("syntaxOnly", None)])
-    );
-    mcp.finish();
-
-    // Checks 2 and 5, over fresh evidence.
-    let ambiguous = |nth| Bind {
-        resolution: Resolution::Ambiguous,
-        provenance: "pA".into(),
-        ..bind("k2_a", nth, "k2_b")
-    };
-    let mut spec = with_bindings(
-        &[
-            ("k2.rs", "fn k2_a() { k2_b(); k2_b(); }\nfn k2_b() {}\n"),
-            ("k5a.rs", "fn k5_a() { k5_b(); }\n"),
-            ("k5b.rs", "fn k5_b() {}\n"),
-            ("k5c.rs", "fn k5_c() { k5_d(); }\n"),
-            ("k5d.rs", "fn k5_d() {}\n"),
-        ],
-        vec![
-            ambiguous(0),
-            ambiguous(1),
-            bind("k5_a", 0, "k5_b"),
-            bind("k5_c", 0, "k5_d"),
-        ],
-    );
-    spec.states.insert("k5a.rs".into(), CoverageState::Partial);
-    spec.states
-        .insert("k5b.rs".into(), CoverageState::Unsupported);
-    spec.states
-        .insert("k5d.rs".into(), CoverageState::Unsupported);
-    let mut mcp = GraphMcp::start(313, &[spec], Default::default()).await;
-    // 2. Two ambiguous bindings share one provenance: one warning, and no coverage warning.
-    let envelope = mcp.case(
-        "k2_a",
-        with(json!({})),
-        &["k2_a:0"],
-        &[
-            "k2_b:k2_a>-:boundary:ambiguous",
-            "k2_b:k2_a>-:boundary:ambiguous",
-        ],
-        &[],
-        (false, true),
-    );
-    assert_eq!(
-        GraphMcp::warning_keys(&envelope),
-        keys(&[("bindingAmbiguous", Some("pA"))])
-    );
-    // 5, as #1687 amends it: a selected partial semantic row hides no site of the answer, so
-    // neither the result nor the envelope warns or is partial for it; nor does an unselected
-    // unsupported row.
-    let envelope = mcp.case(
-        "k5_a",
-        with(json!({})),
-        &["k5_a:0", "k5_b:1"],
-        &["k5_b:k5_a>k5_b:new:none"],
-        &[],
-        (false, false),
-    );
-    assert!(
-        envelope["data"]["result"]["coverage"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["selected"] == true && row["state"] == "partial")
-    );
-    assert!(GraphMcp::warning_keys(&envelope).is_empty());
-    assert_eq!(envelope["partial"], false);
-    assert_eq!(envelope["data"]["completeness"]["status"], "complete");
-    let envelope = mcp.case(
-        "k5_c",
-        with(json!({})),
-        &["k5_c:0", "k5_d:1"],
-        &["k5_d:k5_c>k5_d:new:none"],
-        &[],
-        (false, false),
-    );
-    assert!(GraphMcp::warning_keys(&envelope).is_empty());
-    let rows = envelope["data"]["result"]["coverage"].as_array().unwrap();
-    assert!(rows.iter().any(|row| {
-        row["producerId"] == graph_fixtures::PRODUCER
-            && row["state"] == "unsupported"
-            && row["selected"] == false
-    }));
-    // A depth frontier alone is partial and truncated, with no warning.
-    let envelope = mcp.case(
-        "k5_c",
-        with(json!({"depth":0})),
-        &["k5_c:0"],
-        &[],
-        &["depth:k5_c:-:-:0:1"],
-        (true, true),
-    );
-    assert!(GraphMcp::warning_keys(&envelope).is_empty());
-    mcp.finish();
-
-    // Case 8b and check 3: every proof of a different requested producer version is
-    // possiblyStale, and `stale` precedes `dispatch`.
-    let virtual_call = Bind {
-        dispatch: Dispatch::Virtual,
-        possible: vec!["c8b_w".into()],
-        ..bind("c8b_a", 0, "c8b_v")
-    };
-    let named = |caller: &str, target: &str, id: &str| Bind {
-        provenance: id.into(),
-        ..bind(caller, 0, target)
-    };
-    let mut spec = with_bindings(
-        &[
-            (
-                "c8b.rs",
-                "fn c8b_a() { c8b_v(); c8b_d(); }\nfn c8b_v() {}\nfn c8b_w() {}\nfn c8b_d() {}\n",
-            ),
-            (
-                "t3.rs",
-                "fn t3_a() { t3_x(); t3_y(); t3_z(); }\nfn t3_x() {}\nfn t3_y() {}\nfn t3_z() {}\n",
-            ),
-        ],
-        vec![
-            virtual_call,
-            bind("c8b_a", 1, "c8b_d"),
-            Bind {
-                provenance: "p1".into(),
-                ..bind("t3_a", 0, "t3_x")
-            },
-            Bind {
-                provenance: "p2".into(),
-                ..bind("t3_a", 1, "t3_y")
-            },
-            named("t3_a", "t3_z", "p3"),
-        ],
-    );
-    spec.requested_version = "v2".into();
-    // `named` binds the first call; move the third binding to its own call.
-    spec.bindings[4].nth = 2;
-    let mut mcp = GraphMcp::start(314, &[spec], Default::default()).await;
-    mcp.case(
-        "c8b_a",
-        with(json!({})),
-        &["c8b_a:0"],
-        &[
-            "c8b_v:c8b_a>-:boundary:stale",
-            "c8b_d:c8b_a>-:boundary:stale",
-        ],
-        &[],
-        (false, true),
-    );
-    // 3. Three possiblyStale provenances give one aggregate warning.
-    let envelope = mcp.case(
-        "t3_a",
-        with(json!({})),
-        &["t3_a:0"],
-        &[
-            "t3_x:t3_a>-:boundary:stale",
-            "t3_y:t3_a>-:boundary:stale",
-            "t3_z:t3_a>-:boundary:stale",
-        ],
-        &[],
-        (false, true),
-    );
-    assert_eq!(
-        GraphMcp::warning_keys(&envelope),
-        keys(&[("staleEvidence", None)])
-    );
-    for id in ["p1", "p2", "p3"] {
-        let proof = envelope["data"]["result"]["provenance"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["id"] == id)
-            .unwrap_or_else(|| panic!("missing provenance {id}"));
-        assert_eq!(proof["freshness"], "possiblyStale");
-    }
-    mcp.finish();
-
-    // 4. Mixed freshness with a stale boundary, over two publications: r1 declares x and z;
-    // at r2 the producer is omitted for both documents, x's document changed and z's did not.
-    let mut r1 = graph_fixtures::Spec::new(&[
-        ("d1.rs", "fn k4_root() { k4_x(); k4_z(); }\n"),
-        ("d2.rs", "fn k4_x() {}\n"),
-        ("d4.rs", "fn k4_z() {}\n"),
-    ]);
-    r1.declaration_bindings = vec!["k4_x".into(), "k4_z".into()];
-    r1.declaration_proofs = [("k4_x", "p2"), ("k4_z", "p1")]
-        .into_iter()
-        .map(|(name, id)| (name.to_owned(), id.to_owned()))
-        .collect();
-    let mut r2 = with_bindings(
-        &[
-            ("d1.rs", "fn k4_root() { k4_x(); k4_z(); }\n"),
-            ("d2.rs", "fn k4_x() { k4_w(); }\nfn k4_w() {}\n"),
-            ("d4.rs", "fn k4_z() {}\n"),
-        ],
-        vec![bind("k4_root", 0, "k4_x"), bind("k4_root", 1, "k4_z")],
-    );
-    r2.states.insert("d2.rs".into(), CoverageState::Omitted);
-    r2.states.insert("d4.rs".into(), CoverageState::Omitted);
-    let mut mcp = GraphMcp::start(315, &[r1, r2], Default::default()).await;
-    let envelope = mcp.case(
-        "k4_root",
-        with(json!({})),
-        &["k4_root:0", "k4_x:1", "k4_z:1"],
-        &[
-            "k4_x:k4_root>k4_x:new:none",
-            "k4_z:k4_root>k4_z:new:none",
-            "k4_w:k4_x>-:boundary:missingEvidence",
-        ],
-        &[],
-        (false, true),
-    );
-    assert_eq!(
-        GraphMcp::warning_keys(&envelope),
-        keys(&[("staleEvidence", None), ("staleEvidence", Some("p2"))])
-    );
-    let freshness = |id: &str| {
-        envelope["data"]["result"]["provenance"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["id"] == id)
-            .map(|p| p["freshness"].clone())
-    };
-    assert_eq!(freshness("p1"), Some(json!("possiblyStale")));
-    assert_eq!(freshness("p2"), Some(json!("stale")));
-    mcp.finish();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn call_graph_oversized_answer_is_byte_reduced_and_valid() {
-    let spec =
-        graph_fixtures::Spec::syntax_only(&[("fan.rs", &graph_fixtures::fanout_source(600))]);
-    let mut mcp = GraphMcp::start(316, &[spec], Default::default()).await;
-    // #665: the default limits fit the response; ask for the contract maximum.
-    let arguments = mcp.args("root", json!({"maxNodes":150,"maxCalls":500}));
-    let id = mcp.send(arguments.clone());
-    let mut line = String::new();
-    mcp.reader.read_line(&mut line).unwrap();
-    assert!(line.ends_with('\n'));
-    assert!(
-        line.len() <= trellis::mcp::wire::RESPONSE_BYTES,
-        "frame is {} bytes",
-        line.len()
-    );
-    let reply: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(reply["id"], id);
-    tool(&reply, None, true);
-    let envelope = mcp.record(&reply);
-    let result = &envelope["data"]["result"];
-    let k = result["edges"].as_array().unwrap().len();
-    assert!(0 < k && k < 500, "byte prefix has {k} groups");
-    assert_eq!(result["request"]["maxCalls"], 500);
-    assert_eq!(envelope["data"]["requested"]["maxCalls"], 500);
-    assert_eq!(envelope["truncationReason"], "response_bytes");
-    assert_eq!(envelope["truncated"], true);
-    assert_eq!(envelope["partial"], true);
-    assert_eq!(result["omitted"]["callLimit"], 100);
-    assert_eq!(result["omitted"]["responseBytes"], 500 - k);
-    assert_eq!(
-        envelope["data"]["responseOmitted"],
-        json!({"nodes":0,"edges":500 - k})
-    );
-    assert_eq!(*result, mcp.store_answer(&arguments, Some(k)));
-    assert_eq!(envelope["data"]["completeness"]["gapDocuments"], 0);
-    assert!(
-        result["frontier"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|f| f["nextOrdinal"].is_null())
-    );
-    // Measure the native candidates, not the final envelope with its smaller counters.
-    let reserved_bytes = |count| {
-        let mut candidate = envelope.clone();
-        let result = mcp.store_answer(&arguments, Some(count));
-        let edges = result["edges"].as_array().unwrap();
-        let omitted_evidence = result["omitted"]["evidence"].as_u64().unwrap_or(0);
-        let (bound, unproven) =
-            edges
-                .iter()
-                .fold((0, omitted_evidence), |(bound, unproven), edge| {
-                    let sites = edge["callSiteCount"].as_u64().unwrap();
-                    match edge["boundaryReason"].as_str().unwrap() {
-                        "none" | "external" => (bound + sites, unproven),
-                        "nodeLimit" => (bound, unproven),
-                        _ => (bound, unproven + sites),
-                    }
-                });
-        candidate["data"]["completeness"]["boundSites"] = json!(bound);
-        candidate["data"]["completeness"]["unprovenSites"] = json!(unproven);
-        let bound_note = if count < 500 {
-            "more sites than fit in one response: ask with `compact:true` or a smaller `limit`"
-        } else {
-            "the graph's depth, node, call or filter bounds cut it (see frontier)"
-        };
-        let note = if unproven == 0 {
-            format!(
-                "{}{}",
-                bound_note[..1].to_ascii_uppercase(),
-                &bound_note[1..]
-            )
-        } else {
-            let sites = if unproven == 1 { "site" } else { "sites" };
-            format!("{unproven} unproven {sites}; {bound_note}")
-        };
-        // #1790: the note no longer repeats the limits.
-        candidate["data"]["completeness"]["note"] = json!(format!("{note}."));
-        if count == k {
-            assert_eq!(
-                candidate["data"]["completeness"],
-                envelope["data"]["completeness"]
-            );
-        }
-        candidate["data"]["responseOmitted"]["edges"] = result["omitted"]["responseBytes"].clone();
-        candidate["truncated"] = result["truncated"].clone();
-        candidate["truncationReason"] = if count < 500 {
-            json!("response_bytes")
-        } else {
-            json!("limit")
-        };
-        candidate["data"]["result"] = result;
-        let counter = 9_007_199_254_740_991_u64;
-        candidate["data"]["references"] =
-            json!({"total":counter,"omitted":counter,"items":[],"provenance":[]});
-        candidate["data"]["referenceCoverage"] = json!({"gapDocuments":counter});
-        let result = trellis::mcp::tools::result("trellis_call_graph", candidate, true);
-        let frame = json!({"jsonrpc":"2.0","id":id,"result":result});
-        serde_json::to_vec(&frame).unwrap().len() + 1
-    };
-    assert!(reserved_bytes(k) <= trellis::mcp::wire::RESPONSE_BYTES);
-    assert!(reserved_bytes(k + 1) > trellis::mcp::wire::RESPONSE_BYTES);
-    // A caller's own smaller cap is honoured and not reported as a byte reduction.
-    let envelope = mcp.graph(mcp.args("root", json!({"maxCalls":3})));
-    assert_eq!(
-        envelope["data"]["result"]["edges"]
-            .as_array()
-            .unwrap()
-            .len(),
-        3
-    );
-    assert_eq!(envelope["truncationReason"], "limit");
-    assert_eq!(envelope["data"]["requested"]["maxCalls"], 3);
-    mcp.finish();
-}
-
-fn index_db(state: &Path) -> PathBuf {
-    fs::read_dir(state.join("cache/indexes"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.is_dir())
-        .unwrap()
-        .join("index.db")
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn call_graph_basis_conflict_and_failure_codes() {
-    let binding = graph_fixtures::bind("fc_a", 0, "fc_b");
-    let r1 = with_bindings(
-        &[("a.rs", "fn fc_a() { fc_b(); }\nfn fc_b() {}\n")],
-        vec![binding.clone()],
-    );
-    let r2 = with_bindings(
-        &[(
-            "a.rs",
-            "fn fc_a() { fc_b(); }\nfn fc_b() {}\nfn fc_c() {}\n",
-        )],
-        vec![binding],
-    );
-    let mut mcp = GraphMcp::start(317, &[r1, r2], Default::default()).await;
-    let pin = |pin: trellis::model::IndexPin| json!({"indexGeneration":pin.index_generation.to_string(),"indexRevision":pin.index_revision});
-    let (old, head) = (pin(mcp.pins[0]), pin(mcp.pins[1]));
-    assert_ne!(old, head);
-    let producer = json!({"semanticProducerId":graph_fixtures::PRODUCER});
-    // The admitted head: the basis, the requested revision and the resolved revision agree.
-    let envelope = mcp.graph(mcp.args(
-        "fc_a",
-        json!({"semanticProducerId":graph_fixtures::PRODUCER,"expectedBasis":head}),
-    ));
-    assert_eq!(envelope["evidenceBasis"], head);
-    let sql_revision: String = rusqlite::Connection::open(index_db(mcp.temp.path()))
-        .unwrap()
-        .query_row(
-            "SELECT native_revision_id FROM native_revisions ORDER BY id DESC LIMIT 1",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        envelope["data"]["result"]["resolvedRevisionId"],
-        sql_revision
-    );
-    assert_eq!(envelope["data"]["requested"]["revisionId"], sql_revision);
-    assert_eq!(
-        envelope["data"]["result"]["request"]["revisionId"],
-        sql_revision
-    );
-    // A retained older pin is a conflict, never served.
-    let conflict = mcp.failure(
-        mcp.args("fc_a", json!({"expectedBasis":old})),
-        "revision_conflict",
-    );
-    assert!(conflict.get("data").is_none());
-    // Contract failures keep the shared code set and carry their own message.
-    let missing = format!("sid:v1:{}", "0".repeat(32));
-    let mut arguments = mcp.args("fc_a", producer.clone());
-    arguments["symbolId"] = json!(missing);
-    let envelope = mcp.failure(arguments, "not_found");
-    assert_eq!(
-        envelope["error"]["message"],
-        "Call graph root not found in the admitted snapshot"
-    );
-    let envelope = mcp.failure(
-        mcp.args("fc_a", json!({"semanticProducerId":"semantic.unpublished"})),
-        "not_found",
-    );
-    assert_eq!(
-        envelope["error"]["message"],
-        "Semantic producer not published for the admitted revision"
-    );
-    // Out-of-range input is invalid, never clamped.
-    for extra in [
-        json!({"depth":6}),
-        json!({"maxNodes":0}),
-        json!({"maxNodes":151}),
-        json!({"maxCalls":501}),
-        json!({"semanticProducerId":""}),
-        json!({"unknown":1}),
-    ] {
-        mcp.failure(mcp.args("fc_a", extra), "invalid_request");
-    }
-    mcp.finish();
-}
-
-/// Runs a child test binary with the phase hook armed in the child's environment only.
-fn run_hook_child(test: &str) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            child_test_name(test).as_str(),
-            "--ignored",
-            "--test-threads=1",
-            "--nocapture",
-        ])
-        .env("TRELLIS_TEST_MCP_PHASE", "call_graph_node")
-        .env(
-            "TRELLIS_TEST_MCP_PHASE_SOCKET",
-            dir.path().join("phase.sock"),
-        )
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    let out = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stdout.read_to_string(&mut text);
-        text
-    });
-    let err = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stderr.read_to_string(&mut text);
-        text
-    });
-    let deadline = std::time::Instant::now() + trellis::testing::HANG_BACKSTOP;
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break Some(status);
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    let log = format!("{}\n{}", out.join().unwrap(), err.join().unwrap());
-    assert!(
-        status.is_some_and(|status| status.success()),
-        "{test} failed:\n{log}"
-    );
-}
-
-/// The hook child binds the phase socket itself, so nothing outside it is ever armed.
-fn bind_phase_socket() -> std::os::unix::net::UnixListener {
-    let path = std::env::var_os("TRELLIS_TEST_MCP_PHASE_SOCKET").expect("run by its parent test");
-    std::os::unix::net::UnixListener::bind(path).unwrap()
-}
-
-/// Accepts one hook connection from the call graph and returns the stream held at the hook.
-fn hold_at_node_hook(
-    listener: &std::os::unix::net::UnixListener,
-) -> std::os::unix::net::UnixStream {
-    let gate = trellis::testing::accept_within_backstop(listener);
-    let mut received = String::new();
-    BufReader::new(gate.try_clone().unwrap())
-        .read_line(&mut received)
-        .unwrap();
-    assert_eq!(received, "call_graph_node\n");
-    gate
-}
-
-fn hook_spec() -> graph_fixtures::Spec {
-    with_bindings(
-        &[("a.rs", "fn hk_a() { hk_b(); }\nfn hk_b() {}\n")],
-        vec![graph_fixtures::bind("hk_a", 0, "hk_b")],
-    )
-}
-
-#[test]
-fn call_graph_deadline_at_node_hook() {
-    run_hook_child("call_graph_deadline_child");
-}
-
-#[test]
-#[ignore = "runs only as the child of call_graph_deadline_at_node_hook"]
-fn call_graph_deadline_child() {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let listener = bind_phase_socket();
-            let mut mcp = GraphMcp::start(318, &[hook_spec()], Default::default()).await;
-            let arguments = mcp.args(
-                "hk_a",
-                json!({"semanticProducerId":graph_fixtures::PRODUCER}),
-            );
-            let id = mcp.send(arguments);
-            let mut gate = hold_at_node_hook(&listener);
-            mcp.runtime
-                .advance_mcp_clock_for_tests(Duration::from_millis(5001));
-            gate.write_all(b"!").unwrap();
-            let reply = next_reply(&mut mcp.reader);
-            assert_eq!(reply["id"], id);
-            tool(&reply, Some("deadline_exceeded"), true);
-            mcp.record(&reply);
-            mcp.finish();
-        });
-}
-
-/// #1701: past the expansion's budget but before the call deadline, the graph answers what it
-/// built: a typed partial success naming the node it left unsearched, not `deadline_exceeded`.
-#[test]
-fn call_graph_budget_at_node_hook_answers_partial() {
-    run_hook_child("call_graph_budget_child");
-}
-
-#[test]
-#[ignore = "runs only as the child of call_graph_budget_at_node_hook_answers_partial"]
-fn call_graph_budget_child() {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let listener = bind_phase_socket();
-            let mut mcp = GraphMcp::start(1701, &[hook_spec()], Default::default()).await;
-            let arguments = mcp.args(
-                "hk_a",
-                json!({"semanticProducerId":graph_fixtures::PRODUCER}),
-            );
-            let id = mcp.send(arguments);
-            // The root is inspected within the budget; the deadline cuts at its callee.
-            let mut gate = hold_at_node_hook(&listener);
-            gate.write_all(b"!").unwrap();
-            let mut gate = hold_at_node_hook(&listener);
-            mcp.runtime
-                .advance_mcp_clock_for_tests(Duration::from_millis(4000));
-            gate.write_all(b"!").unwrap();
-            let reply = next_reply(&mut mcp.reader);
-            assert_eq!(reply["id"], id);
-            tool(&reply, None, true);
-            let envelope = &reply["result"]["structuredContent"];
-            assert_eq!(envelope["truncated"], true, "{envelope}");
-            assert_eq!(envelope["truncationReason"], "deadline", "{envelope}");
-            assert_eq!(envelope["partial"], true, "{envelope}");
-            let result = &envelope["data"]["result"];
-            assert_eq!(result["nodes"].as_array().unwrap().len(), 2, "{envelope}");
-            assert_eq!(result["edges"].as_array().unwrap().len(), 1, "{envelope}");
-            let completeness = &envelope["data"]["completeness"];
-            assert_eq!(completeness["status"], "partial", "{envelope}");
-            assert_eq!(completeness["truncated"], true, "{envelope}");
-            assert_eq!(completeness["unexpandedNodes"], 1, "{envelope}");
-            assert_eq!(
-                completeness["unexpanded"][0]["syntaxId"],
-                json!(mcp.id_of("hk_b")),
-                "{envelope}"
-            );
-            assert!(
-                completeness["note"].as_str().unwrap().starts_with(
-                    "The call deadline cut the expansion: 1 node's relation was not searched"
-                ),
-                "{envelope}"
-            );
-            mcp.record(&reply);
-            mcp.finish();
-        });
-}
-
-/// #1684 after #1701: a deadline cut leaves admitted nodes unsearched, and only the nodes the
-/// expansion recorded as searched are reference subjects. The admitted, unexpanded branch
-/// gets no reference rows and adds no reference gap document.
-#[test]
-fn call_graph_budget_cut_gives_no_references_to_unexpanded_nodes() {
-    run_hook_child("call_graph_budget_references_child");
-}
-
-#[test]
-#[ignore = "runs only as the child of call_graph_budget_cut_gives_no_references_to_unexpanded_nodes"]
-fn call_graph_budget_references_child() {
-    use crate::{explore_catalog::Checkout, graph_query_store::ReferenceFanout};
-    use trellis::mcp::catalog::ToolSet;
-
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let listener = bind_phase_socket();
-            let ReferenceFanout {
-                temp,
-                identity,
-                topology,
-                entry,
-                branches,
-                ..
-            } = ReferenceFanout::publish();
-            let checkout = Checkout::published(temp, identity, topology).await;
-            let runtime = checkout
-                .registry
-                .lock()
-                .await
-                .runtime(&checkout.identity.root_key)
-                .unwrap();
-            // Paused, so the second left after the cut cannot pass in real time (#197).
-            let mut session = checkout.hooked(ToolSet::Default, paused_clock_hooks(&runtime));
-            let id = session.send(
-                "tools/call",
-                json!({"name":"trellis_call_graph","arguments":{"schemaVersion":1,
-                    "symbolId":entry,"direction":"callees","depth":2,"includeTests":true}}),
-            );
-            // The root is inspected within the budget; the deadline cuts at the branch the
-            // expansion admitted next, before its relation is searched.
-            let mut gate = hold_at_node_hook(&listener);
-            gate.write_all(b"!").unwrap();
-            let mut gate = hold_at_node_hook(&listener);
-            runtime.advance_mcp_clock_for_tests(Duration::from_millis(4000));
-            gate.write_all(b"!").unwrap();
-            let reply = session.reply();
-            assert_eq!(reply["id"], id);
-            tool(&reply, None, true);
-            let envelope = &reply["result"]["structuredContent"];
-            assert_eq!(envelope["truncationReason"], "deadline", "{envelope}");
-            let data = &envelope["data"];
-            let nodes = data["result"]["nodes"].as_array().unwrap();
-            assert_eq!(nodes.len(), 2, "{envelope}");
-            let branch = nodes[1]["declaration"]["syntaxId"].as_str().unwrap();
-            assert!(branches.values().any(|id| id == branch), "{envelope}");
-            assert_eq!(data["completeness"]["unexpandedNodes"], 1, "{envelope}");
-            assert_eq!(
-                data["completeness"]["unexpanded"][0]["syntaxId"], branch,
-                "{envelope}"
-            );
-            assert_eq!(data["references"]["total"], 0, "{envelope}");
-            assert_eq!(data["references"]["items"], json!([]), "{envelope}");
-            assert_eq!(data["references"]["provenance"], json!([]), "{envelope}");
-            assert_eq!(data["referenceCoverage"]["gapDocuments"], 0, "{envelope}");
-            drop(session);
-        });
-}
-
-/// #1690 (D4): in both directions, two graph attempts at one basis that the deadline stops at
-/// different nodes hand off their subjects' producer rows without skipping any: each attempt's
-/// sample and handoff pages, read through the standalone tool at the pinned basis, cover every
-/// retained subject's rows, a prefix where an entry's offset is past 0.
-#[test]
-fn call_graph_attempts_cut_at_different_nodes_hand_off_every_row() {
-    run_hook_child("call_graph_handoff_attempts_child");
-}
-
-#[test]
-#[ignore = "runs only as the child of call_graph_attempts_cut_at_different_nodes_hand_off_every_row"]
-fn call_graph_handoff_attempts_child() {
-    use crate::{explore_catalog::Checkout, graph_query_store::ReferenceFanout};
-    use trellis::mcp::catalog::ToolSet;
-
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let listener = bind_phase_socket();
-            let ReferenceFanout {
-                temp,
-                identity,
-                topology,
-                entry,
-                target,
-                ..
-            } = ReferenceFanout::publish();
-            let checkout = Checkout::published(temp, identity, topology).await;
-            let runtime = checkout
-                .registry
-                .lock()
-                .await
-                .runtime(&checkout.identity.root_key)
-                .unwrap();
-            // One paused clock stamps every call and times its budget, so only the cuts below
-            // move it, and the second left after each cut cannot pass in real time (#197).
-            let mut session = checkout.hooked(ToolSet::Default, paused_clock_hooks(&runtime));
-            for (direction, root) in [("callees", &entry), ("callers", &target)] {
-                let mut attempts = Vec::new();
-                // The first attempt searches only the root; the second also searches the
-                // first nodes it admitted.
-                for inspected in [1, 4] {
-                    let id = session.send(
-                        "tools/call",
-                        json!({"name":"trellis_call_graph","arguments":{"schemaVersion":1,
-                            "symbolId":root,"direction":direction,"depth":2,
-                            "includeTests":true,"maxNodes":150,"maxCalls":500}}),
-                    );
-                    for _ in 0..inspected {
-                        let mut gate = hold_at_node_hook(&listener);
-                        gate.write_all(b"!").unwrap();
-                    }
-                    let mut gate = hold_at_node_hook(&listener);
-                    runtime.advance_mcp_clock_for_tests(Duration::from_millis(4000));
-                    gate.write_all(b"!").unwrap();
-                    let reply = session.reply();
-                    assert_eq!(reply["id"], id);
-                    tool(&reply, None, true);
-                    let envelope = reply["result"]["structuredContent"].clone();
-                    assert_eq!(envelope["truncationReason"], "deadline", "{envelope}");
-                    attempts.push(envelope);
-                }
-                assert_eq!(attempts[0]["evidenceBasis"], attempts[1]["evidenceBasis"]);
-                let nodes =
-                    |attempt: &Value| attempt["data"]["result"]["nodes"].as_array().unwrap().len();
-                assert!(
-                    nodes(&attempts[1]) >= nodes(&attempts[0]),
-                    "{direction}: the later cut keeps at least as many nodes"
-                );
-                let mut followed = Vec::new();
-                for attempt in &attempts {
-                    assert_eq!(attempt["data"]["producerHandoff"]["broadened"], json!([]));
-                    followed.push(crate::reference_paging::follow_handoff(
-                        &mut session,
-                        attempt,
-                    ));
-                }
-                assert!(
-                    followed[1].len() > followed[0].len(),
-                    "{direction}: the later cut searched more subjects: {followed:?}"
-                );
-            }
-            drop(session);
-        });
-}
-
-#[test]
-fn call_graph_cancel_at_node_hook_is_suppressed() {
-    run_hook_child("call_graph_cancel_child");
-}
-
-#[test]
-#[ignore = "runs only as the child of call_graph_cancel_at_node_hook_is_suppressed"]
-fn call_graph_cancel_child() {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let listener = bind_phase_socket();
-            let (read_tx, read_rx) = mpsc::sync_channel(1);
-            let frames = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let hooks = trellis::mcp::TransportHooksForTests {
-                frame_read: Some(std::sync::Arc::new(move || {
-                    // Frames: the startup describe, the graph call, then the cancellation.
-                    if frames.fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 2 {
-                        let _ = read_tx.try_send(());
-                    }
-                })),
-                ..Default::default()
-            };
-            let mut mcp = GraphMcp::start(319, &[hook_spec()], hooks).await;
-            let arguments = mcp.args("hk_a", json!({"semanticProducerId":graph_fixtures::PRODUCER}));
-            let id = mcp.send(arguments);
-            let mut gate = hold_at_node_hook(&listener);
-            writeln!(
-                mcp.client,
-                "{}",
-                json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}})
-            )
-            .unwrap();
-            read_rx
-                .recv_timeout(trellis::testing::HANG_BACKSTOP)
-                .unwrap();
-            gate.write_all(b"!").unwrap();
-            // The cancelled call is suppressed, and the next call on the connection is answered.
-            writeln!(mcp.client, "{}", describe_call(90)).unwrap();
-            let reply = next_reply(&mut mcp.reader);
-            assert_eq!(reply["id"], 90, "cancelled call emitted a reply: {reply}");
-            tool(&reply, None, true);
-            mcp.finish();
-        });
-}
-
-// #593: exercise the wire contract against real indexed Rust declarations, not hand-made IDs.
-const LOOKUP_ROOT_TOOLS: [&str; 4] = [
-    "trellis_declaration",
-    "trellis_outgoing_calls",
-    "trellis_incoming_calls",
-    "trellis_call_graph",
-];
-
-fn lookup_reply(mcp: &mut GraphMcp, name: &str, arguments: Value, code: Option<&str>) -> Value {
-    mcp.next_id += 1;
-    let id = mcp.next_id;
-    writeln!(
-        mcp.client,
-        "{}",
-        modern(
-            json!(id),
-            "tools/call",
-            json!({"name":name,"arguments":arguments})
-        )
-    )
-    .unwrap();
-    let reply = next_reply(&mut mcp.reader);
-    assert_eq!(reply["id"], id);
-    tool(&reply, code, true);
-    let envelope = reply["result"]["structuredContent"].clone();
-    mcp.pairs
-        .push(json!({"name":name,"structuredContent":envelope}));
-    envelope
-}
-
-fn lookup_basis(pin: trellis::model::IndexPin) -> Value {
-    json!({"indexGeneration":pin.index_generation.to_string(),"indexRevision":pin.index_revision})
-}
-
-fn assert_lookup_symbol_closure(data: &Value, field: &str, count: usize) {
-    let symbols = data[field].as_array().unwrap();
-    assert_eq!(symbols.len(), count);
-    assert!(!data["scopeCoverage"].as_array().unwrap().is_empty());
-    let documents = data["documents"].as_array().unwrap();
-    let coverage = data["coverage"].as_array().unwrap();
-    let provenance = data["provenance"].as_array().unwrap();
-    assert_eq!(documents.len(), 1);
-    assert_eq!(coverage.len(), 1);
-    assert_eq!(provenance.len(), 1);
-    for symbol in symbols {
-        let document = emitted_document(data, symbol);
-        assert_eq!(document["document"]["path"], "src/lib.rs");
-        assert!(symbol["lines"]["start"].as_u64().is_some());
-        assert!(
-            symbol["range"]["end"].as_u64().unwrap() > symbol["range"]["start"].as_u64().unwrap()
-        );
-        assert_eq!(symbol["evidenceTier"], "syntax");
-        assert!(
-            coverage
-                .iter()
-                .any(|row| row["documentPath"] == "src/lib.rs")
-        );
-        assert!(
-            provenance
-                .iter()
-                .any(|row| row["document"] == document["document"])
-        );
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stable_lookup_recovers_moved_impl_without_changing_sid_semantics() {
-    let first = graph_fixtures::Spec::syntax_only(&[(
-        "src/lib.rs",
-        "struct Store;\nimpl Store { fn run() { helper(); } }\nfn helper() {}\nfn caller() { Store::run(); }\n",
-    )]);
-    let moved = graph_fixtures::Spec::syntax_only(&[(
-        "src/lib.rs",
-        "struct Other;\nimpl Other { fn unrelated() {} }\nstruct Store;\nimpl Store { fn run() { helper(); } }\nfn helper() {}\nfn caller() { Store::run(); }\n",
-    )]);
-    let mut mcp = GraphMcp::start(5931, &[first, moved], Default::default()).await;
-    let old_id = mcp.revision_names[0]
-        .iter()
-        .find(|(_, name)| name.as_str() == "run")
-        .unwrap()
-        .0
-        .clone();
-    let current_id = mcp.id_of("run");
-    assert_ne!(
-        old_id, current_id,
-        "the unrelated impl changes the SID owner ordinal"
-    );
-    let key = "src/lib.rs::Store::run";
-    let basis = lookup_basis(mcp.pins[1]);
-    let found = mcp.call_tool(
-        "trellis_find_symbols",
-        json!({"schemaVersion":1,"query":"run","expectedBasis":basis}),
-    );
-    let symbol = &found["data"]["symbols"][0];
-    assert_eq!(symbol["symbolId"], current_id);
-    assert_eq!(symbol["stableLookupKey"], key);
-    let exact = mcp.call_tool(
-        "trellis_find_symbols",
-        json!({"schemaVersion":1,"lookupKey":key,"expectedBasis":basis}),
-    );
-    assert_eq!(exact["data"], found["data"]);
-    let search = mcp.call_tool(
-        "trellis_search_symbols",
-        json!({"schemaVersion":1,"query":"run","expectedBasis":basis}),
-    );
-    let hit = search["data"]["hits"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|hit| hit["symbolId"] == current_id)
-        .unwrap();
-    assert_eq!(hit["stableLookupKey"], key);
-    for name in LOOKUP_ROOT_TOOLS {
-        lookup_reply(
-            &mut mcp,
-            name,
-            json!({"schemaVersion":1,"symbolId":old_id,"expectedBasis":basis}),
-            Some("not_found"),
-        );
-        let by_key = mcp.call_tool(
-            name,
-            json!({"schemaVersion":1,"lookupKey":key,"expectedBasis":basis}),
-        );
-        let by_id = mcp.call_tool(
-            name,
-            json!({"schemaVersion":1,"symbolId":current_id,"expectedBasis":basis}),
-        );
-        assert_eq!(by_key["data"], by_id["data"], "{name}");
-        assert_eq!(by_key["data"]["stableLookupKey"], key, "{name}");
-        assert_eq!(by_key["evidenceBasis"], basis);
-        match name {
-            "trellis_declaration" => {
-                assert_eq!(by_key["data"]["declaration"]["syntaxId"], current_id)
-            }
-            "trellis_outgoing_calls" => {
-                assert_eq!(by_key["data"]["calls"].as_array().unwrap().len(), 1)
-            }
-            "trellis_incoming_calls" => {
-                assert_eq!(by_key["data"]["callers"].as_array().unwrap().len(), 1)
-            }
-            "trellis_call_graph" => assert_eq!(
-                by_key["data"]["result"]["request"]["rootSyntaxId"],
-                current_id
-            ),
-            _ => unreachable!(),
-        }
-    }
-    mcp.finish();
-}
-
 /// Owner ruling 2026-11-18 (#1119 follow-up): a document beyond a deterministic input bound
 /// answers the non-retryable `input_bounds_exceeded`, naming the bound, and the same again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -22673,178 +15090,36 @@ async fn a_lookup_document_beyond_an_input_bound_is_refused_alike_and_not_retrya
         ")".repeat(128)
     );
     let spec = graph_fixtures::Spec::syntax_only(&[("src/lib.rs", deep.as_str())]);
-    let mut mcp = GraphMcp::start(5935, &[spec], Default::default()).await;
-    let arguments = json!({"schemaVersion":1,"lookupKey":"src/lib.rs::Store::run"});
-    let first = mcp.call_failure(
-        "trellis_declaration",
-        arguments.clone(),
-        "input_bounds_exceeded",
+    let temp = tempfile::tempdir().unwrap();
+    let root = checkout(temp.path());
+    let identity = trellis::store::topology::WorkspaceIdentity::discover(Some(&root), &root)
+        .unwrap()
+        .attach_marker()
+        .unwrap();
+    let mut publisher = graph_fixtures::Publisher::open(temp.path(), &root);
+    publisher
+        .store
+        .mcp_prepare_virgin_queue_for_tests()
+        .unwrap();
+    publisher.publish(&spec);
+    drop(publisher);
+    let topology = trellis::store::topology::TopologyRoots::isolated_for_tests(
+        temp.path().join("cache"),
+        temp.path().join("data"),
     );
-    let second = mcp.call_failure("trellis_declaration", arguments, "input_bounds_exceeded");
+    // Startup is held, so the published head is served as published.
+    let (checkout, _release) =
+        crate::explore_catalog::Checkout::held(temp, identity, topology).await;
+    architecture_built_while_held(&checkout.registry, &checkout.identity).await;
+    let mut session = checkout.session();
+    let arguments = json!({"schemaVersion":1,"target":"src/lib.rs::Store::run"});
+    let first = session.explore(arguments.clone());
+    assert_eq!(first["error"]["code"], "input_bounds_exceeded", "{first}");
+    let second = session.explore(arguments);
     assert_eq!(first["error"], second["error"]);
     assert_eq!(first["error"]["retryable"], false);
     let message = first["error"]["message"].as_str().unwrap();
     assert!(message.contains("128-level depth bound"), "{message}");
-    mcp.finish();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stable_lookup_preserves_delimiters_in_source_paths() {
-    let spec = graph_fixtures::Spec::syntax_only(&[(
-        "src::lib.rs",
-        "struct Store;\nimpl Store { fn run() {} }\n",
-    )]);
-    let mut mcp = GraphMcp::start(5934, &[spec], Default::default()).await;
-    let id = mcp.id_of("run");
-    let key = "src::lib.rs::Store::run";
-    let found = mcp.call_tool(
-        "trellis_find_symbols",
-        json!({"schemaVersion":1,"query":"run"}),
-    );
-    assert_eq!(found["data"]["symbols"].as_array().unwrap().len(), 1);
-    let symbol = &found["data"]["symbols"][0];
-    assert_eq!(symbol["symbolId"], id);
-    assert_eq!(symbol["stableLookupKey"], key);
-    assert_eq!(
-        emitted_document(&found["data"], symbol)["document"]["path"],
-        "src::lib.rs"
-    );
-    let exact = mcp.call_tool(
-        "trellis_find_symbols",
-        json!({"schemaVersion":1,"lookupKey":key}),
-    );
-    assert_eq!(exact["data"], found["data"]);
-    let by_key = mcp.call_tool(
-        "trellis_declaration",
-        json!({"schemaVersion":1,"lookupKey":key}),
-    );
-    let by_id = mcp.call_tool(
-        "trellis_declaration",
-        json!({"schemaVersion":1,"symbolId":id}),
-    );
-    assert_eq!(by_key["data"], by_id["data"]);
-    assert_eq!(by_key["data"]["declaration"]["syntaxId"], id);
-    assert_eq!(by_key["data"]["stableLookupKey"], key);
-    mcp.finish();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stable_lookup_ambiguity_returns_all_candidates_and_never_runs_the_operation() {
-    let spec = graph_fixtures::Spec::syntax_only(&[(
-        "src/lib.rs",
-        "struct Foo;\nimpl Foo { fn run() {} }\nimpl Foo { fn run() {} }\n",
-    )]);
-    let mut mcp = GraphMcp::start(5932, &[spec], Default::default()).await;
-    let key = "src/lib.rs::Foo::run";
-    let expected_ids: std::collections::BTreeSet<_> = mcp
-        .names
-        .iter()
-        .filter(|(_, name)| name.as_str() == "run")
-        .map(|(id, _)| json!(id).to_string())
-        .collect();
-    assert_eq!(expected_ids.len(), 2);
-    let found = mcp.call_tool(
-        "trellis_find_symbols",
-        json!({"schemaVersion":1,"lookupKey":key,"limit":1}),
-    );
-    assert_lookup_symbol_closure(&found["data"], "symbols", 2);
-    assert_eq!(found["truncated"], false);
-    for name in LOOKUP_ROOT_TOOLS {
-        let result = mcp.call_tool(name, json!({"schemaVersion":1,"lookupKey":key}));
-        let data = &result["data"];
-        assert_eq!(data["lookupKey"], key);
-        assert_lookup_symbol_closure(data, "candidates", 2);
-        assert_eq!(data["candidates"], found["data"]["symbols"]);
-        let ids: std::collections::BTreeSet<_> = data["candidates"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|candidate| {
-                assert_eq!(candidate["stableLookupKey"], key);
-                candidate["symbolId"].to_string()
-            })
-            .collect();
-        assert_eq!(ids, expected_ids);
-        for operation_field in [
-            "declaration",
-            "calls",
-            "callers",
-            "result",
-            "requested",
-            "symbolId",
-        ] {
-            assert!(
-                data.get(operation_field).is_none(),
-                "{name} executed: {data}"
-            );
-        }
-        assert_eq!(result["truncated"], false);
-        assert!(result["truncationReason"].is_null());
-        assert_eq!(result["evidenceBasis"], found["evidenceBasis"]);
-    }
-    mcp.finish();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stable_lookup_selector_validation_missing_and_revision_conflict() {
-    let old = graph_fixtures::Spec::syntax_only(&[("src/lib.rs", "fn run() {}\n")]);
-    let head = graph_fixtures::Spec::syntax_only(&[("src/lib.rs", "fn run() {}\nfn added() {}\n")]);
-    let mut mcp = GraphMcp::start(5933, &[old, head], Default::default()).await;
-    let id = mcp.id_of("run");
-    let basis = lookup_basis(mcp.pins[1]);
-    let old_basis = lookup_basis(mcp.pins[0]);
-    assert_ne!(basis, old_basis);
-    let missing = "src/lib.rs::missing";
-    let empty = mcp.call_tool(
-        "trellis_find_symbols",
-        json!({"schemaVersion":1,"lookupKey":missing,"expectedBasis":basis}),
-    );
-    for field in ["symbols", "documents", "coverage", "provenance"] {
-        assert_eq!(empty["data"][field], json!([]));
-    }
-    assert_eq!(empty["truncated"], false);
-    for name in LOOKUP_ROOT_TOOLS
-        .into_iter()
-        .chain(["trellis_find_symbols"])
-    {
-        let selector = if name == "trellis_find_symbols" {
-            "query"
-        } else {
-            "symbolId"
-        };
-        let primary = if selector == "query" {
-            json!("run")
-        } else {
-            json!(id)
-        };
-        let mut both = json!({"schemaVersion":1,"lookupKey":"src/lib.rs::run"});
-        both[selector] = primary;
-        for arguments in [
-            both,
-            json!({"schemaVersion":1}),
-            json!({"schemaVersion":1,"lookupKey":null}),
-            json!({"schemaVersion":1,"lookupKey":7}),
-            json!({"schemaVersion":1,"lookupKey":""}),
-        ] {
-            lookup_reply(&mut mcp, name, arguments, Some("invalid_request"));
-        }
-        let conflict = lookup_reply(
-            &mut mcp,
-            name,
-            json!({"schemaVersion":1,"lookupKey":"src/lib.rs::run","expectedBasis":old_basis}),
-            Some("revision_conflict"),
-        );
-        assert!(conflict.get("data").is_none());
-        if name != "trellis_find_symbols" {
-            lookup_reply(
-                &mut mcp,
-                name,
-                json!({"schemaVersion":1,"lookupKey":missing,"expectedBasis":basis}),
-                Some("not_found"),
-            );
-        }
-    }
-    mcp.finish();
 }
 
 fn copy_tree(from: &Path, to: &Path) {
@@ -22870,7 +15145,7 @@ fn typescript_documents_are_first_class() {
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/typescript-mixed"),
         &root,
     );
-    let mut peer = Peer::start_with_args(Some(&root), ALL_TOOLS);
+    let mut peer = Peer::start_with_args(Some(&root), &[]);
     ready_legacy(&mut peer);
     let home = peer._home.path().to_path_buf();
     let mut command = trellis::testing::owned(Command::new(env!("CARGO_BIN_EXE_trellis")));
@@ -22887,259 +15162,100 @@ fn typescript_documents_are_first_class() {
     let mut next_id = 0;
     let mut ask = |peer: &mut Peer, name: &str, arguments: Value| {
         next_id += 1;
-        let reply = peer.ask(call(true, json!(next_id), name, arguments));
+        let reply = ask_built(peer, call(true, json!(next_id), name, arguments));
         tool(&reply, None, false);
         let envelope = reply["result"]["structuredContent"].clone();
         pairs.push(json!({"name":name,"structuredContent":envelope}));
         envelope
     };
-    let languages = |envelope: &Value| -> Vec<String> {
-        envelope["data"]["scopeCoverage"]
+    let rows = |envelope: &Value, tag: &str| -> Vec<Value> {
+        envelope["data"]["sections"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|row| row["language"].as_str().unwrap().to_owned())
+            .flat_map(|section| {
+                let default = &section["meta"]["defaults"]["type"];
+                let rows = section["rows"].as_array().unwrap().iter();
+                rows.filter(move |row| row.get("type").unwrap_or(default) == tag)
+            })
+            .map(|row| row["row"].clone())
             .collect()
     };
-    let described = ask(
-        &mut peer,
-        "trellis_workspace_describe",
-        json!({"schemaVersion":1}),
+    let described = ask(&mut peer, "trellis_explore", workspace_arguments());
+    let languages = rows(&described, "language");
+    let typescript = languages
+        .iter()
+        .find(|row| row["language"] == "typescript")
+        .expect("the TypeScript row");
+    assert!(
+        typescript["coverage"]["selected"].as_u64().unwrap() > 0,
+        "{typescript}"
     );
-    let rows = described["data"]["languages"].as_array().unwrap();
-    assert_eq!(rows.len(), 5);
-    assert_eq!(rows[3]["language"], "javascript");
-    assert_eq!(rows[4]["language"], "typescript");
-    assert!(rows[4]["coverage"]["selected"].as_u64().unwrap() > 0);
+    assert!(languages.iter().any(|row| row["language"] == "javascript"));
 
-    let document_languages = |envelope: &Value| -> Vec<String> {
-        let mut found: Vec<String> = envelope["data"]["documents"]
+    // A name found in both languages, and a class only TypeScript has.
+    let find = |envelope: &Value, name: &str| -> Value {
+        envelope["data"]["hits"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|row| row["document"]["language"].as_str().unwrap().to_owned())
-            .collect();
-        found.sort();
-        found.dedup();
-        found
+            .find(|hit| hit["name"] == name)
+            .unwrap_or_else(|| panic!("no {name}: {envelope}"))["target"]
+            .clone()
     };
-    let model = ask(
-        &mut peer,
-        "trellis_find_symbols",
-        json!({"schemaVersion":1,"query":"Model"}),
-    );
-    assert_eq!(document_languages(&model), ["typescript"]);
-    assert_eq!(languages(&model), ["typescript"]);
-    let symbol = model["data"]["symbols"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|symbol| symbol["name"] == "Model")
-        .expect("the Model class");
-    let helper = ask(
-        &mut peer,
-        "trellis_find_symbols",
-        json!({"schemaVersion":1,"query":"helper"}),
-    );
-    assert_eq!(languages(&helper), ["javascript", "typescript"]);
-
+    let search = |query: &str| json!({"schemaVersion":1,"query":query,"match":"name"});
+    let model = ask(&mut peer, "trellis_search", search("Model"));
+    let model = find(&model, "Model");
     let declaration = ask(
         &mut peer,
-        "trellis_declaration",
-        json!({"schemaVersion":1,"symbolId":symbol["symbolId"]}),
+        "trellis_explore",
+        json!({"schemaVersion":1,"target":model,"aspects":["declaration"],"detail":"full"}),
     );
+    let meta = &declaration["data"]["sections"][0]["meta"];
+    assert!(meta.to_string().contains("\"typescript\""), "{declaration}");
     assert_eq!(
-        declaration["data"]["documents"][0]["document"]["language"],
-        "typescript"
+        rows(&declaration, "declaration")[0]["value"]["displayKey"],
+        "src/app/model.ts#Model",
+        "{declaration}"
     );
-    assert_eq!(declaration["data"]["displayKey"], "src/app/model.ts#Model");
     let source = ask(
         &mut peer,
-        "trellis_read_source",
-        json!({"schemaVersion":1,"path":"src/app/model.ts","startLine":1,"endLine":4}),
+        "trellis_explore",
+        json!({"schemaVersion":1,"target":"src/app/model.ts","kind":"file","aspects":["source"],
+            "limit":4}),
     );
     assert!(
-        source["data"]["text"]
+        rows(&source, "source_line").iter().any(|line| line["text"]
             .as_str()
-            .is_some_and(|text| text.contains("export interface Entity"))
+            .unwrap()
+            .contains("export interface Entity")),
+        "{source}"
     );
     let references = ask(
         &mut peer,
-        "trellis_references",
-        json!({"schemaVersion":1,"paths":["src/app/**"]}),
+        "trellis_explore",
+        json!({"schemaVersion":1,"target":"src/app/bridge.ts","kind":"file",
+            "aspects":["references"],"detail":"full","limit":50}),
     );
-    let modules = references["data"]["modules"].as_array().unwrap();
-    assert!(modules.iter().any(|module| {
-        module["identity"]["language"] == "typescript"
-            && module["identity"]["path"] == "src/app/bridge.ts"
-    }));
-    let bridge = ask(
+    assert!(
+        rows(&references, "reference_module").iter().any(|row| {
+            row["value"]["identity"]["language"] == "typescript"
+                && row["value"]["identity"]["path"] == "src/app/bridge.ts"
+        }),
+        "{references}"
+    );
+    let bridge = ask(&mut peer, "trellis_search", search("bridge"));
+    let bridge = find(&bridge, "bridge");
+    let callees = ask(
         &mut peer,
-        "trellis_find_symbols",
-        json!({"schemaVersion":1,"query":"bridge"}),
+        "trellis_explore",
+        json!({"schemaVersion":1,"target":bridge,"aspects":["callees"],"detail":"full"}),
     );
-    let root = bridge["data"]["symbols"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|symbol| symbol["name"] == "bridge")
-        .expect("the bridge function");
-    let graph = ask(
-        &mut peer,
-        "trellis_call_graph",
-        json!({"schemaVersion":1,"symbolId":root["symbolId"]}),
-    );
+    assert!(!rows(&callees, "outgoing_call").is_empty(), "{callees}");
     assert_eq!(
-        graph["data"]["result"]["coverage"][0]["language"],
-        "typescript"
-    );
-    assert_eq!(
-        graph["data"]["result"]["edges"][0]["call"]["document"]["path"],
+        callees["data"]["sections"][0]["meta"]["native"]["documents"][0]["document"]["path"],
         "src/app/bridge.ts"
     );
     validate_structured_content(&pairs);
     peer.assert_success("trellis mcp");
-}
-
-/// #683: the rules tools accept `typescript` as a module language and npm package language,
-/// and still reject the miscased name as an invalid request.
-#[test]
-fn rules_explain_accepts_typescript_targets_and_npm_destinations() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = checkout(temp.path());
-    let mut peer = Peer::start(Some(&root));
-    ready_legacy(&mut peer);
-    let target = |language: &str| {
-        json!({"sourceSetId":"app","language":language,"path":"src/app/model.ts",
-            "sid":"sid:v1:00000000000000000000000000000000"})
-    };
-    let npm = json!({"kind":"externalPackage","sourceSetId":"app","language":"typescript",
-        "package":"@scope/library","standardLibrary":false});
-    let mut explain = |id: i64, language: &str, destination: Value| -> Value {
-        peer.ask(call(
-            true,
-            json!(id),
-            "trellis_rules_explain",
-            json!({"schemaVersion":1,"rule":"$external","target":target(language),
-                "destination":destination}),
-        ))
-    };
-    let accepted = explain(1, "typescript", npm.clone());
-    // Validation passed, so the call reached the store, which has no index yet.
-    tool(&accepted, Some("index_not_ready"), false);
-    let rejected = explain(2, "TypeScript", npm);
-    tool(&rejected, Some("invalid_request"), false);
-    let rejected = explain(
-        3,
-        "typescript",
-        json!({"kind":"externalPackage","sourceSetId":"app","language":"typescript",
-            "package":"@scope/library*","standardLibrary":false}),
-    );
-    tool(&rejected, Some("invalid_request"), false);
-    peer.assert_success("trellis mcp");
-}
-
-/// A child test's libtest name in the grouped test binary, which names this
-/// module's tests `<module>::<test>`.
-fn child_test_name(test: &str) -> String {
-    format!("{}::{test}", module_path!().split_once("::").unwrap().1)
-}
-
-/// #780: describe pages the documents behind each language's semantic failed and partial
-/// counts, with typed reasons, and omits the list unless asked. Every answer, including the
-/// typed failures, fits the catalog schema.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn describe_pages_failed_and_partial_semantic_documents() {
-    use trellis::semantic_evidence::CoverageState;
-    let mut spec = graph_fixtures::Spec::new(&[
-        ("src/a.rs", "fn a() {}\n"),
-        ("src/b.rs", "fn b() {}\n"),
-        ("src/c.rs", "fn c() {}\n"),
-        ("src/d.rs", "fn d() {}\n"),
-    ]);
-    for (path, state) in [
-        ("src/b.rs", CoverageState::Failed),
-        ("src/c.rs", CoverageState::Failed),
-        ("src/d.rs", CoverageState::Partial),
-    ] {
-        spec.states.insert(path.into(), state);
-    }
-    spec.diagnostics
-        .insert("src/c.rs".into(), "excluded_failed_by_producer".into());
-    let mut mcp = GraphMcp::start(780, &[spec], Default::default()).await;
-    let describe = |mcp: &mut GraphMcp, request: Option<Value>| {
-        let mut arguments = json!({"schemaVersion":1});
-        if let Some(request) = request {
-            arguments["coverageDocuments"] = request;
-        }
-        mcp.call_tool("trellis_workspace_describe", arguments)
-    };
-    // Negative control: a plain describe carries no document list.
-    let plain = describe(&mut mcp, None);
-    assert!(plain["data"].get("coverageDocuments").is_none(), "{plain}");
-    let rust = plain["data"]["languages"][1]["semantic"]["coverage"].clone();
-    assert_eq!(
-        (rust["failed"].as_u64(), rust["partial"].as_u64()),
-        (Some(2), Some(1))
-    );
-    let all = describe(&mut mcp, Some(json!({})));
-    assert_eq!(all["data"]["languages"], plain["data"]["languages"]);
-    assert_eq!(
-        all["data"]["coverageDocuments"],
-        json!({"items":[
-            {"language":"rust","path":"src/b.rs","state":"failed","reasons":["other"]},
-            {"language":"rust","path":"src/c.rs","state":"failed","reasons":["notInProducerOutput"]},
-            {"language":"rust","path":"src/d.rs","state":"partial","reasons":["unrecorded"]},
-        ],"page":{"offset":0,"nextOffset":null,"total":3}})
-    );
-    // One document per page concatenates to the same list.
-    let mut offset = json!(0);
-    let mut paged = Vec::new();
-    loop {
-        let page = describe(
-            &mut mcp,
-            Some(json!({"language":"rust","limit":1,"offset":offset})),
-        );
-        let documents = &page["data"]["coverageDocuments"];
-        assert_eq!(documents["items"].as_array().unwrap().len(), 1);
-        paged.extend(documents["items"].as_array().unwrap().iter().cloned());
-        offset = documents["page"]["nextOffset"].clone();
-        if offset.is_null() {
-            break;
-        }
-    }
-    assert_eq!(json!(paged), all["data"]["coverageDocuments"]["items"]);
-    let python = describe(&mut mcp, Some(json!({"language":"python"})));
-    assert_eq!(
-        python["data"]["coverageDocuments"],
-        json!({"items":[],"page":{"offset":0,"nextOffset":null,"total":0}})
-    );
-    for (request, code) in [
-        (json!({"offset":4}), "range_too_large"),
-        (json!({"language":"go"}), "invalid_request"),
-        (json!({"limit":51}), "range_too_large"),
-    ] {
-        mcp.next_id += 1;
-        let id = mcp.next_id;
-        writeln!(
-            mcp.client,
-            "{}",
-            modern(
-                json!(id),
-                "tools/call",
-                json!({"name":"trellis_workspace_describe",
-                    "arguments":{"schemaVersion":1,"coverageDocuments":request}})
-            )
-        )
-        .unwrap();
-        let reply = next_reply(&mut mcp.reader);
-        tool(&reply, Some(code), true);
-        let envelope = reply["result"]["structuredContent"].clone();
-        if code == "range_too_large" && request.get("offset").is_some() {
-            assert_eq!(envelope["error"]["currentBasis"], all["evidenceBasis"]);
-        }
-        mcp.pairs
-            .push(json!({"name":"trellis_workspace_describe","structuredContent":envelope}));
-    }
-    mcp.finish();
 }

@@ -6,7 +6,6 @@ use std::sync::{Arc, atomic::AtomicBool};
 use trellis::{
     index_coordinator::IndexJobCoordinator,
     indexer::IndexOptions,
-    mcp::catalog::ToolSet,
     semantic_evidence::Resolution,
     store::topology::{TopologyRoots, WorkspaceIdentity},
 };
@@ -14,7 +13,7 @@ use trellis::{
 #[test]
 fn explore_full_schema_retains_typed_failures_and_lookup_selectors() {
     use trellis::mcp::catalog::{OutputSchemas, advertised};
-    let tools = advertised(OutputSchemas::Full, ToolSet::Explore);
+    let tools = advertised(OutputSchemas::Full);
     let schema = &tools[0]["outputSchema"];
     let envelope = |code: &str, details: Value| {
         let mut error = json!({"code":code,"message":"failed","retryable":false,
@@ -104,8 +103,8 @@ async fn explore_reference_only_sections_keep_page_local_proof_in_full_detail() 
         ..
     } = ReferenceCheckout::publish(false);
     let checkout = Checkout::published(temp, identity, topology).await;
-    let mut session = checkout.session(ToolSet::Explore);
-    let full = &advertised(OutputSchemas::Full, ToolSet::Explore)[0]["outputSchema"];
+    let mut session = checkout.session();
+    let full = &advertised(OutputSchemas::Full)[0]["outputSchema"];
     let mut pairs = Vec::new();
     for detail in ["compact", "full"] {
         for (target, aspect) in [
@@ -260,7 +259,7 @@ async fn architecture_explore_distinguishes_recovered_and_native_joined_sites() 
         ..
     } = ReferenceCheckout::coverage_case(true, false);
     let checkout = Checkout::published(temp, identity, topology).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     let mut checks = Vec::new();
     for detail in ["compact", "full"] {
         for (kind, target, aspect, view) in [
@@ -406,7 +405,7 @@ pub fn target() {}
         ),
     ];
     let mut baseline = None;
-    let schema = &advertised(OutputSchemas::Full, ToolSet::Explore)[0]["outputSchema"];
+    let schema = &advertised(OutputSchemas::Full)[0]["outputSchema"];
     let mut pairs = Vec::new();
     for recovered in [false, true] {
         let mut doc = DocSpec::new("src/lib.rs").symbol(SYMBOL, 26, &[]);
@@ -426,7 +425,7 @@ pub fn target() {}
         }
         let (temp, identity, topology, _) = publish_reference_docs(&files, vec![doc]);
         let checkout = Checkout::published(temp, identity, topology).await;
-        let mut session = checkout.session(ToolSet::Explore);
+        let mut session = checkout.session();
         for detail in ["full", "compact"] {
             let endpoint = session.explore(json!({"schemaVersion":1,"kind":"endpoint",
                 "target":"GET /api/checkouts/{root_key}/inner","aspects":["callers","callees"],"detail":detail}));
@@ -521,7 +520,7 @@ pub fn target() {}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_detail_default_keeps_navigation_and_unresolved_status() {
     let checkout = Checkout::new().await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     let mut args = json!({"schemaVersion":1,"target":"src/lib.rs::target"});
     let default = session.explore(args.clone());
     assert_eq!(default["partial"], true, "{default}");
@@ -578,7 +577,7 @@ async fn explore_detail_default_keeps_navigation_and_unresolved_status() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_detail_keeps_current_target_selectors() {
     let checkout = calls_checkout(CallEvidence::Fresh).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol",
         "target":"a.rs::run","aspects":["callees"]}));
     let callees = section(&answer, "callees");
@@ -668,7 +667,7 @@ require = [{ calls = "helper" }]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_detail_keeps_effective_stale_status_without_a_target_claim() {
     let checkout = calls_checkout(CallEvidence::StaleProducer).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
 
     for (target, aspect, tag, count) in [
         ("a.rs::run", "callees", "outgoing_call", 2),
@@ -724,7 +723,7 @@ async fn explore_detail_keeps_effective_stale_status_without_a_target_claim() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_detail_compacts_projected_rule_constraints() {
     let checkout = calls_checkout(CallEvidence::Historical).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     let mut args = json!({"schemaVersion":1,"kind":"file","target":"a.rs","aspects":["rules"]});
     let compact = session.explore(args.clone());
     args["detail"] = json!("full");
@@ -777,7 +776,7 @@ async fn explore_detail_compacts_architecture_and_source_rows() {
          export async function load() { await fetch('/health'); await fetch('/missing'); util(); }\n",
     ));
     let checkout = Checkout::with_files(&files).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     let file = session.explore(
         json!({"schemaVersion":1,"kind":"file","target":"web/app.js",
         "aspects":["declaration","references","rules","endpoints","source"]}),
@@ -870,7 +869,7 @@ async fn explore_detail_compacts_architecture_and_source_rows() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_detail_failed_governance_is_not_a_partial_read() {
     let checkout = Checkout::with_files(&[("a.rs", "fn a() {}\n")]).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     let mut args = json!({"schemaVersion":1,"kind":"symbol","target":"a.rs::a",
         "aspects":["declaration","rules"]});
     for detail in [None, Some("full")] {
@@ -911,7 +910,7 @@ async fn explore_detail_compact_next_calls_work_as_given() {
         ),
     ])
     .await;
-    let mut explore = checkout.session(ToolSet::Explore);
+    let mut explore = checkout.session();
     let mut hints = 0;
     for (kind, target) in [("layer", "lib"), ("layer", "app"), ("file", "lib_000.js")] {
         let answer = explore
@@ -943,7 +942,7 @@ async fn explore_detail_compact_next_calls_work_as_given() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_detail_compact_identities_restore_the_full_keys() {
     let checkout = Checkout::new().await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     let args = json!({"schemaVersion":1,"kind":"directory","target":".",
         "aspects":["declaration","references"],"limit":50});
     let compact = session.explore(args.clone());
@@ -1022,7 +1021,7 @@ async fn explore_detail_defaults_never_add_a_field_a_row_lacks() {
     ));
     files.push(("web/other.js", "export function other() {}\n"));
     let checkout = Checkout::with_files(&files).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     let args = json!({"schemaVersion":1,"kind":"file","target":"web/app.js",
         "aspects":["references"]});
     let compact = session.explore(args.clone());

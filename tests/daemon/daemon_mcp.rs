@@ -48,8 +48,7 @@ impl Peer {
     fn start_with_env(home: &Path, root: &Path, extra: &[(&str, &std::ffi::OsStr)]) -> Self {
         let stderr = home.join(format!("stderr-{}.log", rand::random::<u64>()));
         let mut child = trellis::testing::owned(Command::new(env!("CARGO_BIN_EXE_trellis")))
-            .arg("mcp")
-            .arg("--workspace")
+            .args(["mcp", "--workspace"])
             .arg(root)
             .envs(extra.iter().copied())
             .env("HOME", home)
@@ -372,7 +371,7 @@ fn concurrent_clients_share_single_socket_and_survive_bad_private_frame() {
     }});
     let sequence = [
         json!({"jsonrpc":"2.0","id":"cancelled","method":"tools/call","params":{
-            "name":"trellis_find_symbols","arguments":{"schemaVersion":1,"query":"x"},
+            "name":"trellis_search","arguments":{"schemaVersion":1,"query":"x"},
             "_meta":metadata["_meta"]
         }}),
         json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"cancelled"}}),
@@ -570,8 +569,9 @@ fn check_daemon_catalog_mismatch(initial: bool) {
     let mut peer = peer.unwrap_or_else(|| Peer::start(home.path(), &root));
     for id in [2, 3] {
         let mut params = metadata.clone();
-        params["name"] = json!("trellis_workspace_describe");
-        params["arguments"] = json!({"schemaVersion":1});
+        params["name"] = json!("trellis_explore");
+        params["arguments"] =
+            json!({"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]});
         let response = peer.ask(id, "tools/call", params);
         assert_eq!(response["id"], id);
         assert_eq!(
@@ -580,7 +580,16 @@ fn check_daemon_catalog_mismatch(initial: bool) {
         );
         assert_eq!(response["error"]["data"]["retryable"], false);
         assert_eq!(response["error"]["code"], -32603);
-        assert_eq!(response["error"]["message"], protocol::MCP_RESTART_MESSAGE);
+        // A server that has just started meets an older daemon; one that ran before meets a
+        // newer one.
+        assert_eq!(
+            response["error"]["message"],
+            if initial {
+                protocol::MCP_DAEMON_RESTART_MESSAGE
+            } else {
+                protocol::MCP_RESTART_MESSAGE
+            }
+        );
         assert!(response.get("result").is_none());
     }
     release.send(()).unwrap();
@@ -750,7 +759,7 @@ fn reconnect_handshake_skips_a_replaced_selection_and_keeps_launch_usable() {
         stream,
         "2 {}",
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
-        "params":{"name":"trellis_workspace_describe","arguments":{"schemaVersion":1},
+        "params":{"name":"trellis_explore","arguments":{"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]},
             "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities":{}}}})
     )
@@ -874,7 +883,7 @@ fn reconnect_restores_a_selection_whose_repository_changed() {
         stream,
         "2 {}",
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
-        "params":{"name":"trellis_workspace_describe","arguments":{"schemaVersion":1},
+        "params":{"name":"trellis_explore","arguments":{"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]},
             "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities":{}}}})
     )
@@ -973,8 +982,8 @@ fn legacy_mcp_reconnect_restores_handshake_without_new_client() {
         20,
         "tools/call",
         json!({
-            "name":"trellis_workspace_describe",
-            "arguments":{"schemaVersion":1,"workspace":linked}
+            "name":"trellis_explore",
+            "arguments":{"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"],"workspace":linked}
         }),
     );
     assert_eq!(
@@ -990,7 +999,7 @@ fn legacy_mcp_reconnect_restores_handshake_without_new_client() {
     let launch = peer.ask(
         30,
         "tools/call",
-        json!({"name":"trellis_workspace_describe","arguments":{"schemaVersion":1}}),
+        json!({"name":"trellis_explore","arguments":{"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]}}),
     );
     assert_eq!(
         launch["result"]["structuredContent"]["workspace"],
@@ -1005,8 +1014,8 @@ fn legacy_mcp_reconnect_restores_handshake_without_new_client() {
         3,
         "tools/call",
         json!({
-            "name":"trellis_workspace_describe",
-            "arguments":{"schemaVersion":1,"workspace":linked}
+            "name":"trellis_explore",
+            "arguments":{"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"],"workspace":linked}
         }),
     );
     assert_eq!(result["id"], 3, "{result}");
@@ -1065,8 +1074,8 @@ fn relay_admission_keeps_cancellation_validation_and_request_bounds() {
         }});
         let call = |id: Value| {
             json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
-                "params":{"name":"trellis_workspace_describe",
-                    "arguments":{"schemaVersion":1},"_meta":metadata["_meta"]}})
+                "params":{"name":"trellis_explore",
+                    "arguments":{"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]},"_meta":metadata["_meta"]}})
         };
         let list =
             |id: u64| json!({"jsonrpc":"2.0","id":id,"method":"tools/list","params":metadata});
@@ -1228,7 +1237,7 @@ fn relay_admission_keeps_cancellation_validation_and_request_bounds() {
                     (200..239)
                         .map(|_| {
                             let reply = next();
-                            assert_eq!(reply["result"]["isError"], false, "{reply}");
+                            assert!(described(&reply), "{reply}");
                             reply["id"].as_u64().unwrap()
                         })
                         .collect::<Vec<_>>()
@@ -1297,8 +1306,8 @@ fn duplicate_within_bounded_pending_queue_is_rejected_before_first_completes() {
         peer.stdin.as_mut().unwrap(),
         "{}",
         json!({"jsonrpc":"2.0","id":1,
-        "method":"tools/call","params":{"name":"trellis_workspace_describe",
-            "arguments":{"schemaVersion":1},"_meta":meta["_meta"]}})
+        "method":"tools/call","params":{"name":"trellis_explore",
+            "arguments":{"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]},"_meta":meta["_meta"]}})
     )
     .unwrap();
     let mut phase = trellis::testing::accept_within_backstop(&listener);
@@ -1395,7 +1404,7 @@ fn stdin_eof_cancels_in_flight_call_without_stdout() {
         "{}",
         json!({
             "jsonrpc":"2.0","id":91,"method":"tools/call",
-            "params":{"name":"trellis_workspace_describe","arguments":{"schemaVersion":1},
+            "params":{"name":"trellis_explore","arguments":{"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]},
             "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities":{}}}
         })
@@ -1456,8 +1465,8 @@ fn canceled_read_is_not_replayed_after_daemon_death() {
         "{}",
         json!({
             "jsonrpc":"2.0","id":"cancel-A","method":"tools/call",
-            "params":{"name":"trellis_workspace_describe",
-                "arguments":{"schemaVersion":1},"_meta":metadata["_meta"]}
+            "params":{"name":"trellis_explore",
+                "arguments":{"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]},"_meta":metadata["_meta"]}
         })
     )
     .unwrap();
@@ -1703,11 +1712,15 @@ fn check_legacy_synthetic_reattach_cancel(cancel_id: u64, fail_setup: bool) {
         6,
         "tools/call",
         json!({
-            "name":"trellis_workspace_describe","arguments":{"schemaVersion":1}
+            "name":"trellis_explore","arguments":{"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]}
         }),
     );
     assert_eq!(call["id"], 6, "{call}");
-    assert_eq!(call["result"]["isError"], false, "{call}");
+    if fake.is_some() {
+        assert_eq!(call["result"]["isError"], false, "{call}");
+    } else {
+        assert!(described(&call), "{call}");
+    }
     if let Some(fake) = fake {
         fake.join().unwrap();
     }
@@ -1749,7 +1762,7 @@ fn legacy_await_initialized_refuses_tool_after_daemon_death() {
         2,
         "tools/call",
         json!({
-            "name":"trellis_workspace_describe","arguments":{"schemaVersion":1}
+            "name":"trellis_explore","arguments":{"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]}
         }),
     );
     assert_eq!(rejected["id"], 2, "{rejected}");
@@ -1838,8 +1851,8 @@ fn failed_reattach_drains_pending_cancel_and_stdin_eof_before_failure() {
             peer.stdin.as_mut().unwrap(),
             "{}",
             json!({"jsonrpc":"2.0","id":7,
-            "method":"tools/call","params":{"name":"trellis_workspace_describe",
-                "arguments":{"schemaVersion":1},"_meta":meta["_meta"]}})
+            "method":"tools/call","params":{"name":"trellis_explore",
+                "arguments":{"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]},"_meta":meta["_meta"]}})
         )
         .unwrap();
         entered_rx
@@ -1970,8 +1983,7 @@ fn partial_daemon_reply_is_typed_and_never_reaches_stdout() {
         stream.shutdown(std::net::Shutdown::Write).unwrap();
     });
     let mut child = trellis::testing::owned(Command::new(env!("CARGO_BIN_EXE_trellis")))
-        .arg("mcp")
-        .arg("--workspace")
+        .args(["mcp", "--workspace"])
         .arg(&root)
         .env("HOME", home.path())
         .env("XDG_CACHE_HOME", home.path().join("cache"))
@@ -1986,7 +1998,7 @@ fn partial_daemon_reply_is_typed_and_never_reaches_stdout() {
         "{}",
         json!({
             "jsonrpc":"2.0", "id":1,"method":"tools/call",
-            "params":{"name":"trellis_workspace_describe","arguments":{"schemaVersion":1},
+            "params":{"name":"trellis_explore","arguments":{"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]},
                 "_meta":{
                     "io.modelcontextprotocol/protocolVersion":"2026-07-28",
                     "io.modelcontextprotocol/clientCapabilities":{}
@@ -2052,8 +2064,9 @@ fn partial_daemon_reply_is_typed_and_never_reaches_stdout() {
         "{}",
         json!({
             "jsonrpc":"2.0","id":2,"method":"tools/call",
-            "params":{"name":"trellis_workspace_describe",
-                "arguments":{"schemaVersion":1,"workspace":root.canonicalize().unwrap()},
+            "params":{"name":"trellis_explore",
+                "arguments":{"schemaVersion":1,"target":".","kind":"workspace",
+                    "aspects":["declaration"],"workspace":root.canonicalize().unwrap()},
                 "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
                     "io.modelcontextprotocol/clientCapabilities":{}}}
         })
@@ -2081,7 +2094,7 @@ fn partial_daemon_reply_is_typed_and_never_reaches_stdout() {
     let summary = selected["result"]["content"][0]["text"].as_str().unwrap();
     assert_eq!(
         summary,
-        "trellis_workspace_describe failed: workspace_selection_failed: Workspace selection failed"
+        "trellis_explore failed: workspace_selection_failed: Workspace selection failed"
     );
     assert!(summary.len() <= 512);
     failed_attach.join().unwrap();
@@ -2094,15 +2107,15 @@ fn partial_daemon_reply_is_typed_and_never_reaches_stdout() {
         (
             3,
             "tools/call",
-            json!({"name":"trellis_workspace_describe",
-            "arguments":{"schemaVersion":1}}),
+            json!({"name":"trellis_explore",
+            "arguments":{"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]}}),
             -32602,
         ),
         (
             4,
             "tools/call",
-            json!({"name":"trellis_workspace_describe",
-            "arguments":{"schemaVersion":1},"_meta":{
+            json!({"name":"trellis_explore",
+            "arguments":{"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]},"_meta":{
                 "io.modelcontextprotocol/protocolVersion":"2099-01-01",
                 "io.modelcontextprotocol/clientCapabilities":{}}}),
             -32022,
@@ -2210,8 +2223,8 @@ fn cancel_after_relay_reads_reply_suppresses_that_reply() {
     send(
         &mut peer,
         json!({"jsonrpc":"2.0","id":"cancel-A","method":"tools/call",
-            "params":{"name":"trellis_workspace_describe",
-                "arguments":{"schemaVersion":1},"_meta":meta}}),
+            "params":{"name":"trellis_explore",
+                "arguments":{"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]},"_meta":meta}}),
     );
     // The relay holds the complete reply for cancel-A and has not written it.
     let mut held = pause(&listener);
@@ -2276,8 +2289,8 @@ fn cancel_after_the_relay_decides_cannot_recall_the_reply() {
     send(
         &mut peer,
         json!({"jsonrpc":"2.0","id":"late-A","method":"tools/call",
-            "params":{"name":"trellis_workspace_describe",
-                "arguments":{"schemaVersion":1},"_meta":meta}}),
+            "params":{"name":"trellis_explore",
+                "arguments":{"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]},"_meta":meta}}),
     );
     let mut decided = pause(&listener);
     send(
@@ -2346,8 +2359,8 @@ fn relay_answers_at_its_deadline_and_drops_the_late_reply() {
         "io.modelcontextprotocol/clientCapabilities":{}
     });
     let call = json!({"jsonrpc":"2.0","id":"A","method":"tools/call",
-        "params":{"name":"trellis_workspace_describe",
-            "arguments":{"schemaVersion":1},"_meta":meta}});
+        "params":{"name":"trellis_explore",
+            "arguments":{"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]},"_meta":meta}});
     writeln!(peer.stdin.as_mut().unwrap(), "{call}").unwrap();
     // The daemon holds A at its send decision.
     let mut held = trellis::testing::accept_within_backstop(&listener);
@@ -2469,9 +2482,16 @@ fn try_paused_at(
 
 fn describe_frame(id: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
-        "params":{"name":"trellis_workspace_describe","arguments":{"schemaVersion":1},
+        "params":{"name":"trellis_explore","arguments":{"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]},
             "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities":{}}}})
+}
+
+/// Whether the daemon answered a [`describe_frame`]: with the index's state when the checkout has
+/// no index yet.
+fn described(reply: &Value) -> bool {
+    let envelope = &reply["result"]["structuredContent"];
+    envelope["data"].is_object() || envelope["error"]["code"] == "index_not_ready"
 }
 
 fn finish_peer(mut peer: Peer, mut daemon: std::process::Child, phase_path: &Path) {
@@ -2514,10 +2534,10 @@ fn relay_decides_by_acceptance_even_when_held_past_the_deadline() {
         else {
             panic!("warm-up describe {attempt} was not answered (hang); last reply: {last:?}");
         };
-        let envelope = &reply["result"]["structuredContent"];
-        if envelope["data"].is_object() {
+        if described(&reply) {
             break;
         }
+        let envelope = &reply["result"]["structuredContent"];
         // Only the activation outlasting the call deadline is retried.
         assert_eq!(envelope["error"]["code"], "deadline_exceeded", "{reply}");
         assert!(
@@ -2593,10 +2613,7 @@ fn relay_admission_suppresses_a_cancelled_fifth_call() {
         .recv_timeout(trellis::testing::HANG_BACKSTOP)
         .unwrap();
     assert_eq!(warm["id"], 0, "{warm}");
-    assert!(
-        warm["result"]["structuredContent"]["data"].is_object(),
-        "{warm}"
-    );
+    assert!(described(&warm), "{warm}");
     for id in 1..=4 {
         writeln!(
             peer.stdin.as_mut().unwrap(),
@@ -2635,10 +2652,7 @@ fn relay_admission_suppresses_a_cancelled_fifth_call() {
             .recv_timeout(trellis::testing::HANG_BACKSTOP)
             .unwrap();
         assert_ne!(reply["id"], 5, "the cancelled call was written: {reply}");
-        assert!(
-            reply["result"]["structuredContent"]["data"].is_object(),
-            "{reply}"
-        );
+        assert!(described(&reply), "{reply}");
         answered.push(reply["id"].as_i64().unwrap());
     }
     releaser.join().unwrap();
@@ -2703,7 +2717,7 @@ fn a_reused_call_id_is_answered_while_the_old_worker_still_runs() {
         .unwrap();
     assert_eq!(reused["id"], "A", "{reused}");
     assert!(
-        reused["result"]["structuredContent"]["data"].is_object(),
+        described(&reused),
         "the reused call was refused or decided by the old one: {reused}"
     );
     old_worker.write_all(b"x").unwrap();
@@ -2784,21 +2798,22 @@ fn symlinked_ancestor_workspace_selects_its_canonical_checkout() {
     let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
         "io.modelcontextprotocol/clientCapabilities":{}});
     let describe = |peer: &mut Peer, id: u64, workspace: Option<&Path>| {
-        let mut arguments = json!({"schemaVersion":1});
+        let mut arguments =
+            json!({"schemaVersion":1,"target":".","kind":"workspace","aspects":["declaration"]});
         if let Some(workspace) = workspace {
             arguments["workspace"] = json!(workspace);
         }
         peer.ask(
             id,
             "tools/call",
-            json!({"name":"trellis_workspace_describe","arguments":arguments,"_meta":meta}),
+            json!({"name":"trellis_explore","arguments":arguments,"_meta":meta}),
         )
     };
     let mut peer = Peer::start(home.path(), &via_link);
     for (id, workspace) in [(1, None), (2, Some(via_link.as_path()))] {
         let reply = describe(&mut peer, id, workspace);
         assert_eq!(reply["id"], id);
-        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        assert!(described(&reply), "{reply}");
         assert_eq!(
             reply["result"]["structuredContent"]["workspace"],
             json!(canonical),

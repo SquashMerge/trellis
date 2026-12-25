@@ -1,10 +1,8 @@
 #![cfg(feature = "test-support")]
-//! #1783: what Explore needed to answer every classic question about rules, routes and
-//! files that are not indexed yet.
+//! #1783: Explore's answers about rules, routes and files that are not indexed yet.
 use crate::explore_catalog::{Checkout, Session, files, rows, section, success};
 use crate::mcp_protocol::published_inactive_checkout;
 use serde_json::{Value, json};
-use trellis::mcp::catalog::ToolSet;
 
 const CHECKER: [(&str, &str); 4] = [
     ("rule_instance", "instances"),
@@ -43,10 +41,10 @@ fn every_row(session: &mut Session, mut arguments: Value) -> Value {
     whole
 }
 
-/// An app target's checker rows are `rules_check(app)`'s: its #784 bucket, which has an
+/// An app target's checker rows are the rule check's for the app: its #784 bucket, which has an
 /// instance whose source is in no app by its destination. `paths` still selects sources.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explore_app_rules_equal_the_classic_app_bucket() {
+async fn explore_app_rules_equal_the_apps_check() {
     let files = [
         (
             "web/package.json",
@@ -77,8 +75,7 @@ async fn explore_app_rules_equal_the_classic_app_bucket() {
         ),
     ];
     let checkout = Checkout::with_files(&files).await;
-    let mut explore = checkout.session(ToolSet::Explore);
-    let mut direct = checkout.session(ToolSet::Default);
+    let mut explore = checkout.session();
     let mut from_outside = false;
     let mut external = 0;
     for app in ["web", "admin"] {
@@ -92,14 +89,13 @@ async fn explore_app_rules_equal_the_classic_app_bucket() {
                 json!({"schemaVersion":1,"target":app,"kind":"app",
                     "aspects":["rules"],"paths":paths,"limit":50,"detail":"full"}),
             );
-            let mut arguments = json!({"schemaVersion":1,"app":app,"limit":50});
+            let mut arguments = json!({"app":app});
             if paths != json!([]) {
                 arguments["paths"] = paths.clone();
             }
-            let check = direct.ask("trellis_rules_check", arguments);
-            assert!(check.get("error").is_none(), "{check}");
+            let check = checkout.whole("check", arguments).await;
             for (tag, field) in CHECKER {
-                let expected = without_hint(check["data"][field].as_array().unwrap().clone());
+                let expected = without_hint(check[field].as_array().unwrap().clone());
                 if field == "instances" {
                     from_outside |= app == "web"
                         && expected
@@ -123,7 +119,7 @@ async fn explore_app_rules_equal_the_classic_app_bucket() {
             }
             for field in ["counts", "testCounts", "apps", "noApp"] {
                 assert_eq!(
-                    rules["meta"]["rules"]["check"][field], check["data"][field],
+                    rules["meta"]["rules"]["check"][field], check[field],
                     "{app} {paths} {field}"
                 );
             }
@@ -134,7 +130,7 @@ async fn explore_app_rules_equal_the_classic_app_bucket() {
 }
 
 /// An app's `endpoints` section keeps a route whose only site in the app is past the five
-/// sampled ones, as `trellis_endpoints(app)` does.
+/// sampled ones.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_app_endpoints_keep_an_unsampled_client() {
     let mut files = files();
@@ -158,17 +154,11 @@ async fn explore_app_endpoints_keep_an_unsampled_client() {
     ));
     files.retain(|(path, _)| *path != ".trellis/rules.toml");
     let checkout = Checkout::with_files(&files).await;
-    let answer = checkout
-        .session(ToolSet::Explore)
-        .explore(json!({"schemaVersion":1,
+    let answer = checkout.session().explore(json!({"schemaVersion":1,
         "target":"zed","kind":"app","aspects":["endpoints"],"limit":50,"detail":"full"}));
     success(&answer);
-    let direct = checkout.session(ToolSet::Default).ask(
-        "trellis_endpoints",
-        json!({"schemaVersion":1,"app":"zed","limit":50}),
-    );
-    let expected = direct["data"]["endpoints"].as_array().unwrap();
-    assert_eq!(rows(section(&answer, "endpoints"), "endpoint"), *expected);
+    let expected = rows(section(&answer, "endpoints"), "endpoint");
+    assert_eq!(expected.len(), 1, "zed calls one route: {answer}");
     let health = expected
         .iter()
         .find(|row| row["pathTemplate"] == "/health")
@@ -191,7 +181,7 @@ async fn explore_endpoint_instance_selects_one_route() {
     files.push(("web/one.js", server));
     files.push(("web/two.js", server));
     let checkout = Checkout::with_files(&files).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     let ambiguous = session.explore(json!({"schemaVersion":1,"target":"GET /twice"}));
     success(&ambiguous);
     let candidates = ambiguous["data"]["candidates"].as_array().unwrap().clone();
@@ -244,7 +234,7 @@ async fn explore_endpoint_instance_selects_one_route() {
     // Without a rules file the configuration is null, and any other is another file's.
     files.retain(|(path, _)| *path != ".trellis/rules.toml");
     let checkout = Checkout::with_files(&files).await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.session();
     let ambiguous = session.explore(json!({"schemaVersion":1,"target":"GET /twice"}));
     success(&ambiguous);
     let identity = &ambiguous["data"]["candidates"][0]["identity"];
@@ -272,12 +262,11 @@ fn prospective(session: &mut Session, fields: Value) -> Value {
 }
 
 /// A valid path the index does not hold is a file about to be written: its rules, and only
-/// those, as `trellis_rules_for` answers them.
+/// those.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_prospective_file_answers_its_rules() {
     let checkout = Checkout::new().await;
-    let mut session = checkout.session(ToolSet::Explore);
-    let mut direct = checkout.session(ToolSet::Default);
+    let mut session = checkout.session();
     let answer = prospective(
         &mut session,
         json!({"target":"src/new/handler.rs","detail":"full"}),
@@ -290,19 +279,20 @@ async fn explore_prospective_file_answers_its_rules() {
         json!({"path":"src/new/handler.rs","indexed":false})
     );
     assert_eq!(answer["partial"], false, "{answer}");
-    let expected = direct.ask(
-        "trellis_rules_for",
-        json!({"schemaVersion":1,"paths":["src/new/handler.rs"]}),
-    );
-    let mut governance = rows(section(&answer, "rules"), "governance");
+    let governance = rows(section(&answer, "rules"), "governance");
     assert_eq!(governance.len(), 1);
     assert_eq!(governance[0]["paths"][0]["indexed"], false);
     assert_eq!(governance[0]["paths"][0]["layer"]["name"], "server");
-    let mut expected = expected["data"].clone();
-    for value in [&mut governance[0], &mut expected] {
-        value.as_object_mut().unwrap().remove("limitations");
-    }
-    assert_eq!(governance[0], expected);
+    // The layers and external packages are the same as for an indexed file of its layer.
+    let indexed = session.explore(json!({"schemaVersion":1,"target":"src/lib.rs",
+        "aspects":["rules"],"detail":"full"}));
+    let indexed = &rows(section(&indexed, "rules"), "governance")[0]["paths"][0];
+    assert_eq!(indexed["indexed"], true);
+    assert_eq!(governance[0]["paths"][0]["layer"], indexed["layer"]);
+    assert_eq!(
+        governance[0]["paths"][0]["references"],
+        indexed["references"]
+    );
 
     // Every other aspect needs a file the index holds.
     let mixed = prospective(
@@ -362,7 +352,7 @@ async fn explore_prospective_file_answers_its_rules() {
         &json!({"kind":"file","target":"src/new/handler.rs"})
     );
 
-    // The rules file is read live, and its failures are rules_for's.
+    // The rules file is read live, and its failures are typed.
     let rules = checkout.identity.root.join(".trellis/rules.toml");
     std::fs::write(&rules, "version = \"one\"\n").unwrap();
     // Also when `paths` leaves the file out.
@@ -378,11 +368,20 @@ async fn explore_prospective_file_answers_its_rules() {
     for fields in &either {
         let answer = prospective(&mut session, fields.clone());
         assert_eq!(answer["error"]["code"], "rules_not_found", "{answer}");
+        // #769: the message names the prompt that drafts the missing file.
+        let message = answer["error"]["message"].as_str().unwrap();
+        for hint in [
+            ".trellis/rules.toml",
+            "`trellis_propose_rules`",
+            "/mcp__trellis__trellis_propose_rules",
+        ] {
+            assert!(message.contains(hint), "{message}");
+        }
     }
 
     // An indexed file fails the same way.
     let unruled = Checkout::with_files(&[("src/lib.rs", "pub fn f() {}\n")]).await;
-    let mut session = unruled.session(ToolSet::Explore);
+    let mut session = unruled.session();
     for target in ["src/lib.rs", "src/new.rs"] {
         let answer = prospective(
             &mut session,
@@ -393,7 +392,7 @@ async fn explore_prospective_file_answers_its_rules() {
 }
 
 /// #1569: the head's manifests decide which nested Cargo workspaces are apps, and a nested
-/// rules file governs a file about to be written there, as `trellis_rules_for` answers.
+/// rules file governs a file about to be written there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_prospective_file_in_a_nested_app() {
     let mut files = files();
@@ -409,16 +408,16 @@ async fn explore_prospective_file_in_a_nested_app() {
     let checkout = Checkout::with_files(&files).await;
     let path = "drivers/probe/src/new.rs";
     let answer = prospective(
-        &mut checkout.session(ToolSet::Explore),
+        &mut checkout.session(),
         json!({"target":path,"detail":"full"}),
     );
     success(&answer);
-    let direct = checkout.session(ToolSet::Default).ask(
-        "trellis_rules_for",
-        json!({"schemaVersion":1,"paths":[path]}),
-    );
     let governance = rows(section(&answer, "rules"), "governance");
-    assert_eq!(governance[0]["paths"], direct["data"]["paths"]);
+    assert_eq!(governance[0]["paths"][0]["path"], path, "{answer}");
+    assert_eq!(
+        governance[0]["paths"][0]["layer"]["name"], "drivers/probe:entry",
+        "{answer}"
+    );
     assert_eq!(
         governance[0]["paths"][0]["scope"]["root"], "drivers/probe",
         "{answer}"
@@ -431,10 +430,7 @@ async fn explore_prospective_file_needs_no_core() {
     let temp = tempfile::tempdir().unwrap();
     let (identity, topology) = published_inactive_checkout(temp.path(), &files());
     let (checkout, _release) = Checkout::held(temp, identity, topology).await;
-    let answer = prospective(
-        &mut checkout.session(ToolSet::Explore),
-        json!({"target":"src/new.rs"}),
-    );
+    let answer = prospective(&mut checkout.session(), json!({"target":"src/new.rs"}));
     success(&answer);
     assert_eq!(rows(section(&answer, "rules"), "governance").len(), 1);
 }

@@ -11,6 +11,9 @@ pub const MAX_FRAME: usize = 1024 * 1024;
 pub const MCP_RESTART_REQUIRED: &str = "mcp_restart_required";
 pub const MCP_RESTART_MESSAGE: &str =
     "Trellis MCP protocol changed; restart the MCP server to use the installed binary.";
+/// The refusal of a server's first attach. It has just started from the installed binary, so
+/// the running daemon is the older part, and a restart alone would meet it again.
+pub const MCP_DAEMON_RESTART_MESSAGE: &str = "The running Trellis daemon is from another version; run `trellis daemon stop`, then restart the MCP server.";
 
 /// Private MCP compatibility, independent of build diagnostics and index identity.
 /// Bump the domain revision for incompatible relay changes outside what `identity_of`
@@ -20,46 +23,36 @@ pub fn mcp_identity() -> &'static str {
     IDENTITY.get_or_init(|| identity_of(crate::mcp::catalog::advertised, listed))
 }
 
-/// What a session of `tools` lists and is served besides its tools, as fixed in this binary:
-/// its events, skills, prompts and the prompt's fixed text. The skill list carries the digest
+/// What a session lists and is served besides its tools, as fixed in this binary: its events, skills, prompts and the prompt's fixed text. The skill list carries the digest
 /// of every skill file. `initialize` and `server/discover` are left out: they carry the
 /// version number, which must not require a restart by itself (#1875).
-pub(crate) fn listed(tools: crate::mcp::catalog::ToolSet) -> serde_json::Value {
+pub(crate) fn listed() -> serde_json::Value {
     use crate::mcp::{architecture, events, skills};
     serde_json::json!({
-        "events": events::list_for(tools),
-        "skills": skills::answer(skills::list_for(tools)),
+        "events": events::list(),
+        "skills": skills::answer(skills::Method::List),
         "prompts": architecture::list(true),
-        "promptText": architecture::prompt_text(tools),
+        "promptText": architecture::prompt_text(),
     })
 }
 
 /// The MCP identity of the tools that `advertised` lists and of the rest that `listed` gives.
-/// It covers every tool set: no set holds every tool, and a session of any set must restart
-/// when what it was served changes (#1861).
+/// A session must restart when what it was served changes (#1861).
 pub(crate) fn identity_of(
-    advertised: impl Fn(
-        crate::mcp::catalog::OutputSchemas,
-        crate::mcp::catalog::ToolSet,
-    ) -> Vec<serde_json::Value>,
-    listed: impl Fn(crate::mcp::catalog::ToolSet) -> serde_json::Value,
+    advertised: impl Fn(crate::mcp::catalog::OutputSchemas) -> Vec<serde_json::Value>,
+    listed: impl Fn() -> serde_json::Value,
 ) -> String {
-    use clap::ValueEnum as _;
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    // v4: the attach also carries the connection's tool set (#1597).
-    hash.update(b"trellis-mcp-relay-v4\0");
-    for &tools in crate::mcp::catalog::ToolSet::value_variants() {
-        for schemas in [
-            crate::mcp::catalog::OutputSchemas::Full,
-            crate::mcp::catalog::OutputSchemas::Envelope,
-        ] {
-            hash.update(
-                serde_json::to_vec(&advertised(schemas, tools)).expect("static MCP catalog"),
-            );
-        }
-        hash.update(serde_json::to_vec(&listed(tools)).expect("static MCP lists"));
+    // v5: the attach has no tool set (#1744).
+    hash.update(b"trellis-mcp-relay-v5\0");
+    for schemas in [
+        crate::mcp::catalog::OutputSchemas::Full,
+        crate::mcp::catalog::OutputSchemas::Envelope,
+    ] {
+        hash.update(serde_json::to_vec(&advertised(schemas)).expect("static MCP catalog"));
     }
+    hash.update(serde_json::to_vec(&listed()).expect("static MCP lists"));
     hex::encode(hash.finalize())
 }
 
@@ -331,24 +324,17 @@ pub fn write_preface_until(stream: &mut UnixStream, deadline: Instant) -> io::Re
 mod tests {
     use super::*;
 
-    /// #1861: a change to one tool's entry, in either schema form and in one tool set only,
-    /// changes the identity.
+    /// #1861: a change to one tool's entry, in either schema form, changes the identity.
     #[test]
-    fn mcp_identity_covers_the_entries_of_every_tool_set() {
-        use crate::mcp::catalog::{OutputSchemas, ToolSet, advertised};
+    fn mcp_identity_covers_every_tool_entry() {
+        use crate::mcp::catalog::{NAMES, OutputSchemas, advertised};
         assert_eq!(identity_of(advertised, listed), mcp_identity());
-        for (tool, set) in [
-            ("trellis_explore", ToolSet::Explore),
-            ("trellis_search", ToolSet::Preview),
-            ("trellis_read_source", ToolSet::All),
-            ("trellis_declaration", ToolSet::Default),
-        ] {
-            assert!(set.allows(tool), "{tool}");
+        for tool in NAMES {
             for form in [OutputSchemas::Full, OutputSchemas::Envelope] {
-                let advertised = |schemas, tools| {
-                    let mut entries = advertised(schemas, tools);
+                let advertised = |schemas| {
+                    let mut entries = advertised(schemas);
                     for entry in &mut entries {
-                        if schemas == form && tools as u8 == set as u8 && entry["name"] == tool {
+                        if schemas == form && entry["name"] == tool {
                             entry["description"] = serde_json::json!("changed");
                         }
                     }
@@ -363,51 +349,30 @@ mod tests {
         }
     }
 
-    /// #1875: so does a change to one skill file, prompt or event text of any one tool set.
-    /// A changed skill file shows as its digest in the skill list.
+    /// #1875: so does a change to one skill file, prompt or event text. A changed skill file
+    /// shows as its digest in the skill list, and the prompt's text includes the per-app text.
     #[test]
-    fn mcp_identity_covers_the_skills_prompts_and_events_of_every_tool_set() {
-        use crate::mcp::catalog::{ToolSet, advertised};
-        use clap::ValueEnum as _;
-        // Each set gives its own texts, and the prompt's include the per-app text.
-        let (default, explore) = (listed(ToolSet::Default), listed(ToolSet::Explore));
-        for field in ["events", "promptText"] {
-            assert_ne!(default[field], explore[field], "{field}");
-        }
-        for listed in [&default, &explore] {
-            let text = listed["promptText"]["messages"][0]["content"]["text"]
-                .as_str()
-                .unwrap();
-            assert!(text.contains(crate::mcp::skills::RULES_PER_APP.trim_end()));
-        }
-        for &set in ToolSet::value_variants() {
-            let mut texts = vec![
-                "/events/events/0/description",
-                "/prompts/prompts/0/description",
-                "/promptText/messages/0/content/text",
-            ];
-            if set.explore_text() {
-                assert_eq!(listed(set)["skills"]["skills"], serde_json::json!([]));
-            } else {
-                texts.push("/skills/skills/3/resources/1/digest");
-            }
-            for text in texts {
-                let listed = |tools: ToolSet| {
-                    let mut value = listed(tools);
-                    let place = value.pointer_mut(text);
-                    if tools as u8 == set as u8 {
-                        let place = place.unwrap_or_else(|| panic!("{set:?} {text}"));
-                        assert!(place.is_string(), "{set:?} {text}");
-                        *place = serde_json::json!("changed");
-                    }
-                    value
-                };
-                assert_ne!(
-                    identity_of(advertised, listed),
-                    mcp_identity(),
-                    "{set:?} {text}"
-                );
-            }
+    fn mcp_identity_covers_the_skills_prompts_and_events() {
+        use crate::mcp::catalog::advertised;
+        let value = listed();
+        let text = value["promptText"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains(crate::mcp::skills::RULES_PER_APP.trim_end()));
+        for text in [
+            "/events/events/0/description",
+            "/prompts/prompts/0/description",
+            "/promptText/messages/0/content/text",
+            "/skills/skills/3/resources/1/digest",
+        ] {
+            let changed = || {
+                let mut value = listed();
+                let place = value.pointer_mut(text).unwrap_or_else(|| panic!("{text}"));
+                assert!(place.is_string(), "{text}");
+                *place = serde_json::json!("changed");
+                value
+            };
+            assert_ne!(identity_of(advertised, changed), mcp_identity(), "{text}");
         }
     }
 

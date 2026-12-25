@@ -92,7 +92,7 @@ impl CheckoutRuntime {
 
     /// #1783: the outbound references of `files` for a directory's structure view, from the
     /// admission's published core. They read no rules, so any core that resolves through this
-    /// capture's import mappings answers, as it answers `trellis_references` grouped by
+    /// capture's import mappings answers, as it answers a references read grouped by
     /// directory; a missing or invalid rules file maps nothing. Never submits core work.
     pub(crate) fn explore_directory_references(
         &self,
@@ -641,8 +641,7 @@ impl CheckoutRuntime {
     }
 
     /// #851: the files of the apps `app` names, by name or manifest path, as an unfiltered
-    /// `trellis_rules_check` assigns them, for a find, search or call graph read at the
-    /// admitted head. The head's core is the owner's; a read that finds it building fails
+    /// `trellis rules check` assigns them, for a name search read at the admitted head. The head's core is the owner's; a read that finds it building fails
     /// [`crate::http::architecture::ArchitectureBuilding`], which the caller waits out.
     pub fn mcp_app_files(
         &self,
@@ -650,33 +649,11 @@ impl CheckoutRuntime {
         app: &str,
         check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
     ) -> anyhow::Result<std::collections::BTreeSet<String>> {
-        let (config, core) = self.app_core(response, false, check)?;
+        let (config, core) = self.app_core(response, check)?;
         let (assignment, part) =
             crate::store::EvidenceResponse::app_assignment_at(config.as_ref(), &core, check)?;
         let named = assignment.named(app)?;
         crate::store::EvidenceResponse::app_files(&assignment, &part, &named, check)
-    }
-
-    /// #851: `trellis_workspace_describe`'s `apps`, from the head's core if the owner has
-    /// published it, without waiting or asking for one: `ready` with the effective inventory,
-    /// `building` until the owner (which builds every head, #798) has it for the current rules
-    /// file, `invalidRules` when the rules file is rejected, and `unavailable` otherwise.
-    pub fn mcp_describe_apps(
-        &self,
-        response: &CheckoutEvidence,
-        check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
-    ) -> anyhow::Result<serde_json::Value> {
-        let answer = self
-            .app_core(response, true, check)
-            .and_then(|(config, core)| {
-                let (assignment, part) = crate::store::EvidenceResponse::app_assignment_at(
-                    config.as_ref(),
-                    &core,
-                    check,
-                )?;
-                crate::store::EvidenceResponse::app_inventory(&assignment, &part, check)
-            });
-        passive_apps(answer)
     }
 
     /// Passive workspace inventory from an already captured rules file. No second
@@ -727,12 +704,10 @@ impl CheckoutRuntime {
         })
     }
 
-    /// The head's core and the rules file it evaluated, for each file's app (#851). A
-    /// `passive` read only takes a published core; it never asks the owner for one.
+    /// The head's core and the rules file it evaluated, for each file's app (#851).
     fn app_core(
         &self,
         response: &CheckoutEvidence,
-        passive: bool,
         check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
     ) -> anyhow::Result<(
         Option<crate::rules::Config>,
@@ -742,10 +717,6 @@ impl CheckoutRuntime {
             crate::store::EvidenceResponse::architecture_arguments("apps", &serde_json::json!({}))?;
         let config = response.architecture_config("apps", &parsed)?;
         let pin = response.selected_pin(None)?;
-        if passive {
-            let core = self.passive_app_core(pin, config.as_ref(), check)?;
-            return Ok((config, core));
-        }
         let core = self.architecture_core_for_read(
             response,
             pin,
@@ -1095,17 +1066,19 @@ impl CheckoutRuntime {
         )?;
         let head_core =
             self.architecture_core_for_read(response, head_pin, Some(&config), needs, &mut *check)?;
-        let side = |response, config, core, workspace| crate::architecture_read::DiffInput {
-            response,
-            config,
-            core,
-            workspace: Some(workspace),
-            explain: true,
-        };
+        let later_is_head = head_pin == response.selected_pin(None)?;
+        let side =
+            |response, config, core, workspace, explain| crate::architecture_read::DiffInput {
+                response,
+                config,
+                core,
+                workspace: Some(workspace),
+                explain,
+            };
         let mut payload = crate::store::EvidenceResponse::rules_diff_of(
             &parsed,
-            side(base_response, &base_config, &base_core, base_root),
-            side(response, &config, &head_core, root),
+            side(base_response, &base_config, &base_core, base_root, true),
+            side(response, &config, &head_core, root, later_is_head),
             check,
         )?;
         crate::mcp::architecture::retain_valid_next_calls(&mut payload);

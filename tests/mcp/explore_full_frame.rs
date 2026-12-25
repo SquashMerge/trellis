@@ -14,10 +14,7 @@
 use crate::explore_catalog::{Checkout, Session, section};
 use crate::graph_fixtures::{Publisher, Spec};
 use serde_json::{Value, json};
-use trellis::{
-    mcp::catalog::ToolSet,
-    store::topology::{TopologyRoots, WorkspaceIdentity},
-};
+use trellis::store::topology::{TopologyRoots, WorkspaceIdentity};
 
 /// The bytes a full-detail reply stays within on the wire, LF included.
 const FULL_FRAME: usize = 49_152;
@@ -99,7 +96,7 @@ async fn explore_full_frame_pages_always_advance_at_the_boundary() {
     // How a reply grows with the width: about six bytes per U+0001.
     let (low, high) = (2_000, 3_000);
     let calibration = checkout(&[low, high]).await;
-    let mut session = calibration.session(ToolSet::Explore);
+    let mut session = calibration.session();
     let (_, low_bytes) = source(&mut session, 0, 1, 0);
     let (_, high_bytes) = source(&mut session, 1, 1, 0);
     drop(session);
@@ -112,7 +109,7 @@ async fn explore_full_frame_pages_always_advance_at_the_boundary() {
         .map(|step| (at_frame + 3.0 * f64::from(step)) as usize)
         .collect();
     let boundary = checkout(&widths).await;
-    let mut session = boundary.session(ToolSet::Explore);
+    let mut session = boundary.session();
 
     let mut outcomes = Vec::new();
     for (index, width) in widths.iter().enumerate() {

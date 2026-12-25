@@ -363,7 +363,7 @@ fn declaration_rules_are_left_to_check() {
     assert!(
         limitations.iter().any(|line| {
             let line = line.as_str().unwrap();
-            line.contains("declare_only_in") && line.contains("left to trellis_rules_check")
+            line.contains("declare_only_in") && line.contains("left to `trellis rules check`")
         }),
         "{answer}"
     );

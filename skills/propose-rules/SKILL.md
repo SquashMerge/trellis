@@ -15,28 +15,28 @@ same work through the tools.
 
 ## Workflow
 
-1. **Inventory.** `trellis_workspace_describe` lists the `apps` (detected from manifests
-   or authored in the rules file) and each language's semantic coverage. Read the current
-   `.trellis/rules.toml` if there is one, and keep what the evidence still supports.
-2. **Overview.** `trellis_references` with `groupBy:"directory"` (optional `depth`, and
-   `prefix` to zoom in) or `groupBy:"package"` gives production and test edges between
-   directories or apps, largest first. Keep the answer's `evidenceBasis` and pass it as
-   `expectedBasis` on every later call, so all of them read one snapshot.
-3. **Refine.** Page `trellis_references` (`offset: page.nextOffset` until null) with
-   `paths` globs or `prefix` for the areas whose placement is unclear.
+1. **Inventory.** `trellis_explore` with `target:"."`, `kind:"workspace"` lists the apps
+   (detected from manifests or authored in the rules file) and each language's semantic
+   coverage. Read the current `.trellis/rules.toml` if there is one, and keep what the
+   evidence still supports.
+2. **Overview.** `aspects:["structure"]` gives production and test edges, largest first:
+   between apps on the workspace, and between directories on `target:"."`,
+   `kind:"directory"`. `depth` folds directories, and a directory target zooms in. Keep the
+   answer's `basis` and pass it as `expectedBasis` on every later call, so all of them read
+   one snapshot.
+3. **Refine.** For the areas whose placement is unclear, read `aspects:["references"]` on the
+   directory or file. Page with `offset:` the section's `nextOffset` until it is null.
 4. **Draft** the rules with [references/rules-grammar.md](references/rules-grammar.md)
-   and [references/apps.md](references/apps.md). When `apps` lists two or more apps,
+   and [references/apps.md](references/apps.md). When there are two or more apps,
    also follow [references/per-app-layers.md](references/per-app-layers.md).
-5. **Test.** `trellis_rules_check` and `trellis_rules_explain` read the rules file on
-   disk, so they test a draft only after it is written there. `invalid_rules` carries a
-   located `diagnostic`. Page the check with `status:["deviates"]` to review deviations
-   first. To explain one instance, make its `nextCall` if it has one. Otherwise call
-   `trellis_rules_explain` with `{schemaVersion:1, rule, target}` copied from the
-   instance, adding its `destination` only when the rule is `$layers` or `$external` and
-   the destination is not null (any other `destination`, `null` included, is rejected).
-6. **Exceptions.** Pull exact file-level edges from `trellis_references` (the default
-   `groupBy:"file"`) only when writing baseline exceptions, and only for positively
-   witnessed production violations under the proposed policy.
+5. **Test.** `aspects:["rules"]` on the workspace reads the rules file on disk, so it tests a
+   draft only after it is written there. `invalid_rules` carries a located `diagnostic`. The
+   rows list deviations first. To see one rule's rows, use the rule's name as the `target` with
+   `kind:"rule"`. To explain one instance, make its row's `nextCall`; don't write an `instance`
+   by hand.
+6. **Exceptions.** Pull exact file-level edges from the `references` aspect of a directory or
+   file only when writing baseline exceptions, and only for positively witnessed production
+   violations under the proposed policy.
 7. **Summary block.** With the rules diff, propose a short summary block for the
    checkout's agent instruction file, as its own diff for human review, so agents that
    later edit the checkout see the rules before they write code. Derive it only from the
@@ -55,7 +55,7 @@ same work through the tools.
      lists it, it deviates; if no app of the source layer declares `may_use` of any app
      of the destination layer, it is unknown (`cross_app`), not a deviation.
    - **Pointer:** one line saying `.trellis/rules.toml` is the source of truth and
-     `trellis_rules_check` checks a change against it.
+     `trellis rules check` checks a change against it.
 
    The block is the lines from `<!-- trellis:rules begin -->` to
    `<!-- trellis:rules end -->`, each marker a whole line of its own, so a later refresh
@@ -72,7 +72,7 @@ same work through the tools.
 - Never turn unknown calls or types, test-only sites or missing evidence into
   deviations. Absence of an edge is never proof.
 - The evidence is a structural mapping, not a compiler dependency graph; it cannot prove
-  that no hidden reference exists. The rules tools always answer `partial:true`.
+  that no hidden reference exists. Rules sections nearly always say `partial:true`.
 - Role constraints (`require`, `forbid`) are settled only by the selected producer's
   semantic bindings. Those include `possiblyStale` bindings carried forward after an edit,
   labelled `freshness:"possiblyStale"` on each evidence row, until a producer re-run

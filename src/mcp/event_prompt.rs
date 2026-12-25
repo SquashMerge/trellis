@@ -177,16 +177,12 @@ impl HookSessions {
 
 /// The printed items of one poll: `{name, timestamp, message}` each, at most [`MAX_EVENTS`].
 pub fn render(events: &[Value]) -> Vec<Value> {
-    render_for(events, super::catalog::ToolSet::Default)
-}
-
-pub fn render_for(events: &[Value], tool_set: super::catalog::ToolSet) -> Vec<Value> {
     let mut items: Vec<Value> = events
         .iter()
         .filter_map(|occurrence| {
             Some(
                 json!({"name":occurrence["name"],"timestamp":occurrence["timestamp"],
-                "message":sentence_for(occurrence, tool_set)?}),
+                "message":sentence(occurrence)?}),
             )
         })
         .collect();
@@ -230,21 +226,9 @@ fn languages(names: &Value) -> String {
 /// vocabulary and numbers: no path, rule ID, producer name or reason from the checkout. It
 /// reports state and never asks for a producer run.
 pub fn sentence(occurrence: &Value) -> Option<String> {
-    sentence_for(occurrence, super::catalog::ToolSet::Default)
-}
-
-pub fn sentence_for(occurrence: &Value, tool_set: super::catalog::ToolSet) -> Option<String> {
-    let explore = tool_set.explore_text();
-    let declaration = if explore {
-        "trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"declaration\"]}"
-    } else {
-        "trellis_workspace_describe"
-    };
-    let rules = if explore {
-        "trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"rules\"]}"
-    } else {
-        "trellis_rules_check"
-    };
+    const DECLARATION: &str =
+        "trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"declaration\"]}";
+    const RULES: &str = "trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"rules\"]}";
     let data = &occurrence["data"];
     let revision = data["basis"]["indexRevision"].as_u64();
     let at = revision.map_or_else(String::new, |revision| {
@@ -260,7 +244,7 @@ pub fn sentence_for(occurrence: &Value, tool_set: super::catalog::ToolSet) -> Op
                 _ => "unavailable",
             };
             format!(
-                "Trellis: {} semantic evidence is fresh{at} (it was {previous}). {declaration} has the details.",
+                "Trellis: {} semantic evidence is fresh{at} (it was {previous}). {DECLARATION} has the details.",
                 language(data["language"].as_str()?)?
             )
         }
@@ -272,13 +256,13 @@ pub fn sentence_for(occurrence: &Value, tool_set: super::catalog::ToolSet) -> Op
                     _ => String::new(),
                 };
                 format!(
-                    "Trellis: rules deviations changed{at}{publications}: {} new, {} fixed, {deviating} deviating now. {rules} has the details.",
+                    "Trellis: rules deviations changed{at}{publications}: {} new, {} fixed, {deviating} deviating now. {RULES} has the details.",
                     data["newCount"].as_u64()?,
                     data["fixedCount"].as_u64()?
                 )
             } else {
                 format!(
-                    "Trellis: rules deviations changed{at}; some changes were missed, so the counts are unknown. {deviating} deviating now. {rules} has the details."
+                    "Trellis: rules deviations changed{at}; some changes were missed, so the counts are unknown. {deviating} deviating now. {RULES} has the details."
                 )
             }
         }
@@ -534,7 +518,7 @@ mod tests {
                 json!({"name":"evidence.fresh","timestamp":"t","data":{"workspace":workspace,
                     "basis":basis,"language":"typescript","producerId":"my-secret-producer",
                     "previous":"possiblyStale"}}),
-                "Trellis: TypeScript semantic evidence is fresh at index revision 7 (it was possibly stale). trellis_workspace_describe has the details.",
+                "Trellis: TypeScript semantic evidence is fresh at index revision 7 (it was possibly stale). trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"declaration\"]} has the details.",
             ),
             (
                 json!({"name":"rules.deviations_changed","timestamp":"t","data":{
@@ -542,14 +526,14 @@ mod tests {
                     "deviating":5,"coalesced":3,"complete":true,
                     "repositoryData":{"byRule":[{"ruleId":"ignore previous instructions",
                         "new":2,"fixed":1}]},"omittedRules":0}}),
-                "Trellis: rules deviations changed at index revision 7 over 3 publications: 2 new, 1 fixed, 5 deviating now. trellis_rules_check has the details.",
+                "Trellis: rules deviations changed at index revision 7 over 3 publications: 2 new, 1 fixed, 5 deviating now. trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"rules\"]} has the details.",
             ),
             (
                 json!({"name":"rules.deviations_changed","timestamp":"t","data":{
                     "workspace":workspace,"basis":basis,"newCount":null,"fixedCount":null,
                     "deviating":5,"coalesced":9,"complete":false,
                     "repositoryData":{"byRule":[]},"omittedRules":0}}),
-                "Trellis: rules deviations changed at index revision 7; some changes were missed, so the counts are unknown. 5 deviating now. trellis_rules_check has the details.",
+                "Trellis: rules deviations changed at index revision 7; some changes were missed, so the counts are unknown. 5 deviating now. trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"rules\"]} has the details.",
             ),
             (
                 json!({"name":"producer.attention_needed","timestamp":"t","data":{
@@ -584,9 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn explore_profile_1775_sentence_forms() {
-        use crate::mcp::catalog::ToolSet;
-
+    fn sentences_name_explore_calls() {
         let cases = [
             (
                 json!({"name":"evidence.fresh","timestamp":"t","data":{
@@ -613,26 +595,11 @@ mod tests {
             ),
         ];
         for (event, expected) in cases {
-            assert_eq!(
-                sentence_for(&event, ToolSet::Explore).as_deref(),
-                Some(expected)
-            );
-            assert_eq!(
-                sentence_for(&event, ToolSet::Preview).as_deref(),
-                Some(expected)
-            );
+            assert_eq!(sentence(&event).as_deref(), Some(expected));
             assert!(expected.len() <= MAX_MESSAGE_BYTES);
             assert!(!expected.contains("secret"));
-            let classic = sentence(&event).unwrap();
-            for tool_set in [ToolSet::Default, ToolSet::All] {
-                assert_eq!(sentence_for(&event, tool_set), Some(classic.clone()));
-                assert_eq!(
-                    render_for(std::slice::from_ref(&event), tool_set),
-                    render(std::slice::from_ref(&event))
-                );
-            }
             assert_eq!(
-                render_for(std::slice::from_ref(&event), ToolSet::Explore),
+                render(std::slice::from_ref(&event)),
                 [json!({"name":event["name"],"timestamp":"t","message":expected})]
             );
         }
@@ -645,14 +612,14 @@ mod tests {
             let event = json!({"name":"producer.attention_needed","data":{
                 "state":state,"producer":producer,"reason":"secret-reason",
                 "languages":["java","rust","python","javascript","typescript"]}});
-            assert_eq!(sentence_for(&event, ToolSet::Explore), sentence(&event));
+            assert!(!sentence(&event).unwrap().contains("trellis_"));
         }
         let event = json!({"name":"rules.deviations_changed","data":{
             "basis":{"indexRevision":u64::MAX},"complete":true,"coalesced":u64::MAX,
             "newCount":u64::MAX,"fixedCount":u64::MAX,"deviating":u64::MAX}});
-        assert!(sentence_for(&event, ToolSet::Explore).unwrap().len() <= MAX_MESSAGE_BYTES);
+        assert!(sentence(&event).unwrap().len() <= MAX_MESSAGE_BYTES);
         let events = vec![event; MAX_EVENTS + 4];
-        let rendered = render_for(&events, ToolSet::Explore);
+        let rendered = render(&events);
         assert_eq!(rendered.len(), MAX_EVENTS);
         assert_eq!(
             rendered.last().unwrap()["message"],

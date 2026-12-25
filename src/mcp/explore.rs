@@ -34,7 +34,7 @@ pub(super) const DETAILS: [&str; 2] = ["compact", "full"];
 /// shared layers yields a product.
 pub const DEPENDENCY_ROWS: usize = 100_000;
 /// Evidence entries an explained rule instance keeps without a `limit`, as
-/// `trellis_rules_explain`'s default (#1705).
+/// `trellis rules explain`'s default (#1705).
 pub(super) const EXPLAIN_EVIDENCE: usize = 5;
 pub const ASPECTS: [&str; 9] = [
     "declaration",
@@ -170,37 +170,6 @@ pub(super) fn name_waiting(envelope: &mut Value, args: &serde_json::Map<String, 
     envelope["error"]["message"] = json!(message);
 }
 
-/// #1705: each rules row's `nextCall` names the Explore call that explains its instance, as
-/// the session lists only Explore. The arguments carry the explain call's rule, instance,
-/// `limit` and pin, so the call answers what `trellis_rules_explain` would.
-pub(super) fn next_calls(payload: &mut Value) {
-    for field in ["instances", "testOnly"] {
-        for item in payload
-            .get_mut(field)
-            .and_then(Value::as_array_mut)
-            .into_iter()
-            .flatten()
-        {
-            let Some(call) = item.get_mut("nextCall") else {
-                continue;
-            };
-            let explain = &call["arguments"];
-            let mut instance = json!({"target":explain["target"]});
-            if let Some(destination) = explain.get("destination") {
-                instance["destination"] = destination.clone();
-            }
-            let mut arguments = json!({"schemaVersion":1,"target":explain["rule"],
-                "kind":"rule","instance":instance});
-            for field in ["limit", "workspace", "expectedBasis"] {
-                if let Some(value) = explain.get(field) {
-                    arguments[field] = value.clone();
-                }
-            }
-            *call = json!({"tool":NAME,"arguments":arguments});
-        }
-    }
-}
-
 pub fn applicable(kind: &str, aspect: &str, handler: bool) -> bool {
     // #1705: a rule answers only its rules section.
     if kind == "rule" {
@@ -323,19 +292,12 @@ pub fn entry() -> Value {
             "truncated",
         ],
     );
-    // Reuse the architecture tools' typed failure envelope and add Explore lookup guidance.
-    let rules_check = super::architecture::entries()
-        .into_iter()
-        .find(|entry| entry["name"] == "trellis_rules_check")
-        .expect("rules check entry");
-    let defs = rules_check["outputSchema"]["$defs"]
-        .as_object()
-        .expect("rules check definitions");
-    let mut closure = super::catalog::definition_closure(defs, ["Failure"]);
-    for (name, definition) in super::catalog::reference_definitions() {
-        let shared = closure.entry(name.clone()).or_insert(definition.clone());
-        assert_eq!(*shared, definition, "{name} differs between tools");
-    }
+    // The rules' typed failure envelope, with Explore's lookup guidance.
+    let mut shared = super::catalog::definitions();
+    let failure = shared.remove("ExploreFailure").expect("Explore failure");
+    shared.insert("Failure".into(), failure);
+    let mut closure = super::catalog::definition_closure(&shared, ["Failure"]);
+    closure.extend(super::catalog::reference_definitions());
     // #1852: a compact reference row carries no proof, and leaves out what is empty.
     closure.get_mut("ReferenceItem").expect("reference row")["required"] = json!([
         "document",

@@ -114,6 +114,7 @@ The answer is the #1373 answer, with these differences:
 - `head` in each change means the proposal.
 - A change carries a `nextCall` only when the head has the instance, and the call explains
   it at the head. A change the proposal alone has, such as every `new` one, has none.
+  *Amended by [#1744: usage text for Explore, search and show](../mcp-readonly-pilot-contract/1744-usage-text.md): the call is `trellis_explore` on the rule.*
 - `proposal:{digest:Hash,files:{path,language|null,change:"added"|"modified"|"deleted",evaluated:"source"|"manifest"|"rules"|"ignored"}[]}`
   is added. `digest` is the SHA-256 of the patch's text, and `files` follows the patch's
   section order, a rename's deletion before its addition.
