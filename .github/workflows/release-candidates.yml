@@ -51,25 +51,25 @@ jobs:
       - name: Nonpublishing candidate run
         if: github.event_name != 'push'
         run: echo 'Manual and pull-request candidates do not publish.'
-  # The macOS native suite and the Metal feature tests, one job each: in the candidate's own
-  # job they run into GitHub's 6-hour limit (#1905). Publication needs every one of them.
-  macos-suite:
-    name: macos-suite (${{ matrix.part }})
+  # The native suite on each candidate's platform, and the Metal feature tests. In the candidate's
+  # own job they ran into GitHub's 6-hour limit on macOS and out of memory on Linux (#1905, #1675).
+  # Publication needs every one of these jobs.
+  suite:
     needs: validate
     strategy:
       fail-fast: false
       matrix:
-        # The first three parts are the split rust.yml uses; together they are all of
-        # ./tools/verify's default lanes.
+        os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
+        part: [tests, checks]
+        # Together the two parts are all of ./tools/verify's default lanes.
         include:
-          - part: browser
-            lanes: --lane browser
           - part: tests
             lanes: --lane tests
           - part: checks
-            lanes: --lane lint --lane semantic --lane cohorts --lane checks
-          - part: metal
-    runs-on: macos-15
+            lanes: --lane rust --lane semantic --lane cohorts --lane checks
+          - os: macos-15
+            part: metal
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -87,14 +87,27 @@ jobs:
       - uses: ./.github/actions/install-nextest
       - name: Read pinned inputs
         run: |
-          test "$(uname -m)" = arm64
           echo "TRELLIS_BUILD_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
+      # Compiling the trellis crate's tests can pass a Linux runner's 16 GB of memory and its
+      # built-in swap; the runner is then shut down mid-step (#1675).
+      - name: Add swap for the native suite
+        if: runner.os == 'Linux'
+        run: |
+          sudo fallocate -l 16G /swapfile-native-suite || sudo dd if=/dev/zero of=/swapfile-native-suite bs=1M count=16384 status=none
+          sudo chmod 600 /swapfile-native-suite
+          sudo mkswap /swapfile-native-suite
+          sudo swapon /swapfile-native-suite
+          free -m
       - name: Native suite lanes
         if: matrix.lanes
         run: ./tools/verify ${{ matrix.lanes }}
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pw-browsers
+          TRELLIS_BROWSER_SYSTEM_DEPS: ${{ runner.os == 'Linux' && '1' || '' }}
+      - name: Report swap use
+        if: always() && runner.os == 'Linux'
+        run: grep -E '^pswp(in|out) ' /proc/vmstat
       - name: Metal feature tests
         if: matrix.part == 'metal'
         env:
@@ -134,8 +147,6 @@ jobs:
           python-version: '3.12'
       - name: Install repository-pinned Rust toolchain
         run: rustup show active-toolchain
-      # Cached or installed with retries; fails the job if it cannot be had.
-      - uses: ./.github/actions/install-nextest
       - name: Confirm native target and read pinned inputs
         shell: bash
         run: |
@@ -143,26 +154,6 @@ jobs:
           echo "TRELLIS_BUILD_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
           python3 -c 'import tomllib; print("RELEASE_VERSION=" + tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])' >> "$GITHUB_ENV"
-      # The native suite builds its tests and rust lanes at once, and their compiles of the
-      # trellis crate alone peak at or above the Linux runners' 16 GB memory and built-in swap;
-      # the runner is then shut down mid-step (#1675), on arm every time and on x86_64 at
-      # times. Extra swap carries the peak.
-      - name: Add swap for the native suite
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          sudo fallocate -l 16G /swapfile-native-suite || sudo dd if=/dev/zero of=/swapfile-native-suite bs=1M count=16384 status=none
-          sudo chmod 600 /swapfile-native-suite
-          sudo mkswap /swapfile-native-suite
-          sudo swapon /swapfile-native-suite
-          free -m
-      # On macOS the macos-suite jobs run it.
-      - name: Native suite
-        if: runner.os == 'Linux'
-        run: ./tools/verify
-        env:
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pw-browsers
-          TRELLIS_BROWSER_SYSTEM_DEPS: '1'
       - name: Build macOS release candidate (Metal enabled)
         if: runner.os == 'macOS'
         env:
@@ -230,7 +221,7 @@ jobs:
     # Without a status function in `if`, a needed job that failed, was cancelled or was skipped
     # skips this one.
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: [validate, macos-suite, candidate]
+    needs: [validate, suite, candidate]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

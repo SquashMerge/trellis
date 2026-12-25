@@ -25,15 +25,17 @@ userspace. The ARM64 macOS build sets deployment target 14.0 and includes Metal 
 automatic CPU fallback. Hosted native smoke runs on the workflow's macOS runner;
 it is not a claim of a separate macOS 14 execution test.
 
-On Linux the native suite runs in the target's own job. On macOS it runs beside the
-target's job, in the `macos-suite` jobs: `browser`, `tests` and `checks` together run every
-default lane of `./tools/verify`, and `metal` runs clippy and the tests with the Metal feature.
+The native suite runs beside the build, in the `suite` jobs. Each target's platform has two,
+`tests` and `checks`, which together run every default lane of `./tools/verify`. macOS has a third,
+`metal`, which runs clippy and the tests with the Metal feature.
 
 Only a pushed `v<Cargo package version>` tag can publish to GitHub Releases on
 `SquashMerge/trellis`. The tag must match the checked-out package version exactly.
-Publication waits for all three target rows and every `macos-suite` job to succeed (a
-skipped or cancelled job blocks it like a failed one) and attaches the targets'
-archives, per-archive SHA-256 checksums and build provenance. Manual and
+Publication waits for all three target rows and every `suite` job. A job that
+failed, was cancelled or was skipped blocks it. Publication then attaches the targets'
+archives, per-archive SHA-256 checksums and build provenance. If a job got no hosted
+runner (GitHub cancels it after 15 minutes) or lost its runner, use "Re-run failed jobs"
+on the same tag run: the jobs that passed keep their results. Manual and
 pull-request runs remain CI candidates; they cannot publish. See the
 [owner ruling](https://github.com/SquashMerge/trellis/issues/338#issuecomment-6415629491).
 

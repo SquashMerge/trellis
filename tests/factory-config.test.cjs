@@ -659,10 +659,15 @@ test("a release waits for every job of its workflow", () => {
     assert.doesNotMatch(job, /continue-on-error/, name);
     if (name !== "publish") assert.doesNotMatch(job, /^    if:/m, name);
   }
-  // The macOS parts run what ./tools/verify runs by default; `rust` is lint and browser.
-  const lanes = [...jobs.get("macos-suite").matchAll(/--lane (\w+)/g)].map((match) => match[1]);
+  // Each candidate's platform runs the suite, whose parts are ./tools/verify's default lanes.
+  const suite = jobs.get("suite");
+  const runners = [...jobs.get("candidate").matchAll(/- os: (\S+)/g)].map((match) => match[1]);
+  assert.equal(runners.length, 3);
+  assert.deepEqual(suite.match(/^        os: \[(.*)\]$/m)[1].split(", ").sort(), runners.sort());
+  assert.deepEqual(suite.match(/^        part: \[(.*)\]$/m)[1].split(", ").sort(), [...suite.matchAll(/- part: (\w+)\n +lanes:/g)].map((match) => match[1]).sort());
+  const lanes = [...suite.matchAll(/--lane (\w+)/g)].map((match) => match[1]);
   const defaults = readFileSync(join(ROOT, "tools/verify"), "utf8").match(/^default_lanes="(.*)"$/m)[1];
-  assert.deepEqual(lanes.sort(), defaults.replace("rust", "lint browser").split(" ").sort());
+  assert.deepEqual(lanes.sort(), defaults.split(" ").sort());
 });
 
 // A pull request that changes an input of the resident-driver qualification must re-run it
