@@ -1,74 +1,22 @@
 # Candle model parity (#211, slice 1)
 
-This slice is a standalone runtime and parity proof. It does not add search to the daemon,
-indexes or MCP. The model is local and explicitly supplied. There is no model download in
-Trellis and no bundled weights.
+How to verify Trellis's Rust/Candle `voyage-4-nano` runtime against the saved Python reference vectors. Re-run full CPU and Metal parity whenever the model pin, Candle version, or embedding code changes (not on every release; see [releases.md](releases.md)).
 
-## Pinned model
+Trellis never bundles weights. For end-user model installation and daemon search configuration, see [Local semantic-search cache](semantic-search-local-cache.md). For the reference corpus manifest and rebuild steps, see [semantic-search-eval/README.md](semantic-search-eval/README.md#parity-reference-corpus).
 
-`voyageai/voyage-4-nano@5fb34e870f49f19e79c94d5e118f5ee730133279` (Apache-2.0).
-The start-of-work upstream comparison with the evaluation revision
-`433ece5e27a1611e9360dd7134ecaaf79fb3681d` found only a README change.
-Weight, tokenizer, custom modelling code and pooling/config identities were unchanged.
+## When to run and how to pass (owner-ratified regression rule)
 
-The runtime verifies the supported files before loading them. The weight SHA-256 is
-`3dae0c63c81dcab79ac213af331940a1bf2b8a53ec8646be878552890291ad30`.
-A user must provide a directory containing the pinned files; a missing or different model
-is unavailable, not a request to fetch one. The custom Python file is provenance only:
-Trellis never executes it.
+The [owner ruling on #211](https://github.com/SquashMerge/trellis/issues/211#issuecomment-6405701173) and [#337](https://github.com/SquashMerge/trellis/pull/337#issuecomment-6405701393) accepts production card form **`c`** under three mandatory conditions:
 
-The Rust port uses Candle core/nn **0.11.1** and tokenizers **0.23.2**. Candle's public
-Qwen3 model exposes only causal attention, so a small private adaptation supplies the
-bidirectional key-padding mask. It retains the explicit 128-wide heads, per-head Q/K
-normalization, split-half RoPE and learned tokenwise 1024→2048 projection. Masked mean pooling
-includes prompt tokens. Normalization follows pooling. There is no KV cache or generation.
+1. **Every** card vector (`6,722` cards) has cosine similarity **≥ 0.999** against the saved reference (an average does not satisfy this rule).
+2. **Recall@10 and MRR do not regress** on the full `50`-query #214 evaluation set, comparing candidate documents and queries against saved reference documents and queries using full-`2048` float vectors.
+3. **Both CPU and Metal pass**, recorded separately. Metal parity must run on a real Metal device and fail if Metal is unavailable; CPU fallback cannot satisfy Metal parity.
 
-Production output is **1024-dimensional int8**. The 2048-dimensional floating-point
-intermediate is exposed only with `test-support`, for comparison with the saved Python
-vectors. It is not a full-dimension product mode.
+Earlier `0.07`/`0.08` thresholds are superseded. Forms `a` and `b`, Recall@5, query cosine, subgroup metrics, and cross-arms are diagnostics only, not acceptance gates.
 
-## Input and compute bounds
+### Commands
 
-- At most **16 inputs per call** and **512 tokens including the prompt**.
-- Before tokenization, text is cut at a UTF-8 boundary to **16,384 bytes**. This bound is a
-  slice-1 implementation choice; the largest saved benchmark card is 3,811 bytes, so it
-  does not change the parity inputs.
-- Query and document prompts retain their exact trailing space. Whole prompted strings are
-  trimmed as in SentenceTransformer before tokenization. Padding is on the right and excluded
-  from attention and pooling. There is no BOS/EOS insertion.
-- CPU is explicit; Metal requires `--features metal`. There is no backend fallback. The
-  initial port uses float32 compute; the saved vectors, not an assumption about the original
-  loaded weight dtype, decide whether it passes parity.
-- The token-embedding table is stored in the file's bf16, and gathered rows are widened to
-  f32 before layer 0, so compute stays float32 (#1247).
-- Cancellation is checked around bounded batches. Runtime failures and batch panics are typed.
-  Daemon job ownership and lazy model lifetime are integration work, not enabled here.
-
-## Int8 arithmetic
-
-The new combined 1024/int8 representation takes the prefix and computes maxabs/127,
-then coordinate/scale in f64, followed by ties-to-even rounding. A materialized prefix
-L2 normalization is unnecessary: it cancels in that scale, and retrieval normalizes the
-stored int8 direction. This deliberately avoids a dependency on BLAS reduction order.
-It is a new measurement, not byte parity with historical full2048 document-int8.
-
-An initial exact test against NumPy f32 prefix normalization failed at two half-step
-coordinates. The failure is retained as evidence. An independent scalar calculation
-confirmed both rounding paths were internally correct. The final arithmetic removes
-that redundant reduction; exact integer assertions remain.
-
-## Two different verification claims
-
-The committed small fixture contains real saved input strings and reference vectors.
-Offline tests check postprocessing and tiny deterministic architecture cases through the
-same attention/model code. They do **not** establish full Voyage-model inference parity:
-that requires the external weights. No test compares a reference with itself and calls
-that model parity.
-
-Before accepting this slice, run the explicit real-model utility on every saved card and
-all current queries. Keep the full corpus and weights outside Git. The utility takes JSONL
-rows `{ "id": "...", "kind": "document" | "query", "text": "..." }` and writes ordered
-`{ "id": "...", "vector": [...] }` rows. It never overwrites the reference arrays.
+1. **Generate candidate vectors** for form `c` and `queries` on **both `cpu` and `metal`** using `examples/semantic_search_parity.rs` (reads JSONL `{ "id", "kind": "document" | "query", "text" }` and writes `{ "id", "vector" }` in saved order without modifying reference arrays; optional `--document-batch-shape serial|bucketed`, default `serial`):
 
 ```sh
 cargo run --locked --release --features test-support,metal \
@@ -77,15 +25,9 @@ cargo run --locked --release --features test-support,metal \
   --input /absolute/parity-inputs/c.jsonl --output /absolute/candidate/c.jsonl
 ```
 
-Run it for the chosen form `c` and `queries` on **both CPU and Metal**. Forms `a`
-and `b` are optional diagnostics, not acceptance gates. Prepare inputs directly from current
-`results/cards.jsonl` and `eval/queries.json`, preserving their line/array order. Use the
-**current** `results/emb` arrays, not older result directories. The evidence root, its location,
-its manifest and how to rebuild it are in
-[semantic-search-eval/README.md](semantic-search-eval/README.md#parity-reference-corpus).
+Prepare inputs directly from current `results/cards.jsonl` and `eval/queries.json` in exact saved order, and compare against current `results/emb` arrays.
 
-The offline checker uses NumPy in the evaluation's own Python environment; Python only
-analyzes vectors and does not load or run the model:
+2. **Check parity offline** with the evaluation venv's NumPy (Python analyzes vectors only; it does not load the model):
 
 ```sh
 /path/to/evaluation/venv/bin/python tools/semantic-search/check-parity.py \
@@ -95,42 +37,7 @@ analyzes vectors and does not load or run the model:
   --output /absolute/parity-result.json
 ```
 
-Use `/tmp/trellis-factory-verify.lock` only for timed performance measurements and
-full `./tools/verify`, acquiring it before the deadline. Numerical parity, inference,
-focused tests, clippy and reference-vector analysis run unlocked with bounded commands.
-Use an isolated Cargo target and preserve failed inputs/results. Record source and lockfile
-hashes, model pin, backend, dtype, prompts and batch policy with the run.
-
-### Owner-ratified regression test
-
-The [owner ruling on #211](https://github.com/SquashMerge/trellis/issues/211#issuecomment-6405701173)
-and [#337](https://github.com/SquashMerge/trellis/pull/337#issuecomment-6405701393)
-accepts the chosen card form **`c`** with this regression rule:
-
-1. **Every** card vector has cosine **≥0.999** against the pinned saved reference;
-   an average cannot satisfy this check.
-2. **Recall@10 and MRR do not regress** on the complete #214 evaluation set.
-   Compare actual candidate documents and queries with the saved reference documents
-   and queries using full-2048 float vectors.
-3. Both checks pass on **CPU and Metal**, recorded separately.
-
-The checker implements this rule against the saved vectors. Run the checker once for
-each backend's actual form-`c` output. Its self-test covers metric regressions and the
-per-card criterion without claiming small synthetic data proves full-model parity.
-Keep this external-model regression test for future runtime changes.
-
-The earlier **0.07/0.08 thresholds are superseded** and are not acceptance limits.
-Form `a`'s one-query rank 9→11 slip is out of scope because that card form is not used.
-Recall@5, query cosine, subgroup metrics, other card forms and document/query cross-arms
-remain diagnostics; they do not add acceptance gates.
-
-The historical benchmark measured full-2048 document-only int8 and float-prefix-1024
-separately. It did **not** measure combined 1024/int8 or int8 queries. Report the combined
-representation as a new measurement; do not attribute the old full-dimensional result to it.
-Hybrid fusion tuning and the ratified search contract follow this parity slice.
-
-
-The small external-model fixture test is explicit and fails if provisioning is missing:
+3. **Run the small real-model fixture test** (repeat with `TRELLIS_PARITY_BACKEND=cpu`; ignored by default and fails if the model directory is missing):
 
 ```sh
 TRELLIS_PARITY_MODEL_DIR=/absolute/private/model-directory \
@@ -139,77 +46,45 @@ cargo test --locked --features test-support,metal --test core \
   search_embed::pinned_real_model_matches_saved_fixture -- --exact --ignored --nocapture
 ```
 
-Run with `cpu` as well. The default test lane does not run this external-weight test.
-The always-on `saved_voyage_vectors_match_independent_float64_postprocessing` test compares
-seven saved vectors against an independent Python float64 direct-maxabs oracle.
-The full-corpus utility/checker, not this seven-row test, supplies the all-card claim.
+Keep the full corpus and model weights outside Git. Use an isolated `CARGO_TARGET_DIR`, preserve failed inputs/results, and record source/lockfile hashes, model pin, backend, dtype, prompts, and batch policy with the run. Only timed performance measurements and full `./tools/verify` need the shared verify lock; numerical parity runs unlocked.
+
+**Two separate claims:** Offline tests (`saved_voyage_vectors_match_independent_float64_postprocessing` on `7` saved vectors plus tiny deterministic architecture tests) verify postprocessing and layer logic, **not** full Voyage-model inference parity. Full parity requires the real external weights across all `6,722` cards and `50` queries.
+
+## Pinned model and runtime design
+
+- **Pinned revision:** `voyageai/voyage-4-nano@5fb34e870f49f19e79c94d5e118f5ee730133279` (Apache-2.0). Compared with evaluation revision `433ece5e27a1611e9360dd7134ecaaf79fb3681d`, only the README differed; weights, tokenizer, custom modelling code, and pooling/config files are identical.
+- **Weight SHA-256 (`model.safetensors`):** `3dae0c63c81dcab79ac213af331940a1bf2b8a53ec8646be878552890291ad30`. The runtime verifies supported files before loading and never executes the model's Python file.
+- **Crates:** `candle-core` `0.11.1`, `candle-nn` `0.11.1`, `tokenizers` `0.23.2`. A private Qwen3 adaptation supplies bidirectional key-padding attention (Candle's public Qwen3 is causal-only), keeping `128`-wide heads, per-head Q/K norm, split-half RoPE, learned tokenwise `1024→2048` projection, masked mean pooling over prompt+body tokens, and post-pool normalization (no KV cache or generation).
+- **Output representation:** Production output is `1024`-dimensional `int8`. The `2048`-dimensional float intermediate exists only under `test-support` for parity comparison.
+
+### Input, compute, and int8 rules
+
+- **Bounds:** `MAX_BATCH = 16` inputs per standard call (prepared bucketed document batches allow up to `128` inputs within `8,192` token-work units = `16 × 512`), `512` tokens including prompt, and UTF-8-safe pre-tokenization truncation at `16,384` bytes (the largest saved benchmark card is `3,811` bytes).
+- **Prompts and padding:** Query and document prompts keep their exact trailing space; whole prompted strings are trimmed as in SentenceTransformer before tokenization; padding is right-aligned and excluded from attention and pooling; no BOS/EOS tokens are inserted.
+- **Precision and backend:** CPU is explicit; Metal requires `--features metal` with no silent fallback. Compute runs in `f32`; the token-embedding table stays in `bf16` and widens gathered rows to `f32` before layer 0 (#1247).
+- **Int8 quantization:** Takes the `1024`-dim prefix, computes `maxabs / 127`, scales `coordinate / scale` in `f64`, and rounds ties-to-even (skipping redundant prefix L2 normalization, which cancels in the scale and avoids BLAS reduction-order drift). Retrieval normalizes the stored `int8` direction. Historical benchmarks measured `full-2048` document-only `int8` and float `1024`-prefix separately, not combined `1024/int8` on both documents and queries.
 
 ## Observed results
 
 ### Restored reference, Candle 0.11.1 (#1323)
 
-The reference corpus was rebuilt after the original evidence root was lost; see
-[semantic-search-eval/README.md](semantic-search-eval/README.md#parity-reference-corpus). Its
-cards and all four reference arrays are byte-identical to the pre-loss pins. The full form-`c`
-run was repeated on main at `a1ed290b` (Candle 0.11.1, with #1287's bf16 token table),
-serial batches of 16, f32, inputs in saved order:
+Repeated on `main` at `a1ed290b` (Candle `0.11.1` with #1287 `bf16` token table, serial batches of `16`, `f32`, saved order) against the restored byte-identical reference corpus:
 
-| Backend | Result | Minimum card cosine | Full-vector R@5 / R@10 / MRR (reference 0.44 / 0.56 / 0.28623468) | Query minimum cosine |
+| Backend | Result | Minimum card cosine | Full-vector R@5 / R@10 / MRR (ref `0.44 / 0.56 / 0.28623468`) | Query minimum cosine |
 | --- | --- | --- | --- | --- |
-| Metal | pass | 0.99964637 | 0.44 / 0.56 / 0.28934607 | 0.99993938 |
-| CPU | pass | 0.99964625 | 0.44 / 0.56 / 0.28934607 | 0.99993938 |
+| Metal | pass | `0.99964637` | `0.44 / 0.56 / 0.28934607` | `0.99993938` |
+| CPU | pass | `0.99964625` | `0.44 / 0.56 / 0.28934607` | `0.99993938` |
 
-Every card is at or above 0.999 and recall@10 and MRR don't regress on either backend. The
-values equal the Candle 0.11.0 results below. Combined 1024/int8 on both documents and queries
-measured 0.48 / 0.60 / 0.29600597 on both backends (diagnostic).
+Combined `1024/int8` on both documents and queries measured `0.48 / 0.60 / 0.29600597` on both backends (diagnostic).
 
-### Candle 0.11.0 (#211 slice 1)
+### Historical slice-1 baseline, Candle 0.11.0 (#211)
 
-Release Metal inference covered all **6,722 cards in each form (`a`, `b`, `c`)**
-and 50 queries. Every card exceeded cosine 0.999:
+Release Metal inference covered all `6,722` cards in forms `a`, `b`, and `c` plus `50` queries (full CPU covered form `c` only, with minimum card cosine `0.99964625` and R@5/R@10/MRR `0.44 / 0.56 / 0.28934607`):
 
-| Form | Minimum card cosine | Full-vector R@5 / R@10 / MRR |
+| Form | Minimum card cosine (Metal) | Full-vector R@5 / R@10 / MRR |
 | --- | --- | --- |
-| `a` | 0.99984729 | 0.26 / 0.34 / 0.24631224 |
-| `b` | 0.99930525 | 0.40 / 0.44 / 0.25997247 |
-| `c` | 0.99964637 | 0.44 / 0.56 / 0.28934607 |
+| `a` | `0.99984729` | `0.26 / 0.34 / 0.24631224` (diagnostic; R@10 `0.36→0.34`, MRR `+0.00032145`) |
+| `b` | `0.99930525` | `0.40 / 0.44 / 0.25997247` (diagnostic; MRR `−0.00001315`) |
+| `c` | `0.99964637` | `0.44 / 0.56 / 0.28934607` (accepted; MRR `0.28623468→0.28934607`, query min `0.99993938`) |
 
-Form `a` recall@10 changed from 0.36 to 0.34 (one of 50 queries); its recall@5
-was unchanged and MRR increased by 0.00032145. Form `b` recall@5/10 was unchanged,
-with MRR delta −0.00001315. Both forms are diagnostic and outside the accepted
-form-`c` regression rule.
-For production-form `c`, full-vector recall@5/10 was unchanged from the reference;
-MRR changed from **0.28623468** to **0.28934607**. Query minimum cosine was
-**0.99993938** (diagnostic). Transforming actual vectors to combined 1024/int8
-for both documents and queries measured **0.48/0.60 recall@5/10**, **0.29600597 MRR**.
-This is not the historical int8 result or a separate full-corpus production-int8
-execution; the explicit real-model fixture tests exercise the production API.
-
-Full CPU inference of production-form `c` also covered **6,722 cards and 50
-queries**. Every card exceeded cosine 0.999; minimum **0.99964625**.
-Full-vector recall@5/10 and MRR were **0.44/0.56/0.28934607**.
-CPU forms `a` and `b` were not run; no claim about those forms follows from `c`.
-
-The source, binary, model, input and output hashes, ordered-ID restoration and full
-per-card/per-query reports were kept in a local evidence directory outside Git, which was
-lost with the reference corpus.
-CPU and Metal seven-row model checks
-and explicit real-model fixture tests passed separately. The first full `./tools/verify` passed
-on Rust 1.99.1: all five lanes passed, including 1,510 Rust tests (7 skipped).
-Format checks, default/test-support clippy and separate Metal all-target clippy passed.
-The owner accepted form `c` on both CPU and Metal: every card exceeds 0.999,
-recall@10 is unchanged at 0.56, and MRR improves from 0.28623468 to 0.28934607.
-These measured results satisfy the regression rule above.
-Unlocked numerical inference runs are correctness evidence, not controlled performance
-measurements.
-
-## Branch and contract boundary
-
-The runtime-only slice targets main. Before any schema/index-facing slice, synchronize onto
-main after `feature-scip` merges: main was schema 14 and feature-scip schema 21 at start.
-Do not allocate a parallel schema or native producer number here.
-
-D1–D13 owner rulings still govern later integration. The required record amendments land
-before search is enabled. Counts in the old proposal are stale: at slice-1 start main has
-nine MCP tools plus a prompt, and two existing trigram tables. Search adds a tool and a
-separate head-only BM25 table without deleting either existing table.
+Slice-1 verification also passed `./tools/verify` on Rust `1.99.1` (`1,510` Rust tests, `7` skipped) and standalone Metal clippy. Unlocked inference runs establish numerical correctness, not controlled timing benchmarks.

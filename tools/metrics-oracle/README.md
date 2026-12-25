@@ -1,14 +1,66 @@
 # Manual metrics oracle regeneration
 
-This directory is an independent Cargo workspace; it is not in Trellis dependencies. CI **never** runs regeneration. Commit both lockfiles and reviewed goldens. `regenerate.py` verifies SHA-256 of both committed locks and the adapter git revision before doing any work. `python3 tools/metrics-oracle/regenerate.py` verifies pins without network. `python3 tools/metrics-oracle/regenerate.py --inventory-json` checks and prints the exact 18 repository-relative source paths and stable golden stems without downloading either oracle. `python3 tools/metrics-oracle/regenerate.py --regenerate` builds a fresh external RCA checkout and regenerates both raw outputs for all 18 sources (12 metrics fixtures, two extraction fixtures, four medium-cohort templates), invoking both oracles from the repository root with relative source paths; review all changed JSON and reconcile `comparisons.json` explicitly; regeneration deliberately never rewrites the comparison register. The relative source argument preserves committed Arborist `path` and RCA `name` fields. The external checkout and both Cargo build targets are temporary, outside Trellis source; they are removed after regeneration.
+Standalone Cargo workspace for regenerating reference goldens from two external metrics oracles (`arborist-metrics` and `rust-code-analysis`). It is not part of Trellis's Cargo workspace or dependencies, and **CI never runs regeneration**.
 
-Adapter pin: `https://github.com/StrangeDaysTech/arborist-metrics.git` at `d246d2e465346cbc2a7cc468d34ddbb7d77d5a0a`, with `default-features = false` and `java,python,javascript,rust`. Actual API is `analyze_source` and `FunctionMetrics { name, start_line, end_line, cognitive, cyclomatic, sloc, ... }`; there are no byte spans or lambda rows. Manual invocation from repo root:
+## Commands
+
+Run from the repository root:
+
+- **Verify committed pins offline (no network):**
+
+  ```sh
+  python3 tools/metrics-oracle/regenerate.py
+  ```
+
+  Checks the SHA-256 digests of both committed lockfiles (`tools/metrics-oracle/Cargo.lock` and `tools/metrics-oracle/rust-code-analysis-v0.0.25.Cargo.lock`) and the `arborist-metrics` Git revision before doing any work.
+
+- **List the 18 tracked sources and golden stems offline:**
+
+  ```sh
+  python3 tools/metrics-oracle/regenerate.py --inventory-json
+  ```
+
+- **Regenerate all 18 raw golden pairs (requires network for the fresh RCA clone):**
+
+  ```sh
+  python3 tools/metrics-oracle/regenerate.py --regenerate
+  ```
+
+  Clones `rust-code-analysis` into a temporary directory outside the repository, builds both oracles in temporary build targets, regenerates raw outputs for all `18` sources (`12` metrics fixtures, `2` extraction fixtures, and `4` medium-cohort templates) using repository-relative source paths, and removes the temporary checkout and build targets when done.
+
+## Updating `comparisons.json`
+
+`regenerate.py --regenerate` intentionally never edits `comparisons.json`. After regenerating goldens:
+
+1. Review all changed JSON files under `tests/fixtures/metrics/golden/`.
+2. Capture actual Trellis native facts and compute actual native metrics—never copy oracle values into native columns.
+3. Correlate function rows by exact name and 1-based inclusive physical line boundaries, comparing only metrics and granularities actually emitted by each oracle (RCA file-wide Halstead and MI variants do not substitute for per-declaration metrics).
+4. Reconcile `comparisons.json` explicitly with native scores, fixture-only native syntax IDs, comparable per-function fields, and explained divergences or unavailability.
+5. Commit both lockfiles and the reviewed goldens.
+
+The offline integration test re-extracts all `18` sources and checks every emitted oracle row and registered numeric cell without executing either oracle binary.
+
+## Pinned oracles and manual commands
+
+Always invoke both oracles from the repository root with repository-relative source paths so committed Arborist `path` and RCA `name` fields match.
+
+### `arborist-metrics`
+
+- **Pin:** `https://github.com/StrangeDaysTech/arborist-metrics.git` at `d246d2e465346cbc2a7cc468d34ddbb7d77d5a0a` (`0.1.3`), with `default-features = false` and features `java`, `python`, `javascript`, `rust`.
+- **Committed lockfile SHA-256 (`tools/metrics-oracle/Cargo.lock`):** `adb7081bf5aa0cd44dbc7044656c1c0ef75d99e75cb3cbff2d8253b2dd1e5682`.
+- **API notes:** Uses `analyze_source` and `FunctionMetrics { name, start_line, end_line, cognitive, cyclomatic, sloc, ... }`; emits no byte spans or lambda rows.
 
 ```sh
 cargo run --locked --manifest-path tools/metrics-oracle/Cargo.toml --release -- rust tests/fixtures/metrics/rust/controls.rs
 ```
 
-RCA v0.0.25 is exactly `57ab3973b53e7bf392d925cd5e6c6e889b8c22c0`. Make a fresh checkout **outside** this repository. The committed `rust-code-analysis-v0.0.25.Cargo.lock` is the upstream workspace's lock; generating a fresh lock during regeneration is forbidden. The first `cargo generate-lockfile --manifest-path <RCA_CHECKOUT>/Cargo.toml` selected an incompatible second tree-sitter version through RCA's unconstrained `tree-sitter-rust` dependency. During initial lock creation only, `cargo update --manifest-path <RCA_CHECKOUT>/Cargo.toml -p tree-sitter@0.27.1 --precise 0.20.9` removed it; this exact resulting lock built RCA. No upstream files were changed in the repository.
+### `rust-code-analysis` (RCA v0.0.25)
+
+- **Pin:** `https://github.com/mozilla/rust-code-analysis.git` at `57ab3973b53e7bf392d925cd5e6c6e889b8c22c0` (`0.0.25`).
+- **Committed lockfile SHA-256 (`tools/metrics-oracle/rust-code-analysis-v0.0.25.Cargo.lock`):** `69c4a0417d22f15143a3683060132421f9add3550ba53f2d43861a94850c9379`.
+- **Lockfile rule:** Always copy the committed `rust-code-analysis-v0.0.25.Cargo.lock` into the temporary checkout; generating a fresh lockfile during regeneration is forbidden. (During initial lock creation, `cargo generate-lockfile` picked an incompatible `tree-sitter@0.27.1` through `tree-sitter-rust`; `cargo update -p tree-sitter@0.27.1 --precise 0.20.9` produced the committed lock without modifying any upstream file.)
+
+Make the temporary checkout outside the repository and verify `HEAD` matches `57ab3973b53e7bf392d925cd5e6c6e889b8c22c0` before copying the lockfile and building:
 
 ```sh
 git clone https://github.com/mozilla/rust-code-analysis.git <RCA_CHECKOUT>
@@ -19,4 +71,4 @@ cargo build --locked --manifest-path <RCA_CHECKOUT>/Cargo.toml -p rust-code-anal
 <RCA_CHECKOUT>/target/release/rust-code-analysis-cli --metrics --output-format json --paths tests/fixtures/metrics/rust/controls.rs
 ```
 
-The checkout HEAD must match the printed revision before copying/building. Run both oracle commands for all reviewed fixtures. RCA produces a file-level unit record and nested `spaces`: compare only metrics and granularity actually emitted, and require exact name and inclusive line boundaries to correlate function spaces. RCA MI variants and file-wide Halstead cannot stand in for per-declaration metrics. `comparisons.json` records actual native-derived scores, stable fixture-only native syntax IDs, every emitted comparable per-function field and explained differences or concrete unavailability. The offline integration test re-extracts all 18 sources and checks every emitted oracle row and every registered numeric cell without running these oracle binaries. Do not regenerate this register by copying oracle values into native columns; first capture actual native facts and compute actual metrics, then correlate by exact name and 1-based inclusive physical lines.
+RCA emits a file-level unit record with nested `spaces`.
