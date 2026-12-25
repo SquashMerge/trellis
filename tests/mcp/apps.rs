@@ -566,7 +566,24 @@ async fn endpoints_after_the_rules_file_is_removed_answer_the_unruled_core() {
     let ruled = endpoints(&mut session, ".", "workspace", (0, 50));
     assert_eq!(ruled["meta"]["endpoints"]["query"]["extracted"], true);
     assert!(!rows(&ruled, "endpoint").is_empty());
+    // No core without rules can be published until `release` goes.
+    let scheduler = checkout.runtime().await.browser_scheduler().unwrap();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    scheduler.set_architecture_hook_for_tests(std::sync::Arc::new(move |point| {
+        if point == "architecture_apps" {
+            let _ = held
+                .lock()
+                .unwrap()
+                .recv_timeout(trellis::testing::HANG_BACKSTOP);
+        }
+    }));
     fs::remove_file(checkout.identity.root.join(".trellis/rules.toml")).unwrap();
+    // The ruled core is still published, and must not answer for the missing rules file.
+    let early = session.explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
+        "aspects":["endpoints"],"detail":"full"}));
+    assert_eq!(early["error"]["code"], "building", "{early}");
+    drop(release);
     checkout.built().await;
     let removed = endpoints(&mut session, ".", "workspace", (0, 50));
     let meta = &removed["meta"]["endpoints"]["query"];
