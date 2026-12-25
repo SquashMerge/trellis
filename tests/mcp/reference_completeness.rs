@@ -648,3 +648,156 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
     assert_eq!(completeness["status"], "partial", "{answer}");
     assert!(none(completeness), "{answer}");
 }
+
+/// #1863: `paths` that leave out the target's own file leave `source`, `declaration` and a
+/// symbol's `rules` nothing to read. Each says so and is partial, with one warning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_sections_that_paths_leave_empty_say_so() {
+    let mut files = crate::explore_catalog::files();
+    files.push(("web/empty.js", ""));
+    let checkout = Checkout::with_files(&files).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    for detail in ["compact", "full"] {
+        for (target, kind, aspect) in [
+            ("src/main.rs::health", "symbol", "source"),
+            ("src/main.rs", "file", "source"),
+            ("GET /health", "endpoint", "source"),
+            ("src/main.rs::health", "symbol", "declaration"),
+            ("src/main.rs", "file", "declaration"),
+            ("src", "directory", "declaration"),
+            ("server", "layer", "declaration"),
+            ("srv", "app", "declaration"),
+            ("src/main.rs::health", "symbol", "rules"),
+        ] {
+            for (paths, empty) in [
+                (json!(["nowhere/**"]), true),
+                (json!(["web/**"]), true),
+                (json!(["src/**"]), false),
+                (json!([]), false),
+            ] {
+                let answer = session.explore(json!({"schemaVersion":1,"target":target,
+                    "kind":kind,"aspects":[aspect],"detail":detail,"paths":paths}));
+                success(&answer);
+                let read = section(&answer, aspect);
+                assert_eq!(read["page"]["total"] == 0, empty, "{answer}");
+                let message =
+                    format!("`{aspect}` is empty: `paths` leave out every file of the target.");
+                let expected = match (empty, detail) {
+                    (false, _) => vec![],
+                    (true, "full") => vec![json!({"code":"noFileSelected","message":message,
+                        "provenanceId":null})],
+                    (true, _) => vec![json!({"code":"noFileSelected"})],
+                };
+                assert_eq!(warned(&answer, "noFileSelected"), expected, "{answer}");
+                if empty {
+                    assert_eq!(answer["partial"], true, "{answer}");
+                }
+                if empty && detail == "full" {
+                    assert_eq!(read["meta"]["labels"]["partial"], true, "{answer}");
+                }
+            }
+        }
+        // A file that is empty was read.
+        for paths in [json!([]), json!(["web/**"])] {
+            let answer = session.explore(json!({"schemaVersion":1,"target":"web/empty.js",
+                "kind":"file","aspects":["source"],"detail":detail,"paths":paths}));
+            success(&answer);
+            assert_eq!(section(&answer, "source")["page"]["total"], 0, "{answer}");
+            assert!(!codes(&answer).contains(&"noFileSelected"), "{answer}");
+            assert_ne!(answer["partial"], true, "{answer}");
+        }
+        // Of several sections, each one's own labels say which had no file: `callers` searched
+        // another file of the language.
+        let answer = session.explore(
+            json!({"schemaVersion":1,"target":"src/main.rs::health","kind":"symbol",
+            "aspects":["declaration","source","callers","callees","rules"],"detail":detail,
+            "paths":["src/lib.rs"]}),
+        );
+        success(&answer);
+        for (aspect, empty) in [
+            ("declaration", true),
+            ("source", true),
+            ("callers", false),
+            ("callees", true),
+            ("rules", true),
+        ] {
+            let labels = &section(&answer, aspect)["meta"]["labels"];
+            assert_eq!(
+                warned(labels, "noFileSelected").len(),
+                usize::from(empty),
+                "{aspect}: {answer}"
+            );
+        }
+    }
+}
+
+/// The warnings of an envelope or of a section's labels that have `code`.
+fn warned(labels: &Value, code: &str) -> Vec<Value> {
+    let warnings = labels["warnings"].as_array().into_iter().flatten();
+    warnings
+        .filter(|warning| warning["code"] == code)
+        .cloned()
+        .collect()
+}
+
+/// #1863: over an index without files, no Explore relation is complete. Without `paths`, the
+/// workspace's says what `trellis_references` says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_relations_over_an_empty_index_are_not_complete() {
+    let empty = Checkout::with_files(&[
+        ("README.md", "nothing to index\n"),
+        (
+            ".trellis/rules.toml",
+            "version = 1\n[layers.core]\norder = 1\npaths = [\"src/**\"]\n",
+        ),
+    ])
+    .await;
+    let classic = references(
+        &mut empty.session(ToolSet::All),
+        json!({"groupBy":"package"}),
+    );
+    let mut session = empty.session(ToolSet::Explore);
+    for (target, kind, aspect, views) in [
+        (".", "workspace", "structure", &["out"][..]),
+        ("core", "layer", "structure", &["out"][..]),
+        ("core", "layer", "references", &["out", "in"][..]),
+        ("core", "layer", "rules", &["users"][..]),
+    ] {
+        for (paths, detail) in [
+            (json!([]), "compact"),
+            (json!(["src/**"]), "compact"),
+            (json!([]), "full"),
+            (json!(["src/**"]), "full"),
+        ] {
+            let answer = session.explore(json!({"schemaVersion":1,"target":target,"kind":kind,
+                "aspects":[aspect],"detail":detail,"paths":paths}));
+            success(&answer);
+            for view in views {
+                let header = &section(&answer, aspect)["meta"]["references"][view];
+                if detail == "compact" {
+                    assert_eq!(header["status"], "partial", "{answer}");
+                    let limits = header["limits"].as_array().unwrap();
+                    assert!(limits.contains(&json!("indexEmpty")), "{answer}");
+                    continue;
+                }
+                let completeness = &header["completeness"];
+                assert_eq!(completeness["status"], "partial", "{answer}");
+                assert_eq!(completeness["note"], "The index has no files.", "{answer}");
+                assert_eq!(completeness["truncated"], false, "{answer}");
+                if kind == "workspace" && paths == json!([]) {
+                    assert_eq!(completeness, &classic["data"]["completeness"], "{answer}");
+                }
+            }
+            let none = json!({"code":"noFileSelected","message":"The index has no files.",
+                "provenanceId":null});
+            let (full, compact) = if detail == "full" {
+                (vec![none], vec![])
+            } else {
+                (vec![], vec![json!({"code":"indexEmpty"})])
+            };
+            assert_eq!(warned(&answer, "noFileSelected"), full, "{answer}");
+            assert_eq!(warned(&answer, "indexEmpty"), compact, "{answer}");
+            assert_eq!(answer["partial"], true, "{answer}");
+        }
+    }
+}

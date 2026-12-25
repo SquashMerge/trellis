@@ -66,7 +66,8 @@ envelope only.
 | `unreadRulesFiles` | rules: nested rules files not read, as the file above absorbs their workspace | files |
 | `staleEvidence` | a row, or a document the section read, rests on evidence that isn't current | none |
 | `staleTarget`, `bindingAmbiguous`, `syntaxOnly` | as before | none |
-| `noFileSelected` | `paths` left a relation no file to search (#1856) | none |
+| `noFileSelected` | `paths` left a relation no file to search (#1856), or left `source`, `declaration` or a symbol's `rules` no file of the target to read (#1863) | none |
+| `indexEmpty` | a relation had no file to search, because the index has none, with or without `paths` (#1863) | none |
 | `coverageIncomplete` | partial for a reason no other code gives | none |
 
 - **Every partial section has a code**, or is truncated, which `truncated`,
@@ -79,9 +80,13 @@ envelope only.
   no news by itself. What the answer counts as not read or not judged has its own code beside
   it. An endpoint's `callees` can be `complete` for the handler that was found: the code is
   about finding it.
-- Neither `closureCallsLeftOut` nor `closureTarget` comes with `noFileSelected`: nothing was
-  searched.
-- The relation `noFileSelected` concerns has `noFileSelected` in its `limits`.
+- Neither `closureCallsLeftOut` nor `closureTarget` comes with `noFileSelected` or
+  `indexEmpty`: nothing was searched. The list's `completeness.truncated` is then false in full
+  detail.
+- The relation `noFileSelected` or `indexEmpty` concerns has that code in its `limits`. A
+  section that had no file of the target to read has no `limits`. With several sections, its own
+  `meta.labels.warnings` has the code; with one, the envelope's `warnings` does.
+  *Amended by [#1863: an empty index, and sections that `paths` leave empty](1863-explore-empty-paths.md#compact-answers).*
 - Counts of the same code add up across an envelope's sections. A document that several
   sections count is counted once for each.
 
@@ -168,8 +173,9 @@ opens the group. Only its type, `view` and an external target's shared fields ca
   Its `apps` and `noApp`, the same counts for each app, are full-only. Of its `limitations`,
   those with a count are the codes above, and the fixed texts are full-only.
   `governance` keeps `layerPolicy`, any denied packages and `verdicts`.
-- **`meta.endpoints.query`** is `{extracted}`. **`meta.source`** is `{path, totalLines}`,
-  with `contentHash:null` when `paths` left the file out: it wasn't read, so it isn't empty.
+- **`meta.endpoints.query`** is `{extracted}`. **`meta.source`** is `{path, totalLines}`.
+  When `paths` left the file out, `noFileSelected` says that it wasn't read
+  ([#1863](1863-explore-empty-paths.md#compact-answers)).
   **`meta.metrics.partialFileCount`** is there when it isn't zero.
 - **`data.omitted`** lists the sections that weren't asked for in one entry,
   `{reason:"not_requested", aspects:[…]}`, after the others.

@@ -1052,7 +1052,9 @@ pub(super) fn sequence_calls(
         .get(&view.seed.id)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    if let Some(reason) = syntax_fallback(semantic, seed_calls, &key.path, &mut source)? {
+    if let Some(reason) =
+        syntax_fallback(semantic, seed_calls, &document, &view.seed.id, &mut source)?
+    {
         let documents = std::mem::take(&mut view.semantic.documents);
         view.semantic = SequenceSemantic::syntax(Some(reason));
         view.semantic.documents = documents;
@@ -1238,16 +1240,45 @@ fn seed_gaps(
     Ok(())
 }
 
+/// Whether one of `calls` has a fresh selected binding; `stale` is set when one has a stale one.
+fn calls_are_fresh<'a>(
+    semantic: &SemanticDocument,
+    calls: impl IntoIterator<Item = &'a crate::native_records::Call>,
+    source: &mut dyn GraphSource,
+    stale: &mut bool,
+) -> Result<bool> {
+    for call in calls {
+        match crate::graph_query::call_disposition(Some(semantic), call, source)
+            .map_err(engine_error)?
+            .selected
+        {
+            Some((_, proof))
+                if proof.freshness == sem::Freshness::Fresh
+                    || semantic.projection.is_some()
+                        && proof.freshness != sem::Freshness::Stale =>
+            {
+                return Ok(true);
+            }
+            Some(_) => *stale = true,
+            None => {}
+        }
+    }
+    Ok(false)
+}
+
 /// Why a seed with a selected producer still shows syntax (#522): its coverage is not
-/// usable, or none of its measured calls has a fresh selected binding. One fresh binding
-/// is enough to enrich; the others then keep their own stale or missing boundaries.
+/// usable, or none of its measured calls, or of its closures' (#1881), has a fresh selected
+/// binding. One fresh binding is enough to enrich; the others then keep their own stale or
+/// missing boundaries.
 fn syntax_fallback(
     semantic: &SemanticDocument,
     calls: &[crate::native_records::Call],
-    path: &str,
-    source: &mut dyn GraphSource,
+    document: &DocumentFacts,
+    seed: &str,
+    source: &mut SnapshotGraphSource<'_>,
 ) -> Result<Option<String>> {
     use sem::CoverageState;
+    let path = &semantic.coverage.document_path;
     let coverage = &semantic.coverage;
     if !coverage.selected {
         return Ok(Some(format!(
@@ -1268,21 +1299,16 @@ fn syntax_fallback(
         return Ok(None);
     }
     let mut stale = false;
-    for call in calls {
-        match crate::graph_query::call_disposition(Some(semantic), call, source)
-            .map_err(engine_error)?
-            .selected
-        {
-            Some((_, proof))
-                if proof.freshness == sem::Freshness::Fresh
-                    || semantic.projection.is_some()
-                        && proof.freshness != sem::Freshness::Stale =>
-            {
-                return Ok(None);
-            }
-            Some(_) => stale = true,
-            None => {}
-        }
+    if calls_are_fresh(semantic, calls, source, &mut stale)? {
+        return Ok(None);
+    }
+    let closures = crate::closures::Closures::new(document.declarations.values(), &mut || {
+        Ok(source.source_bytes(&document.key)?.map(Into::into))
+    })?;
+    let closures = closures.within(seed);
+    let inner = closures.iter().filter_map(|id| document.calls.get(*id));
+    if calls_are_fresh(semantic, inner.flatten(), source, &mut stale)? {
+        return Ok(None);
     }
     Ok(Some(if stale {
         format!(
