@@ -11,14 +11,21 @@ choose it:
    [grade hook](#grade-each-turn), which checks each agent turn against the
    rules.
 
+Run this inside your repository, then see [After installing](#after-installing):
+
 ```sh
-trellis install --agents claude,codex          # this checkout (project scope)
-trellis install --agents claude --hooks        # also both hooks
-trellis install --agents claude --hooks grade --fail-on new  # only the grade hook, blocking
-trellis install --agents claude,codex --global # every project (user scope)
-trellis uninstall --agents codex               # remove what install wrote
-trellis doctor                                 # read-only report
+trellis install --agents claude,codex
 ```
+
+Other commands:
+
+| Command | What it does |
+|---|---|
+| `trellis install --agents claude --hooks` | Also adds both hooks |
+| `trellis install --agents claude --hooks grade --fail-on new` | Adds only the grade hook, blocking |
+| `trellis install --agents claude,codex --global` | Sets up every project (user scope) |
+| `trellis uninstall --agents codex` | Removes what install wrote |
+| `trellis doctor` | Prints a read-only report |
 
 ## How it works
 
@@ -223,7 +230,7 @@ Put this in `.agents/mcp_config.json` at the repository root, or in `~/.gemini/c
 
 Observed limits in `agy` 1.6.1:
 
-- **Long answers spill to a file:** a 5 KB answer was shown inline, while a 12 KB answer was saved to a file for the agent to read. Compact `trellis_explore` pages under `--text-results` stay under 10 KB so they display inline.
+- **Long answers spill to a file:** a 5 KB answer was shown inline, while a 12 KB answer was saved to a file for the agent to read. Compact `trellis_explore` pages under `--text-results` normally stay under 10 KB so they display inline.
 - **File reads stop at 46,080 bytes:** `agy` tells the agent when a read is truncated so it can continue from the offset; no rows are lost.
 - **Timeouts:** documented defaults are 3 minutes per call and 5 minutes to connect.
 
@@ -243,7 +250,7 @@ Clients with MCP Events receive pushed notifications when semantic evidence beco
 - **Limits:** sessions stay in memory for 1 hour after their last poll (at most 32 sessions daemon-wide). At most 16 events are printed per poll. `--format json` prints a JSON array of `{name, timestamp, message}`.
 - **Read-only:** never starts the daemon and never starts a producer. Events arrive only while the checkout is active (for example, through MCP or the web app).
 
-**Claude Code manual setup** (or run `trellis install --agents claude --hooks events`): add to `.claude/settings.json` in the repository. `--hook-input` reads `session_id` from stdin JSON (at most 64 KiB), and `|| true` ensures a stopped daemon never blocks a prompt:
+**Claude Code manual setup** (or run `trellis install --agents claude --hooks events`): add to `.claude/settings.local.json` in the repository. Keep that file and the `# trellis:events` ending: `install`, `doctor` and `uninstall` find the hook by them. `--hook-input` reads `session_id` from stdin JSON (at most 64 KiB), and `|| true` ensures a stopped daemon never blocks a prompt:
 
 ```json
 {
@@ -253,7 +260,7 @@ Clients with MCP Events receive pushed notifications when semantic evidence beco
         "hooks": [
           {
             "type": "command",
-            "command": "/absolute/path/to/trellis events pending --hook-input --workspace /absolute/path/to/repo 2>/dev/null || true",
+            "command": "/absolute/path/to/trellis events pending --hook-input --workspace /absolute/path/to/repo 2>/dev/null || true # trellis:events",
             "timeout": 10
           }
         ]
@@ -279,9 +286,9 @@ Trellis: JavaScript semantic evidence is fresh at index revision 42 (it was poss
 - **Scope:** grades the entire working tree (committed or uncommitted), including any edits you make in your editor during the turn.
 - **Long turns and bounds:** the daemon keeps up to 32 turn baselines in memory (1-hour idle TTL) and borrows up to 4 full starting rules results so long turns grade reliably. Past 4 borrowed results, a baseline keeps only its starting revision, which Trellis retains for about 15 minutes after the first edit; a longer turn then reports `turn start no longer retained`.
 - **Workspace and timeout:** reads `cwd` from hook stdin JSON (up to 1 MiB) so it follows an agent into a worktree; `--workspace` is a fallback when `cwd` is absent. `--wait-secs` bounds the stop wait (default `30`, range `1`–`120`). Set each hook's client `timeout` above Trellis's bound (`10` s for prompt/start hooks whose bound is 2 s; `45` s for stop hooks with default 30 s wait).
-- **Claude Code subagents:** `SubagentStart` and `SubagentStop` grade each subagent by `agent_id`. Concurrent subagents in the same checkout cannot be isolated from one another, and a subagent using `isolation: worktree` may still report the main checkout's `cwd` to hooks.
+- **Claude Code subagents:** `SubagentStart` and `SubagentStop` grade each subagent by `agent_id`. Subagents in the same checkout can't be told apart: each one's report covers every edit made in that checkout while it ran, and the main agent's `Stop` report covers them again. A subagent with `isolation: worktree` may still report the main checkout's `cwd` to hooks, so it may be graded there or get `no turn baseline`.
 
-**Claude Code manual setup** (or run `trellis install --agents claude --hooks grade`; keep the `# trellis:grade` marker so `install`, `uninstall`, and `doctor` recognize each handler):
+**Claude Code manual setup** (or run `trellis install --agents claude --hooks grade`): add to `.claude/settings.local.json` in the repository. Keep that file and the `# trellis:grade` ending: `install`, `doctor` and `uninstall` find each handler by them:
 
 ```json
 {

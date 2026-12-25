@@ -67,13 +67,15 @@ Common failure codes:
 
 - `plan_changed`: inputs, settings, or launchers changed between `plan` and `run`; run `plan` again.
 - `stale_basis`: an indexed file changed during the run; nothing was imported; run again.
-- `build_tool_busy`: your own Gradle build held the project's locks during a trusted Java run.
-- `node_heap_exhausted`: Node ran out of heap during `scip-typescript`; raise `--memory-mib`.
 - `producer_config_unresolved`: a project config file could not be parsed or contradicted itself; Trellis never silently falls back to defaults.
+- `producer_failed: build_tool_busy`: your own Gradle build held the project's locks during a trusted Java run.
+- `producer_failed: node_heap_exhausted`: Node ran out of heap during `scip-typescript`; raise `--memory-mib`.
+
+For the last two, `.failure.reason` holds the part after `producer_failed: `.
 
 ### Re-running after edits and external pickup
 
-After an edit to an indexed file or project config, semantic evidence for affected languages becomes stale or possibly stale until you re-import. Repeat `plan` and `run` for each producer you use:
+After an edit to an indexed file or project config, semantic evidence for affected languages becomes stale or possibly stale until you re-import. Repeat `plan` and `run` for each producer you use. This loop covers restricted runs; Rust, and Java that you run trusted, need `--trust trusted` on both commands:
 
 ```sh
 for P in scip-typescript pyrefly scip-java; do
@@ -124,11 +126,11 @@ residentIdleSecs = 600  # 60 to 86400 (default 600)
 
 - **Supported producers:** `rust-analyzer`, `pyrefly`, `scip-typescript`, and `scip-java`.
 - **Required drivers:** `rust-analyzer` and `pyrefly` require the matching `trellis-rust-analyzer-driver` and `trellis-pyrefly-driver` executables in the same directory as `trellis`. Check them with `trellis producer doctor --json` (`present` under `rust-analyzer resident driver` and `pyrefly resident driver`).
-- **Faster cadence:** enabling a qualified resident delta server lowers defaults to `quietSecs = 2` and `minIntervalSecs = 5` (minimum allowed `5`).
-- **Idle timeout:** the resident server stops after `residentIdleSecs` without use (default `600`, range `60`–`86400`). If a run cannot use the server, it falls back to the batch command and `trellis producer status` records why.
+- **Faster cadence:** with `resident = true`, the defaults become `quietSecs = 2` and `minIntervalSecs = 5` (minimum allowed `5`).
+- **Idle timeout:** the resident server holds memory while it waits. It stops after `residentIdleSecs` without use (default `600`, range `60`–`86400`). If a run cannot use the server, it falls back to the batch command and `trellis producer status` records why.
 - **TypeScript multi-project checkouts:** a root `tsconfig.json` with `references` always uses the batch command.
-- **Java resident mode:** requires a Gradle build and a manual run with `--trust trusted`. It keeps its own Gradle daemon beside any used by your own builds (observed at 4.5–5.8 GiB, and over 10 GiB after full recompiles, on a large project). You can exclude up to 16 Gradle tasks with `residentExcludeTasks = ["..."]` under `[auto.scip-java]`; see [Java provisioning](semantic-evidence/producer-provisioning.md#scip-java-jdk-and-build-tool).
-- **Post-manual Rust follow-up:** a manual `rust-analyzer` run does not use the resident driver (which also extracts macro-generated calls). When `resident = true` is enabled for `rust-analyzer` and its driver is present, Trellis automatically runs one follow-up resident pass right after a manual run (unless the manual run passed custom overrides such as `--cargo-features`). Rust shows **catching up** until that pass finishes.
+- **Java resident mode:** requires a Gradle build and a manual run with `--trust trusted`. Maven builds and `restricted` runs use the batch command. The server keeps its own Gradle daemon beside any used by your own builds (observed at 4.5–5.8 GiB, and over 10 GiB after full recompiles, on a large project). You can exclude up to 16 Gradle tasks with `residentExcludeTasks = ["..."]` under `[auto.scip-java]`; see [Java provisioning](semantic-evidence/producer-provisioning.md#scip-java-jdk-and-build-tool).
+- **Post-manual Rust follow-up:** a manual `rust-analyzer` run does not use the resident driver (which also extracts macro-generated calls). When `resident = true` is enabled for `rust-analyzer` and its driver is present, Trellis automatically runs one follow-up resident pass right after a manual run (unless the manual run passed custom overrides such as `--cargo-features`). Rust shows **catching up** until that pass finishes. If it fails, `trellis producer status` shows `failed` with the reason, and the evidence from your manual run stays current.
 
 ## Project settings and overrides
 

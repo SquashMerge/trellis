@@ -14,7 +14,7 @@ Check [GitHub Releases](https://github.com/SquashMerge/trellis/releases) for pub
 | x86-64 Linux, glibc 2.31 or later (CPU-only) | `x86_64-unknown-linux-gnu` |
 | ARM64 Linux, glibc 2.31 or later (CPU-only) | `aarch64-unknown-linux-gnu` |
 
-Download the archive and its SHA-256 checksum, verify the checksum, and install the three executables into one directory on your `PATH`:
+Download the archive and its SHA-256 checksum, then verify it. Set `TARGET` to your platform's value from the table first. On Linux, use `sha256sum -c` instead of `shasum -a 256 -c`:
 
 ```sh
 VERSION=0.3.0
@@ -23,10 +23,19 @@ BASE=https://github.com/SquashMerge/trellis/releases/download/v$VERSION
 curl -fLO "$BASE/trellis-$VERSION-$TARGET.tar.gz"
 curl -fLO "$BASE/trellis-$VERSION-$TARGET.tar.gz.sha256"
 
-shasum -a 256 -c "trellis-$VERSION-$TARGET.tar.gz.sha256"   # Linux: sha256sum -c
+shasum -a 256 -c "trellis-$VERSION-$TARGET.tar.gz.sha256"
 tar xzf "trellis-$VERSION-$TARGET.tar.gz"
-# Only for a browser download on macOS, before installing (install copies the flag):
-# xattr -d com.apple.quarantine trellis trellis-rust-analyzer-driver trellis-pyrefly-driver
+```
+
+The binaries are unsigned. Only if you downloaded the archive with a browser on macOS, clear the quarantine flag now, because `install` copies it:
+
+```sh
+xattr -d com.apple.quarantine trellis trellis-rust-analyzer-driver trellis-pyrefly-driver
+```
+
+Install the three executables into one directory on your `PATH`:
+
+```sh
 mkdir -p ~/.local/bin
 install -m 755 trellis trellis-rust-analyzer-driver trellis-pyrefly-driver ~/.local/bin/
 export PATH="$HOME/.local/bin:$PATH"
@@ -37,17 +46,17 @@ Add the `export PATH` line to your shell startup file (such as `~/.zshrc`).
 
 **What is in the archive:** `trellis`, `LICENSE`, `trellis-rust-analyzer-driver`, and `trellis-pyrefly-driver`. The two drivers keep Rust and Python semantic evidence fresh after edits. Trellis looks for them only beside its own executable and accepts only matching release builds, so keep all three together and upgrade them together. Without the drivers, everything else still works.
 
-The binaries are unsigned; if you downloaded via a browser on macOS, clear quarantine with `xattr` after verifying the checksum. Examples below also use [`jq`](https://jqlang.org) to filter JSON output.
+Examples below also use [`jq`](https://jqlang.org) to filter JSON output.
 
 ### Optional local semantic search
 
-To enable local vector similarity in `trellis_search` (in addition to lexical search), install the pinned `voyageai/voyage-4-nano` model once per machine:
+To enable local vector similarity in `trellis_search` (in addition to lexical search), install the pinned `voyageai/voyage-4-nano` model once per machine. This needs network access:
 
 ```sh
 trellis model install
 ```
 
-Trellis never downloads model weights automatically. Defaults work without a config file or environment variables (Metal on macOS ARM64 releases, CPU on Linux). Configuration is read only at daemon startup: if a daemon is already running, close active MCP clients, run `trellis daemon stop`, and start Trellis again. See [Local semantic-search model and vector cache](semantic-search-local-cache.md) for config overrides, restart steps, and diagnostics.
+Trellis never downloads model weights automatically. Defaults work without a config file or environment variables (Metal on macOS ARM64 releases, CPU on Linux). Configuration is read only at daemon startup: if a daemon is already running, close active MCP clients, run `trellis daemon stop` (this also ends a running `trellis serve`), and start Trellis again. See [Local semantic-search model and vector cache](semantic-search-local-cache.md) for config overrides, restart steps, and diagnostics.
 
 ## 2. Start Trellis and connect the web app
 
@@ -61,7 +70,7 @@ trellis serve --token-file ~/.trellis-private/token
 
 Open **http://127.0.0.1:8877/**. Paste the token (`cat ~/.trellis-private/token`) or choose **Load token file instead**, then select **Connect**. Optional **Remember token on this browser** saves it in browser local storage until you select **Disconnect** (under **⋯**).
 
-- **Token file rules:** `--token-file` must be outside the checkout, have an existing parent directory, and have mode `600` (if absent, `serve` creates it with mode `600` and a random token; otherwise it fails with `insecure token file`).
+- **Token file rules:** keep the file outside the checkout. `serve` creates it if it doesn't exist. An existing file must be yours and have mode `600`, or `serve` stops with `insecure token file`. See [Running `trellis serve`](daemon-operations.md#running-trellis-serve).
 - **Common options:** `--workspace PATH` selects another checkout; `--bind 127.0.0.1:9000` picks another loopback port (non-loopback addresses are refused).
 - **Indexing and updates:** Trellis indexes on first use and watches active checkouts, refreshing a few seconds after file saves or branch switches without running repository code. Run `trellis index` in another checkout to add it to the web app's checkout menu.
 - **Stopping:** Ctrl-C stops only `serve`; the per-user background daemon keeps running (exiting after 30 minutes idle once no clients remain). To stop everything — or before changing `--bind` or `--token-file` — run:
@@ -90,11 +99,13 @@ The top bar switches between **Diagrams** and **Files**. The **Inspector** panel
 
 `trellis mcp` is a read-only stdio MCP server. It needs no browser token and starts the daemon automatically, so you do not need `trellis serve`.
 
-**Automated setup (recommended):**
+**Automated setup (recommended).** Run this inside your repository:
 
 ```sh
 trellis install --agents claude,codex
 ```
+
+Then start `claude` there and approve the `trellis` server. In Codex, trust the project, and trust any hooks in `/hooks`.
 
 Supported clients: `claude`, `codex`, `cursor`, `copilot`, and `opencode`. `trellis install` previews every change and asks before writing. Add `--hooks` for Claude Code or Codex to install the events and turn-grading hooks. Use `trellis uninstall` to remove entries and `trellis doctor` to check them.
 
@@ -120,7 +131,7 @@ For manual **Claude Desktop** config, **Antigravity (`agy`)** config with `--tex
 3. Inspect a symbol, file, directory, endpoint, layer, app, or rule with `trellis_explore` (`declaration`, `callers`, `callees`, `references`, `rules`, `endpoints`, `source`, `metrics`, `structure`). Pass `evidenceBasis` back as `expectedBasis` when paging. Open returned paths and lines with your own file reader.
 4. Use `trellis_show` to display a symbol (`sequence` or `class`) or file (`source` + `line`) in the open browser viewer.
 
-Unlike MCP, a CLI read (`trellis status`, `symbols`, `query`, `references`, `rules check`, or `metrics`) on a cold checkout starts indexing and waits up to 90 seconds (printing progress to stderr), so you do not need to run `trellis index` first.
+Unlike MCP, a CLI read (`trellis status`, `symbols`, `query`, `references`, `rules check`, or `metrics`) on a cold checkout starts indexing and waits up to 90 seconds (printing progress to stderr), so you do not need to run `trellis index` first. After that, the command fails with `index_not_ready` while indexing continues; run it again.
 
 For opt-in OpenTelemetry trace export, see [Telemetry](telemetry.md).
 
@@ -134,10 +145,10 @@ Install it automatically with `trellis install --agents claude --hooks events`, 
 
 Out of the box, Trellis has **syntax evidence**: declarations, call sites, control regions, and structural references extracted from source text. Calls stay unresolved because Trellis does not guess targets.
 
-To resolve call targets, install and run a language's pinned SCIP indexer (*producer*). Producers are optional and added per language. Check what your checkout needs (read-only, no daemon required, exits `0`):
+To resolve call targets, install and run a language's pinned SCIP indexer (*producer*). Producers are optional and added per language. Inside your repository, check what it needs (read-only, no daemon required, exits `0`; add `--json` for machine-readable output):
 
 ```sh
-trellis producer doctor          # add --json for machine-readable output
+trellis producer doctor
 ```
 
 Install a missing producer at its exact pinned version (prints the command and asks unless `--yes` is passed; never installs prerequisites):
@@ -205,7 +216,7 @@ enabled = true
 resident = true
 ```
 
-Resident mode supports all four producers (`rust-analyzer`, `pyrefly`, `scip-typescript`, `scip-java`). Rust and Python require the matching driver binaries beside `trellis`. See [Semantic producers: Resident servers](producers.md#resident-servers) for idle timeouts, Gradle memory usage, and post-manual Rust runs.
+Resident mode supports all four producers (`rust-analyzer`, `pyrefly`, `scip-typescript`, `scip-java`). Rust and Python require the matching driver binaries beside `trellis`; Java needs a Gradle build and a manual run with `--trust trusted`. A resident server holds memory while it waits. See [Semantic producers: Resident servers](producers.md#resident-servers) for memory use, idle timeouts, and when Trellis falls back to a normal run.
 
 ### Upgrading Trellis
 
@@ -290,7 +301,7 @@ In `trellis_explore` call and reference sections, `completeness.status` is one o
 
 - `complete`: every site Trellis can see by name is accounted for. `completeness.limits` names what is still excluded (aliases, function values, re-exports, dynamic dispatch, implicit calls, procedural macros). **Zero callers in a `complete` answer does not prove a function is unused** — see [What `complete` leaves out](known-limitations.md#what-complete-leaves-out).
 - `textual` (callers only): Trellis cannot prove completeness structurally, but a text search over unmeasured code found no mention outside `gapCandidates`. This cannot detect macro-constructed names or build-generated `OUT_DIR` includes (`unverifiedIncludes` counts files with such includes).
-- `partial`: something may be missing or the answer was cut off; `completeness` and `warnings` say why.
+- `partial`: something may be missing or the answer was cut off; `completeness` and `warnings` say why. For references, any file with a gap makes the answer `partial`, whatever you asked about ([#1789](https://github.com/SquashMerge/trellis/issues/1789)).
 
 In `trellis status`, `coverage` counts files per language as `complete`, `partial`, or `failed` (with `coverage.summary` giving reasons, such as `native macro/attribute gaps only` or `not in producer output`). `failed` usually means a file was not compiled by the producer or changed after import. The most common cause of `partial` in Rust is opaque macros; see [Rust macros](known-limitations.md#rust-macros).
 

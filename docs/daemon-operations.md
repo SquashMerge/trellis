@@ -1,11 +1,11 @@
 # Daemon, web server, and storage operations
 
-Trellis runs one background daemon per OS user (`trellis daemon`). That daemon is the sole writer for every checkout's index and request queue, watches active checkouts, runs semantic producers, and serves the browser web app and `trellis mcp` clients over a private Unix socket.
+Trellis runs one background daemon per OS user (`trellis daemon`). That daemon is the sole writer for every checkout's index and request queue, watches active checkouts, and runs semantic producers. It serves the web app on a loopback address, and CLI and `trellis mcp` clients over a private Unix socket.
 
 ## Daemon lifecycle
 
 - **Auto-start:** `trellis serve`, `trellis mcp`, and daemon-backed CLI commands start the daemon automatically if it is not running.
-- **Idle exit:** when no clients, `serve` registrations, or active jobs remain, an active checkout releases after 15 minutes (`CHECKOUT_RELEASE_DELAY`), a browser listener after 15 minutes (`BROWSER_IDLE_DELAY`), and the daemon exits after 30 minutes (`DAEMON_IDLE_DELAY`).
+- **Idle exit:** the daemon exits 30 minutes after its last client and `trellis serve` are gone. It stops watching a checkout 15 minutes after that checkout's last client is gone. A browser counts as a client until 15 minutes after its last request. Work in progress delays both.
 - **Stopping the daemon:** Ctrl-C stops only `trellis serve`, leaving the daemon and web app running. To stop the daemon across all checkouts (for example, before changing `--bind` or `--token-file`, or after installing a search model or changing `~/.config/trellis/config.toml`), run:
 
 ```sh
@@ -29,7 +29,7 @@ Key options and defaults:
 | --- | --- | --- |
 | `--workspace PATH` | Nearest Git checkout from cwd | Selects the indexed checkout (and default browser root) |
 | `--bind ADDR` | `127.0.0.1:8877` | Loopback only; port `0` picks an available port; non-loopback is refused |
-| `--token-file PATH` | Required | Must be outside the selected checkout, have an existing parent directory, and have Unix mode `600` (if absent, `serve` creates it with mode `600` and a random token; otherwise it refuses with `insecure token file`) |
+| `--token-file PATH` | Required | Must be outside the selected checkout, in an existing directory. If the file doesn't exist, `serve` creates it with a random token and mode `600`. If it exists, `serve` reuses it, but only if you own it and its mode is `600`; otherwise it stops with `insecure token file` |
 | `--max-file-bytes N` | `2097152` (2 MiB) | Range `1`–`16777216`; larger files are skipped with a diagnostic |
 
 - **Conflicts:** starting `serve` with a different `--bind` or `--token-file` while the daemon already has an active listener fails with `serve bind conflicts with running listener` or `serve token file conflicts with running listener`. Run `trellis daemon stop` first.
@@ -85,20 +85,27 @@ See [Local topology T02](local-topology.md#t02--locations-and-store-responsibili
 
 ### Inspecting and cleaning derived indexes (`trellis gc`)
 
-The daemon automatically collects eligible derived indexes at most once per hour under the guarded rules of [Local topology T06](local-topology.md#t06--rebuild-and-cleanup): it verifies schema, root identity, age, and an exclusive use lock, and skips anything live, busy, hot-journalled, unknown, or unreadable. Durable state is never touched.
+An index is eligible if its checkout is missing or was replaced, if it hasn't been opened for 30 days, or if it has an older schema. The daemon automatically collects eligible indexes at most once per hour under the guarded rules of [Local topology T06](local-topology.md#t06--rebuild-and-cleanup): it verifies schema, root identity, age, and an exclusive use lock, and skips anything live, busy, hot-journalled, unknown, or unreadable. Durable state is never touched.
+
+To see the derived indexes and the vector cache without deleting anything:
 
 ```sh
-trellis gc --report   # read-only inventory of derived-index candidates and vector cache; deletes nothing
-trellis gc --run      # run one guarded GC pass now and print what was collected and skipped, and why
+trellis gc --report
+```
+
+To run one guarded pass now and print what was collected and skipped, and why (it runs through the current checkout, or the one in `--workspace`):
+
+```sh
+trellis gc --run
 ```
 
 Deleting a whole derived index invalidates pins for that generation ([Decision 0006](semantic-evidence/decisions/0006-revision-retention-and-index-gc.md)); retained revisions (15-minute supersession grace) are protected only within a live index.
 
 ## Daemon memory tuning
 
-Optional daemon-wide memory settings live in `~/.config/trellis/config.toml` under `[daemon]` and take effect on the next daemon start:
+Two optional daemon-wide memory settings live in `~/.config/trellis/config.toml` under `[daemon]`. Both are off by default and take effect on the next daemon start:
 
-- `malloc_space_efficient = true` (macOS): returns freed pages to the OS promptly, reducing idle footprint by half to three quarters at a ~10–25% indexing/read speed trade-off.
-- `compress_kept_documents = true`: deflates kept Architecture documents between builds to cut idle memory on large checkouts.
+- `malloc_space_efficient = true` (macOS): returns freed pages to the OS promptly, which cut idle memory by half to three quarters in our measurements. In return, a first index took 12–25% longer, MCP reads 14–16%, and Architecture builds 7–8%.
+- `compress_kept_documents = true`: deflates kept Architecture documents between builds to cut idle memory on large checkouts. Use it together with `malloc_space_efficient`; on the default allocator, idle memory may not fall. It costs about 0.1–0.6 s per edit.
 
 See [Local semantic-search model and vector cache](semantic-search-local-cache.md#daemon-allocator-mode-macos) for full settings and measurements.
