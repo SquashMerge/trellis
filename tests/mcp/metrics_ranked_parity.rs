@@ -274,6 +274,21 @@ fn scan_metrics(
     (result, metadata.unwrap())
 }
 
+/// The whole checkout's ranking by `metric`, with the partial files.
+fn ranking(
+    session: &mut crate::explore_catalog::Session,
+    metric: &str,
+    basis: &Value,
+) -> (Vec<Value>, Vec<Value>) {
+    let (rows, meta) = scan_metrics(
+        session,
+        json!({"schemaVersion":1,"target":".","kind":"workspace","aspects":["metrics"],
+            "metric":metric,"detail":"full","expectedBasis":basis,"limit":50}),
+    );
+    let partial = meta["partialFiles"].as_array().unwrap().clone();
+    (legacy_rows(&rows), partial)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_metrics_1775_rankings_and_scopes() {
     let checkout = explore_checkout().await;
@@ -286,20 +301,18 @@ async fn explore_metrics_1775_rankings_and_scopes() {
         "cognitive"
     );
     let basis = answer["basis"].clone();
-    let mut classic = checkout.session(trellis::mcp::catalog::ToolSet::Classic);
     for (metric, winner) in [
         ("cognitive", "nested"),
         ("cyclomatic", "branches"),
         ("loc", "long"),
         ("parameters", "many"),
     ] {
-        let revision = classic.ask(
-            "trellis_metrics",
-            json!({"schemaVersion":1,
-            "metric":metric,"limit":50,"expectedBasis":basis}),
+        let (all, partial_files) = ranking(&mut explore, metric, &basis);
+        assert!(
+            all.windows(2)
+                .all(|pair| pair[0]["value"].as_f64() >= pair[1]["value"].as_f64()),
+            "{metric}: the largest first"
         );
-        assert!(revision.get("error").is_none(), "{revision}");
-        let all = revision["data"]["declarations"].as_array().unwrap();
         assert_eq!(all[0]["name"], winner);
         let ties: Vec<_> = all
             .iter()
@@ -320,27 +333,6 @@ async fn explore_metrics_1775_rankings_and_scopes() {
             ("one/package.json", "app"),
         ] {
             let in_member = |path: &str| kind == "workspace" || path.starts_with("one/");
-            if kind != "workspace" {
-                let mut args =
-                    json!({"schemaVersion":1,"metric":metric,"limit":50,"expectedBasis":basis});
-                if kind == "app" {
-                    args["app"] = json!(target);
-                } else {
-                    args["scope"] = json!("directory");
-                    args["sourceSetId"] = all[0]["sourceSetId"].clone();
-                    args["path"] = json!(target);
-                }
-                let direct = classic.ask("trellis_metrics", args);
-                assert!(direct.get("error").is_none(), "{direct}");
-                assert_eq!(
-                    direct["data"]["declarations"],
-                    json!(
-                        all.iter()
-                            .filter(|row| in_member(row["path"].as_str().unwrap()))
-                            .collect::<Vec<_>>()
-                    )
-                );
-            }
             for paths in [
                 json!([]),
                 json!(["one/nested/**", "two/**"]),
@@ -366,9 +358,7 @@ async fn explore_metrics_1775_rankings_and_scopes() {
                     "paths":paths,"detail":"full","expectedBasis":basis,"limit":2}),
                 );
                 assert_eq!(legacy_rows(&actual), expected, "{metric} {kind} {paths}");
-                let partial: Vec<_> = revision["data"]["partialFiles"]
-                    .as_array()
-                    .unwrap()
+                let partial: Vec<_> = partial_files
                     .iter()
                     .filter(|row| {
                         let path = row["path"].as_str().unwrap();
@@ -394,22 +384,14 @@ async fn explore_metrics_1775_rankings_and_scopes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_metrics_1775_file_and_layer_populations() {
     let checkout = explore_checkout().await;
-    let mut classic = checkout.session(trellis::mcp::catalog::ToolSet::Classic);
     let mut explore = checkout.session(trellis::mcp::catalog::ToolSet::Default);
-    let pin =
-        classic.ask("trellis_workspace_describe", json!({"schemaVersion":1}))["evidenceBasis"]
-            .clone();
+    let pin = explore.explore(json!({"schemaVersion":1,"target":".","kind":"workspace"}))["basis"]
+        .clone();
     for metric in ["cognitive", "cyclomatic", "loc", "parameters"] {
-        let revision = classic.ask(
-            "trellis_metrics",
-            json!({"schemaVersion":1,"metric":metric,
-            "expectedBasis":pin,"limit":50}),
-        );
+        let (all, _) = ranking(&mut explore, metric, &pin);
         for (target, kind) in [("one/a.js", "file"), ("local", "layer")] {
             for paths in [json!([]), json!(["one/a.js"]), json!(["two/**"])] {
-                let expected: Vec<_> = revision["data"]["declarations"]
-                    .as_array()
-                    .unwrap()
+                let expected: Vec<_> = all
                     .iter()
                     .filter(|row| {
                         let path = row["path"].as_str().unwrap();
@@ -439,25 +421,21 @@ async fn explore_metrics_1775_file_and_layer_populations() {
 async fn explore_metrics_1775_details_counts_and_partial_files() {
     use trellis::mcp::catalog::{OutputSchemas, ToolSet, advertised};
     let checkout = explore_checkout().await;
-    let mut classic = checkout.session(ToolSet::Classic);
     let mut explore = checkout.session(ToolSet::Default);
+    let basis =
+        explore.explore(json!({"schemaVersion":1,"target":".","kind":"workspace"}))["basis"]
+            .clone();
     let mut rankings = std::collections::BTreeMap::new();
     for metric in ["cognitive", "cyclomatic", "loc", "parameters"] {
-        let answer = classic.ask(
-            "trellis_metrics",
-            json!({"schemaVersion":1,"metric":metric,"limit":50}),
-        );
-        rankings.insert(metric, answer);
+        rankings.insert(metric, ranking(&mut explore, metric, &basis));
     }
-    let basis = rankings["cognitive"]["evidenceBasis"].clone();
     assert!(
-        rankings["cognitive"]["data"]["declarations"]
-            .as_array()
-            .unwrap()
+        rankings["cognitive"]
+            .0
             .iter()
             .any(|row| row["kind"] == "anonymousFunction" && row["name"].is_null())
     );
-    let partial = &rankings["cognitive"]["data"]["partialFiles"];
+    let partial = &json!(rankings["cognitive"].1);
     assert_eq!(partial.as_array().unwrap().len(), 2, "{partial}");
     let full_schema = &advertised(OutputSchemas::Full, ToolSet::Default)[0]["outputSchema"];
     let advertised_schema =
@@ -515,9 +493,8 @@ async fn explore_metrics_1775_details_counts_and_partial_files() {
                 assert_eq!(compact[field], full[field]);
             }
             for score in ["cognitive", "cyclomatic", "loc", "parameters"] {
-                let expected = rankings[score]["data"]["declarations"]
-                    .as_array()
-                    .unwrap()
+                let expected = rankings[score]
+                    .0
                     .iter()
                     .find(|row| row["sid"] == full["sid"])
                     .unwrap()["value"]

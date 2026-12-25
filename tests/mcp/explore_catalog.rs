@@ -319,16 +319,22 @@ impl Checkout {
         registry.runtime(&self.identity.root_key).unwrap()
     }
 
-    /// The whole architecture answer that Explore's sections page (`references` or `check`).
+    /// The whole architecture answer that Explore's sections page: `references`, `check` or
+    /// `explain`.
     pub async fn whole(&self, kind: &str, arguments: Value) -> Value {
+        let evidence = match kind {
+            "check" => Some(1),
+            "explain" => Some(arguments["limit"].as_u64().unwrap_or(5) as usize),
+            _ => None,
+        };
         let mut answer = self
             .runtime()
             .await
             .architecture_answer_for_tests(kind, arguments)
             .unwrap();
-        // A check row keeps one evidence entry (#725).
-        if kind == "check" {
-            trellis::mcp::architecture::sample_evidence(&mut answer, 1);
+        // A check row keeps one evidence entry (#725), an explained one as many as `limit`.
+        if let Some(entries) = evidence {
+            trellis::mcp::architecture::sample_evidence(&mut answer, entries);
         }
         answer
     }

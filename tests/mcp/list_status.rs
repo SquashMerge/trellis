@@ -61,29 +61,6 @@ fn assert_rows_marked(
     }
 }
 
-/// A standalone call list: its first native call carries the answer's scoped status, no
-/// other row and no producer reference carries one, and `page` is a cursor only.
-pub(crate) fn assert_call_list_marked(answer: &Value) {
-    let data = &answer["data"];
-    let field = if data.get("callers").is_some() {
-        "callers"
-    } else {
-        "calls"
-    };
-    let rows = data[field].as_array().unwrap();
-    let mut expected = BTreeMap::new();
-    if !rows.is_empty() {
-        expected.insert(0, marker(&data["completeness"], true));
-    }
-    assert_rows_marked(rows, &expected, |row| row);
-    for item in data["references"]["items"].as_array().into_iter().flatten() {
-        assert!(item.get("list").is_none(), "{item}");
-    }
-    if let Some(page) = data.get("page") {
-        assert!(page.get("completeness").is_none(), "{page}");
-    }
-}
-
 /// Which rows of an Explore section carry which marker: the first native call, from the
 /// direction's summary; the first row of each reference view, from that view's header; the
 /// first observed user, from the users header.
@@ -143,29 +120,6 @@ pub(crate) fn assert_section_marked(section: &Value) {
 pub(crate) fn section_cursor(section: &Value) -> Value {
     assert_section_marked(section);
     section["page"].clone()
-}
-
-/// A `trellis_references` page: the first row of each non-empty paged array carries the
-/// answer's status; a grouped page's package descriptors are not paged and carry none.
-pub(crate) fn assert_references_marked(answer: &Value) {
-    let data = &answer["data"];
-    let grouped = data["groupBy"] != "file";
-    for field in [
-        "modules",
-        "externalPackages",
-        "production",
-        "tests",
-        "unresolved",
-        "groups",
-    ] {
-        let rows = data[field].as_array().unwrap();
-        let mut expected = BTreeMap::new();
-        if !rows.is_empty() && !(grouped && field == "externalPackages") {
-            expected.insert(0, marker(&data["completeness"], false));
-        }
-        assert_rows_marked(rows, &expected, |row| row);
-    }
-    assert!(data["page"].get("completeness").is_none(), "{data}");
 }
 
 fn bytes(value: &Value) -> usize {

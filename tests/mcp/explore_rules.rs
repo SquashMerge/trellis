@@ -34,36 +34,21 @@ const TAGS: [(&str, &str); 4] = [
 async fn explore_workspace_1775_rules_parity_and_atomicity() {
     let rules = rules_text();
     let checkout = Checkout::with_files(&rules_files(&rules)).await;
-    let mut classic = checkout.session(ToolSet::Classic);
     let mut session = checkout.session(ToolSet::Default);
-    let described = classic.ask("trellis_workspace_describe", json!({"schemaVersion":1}));
-    let basis = described["evidenceBasis"].clone();
+    let basis = explore(
+        &mut session,
+        json!({"schemaVersion":1,"target":".","kind":"workspace"}),
+    )["basis"]
+        .clone();
     for paths in [json!([]), json!(["src/lib.rs"]), json!(["absent/**"])] {
+        let mut direct_header = checkout.whole("check", json!({"paths":paths})).await;
         let mut expected = Vec::new();
-        let mut direct_header = Value::Null;
-        let mut offset = json!(0);
-        while !offset.is_null() {
-            let direct = classic.ask(
-                "trellis_rules_check",
-                json!({"schemaVersion":1,
-                "paths":paths,"limit":1,"offset":offset,"expectedBasis":basis}),
+        for (tag, field) in TAGS {
+            let values = with_bases(
+                direct_header[field].as_array().unwrap().clone(),
+                &direct_header["semanticBases"],
             );
-            assert!(direct.get("error").is_none(), "{direct}");
-            direct_header = direct["data"].clone();
-            for (tag, field) in TAGS {
-                let mut values = with_bases(
-                    direct["data"][field].as_array().unwrap().clone(),
-                    &direct["data"]["semanticBases"],
-                );
-                for value in &mut values {
-                    explore_hint(value);
-                    if value.get("nextCall").is_some() {
-                        value["nextCall"]["arguments"]["expectedBasis"] = basis.clone();
-                    }
-                }
-                expected.extend(values.into_iter().map(|row| json!({"type":tag,"row":row})));
-            }
-            offset = direct["data"]["page"]["nextOffset"].clone();
+            expected.extend(values.into_iter().map(|row| json!({"type":tag,"row":row})));
         }
         for field in [
             "instances",
@@ -93,12 +78,13 @@ async fn explore_workspace_1775_rules_parity_and_atomicity() {
             for tagged in checked["rows"].as_array().unwrap() {
                 let tag = tagged["type"].as_str().unwrap();
                 assert!(TAGS.iter().any(|(expected, _)| *expected == tag));
-                let row = with_bases(
+                let mut row = with_bases(
                     vec![tagged["row"].clone()],
                     &checked["meta"]["rules"]["semanticBases"],
                 )
                 .pop()
                 .unwrap();
+                take_hint(&mut row, Some(&basis));
                 actual.push(json!({"type":tag,"row":row}));
             }
             offset = checked["page"]["nextOffset"].clone();
@@ -154,8 +140,8 @@ async fn explore_workspace_1775_rules_parity_and_atomicity() {
     }
 }
 
-/// Classic may build a narrow fallback when the published whole core is over
-/// budget. Explore deliberately has no such read-side build capability (outside N1–N7).
+/// Explore builds no core of its own when the published whole core is over budget
+/// (outside N1–N7).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_workspace_1775_bounded_core() {
     let temp = tempfile::tempdir().unwrap();
@@ -181,20 +167,11 @@ async fn explore_workspace_1775_bounded_core() {
         .await
         .unwrap();
     let builds = scheduler.architecture_builds_for_tests();
-    let mut classic = checkout.session(ToolSet::Classic);
-    let described = classic.ask("trellis_workspace_describe", json!({"schemaVersion":1}));
-    let basis = described["evidenceBasis"].clone();
-    let direct = classic.ask(
-        "trellis_rules_check",
-        json!({"schemaVersion":1,
-        "paths":["web/app.js"],"expectedBasis":basis,"limit":50}),
-    );
-    assert!(direct.get("error").is_none(), "{direct}");
-    assert_eq!(direct["evidenceBasis"], basis);
-    assert!(
-        !direct["data"]["instances"].as_array().unwrap().is_empty(),
-        "{direct}"
-    );
+    let basis = checkout
+        .session(ToolSet::Default)
+        .explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
+            "aspects":["declaration"]}))["basis"]
+        .clone();
     let failed = checkout
         .session(ToolSet::Default)
         .explore(json!({"schemaVersion":1,
@@ -203,48 +180,14 @@ async fn explore_workspace_1775_bounded_core() {
     assert_eq!(failed["error"]["code"], "bounded_work", "{failed}");
     assert_eq!(failed["error"]["currentBasis"], basis);
     assert!(failed.get("data").is_none());
-    // #1783's known parity gaps: an app target's check, and `structure`.
-    let mut all = checkout.session(ToolSet::Classic);
+    // #1783: an app target's check, and `structure`, fail the same way.
     let mut session = checkout.session(ToolSet::Default);
-    for (tool, arguments, target, kind, aspect, paths) in [
-        (
-            "trellis_rules_check",
-            json!({"app":"web","paths":["web/app.js"]}),
-            "web/package.json",
-            "app",
-            "rules",
-            json!(["web/app.js"]),
-        ),
-        (
-            "trellis_references",
-            json!({"groupBy":"directory","prefix":"web"}),
-            "web",
-            "directory",
-            "structure",
-            Value::Null,
-        ),
-        (
-            "trellis_references",
-            json!({"groupBy":"package","paths":["web/**"]}),
-            ".",
-            "workspace",
-            "structure",
-            json!(["web/**"]),
-        ),
-        (
-            "trellis_references",
-            json!({"groupBy":"directory","paths":["web/**"]}),
-            "web/package.json",
-            "app",
-            "structure",
-            json!(["web/**"]),
-        ),
+    for (target, kind, aspect, paths) in [
+        ("web/package.json", "app", "rules", json!(["web/app.js"])),
+        ("web", "directory", "structure", Value::Null),
+        (".", "workspace", "structure", json!(["web/**"])),
+        ("web/package.json", "app", "structure", json!(["web/**"])),
     ] {
-        let mut classic = arguments.clone();
-        classic["schemaVersion"] = json!(1);
-        classic["expectedBasis"] = basis.clone();
-        let classic = all.ask(tool, classic);
-        assert!(classic.get("error").is_none(), "{arguments}: {classic}");
         let mut asked = json!({"schemaVersion":1,"target":target,"kind":kind,
             "aspects":[aspect],"expectedBasis":basis});
         if !paths.is_null() {
@@ -261,7 +204,7 @@ async fn explore_workspace_1775_bounded_core() {
     assert_eq!(
         scheduler.architecture_builds_for_tests(),
         builds,
-        "neither the scoped fallback nor Explore should request another owner core"
+        "Explore should not request another owner core"
     );
 }
 
@@ -293,19 +236,23 @@ fn with_bases(mut rows: Vec<Value>, bases: &Value) -> Vec<Value> {
     rows
 }
 
-/// What a `trellis_rules_explain` hint becomes in an Explore session.
-fn explore_hint(row: &mut Value) {
-    let Some(call) = row.get_mut("nextCall") else {
+/// Take a sampled row's hint, after checking that it is the Explore call that explains the row.
+fn take_hint(row: &mut Value, basis: Option<&Value>) {
+    let Some(call) = row.as_object_mut().unwrap().remove("nextCall") else {
+        assert!(row["omittedEvidence"].as_u64().unwrap_or(0) == 0, "{row}");
         return;
     };
-    assert_eq!(call["tool"], "trellis_rules_explain");
-    let explain = call["arguments"].clone();
-    let mut instance = json!({"target":explain["target"]});
-    if let Some(destination) = explain.get("destination") {
-        instance["destination"] = destination.clone();
+    assert_eq!(call["tool"], "trellis_explore");
+    let mut instance = json!({"target":row["target"]});
+    if !row["destination"].is_null() {
+        instance["destination"] = row["destination"].clone();
     }
-    *call = json!({"tool":"trellis_explore","arguments":{"schemaVersion":1,
-        "target":explain["rule"],"kind":"rule","instance":instance,"limit":explain["limit"]}});
+    let mut expected = json!({"schemaVersion":1,"target":row["rule"],"kind":"rule",
+        "instance":instance,"limit":call["arguments"]["limit"]});
+    if let Some(basis) = basis {
+        expected["expectedBasis"] = basis.clone();
+    }
+    assert_eq!(call["arguments"], expected, "{row}");
 }
 
 /// Every tool name an answer carries, as a `tool` field or in any text, is Explore's.
@@ -340,28 +287,20 @@ fn explore(session: &mut Session, arguments: Value) -> Value {
     answer
 }
 
-/// A rule target's rows are `trellis_rules_check`'s rows of that rule, its hints Explore's.
+/// A rule target's rows are the whole check's rows of that rule.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_rules_rule_target_equals_check_rows() {
     let rules = rules_text();
     let checkout = Checkout::with_files(&rules_files(&rules)).await;
     let mut session = checkout.session(ToolSet::Default);
-    // Every page of the standalone check, each row with its page's bases.
-    let mut all = checkout.session(ToolSet::Classic);
+    // The whole check, each row with its bases.
+    let whole = checkout.whole("check", json!({})).await;
     let mut check: Vec<(&str, Value)> = Vec::new();
-    let mut offset = json!(0);
-    while !offset.is_null() {
-        let page = all.ask(
-            "trellis_rules_check",
-            json!({"schemaVersion":1,"limit":50,"offset":offset}),
-        );
-        for (_, field) in TAGS {
-            let rows = page["data"][field].as_array().unwrap().clone();
-            for row in with_bases(rows, &page["data"]["semanticBases"]) {
-                check.push((field, row));
-            }
+    for (_, field) in TAGS {
+        let rows = whole[field].as_array().unwrap().clone();
+        for row in with_bases(rows, &whole["semanticBases"]) {
+            check.push((field, row));
         }
-        offset = page["data"]["page"]["nextOffset"].clone();
     }
     for (target, kind) in [
         ("$layers", None),
@@ -408,7 +347,7 @@ async fn explore_rules_rule_target_equals_check_rows() {
         };
         for (tag, field) in TAGS {
             // Support rows stay whole; instances are the rule's.
-            let mut expected: Vec<Value> = check
+            let expected: Vec<Value> = check
                 .iter()
                 .filter(|(from, row)| {
                     *from == field
@@ -417,21 +356,22 @@ async fn explore_rules_rule_target_equals_check_rows() {
                 })
                 .map(|(_, row)| row.clone())
                 .collect();
-            expected.iter_mut().for_each(explore_hint);
-            assert_eq!(explored(tag), expected, "{target} {field}");
+            let mut got = explored(tag);
+            got.iter_mut().for_each(|row| take_hint(row, None));
+            assert_eq!(got, expected, "{target} {field}");
         }
         assert!(!explored("rule_instance").is_empty(), "{target}");
     }
 }
 
-/// A rule instance's rows are `trellis_rules_explain`'s for the same arguments: evidence,
-/// unknowns, exceptions and `omittedEvidence`, byte for byte.
+/// A rule instance's rows are the explain read's for the same arguments (what
+/// `trellis rules explain` prints): evidence, unknowns, exceptions and `omittedEvidence`, byte
+/// for byte.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_rules_instance_equals_explain() {
     let rules = rules_text();
     let checkout = Checkout::with_files(&rules_files(&rules)).await;
     let mut session = checkout.session(ToolSet::Default);
-    let mut all = checkout.session(ToolSet::Classic);
     for rule in ["$layers", "no-calls"] {
         let answer = explore(
             &mut session,
@@ -453,7 +393,7 @@ async fn explore_rules_instance_equals_explain() {
         for limit in [None, Some(1), Some(50)] {
             let mut arguments = json!({"schemaVersion":1,"target":rule,"kind":"rule",
                 "instance":instance,"detail":"full"});
-            let mut explain = json!({"schemaVersion":1,"rule":rule,"target":instance["target"]});
+            let mut explain = json!({"rule":rule,"target":instance["target"]});
             if let Some(destination) = instance.get("destination") {
                 explain["destination"] = destination.clone();
             }
@@ -465,15 +405,13 @@ async fn explore_rules_instance_equals_explain() {
             success(&answer);
             assert_eq!(answer["data"]["resolved"]["identity"]["instance"], instance);
             let rules = section(&answer, "rules");
-            let explained = all.ask("trellis_rules_explain", explain);
-            assert!(explained.get("error").is_none(), "{explained}");
-            assert_eq!(explained["data"]["page"]["nextOffset"], Value::Null);
+            let explained = checkout.whole("explain", explain).await;
             assert_eq!(rules["page"]["nextOffset"], Value::Null);
             for (tag, field) in TAGS {
                 let got = with_bases(rows(rules, tag), &rules["meta"]["rules"]["semanticBases"]);
                 let expected = with_bases(
-                    explained["data"][field].as_array().unwrap().clone(),
-                    &explained["data"]["semanticBases"],
+                    explained[field].as_array().unwrap().clone(),
+                    &explained["semanticBases"],
                 );
                 assert_eq!(
                     serde_json::to_string(&got).unwrap(),
@@ -508,7 +446,7 @@ async fn explore_rules_instance_equals_explain() {
 }
 
 /// #1903: `groupBy:"declaration"` in a rule `instance` sums that instance's references by the
-/// declaration that owns them, as `trellis_rules_explain` does. The section pages the groups.
+/// declaration that owns them. The section pages the groups.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_rules_instance_sums_references_by_declaration() {
     const ONCE: usize = 22;
@@ -633,24 +571,6 @@ async fn explore_rules_instance_sums_references_by_declaration() {
     expected.push(json!({"referenceCount":1,"kindCounts":{"import":1}}));
     assert_eq!(compact, expected);
     assert_eq!(compact_tests, [owned("tests::check", 1)]);
-
-    // A full group is the group explain answers.
-    let mut all = checkout.session(ToolSet::Classic);
-    let mut explained = Vec::new();
-    let mut offset = json!(0);
-    while !offset.is_null() {
-        let answer = all.ask(
-            "trellis_rules_explain",
-            json!({"schemaVersion":1,"rule":"$layers","target":instance["target"],
-                "destination":instance["destination"],"groupBy":"declaration",
-                "offset":offset,"expectedBasis":basis}),
-        );
-        assert!(answer.get("error").is_none(), "{answer}");
-        let row = &answer["data"]["instances"][0]["declarationGroups"];
-        explained.extend(row["groups"].as_array().unwrap().clone());
-        offset = answer["data"]["page"]["nextOffset"].clone();
-    }
-    assert_eq!(full, explained);
 
     // Without the row's destination there is no such instance, and the message says what to pass.
     let answer = explore(
