@@ -6,6 +6,8 @@
 - **Ratification:** ratified by the supervisor under the owner's delegation, 2026-12-24
 - **Amends:** [Conventions and shared types](../../semantic-evidence/contract-v1.md#conventions-and-shared-types), [Durable anchors](../../semantic-evidence/contract-v1.md#durable-anchors), [#1855 Closures and their functions](../mcp-readonly-pilot-contract/1855-graph-through-closures.md#closures-and-their-functions), [#593 Stable declaration lookup keys](../../mcp-readonly-pilot-contract.md#amendment-593-stable-declaration-lookup-keys), [#1584 Applicability and defaults](../mcp-readonly-pilot-contract/1584-explore.md#applicability-and-defaults), [#785 Classified reference evidence](../../rules.md#classified-reference-evidence-785), [Files outline](../../files-view.md#cached-file-catalog-and-all-symbol-outline)
 
+`toolVersion` is **89** (previously 88, #1872).
+
 From native-v22, a JavaScript or TypeScript `function` expression without a name, `async` and
 generator forms included, is a declaration of kind `anonymousFunction`, as an arrow function
 is. It owns the calls and control regions in its body (#801). The function of
