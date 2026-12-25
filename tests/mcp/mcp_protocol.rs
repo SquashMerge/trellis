@@ -1443,6 +1443,16 @@ fn explored(peer: &mut Peer, legacy: bool, id: Value, workspace: Option<&Path>) 
         std::thread::yield_now();
     }
 }
+/// `frame`'s answer once the head has its core. An Explore read starts no build: while the
+/// daemon makes that core it answers the typed `building`, and the client asks again.
+fn ask_built(peer: &mut Peer, frame: Value) -> Value {
+    let mut reply = Value::Null;
+    trellis::testing::wait_until("the head's core", || {
+        reply = peer.ask(frame.clone());
+        reply["result"]["structuredContent"]["error"]["code"] != "building"
+    });
+    reply
+}
 /// The rows of one type in an Explore answer.
 fn explore_rows<'a>(reply: &'a Value, tag: &str) -> Vec<&'a Value> {
     reply["result"]["structuredContent"]["data"]["sections"]
@@ -11129,6 +11139,7 @@ async fn mcp_wire_valid_basis_and_uint_are_not_silently_dropped() {
     .await
     .expect("runtime did not complete startup");
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
+    architecture_built(&registry, &identity).await;
     for legacy in [false, true] {
         let (mut client, mut reader, session) = socket_session(&identity, &registry, 370, None);
         if legacy {
@@ -12164,6 +12175,7 @@ async fn mcp_outgoing_prior_revision_target_is_not_a_selected_candidate() {
     registry.attach_launch(303, &identity).unwrap();
     registry.activate(&identity.root_key).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
+    architecture_built(&registry, &identity).await;
     let (mut client, mut reader, session) = socket_session(&identity, &registry, 303, None);
     writeln!(
         client,
@@ -13123,12 +13135,15 @@ async fn incoming_escaped_javascript_declarations_keep_wire_labels_and_later_cal
         };
         let selected_id = find(&mut peer, 2, selected_name);
         let later_id = find(&mut peer, 3, later_name);
-        let selected = peer.ask(call(
-            false,
-            json!(4),
-            "trellis_explore",
-            json!({"schemaVersion":1,"target":selected_id,"aspects":["callers"],"detail":"full","expectedBasis":pin}),
-        ));
+        let selected = ask_built(
+            &mut peer,
+            call(
+                false,
+                json!(4),
+                "trellis_explore",
+                json!({"schemaVersion":1,"target":selected_id,"aspects":["callers"],"detail":"full","expectedBasis":pin}),
+            ),
+        );
         tool(&selected, None, true);
         let data = &selected["result"]["structuredContent"]["data"];
         assert_eq!(data["resolved"]["identity"]["syntaxId"], selected_id);
@@ -16006,9 +16021,6 @@ async fn explore_and_the_rules_prompt_share_pinned_evidence_and_current_rules() 
             writeln!(client, "{}", frame(id, method, params)).unwrap();
             next_reply(&mut reader)
         };
-        // Fixtures get no file events (#720), so a rules edit wakes the owner here.
-        let runtime = registry.lock().await.runtime(&identity.root_key).unwrap();
-        let scheduler = runtime.browser_scheduler().unwrap();
         let explore = |target: &str, kind: &str, aspect: &str| {
             json!({"name":"trellis_explore","arguments":{"schemaVersion":1,"target":target,
                 "kind":kind,"aspects":[aspect],"detail":"full"}})
@@ -16033,9 +16045,10 @@ async fn explore_and_the_rules_prompt_share_pinned_evidence_and_current_rules() 
             .find(|site| !site["callId"].is_null())
             .expect("native call site");
         assert_eq!(call_site["caller"]["stableLookupKey"], "src/a.rs::a");
-        // A rules edit counts at once, over the same pinned index.
+        // A rules edit counts at once, over the same pinned index. Fixtures get no file events
+        // (#720), so the test has the owner build the new rules' core.
         fs::write(identity.root.join(".trellis/rules.toml"), format!("{rules}\n[[exceptions]]\nrule='$layers'\ntarget={{language='rust',path='src/a.rs'}}\ndestination={{language='rust',path='src/b.rs'}}\nreason='Reviewed boundary'\n")).unwrap();
-        scheduler.architecture_hint();
+        architecture_built(&registry, &identity).await;
         let excepted = ask(3, "tools/call", check.clone());
         tool(&excepted, None, !legacy);
         let rows = explore_rows(&excepted, "rule_instance");
@@ -16088,7 +16101,6 @@ async fn explore_and_the_rules_prompt_share_pinned_evidence_and_current_rules() 
             .unwrap();
         assert!(absent_text.contains("\"apps\":[]"), "{absent_text}");
         assert!(!absent_text.contains("PER-APP LAYERS"));
-        scheduler.architecture_hint();
         let missing = ask(8, "tools/call", explore(".", "workspace", "rules"));
         tool(&missing, Some("rules_not_found"), !legacy);
         check["arguments"]["expectedBasis"] =
@@ -22458,7 +22470,7 @@ fn typescript_documents_are_first_class() {
     let mut next_id = 0;
     let mut ask = |peer: &mut Peer, name: &str, arguments: Value| {
         next_id += 1;
-        let reply = peer.ask(call(true, json!(next_id), name, arguments));
+        let reply = ask_built(peer, call(true, json!(next_id), name, arguments));
         tool(&reply, None, false);
         let envelope = reply["result"]["structuredContent"].clone();
         pairs.push(json!({"name":name,"structuredContent":envelope}));
