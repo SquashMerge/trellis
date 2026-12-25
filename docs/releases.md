@@ -1,57 +1,53 @@
 # Release builds
 
-Release targets under #338 are ARM64 macOS with Metal support, and x86-64/ARM64
-Linux GNU with CPU support and a glibc 2.31 baseline. Intel macOS, musl, signing
-and notarization are not included. Model weights are never bundled.
+Release targets are ARM64 macOS (`aarch64-apple-darwin`, Metal enabled, deployment target `14.0`) and Linux GNU on x86-64 (`x86_64-unknown-linux-gnu`) and ARM64 (`aarch64-unknown-linux-gnu`), both CPU-only on a glibc `2.31` baseline. Intel macOS, musl, code signing, notarization, and bundled model weights are not included.
 
-The owner-directed release default is Metal enabled on macOS and CPU-only on Linux.
-`tools/release/release.py build --target <target>` selects these features explicitly;
-`Cargo.toml` defaults and ordinary `cargo build` / `cargo build --release` remain CPU-only.
-This release policy does not change runtime backend selection: `auto` may fall back to
-CPU, while an explicit `TRELLIS_SEARCH_BACKEND=metal` request never silently falls back.
+`tools/release/release.py build --target <target>` selects `--features metal` on macOS and CPU-only on Linux. `Cargo.toml` defaults and ordinary `cargo build` / `cargo build --release` stay CPU-only. Runtime backend selection is unchanged: `auto` may fall back to CPU, while `TRELLIS_SEARCH_BACKEND=metal` never falls back silently.
 
-A compiled `metal` capability is not proof that a model selected Metal. The
-runtime's automatic backend selection and selected-backend status belong to
-#211. Explicit Metal parity runs must fail if Metal is unavailable; CPU fallback
-cannot satisfy that gate.
+## What to do on release day
 
-## Tagged releases and candidates
+Follow every step below in order. Any blocking condition stops the release until resolved. See release checklist [#529](https://github.com/SquashMerge/trellis/issues/529).
 
-The `release-candidates.yml` workflow uses the same three native rows for tag,
-manual and release-path pull-request builds. It runs the native suite, packages
-the binaries, smokes the actual archived bytes and records checksums/provenance.
-Linux archives also pass ELF import/dependency checks and smoke in glibc 2.31
-userspace. The ARM64 macOS build sets deployment target 14.0 and includes Metal with
-automatic CPU fallback. Hosted native smoke runs on the workflow's macOS runner;
-it is not a claim of a separate macOS 14 execution test.
+1. **Check the parity reference corpus (every release — blocking).**
+   From the checkout root, verify that the reference corpus on the release machine matches [`reference-corpus.json`](semantic-search-eval/reference-corpus.json) (see [semantic-search-eval/README.md](semantic-search-eval/README.md#parity-reference-corpus)):
 
-The native suite runs beside the build, in the `suite` jobs. Each target's platform has two,
-`tests` and `checks`, which together run every default lane of `./tools/verify`. macOS has a third,
-`metal`, which runs clippy and the tests with the Metal feature.
+   ```sh
+   <root>/venv/bin/python tools/semantic-search/check-parity.py --verify-reference \
+     --evidence-root <root> --model-pin-manifest <root>/verified-download-manifest.json
+   ```
 
-Only a pushed `v<Cargo package version>` tag can publish to GitHub Releases on
-`SquashMerge/trellis`. The tag must match the checked-out package version exactly.
-Publication waits for all three target rows and every `suite` job. A job that
-failed, was cancelled or was skipped blocks it. Publication then attaches the targets'
-archives, per-archive SHA-256 checksums and build provenance. If a job got no hosted
-runner (GitHub has cancelled such jobs after about 15 minutes) or lost its runner, use
-"Re-run failed jobs" on the same tag run: the jobs that passed keep their results. Manual and
-pull-request runs remain CI candidates; they cannot publish. See the
-[owner ruling](https://github.com/SquashMerge/trellis/issues/338#issuecomment-6415629491).
+   A missing or modified corpus blocks the release until it is restored or rebuilt (`python3 tools/semantic-search/rebuild-reference.py --root <root>`), so that the next model, Candle, or embedding change can still be checked.
 
-Publication validates all three targets' archives, checksums and provenance from
-that workflow run before creating a draft release. It uploads all nine required
-assets before making the release public. An existing release, including a draft,
-causes failure: published assets are never overwritten. If publication fails
-partway, inspect the unpublished draft, delete that draft explicitly, then rerun.
-Do not delete or replace a public release as a retry step. A Cargo prerelease
-version (for example `0.1.0-rc.1`) is published as a GitHub prerelease.
+2. **Re-run full CPU and Metal parity only if model, Candle, or embedding code changed (change-triggered — blocking when triggered).**
+   There is no per-release parity gate. When the model, Candle version, or embedding code changed since the last release, run the full form-`c` CPU and Metal check across all `6,722` cards and `50` queries in [semantic-search-candle.md](semantic-search-candle.md). The seven-row fixture, a missing model/corpus, or CPU fallback cannot satisfy this gate; explicit Metal parity runs must fail if Metal is unavailable.
 
-## Build and inspect a Linux candidate
+3. **Verify candidate builds pass on all three targets (blocking).**
+   Run `release-candidates.yml` (by manual dispatch, or by a PR that touches its release paths) and confirm all three native rows and every `suite` job pass:
+   - Native test suite on each target. It runs beside the build: `tests` and `checks` together run every default lane of `./tools/verify`, and macOS also has `metal` (clippy and the tests with the Metal feature).
+   - Archived-binary indexing, status, and browser smoke on the exact packaged bytes.
+   - Linux ELF architecture, interpreter, dynamic dependency, and imported GLIBC `<= 2.31` audit, plus clean glibc `2.31` userspace execution smoke.
+   - Every archive packages `trellis`, `LICENSE`, and the target's pinned resident drivers (`trellis-rust-analyzer-driver`, `trellis-pyrefly-driver`).
 
-Use a native Linux runner of the target architecture. The baseline build image
-is pinned to Ubuntu 20.04 (glibc 2.31); it installs the Rust toolchain from the
-checkout's `rust-toolchain.toml`. It does not use a host glibc SDK.
+4. **Run the installed-binary MCP dogfood check (blocking).**
+   Stop any existing daemon first, clean-install the candidate archive, index and import Rust and JavaScript semantic evidence, configure the optional search model, wait for background embedding to finish, and run `./tools/mcp-smoke` (details under [Installed-binary MCP dogfood](#installed-binary-mcp-dogfood)). Any nonzero exit blocks publication: finish the setup or fix the cause and rerun, and never mark a failed or partial run as qualified. Retain `mcp-smoke.json` with the archive checksum and tested checkout SHA.
+
+5. **Complete the manual dogfood checks (blocking).**
+   Complete the [#150 eight-task MCP run](https://github.com/SquashMerge/trellis/issues/150) with no fallbacks and responses under the agent size limit, plus the Claude Desktop UI review with no new P1 gaps. `./tools/mcp-smoke` does not replace either check.
+
+6. **Tag and publish (blocking rules).**
+   Push a tag named `v<Cargo package version>` matching `Cargo.toml` exactly to `SquashMerge/trellis`:
+   - Only a pushed `v<Cargo package version>` tag can publish to GitHub Releases; manual and PR runs remain CI candidates (see [owner ruling](https://github.com/SquashMerge/trellis/issues/338#issuecomment-6415629491)).
+   - Publication waits for all three target rows and every `suite` job; a failed, cancelled, or skipped job blocks it. It then validates all three targets' archives, checksums, and provenance from that run, creates a draft release, uploads all `9` required assets (`3` per target: `.tar.gz`, `.tar.gz.sha256`, `.tar.gz.provenance.json`), and only then publishes the release.
+   - If a job got no hosted runner (GitHub has cancelled such jobs after about 15 minutes) or lost its runner, use "Re-run failed jobs" on the same tag run. Jobs that passed keep their results.
+   - A Cargo prerelease version (for example `0.1.0-rc.1`) publishes as a GitHub prerelease.
+   - **Never overwrite or delete a public release.** An existing release or draft causes publication to fail. If publication fails partway, inspect the unpublished draft, delete that draft explicitly, and rerun.
+   - Verify the live GitHub Release and its `9` assets directly after the tagged workflow finishes.
+
+## Build and inspect candidates locally
+
+### Linux candidate (glibc 2.31 baseline)
+
+Build on a native Linux runner of the target architecture using the pinned Ubuntu `20.04` (glibc `2.31`) image, which installs the Rust toolchain from `rust-toolchain.toml` (not a host glibc SDK):
 
 ```sh
 docker build -f tools/release-linux.Dockerfile -t trellis-release-glibc231 .
@@ -59,75 +55,39 @@ docker run --rm -v "$PWD:/work" trellis-release-glibc231 \
   python3 tools/release/release.py build --target aarch64-unknown-linux-gnu
 ```
 
-Use `x86_64-unknown-linux-gnu` on the x86-64 runner. Set `TRELLIS_BUILD_COMMIT`
-to the tagged commit in CI. Ordinary builds use the fixed commit label `dev`;
-Git commits and branch switches do not refresh build identity. Do not enable
-`test-support` in a shipping binary.
-Run the native suite separately on each supported platform. The browser suite
-can use a current native host; this is distinct from testing the packaged
-binary inside the baseline userspace.
+Use `x86_64-unknown-linux-gnu` on an x86-64 runner. CI sets `TRELLIS_BUILD_COMMIT` to the tagged commit (ordinary builds use `dev`; Git commits and branch switches do not refresh build identity). Never enable `test-support` in a shipping binary.
 
-Inspect ELF architecture, interpreter, dynamic dependencies and imported GLIBC
-versions, then run the exact archived binary inside clean glibc 2.31 userspace.
-A maximum imported GLIBC version does not prove execution compatibility by
-itself. Build-image provenance does not establish a Linux kernel baseline.
+Run the native suite on each supported platform. The browser suite can run on a current native host, which is separate from running the archived binary inside clean glibc `2.31` userspace. After building, inspect ELF architecture, interpreter, dynamic dependencies, and imported GLIBC versions, then run the exact archived binary inside clean glibc `2.31` userspace. Imported GLIBC versions alone do not prove execution compatibility, and build-image provenance does not establish a Linux kernel baseline.
 
-## Mac candidate
+### macOS candidate (ARM64 + Metal)
 
-Build on an ARM64 Mac, using the pinned toolchain:
+Build on an ARM64 Mac with the pinned toolchain:
 
 ```sh
 MACOSX_DEPLOYMENT_TARGET=14.0 python3 tools/release/release.py build \
   --target aarch64-apple-darwin
 ```
 
-Run Metal feature tests on the native Mac. Full-model CPU/Metal parity is a
-separate change-triggered check: re-run it when the model, Candle version or
-embedding code changes, not on every release. A parity run needs a working Metal
-device; hosted macOS labels do not guarantee one, and CPU fallback is not Metal
-parity evidence.
+Run Metal feature tests on the native Mac (hosted macOS runners do not guarantee a Metal device or separate macOS `14` execution testing; a compiled `metal` feature does not prove Metal was selected at runtime).
 
-Unsigned browser downloads may be quarantined. After checking the published
-SHA-256 checksum, remove quarantine from the three programs, before installing them:
+Unsigned browser downloads on macOS may be quarantined. After verifying the published SHA-256 checksum, remove quarantine from all three executables before installing them (`curl`, `gh release download`, and source builds are not normally quarantined):
 
 ```sh
 xattr -d com.apple.quarantine trellis trellis-*-driver
 ```
 
-`curl`, `gh release download` and source builds are not normally quarantined.
+### Provenance and release assets
 
-## Qualification before publication
+Release archives, SHA-256 checksums, and provenance live on GitHub Releases. Provenance records the tagged commit, target, compiled features, toolchain, locked inputs, and archived bytes. Rebuildable source is not a claim of bit-for-bit binary reproducibility, and the workflow never bundles or downloads model weights.
 
-Every target must pass the native suite and archived-binary
-indexing/status/browser smoke; Linux also needs the baseline userspace smoke and
-ELF audit. There is **no per-release parity gate**. When the model, Candle version
-or embedding code changes, re-run the full form-c CPU/Metal parity check in
-[semantic-search-candle.md](semantic-search-candle.md). The seven-row fixture is
-not a substitute for all 6,722 cards and 50 queries, and a missing model or
-reference corpus is not a successful parity run.
+## Installed-binary MCP dogfood
 
-**Reference corpus present (every release).** Before publication, check that the
-parity reference corpus described in
-[semantic-search-eval/README.md](semantic-search-eval/README.md#parity-reference-corpus)
-is on the release machine and matches
-[`reference-corpus.json`](semantic-search-eval/reference-corpus.json):
-`tools/semantic-search/check-parity.py --verify-reference` must pass. A missing or
-changed corpus blocks the release until it is restored or rebuilt
-(`python3 tools/semantic-search/rebuild-reference.py --root <folder>`), so that the next
-model, Candle or embedding change can still be checked.
+The packaged-byte smoke in CI is not a real-repository MCP dogfood run. Before publication:
 
-### Installed-binary MCP dogfood
-
-The packaged-byte smoke above is not a real-repository MCP dogfood run. Before
-publication, clean-install the candidate archive as in the
-[quickstart](quickstart.md#1-install), then import Rust and JavaScript semantic
-evidence on the Trellis checkout using the
-[producer steps](quickstart.md#5-add-semantic-evidence) or the refresh scripts.
-Finish indexing and configure the optional search model before running the smoke.
-Use a callable symbol present in that checkout; `--query` defaults to `main`.
-
-The runner needs Node 22 or later and this tooling checkout's pinned MCP SDK and
-Ajv dependencies. From the Trellis tooling checkout:
+1. Stop any running daemon from an older build (see [quickstart stopping steps](quickstart.md#2-start-trellis-and-connect-the-web-app)); `./tools/mcp-smoke` never stops a daemon, leaves an auto-started daemon running, and cannot attest which binary the daemon is running.
+2. Clean-install the candidate archive (see [quickstart install](quickstart.md#1-install)).
+3. Index the Trellis checkout with the candidate binary, import Rust and JavaScript semantic evidence (see [producer steps](quickstart.md#5-add-semantic-evidence)), configure the optional search model, and wait until background embedding finishes.
+4. From the Trellis tooling checkout (requires Node `22+`), install pinned MCP SDK and Ajv dependencies and run `./tools/mcp-smoke` (`--query` defaults to `main` and must match a callable in the checkout):
 
 ```sh
 npm ci --prefix tests/mcp --ignore-scripts
@@ -135,110 +95,46 @@ npm ci --prefix tests/mcp --ignore-scripts
   --workspace /absolute/path/to/trellis-checkout --query main > mcp-smoke.json
 ```
 
-`--binary` is required: the runner never builds, installs, or substitutes a Cargo
-binary. It starts `mcp --full-output-schemas` on that executable with the given
-checkout and your normal environment. Each answer
-is validated against its tool's full, closed output schema rather than the small default
-envelope (#1590). An existing daemon may still be running older bytes. Before
-candidate qualification, explicitly stop your old daemon using the
-[quickstart stopping steps](quickstart.md#2-start-trellis-and-connect-the-web-app),
-then index/import with the candidate. The runner never stops a daemon, and leaves
-an auto-started daemon running. Its report does not attest the daemon's binary.
+### What `./tools/mcp-smoke` checks and what blocks qualification
 
-The smoke needs a finished index with all its search vectors. It waits up to 60
-minutes for both, and says on stderr what it is waiting for. The report's `wait` has
-how long it waited and every reason it met. After that, a search index
-still being embedded reports `search_coverage_building`, distinct from
-`missing_search_capability`, and remains a qualification failure.
-
-Run it on a quiet machine. The calls keep Trellis's normal 5 s deadline, and a rules
-answer on the Trellis checkout takes about 2 s of CPU, so builds running beside it can
-fail the smoke with `deadline_exceeded`.
-
-The script discovers the live catalog, validates inputs and every returned
-`structuredContent` against its live JSON Schemas, and records per-call timings
-and result sizes, plus host load averages (1, 5 and 15 minutes) before and after
-the run. It prefers a matching callable from a language with a selected semantic
-producer, then explores it, its file and the workspace, and follows a real rule row's `nextCall`. Each row of the report names its `step`. All advertised tools must be exercised;
-missing recipes, symbols or rules instances are failures, not skips. Rules
-pagination stops after finding an instance. This is a smoke, not exhaustive graph
-or source verification. Native partial coverage, rule deviations and `unknown`
-conformance are not by themselves tool errors.
-
-A nonzero exit blocks this qualification step: investigate every tool error
-(including `deadline_exceeded`), schema mismatch, missing/stale evidence for any
-selected semantic producer, unavailable or incomplete search index, unready
-workspace or missing capability. Languages with no selected producer are reported
-as `not_configured`, not failed; that does not qualify semantic support for them. Watcher degradation is reported separately.
-A lexical search response does not pass when its
-model is missing. Finish setup and rerun; do not mark a failed or partial run as
-qualified. The JSON report contains only fixed labels, codes, counts, sizes and
-timings, never tokens, source text, raw tool responses or subprocess stderr.
-
-Retain the report with the candidate archive checksum and tested checkout SHA.
-Also complete the [#150 eight-task MCP run](https://github.com/SquashMerge/trellis/issues/150)
-with no fallbacks and responses under the agent size limit, and the Claude Desktop
-UI review with no new P1 gaps. This script does not replace either human dogfood
-step or claim they passed. The release checklist is
-[#529](https://github.com/SquashMerge/trellis/issues/529).
-
-Release archives, SHA-256 checksums and provenance belong on GitHub Releases.
-Provenance records the tagged commit, target, compiled features, toolchain,
-locked inputs and archived bytes. Rebuildable source is not a claim of proven
-bit-for-bit binary reproducibility. No tagged release has been qualified by
-this document alone.
-
-The workflow does not bundle or download model weights. Per-release native
-builds and archived-byte smoke do not claim fresh full-model parity or actual
-Metal inference. No tag creation or release publication is implied by a local
-workflow edit; a real tagged CI run and its assets must be observed separately.
+- `--binary` and `--workspace` are required absolute paths; the runner never builds, installs, or substitutes a Cargo binary.
+- It launches `<binary> mcp --workspace <workspace> --full-output-schemas` with your normal environment, validates inputs and every returned `structuredContent` against its live closed JSON Schema, prefers a matching callable from a language with a selected semantic producer, explores it, its file and the workspace, follows a real rule row's `nextCall`, exercises every advertised tool (missing recipes, symbols, or rules instances fail rather than skip; rules pagination stops after finding an instance), and records per-call timings, sizes, and host 1/5/15-minute load averages.
+- It waits up to 60 minutes for a finished index with all its search vectors and says on stderr what it is waiting for. It stops early after three polls in a row that find the vectors not loaded, or missing with no job running. The report's `wait` has how long it waited and every reason it met; each row names its `step`.
+- Run it on a quiet machine. Calls keep Trellis's normal 5 s deadline, and a rules answer on the Trellis checkout takes about 2 s of CPU, so builds running beside it can fail the smoke with `deadline_exceeded`.
+- The JSON report stores only closed labels, codes, counts, sizes, and timings—never tokens, source text, raw tool responses, or subprocess stderr.
+- **Blocking failures (exit code `1`; usage/missing deps exit `2`):** any tool error (including `deadline_exceeded`), schema mismatch, missing or stale evidence for a selected semantic producer, unavailable or incomplete search index (`search_coverage_building` if embedding is still running after that wait, `missing_search_capability` when search has no usable model; a lexical answer without the model fails), unready workspace, or missing capability.
+- **Non-blocking observations:** languages with no selected producer report `not_configured` (not failed, though that does not qualify semantic support for them); watcher degradation reports separately; native partial coverage, rule deviations, and `unknown` conformance are not tool errors. This is a smoke check, not exhaustive graph or source verification.
 
 ## Stress lane
 
-`stress.yml` runs the Rust tests under CPU load, several times over, on
-`ubuntu-latest` and `macos-latest`. It is there to surface flaky-test classes
-(timing assumptions, missing settled waits, unbounded waits) before they reach a
-release PR (#720). It never gates a PR: it has no `pull_request` trigger and is
-not a required check. It runs weekly (Sunday 06:23 UTC) and on manual dispatch.
+`.github/workflows/stress.yml` runs the Rust tests under CPU load multiple times on `ubuntu-latest` and `macos-latest` to catch flaky tests (timing assumptions, missing settled waits, unbounded waits) before release PRs. It never gates a PR (no `pull_request` trigger; not a required check). It runs weekly (Sunday `06:23` UTC) and on manual dispatch (`timeout-minutes: 350`).
 
-Each runner builds exactly what the `tests` job in `rust.yml` builds, and
-restores that job's cache. It then starts busy loops (`yes > /dev/null`, `load`
-per core) and runs `cargo nextest run --profile stress` `repeat` times, with
-`--no-fail-fast`. The `stress` nextest profile is the default profile plus a
-JUnit report. The job summary lists each failed test and the repetitions it
-failed in. On failure, the run uploads each repetition's full log and JUnit
-report, which keeps the failed tests' output, as a `stress-<os>-attempt-<n>`
-artifact. Nothing is filed automatically: a human or supervisor triages the
-failures as defects (see the concurrency rules in `CLAUDE.md`).
-
-After the repetitions, a deep property pass reruns the curated property tests
-(`tests/property-testing.md`) once, without load, at `proptest_cases` cases
-each (default 1024; `0` skips it), under the `deep` nextest profile, seeded
-with `PROPTEST_RNG_SEED` set to the run ID. Its failures get their own job
-summary section, and its log, JUnit report, seed and proptest regression files
-are uploaded as a `proptest-deep-<os>-attempt-<n>` artifact (#757). `repeat=0`
-runs only the deep pass.
-
-To dispatch it, from the Actions tab or with:
+### Dispatch on GitHub Actions
 
 ```sh
-gh workflow run stress.yml -f repeat=3 -f load=2 -f os=both \
-  [-f test_threads=8] [-f filter='binary_id(trellis::http)'] [-f proptest_cases=1024]
+gh workflow run stress.yml -f repeat=3 -f load=2 -f os=both
 ```
 
-A default run takes about 1–2 hours per runner, plus the deep pass. At 1024
-cases the deep pass takes about 22 minutes on an 18-core M-series Mac, set by
-its longest property (native-first); expect roughly 40–60 minutes on a hosted
-runner. To run the same loop locally, under the verify lock:
+Optional inputs (and defaults): `repeat` (`3`; `0` runs only the deep property pass), `load` (`2` busy loops per core), `os` (`both`, `ubuntu-latest`, or `macos-latest`), `test_threads` (empty), `filter` (empty, nextest filter expression such as `binary_id(trellis::http)`), and `proptest_cases` (`1024`; `0` skips the deep pass).
+
+Each runner runs `cargo nextest run --profile stress --no-fail-fast` `repeat` times under `yes > /dev/null` load (Ubuntu restores `rust.yml`'s `tests` cache). After the repetitions, it runs the curated property tests ([tests/property-testing.md](../tests/property-testing.md)) once without load under the `deep` nextest profile (`PROPTEST_RNG_SEED` = run ID). The job summary lists each failed test and the repetitions it failed in. Failures upload `stress-<os>-attempt-<n>` and `proptest-deep-<os>-attempt-<n>` artifacts (14-day retention) with logs, JUnit XML, seeds, and regression files. Nothing files issues automatically; a human or supervisor triages failures as defects (see the concurrency rules in [CLAUDE.md](../CLAUDE.md)).
+
+In December 2026, a default run took about 3½ to 5 hours per runner in most cases: 2½ to 4 hours for the build and the repetitions, then about an hour for the deep pass. A macOS runner with 5 cores took 1½ hours. The time varies a lot between runs ([#1930](https://github.com/SquashMerge/trellis/issues/1930)). On an 18-core M-series Mac, the deep pass takes about 22 minutes at `1024` cases.
+
+### Run locally
+
+Run under the shared heavy-run lease or lock (`tools/stress` defaults locally to `--repeat 3 --load 2 --proptest-cases 0`):
 
 ```sh
 /usr/bin/lockf -k /tmp/trellis-factory-verify.lock \
   ./tools/stress --repeat 2 --load 2 -- -E 'test(/watcher/)'
-# Only the deep property pass:
+```
+
+To run only the deep property pass locally:
+
+```sh
 /usr/bin/lockf -k /tmp/trellis-factory-verify.lock \
   ./tools/stress --repeat 0 --proptest-cases 1024
 ```
 
-Output goes to `target-test-support/stress/`: `rep-<n>.log`,
-`rep-<n>-junit.xml` and `summary.md`, and for the deep pass `deep/deep.log`,
-`deep/junit.xml`, `deep/seed.txt` and, on failure, `deep/regressions/`.
+Local output goes to `target-test-support/stress/` (`rep-<n>.log`, `rep-<n>-junit.xml`, `summary.md`, plus `deep/deep.log`, `deep/junit.xml`, `deep/seed.txt`, and on failure `deep/regressions/`). In CI, `stress.yml` passes `--out target-test-support/stress-deep` for the deep pass.

@@ -10,6 +10,11 @@
   - Decision 0006, the MCP read-only pilot contract, `toolVersion`, wire shapes, the publication-rejoin vectors and corpora are unchanged (item 2).
 - **Compatibility:** none (pre-release). Index schema 43 (42 introduced payloads; 43, #863, owner ratified 2026-11-11); older indexes are recreated, never migrated (item 8). Retained producer inputs survive the rebuild (#632) and are re-imported automatically. Durable state is untouched.
 
+> **Summary (not part of the contract).** Stores validated semantic facts once per unchanged file and shares them across index revisions instead of copying rows on every edit.
+> - Shared facts count for a revision only if that revision's own record names them. They are reused only when every input matches, and never when incomplete.
+> - Later amendments apply; they are linked at the rule or written into the page.
+> The rules below win.
+
 ## Problem
 
 Under the #669 copy rule, every semantic catch-up S writes every unchanged document's validated tuple into the new revision again, re-keyed to the destination. A one-line edit therefore rewrites the whole semantic corpus, about 3.0 M rows for 651 tuples on the Trellis checkout, and each revision that retention holds keeps its own copy: 2,371 coverage rows served 683 distinct `(producer, document version)` pairs on the live index, a 3.5× duplication (#680 note, §1). Native evidence has had the opposite model since Decision 0003 item 9: content-addressed document versions and a per-revision manifest.

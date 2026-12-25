@@ -5,6 +5,11 @@ launching agents, attaching to existing Herdr panes, installing terminal librari
 repository commands. The stdio [MCP contract](mcp-readonly-pilot-contract.md) is a separate, smaller
 slice.
 
+> **Summary (not part of the contract).** Accepted design direction for a future docked terminal and agent workbench in Trellis.
+> - This design is **not implemented** and does not authorize launching terminals, attaching panes, or running repository commands today.
+> - When built, terminals must start only on explicit user action and keep external agents working identically over MCP.
+> The rules below win.
+
 ## User outcome
 
 Keep source, diagrams and agent terminals in one Trellis window. Provide docked, resizable terminal

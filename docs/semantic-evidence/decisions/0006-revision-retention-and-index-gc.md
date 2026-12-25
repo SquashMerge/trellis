@@ -4,6 +4,12 @@
 - **Scope:** which published revisions stay readable, when a whole derived index may be deleted automatically, and how an explicit indexing request with no source change publishes. Pin identity (`{indexGeneration, indexRevision}`), #67's storage model and Decision 0005 are unchanged.
 - **Compatibility:** none needed (pre-release).
 
+> **Summary (not part of the contract).** Sets how long old index revisions stay readable, when unused indexes are deleted, and how no-change re-indexes behave.
+> - Superseded revisions stay readable for 15 minutes, longer if still needed. Expired pins return a conflict, never head.
+> - Indexes and their queues are deleted when the checkout is gone, the schema is old, or after 30 days unopened.
+> - Unchanged index requests publish no new revision (section 3, as amended).
+> The rules below win.
+
 ## Background
 
 #67 retains **every** revision of the active generation and ships the release and GC mechanism (`release_revision`, `collect_unreferenced`), but no policy. Each revision carries a full manifest, one row per document. With #16's watcher publishing on every save, retaining everything grows without bound. Storage then grows with the number of publications times the number of documents, regardless of whether anyone still reads the old revisions.

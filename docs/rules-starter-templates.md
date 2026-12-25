@@ -1,63 +1,22 @@
 # Starter architecture templates
 
-These are **starting points to review**, not framework-prescribed architectures.
-Copy one TOML block into `.trellis/rules.toml` in your checkout, adapting the
-paths and roles. The [rules contract](rules.md#start-with-reviewed-layers) defines
-the supported `version = 1` language.
+Copy-paste starting `.trellis/rules.toml` files for seven common project layouts. These are **starting points to review**, not prescribed architectures. Copy one TOML block into `.trellis/rules.toml`, adapt the paths to your repository, and verify it with `trellis rules check` or `trellis_explore {schemaVersion: 1, target: ".", kind: "workspace", aspects: ["rules"]}`.
 
-There is no ASP.NET Core / EF Core template: Trellis does not index C#, so its
-references cannot be checked. To tighten these path-only starters, see the
-[access-rules amendment](amendments/rules/1266-access-rules.md): layer selectors
-can restrict who uses data, and `within = "forbid_calls"` can forbid calls
-between files in a feature layer. Custom rule IDs must follow the
-[reserved `$` prefix amendment](amendments/rules/1263-reserve-dollar-prefix.md).
+There is no ASP.NET Core / EF Core template because Trellis does not index C#. For the full rules language (access rules, `within = "forbid_calls"`, apps, exceptions, and reserved `$` rule IDs), see the [Architecture rules guide](rules-guide.md) and the [Rules contract](rules.md#start-with-reviewed-layers).
 
 ## Read before copying
 
-- Paths select checkout-relative indexed files, not namespaces, class names or
-  framework roles. Matching is case-sensitive; `*` does not cross `/`, while
-  `**` covers descendants. Exact files beat globs; a proper-subset glob beats a
-  broader glob. Incomparable cross-layer overlaps are errors, not first-match
-  wins. These templates avoid cross-layer overlaps.
-- Smaller `order` may depend on larger `order`, including skipping levels.
-  Same-layer references conform. Separate equal-order layers are peers and
-  cannot reference each other by default. Any layer may reference shared;
-  shared-to-shared references conform, but shared-to-ordered references are
-  forbidden by default. All examples retain `peers = "forbid"` and
-  `shared_outbound = "forbid"` by omitting `[layer_policy]`.
-- Models, DTOs and utilities are shared **only if independent of the ordered
-  implementation**. Persistence entities, API serializers and service-specific
-  helpers may belong in their owning ordered layer instead. Do not mark a
-  database adapter or application service shared just to suppress violations.
-- These layouts assume at most one effective app: in the Rust workspace only
-  the CLI is a binary package. With multiple apps, name every ordered layer's
-  `app` and review shared `apps` and cross-app permissions separately.
-  [App rules](rules.md#amendment-783-apps-and-per-app-layers) explain why
-  undeclared cross-app use can be unknown rather than a violation.
-- Only observed, resolved structural references are checked. Unassigned or
-  unresolved endpoints are unknown; a clean exit does not prove coverage.
-  Test-only deviations do not fail the production check. These examples do not
-  enforce framework decorators, DI wiring, runtime imports, network boundaries,
-  nearest-layer-only calls, feature isolation or browser/server execution.
-  Inspect limitations and unknown counts, not just the exit status.
-- Adjust directory/package names, source roots, entrypoints, generated code and
-  test/tooling paths. There is no catch-all silently assigning future files.
-  Tests/tooling can use a hidden ordered layer above runtime code (a **smaller**
-  order, such as `0`, with `display = "hidden"`); hiding is presentation only.
-  External packages are not assigned by these path-only examples; add reviewed
-  external/access policy separately when needed.
+- **Path matching:** paths select checkout-relative indexed files (case-sensitive; `*` does not cross `/`; `**` spans descendants). Exact files beat globs; proper-subset globs beat broader globs. Incomparable overlaps across layers are errors. These templates avoid cross-layer overlaps.
+- **Layer order and defaults:** smaller `order` may depend on larger `order` (including skipping levels). Same-layer and shared-to-shared references conform. Peer layers (same `order`) and `shared -> ordered` references deviate by default (`[layer_policy]` is omitted in all examples below).
+- **Direction:** these templates put implementation layers on top of storage. For dependency inversion (ports and adapters), separate the inner ports from the outer adapters instead of copying the order.
+- **Keep `shared` independent:** put models, DTOs, and helpers in `shared = true` only when they do not depend on ordered implementation layers. Persistence entities, API serializers and service helpers often belong in their owning layer. Do not mark a database adapter or service shared just to silence deviations.
+- **Single-app assumption:** these layouts assume at most one detected app. With two or more apps, set `app` on ordered layers and `apps` on shared layers ([App rules](rules.md#amendment-783-apps-and-per-app-layers)).
+- **What a clean check does not prove:** only observed, resolved structural references are checked. Unassigned files and unresolved imports report `unknown`, and test-only deviations do not fail production checks. The templates do not check framework decorators, dependency injection, runtime imports or network boundaries. Inspect `unknown` counts and `limitations`, not only exit status.
+- **Adjust paths and tooling:** there is no silent catch-all layer. Put tests or tooling in a hidden layer above the runtime code (a **smaller** order such as `0`, with `display = "hidden"`, which is presentation only) and add external package or access rules separately ([access rules](amendments/rules/1266-access-rules.md), [reserved `$` prefix](amendments/rules/1263-reserve-dollar-prefix.md)).
 
 ## Rust workspace
 
-Assumed layout: root `Cargo.toml` workspace, binary
-`crates/cli/src/main.rs`, application library `crates/app/src/lib.rs`,
-storage library `crates/storage/src/lib.rs`, independent model library
-`crates/model/src/lib.rs`.
-Expected direction: CLI → application → storage → shared model.
-Crate-wide `src/**` selectors include module files, not just `lib.rs`.
-Keep binary composition above libraries; change crate names and split large
-libraries into narrower modules as needed. This is implementation layering,
-not a dependency-inverted ports-and-adapters mandate.
+Assumed layout: root `Cargo.toml` workspace with binary `crates/cli/src/main.rs` -> `crates/app/src/lib.rs` -> `crates/storage/src/lib.rs` -> shared `crates/model/src/lib.rs`. `src/**` includes nested module files, not just `lib.rs`.
 
 ```toml
 version = 1
@@ -81,22 +40,9 @@ paths = ["crates/model/src/**"]
 
 ## Next.js App Router
 
-Assumed layout: `app/page.tsx` → `features/catalog/view.tsx` →
-`components/ui/button.tsx` → `lib/format.ts`; the route also calls
-`lib/server/data.ts` → `models/item.ts`.
-Routes, layouts and route handlers in `app/` compose features; features may use
-UI primitives and data modules; all ordered layers may use independent helpers
-and models. `lib/server/` is the data layer, not shared utility code.
-`lib/*.ts` deliberately excludes nested `lib/server/`; add explicit directories
-for nested helpers. Adapt for `src/app`, colocated components, your data access
-strategy and feature boundaries. All features here share one layer.
-`@/` aliases resolve through the root `tsconfig.json` `paths`; `extends` is not
-followed. See the [JS/TS reference rules](rules.md#what-a-reference-means).
+Assumed layout: `app/page.tsx` -> `features/catalog/view.tsx` -> `components/ui/button.tsx` -> `lib/format.ts`, and `app/page.tsx` -> `lib/server/data.ts` -> `models/item.ts`. `lib/*.ts` deliberately excludes nested directories, so add yours; `lib/server/` is the data layer, not shared code. All features share one layer, so they may use each other. Adapt the paths for `src/app`. `@/` aliases resolve through root `tsconfig.json` `paths` (`extends` is not followed; see [JS/TS reference rules](rules.md#what-a-reference-means)).
 
-**Not a server-only guard:** this ordering permits features and even UI to
-reference data. Trellis does not interpret `"use client"`, React Server
-Components or the `server-only` package as an execution boundary. Use Next.js
-build checks and dedicated lint rules for that boundary.
+**Not a server-only guard:** this ordering permits features and UI to reference `data`. Trellis does not interpret `"use client"`, React Server Components, or `server-only` as execution boundaries; use Next.js build checks and lint rules for that boundary.
 
 ```toml
 version = 1
@@ -124,15 +70,7 @@ paths = ["lib/*.ts", "models/**"]
 
 ## React / Vite
 
-Assumed layout: `src/main.tsx` → `src/App.tsx` →
-`src/features/catalog.tsx` → `src/components/ui/button.tsx` →
-`src/lib/format.ts`; the feature also calls `src/api/catalog.ts` →
-`src/models/item.ts`.
-The shell composes feature screens/hooks; features use UI primitives and API
-clients; API clients use independent transport models. UI and API are peers:
-neither may reference the other. Shared helpers must not import application
-state. Adapt router entrypoints, stores, hooks and component directories;
-feature-specific components belong with their feature, not automatically in UI.
+Assumed layout: `src/main.tsx` -> `src/App.tsx` -> `src/features/catalog.tsx` -> `src/components/ui/button.tsx` -> `src/lib/format.ts`, and `src/features/catalog.tsx` -> `src/api/catalog.ts` -> `src/models/item.ts`. `ui` and `api` are equal-order peers and cannot reference each other. Feature-specific components belong with their feature, and shared helpers must not import application state.
 
 ```toml
 version = 1
@@ -160,14 +98,7 @@ paths = ["src/models/**", "src/lib/**"]
 
 ## NestJS
 
-Assumed layout: `src/main.ts` → `src/app.module.ts` →
-`src/controllers/catalog.controller.ts` → `src/services/catalog.service.ts` →
-`src/repositories/catalog.repository.ts` → `src/dto/item.ts`.
-Bootstrap/modules compose controllers/providers, controllers delegate to
-services, services use repositories. Independent DTOs, models and utilities
-are shared. Adapt for feature-oriented modules such as `src/catalog/`:
-`.service.ts` suffixes alone do not match these directory selectors.
-Injected providers and module wiring do not prove runtime call direction.
+Assumed layout: `src/main.ts` -> `src/app.module.ts` -> `src/controllers/catalog.controller.ts` -> `src/services/catalog.service.ts` -> `src/repositories/catalog.repository.ts` -> `src/dto/item.ts`. Adapt paths for feature-directory layouts; `.service.ts` suffixes alone do not match directory globs. DI wiring does not prove runtime call direction.
 
 ```toml
 version = 1
@@ -195,15 +126,7 @@ paths = ["src/dto/**", "src/models/**", "src/utils/**"]
 
 ## Spring Boot
 
-Assumed layout under `src/main/java/com/example/`: `Application.java` →
-`controller/CatalogController.java` → `service/CatalogService.java` →
-`repository/CatalogRepository.java` → `model/Item.java`.
-Application/configuration composes controllers/services, controllers delegate
-to services, services use repositories. Independent domain models, DTOs and
-utilities are shared; persistence-coupled entities may instead belong with
-repositories. Replace the `com/example` package **directory** and adapt for
-package-by-feature designs. Spring annotations, proxies and DI do not make
-unobserved runtime dependencies enforceable.
+Assumed layout under `src/main/java/com/example/`: `Application.java` -> `controller/CatalogController.java` -> `service/CatalogService.java` -> `repository/CatalogRepository.java` -> `model/Item.java`. Replace `com/example` with your package directory, and adapt the paths for package-by-feature layouts. Put persistence-coupled entities with the repositories, not in `shared`. Spring annotations, proxies, and DI do not make unobserved runtime dependencies enforceable.
 
 ```toml
 version = 1
@@ -231,17 +154,7 @@ paths = ["src/main/java/com/example/model/**", "src/main/java/com/example/dto/**
 
 ## FastAPI
 
-Assumed layout: `app/main.py` → `app/routers/catalog.py` →
-`app/services/catalog.py` → `app/repositories/catalog.py` →
-`app/models/item.py`.
-Bootstrap mounts routers, routers handle HTTP and call services, services use
-repositories. Independent Pydantic schemas/DTOs, models and utilities are shared.
-Database-session providers belong in `app/db/` beside repositories rather than
-shared utilities. Adapt the package name and `Depends` provider placement;
-runtime injection is not checked.
-Include `__init__.py` in `app/` and each package directory shown. The fixture
-uses regular Python packages: missing package markers leave these imports
-unresolved in native indexing, even when Python namespace packages could run.
+Assumed layout: `app/main.py` -> `app/routers/catalog.py` -> `app/services/catalog.py` -> `app/repositories/catalog.py` -> `app/models/item.py`. Keep database-session providers under `app/db/` with persistence rather than `shared`. Include `__init__.py` in `app/` and each package directory: without it Trellis leaves these imports unresolved, even where Python would run them as namespace packages; runtime `Depends` injection is not checked.
 
 ```toml
 version = 1
@@ -269,21 +182,7 @@ paths = ["app/schemas/**", "app/models/**", "app/utils/**"]
 
 ## Python package layering
 
-Assumed src layout: `src/shop/cli.py` → `src/shop/services/catalog.py` →
-`src/shop/storage/catalog.py` → `src/shop/models/item.py`.
-CLI/public API entrypoints compose services, services use storage adapters,
-independent value objects, DTOs and helpers are shared.
-Change `shop` and the source root; explicitly assign `__init__.py` files that
-re-export implementation APIs. Empty package markers are not a reason to put the
-entire package in shared. For dependency inversion, separate inner ports from
-outer storage adapters instead of copying this implementation-layer direction.
-Include `__init__.py` in `src/shop/`, `services/`, `storage/` and `models/`.
-For native import resolution the root `pyproject.toml` declares `src` as a
-source root, here with `[tool.setuptools.packages.find]` and `where = ["src"]`.
-See the [Python reference rules](rules.md#what-a-reference-means) for all
-accepted source-root declarations; Poetry's `packages` entries with `from`
-are not recognised. Trellis does not inspect an installed distribution or runtime
-`sys.path`; do not assume namespace packages or arbitrary packaging configuration resolve.
+Assumed `src/` layout: `src/shop/cli.py` -> `src/shop/services/catalog.py` -> `src/shop/storage/catalog.py` -> `src/shop/models/item.py`. Include `__init__.py` in `src/shop/` and each subpackage, assign an `__init__.py` that re-exports an implementation to that implementation's layer, and declare `src` as a source root in root `pyproject.toml` (such as `[tool.setuptools.packages.find]` with `where = ["src"]`; Poetry `packages` entries with `from` are not recognized, and runtime `sys.path` or installed distributions are not inspected — see [Python reference rules](rules.md#what-a-reference-means)).
 
 ```toml
 version = 1
@@ -307,8 +206,4 @@ paths = ["src/shop/models/**", "src/shop/dto/**", "src/shop/utils/**"]
 
 ## Validation
 
-The blocks are checked by [`tests/core/rules_starter_templates.rs`](../tests/core/rules_starter_templates.rs)
-against small native-indexing fixture projects using the real `trellis index`
-and `trellis rules check` CLI, including reversed-order negative controls.
-These fixtures validate the documented directions, not arbitrary framework
-applications, runtime wiring or every optional directory.
+Every TOML block above is tested directly by [`tests/core/rules_starter_templates.rs`](../tests/core/rules_starter_templates.rs) against synthetic fixtures using `trellis index` and `trellis rules check`, including reversed-order negative controls. These tests validate the example directions, not arbitrary framework applications or runtime wiring.

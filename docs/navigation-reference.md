@@ -1,5 +1,7 @@
 # Navigation decisions from IntelliJ IDEA
 
+> Outdated: superseded by [Source and member navigation](member-navigation.md) and [Source and member navigation contract](member-navigation-contract.md). Kept as history.
+
 Reference read: [Source code hierarchy](https://www.jetbrains.com/help/idea/viewing-structure-and-hierarchy-of-the-source-code.html)
 (IntelliJ IDEA 2026.2 documentation). The user supplied it as a product reference.
 
