@@ -87,6 +87,9 @@ INCLUSION = {
     "excluded": ["cohort generation", "artifact generation", "header probe", "batch preparation",
                  "daemon start", "post-run validation", "daemon stop"],
 }
+WORKER_FOOTPRINT_METHOD = ("proc_pid_rusage ri_lifetime_max_phys_footprint of the daemon process, read "
+                           "until it is reaped; lifetime high-water including setup and post-run "
+                           "validation")
 WORKER_RSS_METHOD = ("os.wait4 ru_maxrss of the daemon process; lifetime high-water including "
                      "setup and post-run validation")
 DENOMINATOR_REASON = ("ratified denominator is the raw SCIP artifact bytes plus the native evidence "
@@ -286,6 +289,8 @@ def preflight(args, campaign_dir, smoke, capture_fn=capture):
         "source": {"head": head, "treeClean": tree_clean},
         "binary": binary, "toolchain": toolchain, "hashes": file_hashes(),
         "decoderVersion": m.DECODER_VERSION, "schemaVersion": m.SCHEMA_VERSION,
+        "trellisEnvironment": [] if smoke else sorted(
+            name for name in m.env_for(Path("/")) if name.startswith("TRELLIS_")),
         "host": {**profile, "reference": reference, "inventory": inventory},
     }
     return campaign, policy_read, policy_json, cohorts_json, failures
@@ -401,15 +406,18 @@ def write_batch_summary(workspace, descriptor_header, sources, coverage, artifac
 # ---------------------------------------------------------------------- sampler
 
 STAGE_PREFIX = "semantic-stage-"
+# The index publishes through SQLite's rollback journal; WAL and SHM are counted if they appear.
+SQLITE_FILES = ("index.db", "index.db-journal", "index.db-wal", "index.db-shm")
 
 
 class StorageSampler:
-    """Poll database, WAL, SHM and stage-directory bytes every 50 ms, plus one final stat."""
-    NAMES = ("index.db", "index.db-wal", "index.db-shm")
+    """Poll SQLite (database, rollback journal, WAL, SHM) and stage-directory bytes every 50 ms,
+    plus one final stat."""
+    NAMES = SQLITE_FILES
 
     def __init__(self, root, interval=SAMPLE_INTERVAL):
         self.root, self.interval = Path(root), interval
-        self.sqlite_peak = self.stage_peak = 0
+        self.sqlite_peak = self.stage_peak = self.combined_peak = self.journal_peak = 0
         self.samples = 0
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -427,8 +435,11 @@ class StorageSampler:
                     stage_bytes += size
                 elif name in self.NAMES:
                     sqlite_bytes += size
+                    if name == "index.db-journal":
+                        self.journal_peak = max(self.journal_peak, size)
         self.sqlite_peak = max(self.sqlite_peak, sqlite_bytes)
         self.stage_peak = max(self.stage_peak, stage_bytes)
+        self.combined_peak = max(self.combined_peak, sqlite_bytes + stage_bytes)
         self.samples += 1
 
     def _run(self):
@@ -444,7 +455,9 @@ class StorageSampler:
         self._stop.set()
         self._thread.join()
         self.sample()
-        return {"total": self.sqlite_peak, "method": "poll 50 ms plus final stat"}
+        # SQLite removes the journal at commit, so `journal` 0 means that no sample saw one.
+        return {"total": self.sqlite_peak, "withStagedFiles": self.combined_peak, "journal": self.journal_peak,
+                "samples": self.samples, "method": "poll 50 ms plus final stat"}
 
 
 # ------------------------------------------------------------ interval and checks
@@ -554,14 +567,13 @@ def validate_run(db, home, index_out, import_out, descriptor_sha, probe, invento
 
 def sqlite_steady(db_path):
     sizes = {name: (db_path.parent / name).stat().st_size if (db_path.parent / name).exists() else 0
-             for name in ("index.db", "index.db-wal", "index.db-shm")}
+             for name in SQLITE_FILES}
     with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as db:
         pages = db.execute("PRAGMA page_count").fetchone()[0]
         page_size = db.execute("PRAGMA page_size").fetchone()[0]
         free = db.execute("PRAGMA freelist_count").fetchone()[0]
-    return {"db": sizes["index.db"], "wal": sizes["index.db-wal"], "shm": sizes["index.db-shm"],
-            "total": sum(sizes.values()), "measuredBeforeRunnerOpen": True,
-            "pageBytes": pages * page_size, "freelistCount": free}, sizes
+    return {"db": sizes["index.db"], "journal": sizes["index.db-journal"], "wal": sizes["index.db-wal"], "shm": sizes["index.db-shm"], "total": sum(sizes.values()),
+            "measuredBeforeRunnerOpen": True, "pageBytes": pages * page_size, "freelistCount": free}, sizes
 
 
 def storage_block(steady, peak, stage_peak, raw_inputs):
@@ -646,7 +658,9 @@ def run_repetition(ctx, size, ordinal, rep):
     log = daemon.path
     rep["daemonLog"] = {"path": str(log.relative_to(ctx["campaign_dir"])),
                         "sha256": adapter.sha_file(log), "bytes": log.stat().st_size}
-    rep["rss"] = {"workerMaxRssBytes": daemon.rusage["maxRssBytes"], "workerMethod": WORKER_RSS_METHOD,
+    rep["rss"] = {"workerPeakFootprintBytes": daemon.rusage["peakFootprintBytes"],
+                  "workerFootprintMethod": WORKER_FOOTPRINT_METHOD,
+                  "workerMaxRssBytes": daemon.rusage["maxRssBytes"], "workerMethod": WORKER_RSS_METHOD,
                   "cliMaxRssBytes": {"index": cli_rusage["index"].get("maxRssBytes"),
                                      "import": cli_rusage["import"].get("maxRssBytes")}}
     steady, _ = sqlite_steady(adapter.db_for(home))
@@ -724,7 +738,7 @@ def render_markdown(report):
         evaluations = entry.get("evaluations", {})
         lines.append(f"### {entry['size']}")
         lines.append(f"- median wall seconds: {entry.get('median', {}).get('wallSeconds')}")
-        lines.append(f"- peak worker RSS bytes: {entry.get('peakWorkerRssBytes')}")
+        lines.append(f"- peak worker footprint bytes: {entry.get('peakWorkerFootprintBytes')}")
         for rep in entry["repetitions"]:
             wall = (rep.get("interval") or {}).get("wallSeconds")
             lines.append(f"- repetition {rep['ordinal']}: {rep['status']}, wall seconds {wall}")

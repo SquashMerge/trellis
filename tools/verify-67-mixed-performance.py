@@ -10,6 +10,7 @@ Failed evidence is retained.
 """
 import argparse
 from contextlib import closing, suppress
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -85,12 +86,28 @@ def maxrss_bytes(usage):
     return usage.ru_maxrss * 1024 if sys.platform.startswith("linux") else usage.ru_maxrss
 
 
+def peak_footprint_bytes(pid):
+    """Lifetime peak physical footprint of `pid`, or None where macOS doesn't report one.
+
+    `proc_pid_rusage` fills `rusage_info_v4` (<sys/resource.h>): a 16-byte UUID, then 35
+    64-bit counters, of which `ri_lifetime_max_phys_footprint` is number 28 from zero.
+    """
+    if sys.platform != "darwin":
+        return None
+    info = (ctypes.c_uint64 * 37)()
+    if ctypes.CDLL(None).proc_pid_rusage(pid, 4, ctypes.byref(info)) != 0:
+        return None
+    return info[2 + 28] or None
+
+
 def reap_with_rusage(proc, grace=20):
     """Terminate and reap `proc` with wait4 so its resource usage is kept."""
     # Readiness poll may already have reaped it. Its PID is no longer ours,
     # and wait4 usage is unavailable; never signal the cached numeric PID.
     if proc.returncode is not None:
-        return {"maxRssBytes": None}
+        return {"maxRssBytes": None, "peakFootprintBytes": None}
+    # The kernel forgets the footprint once the process is reaped, so read it until then.
+    footprint = peak_footprint_bytes(proc.pid)
     usage = None
     status = None
     killed = False
@@ -100,6 +117,7 @@ def reap_with_rusage(proc, grace=20):
     with suppress(ProcessLookupError):
         os.kill(proc.pid, signal.SIGTERM)
     while True:
+        footprint = max(footprint or 0, peak_footprint_bytes(proc.pid) or 0) or None
         pid, status, usage = os.wait4(proc.pid, os.WNOHANG)
         if pid:
             break
@@ -109,7 +127,7 @@ def reap_with_rusage(proc, grace=20):
             killed = True
         time.sleep(.02)
     proc.returncode = os.waitstatus_to_exitcode(status)
-    return {"maxRssBytes": maxrss_bytes(usage)}
+    return {"maxRssBytes": maxrss_bytes(usage), "peakFootprintBytes": footprint}
 
 
 def command(args, *, env=None, timed=False, rusage=None):
@@ -151,7 +169,9 @@ def command(args, *, env=None, timed=False, rusage=None):
 
 
 def env_for(home):
-    env = os.environ.copy()
+    # A search model or backend set in the caller's shell would add its memory and work to the
+    # measured daemon.
+    env = {name: value for name, value in os.environ.items() if not name.startswith("TRELLIS_SEARCH_")}
     env.update(HOME=str(home), XDG_CACHE_HOME=str(home / ".cache"),
                XDG_DATA_HOME=str(home / ".local/share"), RUST_LOG="off",
                TRELLIS_INDEX_DIAGNOSTICS="1")
