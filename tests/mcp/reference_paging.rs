@@ -1,7 +1,9 @@
 #![cfg(feature = "test-support")]
 //! #1690 slice 1: an Explore callers or callees section pages one ordered stream, its native
 //! calls and then its producer references.
-use crate::explore_catalog::{Checkout, Session, completeness, section, success, typed_rows};
+use crate::explore_catalog::{
+    Checkout, Session, codes, completeness, rows, section, success, typed_rows,
+};
 use crate::graph_query_store::ReferenceCheckout;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -128,5 +130,87 @@ async fn reference_paging_pinned_pages_list_calls_then_every_reference_once() {
                 );
             }
         }
+    }
+}
+
+/// #1690 (D2): past the native call, a page read without `expectedBasis` can't count it and says
+/// so, and one at a basis counts it. The stream has one empty page at its end, a moved basis
+/// fails, and a full page has the proofs of its own rows alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reference_paging_counts_the_native_call_and_ends_with_the_stream() {
+    let ReferenceCheckout {
+        temp,
+        identity,
+        topology,
+        ..
+    } = ReferenceCheckout::publish_repeated(true, REFERENCES);
+    let checkout = Checkout::published(temp, identity, topology).await;
+    let mut session = checkout.session(ToolSet::Default);
+    let end = 1 + u64::from(REFERENCES);
+    for (aspect, target) in [
+        ("callers", "src/endpoint.rs::target"),
+        ("callees", "src/lib.rs::caller"),
+    ] {
+        let mut read = |offset: u64, limit: u64, detail: &str, basis: Option<&Value>| {
+            let mut arguments = json!({"schemaVersion":1,"kind":"symbol","target":target,
+                "aspects":[aspect],"detail":detail,"limit":limit,"offset":offset});
+            if let Some(basis) = basis {
+                arguments["expectedBasis"] = basis.clone();
+            }
+            session.explore(arguments)
+        };
+        let calls = |answer: &Value| {
+            let summary = completeness(section(answer, aspect));
+            summary["boundSites"].as_u64().unwrap() + summary["unprovenSites"].as_u64().unwrap()
+        };
+        let mut basis = read(0, 1, "compact", None)["basis"].clone();
+        // A compact answer says it by a warning's code, a full one in its note.
+        let uncounted = |answer: &Value| {
+            let note = &completeness(section(answer, aspect))["note"];
+            codes(answer).contains(&"earlierSitesUncounted")
+                || note
+                    .as_str()
+                    .is_some_and(|note| note.contains("pass expectedBasis to prove the whole set"))
+        };
+        for detail in ["compact", "full"] {
+            let unpinned = read(end - 1, 50, detail, None);
+            assert!(section(&unpinned, aspect)["page"]["nextOffset"].is_null());
+            assert_eq!(unpinned["partial"], true, "{unpinned}");
+            assert!(uncounted(&unpinned), "{unpinned}");
+            assert_eq!(calls(&unpinned), 0, "{unpinned}");
+            let pinned = read(end - 1, 50, detail, Some(&basis));
+            assert!(!uncounted(&pinned), "{pinned}");
+            assert_eq!(calls(&pinned), 1, "{pinned}");
+
+            let empty = read(end, 50, detail, Some(&basis));
+            success(&empty);
+            let page = section(&empty, aspect);
+            assert_eq!(page["rows"], json!([]), "{empty}");
+            assert_eq!(
+                page["page"],
+                json!({"offset":end,"nextOffset":null,"total":end})
+            );
+            let past = read(end + 1, 50, detail, Some(&basis));
+            assert_eq!(past["error"]["code"], "range_too_large", "{past}");
+        }
+        for (offset, limit) in [(0, 3), (3, 2), (0, 50)] {
+            let answer = read(offset, limit, "full", Some(&basis));
+            let page = section(&answer, aspect);
+            let used: BTreeSet<_> = rows(page, "references")
+                .iter()
+                .map(|row| row["provenanceId"].as_str().unwrap().to_owned())
+                .collect();
+            let proofs: BTreeSet<_> = page["meta"]["referenceProvenance"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|proof| proof["id"].as_str().unwrap().to_owned())
+                .collect();
+            assert!(!used.is_empty(), "{answer}");
+            assert_eq!(used, proofs, "{answer}");
+        }
+        basis["indexRevision"] = json!(9_007_199_254_740_991_u64);
+        let moved = read(end - 1, 50, "compact", Some(&basis));
+        assert_eq!(moved["error"]["code"], "revision_conflict", "{moved}");
     }
 }

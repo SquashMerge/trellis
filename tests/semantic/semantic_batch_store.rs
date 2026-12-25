@@ -12578,8 +12578,26 @@ forbid = [{{ calls = "helper" }}]
                         );
                         let section = &compact["data"]["sections"][0];
                         assert_eq!(section["page"]["total"], full["page"]["total"], "{compact}");
-                        for proof in ["provenance", "semanticBases"] {
-                            assert!(section["meta"]["native"].get(proof).is_none(), "{compact}");
+                        assert!(section["meta"].get("native").is_none(), "{compact}");
+                        let tag = &section["meta"]["defaults"]["type"];
+                        let kind = if aspect == "callees" {
+                            "outgoing_call"
+                        } else {
+                            "incoming_call"
+                        };
+                        let rows: Vec<_> = section["rows"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter(|row| *row.get("type").unwrap_or(tag) == kind)
+                            .map(|row| &row["row"])
+                            .collect();
+                        assert_eq!(rows.len(), items.len(), "{compact}");
+                        for (row, item) in rows.iter().zip(items) {
+                            assert_eq!(row["line"], item["lines"]["start"], "{compact}");
+                            for proof in ["binding", "semanticBasisRef", "provenanceId"] {
+                                assert!(row.get(proof).is_none(), "{proof}: {compact}");
+                            }
                         }
                     }
                     let source = fs::read_to_string(world.root.join(path)).unwrap();
@@ -15561,6 +15579,7 @@ async fn incoming_calls_exclude_and_count_callers_bound_to_another_same_name_dec
         assert_eq!(page["data"]["boundElsewhereOmitted"], 2, "{page}");
         assert_eq!(page["data"]["match"]["sameNameDeclarations"], 2, "{page}");
         assert_eq!(page["page"]["nextOffset"], Value::Null, "{page}");
+        assert_eq!(page["truncated"], false, "{page}");
         let caller = &page["data"]["callers"][0];
         assert_eq!(caller["disposition"], "resolved");
         assert_eq!(caller["targetId"], json!(other));
@@ -15574,12 +15593,45 @@ async fn incoming_calls_exclude_and_count_callers_bound_to_another_same_name_dec
         "{page}"
     );
     assert_eq!(page["page"]["nextOffset"], 1, "{page}");
+    assert_eq!(page["truncationReason"], "limit", "{page}");
     let page = incoming(&library, 2);
     assert_eq!(incoming_owners(&page), [main, library_runs], "{page}");
     assert_eq!(page["page"]["nextOffset"], Value::Null, "{page}");
+    assert_eq!(page["truncated"], false, "{page}");
     assert_eq!(page["data"]["boundElsewhereOmitted"], 1, "{page}");
     for caller in page["data"]["callers"].as_array().unwrap() {
         assert_eq!(caller["targetId"], json!(library));
+    }
+    // A compact answer keeps the same callers and the count. A caller bound to the target
+    // doesn't repeat it (#1672).
+    for (symbol, callers, elsewhere) in [
+        (&other, &["tests/other.rs::local_run"][..], 2),
+        (
+            &library,
+            &["src/main.rs::main", "tests/it.rs::library_runs"][..],
+            1,
+        ),
+    ] {
+        let page = mcp.success(
+            "trellis_explore",
+            json!({"schemaVersion":1,"target":symbol,"aspects":["callers"]}),
+        );
+        let section = &page["data"]["sections"][0];
+        let rows = section["rows"].as_array().unwrap();
+        let named: Vec<_> = rows
+            .iter()
+            .map(|row| row["row"]["callerLookupKey"].as_str().unwrap())
+            .collect();
+        assert_eq!(named, callers, "{page}");
+        for row in rows {
+            for field in ["target", "targetId"] {
+                assert!(row["row"].get(field).is_none(), "{page}");
+            }
+        }
+        assert_eq!(
+            section["meta"]["completeness"]["boundElsewhereOmitted"], elsewhere,
+            "{page}"
+        );
     }
     mcp.finish();
 }

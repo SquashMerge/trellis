@@ -247,8 +247,11 @@ fn take_hint(row: &mut Value, basis: Option<&Value>) {
     if !row["destination"].is_null() {
         instance["destination"] = row["destination"].clone();
     }
+    // The limit that lists every reference, up to the most a call can have.
+    let references =
+        row["evidence"].as_array().unwrap().len() as u64 + row["omittedEvidence"].as_u64().unwrap();
     let mut expected = json!({"schemaVersion":1,"target":row["rule"],"kind":"rule",
-        "instance":instance,"limit":call["arguments"]["limit"]});
+        "instance":instance,"limit":references.min(50)});
     if let Some(basis) = basis {
         expected["expectedBasis"] = basis.clone();
     }
@@ -549,11 +552,82 @@ async fn explore_rules_instance_sums_references_by_declaration() {
         }
     };
     let (full, full_tests) = walk("full", None);
-    assert_eq!(walk("full", Some(5)), (full.clone(), full_tests.clone()));
+    // Pages of 6 end exactly at the last group, and a page never has more than 20 of them.
+    for limit in [5, 6, 50] {
+        assert_eq!(
+            walk("full", Some(limit)),
+            (full.clone(), full_tests.clone()),
+            "{limit}"
+        );
+    }
     let (compact, compact_tests) = walk("compact", None);
     assert_eq!(
-        walk("compact", Some(5)),
+        walk("compact", Some(6)),
         (compact.clone(), compact_tests.clone())
+    );
+    let mut summaries = |detail: &str, limit: usize, offset: usize| {
+        let answer = explore(
+            &mut session,
+            json!({"schemaVersion":1,"target":"$layers","kind":"rule","instance":instance,
+                "detail":detail,"aspects":["rules"],"limit":limit,"offset":offset,
+                "expectedBasis":basis}),
+        );
+        success(&answer);
+        let rules = section(&answer, "rules");
+        ["rule_instance", "rule_test_only"].map(|tag| {
+            let row = rows(rules, tag).remove(0);
+            let evidence = row["evidence"].as_array().unwrap().len();
+            let mut summary = row["declarationGroups"].clone();
+            let groups = summary.as_object_mut().unwrap().remove("groups");
+            let groups = groups.map(|groups| groups.as_array().unwrap().len());
+            (evidence, groups, summary)
+        })
+    };
+    let paged = |(offset, next, omitted): (usize, Option<usize>, usize),
+                 (total, references, left): (usize, usize, usize)| {
+        json!({"groupLimit":20,"offset":offset,"nextOffset":next,"totalGroups":total,
+            "omittedGroups":omitted,"referenceCount":references,"omittedReferences":left})
+    };
+    // Each row counts its own groups; the test row's one group is on the first page.
+    assert_eq!(
+        summaries("full", 6, 0),
+        [
+            (6, Some(6), paged((0, Some(6), 18), (total, 26, 18))),
+            (1, Some(1), paged((0, None, 0), (1, 1, 0))),
+        ]
+    );
+    assert_eq!(
+        summaries("full", 6, 18),
+        [
+            (6, Some(6), paged((18, None, 18), (total, 26, 20))),
+            (1, Some(0), paged((18, None, 1), (1, 1, 1))),
+        ]
+    );
+    // The page right after the last group has the rows, and no group.
+    assert_eq!(
+        summaries("full", 6, total),
+        [
+            (6, Some(0), paged((total, None, total), (total, 26, 26))),
+            (1, Some(0), paged((total, None, 1), (1, 1, 1))),
+        ]
+    );
+    // A compact row leaves out an empty list and a zero. A limit above 20 lists all 26
+    // references, and still 20 groups a page.
+    let slim = |total: usize, left: usize| match left {
+        0 => json!({"totalGroups":total}),
+        left => json!({"totalGroups":total,"omittedReferences":left}),
+    };
+    assert_eq!(
+        summaries("compact", 50, 0),
+        [(26, Some(20), slim(total, 4)), (1, Some(1), slim(1, 0)),]
+    );
+    assert_eq!(
+        summaries("compact", 6, 0),
+        [(6, Some(6), slim(total, 18)), (1, Some(1), slim(1, 0)),]
+    );
+    assert_eq!(
+        summaries("compact", 6, total),
+        [(6, None, slim(total, 26)), (1, None, slim(1, 1))]
     );
 
     let named: Vec<_> = full
@@ -590,6 +664,88 @@ async fn explore_rules_instance_sums_references_by_declaration() {
     past["instance"]["groupBy"] = json!("file");
     let answer = explore(&mut session, past);
     assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
+    // An endpoint's `instance` takes no `groupBy`.
+    let mut endpoint = json!({"schemaVersion":1,"target":"GET /health","kind":"endpoint",
+        "instance":{"ordinal":0,"configuration":null},"expectedBasis":basis});
+    let answer = explore(&mut session, endpoint.clone());
+    assert_eq!(answer["error"]["code"], "not_found", "{answer}");
+    endpoint["instance"]["groupBy"] = json!("declaration");
+    let answer = explore(&mut session, endpoint);
+    assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
+}
+
+/// Groups too long for one page end it early. The next page starts with the first group left
+/// out, and the counts are those of the groups that the page lists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_rules_declaration_groups_cut_by_bytes_resume_where_they_ended() {
+    let names: Vec<String> = (0..20)
+        .map(|index| format!("caller_{index:02}_{}", "x".repeat(900)))
+        .collect();
+    let source: String = names
+        .iter()
+        .map(|name| format!("pub fn {name}() {{ crate::db::save(); }}\n"))
+        .collect();
+    let checkout = Checkout::with_files(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"srv\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/lib.rs", "mod app;\nmod db;\n"),
+        ("src/db.rs", "pub fn save() {}\n"),
+        ("src/app.rs", &source),
+        (
+            ".trellis/rules.toml",
+            "version = 1\n[layers.db]\norder = 1\npaths = [\"src/db.rs\"]\n\
+             [layers.app]\norder = 2\npaths = [\"src/app.rs\"]\n",
+        ),
+    ])
+    .await;
+    let mut session = checkout.session(ToolSet::Default);
+    let listed = explore(
+        &mut session,
+        json!({"schemaVersion":1,"target":"$layers","detail":"full","limit":50}),
+    );
+    let row = rows(section(&listed, "rules"), "rule_instance")
+        .into_iter()
+        .find(|row| row["target"]["path"] == "src/app.rs")
+        .unwrap_or_else(|| panic!("no app to db instance: {listed}"));
+    let mut arguments = json!({"schemaVersion":1,"target":"$layers","kind":"rule",
+        "instance":{"target":row["target"],"destination":row["destination"],
+            "groupBy":"declaration"},
+        "detail":"full","aspects":["rules"],"offset":0,"expectedBasis":listed["basis"]});
+    let mut found = Vec::new();
+    let mut pages = 0;
+    loop {
+        let answer = explore(&mut session, arguments.clone());
+        success(&answer);
+        let rules = section(&answer, "rules");
+        let summary = &rows(rules, "rule_instance")[0]["declarationGroups"];
+        let groups = summary["groups"].as_array().unwrap();
+        let start = found.len();
+        found.extend(
+            groups
+                .iter()
+                .map(|group| group["declaration"]["name"].as_str().unwrap().to_owned()),
+        );
+        pages += 1;
+        let more = found.len() < names.len();
+        let next = more.then_some(found.len());
+        assert!(!groups.is_empty(), "{answer}");
+        assert_eq!(
+            rules["page"],
+            json!({"offset":start,"nextOffset":next,"total":20})
+        );
+        assert_eq!(summary["offset"], start);
+        assert_eq!(summary["nextOffset"], json!(next));
+        assert_eq!(summary["omittedGroups"], 20 - groups.len());
+        assert_eq!(summary["omittedReferences"], 20 - groups.len());
+        if !more {
+            break;
+        }
+        arguments["offset"] = json!(found.len());
+    }
+    assert!(pages > 1, "the bytes cut a page of 20");
+    assert_eq!(found, names);
 }
 
 /// A layer or app sharing a rule's name resolves as itself unless `kind:"rule"` is given;

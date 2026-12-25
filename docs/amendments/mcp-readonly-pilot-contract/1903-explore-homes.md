@@ -31,7 +31,8 @@ takes none. The advertised schema is unchanged.
 - **Compact groups.** With `detail:"full"` a group is #990's. A compact one is
   `{owner,referenceCount,kindCounts}`: `owner` is the declaration's stable lookup key, or its
   syntax ID without one, and is absent for references that no declaration owns. `kindCounts`
-  leaves out zeros. `declarationGroups` then has `groups`, `totalGroups` and, when it isn't
-  zero, `omittedReferences`.
+  leaves out zeros. `declarationGroups` then has `totalGroups`, `groups` when the page lists
+  any and `omittedReferences` when it isn't zero, as compact answers leave out every empty
+  list and zero count.
 
 Without `groupBy`, answers are unchanged.

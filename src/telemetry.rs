@@ -952,6 +952,10 @@ mod tests {
                 truncated: Some(false),
             }
         );
+        // Explore names its basis `basis`.
+        let explored = json!({"result":{"structuredContent":{"catchingUp":false,
+            "basis":{"indexGeneration":"g","indexRevision":1},"data":{}}}});
+        assert_eq!(McpSummary::of(&explored).freshness, "fresh");
         let stale = json!({"result":{"structuredContent":{"catchingUp":false,"data":[
             {"freshness":"possiblyStale"},{"nested":{"freshness":"stale"}}]}}});
         assert_eq!(McpSummary::of(&stale).freshness, "stale");

@@ -281,11 +281,27 @@ pub(crate) fn index(home: &Path, root: &Path) {
 fn text_results_carry_the_default_data() {
     let home = tempfile::tempdir().unwrap();
     let root = checkout(home.path());
+    // Its 50 lines of quotes fit an answer, whose text escapes each quote once more.
+    fs::write(
+        root.join("src/quotes.rs"),
+        format!("// {}\n", "\"".repeat(260)).repeat(50),
+    )
+    .unwrap();
     let _cleanup = Cleanup(home.path());
     index(home.path(), &root);
     for modern in [true, false] {
         let (mut default, mut text) = both(home.path(), &root, modern);
         same_catalog(&mut default, &mut text);
+        // The cap is the answer's own: the text of an answer within it can be longer.
+        let (quotes, bytes) = same(
+            &mut default,
+            &mut text,
+            "trellis_explore",
+            json!({"schemaVersion":1,"target":"src/quotes.rs","kind":"file",
+                "aspects":["source"],"limit":50,"detail":"full"}),
+        );
+        assert_eq!(quotes["truncated"], false, "{quotes}");
+        assert!(bytes > RESPONSE_BYTES, "{bytes}");
         let callers = |offset: Option<u64>| {
             let mut arguments = json!({"schemaVersion":1,"target":"src/lib.rs::target",
             "aspects":["callers"],"limit":50,"detail":"full"});
