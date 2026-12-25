@@ -255,7 +255,7 @@ fn take_hint(row: &mut Value, basis: Option<&Value>) {
     assert_eq!(call["arguments"], expected, "{row}");
 }
 
-/// Every tool name an answer carries, as a `tool` field or in any text, is Explore's.
+/// Every `tool` field an answer carries is Explore's, and its texts name no removed tool.
 pub(crate) fn names_only_explore(answer: &Value) {
     fn walk(value: &Value, answer: &Value) {
         match value {
@@ -272,7 +272,11 @@ pub(crate) fn names_only_explore(answer: &Value) {
                         .chars()
                         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                         .collect();
-                    assert_eq!(name, "trellis_explore", "{text}: {answer}");
+                    // The message for a removed tool's name offers search as well.
+                    assert!(
+                        ["trellis_explore", "trellis_search"].contains(&name.as_str()),
+                        "{text}: {answer}"
+                    );
                 }
             }
             _ => {}
