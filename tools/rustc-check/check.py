@@ -22,7 +22,7 @@ import compare
 from compare import Broken, Place
 
 # What each fixture holds: cases, builds, and findings in its `known.txt`. Changing one takes a change here.
-INVENTORY = {"macros": (67, 9, 45), "contexts": (41, 24, 54)}
+INVENTORY = {"macros": (67, 9, 45), "contexts": (41, 24, 44)}
 FIXTURES = tuple(INVENTORY)
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -251,7 +251,7 @@ class Asker:
     def __init__(self, mcp, basis, sources, producer, by_hand, expansions):
         self.mcp, self.basis, self.sources, self.producer, self.expansions = mcp, basis, sources, producer, expansions
         self.by_hand, self.artifact = by_hand, None
-        self.asked, self.declared = {}, {}
+        self.asked, self.declared, self.modules = {}, {}, {}
 
     def pinned(self, answer, documents):
         basis = answer["basis"]
@@ -380,12 +380,7 @@ class Asker:
                     continue
                 if tagged["type"] != "declaration" or tagged["row"]["document"]["path"] != path:
                     raise Broken(f"{path}: not a declaration of it: {tagged}")
-                value = tagged["row"]["value"]
-                said = value["declaration"]
-                name = said["nameRange"]
-                listed.append({"symbolId": said["syntaxId"], "kind": said["kind"], "role": said["role"], "range": said["range"],
-                               "displayKey": value["displayKey"], "stableLookupKey": value["stableLookupKey"], "path": path,
-                               "name range": name and Place(path, name["start"], name["end"])})
+                listed.append(self.said(path, tagged["row"]["value"]))
             after = self.following(offset, section["page"], len(section["rows"]), False)
             if after is None:
                 break
@@ -395,15 +390,43 @@ class Asker:
         self.declared[path] = listed
         return listed
 
+    @staticmethod
+    def said(path, value):
+        said, name = value["declaration"], value["declaration"]["nameRange"]
+        return {"symbolId": said["syntaxId"], "kind": said["kind"], "role": said["role"], "range": said["range"],
+                "displayKey": value["displayKey"], "stableLookupKey": value["stableLookupKey"], "path": path,
+                "name range": name and Place(path, name["start"], name["end"])}
+
+    def scope(self, path, symbol):
+        """The declaration of one file that a row names as its caller.
+
+        The list of a file has all of them but the file's own module, which calls what a `static` or a `const` runs.
+        Explore has that one under its ID. Nothing else may be missing from the list.
+        """
+        if symbol in (listed := self.scopes(path)):
+            return listed[symbol]
+        if (path, symbol) not in self.modules:
+            try:
+                [(_, section)] = self.explored(symbol, "declaration", limit=50)
+            except Broken as problem:
+                raise Broken(f"the caller {symbol} isn't in {path}, and Explore doesn't know it: {problem}") from problem
+            rows = [t for t in section["rows"] if t["type"] != "membership"]
+            is_module = {"syntaxId": symbol, "kind": "module", "name": None, "ancestors": []}
+            if (len(rows) != 1 or rows[0]["type"] != "declaration" or rows[0]["row"]["document"]["path"] != path
+                    or {k: rows[0]["row"]["value"]["declaration"][k] for k in is_module} != is_module):
+                raise Broken(f"the caller {symbol} is neither in the list of {path} nor its own module: {rows}")
+            self.modules[path, symbol] = self.said(path, rows[0]["row"]["value"])
+        return self.modules[path, symbol]
+
     def scopes(self, path):
         """The declarations of one file that can run code, by ID."""
         return {s["symbolId"]: s for s in self.declarations(path) if s["kind"] in compare.CONTAINERS}
 
     def owner(self, row, path):
         """The caller a row names is the innermost declaration around the call that can run code."""
-        call, call_id, named = row["range"], row["callId"], self.scopes(path).get(row["ownerSyntaxId"])
+        call, call_id, named = row["range"], row["callId"], self.scope(path, row["ownerSyntaxId"])
         around = lambda outer, inner: outer["start"] <= inner["start"] and inner["end"] <= outer["end"]
-        if (named is None or (named["path"], named["displayKey"], named["role"]) != (path, row["callerDisplayKey"], row["callerRole"])
+        if ((named["path"], named["displayKey"], named["role"]) != (path, row["callerDisplayKey"], row["callerRole"])
                 or not around(named["range"], call)):
             raise Broken(f"{call_id}: the caller {row['callerDisplayKey']}, {row['ownerSyntaxId']}, isn't one around the call: {named}")
         here = [s for s in self.scopes(path).values() if around(s["range"], call)]
@@ -478,11 +501,11 @@ class Asker:
             key = json.dumps([row["document"], row["range"]], sort_keys=True)
             if key in calls:
                 raise Broken(f"one producer call twice: {row}")
-            named = self.scopes(path).get(row["ownerSyntaxId"], {})
+            named = self.scope(path, row["ownerSyntaxId"])
             # An attribute isn't in the item it stands on, which is the caller.
             of_item = not written and kind != "macroInvocation"
             near = annotated(source, row["range"]["end"]) if of_item else row["range"]
-            caller = self.owner({**row, "range": near, "callId": said, "callerDisplayKey": named.get("displayKey")}, path)
+            caller = self.owner({**row, "range": near, "callId": said, "callerDisplayKey": named["displayKey"]}, path)
             self.marked(said, row, written and kind == "macroInvocation", caller)
             if row["callerLookupKey"] != (called := self.lookup_key(named)):
                 raise Broken(f"{said}: the caller {row['callerLookupKey']} isn't {called}")

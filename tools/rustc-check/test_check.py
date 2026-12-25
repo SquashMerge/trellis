@@ -86,6 +86,9 @@ class Fake:
     def __init__(self, change=lambda offset, answer: None, made=(), aspect="callers"):
         self.made, self.change, self.aspect, self.most = list(made), change, aspect, 50
         self.scopes = [scope("s", "a", 0, END), scope("d", "x", 9, 20, "variable")]
+        self.module = scope("m", "module@0", 0, END, "module")
+        self.module["stableLookupKey"] = None
+        self.module["declaration"].update(nameRange=None, name=None, ancestors=[])
 
     def call(self, tool, target, aspects, limit, offset, **_):
         assert tool == "trellis_explore"
@@ -93,6 +96,11 @@ class Fake:
         if aspect == "declaration":
             limit = min(limit, self.most)
             stream = [("membership", {})] + [("declaration", {"document": KEY, "value": s}) for s in self.scopes]
+            if target not in ("", "a.rs"):
+                # The list of a file leaves out its module, which has a section of its own.
+                if target != "m":
+                    raise Broken("not_found")
+                stream = [("declaration", {"document": KEY, "value": self.module})]
         else:
             stream = [("incoming_call", r) for r in ROWS] + [("producerCalls", r) for r in self.made] + [("references", r) for r in REFERENCES]
         page = stream[offset:offset + limit]
@@ -527,6 +535,30 @@ class Pages(unittest.TestCase):
             reader.mcp.scopes = scopes
             with self.subTest(scopes), self.assertRaisesRegex(Broken, "the caller"):
                 reader.callers("s")
+
+    def test_the_files_own_module(self):
+        """It calls what a `static` runs. The list of the file leaves it out, so Explore is asked for it by its ID."""
+        def caller(change=lambda module: None, scopes=(), symbol="m"):
+            reader = asker()
+            reader.mcp.scopes = list(scopes)
+            change(reader.mcp.module)
+            return reader.owner({**ROWS[0], "ownerSyntaxId": symbol, "callerDisplayKey": "a.rs#module@0"}, "a.rs")
+        after = scope("s", "a", 14, END)
+        self.assertEqual(caller(scopes=[after]), {"kind": "module", "start": 0, "end": END, "plain": False})
+        for what, change, message in (
+                ("another kind", lambda m: m["declaration"].update(kind="function"), "nor its own module"),
+                ("a named one", lambda m: m["declaration"].update(name="x"), "nor its own module"),
+                ("one in another", lambda m: m["declaration"].update(ancestors=["x"]), "nor its own module"),
+                ("another ID", lambda m: m["declaration"].update(syntaxId="n"), "nor its own module"),
+                ("one that isn't around it", lambda m: m["declaration"].update(range={"start": 14, "end": END}), "isn't one around the call"),
+                ("another key", lambda m: m.update(displayKey="a.rs#b"), "isn't one around the call")):
+            with self.subTest(what), self.assertRaisesRegex(Broken, message):
+                caller(change, [after])
+        with self.assertRaisesRegex(Broken, "doesn't know it"):
+            caller(symbol="unknown")
+        # A call in a function isn't the module's.
+        with self.assertRaisesRegex(Broken, "nearer to the call"):
+            caller(scopes=[scope("s", "a", 0, END - 1)])
 
     def test_a_caller_with_a_nearer_one(self):
         """The function around a closure is not the caller of what the closure calls."""
