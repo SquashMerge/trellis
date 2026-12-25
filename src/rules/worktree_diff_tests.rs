@@ -128,7 +128,7 @@ fn a_standing_deviation_is_unchanged_across_worktrees() {
             // The row and its hint are the later side's.
             let hint = &change["nextCall"]["arguments"];
             assert_eq!(hint["workspace"], "/head", "{answer}");
-            assert_eq!(hint["target"]["sid"], change["sid"], "{answer}");
+            assert_eq!(hint["instance"]["target"]["sid"], change["sid"], "{answer}");
         }
     }
 }
@@ -162,7 +162,7 @@ fn a_deviation_of_one_worktree_is_new_or_fixed() {
     assert_eq!(fixed["head"], Value::Null, "{answer}");
     assert_eq!(
         fixed["sid"],
-        fixed["nextCall"]["arguments"]["target"]["sid"]
+        fixed["nextCall"]["arguments"]["instance"]["target"]["sid"]
     );
 }
 
@@ -237,7 +237,7 @@ fn a_rule_that_only_the_base_has_keeps_the_base_sid() {
     for change in fixed {
         assert_eq!(change["head"], Value::Null, "{answer}");
         assert_eq!(
-            change["sid"], change["nextCall"]["arguments"]["target"]["sid"],
+            change["sid"], change["nextCall"]["arguments"]["instance"]["target"]["sid"],
             "{answer}"
         );
     }
