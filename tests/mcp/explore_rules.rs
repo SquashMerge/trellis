@@ -522,12 +522,9 @@ async fn explore_rules_instance_sums_references_by_declaration() {
                 "{answer}"
             );
             production.extend(page);
-            tests.extend(
-                test_rows[0]["declarationGroups"]["groups"]
-                    .as_array()
-                    .unwrap()
-                    .clone(),
-            );
+            // A compact row past its last group has no `groups`.
+            let page = test_rows[0]["declarationGroups"]["groups"].as_array();
+            tests.extend(page.into_iter().flatten().cloned());
             let summary = &production_rows[0]["declarationGroups"];
             assert_eq!(summary["totalGroups"], total);
             let shown: u64 = summary["groups"]

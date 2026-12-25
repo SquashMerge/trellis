@@ -1565,8 +1565,8 @@ pub fn failure(id: &Value, code: &str) -> Value {
       "currentBasis":null,"currentContentHash":null}})
 }
 /// A finished answer over the response cap, as that one call's typed failure (#930). It
-/// keeps the answer's attribution (`workspace`, `catchingUp`) and its `evidenceBasis`, which
-/// Explore calls `basis`, as the current basis. It is retryable only while the answering workspace is catching up, when
+/// keeps the answer's attribution (`workspace`, `catchingUp`) and its `evidenceBasis` as the
+/// current basis. It is retryable only while the answering workspace is catching up, when
 /// what the answer reports may still change; otherwise the same request answers the same.
 pub fn response_too_large(id: &Value, answer: &Value) -> Value {
     let mut envelope = failure(id, "response_too_large");
@@ -1574,7 +1574,6 @@ pub fn response_too_large(id: &Value, answer: &Value) -> Value {
         json!("Result exceeds the 65,536-byte response cap; narrow the request");
     if let Some(basis) = answer
         .get("evidenceBasis")
-        .or_else(|| answer.get("basis"))
         .filter(|basis| basis.is_object())
     {
         envelope["error"]["currentBasis"] = basis.clone();
