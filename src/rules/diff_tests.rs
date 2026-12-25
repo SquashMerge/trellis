@@ -512,6 +512,33 @@ fn a_diff_across_worktrees_names_each_side_and_the_base_rules_file() {
     );
 }
 
+/// #1744: a fixed change describes the base's instance. When the base is an older revision,
+/// which Explore cannot read, it has no pointer, even with the instance conforming at the head.
+#[test]
+fn a_fixed_change_against_an_older_base_has_no_hint() {
+    let status = |revision, status| {
+        checked(
+            revision,
+            vec![pair("src/low.rs", Some("src/high.rs"), status, 1, false)],
+            &[],
+        )
+    };
+    let (base, head) = (status(1, "deviates"), status(2, "conforms"));
+    let documents = standing(&[("src/low.rs", SemanticStanding::None)]);
+    let side = |check, explain| DiffSide {
+        check,
+        standing: &documents,
+        workspace: None,
+        guards: None,
+        explain,
+    };
+    let answer = diff(side(&base, false), side(&head, true), &mut || Ok(())).unwrap();
+    assert_eq!(answer["counts"]["fixed"], 1, "{answer}");
+    let fixed = &answer["fixed"][0];
+    assert_eq!(fixed["head"]["status"], "conforms");
+    assert!(fixed.get("nextCall").is_none(), "{answer}");
+}
+
 /// #1376 part 2: against a proposal, which explain cannot read, a change points at the base's
 /// instance when there is one and has no pointer otherwise; a semantic deviation whose source
 /// lost a binding (standing `projected`) is unconfirmed, never fixed; and the answer names the

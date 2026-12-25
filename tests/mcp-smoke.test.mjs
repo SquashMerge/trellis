@@ -134,23 +134,41 @@ test('live schema mismatches, thrown transport errors and lexical-only search fa
   }
 });
 
-test('the smoke waits for the index and its vectors, and says which is missing', async () => {
+test('the smoke waits for the index and its vectors, and reports how long and for what', async () => {
   const index = (state, embedded, unavailableReason = null) =>
     ({data: {searchIndex: {state, embedded, declarations: 9, unavailableReason}}});
-  const answers = [{error: {code: 'index_not_ready'}}, index('unavailable', 0, 'vector_budget_exceeded'),
-    index('building', 4), index('complete', 9)];
-  const client = {callTool: async () => ({structuredContent: answers.shift()})};
-  const said = [];
-  await ready(client, '/fixture', {sleep: async () => {}, log: line => said.push(line)});
-  assert.deepEqual(said, ['waiting for the index', 'waiting for the search vectors: the search was too slow',
-    'waiting for the search vectors: 4 of 9']);
-  // A checkout without a model, and one that is never ready, go on to the smoke's own report.
-  const without = index('unavailable', 0, 'model_not_configured');
-  await ready({callTool: async () => ({structuredContent: without})}, '/fixture', {sleep: () => assert.fail()});
-  let calls = 0;
-  const never = {callTool: async () => { calls += 1; return {structuredContent: index('building', 1)}; }};
-  await ready(never, '/fixture', {sleep: async () => {}, log: () => {}, budgetMs: 30_000});
-  assert.equal(calls, 3);
+  const failed = (code, retryable = true) => ({error: {code, retryable}});
+  // A clock that each call moves by 5 s, and each wait by its length.
+  const run = async (answers, options = {}) => {
+    let time = 0;
+    const said = [];
+    const client = {callTool: async () => {
+      time += 5_000;
+      const answer = answers.length > 1 ? answers.shift() : answers[0];
+      if (answer instanceof Error) throw answer;
+      return {structuredContent: answer};
+    }};
+    const wait = await ready(client, '/fixture', {now: () => time, log: line => said.push(line),
+      sleep: async ms => { time += ms; }, ...options});
+    return {said, ...wait};
+  };
+  const passing = ['deadline_exceeded', 'rebuild_in_progress', 'storage_busy'];
+  assert.deepEqual(await run([failed('index_not_ready'), ...passing.map(code => failed(code)),
+    index('unavailable', 0, 'vector_budget_exceeded'), index('unavailable', 0, 'matrix_not_resident'),
+    index('unavailable', 0, 'model_not_ready'), index('building', 4), index('complete', 9)]), {
+    said: ['index_not_ready', ...passing, 'vector_budget_exceeded', 'matrix_not_resident', 'model_not_ready',
+      'search_coverage_building, 4 of 9'].map(reason => `waiting: ${reason}`),
+    elapsedMs: 125_000, lastReason: 'search_coverage_building',
+  });
+  // Nothing to wait for: ready, a failure that stays, no model, and a client that gives up.
+  const ends = {elapsedMs: 5_000, said: []};
+  assert.deepEqual(await run([index('complete', 9)]), {...ends, lastReason: null});
+  assert.deepEqual(await run([failed('invalid_request', false)]), {...ends, lastReason: null});
+  assert.deepEqual(await run([index('unavailable', 0, 'model_not_configured')]), {...ends, lastReason: null});
+  assert.deepEqual(await run([Object.assign(new Error('SECRET'), {code: -32001})]), {...ends, lastReason: 'client_timeout'});
+  // The calls count against the budget: three of them and two waits fill 35 s.
+  const never = await run([failed('SECRET')], {budgetMs: 40_000});
+  assert.deepEqual(never, {said: ['waiting: tool_error', 'waiting: tool_error'], elapsedMs: 35_000, lastReason: 'tool_error'});
 });
 
 test('rules discovery pages until a row has its next call', async () => {
@@ -217,6 +235,8 @@ createInterface({input: process.stdin}).on('line', line => {
     assert.equal(result.status, 0, result.stdout + result.stderr);
     const report = JSON.parse(result.stdout);
     assert.equal(report.ok, true);
+    assert.equal(report.wait.lastReason, null);
+    assert.ok(report.wait.elapsedMs >= 0);
     assert.equal(report.results.length, steps.length + 1);
     assert.equal(report.results.at(-1).tool, promptName);
     assert.equal(report.results.at(-1).status, 'pass');

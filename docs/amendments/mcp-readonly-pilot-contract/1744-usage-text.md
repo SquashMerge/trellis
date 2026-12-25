@@ -28,11 +28,13 @@ No text that Trellis serves or installs names a tool that is gone.
   instance:{target,destination?},expectedBasis,workspace?}}
 ```
 
-Explore reads a checkout's current head only. So a change has a `nextCall` when a side that is
-at its checkout's head has the instance, and none otherwise: a `fixed` change against an older
-`--base` has none. In a proposed diff that side is the head
-([#1376](../rules/1376-proposed-diff.md#answer)); across worktrees it can be either
-([#1459](../rules/1459-base-workspace.md#answer)). A null destination is left out
+Explore reads a checkout's current head only. A `fixed`, `disappeared` or `unmatched` change
+points at the base's instance, and any other change at the later side's, when that side is its
+checkout's head. When the later side isn't, as a proposal
+([#1376](../rules/1376-proposed-diff.md#answer)), the change points at the base's instance if the
+base is a head and has one. Otherwise it has no `nextCall`: a `fixed` change against an older
+`--base` has none, even when the instance conforms at the head. Across worktrees both sides can be
+heads ([#1459](../rules/1459-base-workspace.md#answer)). A null destination is left out
 ([#1267](../rules/1267-unassigned-forbid.md)). Nothing else in the diff changes, and
 `rulesDiffVersion` stays `rules-diff:v1`.
 

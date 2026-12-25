@@ -50,8 +50,9 @@ fn names_a_removed_tool(line: &str) -> bool {
     })
 }
 
-/// The lines of a Rust file that are neither comments nor in an inline test module.
-fn served(text: &str) -> Vec<&str> {
+/// The lines of a Rust file that are neither comments nor in an inline test module. `help` keeps
+/// the `///` lines, which clap prints as a command's `--help`.
+fn served(text: &str, help: bool) -> Vec<&str> {
     let mut lines = Vec::new();
     let mut inside: Option<String> = None;
     let mut test_item = false;
@@ -65,7 +66,7 @@ fn served(text: &str) -> Vec<&str> {
         }
         if test_item && code.contains("mod ") && line.ends_with('{') {
             inside = Some(format!("{}}}", &line[..line.len() - code.len()]));
-        } else if !code.starts_with("//") {
+        } else if !code.starts_with("//") || (help && code.starts_with("///")) {
             lines.push(line);
         }
         test_item = code.starts_with("#[cfg(test)]") || (test_item && code.starts_with("#["));
@@ -90,13 +91,14 @@ fn scan(root: &Path, directory: &Path, found: &mut BTreeSet<String>) {
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
+        let file = path.strip_prefix(root).unwrap().to_str().unwrap();
         let lines = if name.ends_with(".rs") {
-            served(&text)
+            served(&text, file == "src/main.rs" || file.starts_with("src/cli/"))
         } else {
             text.lines().collect()
         };
         if lines.into_iter().any(names_a_removed_tool) {
-            found.insert(path.strip_prefix(root).unwrap().to_str().unwrap().into());
+            found.insert(file.into());
         }
     }
 }
@@ -116,7 +118,7 @@ fn no_served_text_names_a_removed_tool() {
 fn the_scan_reads_code_and_skips_comments_and_test_modules() {
     let text = "// trellis_metrics\nconst A: &str = \"trellis_metrics\";\n#[cfg(test)]\nfn x() {}\n\
                 #[cfg(test)]\nmod one {\n    const B: &str = \"trellis_references\";\n}\nconst C: u8 = 0;\n";
-    let lines = served(text);
+    let lines = served(text, false);
     assert_eq!(
         lines
             .iter()
@@ -126,6 +128,12 @@ fn the_scan_reads_code_and_skips_comments_and_test_modules() {
     );
     assert!(lines.contains(&"const C: u8 = 0;"));
     assert!(!names_a_removed_tool("trellis_metrics_total"));
+    let help = "/// Same as trellis_metrics\n// trellis_metrics\n//! trellis_metrics\nstruct A;\n";
+    assert_eq!(served(help, false), ["struct A;"]);
+    assert_eq!(
+        served(help, true),
+        ["/// Same as trellis_metrics", "struct A;"]
+    );
 }
 
 /// An older entry can have `--tools`: the refusal says what to do, with a value or without one.

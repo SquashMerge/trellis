@@ -50,23 +50,38 @@ export function dependencies() {
   };
 }
 
-// A new checkout has no index at first, and then no search vectors. Waits until it has both, or
-// for `budgetMs`, and says on stderr what is missing; the smoke then judges what it finds.
-export async function ready(client, workspace, {sleep = defaultSleep, log = console.error, budgetMs = 1_800_000} = {}) {
-  for (let waited = 0; waited < budgetMs; waited += 10_000) {
-    let answer;
+// What a wait can end: no index yet, vectors still being built or loaded, or a busy machine.
+const passingReasons = new Set(['vector_budget_exceeded', 'matrix_not_resident', 'model_not_ready']);
+function notReady(answer) {
+  const {error} = answer ?? {};
+  if (error) return error.retryable === true ? (failureCodes.has(error.code) ? error.code : 'tool_error') : null;
+  const index = answer?.data?.searchIndex;
+  if (passingReasons.has(index?.unavailableReason)) return index.unavailableReason;
+  return index?.state === 'building' ? 'search_coverage_building' : null;
+}
+
+// Waits until the checkout has its index and all its search vectors, or for `budgetMs`, calls
+// included. Says on stderr what it waits for; the report has the wait's length and last reason.
+// Whatever it finds, the smoke's own calls judge it.
+export async function ready(client, workspace, {sleep = defaultSleep, log = console.error,
+  now = () => performance.now(), budgetMs = 1_800_000} = {}) {
+  const started = now();
+  let reason = null;
+  for (;;) {
+    let next;
+    let index;
     try {
-      answer = (await client.callTool({name: search, arguments: {schemaVersion: 1, workspace,
+      const answer = (await client.callTool({name: search, arguments: {schemaVersion: 1, workspace,
         query: 'main', match: 'meaning', limit: 1}})).structuredContent;
-    } catch { return; }
-    const index = answer?.data?.searchIndex;
-    if (answer?.error?.code === 'index_not_ready') log('waiting for the index');
-    else if (index?.state === 'building') log(`waiting for the search vectors: ${index.embedded} of ${index.declarations}`);
-    // This search ran out of time for its vectors, so it has no count.
-    else if (index?.unavailableReason === 'vector_budget_exceeded') log('waiting for the search vectors: the search was too slow');
-    else return;
+      next = notReady(answer);
+      index = answer?.data?.searchIndex;
+    } catch (error) { next = null; reason = error?.code === -32001 ? 'client_timeout' : 'tool_error'; }
+    reason = next ?? reason;
+    if (!next || now() - started + 10_000 > budgetMs) break;
+    log(`waiting: ${next}${next === 'search_coverage_building' ? `, ${index.embedded} of ${index.declarations}` : ''}`);
     await sleep(10_000);
   }
+  return {elapsedMs: Math.round(now() - started), lastReason: reason};
 }
 
 // Only closed local labels reach the report. Never print repository values,
@@ -333,6 +348,7 @@ export async function main(args) {
     cwd: options.workspace, env: {...process.env}, stderr: 'ignore',
   });
   let report;
+  let waited = null;
   const started = performance.now();
   const loadBefore = loadavg();
   try {
@@ -347,7 +363,7 @@ export async function main(args) {
       if (cursor && seen.has(cursor)) throw new Error();
       seen.add(cursor);
     } while (cursor);
-    await ready(client, options.workspace);
+    waited = await ready(client, options.workspace);
     report = await exercise(client, tools, options.workspace, options.query, deps);
   } catch {
     report = {ok: false, reason: 'connection_or_catalog_error'};
@@ -356,6 +372,7 @@ export async function main(args) {
       report = {...report, ok: false, reason: 'close_error'};
     }
   }
+  report.wait = waited;
   report.elapsedMs = Math.round((performance.now() - started) * 100) / 100;
   report.loadAverage = {before: loadBefore, after: loadavg()};
   console.log(JSON.stringify(report, null, 2));

@@ -26,7 +26,7 @@ and `--text-results` are unchanged.
 prompts of every tool set. There is one set, so it binds that one's.
 
 When a daemon refuses the server's first attach for its identity, the server has just started
-from the installed binary, so the daemon is the older part. The `mcp_restart_required` message
+from the installed binary, so the daemon is usually the older part. The `mcp_restart_required` message
 then says to run `trellis daemon stop` and restart the MCP server. A refusal after a reconnect
 keeps the message to restart the MCP server. The code and `retryable:false` are the same.
 
