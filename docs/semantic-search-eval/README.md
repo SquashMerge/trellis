@@ -230,6 +230,7 @@ and model. It checks every result against [`reference-corpus.json`](reference-co
 at the first difference, before the vectors if the cards differ. A step whose result is already right
 is skipped, so an interrupted run can be started again. `--downloads-only` fetches the packages and
 the model first. Run the rest under the shared heavy-run lease.
+A run from nothing took about 10 minutes on the reference Mac, downloads included (2026-12-24).
 
 **The folder can be anywhere.** The snapshot has no `.git`, so its source-set ID is a hash of its
 folder's path, and every `sid:v1` declaration ID hashes that ID. The IDs are in the cards and the query
