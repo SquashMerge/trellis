@@ -298,7 +298,7 @@ class Asker:
         """What a row says of its call must follow from the binding it shows, and that from its evidence.
 
         Each field is compared with what the others make it, so a row can't claim what its binding
-        denies. A field that isn't in ROW, BINDING or DISPLAY is one nobody has decided about.
+        denies. A field that isn't in ROW, MARKS, BINDING or DISPLAY is one nobody has decided about.
         """
         binding, call, doc = row["binding"], row["callId"], data["documents"][row["doc"]]
         if row.keys() - DISPLAY - MARKS != ROW or binding is not None and binding.keys() != BINDING:
