@@ -19,8 +19,9 @@
     character, a macro call, a `!` right before the body, or brackets that don't pair up, as
     with most comparisons and shifts;
   - a TypeScript function, method or constructor: whether its text ends with `}`, as one with
-    a body does. This tells an implementation from its overload signatures, but not from one
-    that has no `;` and whose return type ends with `}`.
+    a body does. This tells an implementation from its overload signatures, except from one
+    whose return type ends with `}`: for a function only when no `;` follows it, for a method
+    in any case.
 
   Nothing else is part of a place: not the position, attributes, decorators, modifiers or
   return type, nor, outside Java, the parameters. A TypeScript namespace counts by the last

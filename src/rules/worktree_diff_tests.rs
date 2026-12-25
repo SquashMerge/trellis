@@ -537,7 +537,10 @@ fn overload_signatures_are_not_at_the_implementations_place() {
             "class A {{\n run(a: string){signature}\n run(a: number){signature}\n run(a: unknown) {{ {body} }}\n}}\n"
         )
     };
-    for text in [&function as &dyn Fn(&str, &str) -> String, &method] {
+    for (text, with_semicolon) in [
+        (&function as &dyn Fn(&str, &str) -> String, counts(0, 0, 1)),
+        (&method, counts(1, 1, 0)),
+    ] {
         let base = text(": void;", "bad1();");
         let answer = across(&base, &text(": void;", "const added = 1; bad1();"));
         assert_eq!(answer["counts"], counts(0, 0, 1), "{answer}");
@@ -545,6 +548,10 @@ fn overload_signatures_are_not_at_the_implementations_place() {
         let base = text(": { a: 1 }", "bad1();");
         let answer = across(&base, &text(": { a: 1 }", "const added = 1; bad1();"));
         assert_eq!(answer["counts"], counts(1, 1, 0), "{answer}");
+        // The `;` is part of a function's signature, but not of a method's.
+        let closed = text(": { a: 1 };", "bad1();");
+        let answer = across(&closed, &text(": { a: 1 };", "const added = 1; bad1();"));
+        assert_eq!(answer["counts"], with_semicolon, "{answer}");
         let answer = across(&base, &base);
         assert_eq!(answer["counts"], counts(0, 0, 1), "{answer}");
     }
