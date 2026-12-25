@@ -11251,6 +11251,7 @@ async fn explore_and_the_rules_prompt_share_pinned_evidence_and_current_rules() 
             .unwrap();
         assert!(absent_text.contains("\"apps\":[]"), "{absent_text}");
         assert!(!absent_text.contains("PER-APP LAYERS"));
+        architecture_built(&registry, &identity).await;
         let missing = ask(8, "tools/call", explore(".", "workspace", "rules"));
         tool(&missing, Some("rules_not_found"), !legacy);
         check["arguments"]["expectedBasis"] =
