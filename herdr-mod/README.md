@@ -60,6 +60,8 @@ ssh MINI 'cat ~/.config/herdr-app/mods/trellis/setup-viewer.sh' | sh -s MINI
 3. Runs `herdr-app check` on both mods if `herdr-app` is on `PATH`.
 4. Switches to the `trellis` layout and opens the Files side panel.
 
+It writes nothing else, and copies no token: the mod reads the mini's daemon through `trellis api` there. It stops with a message when SSH fails or the mini lacks a piece.
+
 To update the laptop later, run `node build.mjs --install` on the build machine and rerun the same one-line SSH command.
 
 ## Open the pane and configure props
@@ -72,7 +74,7 @@ Optional `props` (example: `{"direction":"right","mod":"trellis","props":{"url":
 
 | Prop | Default | Meaning |
 | --- | --- | --- |
-| `url` | `http://127.0.0.1:8877` | Daemon URL; only loopback (`127.0.0.1`, `localhost`, `[::1]`) is accepted. |
+| `url` | `http://127.0.0.1:8877` | Daemon URL (local `fetch` transport only); only loopback (`127.0.0.1`, `localhost`, `[::1]`) is accepted. |
 | `tokenFile` | `~/.config/trellis/serve.token` | Serve bearer token file (local `fetch` transport only). |
 | `checkout` | none | 64-hex `rootKey` to open at startup when nothing is focused or selected yet (checked before last-used `localStorage`). |
 | `machine` | shown space's machine | Herdr machine whose daemon to query; `""` forces this computer. |

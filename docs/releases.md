@@ -9,27 +9,27 @@ Release targets are ARM64 macOS (`aarch64-apple-darwin`, Metal enabled, deployme
 Follow every step below in order. Any blocking condition stops the release until resolved. See release checklist [#529](https://github.com/SquashMerge/trellis/issues/529).
 
 1. **Check the parity reference corpus (every release — blocking).**
-   Verify the reference corpus on the release machine matches [`reference-corpus.json`](semantic-search-eval/reference-corpus.json) (see [semantic-search-eval/README.md](semantic-search-eval/README.md#parity-reference-corpus)):
+   From the checkout root, verify that the reference corpus on the release machine matches [`reference-corpus.json`](semantic-search-eval/reference-corpus.json) (see [semantic-search-eval/README.md](semantic-search-eval/README.md#parity-reference-corpus)):
 
    ```sh
    <root>/venv/bin/python tools/semantic-search/check-parity.py --verify-reference \
      --evidence-root <root> --model-pin-manifest <root>/verified-download-manifest.json
    ```
 
-   A missing or modified corpus blocks the release until restored or rebuilt.
+   A missing or modified corpus blocks the release until it is restored or rebuilt, so that the next model, Candle, or embedding change can still be checked.
 
 2. **Re-run full CPU and Metal parity only if model, Candle, or embedding code changed (change-triggered — blocking when triggered).**
    There is no per-release parity gate. When the model, Candle version, or embedding code changed since the last release, run the full form-`c` CPU and Metal check across all `6,722` cards and `50` queries in [semantic-search-candle.md](semantic-search-candle.md). The seven-row fixture, a missing model/corpus, or CPU fallback cannot satisfy this gate; explicit Metal parity runs must fail if Metal is unavailable.
 
 3. **Verify candidate builds pass on all three targets (blocking).**
-   Run `release-candidates.yml` (via PR or manual dispatch) and confirm all three native rows pass:
+   Run `release-candidates.yml` (by manual dispatch, or by a PR that touches its release paths) and confirm all three native rows pass:
    - Native test suite on each target.
    - Archived-binary indexing, status, and browser smoke on the exact packaged bytes.
    - Linux ELF architecture, interpreter, dynamic dependency, and imported GLIBC `<= 2.31` audit, plus clean glibc `2.31` userspace execution smoke.
    - Every archive packages `trellis`, `LICENSE`, and the target's pinned resident drivers (`trellis-rust-analyzer-driver`, `trellis-pyrefly-driver`).
 
 4. **Run the installed-binary MCP dogfood check (blocking).**
-   Stop any existing daemon first, clean-install the candidate archive, index and import Rust and JavaScript semantic evidence, configure the optional search model, wait for background embedding to finish, and run `./tools/mcp-smoke` (details under [Installed-binary MCP dogfood](#installed-binary-mcp-dogfood)). Any nonzero exit blocks publication. Retain `mcp-smoke.json` with the archive checksum and tested checkout SHA.
+   Stop any existing daemon first, clean-install the candidate archive, index and import Rust and JavaScript semantic evidence, configure the optional search model, wait for background embedding to finish, and run `./tools/mcp-smoke` (details under [Installed-binary MCP dogfood](#installed-binary-mcp-dogfood)). Any nonzero exit blocks publication: finish the setup or fix the cause and rerun, and never mark a failed or partial run as qualified. Retain `mcp-smoke.json` with the archive checksum and tested checkout SHA.
 
 5. **Complete the manual dogfood checks (blocking).**
    Complete the [#150 eight-task MCP run](https://github.com/SquashMerge/trellis/issues/150) with no fallbacks and responses under the agent size limit, plus the Claude Desktop UI review with no new P1 gaps. `./tools/mcp-smoke` does not replace either check.
@@ -97,9 +97,9 @@ npm ci --prefix tests/mcp --ignore-scripts
 ### What `./tools/mcp-smoke` checks and what blocks qualification
 
 - `--binary` and `--workspace` are required absolute paths; the runner never builds, installs, or substitutes a Cargo binary.
-- It launches `<binary> mcp --workspace <workspace> --tools all --full-output-schemas`, validates inputs and every returned `structuredContent` against its live closed JSON Schema, exercises every advertised tool (missing recipes, symbols, or rules instances fail rather than skip; rules pagination stops after finding an instance), and records per-call timings, sizes, and host 1/5/15-minute load averages.
+- It launches `<binary> mcp --workspace <workspace> --tools all --full-output-schemas` with your normal environment, validates inputs and every returned `structuredContent` against its live closed JSON Schema, prefers a matching callable from a language with a selected semantic producer, exercises every advertised tool (missing recipes, symbols, or rules instances fail rather than skip; rules pagination stops after finding an instance), and records per-call timings, sizes, and host 1/5/15-minute load averages.
 - The JSON report stores only closed labels, codes, counts, sizes, and timings—never tokens, source text, raw tool responses, or subprocess stderr.
-- **Blocking failures (exit code `1`; usage/missing deps exit `2`):** any tool error (including `deadline_exceeded`), schema mismatch, missing or stale evidence for a selected semantic producer, unavailable or incomplete search index (`search_coverage_building` blocks until embedding finishes; lexical fallback with a missing model fails), unready workspace, or missing capability.
+- **Blocking failures (exit code `1`; usage/missing deps exit `2`):** any tool error (including `deadline_exceeded`), schema mismatch, missing or stale evidence for a selected semantic producer, unavailable or incomplete search index (`search_coverage_building` until embedding finishes, `missing_search_capability` when search has no usable model; a lexical answer without the model fails), unready workspace, or missing capability.
 - **Non-blocking observations:** languages with no selected producer report `not_configured` (not failed, though that does not qualify semantic support for them); watcher degradation reports separately; native partial coverage, rule deviations, and `unknown` conformance are not tool errors. This is a smoke check, not exhaustive graph or source verification.
 
 ## Stress lane
@@ -114,7 +114,7 @@ gh workflow run stress.yml -f repeat=3 -f load=2 -f os=both
 
 Optional inputs (and defaults): `repeat` (`3`; `0` runs only the deep property pass), `load` (`2` busy loops per core), `os` (`both`, `ubuntu-latest`, or `macos-latest`), `test_threads` (empty), `filter` (empty, nextest filter expression such as `binary_id(trellis::http)`), and `proptest_cases` (`1024`; `0` skips the deep pass).
 
-Each runner runs `cargo nextest run --profile stress --no-fail-fast` `repeat` times under `yes > /dev/null` load (Ubuntu restores `rust.yml`'s `tests` cache). After the repetitions, it runs the curated property tests ([tests/property-testing.md](../tests/property-testing.md)) once without load under the `deep` nextest profile (`PROPTEST_RNG_SEED` = run ID). Failures upload `stress-<os>-attempt-<n>` and `proptest-deep-<os>-attempt-<n>` artifacts (14-day retention) with logs, JUnit XML, seeds, and regression files. Nothing files issues automatically; triage failures as defects.
+Each runner runs `cargo nextest run --profile stress --no-fail-fast` `repeat` times under `yes > /dev/null` load (Ubuntu restores `rust.yml`'s `tests` cache). After the repetitions, it runs the curated property tests ([tests/property-testing.md](../tests/property-testing.md)) once without load under the `deep` nextest profile (`PROPTEST_RNG_SEED` = run ID). The job summary lists each failed test and the repetitions it failed in. Failures upload `stress-<os>-attempt-<n>` and `proptest-deep-<os>-attempt-<n>` artifacts (14-day retention) with logs, JUnit XML, seeds, and regression files. Nothing files issues automatically; a human or supervisor triages failures as defects (see the concurrency rules in [CLAUDE.md](../CLAUDE.md)).
 
 A default run takes roughly 1–2 hours per runner plus the deep pass (~22 minutes on an 18-core M-series Mac at `1024` cases, ~40–60 minutes on a hosted runner).
 

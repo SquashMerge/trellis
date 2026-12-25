@@ -41,10 +41,11 @@ The SquashMerge dark brand defines all colors and typography in `web/style.css` 
 
 - **Single header checkout selector:** The top header holds the checkout picker and observed index/Git state (not repeated in the left rail; see [Viewer shell](docs/viewer-shell.md)).
 - **Two sections in one checkout frame:**
-  - **Diagrams:** `Architecture`, `Treemap`, `Sequence`, `Classes` (shown only when the checkout has production code in a class-catalog language), and `Deviations`, plus a collapsible source dock (`Workspace source` and context-only `Library` tabs). Architecture displays authored layer bands and counted structural references (see [Architecture view](docs/architecture-view.md)).
+  - **Diagrams:** `Architecture`, `Treemap`, `Sequence`, `Classes` (shown only when the checkout has production code in a class-catalog language; until that answer arrives, the tab keeps the checkout's last one), and `Deviations`, plus a collapsible source dock (`Workspace source` and context-only `Library` tabs). Architecture displays authored layer bands and counted structural references (see [Architecture view](docs/architecture-view.md)).
   - **Files:** Pinned indexed-file catalog, all-symbol outline (including noncallables), cached source viewer, honestly labelled syntax-match references, callable mini-sequence, and an optional separate net `HEAD`-to-working-tree Git diff (uncommitted, never replacing cached source; see [Files section](docs/files-view.md)).
 - **No implicit work:** Switching sections or checkouts never selects a file, reads source, or starts indexing. Cached files remain reachable even after live disk deletion.
 - **Inspectors and navigation:** Diagrams shows either the selected step or pinned file/directory metrics, never both. Classes uses the full canvas without the call inspector. Source lines and class members provide revision-bound navigation menus using measured declarations and resolved targets, never global-name guesses.
+- **Visible state:** Workspace, revision, syntax/semantic state, indexing progress, and failures stay discoverable.
 - **Responsive panes:** Desktop panes scroll independently; narrow screens expose explorer/inspector controls and contain diagram scroll instead of shrinking desktop layouts into unreadable text.
 
 ## Diagram simplification, not semantic loss
@@ -56,9 +57,9 @@ The SquashMerge dark brand defines all colors and typography in `web/style.css` 
 
 ## Safety and continuity
 
-- No provider calls on connect, selection, or source inspection. Treat all repository text as untrusted text (never HTML).
+- No provider calls on connect, selection, or source inspection. Explicit provider confirmation and budgets, and token opt-in, stay as they are. Treat all repository text as untrusted text (never HTML).
 - Keep source scopes separate, clear stale state across checkout/session/revision changes, and keep all assets local under the existing CSP.
 
 ## Planned unified workbench (not implemented)
 
-Embedded terminal tabs (real PTY-backed agent tabs alongside separate ACP conversation/tool/approval tabs and optional verified Herdr attachment) are an accepted future direction, **not implemented UI** (see [terminal-workbench-contract.md](docs/terminal-workbench-contract.md)). Do not add placeholder tabs or controls implying those features exist.
+Embedded terminal tabs (real PTY-backed agent tabs alongside separate ACP conversation/tool/approval tabs and optional verified Herdr attachment) are an accepted future direction, **not implemented UI** (see [terminal-workbench-contract.md](docs/terminal-workbench-contract.md)). Do not add placeholder tabs or controls implying those features exist. The [design packet](docs/design/workbench/README.md) is a visual source, not authorization to add unshipped tabs or expose gated capabilities.

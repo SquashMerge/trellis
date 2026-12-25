@@ -37,6 +37,8 @@ Prepare inputs directly from current `results/cards.jsonl` and `eval/queries.jso
   --output /absolute/parity-result.json
 ```
 
+Run it once per backend, on that backend's own form-`c` output, with a separate `--candidate-dir` and `--output` for CPU and Metal.
+
 3. **Run the small real-model fixture test** (repeat with `TRELLIS_PARITY_BACKEND=cpu`; ignored by default and fails if the model directory is missing):
 
 ```sh
@@ -62,7 +64,7 @@ Keep the full corpus and model weights outside Git. Use an isolated `CARGO_TARGE
 - **Bounds:** `MAX_BATCH = 16` inputs per standard call (prepared bucketed document batches allow up to `128` inputs within `8,192` token-work units = `16 × 512`), `512` tokens including prompt, and UTF-8-safe pre-tokenization truncation at `16,384` bytes (the largest saved benchmark card is `3,811` bytes).
 - **Prompts and padding:** Query and document prompts keep their exact trailing space; whole prompted strings are trimmed as in SentenceTransformer before tokenization; padding is right-aligned and excluded from attention and pooling; no BOS/EOS tokens are inserted.
 - **Precision and backend:** CPU is explicit; Metal requires `--features metal` with no silent fallback. Compute runs in `f32`; the token-embedding table stays in `bf16` and widens gathered rows to `f32` before layer 0 (#1247).
-- **Int8 quantization:** Takes the `1024`-dim prefix, computes `maxabs / 127`, scales `coordinate / scale` in `f64`, and rounds ties-to-even (skipping redundant prefix L2 normalization, which cancels in the scale and avoids BLAS reduction-order drift). Retrieval normalizes the stored `int8` direction. Historical benchmarks measured `full-2048` document-only `int8` and float `1024`-prefix separately, not combined `1024/int8` on both documents and queries.
+- **Int8 quantization:** Takes the `1024`-dim prefix, computes `maxabs / 127`, scales `coordinate / scale` in `f64`, and rounds ties-to-even (skipping prefix L2 normalization, which cancels in the scale and would depend on BLAS reduction order: an exact test against NumPy's `f32` prefix normalization failed at two half-step coordinates). Retrieval normalizes the stored `int8` direction. Historical benchmarks measured `full-2048` document-only `int8` and float `1024`-prefix separately, not combined `1024/int8` on both documents and queries, so don't attribute their results to the production representation.
 
 ## Observed results
 
@@ -78,6 +80,8 @@ Repeated on `main` at `a1ed290b` (Candle `0.11.1` with #1287 `bf16` token table,
 Combined `1024/int8` on both documents and queries measured `0.48 / 0.60 / 0.29600597` on both backends (diagnostic).
 
 ### Historical slice-1 baseline, Candle 0.11.0 (#211)
+
+The owner accepted form `c` on these results. The full per-card and per-query reports behind them were lost with the original reference corpus; the numbers below are what remains.
 
 Release Metal inference covered all `6,722` cards in forms `a`, `b`, and `c` plus `50` queries (full CPU covered form `c` only, with minimum card cosine `0.99964625` and R@5/R@10/MRR `0.44 / 0.56 / 0.28934607`):
 

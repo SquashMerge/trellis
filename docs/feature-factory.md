@@ -39,7 +39,7 @@ export FACTORY_PUBLISHING_IDENTITY="<your-github-login>"
 gh api --method GET /user --jq .login
 ```
 
-The printed login must match `FACTORY_PUBLISHING_IDENTITY`. Keep this environment on the Prime Agent process so guarded `gh` calls and `git push` share one identity.
+The printed login must match `FACTORY_PUBLISHING_IDENTITY`. Trellis's own factory runs publish as `jasoncarreira`. Keep this environment on the Prime Agent process so guarded `gh` calls and `git push` share one identity.
 
 - Do not run persistent `gh auth setup-git`.
 - Never commit `GH_TOKEN`, derive `FACTORY_PUBLISHING_IDENTITY` from the active credential, or store credentials or logins in `.factory.json`. Feature Factory records the inherited declaration in the run and checks it against the authenticated GitHub login before publishing.

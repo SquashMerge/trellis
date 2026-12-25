@@ -4,7 +4,7 @@ Contributor scripts for running verification under a shared machine lease, runni
 
 | Tool | Purpose |
 | --- | --- |
-| `./tools/verify` | Full verification suite (`rust`, `tests`, `semantic`, `cohorts`, `checks`; optional `lint`, `browser`, `ratchet`). |
+| `./tools/verify` | Full verification suite: the `rust`, `tests`, `semantic`, `cohorts` and `checks` lanes. `lint` and `browser` are the two halves of `rust` and can be named alone; `ratchet` runs only when named. |
 | `tools/heavy_run.sh`, `tools/heavy_run.py` | Shared machine lease used automatically by `./tools/verify` when `MIMIR_HEAVY_LOCK_FILE` is set. |
 | `tools/test-selected` | Run only the tests mapped to specific source or test files. |
 | `tools/bless-mcp-fixtures` | Regenerate the five reviewed MCP catalog and input-case fixtures. |
@@ -29,7 +29,7 @@ The main pool has `MIMIR_HEAVY_MAIN_SLOTS` slots (range `2` to `8`, default `2`)
 
 Waiting jobs queue FIFO so later medium jobs cannot starve a large job. A large job at the head of the queue captures main slots as they free until it holds them all. A runnable medium job can backfill a free slot past waiters that cannot use it (class-blocked mediums, waiters whose slot count cannot reach the free slot, and non-head large jobs); those waiters keep their queue positions.
 
-Set `MIMIR_HEAVY_EXCLUSIVE_CLASS` (empty or `^[a-z0-9][a-z0-9-]{0,31}$`) so medium jobs in the same class never share main slots while other medium jobs may pass them. When a lease file or Worklink relay is configured and `MIMIR_HEAVY_LOCK_HELD` is empty, an invalid class fails every tier before running. Exclusivity holds only when all participants run mimir `rc37` or newer (or this copy).
+Set `MIMIR_HEAVY_EXCLUSIVE_CLASS` (empty or `^[a-z0-9][a-z0-9-]{0,31}$`) so medium jobs in the same class never share main slots while other medium jobs may pass them. When a lease file or Worklink relay is configured and `MIMIR_HEAVY_LOCK_HELD` is empty, an invalid class fails every tier before running; a valid one affects medium jobs only. Exclusivity holds only when all participants run mimir `rc37` or newer (or this copy).
 
 ### Requirements and settings
 
@@ -85,7 +85,7 @@ In the Rust rows, `…` is `--locked --features test-support --no-fail-fast --no
 ### Behavior and exit codes
 
 - **All selectors map before anything runs.** Any unmappable selector prints an error, runs nothing, and exits `2`.
-- **Each mapped command must run at least one unskipped test.** Nextest exits `4` when nothing matches; Node and Python runs are checked via their test output and fail with exit `1` if zero unskipped tests ran.
+- **Each mapped command must run at least one unskipped test.** Nextest exits `4` when nothing matches; Node and Python runs are checked via their test output and fail (nonzero exit) if zero unskipped tests ran. A Python test file is run as the file itself, so it must end in `unittest.main()` under `if __name__ == "__main__":`.
 - **Module resolution:** For Rust, `<module>` follows `mod` declarations (including `#[path = "..."]`) from the crate root. Selecting a file runs its module and submodules; selecting a crate root runs the whole target. Tests that live in a separate integration file must be selected directly.
 - **Deduplication and exit status:** Identical commands run once. Each command is printed before running; a failure does not skip later commands, and the script exits with the first failure's status.
 
