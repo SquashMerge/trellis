@@ -115,6 +115,7 @@ impl Store {
             let response = EvidenceResponse {
                 facts: super::unmeasured::facts::Facts::new(store.probe_memo.clone()),
                 stable_lookup_keys: Default::default(),
+                closures: Default::default(),
                 auto_run: Default::default(),
                 optional_recovery: OptionalRecovery::new(&store),
                 store,

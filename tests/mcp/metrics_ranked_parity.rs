@@ -252,13 +252,7 @@ fn scan_metrics(
         assert_eq!(answer["basis"], args["expectedBasis"]);
         assert_eq!(answer["partial"], true);
         let section = crate::explore_catalog::section(&answer, "metrics");
-        assert!(
-            section["meta"]["labels"]["warnings"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|warning| warning["code"] == "syntaxOnly")
-        );
+        assert!(crate::explore_catalog::codes(&answer).contains(&"syntaxOnly"));
         assert!(section["meta"]["metrics"].get("completeness").is_none());
         if let Some(metadata) = &metadata {
             assert_eq!(metadata, &section["meta"]["metrics"]);
@@ -479,7 +473,15 @@ async fn explore_metrics_1775_details_counts_and_partial_files() {
         let full_section = crate::explore_catalog::section(&full, "metrics");
         let compact_section = crate::explore_catalog::section(&compact, "metrics");
         let full_rows = crate::explore_catalog::rows(full_section, "metric");
-        let compact_rows = crate::explore_catalog::rows(compact_section, "metric");
+        let compact_rows: Vec<_> = crate::explore_catalog::expanded_rows(compact_section)
+            .into_iter()
+            .map(|mut row| {
+                // An unnamed callable's row leaves its null name out (#1852).
+                let name = row["row"]["name"].take();
+                row["row"]["name"] = name;
+                row["row"].take()
+            })
+            .collect();
         assert_eq!(compact_rows.len(), full_rows.len());
         assert_eq!(full_section["meta"]["metrics"]["partialFiles"], *partial);
         assert_eq!(full_section["meta"]["metrics"]["partialFileCount"], 2);
@@ -530,7 +532,7 @@ async fn explore_metrics_1775_details_counts_and_partial_files() {
             }
             assert!(compact["lines"]["start"].as_u64().unwrap() >= 1);
             let resolved = explore.explore(json!({"schemaVersion":1,"target":compact["lookupKey"],
-                "kind":"symbol","aspects":["metrics"],"expectedBasis":basis}));
+                "kind":"symbol","aspects":["metrics"],"expectedBasis":basis,"detail":"full"}));
             assert_eq!(
                 resolved["data"]["resolved"]["identity"]["syntaxId"],
                 full["sid"]

@@ -23,6 +23,7 @@ mod class_catalog;
 pub mod class_diagram;
 mod class_read;
 pub mod classes;
+mod closures;
 pub mod daemon;
 pub mod decider;
 pub mod dependencies;

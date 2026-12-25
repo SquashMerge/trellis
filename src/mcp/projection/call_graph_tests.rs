@@ -109,6 +109,7 @@ fn answer(calls: u64, padding: usize) -> GraphAnswer {
         key: key.clone(),
         declarations: BTreeMap::from([(sid(1), declaration)]),
         calls: BTreeMap::from([(sid(1), owned)]),
+        macro_expansions: Vec::new(),
         native_coverage: sem::Coverage {
             producer_id: "native".into(),
             language: sem::Language::Rust,

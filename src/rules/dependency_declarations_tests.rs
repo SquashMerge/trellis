@@ -631,6 +631,14 @@ fn a_manifest_that_proves_nothing_is_reported() {
         limitations.contains(&json!("Declaration rules: 1 Cargo manifest could not be read or proved as a workspace package; its declarations were not judged.")),
         "{limitations:?}"
     );
+    assert!(
+        limitations
+            .iter()
+            .filter_map(|text| limitation_codes(text.as_str().unwrap()))
+            .flatten()
+            .any(|code| code == ("unprovedManifests", 1)),
+        "{limitations:?}"
+    );
     // A member manifest with no package name proves nothing either; so does a root whose
     // `[workspace]` cannot be read.
     for (root, tables, unproved) in [
