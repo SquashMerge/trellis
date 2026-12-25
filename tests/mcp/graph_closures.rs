@@ -1518,10 +1518,10 @@ async fn the_callers_list_keeps_the_key_of_the_function_around_an_unnamed_one() 
     spec.languages = vec![s::Language::Javascript];
     spec.bindings = vec![bind("anonymous#0", 0, "target")];
     let checkout = checkout(&spec).await;
-    let mut session = checkout.session(ToolSet::All);
+    let mut session = checkout.session(ToolSet::Classic);
     // Explore's `callers` has the same compact row. No producer row has a caller here: only
     // rust-analyzer's calls in macros have one.
-    let mut explore = checkout.session(ToolSet::Explore);
+    let mut explore = checkout.session(ToolSet::Default);
     let explored = explore.explore(json!({"schemaVersion":1,"kind":"symbol",
         "target":"a.js::target","aspects":["callers"]}));
     let section = crate::explore_catalog::section(&explored, "callers");
