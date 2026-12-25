@@ -50,7 +50,8 @@ jobs:
       matrix:
         os: ${{ fromJSON(inputs.os == 'macos-latest' && '["macos-latest"]' || inputs.os == 'ubuntu-latest' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 300
+    # Just under GitHub's limit of 6 hours: the run of 2026-12-20 took 289 minutes.
+    timeout-minutes: 350
     steps:
       # The setup below is rust.yml's, for its tests job: the same toolchain,
       # linker, nextest and cache, so this builds exactly what CI builds.
