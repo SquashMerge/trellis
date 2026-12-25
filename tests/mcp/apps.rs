@@ -117,19 +117,19 @@ async fn the_workspace_lists_detected_and_authored_apps() {
     assert_eq!(
         names(&listed),
         [
-            ("srv", "manifest"),
             ("admin", "manifest"),
-            ("web", "manifest")
+            ("web", "manifest"),
+            ("srv", "manifest")
         ]
     );
     assert_eq!(
-        pick(&listed[0], &fields),
+        pick(&listed[2], &fields),
         json!({"kind":"cargo","manifest":"Cargo.toml","roots":["."],
             "languages":["rust"],"fileCount":1})
     );
-    assert_eq!(listed[0]["entries"], json!(["srv"]));
+    assert_eq!(listed[2]["entries"], json!(["srv"]));
     assert_eq!(
-        pick(&listed[2], &fields),
+        pick(&listed[1], &fields),
         json!({"kind":"npm","manifest":"web/package.json","roots":["web"],
             "languages":["javascript"],"fileCount":2})
     );
