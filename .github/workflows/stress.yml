@@ -73,6 +73,15 @@ jobs:
           key: tests
           workspaces: . -> target-test-support
           save-if: false
+      # The same extra swap as rust.yml's tests job: the build needs more than the runner has (#1675).
+      - name: Add swap for the tests
+        if: runner.os == 'Linux'
+        run: |
+          sudo fallocate -l 16G /swapfile-tests || sudo dd if=/dev/zero of=/swapfile-tests bs=1M count=16384 status=none
+          sudo chmod 600 /swapfile-tests
+          sudo mkswap /swapfile-tests
+          sudo swapon /swapfile-tests
+          free -m
       # Builds first, then runs the suite under load REPEAT times and writes a
       # per-test, per-repetition failure summary to the job summary.
       - name: Run the tests under load
