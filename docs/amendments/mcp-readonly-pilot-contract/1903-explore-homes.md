@@ -32,7 +32,7 @@ takes none. The advertised schema is unchanged.
   `{owner,referenceCount,kindCounts}`: `owner` is the declaration's stable lookup key, or its
   syntax ID without one, and is absent for references that no declaration owns. `kindCounts`
   leaves out zeros. `declarationGroups` then has `totalGroups`, `groups` when the page lists
-  any and `omittedReferences` when it isn't zero, as compact answers leave out every empty
-  list and zero count.
+  any, as compact answers leave out every empty list, and `omittedReferences` when it isn't
+  zero.
 
 Without `groupBy`, answers are unchanged.

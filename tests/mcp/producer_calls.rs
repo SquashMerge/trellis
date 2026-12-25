@@ -440,6 +440,7 @@ async fn a_generated_call_is_listed_at_its_macro_without_a_callee_text() {
             assert_eq!(row["line"], 4 + index, "{row}");
             assert_eq!(row["calleeText"], Value::Null, "{row}");
             assert_eq!(row["expansion"]["origin"], "definitionBody", "{row}");
+            assert_eq!(row["expansion"]["trigger"], "macroInvocation", "{row}");
         }
         assert_eq!(rows(&compact, "references").len(), usize::from(USES));
         if aspect == "callers" {
