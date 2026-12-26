@@ -3,7 +3,7 @@
 - **Issue:** [#1877](https://github.com/SquashMerge/trellis/issues/1877)
 - **Owner ruling:** [Explore and the `preview` set's `trellis_show` mark a temporary architecture build failure as retryable](https://github.com/SquashMerge/trellis/issues/1877#issuecomment-8042535823)
 - **Date:** 2026-12-24
-- **Ratification:** ratified by the owner, 2026-12-24; the wording below was revised on 2026-12-25 and is pending the owner's approval
+- **Ratification:** ratified by the owner, 2026-12-24; the wording below was revised and [approved by the owner](https://github.com/SquashMerge/trellis/issues/1877#issuecomment-8083644802), 2026-12-25
 - **Amends:** [Result completeness, bounds and failure precedence](../../mcp-readonly-pilot-contract.md#result-completeness-bounds-and-failure-precedence), [One computation per revision](../../architecture-view.md#one-computation-per-revision-556)
 
 **Temporary build failures in Explore and `trellis_show`.** Some calls to these tools need the architecture build for the head and rules they read. While the daemon reports a temporary failure of that build, such a call fails `store_unavailable` with `retryable:true` and a message saying that the build will be tried again. The call starts no build, so calling again at once usually gives the same answer.
