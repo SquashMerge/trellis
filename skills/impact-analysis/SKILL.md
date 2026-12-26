@@ -5,9 +5,9 @@ description: Check what depends on a function or method before changing its sign
 
 # Impact analysis before changing a function
 
-Work in this order: find the declaration, list its callers, then check the architecture
-rules. Keep the first answer's `basis` and pass it as `expectedBasis` on every later call, so
-all of them read one snapshot.
+Work in this order: find the declaration, list its callers, search the text for its other
+uses, then check the architecture rules. Keep the first answer's `basis` and pass it as
+`expectedBasis` on every later call, so all of them read one snapshot.
 `revision_conflict` means the index moved on; start again.
 
 ## 1. Pin the declaration
@@ -21,10 +21,11 @@ section confirms the signature and line range.
 ## 2. Callers
 
 `trellis_explore` with the target, `aspects:["callers"]`, `limit:50` and `expectedBasis`.
-Production callers come first. If the task leaves tests alone, limit the list to the source
-folder, such as `paths:["src/**"]`; the answer then covers only that folder.
+Production callers come first. If the question is only about some folders, limit the list with
+`paths`, such as `["src/**"]`. It picks files, not callers: tests inside `src/` stay, and
+production code outside it is missing.
 
-The list is a **name match, not proof**. Read each caller's `bindingMatch` (in
+The list is a **name match, not proof**. Read each native caller's `bindingMatch` (in
 `meta.defaults` when the row leaves it out):
 
 | `bindingMatch` | Meaning |
@@ -32,7 +33,7 @@ The list is a **name match, not proof**. Read each caller's `bindingMatch` (in
 | `boundHere` | A semantic binding proves this call reaches this declaration. |
 | `pointsHere` | A binding names this declaration, without proof: another body, such as an override, may run, or the binding isn't current. |
 | `pointsElsewhere` | A binding names another declaration, without proof that this one can't run. |
-| `noTarget` | No binding; only the callee name matches. |
+| `noTarget` | No single proved target; only the callee name matches. |
 
 - Only `boundHere` is proof. Treat the others as possibly affected until the source shows
   otherwise: a stale binding can point elsewhere, so never rule a caller out on
@@ -40,25 +41,28 @@ The list is a **name match, not proof**. Read each caller's `bindingMatch` (in
   tool.
 - `meta.completeness.unprovenBindings` counts the unproven callers the same way, with those
   whose binding isn't current in `stale` instead. The first page counts the whole list.
+- `producerCalls` and `references` rows, after the native callers, come from the semantic
+  producer. They have no `bindingMatch`; check them too.
 - `boundElsewhereOmitted` and `pointsElsewhereOmitted` count callers left out because a fresh
-  binding proves they call another declaration with the same name.
-- While `page.nextOffset` is not null there are more callers. Send it as `offset`, with the
-  same `aspects` and `expectedBasis`. Read at that basis, the last page's completeness covers
-  every caller. Without it, the last page can't prove the whole list.
-- `meta.completeness.status` says how much the list proves:
-  - `complete`: every site is listed and bound. It needs no grep, apart from its `limits`.
-  - `textual`: every site the text shows is listed or counted, but some aren't proved.
-  - `partial`: check the unproven sites and the places in `gapCandidates` (path and line).
+  binding proves they call something else with the same name.
+- While `page.nextOffset` is not null there are more rows. Send it as `offset` and change
+  nothing else: the same target, `aspects`, `paths` and `expectedBasis`. Without
+  `expectedBasis`, the last page can't speak for the whole list.
+- `meta.completeness.status` is about the native calls in the files searched:
+  - `complete`: every call that uses the name is listed and bound.
+  - `textual`: every place that spells the name is accounted for, but some aren't proved.
+  - `partial`: read the remaining pages, then check the unproven sites and the places in
+    `gapCandidates` (path and line).
 
-Name matching misses calls through function values, trait objects, callbacks,
-reflection and macros. Imports aren't calls either. Search the text for the name to find
-these. For dynamic dispatch, also look at the trait or interface methods and their
-implementations.
+**Even a complete list has only calls by this name.** Search the text for the name to find
+imports, re-exports and uses as a value, such as a callback. When one gives the function a new
+name (`export { decode as load }`), follow the new name to the places that use it. For dynamic
+dispatch, also look at the trait or interface methods and their implementations.
 
 ## 3. References: when a file moves
 
-When one function or method changes, ask only for its callers. Ask for a file's
-`aspects:["references"]` when the file itself moves, is renamed or is removed. It lists
+You don't need this when one function or method changes. Before you move, rename or remove a
+file, ask for `aspects:["references"]` with its old path as the target. It lists
 file-to-file sites: imports and module paths from the syntax, plus the selected producer's
 call and type bindings (`fresh` ones, and `possiblyStale` ones labelled so). Production and
 test sites are separate rows.
@@ -67,7 +71,7 @@ test sites are separate rows.
   `view:"out"` are what it depends on.
 - A directory, app or layer target gives the same for all of its files.
 - `paths` globs select the **source** files, never the destinations.
-- Page with `offset` until `nextOffset` is null.
+- Page with `offset` until `nextOffset` is null, and change nothing else.
 
 A public type or function used from other apps or packages widens the change. Check the
 file's `endpoints` aspect too when the function is an HTTP handler.
@@ -93,8 +97,9 @@ To see one instance's evidence, make the row's `nextCall`. Don't write an `insta
 
 ## Partial answers and boundaries
 
-- `partial:true` means known missing evidence. A caller absent from a partial answer is not
-  proven absent. Rules sections nearly always say it, because their evidence is structural.
+- `partial:true` means that evidence is missing or unproved, or that more pages follow. A
+  caller absent from a partial answer is not proven absent. Rules sections nearly always say
+  it, because their evidence is structural.
 - `catchingUp:true` on the envelope means the index is behind the disk (startup, watcher
   work or queued requests). The answer is coherent for its `basis` but may miss recent edits,
   including your own.
@@ -109,6 +114,7 @@ See the evidence-freshness skill for what each freshness state allows you to con
 
 ## Report
 
-List the proven callers, the unproven ones you checked by reading source, the files that
-depend on a moved file, any rule deviations the change would add, and every gap (`partial`,
-truncation, languages without fresh semantic evidence) that limits the conclusion.
+List the proven callers, the unproven ones you checked by reading source, the imports,
+re-exports and other uses you found by searching, the files that depend on a moved file, any
+rule deviations the change would add, and every gap (`partial`, truncation, languages without
+fresh semantic evidence) that limits the conclusion.
