@@ -17,12 +17,14 @@ The row for `opaqueMacros` becomes:
 | --- | --- |
 | `opaqueMacros` | Rust macro or attribute text wasn't read for file references: a recorded gap, or a path, an import or an unreadable token in a macro that Decision 0019 measures |
 
-- **What counts.** Every path with `::`, `use` and `extern crate` in the text of the macro. The macro's own path counts too, and so does a path of the standard library: `tracing::info!("x")` and `std::println!("x")` make the file a gap.
-- **What doesn't.** Strings, comments, a type argument such as `parse::<u8>()`, and a single name such as `f` in `vec![f]`: it is declared in the same file, or the `use` that brings it in is read outside the macro.
+- **What counts.** Every path with `::`, every `use` import and every `extern crate` in the text of the macro. The macro's own path counts too, also one of the standard library: `tracing::info!("x")` and `std::println!("x")` make the file a gap.
+- **What doesn't.** Strings, comments, the lifetimes in `impl use<'a> T`, and single names such as `f` in `vec![f]`. `parse::<u8>()` doesn't count either, but `parse::<crate::T>()` does.
+- **Limit.** A single name is normally declared in the same file or brought in by a `use` that is read. A macro that comes from `#[macro_use]`, or from `macro_rules!` in an outer module, isn't, and a call such as `info!("x")` then doesn't make the file a gap. The limit `rustNames`, which every answer about Rust files carries, covers this: names that come from macros remain uncertain.
 - **Where the gap is.** At the first recorded gap if the file has one, otherwise at the first path, import or unreadable token.
-- **Semantic evidence.** A call or type in the checkout that a semantic producer proves in such a macro is still listed. The file remains a gap, because nothing is known about the other paths.
-- **Rule checks.** A rule check doesn't report such a path, neither as a deviation nor as unknown, unless a semantic producer proves it.
+- **Semantic evidence.** A call or type in the checkout that a semantic producer proves in such a macro is still listed. The file remains a gap even if every path is proved, because the check doesn't compare the two.
+- **Rule checks.** A rule check reports such a path or import neither as a deviation nor as unknown. Only a call or type in the checkout that a semantic producer proves is checked.
 
-For this, the probe also reads the measured macros of each searched Rust file that isn't
-already a gap, from the same snapshot, and checks the deadline for each macro. `toolVersion`
-doesn't change, and there is no reindex.
+The probe reads documents and recorded gaps in one grouped read, as before. After that it
+reads the measured macros of each searched Rust file that isn't already a gap, from the same
+snapshot, and checks the deadline for each macro. `toolVersion` doesn't change, and there is
+no reindex.
