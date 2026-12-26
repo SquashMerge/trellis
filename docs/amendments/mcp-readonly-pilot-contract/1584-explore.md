@@ -53,6 +53,8 @@ Optional kind restricts the inventory, never prioritizes it. An explicit native 
 not wait for unrelated architecture. Missing unrestricted inventory is typed `building`,
 not false uniqueness. Selected-key errors are failures, not absence.
 
+*Amended by [#1939: a declaration without `kind`](1939-explore-without-kind.md) resolves without the core.*
+
 *Proposed amendment: [#1639 Explore lookup failures](1639-explore-lookup-failures.md#lookup-failures).*
 
 | Kind | Literal selectors | Closed identity |
