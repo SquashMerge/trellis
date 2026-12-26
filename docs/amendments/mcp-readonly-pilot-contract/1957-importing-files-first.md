@@ -1,9 +1,9 @@
 # Amendment (#1957): files that use a target, and how many are missing
 
 - **Issue:** [#1957](https://github.com/SquashMerge/trellis/issues/1957)
-- **Owner ruling:** the change goes into 0.3 (owner, 2026-12-26). The text below is pending the owner's approval
+- **Owner ruling:** the change goes into 0.3, and the text below is approved (owner, 2026-12-26)
 - **Date:** 2026-12-26
-- **Ratification:** proposed, pending the owner's approval
+- **Ratification:** ratified by the owner, 2026-12-26
 - **Amends:** [#1584 admission and fit](1584-explore.md#admission-hints-and-fit), [#1672 compact rows](1672-slim-compact-rows.md#compact-rows), [#1852](1852-short-compact-answers.md#amendment-1852-short-compact-explore-answers-a-text-mode-page-and-calls-in-macros-and-closures), [#1852 metadata](1852-short-compact-answers.md#metadata)
 
 Ask which files use a module, and before the first file that uses it, the answer lists rows that describe the modules and packages involved. In a large project those rows fill the first page, and nothing says that files are missing. So the short answer (`detail:"compact"`, the default) changes in two ways:
