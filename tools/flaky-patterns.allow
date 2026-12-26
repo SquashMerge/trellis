@@ -157,7 +157,6 @@ store-open tests/index/sqlite_witness.rs gc_fault_after_parent_sync_reports_erro
 store-open tests/mcp/graph_query_store.rs sequence_zero_and_multiple_producers_are_syntax_only -- in-process Publisher fixture; no Trellis child, daemon or scheduler
 store-open tests/mcp/graph_query_store.rs sequence_corrupt_binding_fails_without_partial_result -- in-process Publisher fixture; no Trellis child, daemon or scheduler
 store-open tests/mcp/graph_query_store.rs published_freshness_is_trusted_not_recomputed -- in-process Publisher fixture; no Trellis child, daemon or scheduler
-store-open tests/mcp/graph_query_store.rs corrupt_stored_row_is_typed_without_partial_result -- in-process Publisher fixture; no Trellis child, daemon or scheduler
 store-open tests/mcp/graph_query_store.rs in_scope_missing_coverage_row_is_typed_corruption -- in-process Publisher fixture; no Trellis child, daemon or scheduler
 store-open tests/mcp/graph_query_store.rs contradictory_rows_for_one_call_stay_typed_corruption -- in-process Publisher fixture; no Trellis child, daemon or scheduler
 store-open tests/mcp/graph_query_store.rs corrupt_stored_coverage_reason_count_schedules_a_rebuild -- in-process Publisher fixture; no Trellis child, daemon or scheduler

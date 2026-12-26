@@ -198,12 +198,18 @@ async fn explore_workspace_1775_startup_failure_schemas() {
             );
         }
     }
-    // Without a kind, finding the target waits, so no aspect is named.
+    // Without a kind, finding the target waits, so no aspect is named, only the kind that
+    // avoids the wait for a declaration (#1939).
     let answer = session.explore(json!({"schemaVersion":1,"target":"src",
         "aspects":["metrics","structure"]}));
     assert_eq!(answer["error"]["code"], "building", "{answer}");
     let message = answer["error"]["message"].as_str().unwrap();
-    assert!(message.ends_with("retry shortly"), "{message}");
+    assert!(
+        message.ends_with(
+            "retry shortly. If the target is a declaration, kind \"symbol\" avoids this wait"
+        ),
+        "{message}"
+    );
     drop(session);
     let mut progressed = building.clone();
     progressed["error"]["progress"] = json!({"phase":"reading","completed":1,"total":2});

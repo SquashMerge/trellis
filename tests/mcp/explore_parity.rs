@@ -255,13 +255,15 @@ async fn explore_parity_references() {
         expected.as_object_mut().unwrap().remove(field);
     }
     expected["groupBy"] = json!("file");
-    assert_eq!(section["meta"]["references"]["out"], expected);
+    let mut header = section["meta"]["references"]["out"].clone();
+    let completeness = header.as_object_mut().unwrap().remove("completeness");
+    assert_eq!(header, expected);
     // #1688: the section's labels combine the outbound and inbound answers' own labels.
     let incoming = &section["meta"]["references"]["in"]["completeness"];
     let labels = &section["meta"]["labels"];
     assert_eq!(
         labels["partial"],
-        out["completeness"]["status"] == "partial" || incoming["status"] == "partial"
+        completeness.unwrap()["status"] == "partial" || incoming["status"] == "partial"
     );
 }
 

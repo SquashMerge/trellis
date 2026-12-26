@@ -482,8 +482,11 @@ fn source_globs(args: &serde_json::Map<String, Value>) -> Result<Option<globset:
 
 /// Whether answering `aspect` of a target of this kind reads the published architecture core.
 /// Every kind but a symbol, file, directory or the workspace is itself resolved from it.
-pub(super) fn waits_for_core(kind: &str, literal: &str, aspect: &str) -> bool {
+/// Without a rules file (`ruled` is false) their `rules` is left out, so it waits for nothing
+/// (#1940).
+pub(super) fn waits_for_core(kind: &str, literal: &str, aspect: &str, ruled: bool) -> bool {
     match kind {
+        "file" | "directory" | "workspace" if aspect == "rules" && !ruled => false,
         // A Rust module path resolves through the core's proved module tree (#1671).
         "symbol" => aspect == "endpoints" || rust_module_path(literal).is_some(),
         "file" => matches!(aspect, "declaration" | "references" | "rules" | "endpoints"),
@@ -494,6 +497,38 @@ pub(super) fn waits_for_core(kind: &str, literal: &str, aspect: &str) -> bool {
         "workspace" => matches!(aspect, "rules" | "endpoints" | "structure"),
         _ => true,
     }
+}
+
+/// Whether `literal` has a form only a declaration's selector has (#1939): its syntax ID, or a
+/// lookup key, which starts with an indexed document's path. No valid build manifest gives an
+/// app a name with `::`, or one that is a syntax ID, and no manifest is an indexed document, so
+/// besides a declaration only an authored name can be spelled so.
+fn declaration_form(literal: &str, documents: &[DocumentKey]) -> bool {
+    let id = literal.starts_with("sid:v1:");
+    let path = literal.split_once("::").map(|(path, _)| path);
+    let mut indexed = false;
+    for document in documents {
+        // A file or directory of that name is a target too.
+        if document.path == literal || in_directory(&document.path, literal) {
+            return false;
+        }
+        indexed |= path == Some(document.path.as_str());
+    }
+    // An endpoint is spelled `METHOD /template`.
+    id || indexed && path.is_some_and(|path| !path.contains(" /"))
+}
+
+/// Whether the core is missing only because its build still runs or failed for good, so what
+/// needs no core can be answered (#1939). Corruption, contention, wrong rules, a released
+/// checkout and a build that will be tried again stay failures.
+fn only_core_missing(error: &anyhow::Error) -> bool {
+    use crate::http::architecture::{ArchitectureBuilding, BuildFailed};
+    error.is::<ArchitectureBuilding>() || error.is::<BuildFailed>()
+}
+
+/// #1940: how an answer leaves out `rules` when the checkout has no rules file.
+fn no_rules_file() -> Value {
+    json!({"aspect":"rules","reason":"rules_not_found"})
 }
 
 /// Whether the call gave a `paths` filter.
@@ -517,7 +552,7 @@ fn unsearched(
     sources: &BTreeSet<DocumentKey>,
     members: &BTreeSet<DocumentKey>,
 ) -> Vec<project::NoFile> {
-    use crate::references::completeness::{no_file, no_relation_file};
+    use crate::references::completeness::{NO_FILES, no_relation_file};
     let relations = [
         (
             "out",
@@ -545,7 +580,7 @@ fn unsearched(
             .map(|(_, _, pointer, _)| project::NoFile {
                 pointer: Some(pointer),
                 code: "indexEmpty",
-                message: no_file(&json!({})),
+                message: NO_FILES.into(),
             })
             .collect();
     }
@@ -631,17 +666,27 @@ pub(super) fn attempt(
     if kind == Some("file") && !documents.iter().any(|document| document.path == literal) {
         return prospective_attempt(cx, args, response, sampled, pin, literal, check);
     }
-    let core_needed = match (kind, explicit) {
+    let needs_core = |kind: Option<&str>, ruled: bool| match (kind, explicit) {
         // A directory's `structure` takes the core itself, whatever its rules file says.
         (Some(kind), Some(aspects)) => aspects.iter().filter_map(Value::as_str).any(|aspect| {
-            !(kind == "directory" && aspect == "structure") && waits_for_core(kind, literal, aspect)
+            !(kind == "directory" && aspect == "structure")
+                && waits_for_core(kind, literal, aspect, ruled)
         }),
         (Some("symbol"), None) => rust_module_path(literal).is_some(),
         _ => true,
     };
-    let strict = core_needed
+    let strict = needs_core(kind, true)
         || explicit.is_some_and(|aspects| aspects.iter().any(|aspect| aspect == "rules"));
     let configuration = response.capture_architecture_configuration(strict)?;
+    let ruled = configuration.config().is_some();
+    cx.ruled.store(ruled, std::sync::atomic::Ordering::Relaxed);
+    let core_needed = needs_core(kind, ruled);
+    let declaration = kind.is_none()
+        && !needs_core(Some("symbol"), ruled)
+        && declaration_form(literal, &documents)
+        && !configuration
+            .config()
+            .is_some_and(|config| config.may_name_app_or_layer(literal));
     let descriptor = configuration.descriptor();
     if let Some(route) = route {
         let hash = |configuration: &Value| configuration["contentHash"].clone();
@@ -650,16 +695,42 @@ pub(super) fn attempt(
             "revision conflict: endpoint instance of another rules file"
         );
     }
-    let (context, configuration): (
+    let (context, configuration, kind): (
         Option<ArchitectureContext>,
         Option<ArchitectureConfiguration>,
+        Option<&str>,
     ) = if core_needed {
-        (
-            Some(runtime.explore_architecture_context(response, configuration, check)?),
-            None,
-        )
+        match runtime.explore_architecture_core(response, &configuration, check) {
+            Ok(core) => (
+                Some(ArchitectureContext::from_published(
+                    configuration,
+                    core,
+                    check,
+                )?),
+                None,
+                kind,
+            ),
+            // #1939: what can only name a declaration, and does, is a symbol without the core.
+            Err(error)
+                if declaration
+                    && only_core_missing(&error)
+                    && !resolve(
+                        literal,
+                        Some("symbol"),
+                        response,
+                        &documents,
+                        None,
+                        None,
+                        check,
+                    )?
+                    .is_empty() =>
+            {
+                (None, Some(configuration), Some("symbol"))
+            }
+            Err(error) => return Err(error),
+        }
     } else {
-        (None, Some(configuration))
+        (None, Some(configuration), kind)
     };
     let configuration = configuration
         .as_ref()
@@ -843,6 +914,10 @@ pub(super) fn attempt(
         }
         if !applicable(kind, aspect, has_handler) {
             omitted.push(json!({"aspect":aspect,"reason":"not_applicable"}));
+            continue;
+        }
+        if aspect == "rules" && !ruled && kind != "rule" {
+            omitted.push(no_rules_file());
             continue;
         }
         // #1705: an explained instance's `limit` is its evidence sample, as explain's; it bounds
@@ -1189,10 +1264,11 @@ pub(super) fn attempt(
                         context
                             .explain_groups(response, &arguments, check)
                             .map_err(|error| {
-                                if error.to_string() == "not_found: rule instance"
-                                    && instance.get("destination").is_none()
-                                {
-                                    anyhow::anyhow!("not_found: {}", architecture::NO_DESTINATION)
+                                if error.is::<crate::rules::DestinationNeeded>() {
+                                    anyhow::anyhow!(
+                                        "invalid_request: {}",
+                                        architecture::NO_DESTINATION
+                                    )
                                 } else {
                                     error
                                 }
@@ -1501,7 +1577,10 @@ fn prospective_attempt(
         }
         let configuration = response.capture_architecture_configuration(true)?;
         // As for an indexed file, also when `paths` leaves this one out.
-        configuration.config().context("rules_not_found")?;
+        if configuration.config().is_none() {
+            omitted.push(no_rules_file());
+            continue;
+        }
         let mut meta = project::meta();
         meta["rules"] = configured_meta(configuration.descriptor());
         let mut rows = Vec::new();
@@ -1593,9 +1672,13 @@ fn workspace_attempt(
     } else {
         None
     };
+    let ruled = configuration
+        .as_ref()
+        .map_or(true, |configuration| configuration.config().is_some());
+    cx.ruled.store(ruled, std::sync::atomic::Ordering::Relaxed);
     let context = if requested
         .iter()
-        .any(|aspect| waits_for_core("workspace", ".", aspect))
+        .any(|aspect| waits_for_core("workspace", ".", aspect, ruled))
     {
         Some(runtime.explore_architecture_context(response, configuration?, check)?)
     } else {
@@ -1641,6 +1724,10 @@ fn workspace_attempt(
         }
         if !applicable("workspace", aspect, false) {
             omitted.push(json!({"aspect":aspect,"reason":"not_applicable"}));
+            continue;
+        }
+        if aspect == "rules" && !ruled {
+            omitted.push(no_rules_file());
             continue;
         }
         let mut meta = project::meta();

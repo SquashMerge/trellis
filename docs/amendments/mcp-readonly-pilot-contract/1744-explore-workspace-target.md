@@ -51,6 +51,8 @@ and `semantic.{available,freshness,documentStatus}`. Compact apps retain
 
 *Amended by [#1852: a compact answer leaves out what has nothing to report](1852-short-compact-answers.md#a-missing-field).*
 
+*Amended by [#1941: the workspace overview](1941-workspace-overview.md): order of the apps, truncation, the compact languages and configuration, and a next call.*
+
 `meta.workspace={workspaceLabel,limits,apps:{state}}`. App state is sampled
 passively from the selected pin and that attempt's captured rules, never by
 requesting or waiting for a core. Only `ready` emits app/no-app rows;
@@ -84,6 +86,8 @@ Evidence sampling, limits and least-fresh row labels are unchanged; the
 section is structurally partial. Applicable hints use pinned Explore rule
 targets. Missing/invalid rules, building, bounded work, deadlines and revision
 conflicts are typed failures; an attempted failure fails the whole call.
+
+*Amended by [#1940: a missing rules file is an answer](1940-missing-rules-file.md): `rules` is left out, and the other sections answer.*
 
 **Known parity gap, outside N1-N7:** classic `rules_check(paths)`
 can succeed by scoped fallback after whole-core `bounded_work`. Explore

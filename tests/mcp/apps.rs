@@ -76,11 +76,11 @@ fn workspace(session: &mut Session) -> Value {
     declaration
 }
 
+/// The apps in inventory order; the workspace lists the largest first (#1941).
 fn apps(session: &mut Session) -> Vec<Value> {
-    rows(&workspace(session), "app")
-        .into_iter()
-        .map(|row| row["app"].clone())
-        .collect()
+    let mut rows = rows(&workspace(session), "app");
+    rows.sort_by_key(|row| row["identity"]["ordinal"].as_u64());
+    rows.into_iter().map(|row| row["app"].clone()).collect()
 }
 
 fn names(apps: &[Value]) -> Vec<(&str, &str)> {
@@ -117,19 +117,19 @@ async fn the_workspace_lists_detected_and_authored_apps() {
     assert_eq!(
         names(&listed),
         [
-            ("srv", "manifest"),
             ("admin", "manifest"),
-            ("web", "manifest")
+            ("web", "manifest"),
+            ("srv", "manifest")
         ]
     );
     assert_eq!(
-        pick(&listed[0], &fields),
+        pick(&listed[2], &fields),
         json!({"kind":"cargo","manifest":"Cargo.toml","roots":["."],
             "languages":["rust"],"fileCount":1})
     );
-    assert_eq!(listed[0]["entries"], json!(["srv"]));
+    assert_eq!(listed[2]["entries"], json!(["srv"]));
     assert_eq!(
-        pick(&listed[2], &fields),
+        pick(&listed[1], &fields),
         json!({"kind":"npm","manifest":"web/package.json","roots":["web"],
             "languages":["javascript"],"fileCount":2})
     );
@@ -566,7 +566,26 @@ async fn endpoints_after_the_rules_file_is_removed_answer_the_unruled_core() {
     let ruled = endpoints(&mut session, ".", "workspace", (0, 50));
     assert_eq!(ruled["meta"]["endpoints"]["query"]["extracted"], true);
     assert!(!rows(&ruled, "endpoint").is_empty());
+    // No core without rules can be published until `release` goes.
+    let scheduler = checkout.runtime().await.browser_scheduler().unwrap();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    scheduler.set_architecture_hook_for_tests(std::sync::Arc::new(move |point| {
+        if point == "architecture_apps" {
+            let _ = held
+                .lock()
+                .unwrap()
+                .recv_timeout(trellis::testing::HANG_BACKSTOP);
+        }
+    }));
     fs::remove_file(checkout.identity.root.join(".trellis/rules.toml")).unwrap();
+    // The ruled core is still published, and must not answer for the missing rules file. Two
+    // checks see to that, the lookup in `explore_architecture_context` and
+    // `ArchitectureContext::from_published`: this fails only when both are gone.
+    let early = session.explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
+        "aspects":["endpoints"],"detail":"full"}));
+    assert_eq!(early["error"]["code"], "building", "{early}");
+    drop(release);
     checkout.built().await;
     let removed = endpoints(&mut session, ".", "workspace", (0, 50));
     let meta = &removed["meta"]["endpoints"]["query"];

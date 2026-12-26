@@ -91,7 +91,12 @@ pub(super) fn compare(
     short["meta"]["labels"] = json!({"warnings":compact["warnings"]});
     explore_restore::same_section(&short, whole);
     let count = short["rows"].as_array().unwrap().len();
-    let detailed = whole["rows"].as_array().unwrap().len();
+    let detailed = whole["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| !explore_restore::without_files(row))
+        .count();
     assert!(count >= detailed, "{arguments}");
     if full["truncated"] == false {
         assert_eq!(count, detailed, "{arguments}");
@@ -266,6 +271,109 @@ async fn explore_short_restores_every_section_from_its_defaults() {
     assert!(missing.is_empty(), "never compared: {missing:?}");
 }
 
+/// #1946: the callers of a method that dispatches say how many unproven sites a current
+/// binding ties to it, to another method, or to nothing, in both detail modes. The first page
+/// and a pinned last page count the whole list, as `unprovenSites` does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_unproven_callers_are_split_by_binding() {
+    use trellis::semantic_evidence::{Dispatch, Language, Resolution};
+    let python = [
+        (
+            "defs.py",
+            "class Base:\n    def update(self):\n        pass\n\n\nclass Other:\n    def update(self):\n        pass\n",
+        ),
+        (
+            "calls.py",
+            "def a_here(x):\n    x.update()\n\n\ndef b_elsewhere(x):\n    x.update()\n\n\ndef c_unbound(x):\n    x.update()\n\n\ndef d_here(x):\n    x.update()\n\n\ndef e_outside(x):\n    x.update()\n",
+        ),
+    ];
+    let typescript = [
+        (
+            "defs.ts",
+            "export class Base { update() {} }\nexport class Other { update() {} }\n",
+        ),
+        (
+            "calls.ts",
+            "function a_here(x) { x.update(); }\nfunction b_elsewhere(x) { x.update(); }\nfunction c_unbound(x) { x.update(); }\nfunction d_here(x) { x.update(); }\nfunction e_outside(x) { x.update(); }\n",
+        ),
+    ];
+    for (language, files, dispatch) in [
+        (Language::Python, python, Dispatch::Dynamic),
+        (Language::Typescript, typescript, Dispatch::Unknown),
+    ] {
+        let mut spec = Spec::new(&files);
+        spec.languages = vec![language];
+        for (caller, target) in [
+            ("a_here", "Base.update"),
+            ("b_elsewhere", "Other.update"),
+            ("d_here", "Base.update"),
+        ] {
+            let mut binding = bind(caller, 0, target);
+            binding.dispatch = dispatch;
+            spec.bindings.push(binding);
+        }
+        // Proven to call an external method: left out (#1638) and in no count.
+        let mut outside = bind("e_outside", 0, "");
+        outside.resolution = Resolution::External;
+        outside.dispatch = Dispatch::Unknown;
+        outside.target = None;
+        spec.bindings.push(outside);
+        let target = format!("{}::Base::update", files[0].0);
+        let ask = json!({"kind":"symbol","target":target,"aspects":["callers"]});
+        let split = json!({"pointsHere":2,"pointsElsewhere":1,"noTarget":1});
+
+        let checkout = published(&spec).await;
+        let mut session = checkout.session();
+        let answer = compare(&mut session, ask.clone(), &mut BTreeSet::new());
+        let summary = completeness(section(&answer, "callers"));
+        assert_ne!(summary["status"], "complete", "{answer}");
+        assert_eq!(summary["boundSites"], 0, "{answer}");
+        assert_eq!(summary["unprovenSites"], 4, "{answer}");
+        assert_eq!(summary["unprovenBindings"], split, "{answer}");
+        assert_eq!(summary["pointsElsewhereOmitted"], 1, "{answer}");
+
+        // Pages of one caller: the first counts them all, the next its own.
+        let mut arguments = ask.clone();
+        arguments["limit"] = json!(1);
+        let mut found = Vec::new();
+        for offset in 0..4 {
+            arguments["offset"] = json!(offset);
+            let page = compare(&mut session, arguments.clone(), &mut BTreeSet::new());
+            arguments["expectedBasis"] = page["basis"].clone();
+            found.push(completeness(section(&page, "callers"))["unprovenBindings"].clone());
+        }
+        assert_eq!(
+            found,
+            [
+                split.clone(),
+                json!({"pointsElsewhere":1}),
+                json!({"noTarget":1}),
+                split
+            ]
+        );
+
+        // No callee has the split.
+        let caller = json!({"kind":"symbol","target":format!("{}::c_unbound", files[1].0),
+            "aspects":["callees"]});
+        let answer = compare(&mut session, caller, &mut BTreeSet::new());
+        let summary = completeness(section(&answer, "callees"));
+        assert_eq!(summary["unprovenSites"], 1, "{answer}");
+        assert!(summary.get("unprovenBindings").is_none(), "{answer}");
+
+        // Every binding out of date: what it names is no longer said.
+        spec.requested_version = "v2".into();
+        let checkout = published(&spec).await;
+        let answer = compare(&mut checkout.session(), ask, &mut BTreeSet::new());
+        let summary = completeness(section(&answer, "callers"));
+        assert_eq!(summary["unprovenSites"], 5, "{answer}");
+        assert_eq!(
+            summary["unprovenBindings"],
+            json!({"noTarget":1,"stale":4}),
+            "{answer}"
+        );
+    }
+}
+
 /// Every way a section is partial today, and the code that says why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_short_every_partial_answer_says_why() {
@@ -329,6 +437,13 @@ async fn explore_short_every_partial_answer_says_why() {
             &mut BTreeSet::new(),
         );
         assert_eq!(codes(&answer), expected, "{name}: {answer}");
+        // #1946: split only when a site is unproven.
+        let bindings = completeness(section(&answer, "callers")).get("unprovenBindings");
+        assert_eq!(
+            bindings,
+            (!bound).then_some(&json!({"noTarget":1})),
+            "{name}"
+        );
         for warning in answer["warnings"].as_array().into_iter().flatten() {
             assert_eq!(warning["count"], 1, "{name}: {answer}");
         }
@@ -415,6 +530,32 @@ async fn explore_short_every_partial_answer_says_why() {
                 .contains("noFileSelected"),
             "{answer}"
         );
+    }
+}
+
+/// #1941: an overview that leaves apps out still says that its semantic coverage is partial,
+/// for which no other code speaks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_a_cut_overview_says_that_coverage_is_partial() {
+    let rules = "version = 1\n[apps.one]\nroots = [\"one\"]\n[apps.two]\nroots = [\"two\"]\n";
+    let mut spec = Spec::new(&[
+        ("one/lib.rs", "fn a() { b(); }\nfn b() {}\n"),
+        ("two/lib.rs", "fn c() {}\n"),
+        (".trellis/rules.toml", rules),
+    ]);
+    let partial = trellis::semantic_evidence::CoverageState::Partial;
+    spec.states.insert("two/lib.rs".into(), partial);
+    let checkout = published(&spec).await;
+    let mut session = checkout.session();
+    for (limit, truncated) in [(20, false), (1, true)] {
+        let answer = compare(
+            &mut session,
+            json!({"kind":"workspace","target":".","aspects":["declaration"],"limit":limit}),
+            &mut BTreeSet::new(),
+        );
+        assert_eq!(answer["partial"], true, "{answer}");
+        assert_eq!(answer["truncated"] == true, truncated, "{answer}");
+        assert_eq!(codes(&answer), ["coverageIncomplete"], "{answer}");
     }
 }
 

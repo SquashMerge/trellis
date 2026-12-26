@@ -868,7 +868,11 @@ async fn explore_detail_compacts_architecture_and_source_rows() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_detail_failed_governance_is_not_a_partial_read() {
-    let checkout = Checkout::with_files(&[("a.rs", "fn a() {}\n")]).await;
+    let checkout = Checkout::with_files(&[
+        ("a.rs", "fn a() {}\n"),
+        (".trellis/rules.toml", "version = ["),
+    ])
+    .await;
     let mut session = checkout.session();
     let mut args = json!({"schemaVersion":1,"kind":"symbol","target":"a.rs::a",
         "aspects":["declaration","rules"]});
@@ -882,7 +886,7 @@ async fn explore_detail_failed_governance_is_not_a_partial_read() {
         );
         let failure = &reply["result"]["structuredContent"];
         assert_eq!(reply["result"]["isError"], true, "{reply}");
-        assert_eq!(failure["error"]["code"], "rules_not_found", "{failure}");
+        assert_eq!(failure["error"]["code"], "invalid_rules", "{failure}");
         assert!(failure.get("data").is_none());
         assert!(failure.get("partial").is_none());
     }

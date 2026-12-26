@@ -53,6 +53,8 @@ Optional kind restricts the inventory, never prioritizes it. An explicit native 
 not wait for unrelated architecture. Missing unrestricted inventory is typed `building`,
 not false uniqueness. Selected-key errors are failures, not absence.
 
+*Amended by [#1939: a declaration without `kind`](1939-explore-without-kind.md) resolves without the core.*
+
 *Proposed amendment: [#1639 Explore lookup failures](1639-explore-lookup-failures.md#lookup-failures).*
 
 | Kind | Literal selectors | Closed identity |
@@ -128,6 +130,7 @@ omitted:Omission[],page:Page}`.
 `TaggedRow={type:RowTag,row:object}`.
 Omission variants are `{aspect,reason:"not_requested"}`, `{aspect,reason:"not_applicable"}`,
 `{aspect,reason:"over_budget",offset:UInt,count:UInt}`, `{aspect,reason:"building"}`.
+*Amended by [#1940: a missing rules file is an answer](1940-missing-rules-file.md): `{aspect:"rules",reason:"rules_not_found"}`.*
 Building is reserved vocabulary, never a way to hide an attempted failed read.
 Over-budget offset equals section nextOffset and count equals total minus offset.
 Resolved data.page is `{offset:0,nextOffset:null,total:sections.length}`; ambiguous

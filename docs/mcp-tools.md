@@ -70,12 +70,13 @@ Inspect one literal entity across independently paged sections. Replaces per-ent
   - callable `symbol` (function/method): `["declaration", "callers", "callees"]`; other symbols: `["declaration"]`
   - `file` (indexed) / `directory`: `["declaration", "references", "rules"]`; prospective `file`: `["rules"]`
   - `layer` / `app`: `["rules"]`
+  - Without a rules file, `rules` is left out and the other sections answer.
   - `endpoint`: `["endpoints"]`
   - `rule`: `["rules"]`
 - **`paths`** (optional): anchored source path globs scoping relation sources (`M ∩ S`). Destinations are never filtered; `workspace` `declaration` ignores `paths`.
-- **`limit`** (optional): `1`–`50`. Rows per page: `6` by default for `callers` and `callees`, `20` for other sections. Three cases differ: in `references` it is the number of sample sites per edge (default `5`), in `rules` it counts only finding rows, and with a rule `instance` it is the number of evidence samples (default `5`).
+- **`limit`** (optional): `1`–`50`. Rows per page: `6` by default for `callers` and `callees`, `20` for other sections. For a `workspace` `declaration` it counts the app rows, which are listed by file count, largest first; `meta.workspace.apps` says how many apps there are (`total`) and how many come after the page (`omitted`). Pass `expectedBasis` with an `offset` there, because an added file can change the order between two pages. Three cases differ: in `references` it is the number of sample sites per edge (default `5`), in `rules` it counts only finding rows, and with a rule `instance` it is the number of evidence samples (default `5`).
 - **`offset`** (optional): `0`+. Requires **exactly one** explicit aspect. For `metrics`, `offset > 0` requires `expectedBasis`.
-- **`detail`** (optional): `"compact"` (default) or `"full"`. In compact mode, apply `meta.defaults` first; any other omitted field has nothing to report (`freshness: "fresh"`, `boundaryReason: "none"`, `disposition: "resolved"`, `partial: false`, `catchingUp: false`, empty `warnings` and `semanticStatus`). Pass `"full"` for internal IDs, byte ranges, proofs, provenance, coverage tables, and full warning messages.
+- **`detail`** (optional): `"compact"` (default) or `"full"`. In compact mode, apply `meta.defaults` first; any other omitted field has nothing to report (`freshness: "fresh"`, `boundaryReason: "none"`, `disposition: "resolved"`, `partial: false`, `catchingUp: false`, empty `warnings` and `semanticStatus`). Pass `"full"` for internal IDs, byte ranges, proofs, provenance, coverage tables, full warning messages, and, for the `workspace`, the server's limits, the search model's configuration, and a row for each language without files (compact answers name those in `meta.workspace.languagesWithoutFiles`).
 - **`metric`** (optional): `"cognitive"` (default), `"cyclomatic"`, `"loc"`, or `"parameters"`. Valid only when `aspects` includes `"metrics"`.
 - **`depth`** (optional): `1`–`32`. Valid only when `aspects` includes `"structure"`; omitted groups by full directory path.
 
@@ -181,13 +182,18 @@ Compact answer (`structuredContent`, or `content[0].text` with `--text-results`)
 
 - **`inMacro: true`** on a call: it is written inside a macro's arguments, so it may expand to nothing, to several calls, or only in some builds.
 - **`inClosure: true`** on a call or caller: it is written in a closure. The compact `callerLookupKey` is then the nearest named function, while `callerRole` stays the closure's. The marker doesn't say who runs the closure.
+- **`unprovenBindings`** in the `completeness` of `callers`: what is known of the `unprovenSites`. It is there only when there are some, and leaves out zero counts:
+  - `pointsHere`: the type checker binds the call to this declaration, but another body, such as a subclass's override, may run.
+  - `pointsElsewhere`: it binds the call to another declaration. This one may still run, so it isn't ruled out.
+  - `noTarget`: no binding, or no single target.
+  - `stale`: the binding isn't current. The row's `bindingMatch` still says what it named.
 - **`semanticStatus`**: languages whose semantic evidence is catching up or needs a re-import, with the reason.
 
 Compact warnings are only `{code}` or `{code, count}`; `detail: "full"` has the text. The most important codes:
 
 | Code | Meaning |
 | --- | --- |
-| `unprovenSites` | Listed sites whose target isn't proved. |
+| `unprovenSites` | Listed sites whose target isn't proved. For `callers`, `unprovenBindings` splits them. |
 | `unprovenMentions` | Unmeasured source spells the name; look at `gapCandidates`. |
 | `unreadSource`, `unmeasuredSource`, `macroText` | Source wasn't read, was only partly measured, or has macro text that doesn't spell the name in code. |
 | `unverifiedInclude` | A build-generated `OUT_DIR` include wasn't checked and could hold a call. |
@@ -209,8 +215,8 @@ Every error says whether it is `retryable`; follow that field first.
 | `index_not_ready` | Checkout has no published snapshot yet. Calling `target: ".", kind: "workspace"` activates indexing and includes `indexState` and `progress`. | Wait a few seconds and retry if `retryable: true`. For other targets on a cold checkout, call `{target: ".", kind: "workspace"}` first. |
 | `not_found` | Target literal matched zero indexed entities (or unknown rule/endpoint instance). | Inspect `candidates` in the error (at most five suggestions `{kind, target, label?}`, never a match) or run `trellis_search`. |
 | `revision_conflict` | Index moved past `expectedBasis`, or `.trellis/rules.toml` changed for an endpoint `instance`. | Restart the multi-page read from offset `0` using `currentBasis` (or omit `expectedBasis`). |
-| `building` | Architecture core is still building (`retryable: true`, includes `progress` and `retryAfterMs`). | Wait `retryAfterMs` and retry, or request only aspects that do not need the architecture core. (With an explicit `kind`, and `structure` requested beside other aspects, the message names those that are ready.) |
-| `rules_not_found` / `invalid_rules` | `.trellis/rules.toml` is missing or failed validation (`diagnostic` gives location). | Missing: ask the user to run the `trellis_propose_rules` prompt. Invalid: fix the reported TOML error. |
+| `building` | Architecture core is still building (`retryable: true`, includes `progress` and `retryAfterMs`). | Wait `retryAfterMs` and retry, or request only aspects that do not need the architecture core. (With an explicit `kind`, and `structure` requested beside other aspects, the message names those that are ready.) Without a `kind`, a bare name waits: if the target is a declaration, `kind: "symbol"` avoids the wait (#1939). |
+| `rules_not_found` / `invalid_rules` | `.trellis/rules.toml` is missing or failed validation (`diagnostic` gives location). A missing file fails only `kind: "rule"` targets; other answers list `rules` in `data.omitted` with the reason `rules_not_found` and have their other sections (#1940). | Missing: ask the user to run the `trellis_propose_rules` prompt. Invalid: fix the reported TOML error. |
 | `range_too_large` | `offset` is past the section's `total`, or a required row exceeds the frame cap. | Check `page.total` or reduce `limit`. |
 | `bounded_work` / `response_too_large` | The question needs more work, or a larger answer, than is allowed. Not retryable as asked. | Narrow with `paths` or request a single aspect. |
 | `deadline_exceeded` | The 5 s call deadline passed (`retryable: true`). | Retry; if it repeats, narrow as above. |

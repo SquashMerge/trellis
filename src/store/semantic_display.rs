@@ -5,13 +5,12 @@
 //! else, for each document's language, the sole published producer whose profile covers
 //! that language. A language that two or more cover shows syntax only, with a note.
 //! Producers are never merged. Bindings are selected by the call-graph engine's
-//! `call_disposition`, the reader that the call graph, sequence and line navigation share
+//! `call_disposition`, the reader that MCP, the CLI, sequence and line navigation share
 //! (#466).
 use super::*;
 use crate::{
     call_selection::{
-        self as engine, DefaultProducers, DocumentFacts, GraphIntegrity, GraphSnapshot,
-        GraphSource, HistoryFacts, SemanticDocument,
+        self as engine, DefaultProducers, GraphIntegrity, GraphSource, SemanticDocument,
     },
     model::{BoundaryReason, SemanticState},
     native_records::DocumentKey,
@@ -260,6 +259,16 @@ pub enum BindingMatch {
     NoTarget,
 }
 
+/// #1946: how an unproven incoming site counts in `unprovenBindings`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnprovenBinding {
+    PointsHere,
+    PointsElsewhere,
+    NoTarget,
+    /// It has a binding, but not one that currently names a dispatch target.
+    Stale,
+}
+
 impl BindingMatch {
     pub const ALL: [Self; 4] = [
         Self::BoundHere,
@@ -294,6 +303,26 @@ impl BindingMatch {
         }
     }
 
+    /// #1946: what is known of an unproven site's binding. One that isn't current is `Stale`
+    /// whatever its tag. A tag that names a declaration holds only with a dispatch boundary
+    /// and a located target: the checker sees that declaration, and another body may run.
+    pub fn unproven(bound: Option<&CallSemantic>, selected: &str) -> UnprovenBinding {
+        let Some(binding) = bound else {
+            return UnprovenBinding::NoTarget;
+        };
+        if binding.effective_freshness != sem::Freshness::Fresh {
+            return UnprovenBinding::Stale;
+        }
+        let dispatches =
+            binding.boundary_reason == BoundaryReason::Dispatch && binding.target_id.is_some();
+        match Self::of(bound, selected) {
+            Self::NoTarget => UnprovenBinding::NoTarget,
+            Self::PointsHere if dispatches => UnprovenBinding::PointsHere,
+            Self::PointsElsewhere if dispatches => UnprovenBinding::PointsElsewhere,
+            _ => UnprovenBinding::Stale,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::BoundHere => "boundHere",
@@ -316,23 +345,16 @@ pub(crate) fn take_target_lookups_for_tests() -> usize {
     TARGET_LOOKUPS.with(|count| count.replace(0))
 }
 
-/// Only `locate` is read by `call_disposition`; it checks an exact target's location.
+/// Checks an exact target's location for `call_disposition`.
 struct Locate<'a> {
     db: &'a Connection,
     selected: &'a ReadRevision,
-    snapshot: GraphSnapshot,
     /// #1822: every target already located in this snapshot. One lookup walks all of the
     /// revision's documents, and many callers share a target.
     located: BTreeMap<String, Option<DocumentKey>>,
 }
 
 impl GraphSource for Locate<'_> {
-    fn snapshot(&self) -> &GraphSnapshot {
-        &self.snapshot
-    }
-    fn producer_languages(&mut self, _: &str) -> Result<Option<BTreeSet<String>>> {
-        anyhow::bail!("store_unavailable: semantic display reads no producer languages")
-    }
     fn locate(&mut self, syntax_id: &str) -> Result<Option<DocumentKey>> {
         if let Some(located) = self.located.get(syntax_id) {
             return Ok(located.clone());
@@ -357,15 +379,6 @@ impl GraphSource for Locate<'_> {
             &document.path,
             projection.semantic_basis_pin,
         )
-    }
-    fn document(&mut self, _: &DocumentKey) -> Result<Arc<DocumentFacts>> {
-        anyhow::bail!("store_unavailable: semantic display reads no graph documents")
-    }
-    fn history(&mut self, _: &DocumentKey, _: &str) -> Result<Option<Arc<HistoryFacts>>> {
-        anyhow::bail!("store_unavailable: semantic display reads no history")
-    }
-    fn check(&mut self) -> Result<()> {
-        Ok(())
     }
 }
 
@@ -435,10 +448,6 @@ impl<'a> SemanticCalls<'a> {
             locate: Locate {
                 db,
                 selected,
-                snapshot: GraphSnapshot {
-                    source_set_id: String::new(),
-                    revision_id: String::new(),
-                },
                 located: BTreeMap::new(),
             },
         })

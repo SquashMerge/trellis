@@ -7,8 +7,11 @@ use serde_json::{Value, json};
 use std::fs;
 use trellis::model::IndexPin;
 
-/// Publish the checkout's current files as its next revision.
-fn republish(temp: &std::path::Path, root: &std::path::Path) -> IndexPin {
+/// Publish the checkout's current files as its next revision, and return what it extracted.
+pub(crate) fn republish(
+    temp: &std::path::Path,
+    root: &std::path::Path,
+) -> (IndexPin, trellis::native_evidence::Artifact) {
     use trellis::store::Store;
     let store = trellis::testing::retry_admission(|| Store::open_for_tests(temp, root));
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -31,7 +34,7 @@ fn republish(temp: &std::path::Path, root: &std::path::Path) -> IndexPin {
         )
         .unwrap();
     drop(writer);
-    pin
+    (pin, native)
 }
 
 /// A checkout with two retained revisions: `before`, then `edits` over it.
@@ -50,7 +53,7 @@ async fn two_revisions(
     for (path, text) in edits {
         fs::write(identity.root.join(path), text).unwrap();
     }
-    let head = republish(temp.path(), &identity.root);
+    let (head, _) = republish(temp.path(), &identity.root);
     assert!(head.index_revision > base.index_revision);
     let checkout = Checkout::published(temp, identity, topology).await;
     (checkout, base, head)

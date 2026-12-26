@@ -956,6 +956,21 @@ fn explore_rows<'a>(reply: &'a Value, tag: &str) -> Vec<&'a Value> {
         .map(|row| &row["row"])
         .collect()
 }
+/// The languages a workspace overview speaks of, by name: those with a row, and those it lists
+/// as without files.
+fn explore_languages(reply: &Value) -> Vec<&str> {
+    let overview =
+        &reply["result"]["structuredContent"]["data"]["sections"][0]["meta"]["workspace"];
+    let without = overview["languagesWithoutFiles"].as_array();
+    let mut names: Vec<_> = explore_rows(reply, "language")
+        .into_iter()
+        .map(|row| &row["language"])
+        .chain(without.into_iter().flatten())
+        .map(|name| name.as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    names
+}
 fn phase_barrier(listener: &std::os::unix::net::UnixListener, stage: &str, mutate: impl FnOnce()) {
     phase_barrier_before_reply(listener, stage, None, mutate);
 }
@@ -2377,7 +2392,7 @@ async fn golden_tool_envelopes_and_maximum_ids_both_modes() {
                 assert_eq!(envelope[basis], *published, "{accepted}");
                 match name {
                     "trellis_explore" => {
-                        assert_eq!(explore_rows(&accepted, "language").len(), 5, "{accepted}")
+                        assert_eq!(explore_languages(&accepted).len(), 5, "{accepted}")
                     }
                     "trellis_search" => assert_eq!(envelope["data"]["hits"], json!([])),
                     _ => assert_eq!(envelope["data"]["outcome"], "not_found", "{accepted}"),
@@ -2838,7 +2853,9 @@ fn the_workspace_answer_is_exact() {
         "truncationReason":null,"warnings":[]});
     let meta = json!({"endpoints":null,"native":null,"references":null,"rules":null,
         "source":null,"labels":labels,
-        "workspace":{"workspaceLabel":label,"apps":{"state":"ready"},"limits":limits}});
+        "workspace":{"workspaceLabel":label,"apps":{"state":"ready","total":0,"omitted":0},
+            "limits":limits,"next":"To list the callers of a function, pass \
+                `target:\"<path>::<name>\"`, `kind:\"symbol\"` and `aspects:[\"callers\"]`."}});
     let data = json!({
         "resolved":{"kind":"workspace","lookupKey":".","path":".",
             "identity":{"workspace":{"label":label}}},
@@ -2852,6 +2869,16 @@ fn the_workspace_answer_is_exact() {
             "catchingUp":false,"partial":true,"truncated":false,"truncationReason":null,
             "semanticStatus":[],"warnings":[],"data":data})
     );
+
+    // #1941: a compact answer says whether search works, and why not, without the model's
+    // configuration, which the full one above has.
+    let compact = peer.ask(workspace_call(2));
+    let mut search = answer["data"]["sections"][0]["rows"][0]["row"]["searchIndex"].clone();
+    let configuration = search.as_object_mut().unwrap().remove("configuration");
+    assert!(configuration.unwrap()["modelPath"].is_string());
+    let described = &explore_rows(&compact, "workspace_status")[0]["searchIndex"];
+    assert_eq!(*described, search, "{compact}");
+    assert_eq!(described["unavailableReason"], "model_not_configured");
     peer.assert_success("trellis mcp");
 }
 
@@ -4544,13 +4571,9 @@ async fn catching_up_reports_pending_work_then_witnessed_readiness_on_same_check
         "ready"
     );
     assert_eq!(described["basis"], *published);
-    let languages: Vec<_> = explore_rows(&second, "language")
-        .iter()
-        .map(|row| row["language"].as_str().unwrap())
-        .collect();
     assert_eq!(
-        languages,
-        ["java", "rust", "python", "javascript", "typescript"]
+        explore_languages(&second),
+        ["java", "javascript", "python", "rust", "typescript"]
     );
     assert_ne!(described["partial"], true);
 
@@ -4994,7 +5017,7 @@ async fn explore_reports_actual_degraded_watcher_on_selected_snapshot() {
     assert_eq!(status["indexState"], "ready");
     let envelope = &answer["result"]["structuredContent"];
     assert!(envelope["basis"]["indexRevision"].as_u64().unwrap() > 0);
-    assert_eq!(explore_rows(&answer, "language").len(), 5);
+    assert_eq!(explore_languages(&answer).len(), 5);
     drop(client);
     session.join().unwrap().unwrap();
 }
@@ -5308,7 +5331,7 @@ async fn explore_serves_valid_prior_head_while_startup_reconciliation_is_paused(
         "indexGeneration":prior.index_generation.to_string(),
         "indexRevision":prior.index_revision})
     );
-    assert_eq!(explore_rows(&answer, "language").len(), 5);
+    assert_eq!(explore_languages(&answer).len(), 5);
     resume_tx.send(()).unwrap();
     drop(client);
     session.join().unwrap().unwrap();
@@ -5754,7 +5777,7 @@ async fn explore_retries_direct_sqlite_contention_on_fresh_selected_snapshot() {
     runtime.mcp_busy_reads_for_tests(2).unwrap();
     let recovered = describe(&mut client, 51);
     tool(&recovered, None, true);
-    assert_eq!(explore_rows(&recovered, "language").len(), 5);
+    assert_eq!(explore_languages(&recovered).len(), 5);
     assert!(
         recovered["result"]["structuredContent"]["basis"]["indexRevision"]
             .as_u64()
@@ -7669,13 +7692,17 @@ async fn mcp_find_corrupt_scope_row_fails_only_when_hydrated() {
         let response = store.evidence_response().unwrap();
         assert!(
             response
-                .mcp_find("no_such_name", 20, None)
+                .mcp_find_in("no_such_name", 20, None, None)
                 .unwrap()
                 .symbols
                 .is_empty()
         );
         assert_eq!(
-            response.mcp_find("Alpha", 20, None).unwrap().symbols.len(),
+            response
+                .mcp_find_in("Alpha", 20, None, None)
+                .unwrap()
+                .symbols
+                .len(),
             1
         );
         response.finish(()).unwrap();
@@ -7713,7 +7740,7 @@ async fn mcp_find_corrupt_scope_row_fails_only_when_hydrated() {
         let response = store.evidence_response().unwrap();
         if query != "Beta" {
             let found = response
-                .mcp_find(query, 20, None)
+                .mcp_find_in(query, 20, None, None)
                 .unwrap_or_else(|error| panic!("{query}: {error:#}"));
             assert_eq!(
                 found.symbols.len(),
@@ -7724,7 +7751,10 @@ async fn mcp_find_corrupt_scope_row_fails_only_when_hydrated() {
             response.finish(()).unwrap();
             continue;
         }
-        let error = response.mcp_find(query, 20, None).map(|_| ()).unwrap_err();
+        let error = response
+            .mcp_find_in(query, 20, None, None)
+            .map(|_| ())
+            .unwrap_err();
         let reason = format!("{error:#}");
         assert!(
             reason.contains("store_unavailable: inconsistent native coverage tuple"),
@@ -7799,7 +7829,7 @@ async fn mcp_find_required_rows_and_coverage_fail_closed() {
         drop(writer);
         let response = store.evidence_response().unwrap();
         let valid = response
-            .mcp_find("Alpha", 20, None)
+            .mcp_find_in("Alpha", 20, None, None)
             .unwrap_or_else(|error| panic!("fixture find: {error}"));
         assert!(
             !valid.symbols.is_empty(),
@@ -7818,7 +7848,7 @@ async fn mcp_find_required_rows_and_coverage_fail_closed() {
         drop(writer);
         let response = store.evidence_response().unwrap();
         assert!(
-            response.mcp_find("Alpha", 20, None).is_err(),
+            response.mcp_find_in("Alpha", 20, None, None).is_err(),
             "{fault} must fail as a whole without partial find evidence"
         );
         drop(response);
@@ -8043,7 +8073,7 @@ fn mcp_find_null_name_and_id_byte_ties_are_ranked() {
     drop(writer);
     let response = store.evidence_response().unwrap();
     let result = response
-        .mcp_find("sid:v1:", 50, None)
+        .mcp_find_in("sid:v1:", 50, None, None)
         .unwrap_or_else(|error| panic!("ID find: {error:#}"));
     assert!(result.symbols.len() >= 4);
     assert!(
@@ -8242,7 +8272,7 @@ fn mcp_declaration_body_edit_retains_id_but_changes_selected_hash_and_pin() {
     };
     let first = publish(store.index_baseline().unwrap());
     let selected = store.evidence_response().unwrap();
-    let found = selected.mcp_find("Alpha", 20, None).unwrap();
+    let found = selected.mcp_find_in("Alpha", 20, None, None).unwrap();
     let symbol_id = found.symbols[0].declaration.syntax_id.clone();
     let original = selected.mcp_declaration(&symbol_id, None).unwrap().unwrap();
     assert_eq!(original.declaration.header.parameters.len(), 2);
@@ -8261,7 +8291,7 @@ fn mcp_declaration_body_edit_retains_id_but_changes_selected_hash_and_pin() {
     assert_eq!(original.provenance[0].content_hash, original.content_hash);
     assert_eq!(original.coverage[0].document_path, "a.js");
     let module = selected
-        .mcp_find("sid:v1:", 50, None)
+        .mcp_find_in("sid:v1:", 50, None, None)
         .unwrap()
         .symbols
         .into_iter()
@@ -8338,7 +8368,10 @@ fn mcp_declaration_corrupt_required_proof_refuses_whole_result() {
             .unwrap();
         drop(writer);
         let response = store.evidence_response().unwrap();
-        let id = response.mcp_find("Alpha", 20, None).unwrap().symbols[0]
+        let id = response
+            .mcp_find_in("Alpha", 20, None, None)
+            .unwrap()
+            .symbols[0]
             .declaration
             .syntax_id
             .clone();
@@ -8578,7 +8611,10 @@ async fn mcp_corrupt_reads_omit_current_basis_but_stale_pin_conflicts() {
         .unwrap();
     drop(writer);
     let selected = store.evidence_response().unwrap();
-    let id = selected.mcp_find("Alpha", 20, None).unwrap().symbols[0]
+    let id = selected
+        .mcp_find_in("Alpha", 20, None, None)
+        .unwrap()
+        .symbols[0]
         .declaration
         .syntax_id
         .clone();
@@ -9076,7 +9112,7 @@ async fn mcp_outgoing_corrupt_boundary_fixture(fault: &str) -> Value {
     drop(writer);
     let selected = store.evidence_response().unwrap();
     let owner_id = selected
-        .mcp_find("Owner", 20, None)
+        .mcp_find_in("Owner", 20, None, None)
         .unwrap()
         .symbols
         .into_iter()
@@ -9238,7 +9274,7 @@ async fn mcp_outgoing_prior_revision_target_is_not_a_selected_candidate() {
     let first = publish(store.index_baseline().unwrap());
     let selected = store.evidence_response().unwrap();
     let owner_id = selected
-        .mcp_find("Owner", 20, None)
+        .mcp_find_in("Owner", 20, None, None)
         .unwrap()
         .symbols
         .into_iter()
@@ -9247,17 +9283,18 @@ async fn mcp_outgoing_prior_revision_target_is_not_a_selected_candidate() {
         .declaration
         .syntax_id;
     let first_calls = selected
-        .mcp_outgoing(
+        .mcp_native_outgoing(
             &owner_id,
-            20,
+            None,
             None,
             &|| std::time::Instant::now(),
             std::time::Instant::now() + trellis::testing::HANG_BACKSTOP,
+            &mut || Ok(()),
         )
         .unwrap()
         .unwrap();
     assert_eq!(first_calls.calls.len(), 1);
-    assert_eq!(first_calls.calls[0].candidates.len(), 1);
+    assert_eq!(first_calls.calls[0].selected.candidates.len(), 1);
     selected.finish(()).unwrap();
     drop(selected);
     fs::write(&target, "function Other() {}\n").unwrap();
@@ -11253,7 +11290,15 @@ async fn explore_and_the_rules_prompt_share_pinned_evidence_and_current_rules() 
         assert!(!absent_text.contains("PER-APP LAYERS"));
         architecture_built(&registry, &identity).await;
         let missing = ask(8, "tools/call", explore(".", "workspace", "rules"));
-        tool(&missing, Some("rules_not_found"), !legacy);
+        // #1940: the answer leaves the rules out.
+        tool(&missing, None, !legacy);
+        let data = &missing["result"]["structuredContent"]["data"];
+        let omission = json!({"aspect":"rules","reason":"rules_not_found"});
+        assert!(
+            data["omitted"].as_array().unwrap().contains(&omission),
+            "{data}"
+        );
+        assert_eq!(data["sections"], json!([]));
         check["arguments"]["expectedBasis"] =
             json!({"indexGeneration":"123e4567-e89b-42d3-a456-426614174000","indexRevision":0});
         let stale = ask(9, "tools/call", check);
@@ -12263,11 +12308,10 @@ async fn mcp_search_model_configuration_reasons_reach_describe_and_status() {
             )
             .unwrap();
             let describe = next_reply(&mut reader);
-            assert_eq!(
-                described_search(&describe),
-                cli_status["searchIndex"],
-                "{describe}"
-            );
+            // The model's configuration is for full detail (#1941).
+            let mut expected = cli_status["searchIndex"].clone();
+            expected.as_object_mut().unwrap().remove("configuration");
+            assert_eq!(described_search(&describe), expected, "{describe}");
             pairs.push(json!({"name":"trellis_explore","structuredContent":describe["result"]["structuredContent"]}));
             drop(reader);
             drop(client);

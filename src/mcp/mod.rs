@@ -559,16 +559,13 @@ fn capture_evidence_error(
     }
 }
 
-/// The shared cached-evidence read for find, inspect and read_source. A cold
-/// checkout must show a prior head before it is activated; then one snapshot is
-/// admitted, read, and finished. Store contention, including the cold check's,
-/// retries until the call deadline.
+/// The cached-evidence read of a tool or prompt. A cold checkout must show a prior head
+/// before it is activated; then one snapshot is admitted, read, and finished. Store
+/// contention, including the cold check's, retries until the call deadline.
 ///
-/// `architecture` marks a read that may need the head's Architecture core: the architecture
-/// tools, the prompt, and a find, search or call graph `app` filter. A read that found the
-/// core building waits for the owner, holding no read, until one second before the deadline,
-/// then answers the typed `building` from the owner's state, admitting no other read (#798,
-/// #1252, #1278).
+/// A read that found the head's Architecture core building waits for the owner, holding no
+/// read, until one second before the deadline, then answers the typed `building` from the
+/// owner's state, admitting no other read (#798, #1252, #1278).
 #[allow(clippy::too_many_arguments)]
 fn evidence_read(
     registry: &std::sync::Arc<tokio::sync::Mutex<crate::daemon::registry::CheckoutRegistry>>,
@@ -1307,6 +1304,7 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 )>,
             > = std::sync::Mutex::new(None);
             let show_target = &show_target;
+            let ruled = &std::sync::atomic::AtomicBool::new(true);
             let mut pending_show = None;
             let cx = readers::ReadCx {
                 id,
@@ -1316,6 +1314,7 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 deadline,
                 cancel,
                 show_target,
+                ruled,
             };
             let tool_read: Option<EvidenceToolRead> = match (name.as_str(), args) {
                 _ if !tool.valid_arguments || envelope["error"]["code"] != "index_not_ready" => {
@@ -1369,7 +1368,8 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                         if name == explore::NAME
                             && let Some(args) = args
                         {
-                            explore::name_waiting(&mut envelope, args);
+                            let ruled = ruled.load(std::sync::atomic::Ordering::Relaxed);
+                            explore::name_waiting(&mut envelope, args, ruled);
                         }
                         sampled_catching_up = sampled;
                         // Only a finished read's target can be shown; the coordinator

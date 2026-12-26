@@ -162,7 +162,7 @@ fn explore_native_closure_published_hint_statuses_are_captured_and_retained() {
             .iter()
             .all(|call| call.candidate_documents.len() == 2)
     );
-    let semantic = read
+    let mut semantic = read
         .mcp_native_call_semantics(
             Some(PRODUCER),
             &owner.document,
@@ -256,6 +256,36 @@ fn explore_native_closure_published_hint_statuses_are_captured_and_retained() {
     assert_eq!(empty.data["semanticDocuments"][0]["path"], "root.rs");
     assert_eq!(empty.labels["semanticStatus"], json!([]));
     assert_eq!(empty.labels["warnings"], json!([]));
+
+    // A binding whose target is stale warns by its own proof.
+    let binding = &mut semantic.calls[1].as_mut().unwrap().binding;
+    binding.stale_target = Some(true);
+    let proof = binding.provenance_id.clone();
+    let page = outgoing_rows(
+        &facts,
+        &semantic,
+        &Default::default(),
+        RetainedRows {
+            range: 1..2,
+            producer_calls: 0,
+            section: None,
+        },
+        &[1],
+    )
+    .unwrap();
+    let warnings: Vec<_> = page.labels["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|warning| (warning["code"].clone(), warning["provenanceId"].clone()))
+        .collect();
+    assert_eq!(
+        warnings,
+        [
+            (json!("staleEvidence"), json!(null)),
+            (json!("staleTarget"), json!(proof))
+        ]
+    );
 }
 
 #[test]

@@ -29,14 +29,16 @@ The list is a **name match, not proof**. Read each caller's `bindingMatch` (in
 | `bindingMatch` | Meaning |
 | --- | --- |
 | `boundHere` | A semantic binding proves this call reaches this declaration. |
-| `pointsHere` | A binding names this declaration, without proof. |
-| `pointsElsewhere` | A binding names another declaration, without proof. |
+| `pointsHere` | A binding names this declaration, without proof: another body, such as an override, may run, or the binding isn't current. |
+| `pointsElsewhere` | A binding names another declaration, without proof that this one can't run. |
 | `noTarget` | No binding; only the callee name matches. |
 
 - Only `boundHere` is proof. Treat the others as possibly affected until the source shows
   otherwise: a stale binding can point elsewhere, so never rule a caller out on
   `pointsElsewhere` alone. Check them at their paths and lines with your own file-reading
   tool.
+- `meta.completeness.unprovenBindings` counts the unproven callers the same way, with those
+  whose binding isn't current in `stale` instead. The first page counts the whole list.
 - `boundElsewhereOmitted` and `pointsElsewhereOmitted` count callers left out because a fresh
   binding proves they call another declaration with the same name.
 - While `page.nextOffset` is not null there are more callers. Send it as `offset`, with the
@@ -83,8 +85,8 @@ cross-peer or shared-to-ordered edge deviates by default, unless the rules file'
 
 To see one instance's evidence, make the row's `nextCall`. Don't write an `instance` by hand.
 
-`rules_not_found` means there is no rules file; skip this step. A `building` failure is
-retryable after `retryAfterMs`.
+`rules` left out as `rules_not_found` means there is no rules file; skip this step. A
+`building` failure is retryable after `retryAfterMs`.
 
 ## Partial answers and boundaries
 

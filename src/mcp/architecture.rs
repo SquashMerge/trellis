@@ -128,15 +128,6 @@ pub fn envelope_with(id: &Value, payload: Value, semantic: bool) -> Value {
     if let Some(warning) = completeness.and_then(reference_gap_warning) {
         warnings.push(warning);
     }
-    // #1856: with nothing unproven and no gap, an answer is partial only because it searched no
-    // document.
-    if let Some(completeness) = completeness.filter(|completeness| {
-        completeness["status"] == "partial"
-            && completeness["unprovenSites"] == 0
-            && completeness["gapDocuments"] == 0
-    }) {
-        warnings.push(no_file_warning(&completeness["note"]));
-    }
     if !semantic {
         warnings.push(json!({"code":"syntaxOnly","message":"Structural syntax evidence is not semantic dependency resolution","provenanceId":null}));
     }
@@ -162,9 +153,10 @@ fn reference_gap_warning(completeness: &Value) -> Option<Value> {
         first["cause"].as_str().unwrap_or_default()),"provenanceId":null}))
 }
 
-/// #1903: why a grouped rule instance without a `destination` is `not_found`.
-pub(super) const NO_DESTINATION: &str = "No instance of this rule has that target and no destination; when the rules row has a \
-     `destination`, pass it in `instance` too";
+/// #1903: a grouped rule instance without a `destination`, when every one of its rule and target
+/// has one.
+pub(super) const NO_DESTINATION: &str = "This rule has that target only with a destination: pass the rules row's `destination` in \
+     `instance` too";
 
 pub fn failure(id: &Value, error: &anyhow::Error) -> Value {
     // #798: the owner is still computing this revision. A typed, retryable answer with the
@@ -195,9 +187,12 @@ pub fn failure(id: &Value, error: &anyhow::Error) -> Value {
     }
     // #851: an `app` that names no app says so, in server text only. So does a grouped rule
     // instance that lacks its row's destination (#1903).
-    if let Some(text) = [crate::rules::UNKNOWN_APP, NO_DESTINATION]
-        .into_iter()
-        .find(|text| message.strip_prefix("not_found: ") == Some(*text))
+    if let Some((_, text)) = [
+        ("not_found: ", crate::rules::UNKNOWN_APP),
+        ("invalid_request: ", NO_DESTINATION),
+    ]
+    .into_iter()
+    .find(|(code, text)| message.strip_prefix(code) == Some(*text))
     {
         envelope["error"]["message"] = json!(text);
     }

@@ -1,4 +1,4 @@
-//! The producer selection and call-binding core that the call graph and storage's semantic
+//! The producer selection and call-binding core that the sequence view and storage's semantic
 //! reads share (S12): the per-language default producers and their notes (#483), the
 //! snapshot facts a [`GraphSource`] reads, and `call_disposition`, the binding selection
 //! (#466). Pure functions over shared records, with no I/O; re-exported at their old paths
@@ -14,7 +14,6 @@ use anyhow::Result;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    sync::Arc,
 };
 
 /// Which way a call graph or a reference read goes from its subject.
@@ -125,12 +124,6 @@ impl DefaultProducers {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GraphSnapshot {
-    pub source_set_id: String,
-    pub revision_id: String,
-}
-
 /// Semantic evidence of one in-scope document for the selected producer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemanticDocument {
@@ -158,132 +151,18 @@ pub struct DocumentFacts {
     pub semantic: Option<SemanticDocument>,
 }
 
-/// Historical coverage and provenance for one declaration of a document whose current row failed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HistoryFacts {
-    pub coverage: sem::Coverage,
-    pub provenance: Vec<sem::Provenance>,
-}
-
-/// Everything the evaluation reads. Errors are read failures, aborts or [`GraphIntegrity`].
+/// What judging a selected binding reads of its targets. Errors are read failures or
+/// [`GraphIntegrity`].
 pub trait GraphSource {
-    /// Visits the same selected native name matches as the incoming-call list. `admit`
-    /// sees each match's stored caller path and role first; only an admitted match's own
-    /// call evidence is read and passed to `visit` (#1617), never its whole document.
-    fn visit_incoming(
-        &mut self,
-        _target: &native::Declaration,
-        _admit: &mut IncomingFilter<'_>,
-        _visit: &mut IncomingVisitor<'_>,
-    ) -> Result<()> {
-        anyhow::bail!("store_unavailable: incoming graph source unavailable")
-    }
-    fn snapshot(&self) -> &GraphSnapshot;
-    /// `None` means the producer is not published for the revision.
-    fn producer_languages(&mut self, producer_id: &str) -> Result<Option<BTreeSet<String>>>;
-    /// The per-language default of a request without a producer (#483). `None`, as for a
-    /// fixture without one, leaves the whole answer syntax only.
-    fn default_producers(&mut self) -> Result<Option<DefaultProducers>> {
-        Ok(None)
-    }
     fn locate(&mut self, syntax_id: &str) -> Result<Option<DocumentKey>>;
-    /// Checks the recorded basis at every historical semantic hop, not by name.
+    /// Checks the recorded basis at every historical semantic hop, not by name. `None` is an
+    /// eligible older-basis endpoint; otherwise the boundary it imposes.
     fn projection_endpoint(
         &mut self,
         projection: &crate::model::SemanticProjection,
         producer: &str,
         document: &DocumentKey,
-    ) -> Result<Option<BoundaryReason>> {
-        let target = self.document(document)?;
-        let eligible = target.projection.as_ref().is_some_and(|other| {
-            other.semantic_status == crate::model::SemanticStatus::OlderBasis
-                && other.semantic_basis_pin == projection.semantic_basis_pin
-        }) && target
-            .semantic
-            .as_ref()
-            .is_some_and(|semantic| semantic.coverage.producer_id == producer);
-        Ok((!eligible).then(|| endpoint_reason(target.projection.as_ref())))
-    }
-    fn document(&mut self, key: &DocumentKey) -> Result<Arc<DocumentFacts>>;
-    /// The document's source bytes (#1855); `None` for a source that holds facts alone.
-    fn source_bytes(&mut self, _key: &DocumentKey) -> Result<Option<Vec<u8>>> {
-        Ok(None)
-    }
-    /// The document of a proven caller `site`, holding at least that site's call evidence
-    /// (#1701). A source that reads caller documents lean merges the site's own evidence
-    /// into its document instead of reading every fact of the document.
-    fn site_document(&mut self, site: &IncomingSite) -> Result<Arc<DocumentFacts>> {
-        self.document(&site.document)
-    }
-    /// The provenance of the selected tuple's declaration facts (declaration bindings,
-    /// symbols and type relationships) that name `syntax_id` in `key`, when the source reads
-    /// documents lean (#1701). `None` means the document's own facts hold them.
-    fn declaration_proofs(
-        &mut self,
-        _key: &DocumentKey,
-        _syntax_id: &str,
-    ) -> Result<Option<Vec<sem::Provenance>>> {
-        Ok(None)
-    }
-    /// The role of an exactly located declaration, without requiring its whole document.
-    fn declaration_role(
-        &mut self,
-        key: &DocumentKey,
-        syntax_id: &str,
-    ) -> Result<native::DeclarationRole> {
-        self.document(key)?
-            .declarations
-            .get(syntax_id)
-            .map(|declaration| declaration.role)
-            .ok_or_else(|| integrity("target declaration missing from document"))
-    }
-    fn history(&mut self, key: &DocumentKey, syntax_id: &str) -> Result<Option<Arc<HistoryFacts>>>;
-    /// Whether `call`'s measured callee lookup key names a declaration of the call's language
-    /// in the admitted snapshot: the Decision 0012 name relation, read in the other
-    /// direction (#778). It only orders unbound boundaries; it never targets, expands or filters.
-    fn names_declaration(&mut self, _call: &native::Call) -> Result<bool> {
-        Ok(false)
-    }
-    /// Called once per expanded node; an error aborts without a result.
-    fn check(&mut self) -> Result<()>;
-    /// Deadline and cancellation check during local scanning, without a node-phase hook.
-    fn check_work(&mut self) -> Result<()> {
-        Ok(())
-    }
-}
-
-/// The expansion's soft budget ran out (#1701). A check that returns it stops the expansion
-/// where it is, and the graph built so far is answered with the nodes whose relation it did
-/// not finish searching. Any other check error still aborts the query without an answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GraphBudget;
-
-impl fmt::Display for GraphBudget {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("call graph expansion budget exhausted")
-    }
-}
-
-impl std::error::Error for GraphBudget {}
-
-pub type IncomingFilter<'a> = dyn FnMut(&str, native::DeclarationRole) -> bool + 'a;
-pub type IncomingVisitor<'a> = dyn FnMut(&mut dyn GraphSource, &IncomingSite) -> Result<()> + 'a;
-
-/// One admitted name match of a caller traversal, with its stored identity and only its own
-/// call's producer evidence (#1617). The site's document is read in full only when the call
-/// proves a caller.
-#[derive(Debug, Clone)]
-pub struct IncomingSite {
-    pub document: DocumentKey,
-    pub caller_id: String,
-    pub role: native::DeclarationRole,
-    pub call_id: String,
-    /// The call's position among its owner's calls.
-    pub ordinal: usize,
-    /// As [`DocumentFacts::projection`].
-    pub projection: Option<crate::model::SemanticProjection>,
-    /// As [`DocumentFacts::semantic`], with only this call's bindings and their proofs.
-    pub semantic: Option<SemanticDocument>,
+    ) -> Result<Option<BoundaryReason>>;
 }
 
 fn select_binding<'a>(
@@ -414,17 +293,8 @@ pub(crate) fn call_disposition<'a>(
     call: &native::Call,
     source: &mut dyn GraphSource,
 ) -> Result<CallDisposition<'a>> {
-    call_disposition_at(semantic, &call.id, &call.document, source)
-}
-
-/// [`call_disposition`] of the call `call_id` measured in `document`.
-pub(crate) fn call_disposition_at<'a>(
-    semantic: Option<&'a SemanticDocument>,
-    call_id: &str,
-    document: &DocumentKey,
-    source: &mut dyn GraphSource,
-) -> Result<CallDisposition<'a>> {
-    let selected = select_binding(semantic, call_id, document)?;
+    let document: &DocumentKey = &call.document;
+    let selected = select_binding(semantic, &call.id, document)?;
     let projection = semantic.and_then(|semantic| semantic.projection.as_ref());
     let mut reason = selected.map_or(BoundaryReason::MissingEvidence, |(b, p)| {
         if projection.is_some() && p.freshness != Freshness::Stale && b.stale_target != Some(true) {
@@ -508,11 +378,6 @@ pub(crate) fn call_disposition_at<'a>(
     })
 }
 
-/// An ineligible endpoint's boundary: its own pending status, else catching up.
-pub(crate) fn endpoint_reason(target: Option<&crate::model::SemanticProjection>) -> BoundaryReason {
-    target
-        .filter(|projection| projection.semantic_status.is_pending())
-        .map_or(BoundaryReason::CatchingUp, |projection| {
-            BoundaryReason::pending(projection.semantic_status)
-        })
-}
+#[cfg(test)]
+#[path = "call_selection_tests.rs"]
+mod tests;

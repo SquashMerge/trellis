@@ -86,15 +86,4 @@ impl EvidenceResponse {
             })
         })
     }
-
-    /// One page's declarations in order, whatever their kind: an exact-name row can be a
-    /// field or variable, which has no search card.
-    pub fn mcp_target_hydrate(
-        &self,
-        keys: &[SearchCandidateKey],
-        pin: IndexPin,
-        check: &mut impl FnMut() -> Result<()>,
-    ) -> Result<super::mcp_read::McpFindWithLines> {
-        self.hydrate_ranked("native_version_declarations", keys, pin, check)
-    }
 }

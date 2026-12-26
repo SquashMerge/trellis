@@ -412,6 +412,9 @@ pub fn describe(
       "warnings":[],"partial":partial,"truncated":false,"truncationReason":null})
 }
 
+/// #1941: what the workspace overview suggests next.
+const NEXT_CALL: &str = "To list the callers of a function, pass `target:\"<path>::<name>\"`, `kind:\"symbol\"` and `aspects:[\"callers\"]`.";
+
 /// Explore's workspace inventory, over describe's projection and one passive app
 /// sample. The mandatory prefix is separate from the pageable app/no-app population.
 pub fn workspace_inventory(
@@ -451,9 +454,19 @@ pub fn workspace_inventory(
                 json!({"fileCount":apps["noApp"]["fileCount"]}),
             ));
         }
+        // #1941: the largest first, else in inventory order.
+        items.sort_by_key(|item| {
+            let row = &item["row"];
+            let count = if item["type"] == "app" {
+                &row["app"]["fileCount"]
+            } else {
+                &row["fileCount"]
+            };
+            std::cmp::Reverse(count.as_u64())
+        });
     }
     let meta = json!({"workspaceLabel":data["workspaceLabel"],"limits":data["limits"],
-        "apps":{"state":apps["state"]}});
+        "apps":{"state":apps["state"]},"next":NEXT_CALL});
     (fixed, items, meta)
 }
 
@@ -893,6 +906,7 @@ fn project_outgoing(
         relation: completeness::Relation::Callees,
         bound,
         unproven,
+        unproven_bindings: section.unproven_bindings,
         unmeasured: &result.unmeasured,
         more: match completeness::More::of(section.page.next) {
             completeness::More::None if result.left_out > 0 => {
@@ -972,19 +986,21 @@ pub(super) fn hoist_defaults(
 }
 
 /// #1674: the callers in `range` proven here, and those that could still call the selected
-/// declaration. `semantic` is aligned with `result.calls`.
+/// declaration, by what their bindings say (#1946). `semantic` is aligned with `result.calls`.
 pub(super) fn incoming_sites(
     result: &crate::store::mcp_read::McpIncomingWithLines,
     semantic: &crate::store::McpSemantic,
     range: std::ops::Range<usize>,
-) -> (u64, u64) {
+) -> (u64, completeness::UnprovenBindings) {
     use crate::store::BindingMatch;
     let selected = &result.selected.selected.declaration.syntax_id;
-    let (mut bound, mut unproven) = (0_u64, 0_u64);
+    let mut bound = 0_u64;
+    let mut unproven = completeness::UnprovenBindings::default();
     for index in range {
-        match BindingMatch::site(semantic.call(index), selected) {
+        let binding = semantic.call(index);
+        match BindingMatch::site(binding, selected) {
             Some(true) => bound += 1,
-            Some(false) => unproven += 1,
+            Some(false) => unproven.add(BindingMatch::unproven(binding, selected)),
             None => {}
         }
     }
@@ -1138,6 +1154,7 @@ fn project_incoming(
         relation: completeness::Relation::Callers,
         bound,
         unproven,
+        unproven_bindings: section.unproven_bindings,
         unmeasured: &result.unmeasured,
         // #1855: no call names a closure, so an empty list says nothing of who runs it.
         more: if crate::closures::is_closure(&owner.declaration) {

@@ -91,5 +91,7 @@ apply and can be asked for now. An app, layer, endpoint or rule target is itself
 the core, so all its aspects wait, as do those of a symbol named by a Rust module path. Without
 a `kind`, finding the target waits, and the message names no aspect.
 
+*Amended by [#1939: a declaration without `kind`](1939-explore-without-kind.md) finds a declaration without waiting.*
+
 **Known parity gap.** `trellis_references` with a `prefix` or `paths` can still answer by a
 scoped fallback when the whole core is over its work bound. `structure` answers `bounded_work`.

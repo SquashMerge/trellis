@@ -985,9 +985,6 @@ impl EvidenceResponse {
             method: text("method", &["endpoints"])?,
             path_template: text("pathTemplate", &["endpoints"])?,
             sample_limit,
-            completeness: references
-                && arguments.get(crate::architecture_core::COMPLETENESS_ARGUMENT)
-                    == Some(&serde_json::Value::Bool(true)),
         })
     }
 
@@ -1349,7 +1346,7 @@ impl EvidenceResponse {
                     test_features,
                     sample_limit: parsed.sample_limit,
                     checkout_partial_files: false,
-                    completeness: parsed.completeness,
+                    completeness: false,
                 },
                 check,
             )?
@@ -1874,21 +1871,11 @@ impl EvidenceResponse {
         } else {
             None
         };
-        let mut references = if rows.is_empty() {
+        let references = if rows.is_empty() {
             native_projection(check)?
         } else {
             crate::references::project_display(&snapshot, &display, rows, check)?
         };
-        // #1688: as a core's read adds it (`ArchitectureCore::display_references`).
-        if kind == "references" && parsed.completeness {
-            let mut check = || check();
-            let gaps = self.architecture_reference_gaps(
-                snapshot.pin,
-                &references.scope.documents,
-                &mut check,
-            )?;
-            references.data["completeness"] = references.scope.value(&gaps);
-        }
         if grouped {
             let config = config.expect("checked rules presence");
             let doc =
@@ -1998,16 +1985,7 @@ impl EvidenceResponse {
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<serde_json::Value> {
         let mut payload = match kind {
-            "references" => {
-                let mut data = references.data;
-                // #1856: a search of no document proves nothing, so the answer says so.
-                if references.scope.documents.is_empty() && !data["completeness"].is_null() {
-                    data["completeness"]["status"] = serde_json::json!("partial");
-                    data["completeness"]["note"] =
-                        serde_json::json!(crate::references::completeness::no_file(arguments));
-                }
-                data
-            }
+            "references" => references.data,
             "prompt" => serde_json::json!({
                 // #1569: a checkout with only nested apps' own files has no root file to show.
                 "rulesText": config.and_then(crate::rules::Config::root_text),

@@ -157,7 +157,7 @@ pub fn entry() -> Value {
     let mut input = object(
         json!({"schemaVersion":{"const":1},
             "query":{"type":"string","minLength":1,"maxLength":QUERY_BYTES,
-                "description":"1024 bytes; 256 for name."},
+                "description":"1024 bytes; name: 256."},
             "workspace":{"type":"string","maxLength":4096},
             "match":{"enum":MODES,"default":"auto"},
             "role":{"enum":["any","production","test"]},
@@ -192,7 +192,7 @@ pub fn entry() -> Value {
         json!("A field a hit leaves out, except `label`, has its value in `defaults`.");
     defs.insert("Hit".into(), hit);
     let mut data = object(
-        json!({"match":{"enum":MODES},
+        json!({"match":{"enum":MODES},"note":{"type":"string"},
             "hits":{"type":"array","maxItems":50,"items":{"$ref":"#/$defs/Hit"}},
             "completeness":object(
                 json!({"status":{"enum":["complete","partial"]},"truncated":{"type":"boolean"},
@@ -215,7 +215,7 @@ pub fn entry() -> Value {
                 json!({"kind":kind,"symbolKind":symbol_kind,"role":role,"path":path,
                     "matchedBy":matched_by}),
                 &[])}),
-        &["match", "hits"],
+        &["match", "note", "hits"],
     );
     data["if"] = json!({"properties":{"match":{"const":"name"}}});
     data["then"] = json!({"required":["completeness"],
@@ -242,7 +242,7 @@ pub fn entry() -> Value {
         ],
     );
     json!({"name":NAME,
-        "description":"Find declarations. `auto`: exact names, then meaning. `name`: name or ID substring, no `role`. Pass a hit's `target` to trellis_explore; fields it omits are in `defaults`.",
+        "description":"Find declarations. `auto`: exact names, then meaning. `name`: name/ID substring, no `role`. Pass `target` to trellis_explore; `defaults` has omitted fields.",
         "inputSchema":input,"outputSchema":{"type":"object","$defs":defs,
             "oneOf":[success,{"$ref":"#/$defs/Failure"}]},
         "annotations":{"destructiveHint":false,"idempotentHint":true,

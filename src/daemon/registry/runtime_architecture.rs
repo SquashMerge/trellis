@@ -72,6 +72,17 @@ impl CheckoutRuntime {
         configuration: super::ArchitectureConfiguration,
         check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
     ) -> anyhow::Result<super::ArchitectureContext> {
+        let core = self.explore_architecture_core(response, &configuration, check)?;
+        super::ArchitectureContext::from_published(configuration, core, check)
+    }
+
+    /// The published core of this admission and configuration.
+    pub(crate) fn explore_architecture_core(
+        &self,
+        response: &CheckoutEvidence,
+        configuration: &super::ArchitectureConfiguration,
+        check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
+    ) -> anyhow::Result<std::sync::Arc<crate::architecture_core::ArchitectureCore>> {
         check()?;
         let pin = response.selected_pin(None)?;
         anyhow::ensure!(
@@ -82,12 +93,11 @@ impl CheckoutRuntime {
         let hash = descriptor
             .as_ref()
             .and_then(|descriptor| descriptor["contentHash"].as_str());
-        let core = self.resources()?.scheduler.architecture_published(
+        self.resources()?.scheduler.architecture_published(
             pin,
             crate::http::architecture::CoreRules::Exactly(hash),
             check,
-        )?;
-        super::ArchitectureContext::from_published(configuration, core, check)
+        )
     }
 
     /// #1783: the outbound references of `files` for a directory's structure view, from the

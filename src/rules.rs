@@ -50,9 +50,9 @@ pub(crate) use diff::{DiffSide, diff};
 #[cfg(feature = "test-support")]
 pub use evaluate::evaluate_with_workers;
 pub(crate) use evaluate::{
-    UNJUDGED_CALLS, UNRESOLVED_ENDPOINT_CALLS, evaluate_prepared, evaluate_prepared_with_groups,
-    evaluate_with_groups, evaluate_with_layers, limitation_codes, prepare,
-    project_for_rules_with_groups,
+    DestinationNeeded, UNJUDGED_CALLS, UNRESOLVED_ENDPOINT_CALLS, evaluate_prepared,
+    evaluate_prepared_with_groups, evaluate_with_groups, evaluate_with_layers, limitation_codes,
+    prepare, project_for_rules_with_groups,
 };
 pub use evaluate::{evaluate, explain, project_for_rules};
 #[cfg(test)]
@@ -524,6 +524,23 @@ impl Config {
             .keys()
             .map(String::as_str)
             .chain(self.nested.layers.keys().map(String::as_str))
+    }
+
+    /// Whether `literal` is an authored app's or layer's name, or ends with `::` and a layer's,
+    /// as a layer is also named after its app.
+    pub(crate) fn may_name_app_or_layer(&self, literal: &str) -> bool {
+        self.apps.iter().any(|app| app.name == literal)
+            || self.nested.files.iter().any(|file| {
+                file.config
+                    .apps
+                    .iter()
+                    .any(|app| file.report(&app.name) == literal)
+            })
+            || self.layer_names().any(|layer| {
+                literal
+                    .strip_suffix(layer)
+                    .is_some_and(|rest| rest.is_empty() || rest.ends_with("::"))
+            })
     }
 
     /// The nested app files this bundle read (#1569, slice 4), in root order.

@@ -157,6 +157,7 @@ opens the group. Only its type, `view` and an external target's shared fields ca
   mean `completeness.truncated: true` in full detail. A first row's `list` marker (#1790) is
   unchanged.
   *Amended by [#1744: the 15 older tools are removed](1744-remove-legacy-catalog.md): `externalOmitted` is gone.*
+  *Amended by [#1946: unproven callers are split by what their bindings say](1946-unproven-bindings.md).*
 - **`gapCandidates`** keeps `path`, `line`, `cause` and `producerCall`, for at most eight
   places. `gapCandidateCount` is the number of documents with such a place, when there are more
   than are listed. By owner ruling of 2026-12-24
@@ -178,6 +179,7 @@ opens the group. Only its type, `view` and an external target's shared fields ca
   When `paths` left the file out, `noFileSelected` says that it wasn't read
   ([#1863](1863-explore-empty-paths.md#compact-answers)).
   **`meta.metrics.partialFileCount`** is there when it isn't zero.
+  *Amended by [#1941: `meta.workspace` has no limits](1941-workspace-overview.md).*
 - **`data.omitted`** lists the sections that weren't asked for in one entry,
   `{reason:"not_requested", aspects:[…]}`, after the others.
 - **`data.resolved.identity`** is left out for a symbol, file or directory, which its

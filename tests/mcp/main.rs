@@ -3,6 +3,9 @@
 //! Each former `tests/<name>.rs` crate is a module here, so one binary links
 //! the library once. nextest still runs every test in its own process.
 
+#[cfg(feature = "test-support")]
+#[path = "../support/callees.rs"]
+mod callees;
 #[path = "../support/child.rs"]
 mod child;
 // Only test-support modules use these helpers, which need its hooks.
@@ -37,10 +40,9 @@ mod explore_rules_edits;
 mod explore_rust_items;
 mod explore_short;
 mod explore_structure;
+mod explore_without_kind;
 mod graph_closures;
-mod graph_query;
 mod graph_query_store;
-mod graph_query_store_filters;
 mod list_status;
 mod mcp_protocol;
 mod metrics_ranked;

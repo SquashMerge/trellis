@@ -3,6 +3,9 @@
 //! Each former `tests/<name>.rs` crate is a module here, so one binary links
 //! the library once. nextest still runs every test in its own process.
 
+#[cfg(feature = "test-support")]
+#[path = "../support/callees.rs"]
+mod callees;
 #[path = "../support/child.rs"]
 mod child;
 #[path = "../common/mod.rs"]

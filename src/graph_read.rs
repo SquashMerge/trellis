@@ -1,78 +1,30 @@
-//! Rooted call-graph reads over the one admitted selected SQLite snapshot.
-//!
-//! The pure engine in `graph_query` asks a [`SnapshotGraphSource`] for facts; every fact it
-//! reads is recorded so a byte-reduced answer can be re-evaluated without SQL (#40).
+//! Reads of the calls that the browser's Sequence view and navigation show, over the one
+//! admitted selected SQLite snapshot.
 mod sequence_callbacks;
 use crate::model::*;
-use crate::store::unmeasured::{Probe, Unmeasured, callee_gaps};
 use crate::store::{
-    AutoRunLabels, EvidenceResponse, ReadRevision, SelectedDocument, SelectedIntegrity, Store,
-    V8NativeScope, id_codec, native_first, read_native_calls_v8, read_native_coverage_v8,
+    AutoRunLabels, ReadRevision, SelectedDocument, SelectedIntegrity, Store, V8NativeScope,
+    id_codec, native_first, read_native_calls_v8, read_native_coverage_v8,
     read_native_declarations_v8, read_native_macro_expansions, read_semantic_history,
     read_semantic_tuple_for_call, semantic_display, semantic_payload, semantic_pin_key,
     v8_native_scope_for, v8_owner_scope_for,
 };
 use crate::{
+    call_selection::integrity,
     graph_query::{
-        DefaultProducers, DocumentFacts, GraphAnswer, GraphDirection, GraphFacts, GraphIntegrity,
-        GraphQuery, GraphRequest, GraphSnapshot, GraphSource, HistoryFacts, SemanticDocument,
-        evaluate,
+        self as engine, DefaultProducers, DocumentFacts, GraphIntegrity, GraphSource,
+        SemanticDocument, Warning, WarningCode,
     },
     native_records::DocumentKey,
     semantic_records as sem,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 pub(super) use sequence_callbacks::syntax_callbacks;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
-
-/// How many distinct proof ordinals the selected tuple's declaration facts naming `syntax_id`
-/// refer to: its declaration bindings, the symbols that declare it and the type relationships
-/// whose source it is, selected as the keyed proof read selects them.
-fn declaration_proof_ordinals(
-    db: &Connection,
-    tuple: i64,
-    key: &DocumentKey,
-    syntax_id: &str,
-) -> Result<usize> {
-    let id = id_codec::encode_sid(syntax_id).ok_or_else(|| {
-        SelectedIntegrity("store_unavailable: invalid graph declaration identity".into())
-    })?;
-    let count: i64 = db
-        .prepare_cached(
-            "SELECT count(*) FROM (
-               SELECT provenance_ordinal FROM semantic_declaration_bindings
-                 WHERE payload_id=?1 AND syntax_id=?2
-               UNION SELECT s.provenance_ordinal FROM semantic_symbols s
-                 JOIN semantic_symbol_targets t ON t.symbol_id=s.symbol_id
-                 WHERE s.payload_id=?1 AND t.kind='internal' AND t.internal_syntax_id=?2
-                   AND t.internal_language=?3 AND t.internal_path=?4
-               UNION SELECT provenance_ordinal FROM semantic_type_relationships
-                 WHERE payload_id=?1 AND source_kind='internal' AND source_internal_syntax_id=?2
-                   AND source_internal_language=?3 AND source_internal_path=?4)",
-        )?
-        .query_row(
-            params![
-                db.query_row(
-                    "SELECT payload_id FROM semantic_coverage WHERE tuple_id=?1",
-                    [tuple],
-                    |row| row.get::<_, Option<i64>>(0),
-                )?,
-                id,
-                key.language,
-                key.path
-            ],
-            |row| row.get(0),
-        )?;
-    Ok(usize::try_from(count)?)
-}
-
-fn integrity_error(message: &str) -> anyhow::Error {
-    SelectedIntegrity(format!("store_unavailable: {message}")).into()
-}
 
 /// Corruption found by the engine fails like any other selected-read corruption (#261).
 fn engine_error(error: anyhow::Error) -> anyhow::Error {
@@ -93,20 +45,36 @@ struct SnapshotGraphSource<'a> {
     selected: &'a ReadRevision,
     /// An explicit producer; `None` selects each language's default producer (#483).
     producer: Option<String>,
-    snapshot: GraphSnapshot,
-    scopes: BTreeMap<DocumentKey, V8NativeScope>,
-    declaration_roles: BTreeMap<(DocumentKey, String), crate::native_records::DeclarationRole>,
-    facts: GraphFacts,
-    check: &'a mut dyn FnMut() -> Result<()>,
     /// The read's automatic re-run labels, applied to the default's language notes (#1255).
     labels: &'a AutoRunLabels,
-    /// #1701: caller mode reads documents lean. A document's semantic evidence is its
-    /// coverage, the evidence of its proven caller sites ([`GraphSource::site_document`])
-    /// and, by key, its returned nodes' declaration-fact proofs, never all its facts.
-    lean: bool,
+    // What this read has already read.
+    scopes: BTreeMap<DocumentKey, V8NativeScope>,
+    producers: BTreeMap<String, BTreeSet<String>>,
+    defaults: Option<DefaultProducers>,
+    locations: BTreeMap<String, Option<DocumentKey>>,
+    documents: BTreeMap<DocumentKey, Arc<DocumentFacts>>,
 }
 
-impl SnapshotGraphSource<'_> {
+impl<'a> SnapshotGraphSource<'a> {
+    fn new(
+        db: &'a Connection,
+        selected: &'a ReadRevision,
+        producer: Option<String>,
+        labels: &'a AutoRunLabels,
+    ) -> Self {
+        Self {
+            db,
+            selected,
+            producer,
+            labels,
+            scopes: BTreeMap::new(),
+            producers: BTreeMap::new(),
+            defaults: None,
+            locations: BTreeMap::new(),
+            documents: BTreeMap::new(),
+        }
+    }
+
     fn scope(&mut self, key: &DocumentKey) -> Result<V8NativeScope> {
         if let Some(scope) = self.scopes.get(key) {
             return Ok(scope.clone());
@@ -118,14 +86,14 @@ impl SnapshotGraphSource<'_> {
         Ok(scope)
     }
 
-    /// The per-language default selection, read once and recorded in the facts (#483).
+    /// The per-language default selection, read once (#483).
     fn defaults(&mut self) -> Result<&DefaultProducers> {
-        if self.facts.defaults.is_none() {
+        if self.defaults.is_none() {
             let mut defaults = semantic_display::default_producers(self.db, &self.selected.key)?;
             self.labels.relabel(&mut defaults);
-            self.facts.defaults = Some(defaults);
+            self.defaults = Some(defaults);
         }
-        Ok(self.facts.defaults.as_ref().expect("defaults read"))
+        Ok(self.defaults.as_ref().expect("defaults read"))
     }
 
     /// The producer of a document in `language`: the explicit one when it covers the
@@ -133,7 +101,6 @@ impl SnapshotGraphSource<'_> {
     fn producer_for(&mut self, language: &str) -> Result<Option<String>> {
         match &self.producer {
             Some(producer) => Ok(self
-                .facts
                 .producers
                 .get(producer)
                 .is_some_and(|languages| languages.contains(language))
@@ -187,8 +154,6 @@ impl SnapshotGraphSource<'_> {
             .transpose()?
             .flatten();
         let semantic = match producer {
-            // The coverage alone: no call's evidence (#1701).
-            Some(producer) if self.lean => self.read_semantic_for(&producer, key, Some(&[]))?,
             Some(producer) => self.read_semantic(&producer, key)?,
             None => None,
         };
@@ -204,60 +169,8 @@ impl SnapshotGraphSource<'_> {
         })
     }
 
-    /// One call's site evidence, as [`Self::read_document`] reads its document's projection and
-    /// semantic evidence, with only that call's bindings and their proofs (#1617).
-    fn call_semantic(
-        &mut self,
-        key: &DocumentKey,
-        call_id: &str,
-    ) -> Result<(
-        Option<crate::model::SemanticProjection>,
-        Option<SemanticDocument>,
-    )> {
-        let Some(producer) = self.producer_for(&key.language)? else {
-            return Ok((None, None));
-        };
-        let call = id_codec::encode_occ(call_id)
-            .context(SelectedIntegrity("invalid selected call ID".into()))?;
-        let semantic = self.read_semantic_for(&producer, key, Some(&call))?;
-        let projection = match &semantic {
-            Some(semantic) => semantic.projection.clone(),
-            None => native_first::semantic_projection_for(
-                self.db,
-                self.selected.pin,
-                &producer,
-                &key.language,
-                &key.path,
-            )?,
-        };
-        Ok((projection, semantic))
-    }
-
     /// `None` when the producer has no coverage row for the document; the engine reports it.
     fn read_semantic(&self, producer: &str, key: &DocumentKey) -> Result<Option<SemanticDocument>> {
-        self.read_semantic_for(producer, key, None)
-    }
-
-    /// [`Self::read_semantic`], restricted to one call's bindings and their proofs when `call`
-    /// names one. An empty `call` names none: the coverage alone.
-    fn read_semantic_for(
-        &self,
-        producer: &str,
-        key: &DocumentKey,
-        call: Option<&[u8]>,
-    ) -> Result<Option<SemanticDocument>> {
-        self.read_semantic_restricted(producer, key, call, None)
-    }
-
-    /// The selected tuple's semantic evidence, restricted to one call (`call`) or to the
-    /// proofs of the declaration facts naming one declaration (`declaration`, no facts).
-    fn read_semantic_restricted(
-        &self,
-        producer: &str,
-        key: &DocumentKey,
-        call: Option<&[u8]>,
-        declaration: Option<&str>,
-    ) -> Result<Option<SemanticDocument>> {
         let projection = native_first::semantic_projection_for(
             self.db,
             self.selected.pin,
@@ -280,27 +193,11 @@ impl SnapshotGraphSource<'_> {
             params![basis_key, producer, key.language, key.path], |r| r.get(0),
         ).optional()?;
         let tuple = tuple.context(SelectedIntegrity("missing producer coverage tuple".into()))?;
-        let snapshot = read_semantic_tuple_for_call(
-            self.db,
-            &basis_key,
-            Some(tuple),
-            declaration,
-            true,
-            call,
-        )?;
+        let snapshot =
+            read_semantic_tuple_for_call(self.db, &basis_key, Some(tuple), None, true, None)?;
         let [coverage] = <[_; 1]>::try_from(snapshot.coverage).map_err(|_| {
             SelectedIntegrity("incompatible_index: corrupt selected semantic coverage".into())
         })?;
-        if let Some(declaration) = declaration {
-            // The keyed read selects proof rows by the ordinals the declaration's facts name,
-            // so a missing row would just be absent. Every named proof must be there, as the
-            // whole-tuple decoder requires of each fact it decodes (#1701 review).
-            let named = declaration_proof_ordinals(self.db, tuple, key, declaration)?;
-            ensure!(
-                named == snapshot.provenance.len(),
-                SelectedIntegrity("incompatible_index: semantic fact without provenance".into())
-            );
-        }
         Ok(Some(SemanticDocument {
             projection,
             coverage,
@@ -315,81 +212,9 @@ impl SnapshotGraphSource<'_> {
             type_relationships: snapshot.type_relationships,
         }))
     }
-}
-
-impl GraphSource for SnapshotGraphSource<'_> {
-    fn visit_incoming(
-        &mut self,
-        target: &crate::native_records::Declaration,
-        admit: &mut crate::call_selection::IncomingFilter<'_>,
-        visit: &mut crate::call_selection::IncomingVisitor<'_>,
-    ) -> Result<()> {
-        let Some(lookup) = &target.lookup_key else {
-            return Ok(());
-        };
-        let key = &target.document;
-        let directory = key.path.rsplit_once('/').map_or("", |(dir, _)| dir);
-        let mut ranked = self
-            .db
-            .prepare_cached(crate::store::mcp_read::RANKED_INCOMING_CALLS)?;
-        let mut rows = ranked.query(params![
-            self.selected.key,
-            key.source_set_id,
-            key.language,
-            lookup,
-            key.path,
-            directory,
-            -1,
-            Option::<String>::None,
-        ])?;
-        loop {
-            self.check_work()?;
-            let Some(row) = rows.next()? else {
-                return Ok(());
-            };
-            let caller_key = DocumentKey {
-                source_set_id: key.source_set_id.clone(),
-                language: key.language.clone(),
-                path: row.get(3)?,
-            };
-            let role =
-                crate::native_records::DeclarationRole::from_stored(&row.get::<_, String>(4)?)
-                    .map_err(|error| SelectedIntegrity(error.to_string()))?;
-            if !admit(&caller_key.path, role) {
-                continue;
-            }
-            let scope = self.scope(&caller_key)?;
-            let version: String = row.get(0)?;
-            ensure!(
-                version == scope.version_id,
-                SelectedIntegrity("incoming graph call proof mismatch".into())
-            );
-            let call_id = id_codec::decode_occ(&row.get::<_, Vec<u8>>(1)?)?;
-            let caller_id = id_codec::decode_sid(&row.get::<_, Vec<u8>>(2)?)?;
-            let ordinal = usize::try_from(row.get::<_, i64>(5)?)
-                .map_err(|error| SelectedIntegrity(error.to_string()))?;
-            // #1617: only this call's evidence; the engine reads the whole document of a
-            // proven caller alone.
-            let (projection, semantic) = self.call_semantic(&caller_key, &call_id)?;
-            let site = crate::call_selection::IncomingSite {
-                document: caller_key,
-                caller_id,
-                role,
-                call_id,
-                ordinal,
-                projection,
-                semantic,
-            };
-            visit(self, &site)?;
-        }
-    }
-
-    fn snapshot(&self) -> &GraphSnapshot {
-        &self.snapshot
-    }
 
     fn producer_languages(&mut self, producer_id: &str) -> Result<Option<BTreeSet<String>>> {
-        if let Some(languages) = self.facts.producers.get(producer_id) {
+        if let Some(languages) = self.producers.get(producer_id) {
             return Ok(Some(languages.clone()));
         }
         let languages = self
@@ -404,18 +229,52 @@ impl GraphSource for SnapshotGraphSource<'_> {
         if languages.is_empty() {
             return Ok(None);
         }
-        self.facts
-            .producers
+        self.producers
             .insert(producer_id.to_string(), languages.clone());
         Ok(Some(languages))
     }
 
-    fn default_producers(&mut self) -> Result<Option<DefaultProducers>> {
-        Ok(Some(self.defaults()?.clone()))
+    fn document(&mut self, key: &DocumentKey) -> Result<Arc<DocumentFacts>> {
+        if let Some(document) = self.documents.get(key) {
+            return Ok(document.clone());
+        }
+        let document = Arc::new(self.read_document(key)?);
+        self.documents.insert(key.clone(), document.clone());
+        Ok(document)
     }
 
+    fn source_bytes(&mut self, key: &DocumentKey) -> Result<Vec<u8>> {
+        let scope = self.scope(key)?;
+        crate::store::mcp_read::native_source_bytes(self.db, &scope)
+    }
+
+    /// The proofs last published for a declaration whose document's current row failed.
+    fn history(&mut self, key: &DocumentKey, syntax_id: &str) -> Result<Vec<sem::Provenance>> {
+        let producer = self
+            .producer_for(&key.language)?
+            .ok_or_else(|| anyhow::anyhow!("semantic history requires a producer"))?;
+        let history = read_semantic_history(
+            self.db,
+            &self.selected.key,
+            self.selected.pin.index_revision,
+            &producer,
+            key,
+            syntax_id,
+        )?;
+        Ok(history.map_or_else(Vec::new, |history| {
+            let freshness = history.presentation_freshness;
+            history
+                .provenance
+                .into_iter()
+                .map(|proof| sem::Provenance { freshness, ..proof })
+                .collect()
+        }))
+    }
+}
+
+impl GraphSource for SnapshotGraphSource<'_> {
     fn locate(&mut self, syntax_id: &str) -> Result<Option<DocumentKey>> {
-        if let Some(location) = self.facts.locations.get(syntax_id) {
+        if let Some(location) = self.locations.get(syntax_id) {
             return Ok(location.clone());
         }
         let key = v8_owner_scope_for(self.db, syntax_id, self.selected)?.map(|scope| {
@@ -423,15 +282,8 @@ impl GraphSource for SnapshotGraphSource<'_> {
             self.scopes.insert(key.clone(), scope);
             key
         });
-        self.facts
-            .locations
-            .insert(syntax_id.to_string(), key.clone());
+        self.locations.insert(syntax_id.to_string(), key.clone());
         Ok(key)
-    }
-
-    fn source_bytes(&mut self, key: &DocumentKey) -> Result<Option<Vec<u8>>> {
-        let scope = self.scope(key)?;
-        crate::store::mcp_read::native_source_bytes(self.db, &scope).map(Some)
     }
 
     fn projection_endpoint(
@@ -440,203 +292,178 @@ impl GraphSource for SnapshotGraphSource<'_> {
         producer: &str,
         document: &DocumentKey,
     ) -> Result<Option<crate::model::BoundaryReason>> {
-        let eligible = native_first::endpoint_boundary(
+        native_first::endpoint_boundary(
             self.db,
             self.selected.pin,
             producer,
             &document.language,
             &document.path,
             projection.semantic_basis_pin,
-        )?;
-        self.facts.projection_endpoints.insert(
-            (
-                producer.to_owned(),
-                document.clone(),
-                serde_json::to_string(&projection.semantic_basis_pin)?,
-            ),
-            eligible,
-        );
-        Ok(eligible)
+        )
     }
+}
 
-    fn declaration_role(
-        &mut self,
-        key: &DocumentKey,
-        syntax_id: &str,
-    ) -> Result<crate::native_records::DeclarationRole> {
-        let cache_key = (key.clone(), syntax_id.to_string());
-        if let Some(role) = self.declaration_roles.get(&cache_key) {
-            return Ok(*role);
-        }
-        let scope = self.scope(key)?;
-        let id = id_codec::encode_sid(syntax_id).ok_or_else(|| {
-            SelectedIntegrity("store_unavailable: invalid graph declaration identity".into())
-        })?;
-        let stored: String = self
-            .db
-            .query_row(
-                "SELECT role FROM native_version_declarations WHERE vid=?1 AND syntax_id=?2",
-                params![scope.vid, id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| {
-                SelectedIntegrity("store_unavailable: graph declaration role missing".into())
-            })?;
-        let role = crate::native_records::DeclarationRole::from_stored(&stored)
-            .map_err(|error| SelectedIntegrity(error.to_string()))?;
-        self.declaration_roles.insert(cache_key, role);
-        Ok(role)
+/// One measured call that a view shows, with its selected binding.
+struct ShownCall {
+    call: crate::native_records::Call,
+    binding: Option<sem::CallBinding>,
+}
+
+/// The provenance of the shown declarations and calls, deduplicated and sorted.
+fn select_evidence(
+    source: &mut SnapshotGraphSource<'_>,
+    scope: &BTreeSet<String>,
+    declarations: &[crate::native_records::Declaration],
+    calls: &[ShownCall],
+) -> Result<Vec<sem::Provenance>> {
+    let mut returned: BTreeMap<DocumentKey, BTreeSet<&str>> = BTreeMap::new();
+    for declaration in declarations {
+        returned
+            .entry((*declaration.document).clone())
+            .or_default()
+            .insert(&declaration.syntax_id);
     }
-
-    fn document(&mut self, key: &DocumentKey) -> Result<Arc<DocumentFacts>> {
-        if let Some(document) = self.facts.documents.get(key) {
-            return Ok(document.clone());
-        }
-        let document = Arc::new(self.read_document(key)?);
-        self.facts.documents.insert(key.clone(), document.clone());
-        Ok(document)
+    for shown in calls {
+        returned.entry((*shown.call.document).clone()).or_default();
     }
-
-    fn site_document(
-        &mut self,
-        site: &crate::call_selection::IncomingSite,
-    ) -> Result<Arc<DocumentFacts>> {
-        let document = self.document(&site.document)?;
-        let (Some(evidence), Some(semantic)) = (&site.semantic, &document.semantic) else {
-            return Ok(document);
+    let mut docs = BTreeMap::new();
+    for key in returned.keys() {
+        docs.insert(key.clone(), source.document(key)?);
+    }
+    let mut provenance: BTreeMap<String, sem::Provenance> = BTreeMap::new();
+    let mut add_proof = |proof: &sem::Provenance| {
+        provenance.insert(proof.id.clone(), proof.clone());
+    };
+    for doc in docs.values() {
+        add_proof(&doc.native_provenance);
+    }
+    for shown in calls {
+        let Some(binding) = &shown.binding else {
+            continue;
         };
-        if !self.lean
-            || semantic
-                .call_bindings
-                .iter()
-                .any(|binding| binding.call_id.as_deref() == Some(site.call_id.as_str()))
-        {
-            return Ok(document);
-        }
-        // Merge this call's bindings and their proofs, read once for the site, into the
-        // recorded document, so the facts replay without SQL.
-        drop(document);
-        let mut document = self
-            .facts
-            .documents
-            .remove(&site.document)
-            .expect("document recorded above");
-        let merged = Arc::make_mut(&mut document)
-            .semantic
-            .as_mut()
-            .expect("semantic evidence checked above");
-        ensure!(
-            merged.coverage == evidence.coverage,
-            SelectedIntegrity("caller site evidence from another tuple".into())
+        let semantic = engine::semantic(scope, &docs[&*shown.call.document])?
+            .ok_or_else(|| integrity("binding returned without producer evidence"))?;
+        add_proof(
+            semantic
+                .provenance
+                .get(&binding.provenance_id)
+                .ok_or_else(|| integrity("binding provenance missing"))?,
         );
-        merged
-            .call_bindings
-            .extend(evidence.call_bindings.iter().cloned());
-        for (id, proof) in &evidence.provenance {
-            merged.provenance.insert(id.clone(), proof.clone());
+        if binding.resolution == sem::Resolution::Ambiguous {
+            for other in semantic.call_bindings.iter().filter(|other| {
+                other.call_id == binding.call_id && other.resolution == sem::Resolution::Ambiguous
+            }) {
+                if let Some(proof) = semantic.provenance.get(&other.provenance_id) {
+                    add_proof(proof);
+                }
+            }
         }
-        self.facts
-            .documents
-            .insert(site.document.clone(), document.clone());
-        Ok(document)
     }
-
-    fn declaration_proofs(
-        &mut self,
-        key: &DocumentKey,
-        syntax_id: &str,
-    ) -> Result<Option<Vec<sem::Provenance>>> {
-        if !self.lean {
-            return Ok(None);
+    for (key, ids) in returned.iter().filter(|(_, ids)| !ids.is_empty()) {
+        let Some(semantic) = engine::semantic(scope, &docs[key])? else {
+            continue;
+        };
+        if matches!(
+            semantic.coverage.state,
+            sem::CoverageState::Failed | sem::CoverageState::Omitted
+        ) {
+            for id in ids {
+                for proof in &source.history(key, id)? {
+                    add_proof(proof);
+                }
+            }
+        } else if semantic.coverage.selected {
+            let internal_here = |target: &sem::Target| match target {
+                sem::Target::Internal {
+                    syntax_id,
+                    document,
+                    ..
+                } => document == key && ids.contains(syntax_id.as_str()),
+                sem::Target::External { .. } => false,
+            };
+            let bindings = semantic
+                .declaration_bindings
+                .iter()
+                .filter(|b| b.syntax_id.as_deref().is_some_and(|id| ids.contains(id)))
+                .map(|b| &b.provenance_id);
+            let symbols = semantic
+                .symbols
+                .iter()
+                .filter(|s| s.declarations.iter().any(internal_here))
+                .map(|s| &s.provenance_id);
+            let relationships = semantic
+                .type_relationships
+                .iter()
+                .filter(|r| internal_here(&r.source))
+                .map(|r| &r.provenance_id);
+            for id in bindings.chain(symbols).chain(relationships) {
+                add_proof(
+                    semantic
+                        .provenance
+                        .get(id)
+                        .ok_or_else(|| integrity("declaration fact provenance missing"))?,
+                );
+            }
         }
-        let cache_key = (key.clone(), syntax_id.to_owned());
-        let recorded = self.facts.declaration_proofs.get_or_insert_default();
-        if let Some(proofs) = recorded.get(&cache_key) {
-            return Ok(Some(proofs.clone()));
-        }
-        let producer = self
-            .producer_for(&key.language)?
-            .ok_or_else(|| integrity_error("lean declaration proofs without a producer"))?;
-        let semantic = self
-            .read_semantic_restricted(&producer, key, None, Some(syntax_id))?
-            .ok_or_else(|| integrity_error("lean declaration proofs without evidence"))?;
-        let proofs: Vec<_> = semantic.provenance.into_values().collect();
-        self.facts
-            .declaration_proofs
-            .get_or_insert_default()
-            .insert(cache_key, proofs.clone());
-        Ok(Some(proofs))
     }
+    Ok(provenance.into_values().collect())
+}
 
-    fn history(&mut self, key: &DocumentKey, syntax_id: &str) -> Result<Option<Arc<HistoryFacts>>> {
-        let cache_key = (key.clone(), syntax_id.to_string());
-        if let Some(history) = self.facts.history.get(&cache_key) {
-            return Ok(history.clone());
+/// The warnings-v1 set of a view that shows `declarations` and `calls`, unique by
+/// `(code, provenanceId)` and in contract order. `gaps` is the unmeasured source that could hold
+/// a call of a body the view searched (#1687).
+fn occurrence_warnings(
+    source: &mut SnapshotGraphSource<'_>,
+    scope: &BTreeSet<String>,
+    declarations: &[crate::native_records::Declaration],
+    calls: &[ShownCall],
+    gaps: &engine::SiteGaps,
+) -> Result<Vec<Warning>> {
+    let mut keys: BTreeMap<(WarningCode, Option<String>), &str> = BTreeMap::new();
+    for proof in select_evidence(source, scope, declarations, calls)? {
+        match proof.freshness {
+            sem::Freshness::Stale => {
+                keys.insert(
+                    (WarningCode::StaleEvidence, Some(proof.id)),
+                    "Returned provenance is stale.",
+                );
+            }
+            sem::Freshness::PossiblyStale => {
+                keys.insert(
+                    (WarningCode::StaleEvidence, None),
+                    "At least one returned provenance is possibly stale.",
+                );
+            }
+            sem::Freshness::Fresh => {}
         }
-        let producer = self
-            .producer_for(&key.language)?
-            .ok_or_else(|| anyhow::anyhow!("call graph history requires a producer"))?;
-        let history = read_semantic_history(
-            self.db,
-            &self.selected.key,
-            self.selected.pin.index_revision,
-            &producer,
-            key,
-            syntax_id,
-        )?
-        .map(|history| {
-            let freshness = history.presentation_freshness;
-            Arc::new(HistoryFacts {
-                coverage: history.coverage,
-                provenance: history
-                    .provenance
-                    .into_iter()
-                    .map(|proof| sem::Provenance { freshness, ..proof })
-                    .collect(),
-            })
+    }
+    for binding in calls.iter().filter_map(|shown| shown.binding.as_ref()) {
+        let id = Some(binding.provenance_id.clone());
+        if binding.stale_target == Some(true) {
+            keys.insert(
+                (WarningCode::StaleTarget, id.clone()),
+                "A returned binding has a stale target.",
+            );
+        }
+        if binding.resolution == sem::Resolution::Ambiguous {
+            keys.insert(
+                (WarningCode::BindingAmbiguous, id),
+                "A returned binding is ambiguous.",
+            );
+        }
+    }
+    let evidence = keys
+        .into_iter()
+        .map(|((code, provenance_id), message)| Warning {
+            code,
+            message: message.to_string(),
+            provenance_id,
         });
-        self.facts.history.insert(cache_key, history.clone());
-        Ok(history)
-    }
-
-    fn names_declaration(&mut self, call: &crate::native_records::Call) -> Result<bool> {
-        if let Some(named) = self.facts.named_calls.get(&call.id) {
-            return Ok(*named);
-        }
-        let scope = self.scope(&call.document)?;
-        let owner = id_codec::encode_sid(&call.owner_syntax_id).ok_or_else(|| {
-            SelectedIntegrity("store_unavailable: invalid graph call owner identity".into())
-        })?;
-        // The call's stored callee key, then a declaration with that key in a document of
-        // the call's language in the admitted revision: the incoming-calls name relation.
-        let named: bool = self
-            .db
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM native_version_calls c CROSS JOIN native_version_declarations n CROSS JOIN revision_documents m WHERE c.vid=?2 AND c.owner_syntax_id=?3 AND c.ordinal=?4 AND n.lookup_key=c.callee_lookup_key AND m.vid=n.vid AND m.revision_id=?1 AND m.language=c.language)",
-            )?
-            .query_row(
-                params![
-                    self.selected.key,
-                    scope.vid,
-                    owner,
-                    i64::try_from(call.ordinal)?
-                ],
-                |row| row.get(0),
-            )?;
-        self.facts.named_calls.insert(call.id.clone(), named);
-        Ok(named)
-    }
-
-    fn check(&mut self) -> Result<()> {
-        #[cfg(feature = "test-support")]
-        crate::testing::phase_hook("call_graph_node")?;
-        (self.check)()
-    }
-
-    fn check_work(&mut self) -> Result<()> {
-        (self.check)()
-    }
+    Ok(gaps
+        .warning(engine::SEQUENCE_GAP)
+        .into_iter()
+        .chain(evidence)
+        .collect())
 }
 
 /// Bound the exact facts the shared decoder will read, without loading unrelated tuple facts.
@@ -722,23 +549,8 @@ pub(super) fn navigation_calls(
         [&selected.key],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let snapshot = GraphSnapshot {
-        source_set_id: source_set_id.clone(),
-        revision_id: revision_id.clone(),
-    };
-    let mut check = || Ok(());
-    let mut source = SnapshotGraphSource {
-        db,
-        selected,
-        producer: Some(producer.to_string()),
-        snapshot: snapshot.clone(),
-        scopes: BTreeMap::new(),
-        declaration_roles: BTreeMap::new(),
-        facts: GraphFacts::memo(snapshot),
-        check: &mut check,
-        labels: &AutoRunLabels::default(),
-        lean: false,
-    };
+    let labels = AutoRunLabels::default();
+    let mut source = SnapshotGraphSource::new(db, selected, Some(producer.to_string()), &labels);
     let Some(languages) = source.producer_languages(producer)? else {
         return Err(crate::navigation::InvalidRequest(
             "Semantic producer is not published for the selected revision.",
@@ -908,30 +720,8 @@ pub(super) fn sequence_calls(
     labels: &AutoRunLabels,
 ) -> Result<()> {
     use crate::behavior::{EvidenceTier, SequenceLimit, SequenceSemantic, cap_visible};
-    use crate::graph_query::{self as engine, GraphNode};
-    let (source_set_id, revision_id): (String, String) = db.query_row(
-        "SELECT source_set_id,native_revision_id FROM native_revisions WHERE id=?1",
-        [&selected.key],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    let snapshot = GraphSnapshot {
-        source_set_id: source_set_id.clone(),
-        revision_id: revision_id.clone(),
-    };
-    let mut check = || Ok(());
     // Each document uses its language's default producer (#483).
-    let mut source = SnapshotGraphSource {
-        db,
-        selected,
-        producer: None,
-        snapshot: snapshot.clone(),
-        scopes: BTreeMap::new(),
-        declaration_roles: BTreeMap::new(),
-        facts: GraphFacts::memo(snapshot),
-        check: &mut check,
-        labels,
-        lean: false,
-    };
+    let mut source = SnapshotGraphSource::new(db, selected, None, labels);
     let key = source
         .locate(&view.seed.id)?
         .ok_or_else(|| SelectedIntegrity("selected sequence declaration missing".into()))?;
@@ -975,8 +765,7 @@ pub(super) fn sequence_calls(
         .get(&view.seed.id)
         .ok_or_else(|| SelectedIntegrity("selected sequence declaration missing".into()))?
         .clone();
-    let Some(semantic) = engine::semantic(Some(&languages), &document).map_err(engine_error)?
-    else {
+    let Some(semantic) = engine::semantic(&languages, &document).map_err(engine_error)? else {
         if let Some(projection) = &document.projection {
             fn mark_pending(
                 steps: &mut [crate::behavior::SequenceStep],
@@ -1083,11 +872,8 @@ pub(super) fn sequence_calls(
         participants: &mut view.participants,
         warnings: &mut view.warnings,
         searched: vec![declaration.clone()],
-        nodes: vec![GraphNode {
-            declaration,
-            depth: 0,
-        }],
-        edges: vec![],
+        nodes: vec![declaration],
+        calls: vec![],
         expanded: BTreeSet::new(),
         stack: vec![view.seed.id.clone()],
         used: crate::behavior::visible_count(&view.steps),
@@ -1111,7 +897,7 @@ pub(super) fn sequence_calls(
     )?;
     let Enrichment {
         nodes,
-        edges,
+        calls,
         truncated,
         limits,
         searched,
@@ -1128,20 +914,7 @@ pub(super) fn sequence_calls(
         view.warnings
             .push("Sequence participant limit reached; additional targets are not shown.".into());
     }
-    let request = GraphRequest {
-        source_set_id,
-        revision_id,
-        root_syntax_id: view.seed.id.clone(),
-        semantic_producer_id: Some(producer),
-        depth: 1,
-        max_nodes: 20,
-        max_calls: 200,
-        include_external: true,
-        include_tests: true,
-        direction: GraphDirection::Callees,
-        app_paths: None,
-    };
-    for document in source.facts.documents.values() {
+    for document in source.documents.values() {
         if let Some(projection) = &document.projection {
             let producer_id = defaults
                 .producer(&document.key.language)
@@ -1164,15 +937,8 @@ pub(super) fn sequence_calls(
     let unmeasured =
         crate::store::unmeasured::callee_gaps(db, &facts, selected, &searched, &mut || Ok(()))?;
     let gaps = engine::SiteGaps::from(&unmeasured);
-    view.semantic_warnings = engine::occurrence_warnings(
-        &request,
-        &mut source,
-        Some(&languages),
-        &nodes,
-        &edges,
-        &gaps,
-    )
-    .map_err(engine_error)?;
+    view.semantic_warnings = occurrence_warnings(&mut source, &languages, &nodes, &calls, &gaps)
+        .map_err(engine_error)?;
     view.warnings.extend(
         view.semantic_warnings
             .iter()
@@ -1191,7 +957,6 @@ fn seed_gaps(
     view: &mut crate::behavior::SequenceView,
     seed: &crate::native_records::Declaration,
 ) -> Result<()> {
-    use crate::graph_query as engine;
     let facts = crate::store::unmeasured::facts::Facts::new(store.probe_memo.clone());
     let unmeasured =
         crate::store::unmeasured::callee_gaps(db, &facts, selected, [seed], &mut || Ok(()))?;
@@ -1265,7 +1030,7 @@ fn syntax_fallback(
         return Ok(None);
     }
     let closures = crate::closures::Closures::new(document.declarations.values(), &mut || {
-        Ok(source.source_bytes(&document.key)?.map(Into::into))
+        Ok(Some(source.source_bytes(&document.key)?.into()))
     })?;
     let closures = closures.within(seed);
     let inner = closures.iter().filter_map(|id| document.calls.get(*id));
@@ -1294,8 +1059,9 @@ struct Enrichment<'a, 'b> {
     interactions: bool,
     participants: &'b mut Vec<crate::behavior::Participant>,
     warnings: &'b mut Vec<String>,
-    nodes: Vec<crate::graph_query::GraphNode>,
-    edges: Vec<crate::graph_query::GraphEdge>,
+    /// The seed and every target with a lane, and the calls shown.
+    nodes: Vec<crate::native_records::Declaration>,
+    calls: Vec<ShownCall>,
     /// Targets whose body has been expanded once, or was refused by a bound.
     expanded: BTreeSet<String>,
     /// #1687: the seed and every body the view searched for calls, whose unmeasured source
@@ -1421,10 +1187,9 @@ fn hide_incidental(
 ) -> Result<()> {
     use crate::behavior::IncidentalReason;
     use crate::{graph_query as engine, model::BoundaryReason};
-    let semantic = engine::semantic(Some(languages), document).map_err(engine_error)?;
+    let semantic = engine::semantic(languages, document).map_err(engine_error)?;
     for at in 0..steps.len() {
         let step = &mut steps[at];
-        source.check_work()?;
         hide_incidental(
             source,
             languages,
@@ -1575,13 +1340,9 @@ impl Enrichment<'_, '_> {
         owner: &str,
         depth: usize,
     ) -> Result<()> {
-        use crate::{
-            graph_query::{self as engine, GraphEdge, Visit},
-            model::BoundaryReason,
-        };
-        let semantic = engine::semantic(Some(self.languages), document).map_err(engine_error)?;
+        use crate::model::BoundaryReason;
+        let semantic = engine::semantic(self.languages, document).map_err(engine_error)?;
         for step in steps {
-            self.source.check_work()?;
             self.steps(&mut step.children, document, owner, depth + 1)?;
             self.steps(&mut step.alternate, document, owner, depth + 1)?;
             self.steps(&mut step.folded, document, owner, depth + 1)?;
@@ -1665,26 +1426,9 @@ impl Enrichment<'_, '_> {
                 semantic_basis: selected.and_then(|(_, proof)| proof.basis.clone()),
                 dispatch_target,
             });
-            self.edges.push(GraphEdge {
-                call_site_count: 1,
-                macro_call_sites: 0,
+            self.calls.push(ShownCall {
                 call: call.clone(),
-                from: call.owner_syntax_id.clone(),
-                to: step.target.clone(),
                 binding: selected.map(|(binding, _)| binding.clone()),
-                projection: projection.clone(),
-                historical_freshness: selected.map(|(_, proof)| proof.freshness),
-                effective_freshness: selected.map(|(_, proof)| {
-                    projection.as_ref().map_or(proof.freshness, |projection| {
-                        projection.effective_freshness(proof.freshness)
-                    })
-                }),
-                visit: if step.target.is_some() {
-                    Visit::New
-                } else {
-                    Visit::Boundary
-                },
-                boundary_reason: reason,
             });
             // An incidental call (a trivial accessor, a logging wrapper) is never expanded.
             if let Some(target) = step.target.clone().filter(|_| step.incidental.is_none()) {
@@ -1708,11 +1452,7 @@ impl Enrichment<'_, '_> {
             .get(&target.id)
             .cloned()
             .ok_or_else(|| SelectedIntegrity("selected sequence target missing".into()))?;
-        self.nodes.push(crate::graph_query::GraphNode {
-            declaration,
-            // The expansion level of the call that first reached it.
-            depth: self.stack.len() as u64,
-        });
+        self.nodes.push(declaration);
         self.participants.push(crate::behavior::Participant {
             id: target.id.clone(),
             label: target.name.clone(),
@@ -1861,239 +1601,9 @@ impl Enrichment<'_, '_> {
     }
 }
 
-impl EvidenceResponse {
-    /// Answers one rooted call-graph query over the admitted head. `check` runs during
-    /// node and local-call inspection and aborts the query, with no answer, when it fails.
-    pub fn graph_query(
-        &self,
-        query: &GraphQuery,
-        expected: Option<IndexPin>,
-        check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<GraphAnswer> {
-        self.graph_query_directed(query, GraphDirection::Callees, expected, check)
-    }
-
-    /// The selected store's rooted call graph in `direction` (#1687): the engine's answer,
-    /// scoped by the store's probe of the unmeasured source that could hold a site of a node
-    /// it expanded. Its prefixes reuse that probe. `check` runs during the expansion and the
-    /// probe.
-    pub fn graph_query_directed(
-        &self,
-        query: &GraphQuery,
-        direction: GraphDirection,
-        expected: Option<IndexPin>,
-        check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<GraphAnswer> {
-        let mut answer = self.graph_query_reading(
-            query,
-            direction,
-            expected,
-            &mut *check,
-            direction == GraphDirection::Callers,
-        )?;
-        if let Ok(result) = &mut answer.outcome {
-            let unmeasured = self.mcp_graph_unmeasured(result, answer.basis, check)?;
-            answer.gaps = (&unmeasured).into();
-            result.scope_to_sites(&answer.gaps);
-        }
-        Ok(answer)
-    }
-
-    /// #1674: the documents whose unmeasured source could hold a site of a node the graph
-    /// expanded: the nodes whose relation it searched below the requested depth (#1701), never
-    /// a node at the depth bound, whose sites would lie past it, or one a deadline left
-    /// unsearched. Callee mode probes each node's own range for a call; caller mode probes the
-    /// node's searched scope (its source set and language) for a call spelled with its name.
-    /// Each document counts once, however many nodes it could hold a site of.
-    pub fn mcp_graph_unmeasured(
-        &self,
-        result: &crate::graph_query::GraphResult,
-        pin: IndexPin,
-        check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<Unmeasured> {
-        let selected = self.selected(Some(pin))?;
-        let searched: BTreeSet<&str> = result.expanded.iter().map(String::as_str).collect();
-        let expanded = result
-            .nodes
-            .iter()
-            .map(|node| &node.declaration)
-            .filter(|declaration| searched.contains(declaration.syntax_id.as_str()));
-        let mut unmeasured = Unmeasured::default();
-        match result.request.direction {
-            GraphDirection::Callees => {
-                unmeasured = callee_gaps(&self.db, &self.facts, &selected, expanded, check)?;
-            }
-            GraphDirection::Callers => {
-                let mut by_scope: BTreeMap<(String, String), Vec<Probe<'_>>> = BTreeMap::new();
-                for declaration in expanded {
-                    if let Some(name) = declaration.lookup_key.as_deref() {
-                        by_scope
-                            .entry((
-                                declaration.document.source_set_id.clone(),
-                                declaration.document.language.clone(),
-                            ))
-                            .or_default()
-                            .push(Probe::Name(name));
-                    }
-                }
-                // The graph admits callers only in the `app` filter's files (#851), so only
-                // their unmeasured source could hide one.
-                let app = result.request.app_paths.as_deref();
-                let keep = |key: &DocumentKey| {
-                    by_scope.contains_key(&(key.source_set_id.clone(), key.language.clone()))
-                        && app.is_none_or(|files| files.contains(&key.path))
-                };
-                let rust = by_scope.keys().any(|(_, language)| language == "rust");
-                self.mcp_scope_each(&selected, &keep, true, rust, check, &mut |key, document| {
-                    // A blocker outside the probed scopes matches any probe.
-                    let probes = by_scope
-                        .get(&(key.source_set_id.clone(), key.language.clone()))
-                        .map_or(&[Probe::Within(0, usize::MAX)][..], Vec::as_slice);
-                    self.mcp_probe_any(document, probes, &mut unmeasured)
-                })?;
-            }
-        }
-        Ok(unmeasured)
-    }
-
-    /// The engine's answer before the #1687 probe, reading documents lean or whole (#1701):
-    /// an internal intermediate whose `partial` and `warnings` are the engine's own labels.
-    /// [`Self::graph_query_directed`] returns it scoped.
-    pub(crate) fn graph_query_reading(
-        &self,
-        query: &GraphQuery,
-        direction: GraphDirection,
-        expected: Option<IndexPin>,
-        check: &mut dyn FnMut() -> Result<()>,
-        lean: bool,
-    ) -> Result<GraphAnswer> {
-        let selected = self.selected(None)?;
-        ensure!(
-            expected.is_none_or(|pin| pin == selected.pin),
-            "revision conflict: expected basis differs from admitted head"
-        );
-        let (source_set_id, revision_id): (String, String) = self
-            .db
-            .query_row(
-                "SELECT source_set_id,native_revision_id FROM native_revisions WHERE id=?1",
-                [&selected.key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .ok_or_else(|| SelectedIntegrity("call graph native revision row missing".into()))?;
-        let requested = GraphRequest {
-            source_set_id: source_set_id.clone(),
-            revision_id: revision_id.clone(),
-            root_syntax_id: query.root_syntax_id.clone(),
-            semantic_producer_id: query.semantic_producer_id.clone(),
-            depth: query.depth,
-            max_nodes: query.max_nodes,
-            max_calls: query.max_calls,
-            include_external: query.include_external,
-            include_tests: query.include_tests,
-            direction,
-            app_paths: query.app_paths.clone(),
-        };
-        let snapshot = GraphSnapshot {
-            source_set_id,
-            revision_id,
-        };
-        let mut source = SnapshotGraphSource {
-            db: &self.db,
-            selected: &selected,
-            producer: query.semantic_producer_id.clone(),
-            snapshot: snapshot.clone(),
-            scopes: BTreeMap::new(),
-            declaration_roles: BTreeMap::new(),
-            facts: GraphFacts::memo(snapshot),
-            check,
-            labels: self.auto_run_labels(),
-            lean,
-        };
-        let outcome = evaluate(&requested, &mut source).map_err(engine_error)?;
-        Ok(GraphAnswer {
-            basis: selected.pin,
-            requested,
-            outcome,
-            facts: source.facts,
-            gaps: Default::default(),
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn declaration_role_reads_only_the_pinned_row_and_rejects_corruption() {
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(
-            "CREATE TABLE native_version_declarations(vid INTEGER,syntax_id BLOB,role TEXT);",
-        )
-        .unwrap();
-        let id = format!("sid:v1:{}", "1".repeat(32));
-        let encoded = id_codec::encode_sid(&id).unwrap();
-        db.execute(
-            "INSERT INTO native_version_declarations VALUES(1,?1,'production'),(2,?1,'test')",
-            [&encoded],
-        )
-        .unwrap();
-        let key = DocumentKey {
-            source_set_id: "source-set:v1:test".into(),
-            language: "rust".into(),
-            path: "target.rs".into(),
-        };
-        let selected = ReadRevision::for_tests(
-            IndexPin {
-                index_generation: uuid::Uuid::nil(),
-                index_revision: 1,
-            },
-            "selected".into(),
-        );
-        let snapshot = GraphSnapshot {
-            source_set_id: key.source_set_id.clone(),
-            revision_id: "revision".into(),
-        };
-        let scope = V8NativeScope::for_tests(
-            selected.key.clone(),
-            "version".into(),
-            2,
-            key.clone(),
-            snapshot.revision_id.clone(),
-            "native".into(),
-        );
-        let mut check = || Ok(());
-        let mut source = SnapshotGraphSource {
-            db: &db,
-            selected: &selected,
-            producer: None,
-            snapshot: snapshot.clone(),
-            scopes: BTreeMap::from([(key.clone(), scope)]),
-            declaration_roles: BTreeMap::new(),
-            facts: GraphFacts::memo(snapshot),
-            check: &mut check,
-            labels: &AutoRunLabels::default(),
-            lean: false,
-        };
-        assert_eq!(
-            source.declaration_role(&key, &id).unwrap(),
-            crate::native_records::DeclarationRole::Test
-        );
-        assert!(source.facts.documents.is_empty());
-        source.declaration_roles.clear();
-        db.execute(
-            "UPDATE native_version_declarations SET role='invalid' WHERE vid=2",
-            [],
-        )
-        .unwrap();
-        let invalid = source.declaration_role(&key, &id).unwrap_err();
-        assert!(invalid.downcast_ref::<SelectedIntegrity>().is_some());
-        db.execute("DELETE FROM native_version_declarations WHERE vid=2", [])
-            .unwrap();
-        let missing = source.declaration_role(&key, &id).unwrap_err();
-        assert!(missing.downcast_ref::<SelectedIntegrity>().is_some());
-    }
 
     #[test]
     fn graph_integrity_maps_to_selected_integrity() {

@@ -174,14 +174,7 @@ pub(crate) struct ArchitectureArguments {
     pub(crate) method: Option<String>,
     pub(crate) path_template: Option<String>,
     pub(crate) sample_limit: usize,
-    /// References only (#1688): add the answer's `completeness`. Only an MCP read asks for
-    /// it, through [`COMPLETENESS_ARGUMENT`]; the CLI keeps its own contract.
-    pub(crate) completeness: bool,
 }
-
-/// #1688: the internal argument that asks a references read for the answer's
-/// `completeness`. No client can pass it.
-pub(crate) const COMPLETENESS_ARGUMENT: &str = "_answerCompleteness";
 
 impl ArchitectureArguments {
     pub(crate) fn pin(&self) -> Option<IndexPin> {
@@ -226,6 +219,17 @@ pub(crate) struct MetricsDocument {
 /// change (#1301).
 pub(crate) type ArchitectureMetrics = BTreeMap<DocumentKey, Arc<MetricsDocument>>;
 
+/// A kept build failure that is neither the rules file's nor the stored evidence's, such as a
+/// work bound. It says nothing about what a read finds without the core (#1939).
+#[derive(Debug)]
+pub(crate) struct BuildFailed(String);
+impl std::fmt::Display for BuildFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for BuildFailed {}
+
 /// A failure this revision and rules file will repeat: kept and answered like a result, so
 /// that a read fails as a computed read did. Contention and cancellation are never kept.
 #[derive(Clone, Debug)]
@@ -248,7 +252,7 @@ impl CoreFailure {
         match &self.rule {
             Some(rule) => rule.clone().into(),
             None if self.integrity => SelectedIntegrity(self.message.clone()).into(),
-            None => anyhow::anyhow!("{}", self.message),
+            None => BuildFailed(self.message.clone()).into(),
         }
     }
     /// A build that panicked has no error to keep.
