@@ -1209,12 +1209,12 @@ pub(super) fn attempt(
                     &architecture_labels(&out, semantic),
                     &architecture_labels(&incoming, semantic),
                 )?;
-                Rows::References(
-                    reference_rows(&out, "out", &members)?
-                        .into_iter()
-                        .chain(reference_rows(&incoming, "in", &members)?)
-                        .collect(),
-                )
+                let mut rows = reference_rows(&incoming, "in", &members)?;
+                if compact {
+                    project::importing_files_only(&mut rows, &mut meta["references"]["in"]);
+                }
+                rows.splice(..0, reference_rows(&out, "out", &members)?);
+                Rows::References(rows)
             }
             "rules" => {
                 let mut rows = Vec::new();

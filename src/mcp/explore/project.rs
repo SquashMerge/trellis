@@ -6,7 +6,7 @@ use crate::store::mcp_read::{
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn labels() -> Value {
     json!({"warnings":[],"semanticStatus":[],"partial":false,
@@ -721,6 +721,15 @@ impl Section {
                 meta["labels"]["truncationReason"] = json!(reason);
             }
         }
+        let mut files_cut = false;
+        if let Rows::References(rows) = &self.rows
+            && self.compact
+        {
+            let omitted = importing_files(&rows[range.end..]);
+            meta["references"]["in"]["files"] =
+                json!({"total":importing_files(rows),"omitted":omitted});
+            files_cut = omitted > 0;
+        }
         if next.is_some() && !matches!(self.rows, Rows::Workspace { .. }) && !self.architecture {
             meta["labels"]["partial"] = json!(true);
             meta["labels"]["truncated"] = json!(true);
@@ -742,6 +751,12 @@ impl Section {
         // #1852: last, so that every fit measures the short form.
         if self.compact {
             super::short::section(&mut section, &self.unlisted(&range));
+        }
+        // #1957: after the warning codes, which take a cut as the reason for `partial`. Here
+        // `partial` is only about evidence, and keeps its own code.
+        if files_cut {
+            section["meta"]["labels"]["truncated"] = json!(true);
+            section["meta"]["labels"]["truncationReason"] = json!("response_bytes");
         }
         Ok(section)
     }
@@ -966,6 +981,37 @@ fn merge_labels(sections: &[Value]) -> Result<Value> {
         .filter_map(|language| statuses.remove(*language))
         .collect();
     Ok(combined)
+}
+
+/// #1957: a compact `references` section lists who uses the target, not what the importing
+/// files use: their module and package rows stay in full detail, and the header counts them.
+pub(super) fn importing_files_only(rows: &mut Vec<Value>, header: &mut Value) {
+    let (mut modules, mut packages) = (0, 0);
+    rows.retain(|row| {
+        let count = match row["type"].as_str() {
+            Some("reference_module") => &mut modules,
+            Some("reference_external_package") => &mut packages,
+            _ => return true,
+        };
+        *count += 1;
+        false
+    });
+    let mut left_out = json!({});
+    for (field, count) in [("modules", modules), ("externalPackages", packages)] {
+        if count > 0 {
+            left_out[field] = json!(count);
+        }
+    }
+    header["fullDetailOnly"] = left_out;
+}
+
+/// #1957: how many files have a row with `view:"in"`.
+fn importing_files(rows: &[Value]) -> usize {
+    rows.iter()
+        .filter(|row| row["row"]["view"] == "in")
+        .filter_map(|row| row["row"]["value"]["source"]["path"].as_str())
+        .collect::<BTreeSet<_>>()
+        .len()
 }
 
 /// How a call selects one of an ambiguity answer's endpoint candidates (#1783).
@@ -2256,6 +2302,68 @@ mod tests {
         let mut rows = vec![tagged("endpoint_site", json!({"site":{}}))];
         mark_rows(&mut rows, &json!({"native":null,"references":null}));
         unmarked(&rows, &[]);
+    }
+
+    /// #1957: a page that leaves importing files out says so, and a gap in the evidence keeps
+    /// its own code beside the cut.
+    #[test]
+    fn a_cut_list_of_importing_files_keeps_the_warning_about_its_evidence() {
+        let header = |status: &str| {
+            json!({"referencesVersion":"v","limitations":[],"completeness":{"status":status,"boundSites":0,
+                "unprovenSites":0,"gapDocuments":0,"gapCauses":[],"limits":[]}})
+        };
+        let user = |tag: &str, path: &str| {
+            tagged(
+                tag,
+                json!({"view":"in","value":{"source":{"path":path},"target":{"path":"t.rs"},
+                    "semanticSites":1,"sites":[]}}),
+            )
+        };
+        let section = |status: &str| {
+            let mut meta = meta();
+            meta["references"] = json!({"out":header("complete"),"in":header(status),
+                "users":null});
+            Section {
+                aspect: "references",
+                rows: Rows::References(vec![
+                    user("reference_production", "a.rs"),
+                    user("reference_production", "b.rs"),
+                    user("reference_test", "a.rs"),
+                ]),
+                meta,
+                compact: true,
+                offset: 0,
+                limit: 20,
+                architecture: true,
+                no_file: Vec::new(),
+                pinned: false,
+            }
+        };
+        let tiers = projection::Tiers::default();
+        for (status, partial) in [("partial", true), ("complete", false)] {
+            for (count, omitted) in [(1, 2), (2, 1), (3, 0)] {
+                let page = section(status).project(count, &tiers, 0).unwrap();
+                let labels = &page["meta"]["labels"];
+                let files = &page["meta"]["references"]["in"]["files"];
+                assert_eq!(files, &json!({"total":2,"omitted":omitted}), "{page}");
+                assert_eq!(labels["truncated"], omitted > 0, "{page}");
+                assert_eq!(
+                    labels["truncationReason"],
+                    if omitted > 0 {
+                        json!("response_bytes")
+                    } else {
+                        Value::Null
+                    }
+                );
+                assert_eq!(labels["partial"], partial, "{page}");
+                let codes = if partial {
+                    json!([{"code":"coverageIncomplete"}])
+                } else {
+                    json!([])
+                };
+                assert_eq!(labels["warnings"], codes, "{page}");
+            }
+        }
     }
 
     /// A section of `rows` (each a `tag` row holding `sizes[i]` bytes of padding) as Explore

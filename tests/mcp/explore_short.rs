@@ -77,7 +77,15 @@ pub(super) fn compare(
     success(&compact);
     success(&full);
     for field in ["partial", "truncated"] {
-        if compact["data"]["sections"][0]["page"] == full["data"]["sections"][0]["page"] {
+        let page = |answer: &Value| {
+            let mut page = answer["data"]["sections"][0]["page"].clone();
+            // Full detail alone lists what the importing files use (#1957).
+            if page["nextOffset"].is_null() {
+                page["total"] = json!(null);
+            }
+            page
+        };
+        if page(&compact) == page(&full) {
             assert_eq!(
                 compact.get(field).unwrap_or(&json!(false)),
                 &full[field],
@@ -95,7 +103,7 @@ pub(super) fn compare(
         .as_array()
         .unwrap()
         .iter()
-        .filter(|row| !explore_restore::without_files(row))
+        .filter(|row| !explore_restore::without_files(row) && !explore_restore::importers_row(row))
         .count();
     assert!(count >= detailed, "{arguments}");
     if full["truncated"] == false {

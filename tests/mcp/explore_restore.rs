@@ -12,6 +12,7 @@ pub(super) fn same_section(short: &Value, whole: &Value) {
 }
 
 fn differences(short: &Value, whole: &Value) -> Vec<String> {
+    let whole = &without_importers_rows(short, whole);
     // Languages without files have no row of their own (#1941).
     let rows: Vec<_> = whole["rows"]
         .as_array()
@@ -62,6 +63,74 @@ fn differences(short: &Value, whole: &Value) -> Vec<String> {
         }
     }
     found
+}
+
+/// A module or package row of what the importing files use, which only full detail has (#1957).
+pub(super) fn importers_row(row: &Value) -> bool {
+    ["reference_module", "reference_external_package"].contains(&row["type"].as_str().unwrap())
+        && row["row"]["view"] == "in"
+}
+
+/// #1957: the full section without those rows, with what the compact header says of them, and
+/// the number of importing files, computed from its rows. A full page that is cut can't give
+/// the counts, so the compact ones are taken as they are.
+fn without_importers_rows(short: &Value, whole: &Value) -> Value {
+    let mut whole = whole.clone();
+    if whole["aspect"] != "references" {
+        return whole;
+    }
+    let rows = whole["rows"].as_array().unwrap().clone();
+    let (dropped, mut kept): (Vec<_>, Vec<_>) = rows.into_iter().partition(importers_row);
+    // The first row of the view has its status (#1790).
+    if let Some(list) = dropped.iter().find_map(|row| row["row"].get("list"))
+        && let Some(first) = kept.iter_mut().find(|row| row["row"]["view"] == "in")
+    {
+        first["row"]["list"] = list.clone();
+    }
+    let header = &short["meta"]["references"]["in"];
+    let mut left_out = Map::new();
+    for (field, tag) in [
+        ("modules", "reference_module"),
+        ("externalPackages", "reference_external_package"),
+    ] {
+        let count = dropped.iter().filter(|row| row["type"] == tag).count();
+        if count > 0 {
+            left_out.insert(field.to_owned(), json!(count));
+        }
+    }
+    let after = short["page"]["nextOffset"]
+        .as_u64()
+        .map_or(kept.len(), |next| next as usize);
+    let complete = whole["page"]["offset"] == 0 && whole["page"]["nextOffset"].is_null();
+    let (files, left_out) = if complete {
+        let files = json!({"total":importing(&kept),"omitted":importing(&kept[after..])});
+        (files, Value::Object(left_out))
+    } else {
+        (header["files"].clone(), header["fullDetailOnly"].clone())
+    };
+    whole["page"]["total"] = json!(
+        whole["page"]["total"].as_u64().unwrap()
+            - ["modules", "externalPackages"]
+                .map(|field| left_out[field].as_u64().unwrap_or(0))
+                .iter()
+                .sum::<u64>()
+    );
+    whole["meta"]["references"]["in"]["files"] = files;
+    whole["meta"]["references"]["in"]["fullDetailOnly"] = left_out;
+    if let Some(next) = whole["page"]["nextOffset"].as_u64() {
+        whole["page"]["nextOffset"] = json!(next - dropped.len() as u64);
+    }
+    whole["rows"] = Value::Array(kept);
+    whole
+}
+
+/// How many files have a row with `view:"in"`.
+pub(super) fn importing(rows: &[Value]) -> usize {
+    rows.iter()
+        .filter(|row| row["row"]["view"] == "in")
+        .filter_map(|row| row["row"]["value"]["source"]["path"].as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
 }
 
 /// A full `language` row that has nothing to say but the language's name.
@@ -778,7 +847,12 @@ fn reference_header(detail: &Value, limits: &Value) -> Value {
     );
     header["limits"] = limits.clone();
     header["counts"] = detail["counts"].clone();
-    for field in ["partialFiles", "semanticDocumentStatus"] {
+    for field in [
+        "partialFiles",
+        "semanticDocumentStatus",
+        "files",
+        "fullDetailOnly",
+    ] {
         header[field] = detail[field].clone();
     }
     counted(&mut header);
