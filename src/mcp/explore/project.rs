@@ -812,7 +812,10 @@ impl Section {
     }
 
     fn budget_omission(&self, page: &mut Value, next: usize) -> Value {
-        page["meta"]["labels"]["partial"] = json!(true);
+        // #1744: `partial` of the workspace's apps is only about coverage.
+        if !matches!(self.rows, Rows::Workspace { .. }) {
+            page["meta"]["labels"]["partial"] = json!(true);
+        }
         page["meta"]["labels"]["truncated"] = json!(true);
         page["meta"]["labels"]["truncationReason"] = json!("response_bytes");
         json!({"aspect":self.aspect,"reason":"over_budget","offset":next,

@@ -265,7 +265,7 @@ pub enum UnprovenBinding {
     PointsHere,
     PointsElsewhere,
     NoTarget,
-    /// It has a binding, but not one that currently names a dispatch target.
+    /// Its binding isn't current, or its target isn't located.
     Stale,
 }
 
