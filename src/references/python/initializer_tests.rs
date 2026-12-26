@@ -349,7 +349,7 @@ fn names_a_class_renames_prove_nothing() {
         ("class C:\n    import __P\n", none()),
         ("class C:\n    import __P as p\n", none()),
         ("class C:\n    from P import __n\n", none()),
-        ("class C:\n    from P import ＿＿n\n", none()),
+        ("class C:\n    from P import _＿n\n", none()),
         (
             "class C:\n    def f(self):\n        from __P import n\n",
             none(),
