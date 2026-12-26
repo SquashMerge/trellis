@@ -306,7 +306,7 @@ async fn explore_row_bytes_references_and_members_fit_a_small_page() {
     report("references compact", references);
     report("references full", section(&full, "references"));
     // One page, fitted by its 24 KiB target, of the file's incoming edges from the
-    // sixty caller files. The support modules come first, so take the page with most edges.
+    // sixty caller files. The file's own rows come first, so take the page with most edges.
     let query = |offset: u64| {
         json!({"schemaVersion":1,"kind":"file","target":"src/call_selection.rs",
             "aspects":["references"],"paths":["src/graph_read/**"],"limit":1,"offset":offset})
