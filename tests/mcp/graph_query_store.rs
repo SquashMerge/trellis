@@ -319,7 +319,8 @@ fn sequence_warns_of_possibly_stale_proofs_and_stale_targets() {
         (pin, syntax_id(publisher.native(), "a"))
     };
     let warnings = || {
-        let store = Store::open_for_tests(state.path(), root.path()).unwrap();
+        let store =
+            trellis::testing::retry_admission(|| Store::open_for_tests(state.path(), root.path()));
         let view = store.sequence_at(&seed, pin, false).unwrap().unwrap();
         assert_eq!(
             view.semantic.tier,
