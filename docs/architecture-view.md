@@ -1211,6 +1211,8 @@ also serves an older retained revision: the core it replaced stays readable, and
 revision a page asks for once the head is done. An MCP or CLI read of such a revision computes
 it on the request unless the owner holds it.
 
+*Amended by [#1877: a temporary architecture build failure is retryable](amendments/mcp-readonly-pilot-contract/1877-temporary-build-failure.md): this covers every failure that may pass, not only a panic. The daemon also tries such a build again by itself, and Explore and `trellis_show` don't use the report up.*
+
 ## Summary and detail reads (#448)
 
 `GET architecture` returns what the view draws plus exact counts, not per-site
