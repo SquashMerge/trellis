@@ -20,6 +20,8 @@ pub(super) struct ReadCx<'a> {
             crate::model::IndexPin,
         )>,
     >,
+    /// Whether the last Explore attempt found a rules file (#1940).
+    pub ruled: &'a std::sync::atomic::AtomicBool,
 }
 
 /// The architecture prompt: the rules file and the pinned references evidence.
