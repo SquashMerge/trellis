@@ -4238,7 +4238,7 @@ mod parallel_tests;
 #[cfg(test)]
 mod classification_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 mod python_names_tests;
 
 #[cfg(test)]
