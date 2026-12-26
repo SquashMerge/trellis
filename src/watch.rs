@@ -1,7 +1,7 @@
 //! Advisory, bounded filesystem signals for the verified leader's native work stream.
 //! A signal never proves a snapshot: the leader must capture and verify before clearing it.
 use notify::{
-    Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
+    Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher,
     event::{AccessKind, AccessMode, MetadataKind, ModifyKind},
 };
 use std::{
@@ -580,6 +580,21 @@ type ReaperGate = Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
 #[cfg(test)]
 type TestHook = Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
+/// Create the native watcher of a checkout. notify's defaults suit neither the walk nor
+/// the queue here (#1944). They follow symbolic links, which capture never does (#1601):
+/// where packages link to each other, that watches each package again under every link. They
+/// also report every open, which ingress drops as read-only: watching a directory opens
+/// it, so the recursive walk would queue events for itself. The root itself is watched
+/// even when it is a link.
+fn native_watcher(handler: impl notify::EventHandler) -> notify::Result<RecommendedWatcher> {
+    RecommendedWatcher::new(
+        handler,
+        Config::default()
+            .with_follow_symlinks(false)
+            .with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE),
+    )
+}
+
 /// Hand a native watcher to a reaper. It counts as stranded, and keeps its
 /// slot in `budget`, until its drop returns; if no reaper thread can start it
 /// is leaked and stays counted.
@@ -777,7 +792,7 @@ impl WatchSignals {
         } else if !budget.reserve() {
             (None, Some(WatcherDegradedReason::Budget))
         } else {
-            match notify::recommended_watcher(move |event| native_callback(event)) {
+            match native_watcher(move |event| native_callback(event)) {
                 Ok(mut watcher) => match watcher.watch(&root, RecursiveMode::Recursive) {
                     Ok(()) => (Some(watcher), None),
                     Err(error) => {
@@ -2053,6 +2068,132 @@ mod notify9_tests {
         let mut watch = native(&root);
         fs::remove_dir_all(&root).unwrap();
         wait_urgent(&mut watch, "the root deletion");
+    }
+
+    /// Three packages under `root/packages` that link to each other, and to `outside`,
+    /// through `node_modules`, as a pnpm workspace does (#1944). Returns their sources.
+    ///
+    /// This and its tests are Linux-only. They wait for real OS events, which a loaded Mac
+    /// can drop (#1654), and FSEvents neither walks links nor reports opens.
+    #[cfg(target_os = "linux")]
+    fn linked_packages(root: &Path, outside: &Path) -> Vec<PathBuf> {
+        use std::os::unix::fs::symlink;
+        let packages = ["a", "b", "c"];
+        fs::create_dir_all(outside).unwrap();
+        for package in packages {
+            let scope = root.join("packages").join(package).join("node_modules/@s");
+            fs::create_dir_all(&scope).unwrap();
+            fs::create_dir(scope.join("../../src")).unwrap();
+            symlink(outside, scope.join("outside")).unwrap();
+            for other in packages.iter().filter(|other| **other != package) {
+                symlink(root.join("packages").join(other), scope.join(other)).unwrap();
+            }
+        }
+        let sources: Vec<_> = packages
+            .iter()
+            .map(|package| PathBuf::from(format!("packages/{package}/src/index.js")))
+            .collect();
+        for source in &sources {
+            fs::write(root.join(source), "function before() {}\n").unwrap();
+        }
+        sources
+    }
+
+    /// #1944: the native watcher reports each package's edit at its own path, nothing
+    /// through a link, no link loop, and no opened file. It still reports a close after a
+    /// write.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_native_watcher_follows_no_link_and_reports_no_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let temp = fs::canonicalize(temp.path()).unwrap();
+        let (root, outside) = (temp.join("work"), temp.join("outside"));
+        let sources = linked_packages(&root, &outside);
+        let (sender, events) = mpsc::channel::<notify::Result<Event>>();
+        let mut watcher = native_watcher(sender).unwrap();
+        watcher.watch(&root, RecursiveMode::Recursive).unwrap();
+        // Before the edits: events arrive in order, so one seen through a link
+        // would precede the last edit's.
+        fs::write(outside.join("through-a-link.js"), "function out() {}\n").unwrap();
+        for source in &sources {
+            fs::read(root.join(source)).unwrap();
+            fs::write(root.join(source), "function after() {}\n").unwrap();
+        }
+        let reported = |seen: &[Event], source: &Path| {
+            seen.iter().any(|event| {
+                event.kind == EventKind::Access(AccessKind::Close(AccessMode::Write))
+                    && event.paths.contains(&root.join(source))
+            })
+        };
+        let mut seen = Vec::new();
+        crate::testing::wait_until("every package's edit at its own path", || {
+            for event in events.try_iter() {
+                let event = event.expect("a linked package is not a watcher error");
+                assert!(
+                    !matches!(event.kind, EventKind::Access(AccessKind::Open(_))),
+                    "an opened file was reported: {event:?}"
+                );
+                for path in &event.paths {
+                    let mut dirs = path
+                        .ancestors()
+                        .skip(1)
+                        .filter(|dir| dir.starts_with(&root));
+                    assert!(!dirs.any(Path::is_symlink), "reached by a link: {event:?}");
+                }
+                seen.push(event);
+            }
+            sources.iter().all(|source| reported(&seen, source))
+        });
+    }
+
+    /// #1944: in linked packages the watcher stays healthy, and each edit arrives through
+    /// it at its own path. Nothing here runs a periodic inventory.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn edits_in_linked_packages_arrive_through_a_healthy_watcher() {
+        let temp = tempfile::tempdir().unwrap();
+        let temp = fs::canonicalize(temp.path()).unwrap();
+        let root = temp.join("work");
+        let sources = linked_packages(&root, &temp.join("outside"));
+        let mut watch = native(&root);
+        for source in &sources {
+            fs::write(root.join(source), "function after() {}\n").unwrap();
+        }
+        crate::testing::wait_until("the edits in linked packages", || {
+            let paths = watch.drain().paths;
+            assert!(watch.watching(), "the watcher degraded");
+            sources.iter().all(|source| paths.contains(source))
+        });
+    }
+
+    /// #1944: a checkout whose root is a symbolic link, or lies below one, is still
+    /// watched, with directories created later. This guards the root when links are not followed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_root_reached_through_a_link_is_watched() {
+        let temp = tempfile::tempdir().unwrap();
+        let temp = fs::canonicalize(temp.path()).unwrap();
+        fs::create_dir_all(temp.join("real/work/src")).unwrap();
+        std::os::unix::fs::symlink(temp.join("real/work"), temp.join("root")).unwrap();
+        std::os::unix::fs::symlink(temp.join("real"), temp.join("parent")).unwrap();
+        for (index, root) in ["root", "parent/work"].iter().enumerate() {
+            let root = temp.join(root);
+            let mut watch = native(&root);
+            let edited = PathBuf::from(format!("src/edited{index}.js"));
+            fs::write(root.join(&edited), "function edited() {}\n").unwrap();
+            crate::testing::wait_until("an edit below a linked root", || {
+                watch.drain().paths.contains(&edited)
+            });
+            let new_dir = PathBuf::from(format!("new{index}"));
+            fs::create_dir(root.join(&new_dir)).unwrap();
+            // A file written before its new directory is watched is not reported: the
+            // directory's own event covers it. Write until the watch is in place.
+            let later = new_dir.join("later.js");
+            crate::testing::wait_until("an edit in a new directory", || {
+                fs::write(root.join(&later), "function later() {}\n").unwrap();
+                watch.drain().paths.contains(&later)
+            });
+        }
     }
 
     const LIMIT_CHILD: &str = "TRELLIS_TEST_OPEN_FILE_LIMIT_CHILD";
