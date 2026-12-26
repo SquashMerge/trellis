@@ -94,6 +94,24 @@ pub(crate) fn bind_call(snapshot: &mut Snapshot, path: &str, callee: &str, to: (
     bind_call_with(snapshot, path, callee, outcome, SemanticMetadata::default());
 }
 
+/// Binds every call of `path` whose callee is `callee`.
+pub(crate) fn bind_calls(snapshot: &mut Snapshot, path: &str, callee: &str, to: (&str, &str)) {
+    let outcome = target(snapshot, to.0, to.1);
+    let index = document(snapshot, path);
+    let doc = &mut snapshot.documents[index];
+    let calls = doc
+        .calls
+        .iter()
+        .filter(|call| call.spelling.as_deref() == Some(callee));
+    let bound: Vec<_> = calls
+        .map(|call| {
+            let range = call.callee_range.clone().unwrap_or(call.range.clone());
+            anchor(range, Some(call.id.clone()), outcome.clone())
+        })
+        .collect();
+    doc.semantic.anchors.extend(bound);
+}
+
 /// A type-role binding of the `nth` occurrence of `leaf` in `path`.
 fn bind_type(snapshot: &mut Snapshot, path: &str, leaf: &str, nth: usize, to: (&str, &str)) {
     let outcome = target(snapshot, to.0, to.1);

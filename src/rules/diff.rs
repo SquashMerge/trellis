@@ -5,9 +5,13 @@
 //! A deviation is `new` or `fixed` only when the source file's evidence on the side that lacks
 //! it is at least as good as on the side that has it; otherwise the change is `unconfirmed`,
 //! with the reasons. Missing evidence never makes a deviation look fixed (or new).
+use super::places::{Places, pairs};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 pub const DIFF_VERSION: &str = "rules-diff:v1";
 
@@ -64,6 +68,9 @@ pub(crate) struct DiffSide<'a> {
 /// [`DiffFacts`] a core keeps, and the semantic standing of every document.
 pub(crate) struct FactsSide<'a> {
     pub(crate) facts: &'a DiffFacts,
+    /// #1908: the places of this side's declarations, which only a diff across two worktrees
+    /// reads.
+    pub(crate) places: &'a [Arc<Places>],
     pub(crate) standing: &'a BTreeMap<DocumentPath, SemanticStanding>,
     /// #1459: the worktree root of this side, in a diff across two worktrees; `None` when both
     /// sides are revisions of one checkout. Its explain hints name it.
@@ -78,7 +85,8 @@ pub(crate) struct FactsSide<'a> {
 }
 
 /// A rule instance's identity across revisions: the portable exception key for pairs, and
-/// the declaration's SID for a declaration rule. Sorted by source path first.
+/// the declaration's SID for a declaration rule, paired across worktrees by
+/// [`SideView::pair_with`]. Sorted by source path first.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
     source_path: String,
@@ -138,6 +146,8 @@ pub(crate) struct DiffFacts {
 /// One side of one diff: its facts, and what this diff adds to them.
 struct SideView<'a> {
     facts: &'a DiffFacts,
+    /// #1908: the entries of the base worktree, under the later side's SIDs.
+    paired: Option<BTreeMap<Key, &'a Entry>>,
     /// #1273: the guards of the side's checkout-wide check, when the read is scoped.
     wide: Option<Guards>,
     /// #1269: as the lacking side, whether each package's declarations lost a prerequisite
@@ -460,6 +470,7 @@ impl<'a> SideView<'a> {
     fn of(side: &FactsSide<'a>, check: &mut impl FnMut() -> Result<()>) -> Result<Self> {
         Ok(Self {
             facts: side.facts,
+            paired: None,
             wide: side
                 .guards
                 .map(|wide| Guards::of(wide, check))
@@ -471,6 +482,45 @@ impl<'a> SideView<'a> {
         })
     }
 
+    /// #1908: gives this base worktree's instances `head`'s SIDs where both sides have an
+    /// instance of the same rule for one declaration, as [`pairs`] pairs them.
+    fn pair_with(
+        &mut self,
+        places: &[Arc<Places>],
+        head: (&DiffFacts, &[Arc<Places>]),
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let there = pairs(places, head.1, check)?;
+        let mut paired = BTreeMap::new();
+        for (key, entry) in &self.facts.entries {
+            check()?;
+            let mut key = key.clone();
+            if let Some(sid) = there.get(key.sid.as_str()) {
+                let own = std::mem::replace(&mut key.sid, (*sid).to_owned());
+                if !head.0.entries.contains_key(&key) {
+                    key.sid = own;
+                }
+            }
+            paired.insert(key, entry);
+        }
+        self.paired = Some(paired);
+        Ok(())
+    }
+
+    fn entry(&self, key: &Key) -> Option<&'a Entry> {
+        match &self.paired {
+            Some(paired) => paired.get(key).copied(),
+            None => self.facts.entries.get(key),
+        }
+    }
+
+    fn keys(&self) -> Vec<&Key> {
+        match &self.paired {
+            Some(paired) => paired.keys().collect(),
+            None => self.facts.entries.keys().collect(),
+        }
+    }
+
     /// What the change guards compare, checkout-wide (#1273).
     fn guards(&self) -> &Guards {
         self.wide.as_ref().unwrap_or(&self.facts.guards)
@@ -478,13 +528,12 @@ impl<'a> SideView<'a> {
 
     /// An unexcepted production deviation.
     fn deviates(&self, key: &Key) -> bool {
-        self.entries
-            .get(key)
+        self.entry(key)
             .is_some_and(|entry| entry.status == "deviates" && !entry.excepted)
     }
 
     fn excepted(&self, key: &Key) -> bool {
-        self.entries.get(key).is_some_and(|entry| entry.excepted)
+        self.entry(key).is_some_and(|entry| entry.excepted)
     }
 
     /// Whether a manifest a declaration of `destination` (as `has` describes it) needs
@@ -553,7 +602,7 @@ fn reasons(key: &Key, has: &SideView<'_>, lacks: &SideView<'_>) -> Vec<&'static 
     if key.rule == UNASSIGNED {
         return Vec::new();
     }
-    let entry = &has.entries[key];
+    let entry = has.entry(key).expect("the side has the instance");
     // #1269: a dependency declaration follows from the manifests alone, never from the source
     // file's references or semantic evidence, so weaker source evidence on the other side
     // cannot hide it: it is new or fixed when the member's manifest, and (#1569) its own
@@ -569,8 +618,7 @@ fn reasons(key: &Key, has: &SideView<'_>, lacks: &SideView<'_>) -> Vec<&'static 
     let source = (key.source_language.clone(), key.source_path.clone());
     let mut reasons = Vec::new();
     if lacks
-        .entries
-        .get(key)
+        .entry(key)
         .is_some_and(|other| other.status == "unknown")
     {
         reasons.push("unknown");
@@ -622,7 +670,7 @@ fn reasons(key: &Key, has: &SideView<'_>, lacks: &SideView<'_>) -> Vec<&'static 
 
 /// One side's view of an identity: its status, whether excepted, and its reference count.
 fn side_value(context: &SideView<'_>, key: &Key) -> Value {
-    context.entries.get(key).map_or(Value::Null, |entry| {
+    context.entry(key).map_or(Value::Null, |entry| {
         json!({"status":entry.status,"excepted":entry.excepted,"referenceCount":entry.references})
     })
 }
@@ -663,7 +711,7 @@ fn change(
     from: &SideView<'_>,
     extra: Option<(&str, Vec<&'static str>)>,
 ) -> Result<Value> {
-    let entry = &from.entries[key];
+    let entry = from.entry(key).expect("the side has the instance");
     let instance = &entry.instance;
     let mut value = json!({
         "rule": key.rule,
@@ -684,8 +732,7 @@ fn change(
     let hint = if from.explain {
         Some((from, instance))
     } else {
-        base.entries
-            .get(key)
+        base.entry(key)
             .filter(|_| base.explain)
             .map(|entry| (base, &entry.instance))
     };
@@ -724,6 +771,7 @@ impl<'a> DiffSide<'a> {
     fn with_facts(self, facts: &'a DiffFacts) -> FactsSide<'a> {
         FactsSide {
             facts,
+            places: &[],
             standing: self.standing,
             workspace: self.workspace,
             guards: self.guards,
@@ -746,9 +794,13 @@ pub(crate) fn diff_facts(
     let base_workspace = base
         .workspace
         .map(|root| json!({"root": root, "rulesFile": base.facts.rules_file}));
-    let base = SideView::of(&base, check)?;
+    let (base_places, head_places) = (base.places, head.places);
+    let mut base = SideView::of(&base, check)?;
     let head = SideView::of(&head, check)?;
-    let keys: BTreeSet<&Key> = base.entries.keys().chain(head.entries.keys()).collect();
+    if base_workspace.is_some() {
+        base.pair_with(base_places, (head.facts, head_places), check)?;
+    }
+    let keys: BTreeSet<&Key> = base.keys().into_iter().chain(head.keys()).collect();
     let (mut new, mut fixed, mut unconfirmed, mut unchanged, mut exceptions) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for key in keys {
@@ -868,4 +920,4 @@ const LIMITATIONS: [&str; 4] = [
 
 /// The first limitation of a diff across two worktrees (#1459), in place of the one-checkout
 /// rules file's.
-const ACROSS_WORKTREES: &str = "Each worktree's revision is evaluated under that worktree's own .trellis/rules.toml, read once: a rules edit between them is part of the difference.";
+const ACROSS_WORKTREES: &str = "Each worktree's revision is evaluated under that worktree's own .trellis/rules.toml, read once: a rules edit between them is part of the difference. A [[rules]] instance is compared by where its declaration is written (file, kind, name and what is around it), so unchanged can mean another declaration at the same place.";

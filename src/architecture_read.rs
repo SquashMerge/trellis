@@ -1203,9 +1203,16 @@ impl EvidenceResponse {
         }
         let [before, after] = <[Arc<crate::rules::DiffFacts>; 2]>::try_from(evaluated)
             .map_err(|_| anyhow::anyhow!("rules diff evaluates two revisions"))?;
+        // #1908: only a diff across two worktrees pairs declarations by their places.
+        let (mut before_places, mut after_places) = (Vec::new(), Vec::new());
+        if base.workspace.is_some() {
+            before_places = base.core.rules(base.config)?.places(&mut *check)?;
+            after_places = head.core.rules(head.config)?.places(&mut *check)?;
+        }
         crate::rules::diff_facts(
             crate::rules::FactsSide {
                 facts: &before,
+                places: &before_places,
                 standing: base.core.semantic_standing(),
                 workspace: base.workspace,
                 guards: wide.first(),
@@ -1213,6 +1220,7 @@ impl EvidenceResponse {
             },
             crate::rules::FactsSide {
                 facts: &after,
+                places: &after_places,
                 standing: head.core.semantic_standing(),
                 workspace: head.workspace,
                 guards: wide.get(1),

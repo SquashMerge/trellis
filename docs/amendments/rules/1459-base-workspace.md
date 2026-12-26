@@ -24,6 +24,7 @@ worktrees is therefore part of the difference: a pair the head's file newly exce
 `fixed` (its `head` side says `excepted:true`), and a pair it newly forbids is `new`.
 Identity, classification and the evidence conditions are #1373's unchanged; `paths` select
 the same sources on both sides.
+*Amended by [#1908: a declaration rule's instances pair across worktrees](1908-declarations-across-worktrees.md): a declaration is identified by its place in the file, not by its SID.*
 
 The base worktree is a normal checkout to the daemon. It is resolved, attached and activated
 as an MCP `workspace` selection is (#839), so a worktree the daemon has not seen before is
@@ -70,3 +71,4 @@ The answer is #1373's, with these differences when the base is another worktree:
   *Amended by [#1744: usage text for Explore, search and show](../mcp-readonly-pilot-contract/1744-usage-text.md): the call is `trellis_explore` on the rule, and a later side older than its checkout's head has none.*
 - The first `limitations` entry says that each worktree's revision is evaluated under its own
   rules file.
+  *Amended by [#1908: a declaration rule's instances pair across worktrees](1908-declarations-across-worktrees.md): it also says how a declaration-rule instance is compared.*
