@@ -2072,6 +2072,10 @@ mod notify9_tests {
 
     /// Three packages under `root/packages` that link to each other, and to `outside`,
     /// through `node_modules`, as a pnpm workspace does (#1944). Returns their sources.
+    ///
+    /// This and its tests are Linux-only. They wait for real OS events, which a loaded Mac
+    /// can drop (#1654), and FSEvents neither walks links nor reports opens.
+    #[cfg(target_os = "linux")]
     fn linked_packages(root: &Path, outside: &Path) -> Vec<PathBuf> {
         use std::os::unix::fs::symlink;
         let packages = ["a", "b", "c"];
@@ -2096,8 +2100,9 @@ mod notify9_tests {
     }
 
     /// #1944: the native watcher reports each package's edit at its own path, nothing
-    /// through a link, no link loop, and no opened file. On Linux it still reports a close
-    /// after a write.
+    /// through a link, no link loop, and no opened file. It still reports a close after a
+    /// write.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_native_watcher_follows_no_link_and_reports_no_open() {
         let temp = tempfile::tempdir().unwrap();
@@ -2107,7 +2112,7 @@ mod notify9_tests {
         let (sender, events) = mpsc::channel::<notify::Result<Event>>();
         let mut watcher = native_watcher(sender).unwrap();
         watcher.watch(&root, RecursiveMode::Recursive).unwrap();
-        // Before the edits: on Linux events arrive in order, so one seen through a link
+        // Before the edits: events arrive in order, so one seen through a link
         // would precede the last edit's.
         fs::write(outside.join("through-a-link.js"), "function out() {}\n").unwrap();
         for source in &sources {
@@ -2116,12 +2121,8 @@ mod notify9_tests {
         }
         let reported = |seen: &[Event], source: &Path| {
             seen.iter().any(|event| {
-                event.paths.contains(&root.join(source))
-                    && if cfg!(target_os = "linux") {
-                        event.kind == EventKind::Access(AccessKind::Close(AccessMode::Write))
-                    } else {
-                        !matches!(event.kind, EventKind::Access(_))
-                    }
+                event.kind == EventKind::Access(AccessKind::Close(AccessMode::Write))
+                    && event.paths.contains(&root.join(source))
             })
         };
         let mut seen = Vec::new();
@@ -2147,6 +2148,7 @@ mod notify9_tests {
 
     /// #1944: in linked packages the watcher stays healthy, and each edit arrives through
     /// it at its own path. Nothing here runs a periodic inventory.
+    #[cfg(target_os = "linux")]
     #[test]
     fn edits_in_linked_packages_arrive_through_a_healthy_watcher() {
         let temp = tempfile::tempdir().unwrap();
@@ -2165,7 +2167,8 @@ mod notify9_tests {
     }
 
     /// #1944: a checkout whose root is a symbolic link, or lies below one, is still
-    /// watched, with directories created later, though links inside it are not followed.
+    /// watched, with directories created later. This guards the root when links are not followed.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_root_reached_through_a_link_is_watched() {
         let temp = tempfile::tempdir().unwrap();
