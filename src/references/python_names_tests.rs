@@ -3,7 +3,7 @@ use super::*;
 use incremental_tests::{full, replay};
 use parallel_tests::snapshot_of;
 
-const PATHS: [&str; 7] = [
+const PATHS: [&str; 9] = [
     "from P import n",
     "from P import g, n",
     "from P import g",
@@ -11,6 +11,8 @@ const PATHS: [&str; 7] = [
     "import P",
     "if x: from P import n",
     "from P . Q import n, missing",
+    "class C: from P import __n, n",
+    "class C: import __P",
 ];
 
 /// One importing file per statement of [`PATHS`], beside the package.
@@ -28,6 +30,7 @@ fn fixture() -> Snapshot {
     files.push(("P/n.py", ""));
     files.push(("P/Q/__init__.py", ""));
     files.push(("P/Q/n.py", ""));
+    files.push(("__P/__init__.py", ""));
     snapshot_of(&files)
 }
 
@@ -129,6 +132,8 @@ fn evidence_on_a_package_path_never_replaces_its_imported_names() {
         (2, (vec![], unproved(), 0, (0, 1))),
         (5, (vec![], conditional, 0, (0, 1))),
         (6, (vec!["P/Q/n.py".to_owned()], unproved(), 0, (0, 1))),
+        (7, (submodule(), unproved(), 0, (0, 1))),
+        (8, (vec![], unproved(), 0, (0, 1))),
     ];
     for (index, expected) in &names {
         assert_eq!(&answer(&plain, &format!("use{index}.py")), expected);

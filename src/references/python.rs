@@ -32,6 +32,8 @@ struct Import {
     star: bool,
     module_scope: bool,
     uncertain: bool,
+    /// In a class, with a part Python renames there: `__n` in `class C` is `_C__n`.
+    private: bool,
 }
 #[derive(Clone)]
 enum BindingKind {
@@ -1133,6 +1135,16 @@ impl Resolver<'_> {
         work: &mut Work,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<SiteResolution> {
+        if import.private {
+            return Ok(SiteResolution {
+                per_name: true,
+                ..SiteResolution::unknown(if import.uncertain {
+                    "python_conditional_import"
+                } else {
+                    "python_imported_name_unproved"
+                })
+            });
+        }
         let path = self.path(document, import, work, check)?;
         let layout = match &path {
             Some(path) => self.layout(&self.source_sets[&document], path, work, check)?,
@@ -1444,6 +1456,7 @@ fn import_nodes(
         };
         charge(module.end_byte() - module.start_byte(), work, check)?;
         let (dots, path) = import_path(doc, module);
+        let private_path = path.iter().any(|part| is_private(part)) && in_class(node);
         let mut cursor = node.walk();
         let star = node
             .named_children(&mut cursor)
@@ -1461,6 +1474,7 @@ fn import_nodes(
                 star: true,
                 module_scope,
                 uncertain,
+                private: private_path,
             });
         } else {
             let mut cursor = node.walk();
@@ -1476,6 +1490,7 @@ fn import_nodes(
                     start: module.start_byte(),
                     end: module.end_byte(),
                     path: path.clone(),
+                    private: private_path || (is_private(&name) && in_class(node)),
                     dots,
                     name: Some(name),
                     alias,
@@ -1492,6 +1507,7 @@ fn import_nodes(
             owner_step(work, check)?;
             let (name, alias) = import_name(doc, item);
             let source = item.child_by_field_name("name").unwrap_or(item);
+            let path = import_path(doc, source).1;
             charge(
                 name.len() + alias.as_ref().map_or(0, String::len),
                 work,
@@ -1500,7 +1516,8 @@ fn import_nodes(
             result.push(Import {
                 start: source.start_byte(),
                 end: source.end_byte(),
-                path: import_path(doc, source).1,
+                private: path.iter().any(|part| is_private(part)) && in_class(node),
+                path,
                 dots: 0,
                 name: None,
                 alias,
@@ -1512,6 +1529,15 @@ fn import_nodes(
         }
     }
     Ok(result)
+}
+/// Whether Python renames `name` inside a class.
+fn is_private(name: &str) -> bool {
+    crate::native_evidence::lookup("python", name)
+        .is_ok_and(|name| name.starts_with("__") && !name.ends_with("__"))
+}
+fn in_class(node: Node<'_>) -> bool {
+    std::iter::successors(node.parent(), Node::parent)
+        .any(|parent| parent.kind() == "class_definition")
 }
 /// The leading dots and the names of an import's module path, as Python compares names: the
 /// source may space the dots, or spell a name in another Unicode form.

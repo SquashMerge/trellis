@@ -92,8 +92,8 @@ const FORMS: &[(&str, Proves)] = &[
     ("from . import o as n", Initializer),
     ("# -*- coding: utf-8 -*-\nn = 1", Initializer),
     ("n = 1\nfrom .o import *", Unproved),
-    // In a class, `global __n` binds a mangled name: the whole initializer is out.
-    ("class C:\n global __n\n __n = 42", Unproved),
+    // In a class, `__n` is `_C__n`, another name.
+    ("class C:\n global __n\n __n = 42", Submodule),
     // Reads and unrelated bindings leave the submodule alone.
     (
         "import os\nx: int = os.n(n=1)[n:2]\n@x.n\ndef f(a=n) -> n: return [n for a in n]",
@@ -142,6 +142,10 @@ const FORMS: &[(&str, Proves)] = &[
     ("n = 1\nprint 1", Unproved),
     ("print >>f, 1", Unproved),
     ("def f():\n print 1", Unproved),
+    // Newer syntax leaves an unrelated name alone.
+    ("try: pass\nexcept* E as m: pass", Submodule),
+    ("try: pass\nexcept* E: pass\nn = 1", Initializer),
+    ("from . import n as 𝐧", Submodule),
     ("from __future__ import annotations", Submodule),
     ("from __future__ import annotations\nn = 1", Initializer),
     ("from . \\\n import (n, # here\n o)", Submodule),
@@ -318,6 +322,89 @@ fn imported_names_are_compared_as_python_identifiers() {
     ] {
         assert_eq!(single(&files, text), expected, "{text}");
     }
+}
+
+/// Python renames `__n` inside `class C` to `_C__n`, in an import as elsewhere.
+#[test]
+fn names_a_class_renames_prove_nothing() {
+    let files = [
+        ("P/__init__.py", "__n = 1\n_C__m = 1\n"),
+        ("P/a.py", ""),
+        ("P/_C__n.py", ""),
+        ("__P/__init__.py", ""),
+        ("__P/n.py", ""),
+        ("_C__P/__init__.py", ""),
+        ("_C__P/n.py", ""),
+        (
+            "Q/__init__.py",
+            "import Q\nclass C:\n    def __init__(self): self.__x = 1\n    Q.__n = 42\n",
+        ),
+        ("Q/_C__n.py", ""),
+        ("Q/_n_.py", ""),
+        ("Q/a.py", ""),
+    ];
+    let none = || (Vec::new(), UNPROVED);
+    for (text, expected) in [
+        ("class C:\n    from __P import n\n", none()),
+        ("class C:\n    import __P\n", none()),
+        ("class C:\n    import __P as p\n", none()),
+        ("class C:\n    from P import __n\n", none()),
+        ("class C:\n    from P import ＿＿n\n", none()),
+        (
+            "class C:\n    def f(self):\n        from __P import n\n",
+            none(),
+        ),
+        (
+            "class C:\n    from P import __n, a\n",
+            (paths(&["P/a.py"]), UNPROVED),
+        ),
+        (
+            "class C:\n    if x:\n        from __P import n\n",
+            (Vec::new(), Some("python_conditional_import")),
+        ),
+        (
+            "class C:\n    from P import a\n",
+            (paths(&["P/a.py"]), None),
+        ),
+        ("from __P import n\n", (paths(&["__P/n.py"]), None)),
+        ("import __P\n", (paths(&["__P/__init__.py"]), None)),
+        ("from P import __n\n", (paths(&["P/__init__.py"]), None)),
+        // The package can bind such a name out of sight, whatever its initializer shows.
+        ("from P import _C__n\n", none()),
+        ("from P import _C__m\n", none()),
+        ("from Q import _C__n\n", none()),
+        (
+            "from Q import a, _n_\n",
+            (paths(&["Q/_n_.py", "Q/a.py"]), None),
+        ),
+    ] {
+        assert_eq!(single(&files, text), expected, "{text}");
+    }
+}
+
+/// A grammar update can't add a node kind that the reader has not been taught.
+#[test]
+fn the_reader_accounts_for_every_node_kind_of_the_grammar() {
+    let left_out = [
+        ("chevron", "part of Python 2's `print >>f`"),
+        (
+            "exec_statement",
+            "Python 2: runs code the syntax does not show",
+        ),
+        ("print_statement", "Python 2"),
+        ("wildcard_import", "binds names it does not show"),
+    ];
+    let language: tree_sitter::Language = tree_sitter_python::LANGUAGE.into();
+    let kinds: std::collections::BTreeSet<_> = (0..language.node_kind_count() as u16)
+        .filter(|id| language.node_kind_is_named(*id) && language.node_kind_is_visible(*id))
+        .filter_map(|id| language.node_kind_for_id(id))
+        .collect();
+    let known: std::collections::BTreeSet<_> = initializer::KINDS
+        .into_iter()
+        .chain(left_out.map(|(kind, _)| kind))
+        .collect();
+    assert_eq!(kinds, known);
+    assert!(initializer::KINDS.is_sorted());
 }
 
 /// The names of one statement share one site: every proved name's target, in any order, and

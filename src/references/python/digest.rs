@@ -18,6 +18,7 @@ fn import(encoder: &mut Encoder, document: usize, import: &Import) {
         star,
         module_scope,
         uncertain,
+        private,
     } = import;
     encoder.position(document, *start);
     encoder.position(document, *end);
@@ -29,6 +30,7 @@ fn import(encoder: &mut Encoder, document: usize, import: &Import) {
     encoder.flag(*star);
     encoder.flag(*module_scope);
     encoder.flag(*uncertain);
+    encoder.flag(*private);
 }
 
 fn binding(encoder: &mut Encoder, document: usize, binding: &Binding) {
@@ -382,6 +384,7 @@ mod tests {
             star: false,
             module_scope: true,
             uncertain: false,
+            private: false,
         };
         let unit = Unit {
             imports: vec![import],
@@ -490,6 +493,7 @@ mod tests {
             |c| import(c).star = true,
             |c| import(c).module_scope = false,
             |c| import(c).uncertain = true,
+            |c| import(c).private = true,
             |c| unit(c).bindings.clear(),
             |c| {
                 let value = unit(c).bindings.remove("go").unwrap();
