@@ -3,6 +3,26 @@
 - **Status:** owner-approved 2026-10-23.
 - **Scope:** the Stage 1 conformance corpus package ([#9](https://github.com/SquashMerge/trellis/issues/9)): the [#26](https://github.com/SquashMerge/trellis/issues/26) checker's capture rules, and the language corpora [#27](https://github.com/SquashMerge/trellis/issues/27)–[#30](https://github.com/SquashMerge/trellis/issues/30) and their ratification in [#31](https://github.com/SquashMerge/trellis/issues/31). It amends the captured-executable wording of [contract v1](../contract-v1.md) (`Producer.executableHash`, `SemanticBasis.producerHash`). Identifier derivations, record shapes, freshness rules and the production index are unchanged.
 
+> **Summary (not part of the contract).** Sets how Trellis pins semantic producers, records per-target versions in the hardware profile, and checks conformance corpora.
+> - Producer binaries stay outside Git; upgrades require updating the hardware profile and re-qualifying each target.
+> - Python now uses Pyrefly instead of `scip-python`, and `rust-analyzer` follows `rust-toolchain.toml`.
+> - Later amendments apply; they are linked at the rule or written into the page.
+> The rules below win.
+
+**Contents**
+- [Decision](#decision)
+- [Rationale for decision 2](#rationale-for-decision-2)
+- [Mechanics](#mechanics)
+- [Amendment 1 (2026-10-23): outcome floors](#amendment-1-2026-10-23-outcome-floors)
+- [Amendment 2 (2026-10-23): hardware profile shape check](#amendment-2-2026-10-23-hardware-profile-shape-check)
+- [Amendment 3 (2026-10-23): production native captures](#amendment-3-2026-10-23-production-native-captures)
+- [Amendment 4 (2026-10-24): production capability reports](#amendment-4-2026-10-24-production-capability-reports)
+- [Amendment 5 (2026-10-24): native reference sites and import aliases](#amendment-5-2026-10-24-native-reference-sites-and-import-aliases)
+- [Amendment 6 (2026-10-31): one rust-analyzer pin per target](#amendment-6-2026-10-31-one-rust-analyzer-pin-per-target)
+- [Amendment 7 (2026-11-07): TypeScript corpus](#amendment-7-2026-11-07-typescript-corpus)
+- [Amendment 8 (2026-11-15): a run records the version its verified binary reports](#amendment-8-2026-11-15-a-run-records-the-version-its-verified-binary-reports)
+- [Amendment 9 (2026-11-28): rust-analyzer runs on the repository toolchain](#amendment-9-2026-11-28-rust-analyzer-runs-on-the-repository-toolchain)
+
 ## Decision
 
 1. **Per-language outcome floors are amended by [Amendment 1](#amendment-1-2026-10-23-outcome-floors).** The corpus floors in the [toolkit README](../../../tools/semantic-contract/README.md) apply to every `profile:"corpus"` fixture. The producer feasibility trial (evidence kept outside the repository, at `trellis-evidence/corpus-trial/README.md`) informed the amendment below. Later floor changes are recorded as further amendments to this decision, not by editing the floors in place.

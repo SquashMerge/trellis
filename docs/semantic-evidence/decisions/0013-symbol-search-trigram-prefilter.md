@@ -12,6 +12,11 @@
 - **Publication fill amendment (#1246):** Amended 2026-11-21 (owner, #1246): insert triggers removed; each publication fills the trigram tables explicitly in its own transaction. The tables, their contents, queries and output are unchanged. See *Storage and maintenance*.
 - **Compatibility:** none needed for disposable derived indexes. The new tables change the index format, so the index schema version changes and existing indexes are recreated, not migrated. Removing the insert triggers (#1246) advances the schema to 44 the same way.
 
+> **Summary (not part of the contract).** Adds SQLite trigram indexes on lowercased symbol names to speed up literal symbol search without changing results.
+> - Every candidate is still checked literally so search results stay identical to a full scan.
+> - Publication fills the trigram tables explicitly instead of using insert triggers, as amended below.
+> The rules below win.
+
 ## Decision
 
 1. **The tables.** Each FTS5 table uses `tokenize='trigram case_sensitive 1'` and holds an ASCII-`lower`ed copy of each symbol's **name only**. IDs are not indexed.

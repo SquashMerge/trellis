@@ -1,5 +1,11 @@
 # Source and member navigation
 
+> **Summary (not part of the contract).** How Trellis jumps between source lines, class members, and diagrams. For everyday use, see [Source and member navigation](member-navigation.md).
+> - Lookups read only the pinned cached snapshot, never live disk files.
+> - Only measured declarations and resolved calls open diagrams.
+> - Back navigation stays in memory and never puts source or tokens in browser history.
+> The rules below win.
+
 User wants source view -> classes/methods (context menu) and class members -> declared types/methods.
 Use cached revision-bound evidence, not bare-name grep guesses. No repository execution, dependencies,
 providers, reindex/schema change or changes to inspected repositories.

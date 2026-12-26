@@ -4,6 +4,43 @@
 
 **Status:** prospective, review-complete contract for ratification. It is not a deployed API, storage schema, or production-ID migration. **Proposed amendment:** [Decision 0003](decisions/0003-per-document-occurrence-ids.md) makes occurrence identity per document version and extraction context (`occ:v2`, the only occurrence form) and moves the "never crosses revisions" guarantee onto revision-scoped semantic validity.
 
+> **Summary (not part of the contract).** Core contract for Trellis's static code facts, symbol identities, semantic imports, freshness, and call-graph answers.
+> - Answers are pinned to one snapshot; older evidence shown while imports catch up is labelled, never fresh. No call graph claims runtime completeness.
+> - A malformed producer artifact is rejected whole. Valid but incomplete evidence is published with gaps stated.
+> - Later amendments apply; they are linked at the rule or written into the page.
+> The rules below win.
+
+**Contents**
+- [Native-first publication and older-basis reads (#620)](#native-first-publication-and-older-basis-reads-620)
+- [Shared semantic payloads (#680; Decision 0021)](#shared-semantic-payloads-680-decision-0021)
+- [Conventions and shared types](#conventions-and-shared-types)
+- [Identity and coverage](#identity-and-coverage)
+- [#279 amendment: production measurement capabilities](#279-amendment-production-measurement-capabilities)
+- [Basis and freshness](#basis-and-freshness)
+- [Publication-time rejoin of captured SCIP evidence (#11A)](#publication-time-rejoin-of-captured-scip-evidence-11a)
+- [Records and bindings](#records-and-bindings)
+- [Measured anchor joins](#measured-anchor-joins)
+- [#279 amendment: native identifier-site candidates](#279-amendment-native-identifier-site-candidates)
+- [#519 amendment: Rust expression macros](#519-amendment-rust-expression-macros)
+- [#1234 amendment: Rust enum variants and associated types](#1234-amendment-rust-enum-variants-and-associated-types)
+- [TypeScript amendment (#683; Decision 0020)](#typescript-amendment-683-decision-0020)
+- [Owner-ratified call and control owners (#801)](#owner-ratified-call-and-control-owners-801)
+- [Interface evidence amendment (#788)](#interface-evidence-amendment-788)
+- [Interface evidence amendment: JavaScript and TypeScript (#855)](#interface-evidence-amendment-javascript-and-typescript-855)
+- [Interface evidence amendment: Rust actix-web and reqwest (#858)](#interface-evidence-amendment-rust-actix-web-and-reqwest-858)
+- [Interface evidence amendment: Python (#856)](#interface-evidence-amendment-python-856)
+- [Interface evidence amendment: Java (#857)](#interface-evidence-amendment-java-857)
+- [Interface evidence amendment: Sequence hops (#853)](#interface-evidence-amendment-sequence-hops-853)
+- [Owner-ratified native-v9 correction: Java varargs](#owner-ratified-native-v9-correction-java-varargs)
+- [Lookup and reference roles](#lookup-and-reference-roles)
+- [Dispatch](#dispatch)
+- [Canonical bytes](#canonical-bytes)
+- [Stable identifiers](#stable-identifiers)
+- [Durable anchors](#durable-anchors)
+- [Rooted graph answers](#rooted-graph-answers)
+- [Artifact validity and failure disposition](#artifact-validity-and-failure-disposition)
+- [Review checklist](#review-checklist)
+
 This contract describes static evidence measured from one immutable source snapshot. It never claims an execution trace, runtime reachability, or a runtime-complete call graph. All fields are required. A `?` means the field is present and may be `null`; arrays are present and non-null. A v1 consumer rejects unknown fields.
 
 

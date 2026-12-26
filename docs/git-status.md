@@ -1,5 +1,11 @@
 # Read-only Git status
 
+> **Summary (not part of the contract).** How Trellis reads live Git branch, upstream, changed-file, and diff state for a selected checkout.
+> - Git reads are strictly read-only and never run repository hooks, filters, credential helpers, or external diff tools.
+> - Status and diffs are live Git observations, independent of the indexed snapshot, with a 5-second and 2 MiB cap.
+> - Unavailable data reports an explicit unavailable state instead of guessed zeros.
+> The rules below win.
+
 Git status is a live, read-only observation of a selected checkout. It is not
 semantic evidence and is not pinned by an index revision. Reads do not fetch,
 stage, commit, refresh/write the Git index, run hooks, or execute repository-

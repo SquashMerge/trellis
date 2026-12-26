@@ -4,6 +4,21 @@
 > TypeScript, Rust, Java and Python. See [Rust support](rust-support.md) and
 > [Java and Python support and boundaries](java-python-support.md). Historical first-pass limits below remain dated.
 
+> **Summary (not part of the contract).** Contract for the daemon's HTTP API, bearer-token auth, `trellis api` bridge, status output, and indexing limits. For everyday use, see [Daemon operations](daemon-operations.md).
+> - The server binds only to loopback, and every `/api` route needs the bearer token. Don't expose it through a tunnel or proxy.
+> - [Local topology](local-topology.md) governs storage and write ownership.
+> - Later amendments apply; they are linked at the rule or written into the page.
+> The rules below win.
+
+**Contents**
+- [Run a syntax-only workspace](#run-a-syntax-only-workspace)
+- [Use the existing semantic snapshot](#use-the-existing-semantic-snapshot)
+- [Data and identity contract](#data-and-identity-contract)
+- [Query contract](#query-contract)
+- [Storage and publication](#storage-and-publication)
+- [HTTP and security](#http-and-security)
+- [Current limits](#current-limits)
+
 This is a runnable foundation, not the complete Trellis product. It implements native
 JavaScript, TypeScript, Rust, Java and Python indexing, kept current by the daemon's watcher,
 SQLite snapshots, a loopback API, a stdio MCP server and an inspection client.

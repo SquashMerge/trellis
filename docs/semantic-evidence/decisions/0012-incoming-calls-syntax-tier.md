@@ -4,6 +4,12 @@
 - **Amends:** #59's incoming-calls contract only for this syntax tier and `../../mcp-readonly-pilot-contract.md` (#24). See [Decision 0011](0011-test-production-declaration-role.md) for the stored declaration role.
 - **Compatibility:** none needed for disposable derived indexes. Change the native producer version and rebuild the index; do not migrate it.
 
+> **Summary (not part of the contract).** Adds syntax-level name matching for incoming calls within one snapshot, language, and source set.
+> - A name match never proves the call's target, and an empty list never proves there are no callers.
+> - Callers whose fresh binding proves another target are left out and counted. Other name matches are listed.
+> - Later amendments apply; they are linked at the rule or written into the page.
+> The rules below win.
+
 ## Decision
 
 1. Add the standalone read-only MCP tool `trellis_incoming_calls` now. Its closed syntax-tier input is `{schemaVersion:1,workspace?,symbolId,limit?,expectedBasis?}`; there is no `view` or semantic-producer selector. Name matching is the **narrow exception** to #59's “not a name/spelling search” requirement. The exception never claims an exact target, graph edge, all callers or reverse-call completeness. #59's exact semantic tier retains its admitted bindings, dispatch and selected-producer evidence requirements and its #40, #41 and #58 prerequisites.

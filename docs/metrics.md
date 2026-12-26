@@ -1,5 +1,26 @@
 # Metrics v1
 
+> **Summary (not part of the contract).** Contract for complexity, size, and maintainability metrics, heat bands, and oracle checks. For everyday queries, see [MCP tools](mcp-tools.md).
+> - Metrics are computed from one pinned snapshot, never stored.
+> - Missing values are null, never zero. Files with syntax errors are reported as partial. Only a callable whose body the parser lost has a lower-bound score.
+> - The browser defaults to production code; the API and CLI default to `all`.
+> - Later amendments apply; they are linked at the rule or written into the page.
+> The rules below win.
+
+**Contents**
+- [Callable role selection](#callable-role-selection)
+- [Workbench heat (#395)](#workbench-heat-395)
+- [Declaration boundary and lines](#declaration-boundary-and-lines)
+- [Complexity and size](#complexity-and-size)
+- [Halstead and maintainability](#halstead-and-maintainability)
+- [Grammar mapping](#grammar-mapping)
+- [Aggregation and unavailability](#aggregation-and-unavailability)
+- [Browser transport and highest cognitive callables](#browser-transport-and-highest-cognitive-callables)
+- [Hand-checked control-flow expectations](#hand-checked-control-flow-expectations)
+- [Oracle comparison and divergence register](#oracle-comparison-and-divergence-register)
+- [File area metadata](#file-area-metadata)
+- [Rows shared with Architecture (#556)](#rows-shared-with-architecture-556)
+
 `metricsVersion` is `metrics:v1`, independent of the native evidence version. It identifies the shape of the metrics record: a change to how a metric is computed that leaves the record's shape unchanged does not change it, and only a change to the record's fields does (owner ruling 2026-11-15, #987). Metrics are computed from selected pinned source and native facts, not persisted. A supplied pin is the complete `(indexGeneration,indexRevision)` pair; missing means the admitted current head. A stale, incomplete or wrong-generation pin never falls back to head. Invalid selected source/facts abort the whole result.
 
 ## Callable role selection

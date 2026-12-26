@@ -1,166 +1,141 @@
-# tools
+# Repository tools
+
+Contributor scripts for running verification under a shared machine lease, running targeted tests, updating MCP catalog fixtures, checking semantic re-import identity, and comparing Rust caller answers against `rustc`.
+
+| Tool | Purpose |
+| --- | --- |
+| `./tools/verify` | Full verification suite: the `rust`, `tests`, `semantic`, `cohorts` and `checks` lanes. `lint` and `browser` are the two halves of `rust` and can be named alone; `ratchet` runs only when named. |
+| `tools/heavy_run.sh`, `tools/heavy_run.py` | Shared machine lease used automatically by `./tools/verify` when `MIMIR_HEAVY_LOCK_FILE` is set. |
+| `tools/test-selected` | Run only the tests mapped to specific source or test files. |
+| `tools/bless-mcp-fixtures` | Regenerate the three reviewed MCP catalog and input-case fixtures. |
+| `tools/semantic-identity.py` | Compare `index.db` tables row for row across two semantic-import runs. |
+| `tools/rustc-check/check.py` | Compare Trellis's Rust caller answers against `rustc` on adversarial fixtures. |
 
 ## Heavy runs and the shared lease
 
-A full `./tools/verify` uses most of a machine. Where several sessions share one
-machine (builders, review bots, containers on the same host), they take turns
-through a shared lease.
+A full `./tools/verify` uses most of a machine. When several sessions share one host (builders, review bots, containers), set `MIMIR_HEAVY_LOCK_FILE` so they take turns through a shared lease.
 
-- **When `MIMIR_HEAVY_LOCK_FILE` is set**, `./tools/verify` takes the lease by
-  itself, for all lanes or for the lanes named with `--lane`. It waits for its
-  turn, runs, and releases the lease. Arguments, environment and exit status are
-  unchanged. You don't wrap the command in anything.
-- **When it is unset or empty** (CI, an ordinary laptop), nothing changes and
-  Python is not needed.
-- **When the run is already inside the lease** (an outer wrapper took it and set
-  `MIMIR_HEAVY_LOCK_HELD`), verify runs directly, so nothing waits on itself.
-  `heavy_run.sh` and `heavy_run.py` do the same when they are called there.
+- **When `MIMIR_HEAVY_LOCK_FILE` is set**, `./tools/verify` acquires the lease itself (for all lanes or any `--lane` subset), runs, and releases it. Arguments, environment, and exit status stay unchanged. Do not wrap `./tools/verify` in `heavy_run.sh`.
+- **When unset or empty** (CI or a personal laptop), `./tools/verify` runs directly without Python.
+- **When `MIMIR_HEAVY_LOCK_HELD` is non-empty**, `./tools/verify`, `heavy_run.sh`, and `heavy_run.py` run directly without re-acquiring the lease.
 
-### Tiers and the queue
+### Tiers and queue rules
 
-The main pool has two slots (`MIMIR_HEAVY_MAIN_SLOTS`, 2 to 8), and each job
-names its tier in `MIMIR_HEAVY_TIER`:
+The main pool has `MIMIR_HEAVY_MAIN_SLOTS` slots (range `2` to `8`, default `2`). Choose a tier with `MIMIR_HEAVY_TIER`:
 
-- **medium** holds one slot, so two medium jobs can run at once. Use it for
-  verify, builds and tests whose timing is not being measured. It caps
-  `CARGO_BUILD_JOBS` at `MIMIR_HEAVY_MEDIUM_CARGO_JOBS` (default 8); a lower value
-  the caller sets is kept, and an explicit `-j` still wins. The lease scripts
-  treat a job that names no tier as medium.
-- **large** holds every main slot, then waits for running small jobs to finish,
-  so it runs alone. Use it for measurements and anything that needs a quiet
-  machine.
-- **small** has its own slots (`MIMIR_HEAVY_SMALL_SLOTS`, default 2) and queue,
-  so it doesn't wait on medium jobs. It is for short, bounded jobs such as the
-  lint lane or one focused test binary on a warm build. It runs at lower CPU
-  priority with four build and test threads, and stops a job that runs past
-  `MIMIR_HEAVY_SMALL_MAX_S` (default 900 seconds) with a distinct exit code;
-  rerun such a job at the medium tier. While a large job holds the machine, a new
-  small job queues in the main queue as medium and runs after it, keeping its
-  small CPU priority and limits but not the time cap.
+- **`medium` (default for `./tools/verify` and `heavy_run.sh`):** holds one main slot so two medium jobs can run at once. Use for verify, builds, and untimed tests. Caps `CARGO_BUILD_JOBS` at `MIMIR_HEAVY_MEDIUM_CARGO_JOBS` (range `1` to `256`, default `8`); a lower caller value is kept, and an explicit `-j` wins.
+- **`large`:** holds every main slot and waits for running small jobs to finish so it runs alone. Use for timing measurements (for example `MIMIR_HEAVY_TIER=large ./tools/verify`).
+- **`small`:** uses its own `MIMIR_HEAVY_SMALL_SLOTS` pool (default `2`) and queue so short jobs (lint or one warm test binary) do not wait on medium jobs. Runs at lower CPU priority (`nice +10`, 4 build/test threads) and stops jobs past `MIMIR_HEAVY_SMALL_MAX_S` (default `900` seconds, grace `20` seconds) with exit code `125`; rerun at `medium` if capped. While a large job holds the machine, new small jobs queue in the main queue as medium and run after it, keeping small CPU priority and thread limits without the time cap.
 
-Waiting jobs queue first in, first out, so later medium jobs can't starve a large
-one. A large job at the head of the queue captures each main slot as it frees
-and keeps it while it waits for the rest; nothing passes it there. A medium job
-that can run now takes a free slot past waiters that can't use it: mediums
-blocked by their exclusivity class or by a slot count that can't reach the free
-slot, and large jobs not yet at the head. Those waiters keep their places.
+Waiting jobs queue FIFO so later medium jobs cannot starve a large job. A large job at the head of the queue captures main slots as they free until it holds them all. A runnable medium job can backfill a free slot past waiters that cannot use it (class-blocked mediums, waiters whose slot count cannot reach the free slot, and non-head large jobs); those waiters keep their queue positions.
 
-A medium job can name an exclusivity class in `MIMIR_HEAVY_EXCLUSIVE_CLASS`.
-Medium jobs with the same class don't share the main slots: the later one waits,
-and other medium jobs may pass it in the queue meanwhile. The value must be empty
-or match `[a-z0-9][a-z0-9-]{0,31}`. When a lease file or Worklink relay is
-configured and the lease isn't already held, an invalid value fails the job at
-every tier before it runs. A valid class affects medium admission only; large
-and small jobs don't use it. The guarantee holds only when every helper sharing
-the pool understands classes (mimir rc37 or later, or this copy).
-
-**Verify runs at the medium tier.** A caller that sets `MIMIR_HEAVY_TIER` keeps
-its choice, so `MIMIR_HEAVY_TIER=large ./tools/verify` runs verify alone, for
-example when the run's timing matters.
+Set `MIMIR_HEAVY_EXCLUSIVE_CLASS` (empty or `^[a-z0-9][a-z0-9-]{0,31}$`) so medium jobs in the same class never share main slots while other medium jobs may pass them. When a lease file or Worklink relay is configured and `MIMIR_HEAVY_LOCK_HELD` is empty, an invalid class fails every tier before running; a valid one affects medium jobs only. Exclusivity holds only when all participants run mimir `rc37` or newer (or this copy).
 
 ### Requirements and settings
 
-The variable names a path in a directory that every participant can write. The
-lease needs Python 3.9 or later and `timeout` (`gtimeout` on macOS).
-`MIMIR_HEAVY_PYTHON` names the interpreter when `python3` isn't suitable. If the
-variable is set but the lease can't be used (including an unknown tier), verify
-fails instead of running without it.
+- `MIMIR_HEAVY_LOCK_FILE` must point into a directory writable by every participant.
+- Requires Python 3.9 or newer (`MIMIR_HEAVY_PYTHON` overrides `python3`) and `timeout` (`gtimeout` on macOS). If `MIMIR_HEAVY_LOCK_FILE` is set but the lease cannot run (including an unknown tier), `./tools/verify` fails instead of running unlocked.
+- `MIMIR_HEAVY_LOCK_TIMEOUT` (default `7200` seconds) covers queue wait plus run time.
+- `MIMIR_HEAVY_LABEL` (max `120` chars) adds a display label to holder and ticket records.
+- `MIMIR_HEAVY_SMALL_MIN_FREE_GIB` (default `0`, off) optionally gates small-tier admission on free host memory.
+- See the top of `tools/heavy_run.sh` for all remaining settings.
 
-`MIMIR_HEAVY_LOCK_TIMEOUT` (seconds, default 7200) covers the time spent waiting
-plus the run itself. Raise it when the queue may be long. `MIMIR_HEAVY_LABEL`
-adds a short display label to the job's holder and ticket records, so people
-reading the queue can tell jobs apart. The other settings are listed at the top
-of `heavy_run.sh`.
+This lease schedules cooperating sessions on one machine. It is not a security boundary.
 
-This is scheduling between cooperating sessions on one machine. It is not a
-security boundary.
+### Upstream provenance
 
-### Where the scripts come from
+`tools/heavy_run.sh` and `tools/heavy_run.py` are copied from `scripts/heavy_run.sh` and `scripts/heavy_run.py` in the public `SquashMerge/mimir` repository at commit `132fa304d` (tag `v1.0.0rc38`). Do not diverge from the shared protocol here: change it in `mimir`, copy both files over, and keep Trellis's single edit in `heavy_run.py` (an early direct-run return in `run()` when `MIMIR_HEAVY_LOCK_HELD` is non-empty). `heavy_run.sh` is unmodified (its usage text still says `scripts/heavy_run.sh`).
 
-`heavy_run.sh` and `heavy_run.py` are copies of `scripts/heavy_run.sh` and
-`scripts/heavy_run.py` from the public SquashMerge/mimir repository at commit
-`132fa304d` (tag `v1.0.0rc38`). Since rc37 it adds the backfill above: a runnable
-medium takes a free slot past class-blocked waiters, waiters whose slot count
-can't use it and non-head large jobs, tickets record their `main_slots`, and a
-large job at the head captures slots as they free (mimir #527). Before that,
-rc34 to rc37 added exclusivity classes for medium jobs
-(`MIMIR_HEAVY_EXCLUSIVE_CLASS`, mimir #503), an optional host-memory gate on
-small-tier admission (`MIMIR_HEAVY_SMALL_MIN_FREE_GIB`, off by default, mimir
-#496) and the class in the Worklink relay. `heavy_run.sh` is unmodified.
-`heavy_run.py` has one Trellis change: when `MIMIR_HEAVY_LOCK_HELD` is non-empty,
-`run()` runs the command directly, as `heavy_run.sh` does. Every participant must
-run the same protocol, so don't change it here: change it in mimir, copy the new
-files over and keep that one change. The SHA-256 hashes of the mimir files:
+Upstream `mimir` file SHA-256 digests:
 
-```
+```text
 fdec13abb4828b0f72b4865fb0782a867c602a17a2a85e2ab5f50aac996a979d  heavy_run.sh
 7d6cbb09dbba29184344002c57635227cc1de203222e05fb8c88a9b2a14e911f  heavy_run.py
 ```
 
-`heavy_run.sh` runs the `heavy_run.py` beside it, so the copies need no path
-changes. Only its usage message still says `scripts/heavy_run.sh`.
+`tools/verify-heavy-lease-test.py` (in the `checks` lane) verifies how `./tools/verify` integrates with the lease.
 
-`verify-heavy-lease-test.py` (in the `checks` lane) covers how verify uses them.
+## Running selected tests
 
-## MCP catalog fixture
+Run only the tests for the files you changed:
 
-`tests/fixtures/mcp/default-catalog.json` is the reviewed golden of the catalog that
-`trellis mcp` lists (#1744): each output schema is its small envelope (#1590), and each input
-schema leaves out its bounds (#1682). `tests/fixtures/mcp/default-catalog-full.json` holds the same
-tools with their full schemas. `tests/fixtures/mcp/input-cases.json` holds the generated valid and
-bound-breaking calls, with the server's answers, that the #1682 tests check. Don't edit them by hand or patch code
-to print them. After a catalog change, or to settle a merge conflict in a fixture, take either
-side and run:
-
+```sh
+tools/test-selected src/foo.rs tests/core/bar.rs::my_test
 ```
+
+Every argument is a repo-relative file path or `path::test_name` (there are no options). Set `TRELLIS_TEST_SELECTED_PRINT=1` to print the mapped commands without running them.
+
+### Selector mapping
+
+| Selector | Command (run from the repository root) |
+| --- | --- |
+| `src/**.rs` in the library | `cargo nextest run … --lib -E 'test(/^<module>::/)'` |
+| `src/**.rs` only in a binary (`src/main.rs`, `src/bin/<name>.rs`, and their modules) | `cargo nextest run … --bin <name>`, with the same module filter |
+| `tests/<name>.rs`, `tests/<name>/main.rs` | `cargo nextest run … --test <name>` |
+| Other file under `tests/<name>/` | `cargo nextest run … --test <name> -E 'test(/^<module>::/)'` |
+| Any Rust row with `::test_name` | Same target with `-E 'test(/^<module>::(.+::)?<test_name>$/)'` |
+| `tests/*.test.cjs`, `tests/*.test.mjs`, `tools/semantic-contract/test/*.test.mjs`, `tools/synthetic-cohorts/test/*.test.mjs` | `node --test <reporters> <file>` |
+| `herdr-mod/test/*.test.mjs` | `node --import ./herdr-mod/test/register.mjs --test <reporters> <file>` |
+| Any Node row with `::test name` | Adds `--test-name-pattern=^<test name, escaped>$` |
+| `tools/*-test.py`, `tools/**/test_*.py` | `python3 <file>` |
+| Any Python row with `::test_method` or `::Class.test_method` | Adds `-k '*.<name>'` |
+
+In the Rust rows, `…` is `--locked --features test-support --no-fail-fast --no-tests=fail`, with `CARGO_TARGET_DIR` set to `target-test-support` (or `$CARGO_TARGET_DIR-test-support`) under the `rust-toolchain.toml` toolchain. Requires Python 3.9+ and `cargo-nextest` `0.9.150` or newer (missing or older nextest exits `127`).
+
+### Behavior and exit codes
+
+- **All selectors map before anything runs.** Any unmappable selector prints an error, runs nothing, and exits `2`.
+- **Each mapped command must run at least one unskipped test.** Nextest exits `4` when nothing matches; Node and Python runs are checked via their test output and fail (nonzero exit) if zero unskipped tests ran. A Python test file is run as the file itself, so it must end in `unittest.main()` under `if __name__ == "__main__":`.
+- **Module resolution:** For Rust, `<module>` follows `mod` declarations (including `#[path = "..."]`) from the crate root. Selecting a file runs its module and submodules; selecting a crate root runs the whole target. Tests that live in a separate integration file must be selected directly.
+- **Deduplication and exit status:** Identical commands run once. Each command is printed before running; a failure does not skip later commands, and the script exits with the first failure's status.
+
+### Refused selectors (exit 2)
+
+- Selectors starting with `-`, absolute paths, missing paths, directories, or paths resolving outside the checkout (including symlinks).
+- `tests/browser/**` (owned by `./tools/verify --lane browser`).
+- `tests/mcp-catalog-sdk.test.mjs` and `tests/mcp-smoke.test.mjs` when `tests/mcp` packages are not installed (`./tools/verify` installs them).
+- `tools/selection/**` and `tools/extraction/**` (standalone research harnesses not run by verify).
+- `tests/fixtures/**` and `tests/proptest-regressions/**` (test data).
+- Rust files unreachable from any library, binary, or test target, or helpers shared across test binaries (`tests/support/*.rs`, `tests/common/*.rs`).
+- Rust targets with unreadable module trees: module cycles, more than `20000` modules, source files over `16 MiB` or non-UTF-8, or `#[path]` attributes other than plain or raw string literals (excluding `cfg_attr`, byte strings, or escapes other than `\\`, `\"`, `\'`). A library file still maps if a different target is unreadable.
+- Invalid test names: non-identifier Rust paths, Node names not matching a whole string literal in the file, or Python names not matching `test_method` / `Class.test_method` defined directly in the file (dynamic or inherited names are refused).
+- Unmapped paths such as `web/*.js`, `examples/`, `build/`, and documentation files.
+
+## MCP catalog fixtures
+
+Do not hand-edit generated MCP fixtures or patch code to dump them. After a catalog change, or to resolve a merge conflict in a fixture (take either side first), run:
+
+```sh
 tools/bless-mcp-fixtures
 ```
 
-It runs only `exact_full_catalog_and_bounds`, with `TRELLIS_BLESS_MCP_CATALOG=1`. The test
-rewrites the fixtures (pretty-printed, keys sorted, trailing newline) and still checks the tool
-names and frame bounds. Review the diff and commit it.
-`tests/fixtures/mcp/protocol.json` is hand-maintained: it holds request inputs and expected
-responses with placeholders, so it isn't blessed; edit it directly (for example its
-`toolVersion`).
+This runs two tests with `TRELLIS_BLESS_MCP_CATALOG=1` (`mcp::catalog::tests::exact_full_catalog_and_bounds` and `mcp::input_envelope_tests::every_dropped_bound_is_still_enforced`), rewrites the three generated fixtures in canonical sorted JSON with a trailing newline, and still enforces tool names and frame bounds:
+
+- `tests/fixtures/mcp/default-catalog.json` — the catalog `trellis mcp` lists, with small output envelopes and bound-free input schemas
+- `tests/fixtures/mcp/default-catalog-full.json` — the same tools with `--full-output-schemas`
+- `tests/fixtures/mcp/input-cases.json` — generated valid and bound-breaking input cases and answers
+
+Review the diff and commit it. `tests/fixtures/mcp/protocol.json` is hand-maintained (it holds request inputs and placeholder responses such as `toolVersion`) and is not rewritten by `bless-mcp-fixtures`.
 
 ## Re-import identity harness
 
-`semantic-identity.py` checks that a change to the semantic import publishes the same evidence
-(#1415). Each binary under test gets its own private HOME and daemon, indexes the same workspace,
-and imports the same saved SCIP artifacts with `trellis producer pickup`. The harness then compares
-every table of the two `index.db` files, row for row, after normalizing the random IDs and
-wall-clock times that differ between any two imports.
+`tools/semantic-identity.py` checks whether a change to semantic import publishes identical evidence. Each binary runs in its own private `HOME` and daemon, indexes the same checkout, imports the same saved SCIP artifacts via `trellis producer pickup`, and compares every table of the two `index.db` files row for row after normalizing random IDs and wall-clock times.
 
-```
+```sh
 python3 tools/semantic-identity.py --workspace <checkout> \
   --artifact rust-analyzer=<saved.scip> --artifact scip-typescript=<saved.scip> \
-  --binary base=<trellis from main> --binary head=<trellis from the change> --scratch <new dir>
+  --binary base=<trellis from main> --binary head=<trellis from the change> \
+  --scratch <new dir>
 ```
 
-- An artifact saved from a `producer run` names the run's private worktree as its project root, so
-  the harness imports a copy that names the workspace instead. Nothing else in it changes.
-- Give the same binary twice first. That comparison must report `identical`, which shows that the
-  normalization is complete for that workspace and those artifacts.
-- Two different Trellis binaries never compare as identical. The native index captures the running
-  executable's own digest, which is part of every native revision ID and of every proof and
-  provenance ID derived from one. So the strict check compares one binary with itself: build the
-  change with a measurement-only switch that restores the old code path under an environment
-  variable, and set it for one run with `--env <label>=<KEY>=<VALUE>`. Only switch names of the
-  form `TRELLIS_<issue>_<NAME>` are accepted, so a run can't be pointed at another HOME, data root,
-  socket or daemon.
-- `--cross-binary` compares two different binaries with only the binary's identity masked: its
-  executable digest and path, the toolchain hash and revision ID of each native revision, the
-  proof and provenance values derived from them, and each payload's join-input digest (of the
-  build's join sources and limits). Every other column, and every table's row count, must still
-  match. Use it as a second check beside the strict one, not instead of it.
-- The exit status is 0 when identical and 1 when different. The report (`<dir>/report.json`) lists
-  each differing table with sample rows from each side.
-- It runs real imports, so run it through the heavy-run lease at the medium tier.
+Run it through the heavy-run lease at the `medium` tier because it performs real imports.
 
+- **Inputs and options:** `--scratch` must not already exist. The scratch directory with `report.json` always stays. Pass `--keep` to keep each run's private `HOME` and index too, `--json <path>` to write an extra copy of `<scratch>/report.json`, and `--env <label>=<KEY>=<VALUE>` to toggle a measurement-only switch (keys must match `^TRELLIS_[0-9]+_[A-Z0-9_]+$`).
+- **Worktree rewriting:** An artifact saved from `trellis producer run` names the run's private worktree as its project root; the harness imports a copy naming `--workspace` instead and changes nothing else.
+- **Control run first:** Pass the same binary twice first. It must report `identical` to prove normalization is complete for that workspace and those artifacts.
+- **Strict vs. `--cross-binary`:** Two distinct Trellis binaries never match strictly because the native index embeds the executable's digest in revision, proof, and provenance IDs. For a strict check, build one binary with a `TRELLIS_<issue>_<NAME>` switch and compare it against itself with `--env`. Use `--cross-binary` as a second check: it masks binary-identity fields (executable digest/path, toolchain hash, native revision ID, derived proof/provenance IDs, and payload join-input digests) while requiring every other column and row count to match.
+- **Exit codes:** `0` when identical, `1` when different (details in `<scratch>/report.json`), `2` on invalid arguments or run failure.
 
-## rustc-check
+## `rustc-check`
 
-`tools/rustc-check/check.py` compares Trellis's "who calls X" answers for Rust with the calls `rustc`
-compiled, on two adversarial fixtures (#1789). It qualifies the resident rust-analyzer driver and is not
-part of `./tools/verify`, which runs only its unit tests. The `rustc check` workflow runs it when
-the driver, its pin or the check changes. See [its README](rustc-check/README.md).
+`tools/rustc-check/check.py` compares Trellis's Rust caller answers with the calls `rustc` compiled on two adversarial fixtures. It qualifies the resident `rust-analyzer` driver; `./tools/verify` runs only its unit tests, while the `rustc check` workflow runs the full check when the driver, its pin, or the check changes. See [tools/rustc-check/README.md](rustc-check/README.md).

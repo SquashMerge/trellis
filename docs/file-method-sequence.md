@@ -1,57 +1,32 @@
-# File → method → sequence
+# File → method → sequence workflow
 
-> Current language update: native Java and Python navigation/static sequences are now available.
-> See [support and boundaries](java-python-support.md). Historical first-pass limits below remain dated.
+Trellis's **Sequence** tab turns any indexed function or method (JavaScript, TypeScript, Rust, Java, or Python) into a source-linked static sequence diagram built from cached indexed source and measured call sites. It never runs your code.
 
-The primary workflow is an indexed file tree. Expand a file to see its methods inline,
-then choose a method to view a source-linked static sequence diagram alongside the tree.
-No provider call is required. Existing question tools and the outgoing call hierarchy
-remain available separately.
+## Open a sequence diagram
 
-## Evidence and architecture
+- In **Diagrams › Sequence**, pick a method from **Most complex methods** or expand a file in the file tree and select a method beneath it.
+- In **Files**, hover or focus an indexed callable in cached source and choose **Sequence**, or click a method in **Classes**.
+- Select any call, control frame, or boundary in the diagram to inspect its evidence in the **Inspector**, then open its cached source explicitly.
 
-The renderer consumes a shared `SequenceView` behavior representation, not JavaScript
-syntax nodes. In this first slice, a JavaScript adapter derives that representation from
-**cached indexed source** and measured call-site identities. It does not read or execute
-the live workspace. This is a compatibility bridge until behavior facts are persisted by
-language adapters at index time; the current call graph alone is not enough to infer
-execution structure.
+## Compact defaults and filtering
 
-Branches, loops, exceptional paths and nested evaluation must remain explicit. Callback
-and nested-function declarations are not calls. Unresolved callees remain boundaries.
-Unsupported control constructs must produce a warning/boundary rather than invented
-behavior. This is a static possible-path view, not a runtime trace or concurrency proof.
+Sequence opens in one of two compact views. Both leave steps out; **Show all steps** brings them back. Switching views never changes the evidence.
 
-## Filtering
+- **Interactions** is the default when the method has [semantic evidence](producers.md) and at least one shown call. It draws only calls with an exact target in another column, with their returns and the loops and branches around them. Calls inside one column and calls without an exact target are not drawn; the status line counts the steps it hides. When no call crosses a column, it draws no diagram and says why.
+- **Calls-first** is the default without semantic evidence. It shows admitted calls with their branch, alternative, loop, and try/catch scope, concise unknown boundaries, and early-exit context. Notes use compact rows, and continuation guards without an alternative use a labelled conditional rail. Other branches, loops, and alternatives keep their frames; presentation never turns a conditional call into an unconditional one.
+- **Hidden incidental calls:** external library calls, name-matched logging calls (such as `logger.info`, `console.log`, Rust `info!`), and semantically verified trivial field accessors are hidden by default. Calls that may return early always stay visible.
+- **Show all steps:** **Show all steps** restores full labels, frames, standalone writes, bindings, return-value text, deferred nested definitions, and incidental calls. **Show interactions** or **Show calls** returns to the compact view.
+- **Method lists:** every indexed function and method stays listed, including accessors and zero-call functions. A zero-call diagram does not mean a method has no behavior (validation, computation, and state mutations can occur without calls).
 
-The initial filters are conservative local heuristics, not model-based semantic judgments.
-Show-all controls expose filtered methods and steps. Do not equate zero outgoing calls
-with an inconsequential method: validation, computation and state changes can matter without
-calling anything. Selection quality and broader language support remain separate gates.
+## Bounds and what Sequence does not prove
 
-## Scope
+- **Static possible paths, not a runtime trace:** source order is lexical, not guaranteed execution or concurrency order. Drawn paths may never run, and dynamic calls may have targets Sequence cannot show.
+- **Explicit boundaries:** a nested function declaration is not a call. A callback passed to a call gets its own block only when its body holds an interaction or a matched HTTP call; when and how often it runs is unknown. Other callbacks, unresolved callees, unsupported control constructs, complex loop transfers, and Rust macros remain explicit source-linked boundaries.
+- **HTTP calls between apps** are matched by method and path. The arrow shows its confidence and is not proof that the request is sent.
+- **Bounds:** at most **200 shown steps** (150 of the method itself, 50 kept for the bodies of the functions it calls), 2,000 steps of internal work, **20 participants**, and **depth 24**. Interactions instead draws at most **200 arrows**, counted after filtering (#663). A view that reaches a bound says so, and **Show all steps** cannot bring back what a bound left out.
 
-Language-neutral navigation, DTOs and rendering; JavaScript adapter initially. Bounded
-snapshot-consistent file catalog and method/sequence routes, explicit stale-state handling,
-source links, and contained diagram scrolling. No automatic indexing or inference.
+## See also
 
-[Implementation contract](sequence-slice-contract.md).
-
-
-## Current filtering limits
-
-Method lists retain all indexed functions/methods, including accessors and zero-call checks:
-there is no semantic method-importance classifier yet. The show-all method control is ready
-for retention hints, but the current backend does not hide methods without evidence.
-Sequence diagrams show admitted calls first, with their branch/alternative/loop/try scope,
-concise unknown behavior and early-exit context. Standalone writes, bindings, return-value text
-and deferred nested definitions are available through Show all steps. The original DTO, measured
-call order and source identities do not change. A zero-call view does not mean no behavior.
-The same Show all steps setting reveals incidental calls (including explicitly labelled logging
-heuristics, external calls and trivial accessors) and restores full admitted step text.
-Frontend filtering cannot recover calls clipped by server limits. Interactions request their candidates before the visible bound and draw at most 200 arrows after filtering (#663). Otherwise the visible 200-step bound,
-seed 150/callee reserve 50, work, depth and participant bounds and truncation warnings stay unchanged.
-
-Complex loop transfers, unsupported patterns and optional-chain operations may appear as
-source-linked boundaries rather than expanded behavior. These limits are explicit; the
-adapter must not invent a straight-line execution order for them.
+- [Rust support](rust-support.md) and [Java and Python support](java-python-support.md)
+- [Navigate from source and class members](member-navigation.md)
+- [Sequence slice contract](sequence-slice-contract.md) and [Quiet diagram contract](quiet-diagram-contract.md)

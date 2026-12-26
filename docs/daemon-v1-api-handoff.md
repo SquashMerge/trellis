@@ -1,5 +1,7 @@
 # API handoff: Trellis local daemon v1
 
+> Outdated: superseded by [Daemon v1](daemon-v1.md) and [Daemon, web server, and storage operations](daemon-operations.md). Kept as history.
+
 ## Purpose
 
 Inspect indexed JavaScript without executing the workspace. This is an evidence API,
