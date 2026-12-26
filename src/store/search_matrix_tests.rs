@@ -684,7 +684,7 @@ fn exact_policy_and_lexical_plans_use_indexed_candidate_joins() {
             .unwrap();
         assert_eq!(lexical.len(), expected_count, "{query}");
         let hydrated = response
-            .mcp_search_hydrate(&lexical, pin, &mut || Ok(()))
+            .mcp_target_hydrate(&lexical, pin, &mut || Ok(()))
             .unwrap();
         assert!(hydrated.symbols.iter().all(|hit| {
             hit.symbol

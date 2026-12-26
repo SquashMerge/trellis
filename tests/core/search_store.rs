@@ -654,7 +654,7 @@ fn admitted_search_snapshot_is_head_guarded_and_hydrates_ranked_prefix_only() {
             .all(|pair| pair[0].key.syntax_id.as_bytes() < pair[1].key.syntax_id.as_bytes())
     );
     let selected = read
-        .mcp_search_hydrate(&candidates.lexical[..1], first, &mut || Ok(()))
+        .mcp_target_hydrate(&candidates.lexical[..1], first, &mut || Ok(()))
         .unwrap();
     assert_eq!(selected.pin, first);
     assert_eq!(selected.scope[1], [2, 2, 0, 0, 0]);
@@ -665,7 +665,7 @@ fn admitted_search_snapshot_is_head_guarded_and_hydrates_ranked_prefix_only() {
         candidates.lexical[0].syntax_id
     );
     assert_eq!(selected.symbols[0].source.lines.unwrap().start, 1);
-    let empty = read.mcp_search_hydrate(&[], first, &mut || Ok(())).unwrap();
+    let empty = read.mcp_target_hydrate(&[], first, &mut || Ok(())).unwrap();
     assert!(empty.symbols.is_empty());
     assert!(empty.provenance.is_empty());
     assert_eq!(empty.scope, selected.scope);
@@ -732,7 +732,7 @@ fn termless_search_retains_scope_and_requires_fts_and_cancellation_is_typed() {
         )
         .unwrap();
     assert!(candidates.lexical.is_empty());
-    let empty = read.mcp_search_hydrate(&[], pin, &mut || Ok(())).unwrap();
+    let empty = read.mcp_target_hydrate(&[], pin, &mut || Ok(())).unwrap();
     assert_eq!(empty.scope[1], [1, 0, 1, 0, 0]);
     let error = read
         .mcp_search_candidates(
@@ -767,7 +767,7 @@ fn termless_search_retains_scope_and_requires_fts_and_cancellation_is_typed() {
         "progress handler removed on failure"
     );
     assert!(
-        read.mcp_search_hydrate(&vec![candidates.cards[0].key.clone(); 51], pin, &mut || Ok(
+        read.mcp_target_hydrate(&vec![candidates.cards[0].key.clone(); 51], pin, &mut || Ok(
             ()
         ))
         .is_err()
@@ -819,7 +819,7 @@ fn search_hydration_validates_coverage_only_for_hydrated_documents() {
         .unwrap();
     assert!(candidates.lexical.is_empty());
     // #261: a defect in a document no candidate reaches does not fail hydration.
-    let empty = read.mcp_search_hydrate(&[], pin, &mut || Ok(())).unwrap();
+    let empty = read.mcp_target_hydrate(&[], pin, &mut || Ok(())).unwrap();
     assert!(empty.symbols.is_empty());
     assert_eq!(empty.scope[1], [1, 1, 0, 0, 1]);
     let other = read
@@ -839,7 +839,7 @@ fn search_hydration_validates_coverage_only_for_hydrated_documents() {
         .unwrap();
     assert_eq!(other.lexical.len(), 1);
     let error = read
-        .mcp_search_hydrate(&other.lexical, pin, &mut || Ok(()))
+        .mcp_target_hydrate(&other.lexical, pin, &mut || Ok(()))
         .map(|_| ())
         .unwrap_err();
     assert!(
@@ -965,7 +965,7 @@ fn read_status_for_returns_status() { read_status_for(); }
         .unwrap();
     assert_eq!(candidates.lexical.len(), 3);
     let hydrated = read
-        .mcp_search_hydrate(&candidates.lexical, pin, &mut || Ok(()))
+        .mcp_target_hydrate(&candidates.lexical, pin, &mut || Ok(()))
         .unwrap();
     let names: Vec<_> = hydrated
         .symbols
@@ -1031,7 +1031,7 @@ fn read_request_status_keeps_completed_requests_visible_after_restart() {}
         .unwrap();
     assert_eq!(candidates.lexical.len(), 3);
     let hydrated = read
-        .mcp_search_hydrate(&candidates.lexical, pin, &mut || Ok(()))
+        .mcp_target_hydrate(&candidates.lexical, pin, &mut || Ok(()))
         .unwrap();
     let names: Vec<_> = hydrated
         .symbols

@@ -183,7 +183,7 @@ fn w2_hits_are_identical_through_the_prefilter_and_the_literal_scan() {
     assert!(hits_seen > 0);
     let names = |query: &str| -> Vec<String> {
         let read = store.evidence_response().unwrap();
-        let found = read.mcp_find(query, 50, Some(pin)).unwrap();
+        let found = read.mcp_find_in(query, 50, Some(pin), None).unwrap();
         read.finish(()).unwrap();
         found
             .symbols
@@ -289,7 +289,7 @@ fn a_corrupt_trigram_table_is_store_unavailable_without_fallback() {
 fn id_queries(store: &Store, pin: crate::model::IndexPin) -> Vec<String> {
     let read = store.evidence_response().unwrap();
     let ids: Vec<String> = read
-        .mcp_find("sid:v1:", 50, Some(pin))
+        .mcp_find_in("sid:v1:", 50, Some(pin), None)
         .unwrap()
         .symbols
         .iter()
@@ -377,7 +377,11 @@ fn id_shaped_queries_are_identical_with_and_without_the_shortcut() {
     let read = store.evidence_response().unwrap();
     let truncated_by_an_id = HEX_GROUPS
         .iter()
-        .filter(|group| read.mcp_find(group, 5, Some(pin)).unwrap().has_more)
+        .filter(|group| {
+            read.mcp_find_in(group, 5, Some(pin), None)
+                .unwrap()
+                .has_more
+        })
         .count();
     read.finish(()).unwrap();
     assert!(truncated_by_an_id > 0);

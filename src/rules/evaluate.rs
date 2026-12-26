@@ -1545,6 +1545,18 @@ pub(crate) fn limitation_codes(text: &str) -> Option<Vec<(&'static str, u64)>> {
     (counts.len() == codes.len()).then(|| codes.iter().copied().zip(counts).collect())
 }
 
+/// [`explain`] found rows of the rule and target, but all of them have a destination and the
+/// caller named none. It reads as any other instance that is not there; Explore's grouped
+/// read asks for the destination instead (#1903).
+#[derive(Debug)]
+pub(crate) struct DestinationNeeded;
+impl std::fmt::Display for DestinationNeeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("not_found: rule instance")
+    }
+}
+impl std::error::Error for DestinationNeeded {}
+
 pub fn explain(
     mut payload: Value,
     rule: &str,
@@ -1575,6 +1587,7 @@ pub fn explain(
         );
     }
     let mut found = false;
+    let mut others = false;
     if let Some(fields) = payload.as_object_mut() {
         fields.remove("apps");
         fields.remove("noApp");
@@ -1584,13 +1597,17 @@ pub fn explain(
             .as_array_mut()
             .context("store_unavailable: rules rows absent")?;
         rows.retain(|row| {
-            row["rule"] == rule
-                && row["target"] == *target
+            let of_target = row["rule"] == rule && row["target"] == *target;
+            others |= of_target;
+            of_target
                 && destination.map_or(row["destination"].is_null(), |d| row["destination"] == *d)
         });
         found |= !rows.is_empty();
         let count = counts(&*rows);
         payload[count_field] = count;
+    }
+    if !found && others && destination.is_none() {
+        return Err(DestinationNeeded.into());
     }
     ensure!(found, "not_found: rule instance");
     // #912: the informational unassigned catalog keeps only the explained instances'

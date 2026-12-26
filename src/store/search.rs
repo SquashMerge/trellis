@@ -797,21 +797,10 @@ impl EvidenceResponse {
         })
     }
 
-    /// Hydrate only the response-limited ranked prefix, not the whole corpus.
-    /// The caller sets has_more from the complete fused arm union before clipping.
-    pub fn mcp_search_hydrate(
+    /// The declarations of `keys` in order, whatever their kind: an exact-name row can be a
+    /// field or variable, which has no search card. Only one page's keys, not the whole corpus.
+    pub fn mcp_target_hydrate(
         &self,
-        keys: &[crate::search_vocab::SearchCandidateKey],
-        expected: IndexPin,
-        check: &mut impl FnMut() -> Result<()>,
-    ) -> Result<super::mcp_read::McpFindWithLines> {
-        self.hydrate_ranked("native_version_search_cards", keys, expected, check)
-    }
-
-    /// `keys` in order from the `(vid, syntax_id)` rows of `table` in the selected revision.
-    pub(super) fn hydrate_ranked(
-        &self,
-        table: &str,
         keys: &[crate::search_vocab::SearchCandidateKey],
         expected: IndexPin,
         check: &mut impl FnMut() -> Result<()>,
@@ -836,12 +825,10 @@ impl EvidenceResponse {
                 let version = self
                     .db
                     .query_row(
-                        &format!(
-                            "SELECT v.id FROM {table} c
+                        "SELECT v.id FROM native_version_declarations c
                      JOIN document_versions v ON v.vid=c.vid
                      JOIN revision_documents m ON m.vid=c.vid AND m.revision_id=?1
-                     WHERE c.vid=?2 AND c.syntax_id=?3"
-                        ),
+                     WHERE c.vid=?2 AND c.syntax_id=?3",
                         params![selected.key, key.version_id, stored_sid(&key.syntax_id)?],
                         |row| row.get::<_, String>(0),
                     )

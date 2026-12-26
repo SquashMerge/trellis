@@ -360,7 +360,7 @@ fn native_declaration_index_decode_failure_schedules_rebuild() {
     }
     let response = store.evidence_response().unwrap();
     let error = response
-        .mcp_find("f0", 10, Some(pin))
+        .mcp_find_in("f0", 10, Some(pin), None)
         .map_err(|error| response.report_index_failure(error))
         .err()
         .expect("corrupt native manifest must reject find");
@@ -368,7 +368,9 @@ fn native_declaration_index_decode_failure_schedules_rebuild() {
     assert_rebuild(&store, &error);
     let repaired = reindex(&store, root.path());
     let response = store.evidence_response().unwrap();
-    let found = response.mcp_find("f0", 10, Some(repaired)).unwrap();
+    let found = response
+        .mcp_find_in("f0", 10, Some(repaired), None)
+        .unwrap();
     // Find also matches syntax-ID substrings, including unnamed modules.
     assert!(found.symbols.iter().any(|symbol| {
         symbol.declaration.name.as_deref() == Some("f0")

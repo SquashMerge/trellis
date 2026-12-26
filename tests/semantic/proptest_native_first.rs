@@ -35,6 +35,7 @@
 //! ```
 #![cfg(feature = "test-support")]
 
+use crate::callees::callees;
 use crate::semantic_batch_support::{BatchFixture, DocSpec, OccSpec};
 use proptest::prelude::*;
 use std::{
@@ -44,7 +45,7 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 use trellis::{
-    graph_query::{BoundaryReason, GraphQuery, Visit},
+    graph_query::BoundaryReason,
     indexer::{IndexOptions, index_workspace_bundle},
     model::{IndexPin, SemanticProjection, SemanticStatus},
     semantic_batch::{BatchLimits, testing},
@@ -1039,8 +1040,8 @@ struct Stats {
     pending_docs: usize,
     dependent_only: usize,
     older_basis_docs: usize,
-    traversal_boundaries: usize,
-    older_basis_edges: usize,
+    pending_calls: usize,
+    older_basis_calls: usize,
     catch_ups: usize,
     supersessions: usize,
     stale_completions_refused: usize,
@@ -1331,7 +1332,7 @@ impl<'w> Harness<'w> {
                 self.stats.supersessions += 1;
             }
             self.check_projection(label, n, &files, &actual)?;
-            self.check_traversal(label, n, &actual)?;
+            self.check_calls(label, n, &actual)?;
         }
         // Property 1: no unlabelled aggregate semantic read of a projected N.
         if actual.values().any(Option::is_some) && world.store.semantic_at(n).is_ok() {
@@ -1455,9 +1456,9 @@ impl<'w> Harness<'w> {
         Ok(())
     }
 
-    /// Property 3: traversals never follow a semantic edge into or out of a pending
-    /// document as current, and pending documents never yield a negative conclusion.
-    fn check_traversal(
+    /// Property 3: a call's binding is never followed into or out of a pending document as
+    /// current, and a pending document never yields a negative conclusion.
+    fn check_calls(
         &mut self,
         label: &str,
         n: IndexPin,
@@ -1471,105 +1472,60 @@ impl<'w> Harness<'w> {
                 .flatten()
                 .map(|p| p.semantic_status)
         };
-        for (root, (root_path, _)) in &declarations {
-            let query = GraphQuery {
-                root_syntax_id: root.clone(),
-                semantic_producer_id: Some(self.model.producer.clone()),
-                depth: 3,
-                max_nodes: 50,
-                max_calls: 200,
-                include_external: true,
-                include_tests: true,
-                app_paths: None,
-            };
-            let response = self.world.store.evidence_response().map_err(err(label))?;
-            let answer = response
-                .graph_query(&query, Some(n), &mut || Ok(()))
-                .map_err(|e| format!("{label}: graph from {root_path} failed: {e:#}"))?;
-            response.finish(()).map_err(err(label))?;
-            drop(response);
-            let Ok(result) = answer.outcome else {
-                continue;
-            };
-            let mut touched_pending = false;
-            for edge in &result.edges {
-                let from = declarations.get(&edge.from).map(|(p, _)| p.as_str());
-                let to = edge
-                    .to
-                    .as_ref()
-                    .and_then(|t| declarations.get(t))
-                    .map(|(p, _)| p.as_str());
-                let from_pending = from.and_then(status).is_some_and(|s| s.is_pending());
-                let to_pending = to.and_then(status).is_some_and(|s| s.is_pending());
+        for (caller, (path, _)) in &declarations {
+            let read = callees(&self.world.store, n, Some(&self.model.producer), caller)
+                .map_err(|e| format!("{label}: callees in {path} failed: {e:#}"))?;
+            let caller_pending = status(path).is_some_and(|s| s.is_pending());
+            if caller_pending
+                && !read.semantic.documents.iter().any(|document| {
+                    document.path == *path && document.projection.semantic_status.is_pending()
+                })
+            {
+                return Err(format!("{label}: pending {path} isn't named as pending"));
+            }
+            for (call, bound) in read.rows() {
+                let Some(bound) = bound else {
+                    self.stats.pending_calls += usize::from(caller_pending);
+                    continue;
+                };
+                if caller_pending {
+                    return Err(format!(
+                        "{label}: a call in pending {path} used a semantic binding: {bound:?}"
+                    ));
+                }
+                let projection = bound.projection.as_ref().ok_or_else(|| {
+                    format!("{label}: older-basis call without a basis label: {bound:?}")
+                })?;
+                if projection.semantic_basis_pin != self.model.basis
+                    || projection.semantic_status != SemanticStatus::OlderBasis
+                {
+                    return Err(format!(
+                        "{label}: call label {projection:?} is not P/olderBasis"
+                    ));
+                }
+                if bound.effective_freshness == Freshness::Fresh {
+                    return Err(format!("{label}: older-basis call is fresh: {bound:?}"));
+                }
+                let into_pending = bound
+                    .binding
+                    .candidates
+                    .iter()
+                    .chain(&bound.binding.possible_dispatch)
+                    .chain(&bound.binding.declared_target)
+                    .filter_map(path_of)
+                    .any(|target| status(target).is_none_or(|s| s.is_pending()));
                 let pending_reason = matches!(
-                    edge.boundary_reason,
+                    bound.boundary_reason,
                     BoundaryReason::CatchingUp | BoundaryReason::NeedsReimport
                 );
-                touched_pending |= pending_reason;
-                if from_pending {
-                    if edge.binding.is_some() {
-                        return Err(format!(
-                            "{label}: edge from pending {from:?} used a semantic binding: {edge:?}"
-                        ));
-                    }
-                    if !pending_reason {
-                        return Err(format!(
-                            "{label}: edge from pending {from:?} concluded {:?} instead of a pending boundary: {edge:?}",
-                            edge.boundary_reason
-                        ));
-                    }
+                if into_pending && (!pending_reason || bound.target_id.is_some()) {
+                    return Err(format!(
+                        "{label}: {} in {path} was followed into a pending document: {bound:?}",
+                        call.id
+                    ));
                 }
-                if let Some(binding) = &edge.binding {
-                    let projection = edge.projection.as_ref().ok_or_else(|| {
-                        format!("{label}: older-basis edge without a basis label: {edge:?}")
-                    })?;
-                    if projection.semantic_basis_pin != self.model.basis
-                        || projection.semantic_status != SemanticStatus::OlderBasis
-                    {
-                        return Err(format!(
-                            "{label}: edge label {projection:?} is not P/olderBasis"
-                        ));
-                    }
-                    if edge.effective_freshness == Some(Freshness::Fresh)
-                        || edge.effective_freshness.is_none()
-                    {
-                        return Err(format!(
-                            "{label}: older-basis edge effective freshness {:?}",
-                            edge.effective_freshness
-                        ));
-                    }
-                    let targets: Vec<&str> = binding
-                        .candidates
-                        .iter()
-                        .chain(binding.possible_dispatch.iter())
-                        .chain(binding.declared_target.iter())
-                        .filter_map(path_of)
-                        .collect();
-                    let into_pending = to_pending
-                        || targets
-                            .iter()
-                            .any(|t| status(t).is_none_or(|s| s.is_pending()));
-                    if into_pending && edge.visit == Visit::New {
-                        return Err(format!(
-                            "{label}: traversal followed {from:?} -> {to:?} into a pending document as current: {edge:?}"
-                        ));
-                    }
-                    if into_pending && !pending_reason {
-                        return Err(format!(
-                            "{label}: edge into pending {targets:?} has boundary {:?}",
-                            edge.boundary_reason
-                        ));
-                    }
-                    self.stats.older_basis_edges += 1;
-                }
-                if pending_reason {
-                    self.stats.traversal_boundaries += 1;
-                }
-            }
-            if touched_pending && !result.partial {
-                return Err(format!(
-                    "{label}: result touching pending evidence is not partial"
-                ));
+                self.stats.pending_calls += usize::from(pending_reason);
+                self.stats.older_basis_calls += 1;
             }
         }
         Ok(())
@@ -2275,8 +2231,8 @@ fn native_first_generated_histories() {
                     t.pending_docs += stats.pending_docs;
                     t.dependent_only += stats.dependent_only;
                     t.older_basis_docs += stats.older_basis_docs;
-                    t.traversal_boundaries += stats.traversal_boundaries;
-                    t.older_basis_edges += stats.older_basis_edges;
+                    t.pending_calls += stats.pending_calls;
+                    t.older_basis_calls += stats.older_basis_calls;
                     t.catch_ups += stats.catch_ups;
                     t.supersessions += stats.supersessions;
                     t.stale_completions_refused += stats.stale_completions_refused;

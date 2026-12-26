@@ -1,5 +1,5 @@
 #![cfg(feature = "test-support")]
-//! Explore's ranked metrics equal the stored ranking that `trellis metrics --rank-by` prints.
+//! Explore's ranked metrics: the winners, ties and counts of each scope.
 use crate::mcp_protocol::validate_structured_content;
 use serde_json::{Value, json};
 
