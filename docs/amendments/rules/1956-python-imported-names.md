@@ -21,7 +21,7 @@ This replaces the statement that such imports can lead to `__init__.py` instead 
 - **Private names in classes.** Inside `class C`, Python renames `__name` to `_C__name`. Trellis doesn't follow this, so two kinds of names are unproven:
   - in the importing file, inside a class, an import with a part that starts with `__` and doesn't end with `__`, in its path (then all its names are unproven) or as the imported name, also in a plain `import`, and whatever the path leads to. Current semantic evidence for the path doesn't change that;
   - everywhere, a name of the form `_Class__name` that is imported from a package, because the package can bind it in a class without showing it.
-- **Reasons.** An unconditional import of names from a package reports `python_imported_name_unproved`. A conditional one reports `python_conditional_import`. If a statement is unproven for several reasons, it reports the first.
+- **Reasons.** An unconditional import of names from a package, or one affected by private names in classes, reports `python_imported_name_unproved`. A conditional one reports `python_conditional_import`. If a statement is unproven for several reasons, it reports the first.
 - **What counts as "another meaning".** Trellis reads every place where a word stands as a name in `__init__.py`. The submodule is proved only if the name stands nowhere, or only in these places:
   - in `from . import name`;
   - in the path of an import that doesn't bind it, such as `import package.name`, `from .name import x` or `from . import name as alias`, but not `import name.sub`;
@@ -29,7 +29,7 @@ This replaces the statement that such imports can lead to `__init__.py` instead 
 - **What counts as binding.** One of these, outside every block:
   - a `def` or a `class`;
   - an assignment of a value to that one name, but not `a = name = 1`, `name += 1` or `name: int`;
-  - an import that takes the name from elsewhere, but not `from . import name`, an import from the package itself, or one from `__future__`.
+  - an import that takes the name from elsewhere, but not `from . import name`, one from `__future__`, or a `from` import whose path ends with the name of the package's own folder, because that can be the package itself.
 
   The name is unproven if it is also bound anywhere else, such as in an `if`, a `try`, a function or a parameter, if it is deleted, or if it also stands in `from . import name` or in the path of an import that might load the submodule. That is any part of the path except the first one of an absolute path: `import name as other` loads a top-level module.
 - **The whole `__init__.py` proves nothing** in two cases:
