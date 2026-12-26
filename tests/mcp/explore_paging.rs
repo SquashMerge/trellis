@@ -398,11 +398,12 @@ async fn explore_workspace_cut_by_the_answer_is_not_partial() {
     success(&answer);
     let declaration = section(&answer, "declaration");
     let next = declaration["page"]["nextOffset"].as_u64().unwrap();
-    assert!(next > 0 && next < 50, "{answer}");
+    let total = declaration["page"]["total"].as_u64().unwrap();
+    assert!(next > 0 && next < total, "{answer}");
     let omitted = answer["data"]["omitted"].as_array().unwrap();
     assert!(
         omitted.contains(&json!({"aspect":"declaration","reason":"over_budget",
-            "offset":next,"count":50 - next})),
+            "offset":next,"count":total - next})),
         "{answer}"
     );
     assert_eq!(answer["truncated"], true, "{answer}");
