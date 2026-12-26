@@ -51,19 +51,22 @@ The list is a **name match, not proof**. Read each native caller's `bindingMatch
 - While `page.nextOffset` is not null there are more rows. Send it as `offset` and change
   nothing else: the same target, `aspects`, `paths` and `expectedBasis`. Without
   `expectedBasis`, the last page can't speak for the whole list.
-- `meta.completeness.status` is about the calls found by name in the files searched:
-  - `complete`: every listed call is bound, and no unread source was found that could hide
-    another. Calls proved to go elsewhere are only counted.
-  - `textual`: the text shows no further call by this name, but some of those found may be
-    unproved, or some source couldn't be fully read. Generated files it couldn't check are
-    reported separately, by the warning `unverifiedInclude`.
+- `meta.completeness.status` is about the calls found by name in the files searched, not about
+  the `producerCalls` and `references` rows:
+  - `complete`: every such call in the list is bound, and no unread source was found that could
+    hide another. Calls proved to go elsewhere are only counted.
+  - `textual`: every place in the captured text that could be a call by this name is listed or
+    counted. Some may be unproved, or a part that couldn't be parsed doesn't contain the name.
+    Generated files it couldn't check are reported separately, by the warning
+    `unverifiedInclude`.
   - `partial`: read the remaining pages, then check the unproven sites, the places in
     `gapCandidates` (path and line) if there are any, and the warnings about unread source.
 
 **Even `complete` is only about calls found by this name.** Search the text for the name to
-find imports, re-exports and uses as a value, such as a callback. When one gives the function a
-new name (`export { decode as load }`), follow the new name to the places that use it. For
-dynamic dispatch, also look at the trait or interface methods and their implementations.
+find imports, re-exports and uses as a value, and follow each to the places that use it: a new
+name (`export { decode as load }`) to its calls, and a callback (`register(decode)`) or a
+variable to the code that calls it, which may never spell the name. For dynamic dispatch, also
+look at the trait or interface methods and their implementations.
 
 ## 3. References: when a file moves
 
