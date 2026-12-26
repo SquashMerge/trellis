@@ -151,7 +151,7 @@ Decoding kept documents adds ~0.1 s per edit on medium and ~0.6 s (~0.4 s total 
 
 `trellis status`, `trellis_explore` (`workspace` `declaration`), and browser diagnostics expose `searchIndex: {backend, unavailableReason, configuration}`. Status and workspace `declaration` also report `state`, `declarations`, and `embedded` (or `state: "building"`, `embedded: null`, and `cacheDiagnostic` if the vector cache is unreadable or busy while building).
 
-`configuration` records `configFile`, `modelsDir`, `modelName`, `modelRevision`, `modelPath` (where startup looked, even when files were missing), requested `backend`, and `sources` (`default`, `config_file`, or `environment`) for `modelsDir`, `model`, and `backend`. Top-level `backend` is the selected backend (separate from model availability).
+`trellis_explore` has `configuration` only with `detail: "full"`. It records `configFile`, `modelsDir`, `modelName`, `modelRevision`, `modelPath` (where startup looked, even when files were missing), requested `backend`, and `sources` (`default`, `config_file`, or `environment`) for `modelsDir`, `model`, and `backend`. Top-level `backend` is the selected backend (separate from model availability).
 
 **`searchIndex.unavailableReason` values:**
 

@@ -956,6 +956,21 @@ fn explore_rows<'a>(reply: &'a Value, tag: &str) -> Vec<&'a Value> {
         .map(|row| &row["row"])
         .collect()
 }
+/// The languages a workspace overview speaks of, by name: those with a row, and those it lists
+/// as without files.
+fn explore_languages(reply: &Value) -> Vec<&str> {
+    let overview =
+        &reply["result"]["structuredContent"]["data"]["sections"][0]["meta"]["workspace"];
+    let without = overview["languagesWithoutFiles"].as_array();
+    let mut names: Vec<_> = explore_rows(reply, "language")
+        .into_iter()
+        .map(|row| &row["language"])
+        .chain(without.into_iter().flatten())
+        .map(|name| name.as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    names
+}
 fn phase_barrier(listener: &std::os::unix::net::UnixListener, stage: &str, mutate: impl FnOnce()) {
     phase_barrier_before_reply(listener, stage, None, mutate);
 }
@@ -2377,7 +2392,7 @@ async fn golden_tool_envelopes_and_maximum_ids_both_modes() {
                 assert_eq!(envelope[basis], *published, "{accepted}");
                 match name {
                     "trellis_explore" => {
-                        assert_eq!(explore_rows(&accepted, "language").len(), 5, "{accepted}")
+                        assert_eq!(explore_languages(&accepted).len(), 5, "{accepted}")
                     }
                     "trellis_search" => assert_eq!(envelope["data"]["hits"], json!([])),
                     _ => assert_eq!(envelope["data"]["outcome"], "not_found", "{accepted}"),
@@ -2838,7 +2853,9 @@ fn the_workspace_answer_is_exact() {
         "truncationReason":null,"warnings":[]});
     let meta = json!({"endpoints":null,"native":null,"references":null,"rules":null,
         "source":null,"labels":labels,
-        "workspace":{"workspaceLabel":label,"apps":{"state":"ready"},"limits":limits}});
+        "workspace":{"workspaceLabel":label,"apps":{"state":"ready","total":0,"omitted":0},
+            "limits":limits,"next":"To list the callers of a function, pass \
+                `target:\"<path>::<name>\"`, `kind:\"symbol\"` and `aspects:[\"callers\"]`."}});
     let data = json!({
         "resolved":{"kind":"workspace","lookupKey":".","path":".",
             "identity":{"workspace":{"label":label}}},
@@ -2852,6 +2869,16 @@ fn the_workspace_answer_is_exact() {
             "catchingUp":false,"partial":true,"truncated":false,"truncationReason":null,
             "semanticStatus":[],"warnings":[],"data":data})
     );
+
+    // #1941: a compact answer says whether search works, and why not, without the model's
+    // configuration, which the full one above has.
+    let compact = peer.ask(workspace_call(2));
+    let mut search = answer["data"]["sections"][0]["rows"][0]["row"]["searchIndex"].clone();
+    let configuration = search.as_object_mut().unwrap().remove("configuration");
+    assert!(configuration.unwrap()["modelPath"].is_string());
+    let described = &explore_rows(&compact, "workspace_status")[0]["searchIndex"];
+    assert_eq!(*described, search, "{compact}");
+    assert_eq!(described["unavailableReason"], "model_not_configured");
     peer.assert_success("trellis mcp");
 }
 
@@ -4544,13 +4571,9 @@ async fn catching_up_reports_pending_work_then_witnessed_readiness_on_same_check
         "ready"
     );
     assert_eq!(described["basis"], *published);
-    let languages: Vec<_> = explore_rows(&second, "language")
-        .iter()
-        .map(|row| row["language"].as_str().unwrap())
-        .collect();
     assert_eq!(
-        languages,
-        ["java", "rust", "python", "javascript", "typescript"]
+        explore_languages(&second),
+        ["java", "javascript", "python", "rust", "typescript"]
     );
     assert_ne!(described["partial"], true);
 
@@ -4994,7 +5017,7 @@ async fn explore_reports_actual_degraded_watcher_on_selected_snapshot() {
     assert_eq!(status["indexState"], "ready");
     let envelope = &answer["result"]["structuredContent"];
     assert!(envelope["basis"]["indexRevision"].as_u64().unwrap() > 0);
-    assert_eq!(explore_rows(&answer, "language").len(), 5);
+    assert_eq!(explore_languages(&answer).len(), 5);
     drop(client);
     session.join().unwrap().unwrap();
 }
@@ -5308,7 +5331,7 @@ async fn explore_serves_valid_prior_head_while_startup_reconciliation_is_paused(
         "indexGeneration":prior.index_generation.to_string(),
         "indexRevision":prior.index_revision})
     );
-    assert_eq!(explore_rows(&answer, "language").len(), 5);
+    assert_eq!(explore_languages(&answer).len(), 5);
     resume_tx.send(()).unwrap();
     drop(client);
     session.join().unwrap().unwrap();
@@ -5754,7 +5777,7 @@ async fn explore_retries_direct_sqlite_contention_on_fresh_selected_snapshot() {
     runtime.mcp_busy_reads_for_tests(2).unwrap();
     let recovered = describe(&mut client, 51);
     tool(&recovered, None, true);
-    assert_eq!(explore_rows(&recovered, "language").len(), 5);
+    assert_eq!(explore_languages(&recovered).len(), 5);
     assert!(
         recovered["result"]["structuredContent"]["basis"]["indexRevision"]
             .as_u64()
@@ -12277,11 +12300,10 @@ async fn mcp_search_model_configuration_reasons_reach_describe_and_status() {
             )
             .unwrap();
             let describe = next_reply(&mut reader);
-            assert_eq!(
-                described_search(&describe),
-                cli_status["searchIndex"],
-                "{describe}"
-            );
+            // The model's configuration is for full detail (#1941).
+            let mut expected = cli_status["searchIndex"].clone();
+            expected.as_object_mut().unwrap().remove("configuration");
+            assert_eq!(described_search(&describe), expected, "{describe}");
             pairs.push(json!({"name":"trellis_explore","structuredContent":describe["result"]["structuredContent"]}));
             drop(reader);
             drop(client);

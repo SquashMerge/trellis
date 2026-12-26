@@ -19,12 +19,13 @@ Call `trellis_explore` with `{schemaVersion:1, target:".", kind:"workspace"}`. I
 
 - `workspace_status`: `indexState`, watcher health and the search index. Before a first
   snapshot exists, the call fails with `index_not_ready` and its progress; retry it.
-- `language`, one per language: `coverage` counts the documents Trellis parsed. `semantic`
+- `language`, one per language that has files (`meta.workspace.languagesWithoutFiles` names
+  the others): `coverage` counts the documents Trellis parsed. `semantic`
   says whether an imported producer such as rust-analyzer or scip-typescript covers the
   language: `available:true` only when its evidence is `fresh`. Without it, call targets are
   name matches, not resolved bindings.
-- `app`: detected and authored apps, listed once `meta.workspace.apps.state` is `ready`. An
-  app's `manifest`, or its `name` when it has no manifest, is a target with `kind:"app"`, and
+- `app`: detected and authored apps, listed once `meta.workspace.apps.state` is `ready`, the
+  largest first. `meta.workspace.apps.omitted` counts those after this page. An app's `manifest`, or its `name` when it has no manifest, is a target with `kind:"app"`, and
   the `app` filter of `trellis_search`.
 
 Read the evidence-freshness skill before you draw conclusions from a non-`fresh` language.
