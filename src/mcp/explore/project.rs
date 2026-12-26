@@ -145,13 +145,19 @@ impl References {
         }
     }
 
-    /// The position of the row at `index`, or of the list's end.
+    /// The position a page that ends before the row at `index` goes on from. Before the first
+    /// row after the ones left out, that is where those start: full detail still has them.
     fn position(&self, index: usize) -> usize {
-        if index < self.left_out.start {
+        if index <= self.left_out.start {
             index
         } else {
             index + self.left_out.len()
         }
+    }
+
+    /// The length of the full list.
+    fn total(&self) -> usize {
+        self.rows.len() + self.left_out.len()
     }
 }
 
@@ -827,7 +833,7 @@ impl Section {
                     list.position(range.start)
                 },
                 "nextOffset":next.map(|next| list.position(next)),
-                "total":list.position(self.total())});
+                "total":list.total()});
         }
         let mut section = json!({"aspect":self.aspect,"rows":rows,"meta":meta,"page":page});
         // #1852: last, so that every fit measures the short form.
@@ -2425,6 +2431,100 @@ mod tests {
                 assert_eq!(labels["warnings"], codes, "{page}");
             }
         }
+    }
+
+    /// #1957: a compact page that ends right before the rows it leaves out goes on from where
+    /// they start, so full detail shows them. A list that ends with them ends in both details.
+    #[test]
+    fn a_page_that_ends_before_the_rows_left_out_goes_on_from_their_start() {
+        let row = |tag: &str, view: &str, path: &str| {
+            tagged(tag, json!({"view":view,"value":{"source":{"path":path}}}))
+        };
+        let out = || {
+            vec![
+                row("reference_production", "out", "t.rs"),
+                row("reference_production", "out", "t.rs"),
+            ]
+        };
+        let supports = [
+            "reference_module",
+            "reference_module",
+            "reference_external_package",
+        ];
+        // `next` is where a page that starts at `offset` and has `count` rows goes on.
+        let page = |users: &[&str], offset: usize, count: usize, compact: bool| {
+            let mut incoming: Vec<_> = supports.iter().map(|tag| row(tag, "in", "u.rs")).collect();
+            incoming.extend(
+                users
+                    .iter()
+                    .map(|path| row("reference_production", "in", path)),
+            );
+            let mut meta = meta();
+            meta["references"] = json!({"out":{},"in":{},"users":null});
+            let header = if compact {
+                Some(&mut meta["references"]["in"])
+            } else {
+                None
+            };
+            let list = References::new(out(), incoming, offset, header);
+            let section = Section {
+                aspect: "references",
+                offset: list.start(),
+                rows: Rows::References(list),
+                meta,
+                compact,
+                limit: 20,
+                architecture: true,
+                no_file: Vec::new(),
+                pinned: false,
+            };
+            let mut page = section
+                .project(count, &projection::Tiers::default(), 0)
+                .unwrap();
+            let next = page["page"]["nextOffset"].clone();
+            if !next.is_null() {
+                let cut = section.budget_omission(&mut page, section.offset + count);
+                assert_eq!(cut["offset"], next, "{cut}");
+            }
+            assert_eq!(page["page"]["offset"], offset);
+            assert_eq!(page["page"]["total"], 5 + users.len());
+            next
+        };
+        for (offset, count, next) in [
+            (0, 1, json!(1)),
+            (0, 2, json!(2)),
+            (0, 3, json!(6)),
+            (0, 4, Value::Null),
+            (2, 1, json!(6)),
+            (3, 1, json!(6)),
+            (5, 1, json!(6)),
+            (6, 1, Value::Null),
+            (7, 0, Value::Null),
+        ] {
+            assert_eq!(
+                page(&["a.rs", "b.rs"], offset, count, true),
+                next,
+                "{offset} {count}"
+            );
+        }
+        for (count, next) in [
+            (2, json!(2)),
+            (3, json!(3)),
+            (5, json!(5)),
+            (7, Value::Null),
+        ] {
+            assert_eq!(
+                page(&["a.rs", "b.rs"], 0, count, false),
+                next,
+                "full {count}"
+            );
+        }
+        assert_eq!(page(&[], 0, 1, true), 1);
+        for offset in [2, 3, 5] {
+            assert_eq!(page(&[], offset, 0, true), Value::Null, "{offset}");
+        }
+        assert_eq!(page(&[], 0, 2, true), Value::Null);
+        assert_eq!(page(&[], 0, 2, false), 2);
     }
 
     /// A section of `rows` (each a `tag` row holding `sizes[i]` bytes of padding) as Explore

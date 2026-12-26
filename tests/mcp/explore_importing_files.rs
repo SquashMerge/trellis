@@ -44,7 +44,7 @@ async fn shop(count: usize) -> Checkout {
 
 /// Every page of the target's references, by following `nextOffset` in one detail mode.
 fn pages(session: &mut Session, kind: &str, target: &str, detail: &str) -> Vec<Value> {
-    pages_from(session, kind, target, detail, 0)
+    pages_from(session, kind, target, detail, 0, &Value::Null)
 }
 
 fn pages_from(
@@ -53,9 +53,13 @@ fn pages_from(
     target: &str,
     detail: &str,
     offset: usize,
+    basis: &Value,
 ) -> Vec<Value> {
     let mut arguments = json!({"schemaVersion":1,"kind":kind,"target":target,
         "aspects":["references"],"detail":detail,"offset":offset});
+    if basis.is_object() {
+        arguments["expectedBasis"] = basis.clone();
+    }
     let mut pages = Vec::new();
     loop {
         let answer = session.explore(arguments.clone());
@@ -143,9 +147,11 @@ async fn explore_importing_files_pages_reach_every_file_in_both_details() {
             seen += page["rows"].as_array().unwrap().len();
             assert_eq!(page["page"]["total"], detailed.len(), "{page}");
             if let Some(next) = next.as_u64() {
-                assert_eq!(next as usize, seen + modules + packages);
+                let next = next as usize;
+                assert!(seen > start && next == seen + modules + packages, "{page}");
                 // On in full detail: exactly the rows this page didn't reach.
-                let rest = pages_from(&mut full_session, "file", TARGET, "full", next as usize);
+                let basis = &answer["basis"];
+                let rest = pages_from(&mut full_session, "file", TARGET, "full", next, basis);
                 assert_eq!(names(&all_rows(&rest)), expected[seen..]);
             }
             let header = &page["meta"]["references"]["in"];
@@ -175,7 +181,14 @@ async fn explore_importing_files_pages_reach_every_file_in_both_details() {
         assert!(offsets.iter().any(|offset| *offset > end));
         offsets.extend([0, start, start + 1, end - 1, end, detailed.len()]);
         for offset in offsets {
-            let rest = pages_from(&mut session, "file", TARGET, "compact", offset);
+            let rest = pages_from(
+                &mut session,
+                "file",
+                TARGET,
+                "compact",
+                offset,
+                &full[0]["basis"],
+            );
             assert_eq!(section(&rest[0], "references")["page"]["offset"], offset);
             let mut left = detailed[offset..].to_vec();
             left.retain(|row| !importers_row(row));
@@ -243,5 +256,110 @@ async fn explore_importing_files_that_fit_are_counted_once() {
         assert_eq!(answer["truncated"], false, "{answer}");
         assert!(answer.get("truncationReason").is_none(), "{answer}");
         assert!(page["page"]["nextOffset"].is_null(), "{page}");
+    }
+}
+
+/// With `--text-results`, a first importing file too large for the page ends it right before the
+/// rows left out. The list goes on from where those start, so full detail still shows them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_importing_files_cut_before_the_rows_left_out_keeps_them_for_full_detail() {
+    let mut user = String::new();
+    for index in 0..50 {
+        user.push_str(&format!(
+            "def {}_{index:02}():\n    import shop.codec\n\n\n",
+            "convert_every_row_of_the_table_with_the_codec_and_return_it".repeat(2)
+        ));
+    }
+    let checkout = Checkout::with_files(&[
+        ("shop/__init__.py", ""),
+        ("shop/money.py", "def cents(v):\n    return v\n"),
+        ("shop/codec.py", "import shop.money\n"),
+        ("shop/user.py", &user),
+    ])
+    .await;
+    let mut wide = checkout.session();
+    let mut call = json!({"schemaVersion":1,"kind":"file","target":"shop/codec.py",
+        "aspects":["references"],"detail":"full","limit":1,"offset":0});
+    let full = wide.explore(call.clone());
+    success(&full);
+    assert!(section(&full, "references")["page"]["nextOffset"].is_null());
+    let detailed = all_rows(&[full]);
+    let start = detailed.iter().position(importers_row).unwrap();
+    assert!(start > 0, "{detailed:?}");
+
+    call["detail"] = json!("compact");
+    call["limit"] = json!(50);
+    let mut narrow = checkout.text_session();
+    let first = narrow.explore(call.clone());
+    success(&first);
+    let page = section(&first, "references");
+    assert_eq!(names(&expanded_rows(page)), names(&detailed[..start]));
+    assert_eq!(page["page"]["nextOffset"], start, "{page}");
+    assert_eq!(page["page"]["total"], detailed.len());
+    assert_eq!(
+        page["meta"]["references"]["in"]["files"],
+        json!({"total":1,"omitted":1})
+    );
+    let omitted = first["data"]["omitted"].as_array().unwrap();
+    let cut = omitted
+        .iter()
+        .find(|entry| entry["reason"] == "over_budget");
+    assert_eq!(cut.unwrap()["offset"], start, "{first}");
+    assert_eq!(cut.unwrap()["count"], 1, "{first}");
+
+    // On from there in both details.
+    call["offset"] = page["page"]["nextOffset"].clone();
+    call["expectedBasis"] = first["basis"].clone();
+    let last = narrow.explore(call.clone());
+    success(&last);
+    let page = section(&last, "references");
+    assert_eq!(importing(&expanded_rows(page)), 1);
+    assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+    assert!(page["page"]["nextOffset"].is_null(), "{page}");
+    call["detail"] = json!("full");
+    call["limit"] = json!(1);
+    let rest = wide.explore(call);
+    success(&rest);
+    assert_eq!(names(&all_rows(&[rest])), names(&detailed[start..]));
+}
+
+/// A file that nothing uses: no file is missing on any page, but the list of what it uses goes
+/// on, which only `nextOffset` says. Both details end at the same place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_importing_files_of_an_unused_file_still_page_its_own_references() {
+    let mut hub = String::new();
+    let mut sources = Vec::new();
+    for index in 0..150 {
+        hub.push_str(&format!("import shop.parts.part_number_{index:03}\n"));
+        sources.push((
+            format!("shop/parts/part_number_{index:03}.py"),
+            String::new(),
+        ));
+    }
+    sources.push(("shop/hub.py".to_owned(), hub));
+    for package in ["shop", "shop/parts"] {
+        sources.push((format!("{package}/__init__.py"), String::new()));
+    }
+    let sources: Vec<_> = sources
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let checkout = Checkout::with_files(&sources).await;
+    let mut session = checkout.session();
+    let compact = pages(&mut session, "file", "shop/hub.py", "compact");
+    let full = pages(&mut session, "file", "shop/hub.py", "full");
+    assert!(compact.len() > 1, "one compact page");
+    let mut kept = all_rows(&full);
+    let total = kept.len();
+    kept.retain(|row| !importers_row(row));
+    assert_eq!(names(&all_rows(&compact)), names(&kept));
+    for answer in &compact {
+        let page = section(answer, "references");
+        assert_eq!(page["page"]["total"], total);
+        assert_eq!(
+            page["meta"]["references"]["in"]["files"],
+            json!({"total":0,"omitted":0})
+        );
+        assert_eq!(answer["truncated"], false, "{answer}");
     }
 }

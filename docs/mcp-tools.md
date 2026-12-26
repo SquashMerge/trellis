@@ -182,10 +182,10 @@ Compact answer (`structuredContent`, or `content[0].text` with `--text-results`)
 
 Rows with `view: "out"` are what the target uses, and come first. In a compact answer, rows with `view: "in"` are the files that use the target, and `meta.references.in` says what isn't on the page:
 
-- **`files`**: how many files use the target (`total`), and how many of them have rows after this page (`omitted`), even if another row of that file was already shown. If any do, the answer has `truncated: true`; pass `page.nextOffset` as `offset` to go on.
+- **`files`**: how many files have a reported use of the target (`total`), and how many of them have rows after this page (`omitted`), even if another row of that file was already shown. If any do, the answer has `truncated: true`.
 - **`fullDetailOnly`**: how many rows were left out that describe the importing files, the target, and the other modules and the packages those files use. `detail: "full"` lists them.
 
-Offsets count positions in the full list, so you can change `detail` between two pages, and a compact page can have fewer rows than its offsets suggest.
+Keep going with `page.nextOffset` as `offset` until it is `null`, even if the answer isn't `truncated` and `omitted` is 0: the target's own `out` rows can take several pages too. Keep the target and the filters, and pass the answer's `basis` as `expectedBasis`. You can change `detail` between two pages, because both count positions in the full list. So a compact page can have fewer rows than its offsets suggest.
 
 ### Markers and warnings in an answer
 

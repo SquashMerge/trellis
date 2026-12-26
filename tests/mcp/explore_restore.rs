@@ -80,6 +80,15 @@ fn without_importers_rows(short: &Value, whole: &Value) -> Value {
         return whole;
     }
     let rows = whole["rows"].as_array().unwrap().clone();
+    // Both details count positions in the full list, the rows left out included.
+    let after = short["page"]["nextOffset"]
+        .as_u64()
+        .map_or(rows.len(), |next| next as usize)
+        .min(rows.len());
+    let after = rows[..after]
+        .iter()
+        .filter(|row| !importers_row(row))
+        .count();
     let (dropped, mut kept): (Vec<_>, Vec<_>) = rows.into_iter().partition(importers_row);
     // The first row of the view has its status (#1790).
     if let Some(list) = dropped.iter().find_map(|row| row["row"].get("list"))
@@ -98,10 +107,6 @@ fn without_importers_rows(short: &Value, whole: &Value) -> Value {
             left_out.insert(field.to_owned(), json!(count));
         }
     }
-    // Both details count positions in the full list, the rows left out included.
-    let after = short["page"]["nextOffset"]
-        .as_u64()
-        .map_or(kept.len(), |next| next as usize - dropped.len());
     let complete = whole["page"]["offset"] == 0 && whole["page"]["nextOffset"].is_null();
     let (files, left_out) = if complete {
         let files = json!({"total":importing(&kept),"omitted":importing(&kept[after..])});
