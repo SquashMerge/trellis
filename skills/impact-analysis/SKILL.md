@@ -5,9 +5,9 @@ description: Check what depends on a function or method before changing its sign
 
 # Impact analysis before changing a function
 
-Work in this order: find the declaration, list its callers, look for module-level uses
-that are not calls, then check the architecture rules. Keep the first answer's `basis` and
-pass it as `expectedBasis` on every later call, so all of them read one snapshot.
+Work in this order: find the declaration, list its callers, then check the architecture
+rules. Keep the first answer's `basis` and pass it as `expectedBasis` on every later call, so
+all of them read one snapshot.
 `revision_conflict` means the index moved on; start again.
 
 ## 1. Pin the declaration
@@ -21,7 +21,8 @@ section confirms the signature and line range.
 ## 2. Callers
 
 `trellis_explore` with the target, `aspects:["callers"]`, `limit:50` and `expectedBasis`.
-Production callers come first.
+Production callers come first. If the task leaves tests alone, limit the list to the source
+folder, such as `paths:["src/**"]`; the answer then covers only that folder.
 
 The list is a **name match, not proof**. Read each caller's `bindingMatch` (in
 `meta.defaults` when the row leaves it out):
@@ -50,15 +51,17 @@ The list is a **name match, not proof**. Read each caller's `bindingMatch` (in
   - `partial`: check the unproven sites and the places in `gapCandidates` (path and line).
 
 Name matching misses calls through function values, trait objects, callbacks,
-reflection and macros. For dynamic dispatch, also look at the trait or interface methods
-and their implementations.
+reflection and macros. Imports aren't calls either. Search the text for the name to find
+these. For dynamic dispatch, also look at the trait or interface methods and their
+implementations.
 
-## 3. References: uses that are not calls
+## 3. References: when a file moves
 
-A file target's `aspects:["references"]` reads file-to-file reference sites: imports and
-module paths from the syntax, plus the selected producer's call and type bindings (`fresh`
-ones, and `possiblyStale` ones labelled so; never `stale` ones). Production and test sites
-are separate rows.
+When one function or method changes, ask only for its callers. Ask for a file's
+`aspects:["references"]` when the file itself moves, is renamed or is removed. It lists
+file-to-file sites: imports and module paths from the syntax, plus the selected producer's
+call and type bindings (`fresh` ones, and `possiblyStale` ones labelled so). Production and
+test sites are separate rows.
 
 - Rows with `view:"in"` are the files that depend on the declaring file. Rows with
   `view:"out"` are what it depends on.
@@ -106,7 +109,6 @@ See the evidence-freshness skill for what each freshness state allows you to con
 
 ## Report
 
-List the proven callers, the unproven ones you checked by reading source, the
-module-level dependents, any rule deviations the change would add, and every gap
-(`partial`, truncation, languages without fresh semantic evidence) that limits the
-conclusion.
+List the proven callers, the unproven ones you checked by reading source, the files that
+depend on a moved file, any rule deviations the change would add, and every gap (`partial`,
+truncation, languages without fresh semantic evidence) that limits the conclusion.
