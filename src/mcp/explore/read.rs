@@ -774,6 +774,8 @@ pub(super) fn attempt(
             || BUILT_IN_RULES.contains(&literal)
             || configuration.has_rule_name(literal))
     {
+        // #1940: whatever aspects the call asks for.
+        ensure!(ruled, "rules_not_found");
         let mut identity = json!({"rule":literal,"configuration":descriptor});
         if let Some(instance) = instance {
             identity["instance"] = instance.clone();
@@ -916,7 +918,7 @@ pub(super) fn attempt(
             omitted.push(json!({"aspect":aspect,"reason":"not_applicable"}));
             continue;
         }
-        if aspect == "rules" && !ruled && kind != "rule" {
+        if aspect == "rules" && !ruled {
             omitted.push(no_rules_file());
             continue;
         }

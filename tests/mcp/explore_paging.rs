@@ -368,22 +368,7 @@ async fn explore_workspace_lists_the_largest_apps_first_and_says_what_is_left_ou
 /// #1941: a page that bytes cut has that reason, and counts the apps after the cut.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_workspace_counts_the_apps_that_bytes_cut() {
-    let files: Vec<_> = (0..50)
-        .flat_map(|app| {
-            let name = format!("{app:02}{}", "n".repeat(190));
-            let root = format!("apps/{name}/{name}");
-            let manifest = format!("{{\"name\":\"{name}\"}}\n");
-            [
-                (format!("{root}/package.json"), manifest),
-                (format!("{root}/a.js"), "export const a = 1;\n".to_owned()),
-            ]
-        })
-        .collect();
-    let files: Vec<_> = files
-        .iter()
-        .map(|(path, text)| (path.as_str(), text.as_str()))
-        .collect();
-    let checkout = Checkout::with_files(&files).await;
+    let checkout = many_apps().await;
     let answer = checkout
         .session()
         .explore(json!({"schemaVersion":1,"target":".",
@@ -399,6 +384,50 @@ async fn explore_workspace_counts_the_apps_that_bytes_cut() {
         json!({"state":"ready","total":50,"omitted":50 - shown}),
         "{answer}"
     );
+}
+
+/// #1953: an overview cut by the size of the whole answer says where it goes on, and isn't
+/// `partial`, which is only about coverage here (#1744).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_workspace_cut_by_the_answer_is_not_partial() {
+    let checkout = many_apps().await;
+    let answer = checkout
+        .text_session()
+        .explore(json!({"schemaVersion":1,"target":".",
+        "kind":"workspace","aspects":["declaration","rules"],"limit":50}));
+    success(&answer);
+    let declaration = section(&answer, "declaration");
+    let next = declaration["page"]["nextOffset"].as_u64().unwrap();
+    assert!(next > 0 && next < 50, "{answer}");
+    let omitted = answer["data"]["omitted"].as_array().unwrap();
+    assert!(
+        omitted.contains(&json!({"aspect":"declaration","reason":"over_budget",
+            "offset":next,"count":50 - next})),
+        "{answer}"
+    );
+    assert_eq!(answer["truncated"], true, "{answer}");
+    assert_eq!(answer["truncationReason"], "response_bytes", "{answer}");
+    assert_ne!(answer["partial"], true, "{answer}");
+}
+
+/// Fifty detected apps with names and paths so long that no answer holds them all.
+async fn many_apps() -> Checkout {
+    let files: Vec<_> = (0..50)
+        .flat_map(|app| {
+            let name = format!("{app:02}{}", "n".repeat(190));
+            let root = format!("apps/{name}/{name}");
+            let manifest = format!("{{\"name\":\"{name}\"}}\n");
+            [
+                (format!("{root}/package.json"), manifest),
+                (format!("{root}/a.js"), "export const a = 1;\n".to_owned()),
+            ]
+        })
+        .collect();
+    let files: Vec<_> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    Checkout::with_files(&files).await
 }
 
 /// A page's rows with each section-local document reference replaced by its document, and
