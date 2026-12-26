@@ -1443,13 +1443,7 @@ fn import_nodes(
             return Ok(result);
         };
         charge(module.end_byte() - module.start_byte(), work, check)?;
-        let spelling = text(doc, module);
-        let dots = spelling.bytes().take_while(|b| *b == b'.').count();
-        let path: Vec<_> = spelling[dots..]
-            .split('.')
-            .filter(|p| !p.is_empty())
-            .map(str::to_owned)
-            .collect();
+        let (dots, path) = import_path(doc, module);
         let mut cursor = node.walk();
         let star = node
             .named_children(&mut cursor)
@@ -1506,7 +1500,7 @@ fn import_nodes(
             result.push(Import {
                 start: source.start_byte(),
                 end: source.end_byte(),
-                path: name.split('.').map(str::to_owned).collect(),
+                path: import_path(doc, source).1,
                 dots: 0,
                 name: None,
                 alias,
@@ -1518,6 +1512,37 @@ fn import_nodes(
         }
     }
     Ok(result)
+}
+/// The leading dots and the names of an import's module path, as Python compares names: the
+/// source may space the dots, or spell a name in another Unicode form.
+fn import_path(doc: &DocumentInput, module: Node<'_>) -> (usize, Vec<String>) {
+    let mut dots = 0;
+    let mut dotted = Some(module);
+    if module.kind() == "relative_import" {
+        dotted = None;
+        let mut cursor = module.walk();
+        for child in module.named_children(&mut cursor) {
+            match child.kind() {
+                "import_prefix" => dots = text(doc, child).matches('.').count(),
+                "dotted_name" => dotted = Some(child),
+                _ => {}
+            }
+        }
+    }
+    let Some(dotted) = dotted else {
+        return (dots, Vec::new());
+    };
+    let mut cursor = dotted.walk();
+    let path = dotted
+        .named_children(&mut cursor)
+        .filter(|part| part.kind() == "identifier")
+        .map(|part| {
+            let spelling = text(doc, part);
+            crate::native_evidence::lookup("python", spelling)
+                .unwrap_or_else(|_| spelling.to_owned())
+        })
+        .collect();
+    (dots, path)
 }
 fn import_name(doc: &DocumentInput, node: Node<'_>) -> (String, Option<String>) {
     if node.kind() == "aliased_import" {

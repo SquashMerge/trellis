@@ -3,7 +3,8 @@
 //! `from P import n` gets `P`'s attribute `n` or, without one, the submodule `P.n`. This
 //! reader decides which only from the initializer's syntax, and only by allow lists: a name
 //! read in a listed position binds nothing, a listed top-level statement binds its name, and
-//! a name in any other position, or below a node kind not listed here, proves nothing.
+//! a name in any other position proves nothing. A node of a kind not listed here makes the
+//! whole initializer prove nothing.
 use super::super::*;
 use super::charge;
 
@@ -18,6 +19,131 @@ const DYNAMIC: [&str; 9] = [
     "__dict__",
     "__path__",
     "__getattr__",
+];
+
+/// Every node kind of Python 3 syntax this reader accounts for: what it can bind stands in it
+/// as an `identifier`. Left out are Python 2's `print` and `exec` statements, and stars, which
+/// bind names they don't show.
+const KINDS: [&str; 119] = [
+    "aliased_import",
+    "argument_list",
+    "as_pattern",
+    "as_pattern_target",
+    "assert_statement",
+    "assignment",
+    "attribute",
+    "augmented_assignment",
+    "await",
+    "binary_operator",
+    "block",
+    "boolean_operator",
+    "break_statement",
+    "call",
+    "case_clause",
+    "case_pattern",
+    "class_definition",
+    "class_pattern",
+    "comment",
+    "comparison_operator",
+    "complex_pattern",
+    "concatenated_string",
+    "conditional_expression",
+    "constrained_type",
+    "continue_statement",
+    "decorated_definition",
+    "decorator",
+    "default_parameter",
+    "delete_statement",
+    "dict_pattern",
+    "dictionary",
+    "dictionary_comprehension",
+    "dictionary_splat",
+    "dictionary_splat_pattern",
+    "dotted_name",
+    "elif_clause",
+    "ellipsis",
+    "else_clause",
+    "escape_interpolation",
+    "escape_sequence",
+    "except_clause",
+    "expression_list",
+    "expression_statement",
+    "false",
+    "finally_clause",
+    "float",
+    "for_in_clause",
+    "for_statement",
+    "format_expression",
+    "format_specifier",
+    "function_definition",
+    "future_import_statement",
+    "generator_expression",
+    "generic_type",
+    "global_statement",
+    "identifier",
+    "if_clause",
+    "if_statement",
+    "import_from_statement",
+    "import_prefix",
+    "import_statement",
+    "integer",
+    "interpolation",
+    "keyword_argument",
+    "keyword_pattern",
+    "keyword_separator",
+    "lambda",
+    "lambda_parameters",
+    "line_continuation",
+    "list",
+    "list_comprehension",
+    "list_pattern",
+    "list_splat",
+    "list_splat_pattern",
+    "match_statement",
+    "member_type",
+    "module",
+    "named_expression",
+    "none",
+    "nonlocal_statement",
+    "not_operator",
+    "pair",
+    "parameters",
+    "parenthesized_expression",
+    "parenthesized_list_splat",
+    "pass_statement",
+    "pattern_list",
+    "positional_separator",
+    "raise_statement",
+    "relative_import",
+    "return_statement",
+    "set",
+    "set_comprehension",
+    "slice",
+    "splat_pattern",
+    "splat_type",
+    "string",
+    "string_content",
+    "string_end",
+    "string_start",
+    "subscript",
+    "true",
+    "try_statement",
+    "tuple",
+    "tuple_pattern",
+    "type",
+    "type_alias_statement",
+    "type_conversion",
+    "type_parameter",
+    "typed_default_parameter",
+    "typed_parameter",
+    "unary_operator",
+    "union_pattern",
+    "union_type",
+    "while_statement",
+    "with_clause",
+    "with_item",
+    "with_statement",
+    "yield",
 ];
 
 /// Where one name stands in the initializer. Reads are not recorded.
@@ -91,6 +217,7 @@ impl Initializer {
             return Ok(Self(None));
         }
         let folder = doc.key.path.rsplit('/').nth(1).unwrap_or("");
+        let folder = crate::native_evidence::lookup("python", folder).unwrap_or_default();
         let mut reader = Reader {
             doc,
             folder,
@@ -145,8 +272,8 @@ fn plain_text(text: &str) -> bool {
 
 struct Reader<'a> {
     doc: &'a DocumentInput,
-    /// The package's own directory name.
-    folder: &'a str,
+    /// The package's own directory name, as Python compares names.
+    folder: String,
     names: BTreeMap<String, Uses>,
     /// Something here can bind names the syntax does not show.
     opaque: bool,
@@ -192,6 +319,10 @@ impl Reader<'_> {
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
         let kind = node.kind();
+        if KINDS.binary_search(&kind).is_err() {
+            self.opaque = true;
+            return Ok(());
+        }
         if kind == "identifier" {
             let found = match mode {
                 Mode::Read => Use::Read,
@@ -210,7 +341,6 @@ impl Reader<'_> {
                     check,
                 );
             }
-            "exec_statement" => self.opaque = true,
             // In a class, Python binds `global __n` as `_Class__n`.
             "global_statement" => {
                 let mut cursor = node.walk();
@@ -241,6 +371,28 @@ impl Reader<'_> {
         }
     }
 
+    /// The named children of a part of an import, which must all be of one of `kinds`.
+    fn parts<'tree>(&mut self, node: Node<'tree>, kinds: &[&str]) -> Vec<Node<'tree>> {
+        let mut cursor = node.walk();
+        let mut parts: Vec<_> = node.named_children(&mut cursor).collect();
+        parts.retain(|part| !matches!(part.kind(), "comment" | "line_continuation"));
+        self.opaque |= parts.iter().any(|part| !kinds.contains(&part.kind()));
+        parts
+    }
+
+    /// One name of an import list: the parts of its path, and its alias.
+    fn item<'tree>(&mut self, item: Node<'tree>) -> (Vec<Node<'tree>>, Option<Node<'tree>>) {
+        let (path, alias) = if item.kind() == "aliased_import" {
+            let parts = self.parts(item, &["dotted_name", "identifier"]);
+            (parts.first().copied(), parts.get(1).copied())
+        } else {
+            (Some(item), None)
+        };
+        self.opaque |= path.is_none_or(|path| path.kind() != "dotted_name");
+        let path = path.map_or_else(Vec::new, |path| self.parts(path, &["identifier"]));
+        (path, alias)
+    }
+
     /// `import a.b` binds `a`; `import a.b as c` binds `c`. Both load `b`.
     fn import(
         &mut self,
@@ -249,12 +401,9 @@ impl Reader<'_> {
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
         let bound = if top { Use::Bound } else { Use::Other };
-        let mut cursor = node.walk();
-        for item in node.children_by_field_name("name", &mut cursor) {
-            let alias = item.child_by_field_name("alias");
-            let module = item.child_by_field_name("name").unwrap_or(item);
-            let mut parts = module.walk();
-            for (index, part) in module.named_children(&mut parts).enumerate() {
+        for item in self.parts(node, &["dotted_name", "aliased_import"]) {
+            let (path, alias) = self.item(item);
+            for (index, part) in path.into_iter().enumerate() {
                 let found = match (index, alias) {
                     (0, None) => bound,
                     (0, Some(_)) => Use::Read,
@@ -279,30 +428,37 @@ impl Reader<'_> {
             self.opaque = true;
             return Ok(());
         };
+        let relative = module.kind() == "relative_import";
         let mut dots = 0;
-        let mut last = None;
-        let mut stack = vec![module];
-        while let Some(part) = stack.pop() {
-            match part.kind() {
-                "import_prefix" => dots = text(self.doc, part).matches('.').count(),
-                "identifier" => {
-                    // The first part of an absolute path is a top-level module.
-                    let absolute = dots == 0 && last.is_none();
-                    let found = if absolute { Use::Read } else { Use::Path };
-                    self.note(part, found, check)?;
-                    last = Some(part);
+        let mut path = None;
+        if relative {
+            for part in self.parts(module, &["import_prefix", "dotted_name"]) {
+                if part.kind() == "import_prefix" {
+                    dots = text(self.doc, part).matches('.').count();
+                } else {
+                    path = Some(part);
                 }
-                _ => {}
             }
-            let mut cursor = part.walk();
-            let parts: Vec<_> = part.named_children(&mut cursor).collect();
-            stack.extend(parts.into_iter().rev());
+        } else {
+            self.opaque |= module.kind() != "dotted_name";
+            path = Some(module);
         }
+        let path = path.map_or_else(Vec::new, |path| self.parts(path, &["identifier"]));
+        for (index, part) in path.iter().enumerate() {
+            // The first part of an absolute path is a top-level module.
+            let found = if index == 0 && !relative {
+                Use::Read
+            } else {
+                Use::Path
+            };
+            self.note(*part, found, check)?;
+        }
+        let last = path.last();
         let own = dots == 1 && last.is_none();
         // `from P import n`, `from q.P import n` or `from ..P import n` in `P` itself: the
         // package's own attribute again, so it proves no binding.
         let maybe_own = last.is_some_and(|last| {
-            crate::native_evidence::lookup("python", text(self.doc, last))
+            crate::native_evidence::lookup("python", text(self.doc, *last))
                 .is_ok_and(|name| name == self.folder)
         });
         let bound = if top && !maybe_own {
@@ -310,15 +466,17 @@ impl Reader<'_> {
         } else {
             Use::Other
         };
-        let mut cursor = node.walk();
-        for item in node.children(&mut cursor) {
-            // `from .m import *` can bind any name.
-            self.opaque |= item.kind() == "wildcard_import";
-        }
-        let mut cursor = node.walk();
-        for item in node.children_by_field_name("name", &mut cursor) {
-            let alias = item.child_by_field_name("alias");
-            let name = item.child_by_field_name("name").unwrap_or(item);
+        // A star is no listed kind here: `from .m import *` can bind any name.
+        let kinds = ["dotted_name", "relative_import", "aliased_import"];
+        for item in self.parts(node, &kinds) {
+            if item == module {
+                continue;
+            }
+            let (path, alias) = self.item(item);
+            let [name] = path[..] else {
+                self.opaque = true;
+                return Ok(());
+            };
             let renamed = alias.filter(|alias| text(self.doc, *alias) != text(self.doc, name));
             match (own, renamed) {
                 (true, None) => self.note(name, Use::Submodule, check)?,
