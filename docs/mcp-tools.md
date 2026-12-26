@@ -185,7 +185,7 @@ Compact answer (`structuredContent`, or `content[0].text` with `--text-results`)
 - **`unprovenBindings`** in the `completeness` of `callers`: what is known of the `unprovenSites`. It is there only when there are some, and leaves out zero counts:
   - `pointsHere`: the type checker binds the call to this declaration, but another body, such as a subclass's override, may run.
   - `pointsElsewhere`: it binds the call to another declaration. This one may still run, so it isn't ruled out.
-  - `noTarget`: no binding, or no single target.
+  - `noTarget`: no binding, or a current one without a single target.
   - `stale`: the binding isn't current. The row's `bindingMatch` still says what it named.
 - **`semanticStatus`**: languages whose semantic evidence is catching up or needs a re-import, with the reason.
 
