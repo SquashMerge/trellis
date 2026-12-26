@@ -1,9 +1,9 @@
 # Amendment (#1956): names imported from a Python package
 
 - **Issue:** [#1956](https://github.com/SquashMerge/trellis/issues/1956)
-- **Owner ruling:** pending; the text below is proposed to the owner
+- **Owner ruling:** the change goes into 0.3, and the text below is approved (owner, 2026-12-26)
 - **Date:** 2026-12-26
-- **Ratification:** proposed, pending the owner's approval
+- **Ratification:** ratified by the owner, 2026-12-26
 - **Amends:** [What a reference means](../../rules.md#what-a-reference-means), [Architecture references and reviewed rules](../../mcp-readonly-pilot-contract.md#architecture-references-and-reviewed-rules-129)
 
 In `from package import name` (also in relative forms such as `from . import name`), Trellis decides for each name on its own which file it leads to, from the captured files and assuming valid Python that is loaded in the normal way.
