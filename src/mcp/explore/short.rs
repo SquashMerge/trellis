@@ -277,7 +277,9 @@ fn codes(section: &Value, unlisted: &[(&'static str, Option<u64>)]) -> Value {
         add("observedOnly", None);
     }
     let has = |codes: &[&str]| found.iter().any(|(code, _)| codes.contains(code));
-    let explained = has(&CODES[1..CODES.len() - 1]) || labels["truncated"] == true;
+    // A workspace's `partial` is about its evidence, also when the page leaves apps out (#1941).
+    let cut = labels["truncated"] == true && meta["workspace"].is_null();
+    let explained = has(&CODES[1..CODES.len() - 1]) || cut;
     if unexplained && !has(&COVERAGE) || labels["partial"] == true && !explained {
         found.push(("coverageIncomplete", None));
     }

@@ -2869,6 +2869,16 @@ fn the_workspace_answer_is_exact() {
             "catchingUp":false,"partial":true,"truncated":false,"truncationReason":null,
             "semanticStatus":[],"warnings":[],"data":data})
     );
+
+    // #1941: a compact answer says whether search works, and why not, without the model's
+    // configuration, which the full one above has.
+    let compact = peer.ask(workspace_call(2));
+    let mut search = answer["data"]["sections"][0]["rows"][0]["row"]["searchIndex"].clone();
+    let configuration = search.as_object_mut().unwrap().remove("configuration");
+    assert!(configuration.unwrap()["modelPath"].is_string());
+    let described = &explore_rows(&compact, "workspace_status")[0]["searchIndex"];
+    assert_eq!(*described, search, "{compact}");
+    assert_eq!(described["unavailableReason"], "model_not_configured");
     peer.assert_success("trellis mcp");
 }
 

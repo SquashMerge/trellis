@@ -712,7 +712,13 @@ impl Section {
             meta["workspace"]["apps"]["omitted"] = json!(count(&apps[range.end..]));
             if next.is_some() {
                 meta["labels"]["truncated"] = json!(true);
-                meta["labels"]["truncationReason"] = json!("limit");
+                // A page of fewer rows than asked for ended at its size.
+                let reason = if range.len() < self.limit {
+                    "response_bytes"
+                } else {
+                    "limit"
+                };
+                meta["labels"]["truncationReason"] = json!(reason);
             }
         }
         if next.is_some() && !matches!(self.rows, Rows::Workspace { .. }) && !self.architecture {
