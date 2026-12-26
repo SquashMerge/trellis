@@ -10543,14 +10543,14 @@ fn references_rust_known_attribute_macros_need_their_package_proved() {
             &format!("{EDITION_2021}[dependencies]\n{dependencies}"),
         );
         let data = project_rust_source(&input, 20);
-        // An import of the module `store` leads to its file too (#1959).
+        // The glob's own site: `use store as tokio` leads to the file too (#1959).
         let mut sites = data["production"]
             .as_array()
             .unwrap()
             .iter()
             .filter(|pair| pair["target"]["path"] == "src/store.rs")
             .flat_map(|pair| pair["sites"].as_array().unwrap());
-        let called = sites.any(|site| site["relationKind"] != "import");
+        let called = sites.any(|site| site["spelling"] == "store::*");
         assert_eq!(called, *maps, "{why}: {data}");
     }
 }
