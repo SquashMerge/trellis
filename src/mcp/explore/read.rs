@@ -1104,13 +1104,14 @@ pub(super) fn attempt(
                     declaration.kind.as_str(),
                     "function" | "method" | "constructor"
                 ) {
-                    Some(response.mcp_uses(
+                    let window = reference_window(offset, effective_limit, before);
+                    Some(Box::new(response.mcp_uses(
                         pin,
                         declaration,
                         &sources,
-                        reference_window(offset, effective_limit, before),
+                        window,
                         check,
-                    )?)
+                    )?))
                 } else {
                     None
                 };

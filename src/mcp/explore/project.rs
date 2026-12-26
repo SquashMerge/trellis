@@ -63,7 +63,7 @@ pub(super) enum Rows {
         keys: BTreeMap<String, String>,
         references: McpReferenceRelation,
         /// #1966: the function's uses that its callers by name leave out; `None` for another target.
-        uses: Option<McpUses>,
+        uses: Option<Box<McpUses>>,
     },
     Outgoing {
         facts: Box<McpOutgoingWithLines>,
