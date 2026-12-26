@@ -1376,7 +1376,7 @@ uncertainty unless an explicit/local binding settles them. This is **syntactic,
 structurally mapped reference evidence**, not a compiler dependency graph,
 resolved library membership or call binding. A positive mapped upward reference can deviate under this syntax contract;
 no observed edges cannot prove no semantic dependencies.
-*Amended by [#1958: a path in a macro's arguments is a gap](amendments/mcp-readonly-pilot-contract/1958-macro-paths.md).*
+*Amended by [#1958: a path or import in a measured macro is a gap](amendments/mcp-readonly-pilot-contract/1958-macro-paths.md): a rule check doesn't report a path in a Rust macro, neither as a deviation nor as unknown, unless a semantic binding proves it. Only a list of file references says that it can be incomplete there.*
 
 Counts aggregate `(source module, destination module, source role)`, with bounded
 deterministic sample sites and exact omitted-sample counts. Sampling does not

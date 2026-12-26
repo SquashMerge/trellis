@@ -109,9 +109,9 @@ async fn reference_completeness_scopes_outbound_answers() {
     assert_eq!(completeness["status"], "partial");
 }
 
-/// #1958: a path in a measured macro is source no structural reference is read from, so its
-/// file is a gap in both directions, at the path. A macro without a path leaves its file
-/// complete.
+/// #1958: a path or an import in a measured macro is source no structural reference is read
+/// from, so its file is a gap in both directions, there. That includes the macro's own path,
+/// of the standard library too. A macro without one leaves its file complete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_path_in_a_measured_macro_is_a_gap() {
     let mut files = vec![
@@ -139,6 +139,15 @@ async fn a_path_in_a_measured_macro_is_a_gap() {
             "qualified",
             "pub fn go() -> String {\n    std::format!(\"{}\", crate::a::b::f())\n}\n",
         ),
+        ("own", "pub fn go() {\n    std::println!(\"x\");\n}\n"),
+        (
+            "group",
+            "pub fn go() -> usize {\n    vec![{ use super::{a}; a::b::f }].len()\n}\n",
+        ),
+        (
+            "glob",
+            "pub fn go() -> usize {\n    vec![{ use super::*; VALUE }].len()\n}\n",
+        ),
     ];
     let complete = [
         (
@@ -158,7 +167,7 @@ async fn a_path_in_a_measured_macro_is_a_gap() {
             "pub fn go(x: &str) {\n    println!(\"{}\", x.parse::<u8>().is_ok());\n}\n",
         ),
     ];
-    let mut lib = "pub mod a;\n".to_owned();
+    let mut lib = "pub mod a;\npub const VALUE: u8 = 1;\n".to_owned();
     let mut paths = Vec::new();
     for (name, _) in gaps.iter().chain(&complete) {
         lib.push_str(&format!("pub mod {name};\n"));
@@ -191,39 +200,47 @@ async fn a_path_in_a_measured_macro_is_a_gap() {
 }
 
 /// #1958: a fresh binding of a call in a measured macro is listed, and the file stays a gap:
-/// the macro's other paths are still unread.
+/// nothing is known about the macro's other path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bound_call_in_a_macro_is_listed_and_its_file_stays_a_gap() {
     for bound in [false, true] {
         let mut spec = Spec::new(&[
-            ("src/lib.rs", "pub mod high;\npub mod low;\n"),
+            (
+                "src/lib.rs",
+                "pub mod high;\npub mod low;\npub mod other;\n",
+            ),
             ("src/high.rs", "pub fn upper() -> u8 {\n    1\n}\n"),
             (
                 "src/low.rs",
-                "pub fn lower() -> String {\n    format!(\"{}\", crate::high::upper())\n}\n",
+                "pub fn lower() -> String {\n    format!(\"{}{}\", crate::high::upper(), crate::other::VALUE)\n}\n",
             ),
+            ("src/other.rs", "pub const VALUE: u8 = 1;\n"),
         ]);
         if bound {
             spec.bindings = vec![bind("lower", 0, "upper")];
         }
         let checkout = crate::explore_short::published(&spec).await;
-        let references = file_references(&mut checkout.session(), "src/high.rs");
-        let users = references["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|row| {
-                row["row"]["view"] == "in" && row["row"]["value"]["source"]["path"] == "src/low.rs"
-            })
-            .count();
-        assert_eq!(users, usize::from(bound), "{references}");
-        let incoming = &references["meta"]["references"]["in"]["completeness"];
-        assert_eq!(incoming["status"], "partial", "{references}");
-        assert_eq!(
-            incoming["gaps"],
-            json!([{"path":"src/low.rs","line":2,"cause":"opaqueMacros"}]),
-            "{references}"
-        );
+        let mut session = checkout.session();
+        for (path, listed) in [("src/high.rs", bound), ("src/other.rs", false)] {
+            let references = file_references(&mut session, path);
+            let users = references["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| {
+                    row["row"]["view"] == "in"
+                        && row["row"]["value"]["source"]["path"] == "src/low.rs"
+                })
+                .count();
+            assert_eq!(users, usize::from(listed), "{path}: {references}");
+            let incoming = &references["meta"]["references"]["in"]["completeness"];
+            assert_eq!(incoming["status"], "partial", "{path}: {references}");
+            assert_eq!(
+                incoming["gaps"],
+                json!([{"path":"src/low.rs","line":2,"cause":"opaqueMacros"}]),
+                "{path}: {references}"
+            );
+        }
     }
 }
 

@@ -3572,9 +3572,13 @@ impl EvidenceResponse {
     }
 }
 
-/// Where the first path in the arguments of a document's measured macros is, or where the
-/// tokenizer stopped unsure in one (#1958).
-fn first_macro_path(db: &rusqlite::Connection, vid: i64) -> Result<Option<usize>> {
+/// Where the first path or import in a document's measured macros is, or where the tokenizer
+/// stopped unsure in one (#1958).
+fn first_macro_path(
+    db: &rusqlite::Connection,
+    vid: i64,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Option<usize>> {
     let mut ranges = db.prepare_cached(
         "SELECT start_byte,end_byte FROM native_version_macro_expansions WHERE vid=?1 ORDER BY ordinal",
     )?;
@@ -3587,38 +3591,56 @@ fn first_macro_path(db: &rusqlite::Connection, vid: i64) -> Result<Option<usize>
         true,
     )?;
     while let Some(range) = ranges.next()? {
+        check()?;
         let start = usize::try_from(range.get::<_, i64>(0)?)?;
         let end = usize::try_from(range.get::<_, i64>(1)?)?;
-        let mut text = vec![0; end.saturating_sub(start)];
+        ensure!(
+            start < end && end <= blob.len(),
+            SelectedIntegrity("store_unavailable: measured macro outside its document".into())
+        );
+        let mut text = vec![0; end - start];
         blob.read_at_exact(&mut text, start)?;
-        if let Some(at) = macro_argument_path(&text) {
+        if let Some(at) = macro_path(&text) {
             return Ok(Some(start + at));
         }
     }
     Ok(None)
 }
 
-/// Where the first path (`::` and a name) starts in the arguments of the macro call `text`,
-/// at its `::`, or where the tokenizer stopped unsure. The macro's own path is before its
-/// `!`. Strings and comments hold none. A single name needs no gap: its declaration or the
+/// Where the measured macro call `text` first names something by a path, at its `::`, or
+/// holds a `use` or `extern crate`, or where the tokenizer stopped unsure. The macro's own
+/// path counts too: no reference is read from it either. Strings and comments hold no path,
+/// and `::<` alone (a turbofish) is none. A single name needs no gap: its declaration or the
 /// `use` that brings it in is read outside the macro.
-fn macro_argument_path(text: &[u8]) -> Option<usize> {
+fn macro_path(text: &[u8]) -> Option<usize> {
     let mut lexer = Lexer::new(text);
-    let mut arguments = false;
     // The two tokens before this one, as punctuation: `:` and `:`, adjacent.
     let (mut colon, mut colons) = (None, None);
+    // A `use` or `extern` just before this token.
+    let mut keyword: Option<(usize, &[u8])> = None;
     for (start, end, lexeme) in lexer.by_ref() {
+        if lexeme == Lexeme::Comment {
+            continue;
+        }
+        let token = &text[start..end];
+        match keyword.take() {
+            // `use<'a>` only lists what an `impl Trait` captures.
+            Some((at, b"use")) if token != b"<" => return Some(at),
+            Some((at, b"extern")) if token == b"crate" => return Some(at),
+            _ => {}
+        }
         match lexeme {
-            Lexeme::Comment => continue,
-            Lexeme::Punct if text[start] == b'!' => arguments = true,
-            Lexeme::Punct if arguments && text[start] == b':' => {
+            Lexeme::Punct if token == b":" => {
                 colons = colon
                     .filter(|&(_, before)| before == start)
                     .map(|(at, _)| at);
                 colon = Some((start, end));
                 continue;
             }
-            Lexeme::Word if !text[start].is_ascii_digit() && colons.is_some() => return colons,
+            // `::name`, and `::{..}` and `::*` in an import.
+            Lexeme::Punct if colons.is_some() && matches!(token, b"{" | b"*") => return colons,
+            Lexeme::Word if colons.is_some() && !token[0].is_ascii_digit() => return colons,
+            Lexeme::Word if matches!(token, b"use" | b"extern") => keyword = Some((start, token)),
             _ => {}
         }
         (colon, colons) = (None, None);
@@ -3631,8 +3653,8 @@ impl EvidenceResponse {
     /// reference: any region #1684's reference inventory leaves unproved, or the whole
     /// document when that inventory cannot be credited (a failed or otherwise partial tuple,
     /// an unread source, no reference inventory). In a document without such a region, a path
-    /// in a measured macro is one (#1958): measurement reads calls there, but no structural
-    /// reference is taken from it. No name or call test narrows it: under
+    /// or import in a measured macro is one (#1958): measurement reads calls there, but no
+    /// structural reference is taken from it. No name or call test narrows it: under
     /// re-exports and aliases a reference need not spell its destination. Rows of documents
     /// outside `documents` are read and skipped, never probed; only a sampled document's
     /// leading bytes are read, for its line.
@@ -3733,7 +3755,7 @@ impl EvidenceResponse {
             }
             let unread = unread(diagnostic.as_deref());
             if first_gap.is_none() && measured_macros && !unread && recorded {
-                first_gap = first_macro_path(&self.db, vid)?;
+                first_gap = first_macro_path(&self.db, vid, check)?;
             }
             let (at, cause) = if !unread && recorded {
                 match first_gap {
@@ -3963,30 +3985,71 @@ mod tests {
         );
     }
 
-    /// #1958: only a path in a macro's arguments is one, not the macro's own path, a single
-    /// name, a string, a comment or a turbofish. Text the tokenizer can't read is a gap.
+    /// #1958: a path or an import is found in code alone, not in a string or a comment, and a
+    /// single name or a turbofish is none. Text the tokenizer can't read is a gap.
     #[test]
-    fn a_macro_argument_path_is_found_in_code_alone() {
+    fn a_path_or_import_in_a_macro_is_found_in_code_alone() {
         for (text, path) in [
             ("vec![1, 2]", None),
             ("println!(\"x\")", None),
             ("vec![f]", None),
-            ("std::println!(\"a::b {}\", x /* a::b */) // a::b", None),
+            ("println!(\"a::b {}\", x /* a::b */) // a::b", None),
             ("vec![xs.iter().collect::<Vec<u8>>()]", None),
             ("vec![S { a: 1 }]", None),
+            ("vec![{ fn g<'a>() -> impl use<'a> Sized {} }]", None),
+            ("vec![{ extern \"C\" fn g() {} }]", None),
+            ("vec![r#use]", None),
+            ("vec![\"use a\", 'u']", None),
             ("vec![crate::a::f]", Some("::a")),
-            ("std::format!(\"{}\", a :: f())", Some(":: f")),
+            ("format!(\"{}\", a :: f())", Some(":: f")),
             ("vec![<T>::f()]", Some("::f")),
             ("vec![x.f::<a::T>()]", Some("::T")),
             ("assert_eq!(vec![a::r#f], [])", Some("::r#f")),
+            // The macro's own path, and a nested macro's, even of the standard library: no
+            // reference is read from them, so they count like any other path.
+            ("tracing::info!(\"x\")", Some("::info")),
+            ("format!(\"{:?}\", ::std::vec![1, 2])", Some("::std")),
+            ("vec![{ use super::{f}; f }]", Some("use")),
+            ("vec![{ use super::*; f }]", Some("use")),
+            ("vec![{ use /* a */ dep; 1 }]", Some("use")),
+            ("vec![{ extern crate dep; 1 }]", Some("extern")),
             ("vec![x\"a\"]", Some("x\"a")),
         ] {
             assert_eq!(
-                macro_argument_path(text.as_bytes()),
+                macro_path(text.as_bytes()),
                 path.map(|path| text.find(path).unwrap()),
                 "{text}"
             );
         }
+    }
+
+    /// #1958: a stored range outside its document is typed corruption, found before anything
+    /// of its size is allocated, and the deadline is checked for every range.
+    #[test]
+    fn measured_macro_ranges_are_checked_before_they_are_read() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE native_version_macro_expansions(vid,ordinal,start_byte,end_byte);
+             CREATE TABLE document_versions(vid INTEGER PRIMARY KEY,source_bytes BLOB);
+             INSERT INTO document_versions VALUES(1,CAST('vec![1]; vec![2]' AS BLOB));
+             INSERT INTO native_version_macro_expansions VALUES(1,0,0,7),(1,1,9,16);",
+        )
+        .unwrap();
+        let mut checks = 0;
+        let found = first_macro_path(&db, 1, &mut || {
+            checks += 1;
+            Ok(())
+        });
+        assert_eq!((found.unwrap(), checks), (None, 2));
+        let late = first_macro_path(&db, 1, &mut || anyhow::bail!("deadline_exceeded: test"));
+        assert_eq!(late.unwrap_err().to_string(), "deadline_exceeded: test");
+        db.execute(
+            "UPDATE native_version_macro_expansions SET end_byte=?1 WHERE ordinal=1",
+            [i64::MAX],
+        )
+        .unwrap();
+        let error = first_macro_path(&db, 1, &mut || Ok(())).unwrap_err();
+        assert!(error.is::<SelectedIntegrity>(), "{error}");
     }
 
     /// #1820: a list of searched documents is read once, not once for every document.
