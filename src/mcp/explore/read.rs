@@ -499,6 +499,33 @@ pub(super) fn waits_for_core(kind: &str, literal: &str, aspect: &str, ruled: boo
     }
 }
 
+/// Whether `literal` has a form only a declaration's selector has (#1939): its syntax ID, or a
+/// lookup key, which starts with an indexed document's path. No valid build manifest gives an
+/// app a name with `::`, or one that is a syntax ID, and no manifest is an indexed document, so
+/// besides a declaration only an authored name can be spelled so.
+fn declaration_form(literal: &str, documents: &[DocumentKey]) -> bool {
+    let id = literal.starts_with("sid:v1:");
+    let path = literal.split_once("::").map(|(path, _)| path);
+    let mut indexed = false;
+    for document in documents {
+        // A file or directory of that name is a target too.
+        if document.path == literal || in_directory(&document.path, literal) {
+            return false;
+        }
+        indexed |= path == Some(document.path.as_str());
+    }
+    // An endpoint is spelled `METHOD /template`.
+    id || indexed && path.is_some_and(|path| !path.contains(" /"))
+}
+
+/// Whether the core is missing only because its build still runs or failed for good, so what
+/// needs no core can be answered (#1939). Corruption, contention, wrong rules, a released
+/// checkout and a build that will be tried again stay failures.
+fn only_core_missing(error: &anyhow::Error) -> bool {
+    use crate::http::architecture::{ArchitectureBuilding, BuildFailed};
+    error.is::<ArchitectureBuilding>() || error.is::<BuildFailed>()
+}
+
 /// #1940: how an answer leaves out `rules` when the checkout has no rules file.
 fn no_rules_file() -> Value {
     json!({"aspect":"rules","reason":"rules_not_found"})
@@ -639,7 +666,7 @@ pub(super) fn attempt(
     if kind == Some("file") && !documents.iter().any(|document| document.path == literal) {
         return prospective_attempt(cx, args, response, sampled, pin, literal, check);
     }
-    let needs_core = |ruled: bool| match (kind, explicit) {
+    let needs_core = |kind: Option<&str>, ruled: bool| match (kind, explicit) {
         // A directory's `structure` takes the core itself, whatever its rules file says.
         (Some(kind), Some(aspects)) => aspects.iter().filter_map(Value::as_str).any(|aspect| {
             !(kind == "directory" && aspect == "structure")
@@ -648,12 +675,18 @@ pub(super) fn attempt(
         (Some("symbol"), None) => rust_module_path(literal).is_some(),
         _ => true,
     };
-    let strict = needs_core(true)
+    let strict = needs_core(kind, true)
         || explicit.is_some_and(|aspects| aspects.iter().any(|aspect| aspect == "rules"));
     let configuration = response.capture_architecture_configuration(strict)?;
     let ruled = configuration.config().is_some();
     cx.ruled.store(ruled, std::sync::atomic::Ordering::Relaxed);
-    let core_needed = needs_core(ruled);
+    let core_needed = needs_core(kind, ruled);
+    let declaration = kind.is_none()
+        && !needs_core(Some("symbol"), ruled)
+        && declaration_form(literal, &documents)
+        && !configuration
+            .config()
+            .is_some_and(|config| config.may_name_app_or_layer(literal));
     let descriptor = configuration.descriptor();
     if let Some(route) = route {
         let hash = |configuration: &Value| configuration["contentHash"].clone();
@@ -662,16 +695,42 @@ pub(super) fn attempt(
             "revision conflict: endpoint instance of another rules file"
         );
     }
-    let (context, configuration): (
+    let (context, configuration, kind): (
         Option<ArchitectureContext>,
         Option<ArchitectureConfiguration>,
+        Option<&str>,
     ) = if core_needed {
-        (
-            Some(runtime.explore_architecture_context(response, configuration, check)?),
-            None,
-        )
+        match runtime.explore_architecture_core(response, &configuration, check) {
+            Ok(core) => (
+                Some(ArchitectureContext::from_published(
+                    configuration,
+                    core,
+                    check,
+                )?),
+                None,
+                kind,
+            ),
+            // #1939: what can only name a declaration, and does, is a symbol without the core.
+            Err(error)
+                if declaration
+                    && only_core_missing(&error)
+                    && !resolve(
+                        literal,
+                        Some("symbol"),
+                        response,
+                        &documents,
+                        None,
+                        None,
+                        check,
+                    )?
+                    .is_empty() =>
+            {
+                (None, Some(configuration), Some("symbol"))
+            }
+            Err(error) => return Err(error),
+        }
     } else {
-        (None, Some(configuration))
+        (None, Some(configuration), kind)
     };
     let configuration = configuration
         .as_ref()

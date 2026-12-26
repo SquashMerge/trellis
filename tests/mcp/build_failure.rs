@@ -77,6 +77,13 @@ async fn a_failed_build_is_retryable_in_explore_and_show_while_it_may_pass() {
         assert_eq!(answer["error"]["code"], "bounded_work", "{name}: {answer}");
         assert_eq!(answer["error"]["retryable"], false, "{name}: {answer}");
     }
+    // #1939: what can only be a declaration needs no core, so it answers without a kind.
+    let mut other = checkout.session();
+    let key = json!({"schemaVersion":1,"target":"src/outside.rs::outside"});
+    let answer = other.explore(key.clone());
+    assert_eq!(answer["data"]["resolved"]["kind"], "symbol", "{answer}");
+    let name = other.explore(json!({"schemaVersion":1,"target":"outside"}));
+    assert_eq!(name["error"]["code"], "bounded_work", "{name}");
 
     // A panic is a failure that may pass, and it is published without quick retries.
     let panics = Arc::new(AtomicBool::new(true));
@@ -96,6 +103,10 @@ async fn a_failed_build_is_retryable_in_explore_and_show_while_it_may_pass() {
         let message = error["message"].as_str().unwrap();
         assert!(message.contains("will be tried again"), "{message}");
     }
+    // Any other failure stays one, also for a declaration's key.
+    let answer = other.explore(key);
+    assert_eq!(answer["error"]["code"], "store_unavailable", "{answer}");
+    assert_eq!(answer["error"]["retryable"], true, "{answer}");
     let answers: Vec<(&str, Value)> = repeating.into_iter().chain(passing).collect();
     crate::show::matches_both_schemas(&answers);
 }
