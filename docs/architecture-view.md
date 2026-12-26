@@ -1205,11 +1205,13 @@ own. The page asks again because a browser has no push channel to the daemon.
 
 A failure this revision would repeat (`invalid_rules` found while evaluating, `bounded_work`,
 `invalid_source_syntax`, a corrupt row) is kept and answered like a result. Contention retries
-on the owner within a bound. A panicked build is reported once as `store_unavailable`, and the
-next read starts over. The page does not move to a new head until it reloads, so the owner
+on the owner within a bound. A browser or CLI read can consume one published temporary build
+failure. The page does not move to a new head until it reloads, so the owner
 also serves an older retained revision: the core it replaced stays readable, and it builds a
 revision a page asks for once the head is done. An MCP or CLI read of such a revision computes
 it on the request unless the owner holds it.
+
+*Amended by [#1877: a temporary architecture build failure is retryable](amendments/mcp-readonly-pilot-contract/1877-temporary-build-failure.md): The daemon retries a temporary build failure by itself, and Explore and `trellis_show` report it without clearing it.*
 
 ## Summary and detail reads (#448)
 

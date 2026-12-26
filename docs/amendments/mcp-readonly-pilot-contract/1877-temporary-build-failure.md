@@ -3,9 +3,13 @@
 - **Issue:** [#1877](https://github.com/SquashMerge/trellis/issues/1877)
 - **Owner ruling:** [Explore and the `preview` set's `trellis_show` mark a temporary architecture build failure as retryable](https://github.com/SquashMerge/trellis/issues/1877#issuecomment-8042535823)
 - **Date:** 2026-12-24
-- **Ratification:** ratified by the owner, 2026-12-24
-- **Amends:** [Result completeness, bounds and failure precedence](../../mcp-readonly-pilot-contract.md#result-completeness-bounds-and-failure-precedence)
+- **Ratification:** ratified by the owner, 2026-12-24; the wording below was revised and [approved by the owner](https://github.com/SquashMerge/trellis/issues/1877#issuecomment-8083644802), 2026-12-25
+- **Amends:** [Result completeness, bounds and failure precedence](../../mcp-readonly-pilot-contract.md#result-completeness-bounds-and-failure-precedence), [One computation per revision](../../architecture-view.md#one-computation-per-revision-556)
 
-**A temporary architecture build failure in Explore and the `preview` set's `trellis_show`.** When a call to one of them needs the architecture core of the head and rules it read, and their build last failed in a way that may pass, the call fails `store_unavailable` with `retryable:true` and a message saying that the build will be tried again. The daemon tries it again by itself, after 1, 2, 4, 8, 16 and 32 minutes and then every hour, until it succeeds or the head or rules change. The call starts no build.
+**Temporary build failures in Explore and `trellis_show`.** Some calls to these tools need the architecture build for the head and rules they read. While the daemon reports a temporary failure of that build, such a call fails `store_unavailable` with `retryable:true` and a message saying that the build will be tried again. The call starts no build, so calling again at once usually gives the same answer.
 
-A build failure that the same head and rules would repeat keeps its code and `retryable:false`. `store_unavailable` stays `retryable:false` for every other cause and in every other tool.
+**The next attempts.** While the checkout is active, the daemon tries the build again by itself until it succeeds, fails permanently, or the head or rules change. The first attempt usually starts one to two minutes after the failure. After another temporary failure the wait doubles, up to an hour. Other reads, such as the browser's and the CLI's, can clear the failure when they report it, which can bring the next attempt forward. Explore and `trellis_show` can then answer `building` until that attempt ends.
+
+**Permanent failures.** Failures that trying again won't fix, such as invalid rules (`invalid_rules`), an exceeded work bound (`bounded_work`) and corrupt index data (`store_unavailable`), are `retryable:false`. The build isn't tried again while that head and those rules are current.
+
+`store_unavailable` stays `retryable:false` for every other cause and in every other tool.

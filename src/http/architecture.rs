@@ -178,6 +178,8 @@ struct OwnerState {
     /// The head and rules last read, by a worker step or by the owner. A hash returning after
     /// a different live hash starts a new eligibility episode.
     live: Option<Live>,
+    /// Counts observations of `live`, so a read that another one overtook is told apart.
+    observed: u64,
     eligible: Vec<CoreKey>,
     /// #1376 part 2: the one proposal slot.
     proposal: proposal::Slot,
@@ -220,6 +222,7 @@ impl OwnerState {
             self.later = None;
         }
         self.live = Some(live);
+        self.observed = self.observed.wrapping_add(1);
     }
 
     /// The core, or failure, published for the head and rules last read.
@@ -262,6 +265,31 @@ impl OwnerState {
         self.head == Some(key.pin) && self.live.as_ref().is_some_and(|live| live.key != *key)
     }
 
+    /// Set when the live head and rules are tried again, after an attempt at them failed.
+    fn attempt_failed(&mut self, key: &CoreKey) {
+        if self.live.as_ref().is_some_and(|live| live.key == *key) {
+            let failures = self.later.as_ref().map_or(0, |later| later.failures) + 1;
+            self.later = Some(Later {
+                failures,
+                due: Instant::now() + Later::wait(failures),
+            });
+        }
+    }
+
+    /// A build of `key` panicked, and whether `key` is still current could not be read. A failure
+    /// that already answers `key` stays, and its next attempt waits as after any other. Without
+    /// one the build is tried again on contention's bound, and a hint that came meanwhile waits
+    /// for that too, so that hints cannot make a build that keeps panicking run in a loop.
+    fn attempt_unread(&mut self, key: &CoreKey) {
+        let live = self.live.as_ref().is_some_and(|live| live.key == *key);
+        if live && self.live_answer().is_some_and(|p| p.report_once) {
+            self.attempt_failed(key);
+        } else if std::mem::take(&mut self.hinted) || self.retries < CONTENTION_RETRIES {
+            self.retries = (self.retries + 1).min(CONTENTION_RETRIES);
+            self.retry_at = Some(Instant::now() + CONTENTION_RETRY);
+        }
+    }
+
     /// Publish a failure that may pass, and set when the live head and rules are tried again.
     fn publish_passing(
         &mut self,
@@ -269,13 +297,7 @@ impl OwnerState {
         failure: CoreFailure,
         specifiers: Vec<crate::architecture_inputs::SpecifierMapping>,
     ) {
-        if self.live.as_ref().is_some_and(|live| live.key == key) {
-            let failures = self.later.as_ref().map_or(0, |later| later.failures) + 1;
-            self.later = Some(Later {
-                failures,
-                due: Instant::now() + Later::wait(failures),
-            });
-        }
+        self.attempt_failed(&key);
         self.publish(Published {
             key,
             outcome: Err(failure),
@@ -561,24 +583,45 @@ impl ArchitectureOwner {
                 daemon.architecture_step(&self);
             }));
             if step.is_err() {
-                let mut state = self.state.lock().unwrap();
-                if let Some(running) = state.running.take() {
-                    let key = CoreKey {
-                        pin: running.pin,
-                        rules_hash: running.rules_hash,
-                    };
-                    if !state.moved(&key) {
-                        state.publish_passing(key, CoreFailure::panicked(), running.specifiers);
-                    }
-                }
-                drop(state);
-                self.changed.notify_all();
+                self.build_panicked(&daemon);
             }
             self.state.lock().unwrap().stepping = false;
             self.changed.notify_all();
             // The turn ended: a settled wait in a test samples the owner again.
             daemon.note_state_change();
         }
+    }
+
+    /// A turn panicked. The failure of its build, if one ran, is published as any other that may
+    /// pass: only when a read finds the head and rules it was built from still current, and
+    /// nothing ended the episode of the base it borrowed (#1877).
+    fn build_panicked(&self, daemon: &DaemonState) {
+        let running = self.state.lock().unwrap().running.as_ref().map(|running| {
+            let key = CoreKey {
+                pin: running.pin,
+                rules_hash: running.rules_hash.clone(),
+            };
+            (key, running.specifiers.clone())
+        });
+        if let Some((key, specifiers)) = running {
+            // A panic in this read must not end the owner's thread.
+            let current = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                daemon.architecture_current_rules(&key)
+            }))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("cancelled: architecture rules not read")));
+            let mut state = self.state.lock().unwrap();
+            let moved = state.moved(&key);
+            let ended = state.finish_running().is_err();
+            if moved || ended {
+                // Look again: this was a build of an old input.
+                state.hinted = true;
+            } else if current.is_ok() {
+                state.publish_passing(key, CoreFailure::panicked(), specifiers);
+            } else {
+                state.attempt_unread(&key);
+            }
+        }
+        self.changed.notify_all();
     }
 
     /// Test support records the path of each build the owner publishes (#1301).
@@ -1472,11 +1515,16 @@ impl DaemonState {
         // Hooks can order a publication or retirement here too. Nothing checked before
         // the hook proves this operation is still current afterwards.
         let built = recheck_build(check().and(built), || self.architecture_current_rules(&key));
+        owner.hook("architecture_build_judged");
         let mut state = owner.state.lock().unwrap();
         let moved = state.moved(&key);
         let finished = state.finish_running();
         let built = if built.as_ref().is_err_and(cancelled) {
             built
+        } else if moved && built.is_ok() {
+            // A step read other rules after that last read: the core of the old ones must not
+            // take the place of a published core of theirs.
+            Err(anyhow::anyhow!("cancelled: architecture rules superseded"))
         } else {
             // Episode cancellation outranks a carried integrity or contention error,
             // without replacing an earlier give-way/stop.
@@ -1706,7 +1754,10 @@ impl DaemonState {
     fn architecture_current_rules(&self, key: &CoreKey) -> anyhow::Result<()> {
         use anyhow::Context;
         self.architecture.0.hook("architecture_before_recheck");
-        let head = self.architecture.0.state.lock().unwrap().head;
+        let (head, observed) = {
+            let state = self.architecture.0.state.lock().unwrap();
+            (state.head, state.observed)
+        };
         let lease = self
             .background_lease()
             .context("cancelled: architecture read retired")?;
@@ -1735,9 +1786,20 @@ impl DaemonState {
                 error.context("cancelled: architecture head not admitted")
             }
         })?;
-        // An observation ends the episode even when this operation cannot publish.
-        // In particular, a later return to A must not resurrect its pre-B base.
-        self.architecture.0.state.lock().unwrap().observe(current);
+        self.architecture.0.hook("architecture_rules_read");
+        {
+            let mut state = self.architecture.0.state.lock().unwrap();
+            // A step read something else since this read began. Either may be the newer one, so
+            // this one neither replaces that observation nor confirms the build.
+            anyhow::ensure!(
+                state.observed == observed
+                    || state.live.as_ref().map(|live| &live.key) == Some(&current.key),
+                "cancelled: architecture rules read again meanwhile"
+            );
+            // An observation ends the episode even when this operation cannot publish.
+            // In particular, a later return to A must not resurrect its pre-B base.
+            state.observe(current);
+        }
         anyhow::ensure!(
             head == Some(selected),
             "cancelled: architecture head superseded"
@@ -2944,18 +3006,18 @@ mod tests {
 
     /// #1877: a panic in a build whose rules changed meanwhile is a failure of old rules. It is
     /// not published, where it would take the place of the head's core.
-    #[test]
-    fn a_panic_after_the_rules_changed_is_not_published() {
+    /// That holds when a step read the change, when contention stopped the step's read, when no
+    /// step has read it yet, and when the owner's own read after the panic is the older one.
+    /// `change` runs while the owner is held at `point`, in the build or in that read.
+    fn a_panic_of_old_rules_is_not_published(point: &'static str, change: impl Fn(&RulesEdits)) {
         let edits = RulesEdits::new();
         let (pin, builds) = (head(&edits.state), edits.builds());
         // The first build is held, then panics; the second is held before it reads anything.
         let (entered, reached) = mpsc::channel();
         let (release_first, first) = mpsc::channel::<()>();
         let (release_second, second) = mpsc::channel::<()>();
-        let holds = Mutex::new(vec![
-            ("architecture_build_started", second),
-            ("resolving", first),
-        ]);
+        let holds = Mutex::new(vec![("architecture_build_started", second), (point, first)]);
+        let panicked = AtomicBool::new(false);
         edits
             .state
             .set_architecture_hook_for_tests(Arc::new(move |at| {
@@ -2968,14 +3030,17 @@ mod tests {
                 if let Some((_, held)) = held {
                     entered.send(()).unwrap();
                     let _ = held.recv_timeout(crate::testing::HANG_BACKSTOP);
-                    assert_ne!(at, "resolving", "injected build panic");
+                }
+                if at == "resolving" {
+                    let again = panicked.swap(true, Ordering::AcqRel);
+                    assert!(again, "injected build panic");
                 }
             }));
         edits.write("", Some("old"));
         edits.step();
         reached.recv_timeout(crate::testing::HANG_BACKSTOP).unwrap();
         edits.write("", Some("new"));
-        edits.step();
+        change(&edits);
         drop(release_first);
         reached.recv_timeout(crate::testing::HANG_BACKSTOP).unwrap();
         assert_eq!(head(&edits.state), pin, "only the rules changed");
@@ -2986,6 +3051,127 @@ mod tests {
         assert!(kept.is_ok(), "the head's core: {:?}", kept.err());
         drop(release_second);
         edits.answered(builds + 2);
+    }
+
+    #[test]
+    fn a_panic_after_the_rules_changed_is_not_published() {
+        a_panic_of_old_rules_is_not_published("resolving", RulesEdits::step);
+    }
+
+    #[test]
+    fn a_panic_after_a_contended_step_is_not_published() {
+        a_panic_of_old_rules_is_not_published("resolving", |edits| {
+            let fault = &edits.state.architecture.0.fault;
+            *fault.lock().unwrap() = Some(("step_read", "storage_busy: test".into()));
+            edits.step();
+            assert!(fault.lock().unwrap().is_none(), "the comparison failed");
+        });
+    }
+
+    #[test]
+    fn a_panic_before_a_step_reads_the_new_rules_is_not_published() {
+        a_panic_of_old_rules_is_not_published("resolving", |_| {});
+    }
+
+    #[test]
+    fn a_step_that_reads_newer_rules_than_the_read_after_a_panic_wins() {
+        a_panic_of_old_rules_is_not_published("architecture_rules_read", RulesEdits::step);
+    }
+
+    /// #1877: rules that change and return end the episode of the base that a build borrowed, so
+    /// its panic is not published, although the rules it was built from are current again.
+    #[test]
+    fn a_panic_of_a_build_whose_base_episode_ended_is_not_published() {
+        a_panic_of_old_rules_is_not_published("resolving", |edits| {
+            // The build starts from nothing here; have it hold a base's flag, as a borrower does.
+            edits
+                .state
+                .architecture
+                .0
+                .state
+                .lock()
+                .unwrap()
+                .running
+                .as_mut()
+                .unwrap()
+                .base_cancelled = Some(Arc::default());
+            edits.observe_only();
+            edits.write("", Some("old"));
+            edits.observe_only();
+        });
+    }
+
+    /// #1877: rules B are built, change to A, and return once A's build has read them for the
+    /// last time. A's core is not published: B's stays, and nothing is built again.
+    #[test]
+    fn a_core_whose_rules_changed_after_its_last_read_does_not_replace_the_heads() {
+        let edits = RulesEdits::new();
+        let builds = edits.builds();
+        edits.write("", Some("b"));
+        edits.step();
+        edits.answered(builds + 1);
+        let (reached, release) = hold_at(&edits.state, "architecture_build_judged", 0);
+        edits.write("", Some("a"));
+        edits.step();
+        reached.recv_timeout(crate::testing::HANG_BACKSTOP).unwrap();
+        edits.write("", Some("b"));
+        edits.step();
+        drop(release);
+        edits.answered(builds + 2);
+    }
+
+    /// #1877: when a due attempt panics and so does the read that follows it, the failure already
+    /// published stays, and the next attempt waits as after any other failed one: worker steps
+    /// before that build nothing.
+    #[test]
+    fn a_due_attempt_that_cannot_be_judged_waits_for_the_next() {
+        let edits = RulesEdits::new();
+        let builds = edits.builds();
+        edits.write("", Some("new"));
+        edits.state.set_architecture_hook_for_tests(Arc::new(|at| {
+            assert_ne!(at, "resolving", "injected build panic");
+        }));
+        edits.step();
+        edits.state.await_architecture_idle_for_tests();
+        assert_eq!(edits.make_later_due(), 1);
+        edits.state.set_architecture_hook_for_tests(Arc::new(|at| {
+            assert_ne!(at, "resolving", "injected build panic");
+            assert_ne!(at, "architecture_before_recheck", "injected read panic");
+        }));
+        for _ in 0..3 {
+            edits.step();
+            edits.state.await_architecture_idle_for_tests();
+            assert_eq!(edits.builds(), builds + 2);
+        }
+        assert!(edits.explored().is_err());
+        assert_eq!(edits.make_later_due(), 2);
+        edits.stop_failing();
+        edits.step();
+        edits.answered(builds + 3);
+    }
+
+    /// #1877: when the read that follows a panicked build fails too, here by a panic of its own,
+    /// the owner tries again a bounded number of times, publishes nothing, and still builds
+    /// once the fault is gone.
+    #[test]
+    fn a_panic_whose_rules_cannot_be_read_again_is_retried_on_a_bound() {
+        let edits = RulesEdits::new();
+        let builds = edits.builds();
+        edits.state.set_architecture_hook_for_tests(Arc::new(|at| {
+            assert_ne!(at, "resolving", "injected build panic");
+            assert_ne!(at, "architecture_before_recheck", "injected read panic");
+        }));
+        edits.write("", Some("new"));
+        // The turn sees new rules and starts their retries over.
+        edits.step();
+        edits.state.await_architecture_idle_for_tests();
+        assert_eq!(edits.builds(), builds + 1 + CONTENTION_RETRIES as usize);
+        let read = edits.explored().err().unwrap();
+        assert!(read.to_string().starts_with("deadline_exceeded"), "{read}");
+        edits.stop_failing();
+        edits.step();
+        edits.state.await_architecture_idle_for_tests();
+        edits.answered(edits.builds());
     }
 
     /// #1877: context added to a busy error does not make it an ordinary fault, and text that
@@ -3549,6 +3735,30 @@ mod owner_state_tests {
         assert!(state.older.is_some());
         state.publish(published(2));
         assert!(state.older.is_none());
+    }
+
+    /// #1877: a build that panicked and cannot be judged waits for the bound, also with a hint
+    /// pending; without one, a spent budget leaves it to the next step.
+    #[test]
+    fn a_hint_waits_for_the_bound_after_a_panic_that_cannot_be_judged() {
+        let key = published(5).key;
+        for (hinted, retries, waits) in [
+            (false, 0, true),
+            (true, 0, true),
+            (true, CONTENTION_RETRIES, true),
+            (false, CONTENTION_RETRIES, false),
+        ] {
+            let mut state = OwnerState {
+                hinted,
+                retries,
+                live: Some(live(&key)),
+                ..OwnerState::default()
+            };
+            state.attempt_unread(&key);
+            assert!(!state.hinted, "{hinted} {retries}");
+            assert_eq!(state.retry_at.is_some(), waits, "{hinted} {retries}");
+            assert_eq!(state.retries, (retries + 1).min(CONTENTION_RETRIES));
+        }
     }
 
     #[test]
