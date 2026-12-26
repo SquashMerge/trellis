@@ -180,6 +180,10 @@ const NON_NATIVE_SOURCE_PARSERS: &[(&str, &str)] = &[
     ),
     ("src/references.rs", "read-time structural references"),
     (
+        "src/references/python/initializer_tests.rs",
+        "tests that the Python `__init__.py` reader accounts for every node kind of the grammar (#1956)",
+    ),
+    (
         "src/symbol_lookup.rs",
         "read-time MCP lookup keys, never stored native identities or facts",
     ),

@@ -1038,7 +1038,7 @@ fn references_relative_imports_and_java_unresolved_are_honest() {
     );
     assert_eq!(
         edge(&data, "production", "pkg/a.py", "pkg/b.py")["count"],
-        1
+        2
     );
     let reasons: Vec<_> = data["unresolved"]
         .as_array()
@@ -1046,10 +1046,8 @@ fn references_relative_imports_and_java_unresolved_are_honest() {
         .iter()
         .map(|u| u["reason"].as_str().unwrap())
         .collect();
-    assert_eq!(
-        edge(&data, "production", "pkg/a.py", "pkg/__init__.py")["count"],
-        1
-    );
+    // `from . import b` names the submodule, not the package's initializer (#1956).
+    assert!(!has_edge(&data, "pkg/a.py", "pkg/__init__.py"));
     let python_unknowns: Vec<_> = data["unresolved"]
         .as_array()
         .unwrap()

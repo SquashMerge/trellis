@@ -134,6 +134,7 @@ impl Encoder {
             item,
             reexport: _,
             glob_reexport: _,
+            per_name,
         } = resolution;
         self.word(document);
         self.position(document, start);
@@ -144,6 +145,7 @@ impl Encoder {
         }
         self.indices(proof);
         self.optional_text(*residual);
+        self.flag(*per_name);
         self.flag(item.is_some());
         if let Some(item) = item {
             self.strings(&item.segments);
