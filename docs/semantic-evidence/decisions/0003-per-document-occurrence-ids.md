@@ -4,6 +4,11 @@
 - **Scope:** occurrence identity (`OccurrenceId`), the extraction-context digest it depends on, and the rules that relied on occurrence IDs being revision-bound. Syntax identity (`SyntaxId`), canonical bytes, `Revision.id`, coverage, freshness, warnings-v1, and the 11A raw envelope and proof rules are unchanged.
 - **Compatibility: none.** Pre-release, the owner requires no backward compatibility. There is **one** occurrence identity, `occ:v2`. The revision-bound `occ:v1` derivation is withdrawn everywhere. This supersedes Decision 0002's clause keeping legacy #26 `formatVersion:1` example bytes immutable, as far as those bytes carry occurrence IDs: the frozen normalized `formatVersion:1` fixture records and the #57 v1 vector rows are regenerated under `occ:v2`.
 
+> **Summary (not part of the contract).** Switches occurrence IDs from per-revision to per-document so unchanged files do not need rewriting on every edit.
+> - Extractors must measure each file from its own bytes and declared context only. Any change that can alter a measured fact needs a new native producer version.
+> - Matching occurrence IDs across revisions never prove semantic facts are still valid.
+> The rules below win.
+
 ## Problem
 
 Under v1, an occurrence ID hashed `{revisionId, ownerSyntaxId, kind, ordinal}`, and `Revision.id` is a complete-snapshot identity covering every source document, the toolchain, config, dependency captures and the native extractor. Any edit anywhere therefore produced a new revision, and with it a new ID for **every** call, control region and reference in **every** document.

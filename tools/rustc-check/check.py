@@ -164,6 +164,8 @@ BINDING = {"callId", "candidates", "declaredTarget", "dispatch", "join", "possib
 DISPLAY = {"list"}
 # What a row of either kind says of where its call is written (#1852, #1855): `true`, or the field isn't there.
 MARKS = {"inMacro", "inClosure"}
+# Stands for a mark that a row doesn't have. No value of an answer is equal to it.
+ABSENT = object()
 # A call that rust-analyzer found in a macro, and Trellis has no call of its own for (#1690). It is listed and never counted.
 CALL = {"calleeText", "callerLookupKey", "callerRole", "document", "evidenceTier", "expansion", "freshness", "lines", "origin",
         "ownerSyntaxId", "projection", "provenanceId", "range", "revisionId", "targetDocument", "targetSyntaxId", "use"}
@@ -224,12 +226,17 @@ def call_end(source, at):
 
 def in_macro(source, span):
     """Whether the call at `span` is written in the arguments of a macro call. The fixtures have no bracket in a string there."""
-    for call in re.finditer(rb"\w!\s*[(\[{]", source[:span["start"]]):
+    for call in re.finditer(rb"((?:r#)?\w+)!\s*[(\[{]", source[:span["start"]]):
+        # `if!(f())` negates a value, and calls no macro.
+        if call[1] in KEYWORDS:
+            continue
         depth = 0
         for i in range(call.end() - 1, len(source)):
             depth += (source[i] in b"([{") - (source[i] in b")]}")
             if not depth:
                 break
+        if depth:
+            raise Broken(f"no end of the macro call at {call.start()}: {source[call.start():call.start() + 40]}")
         if span["end"] <= i:
             return True
     return False
@@ -356,7 +363,7 @@ class Asker:
     def marked(self, call, row, macro, caller):
         """A row says that its call is in a macro call, or runs in a closure, exactly when it does."""
         want = {"inMacro": macro, "inClosure": caller["kind"] == "anonymousFunction"}
-        self.agree(call, {k: row.get(k, "absent") for k in want}, {k: is_so or "absent" for k, is_so in want.items()})
+        self.agree(call, {k: row.get(k, ABSENT) for k in want}, {k: is_so or ABSENT for k, is_so in want.items()})
 
     def explored(self, target, aspect, **how):
         """The pages of one section of an Explore answer: each with its offset, its section and its tagged rows."""

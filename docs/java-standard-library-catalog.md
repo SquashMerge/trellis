@@ -1,43 +1,24 @@
 # Java standard-library catalog
 
-## #163 owner ruling (2026-10-26)
+`java-standard-library:v2` is a code-shipped syntax-tier catalog that labels every package under `java` and exactly **99** JDK `javax.*` packages as `standardLibrary: true` (under external family identities `java` and `javax`).
 
-After PR #357, only JDK `javax` packages may receive `standardLibrary:true`.
-The reviewed definition is exact package membership in public **unqualified
-exports** of pinned OpenJDK module descriptors. Qualified exports, opens clauses,
-comments, parent names and invented descendants do not add packages.
+**What it does not prove:** membership is a static pin against OpenJDK 25 GA, never a check of the host JDK, installed modules, or member existence. Non-JDK `javax.*` packages (such as `javax.inject`, `javax.servlet`, `javax.persistence`, `javax.ws.rs`, and removed `javax.xml.bind`) are excluded and stay unknown unless backed by independent dependency-to-import evidence (Maven/Gradle coordinates alone do not prove a namespace).
 
-`java-standard-library:v2` preserves the existing `java` root admission policy
-and the external family identities and evidence entries `java` and `javax`.
-For `javax`, named imports and qualified type references check their containing
-package; wildcard imports check their exact package prefix. Local captured
-package/type precedence and wildcard competition rules still apply first.
-No member existence or selected/installed-JDK availability is claimed.
+## Admission rule (#163 owner ruling, 2026-10-26)
 
-Examples admitted independently include `javax.net` and `javax.net.ssl`.
-`javax.security.auth` is admitted; its parent `javax.security` is not.
-`javax.inject`, `javax.servlet`, `javax.persistence`, `javax.ws.rs` and removed
-`javax.xml.bind` are not in this catalog. A non-JDK package needs independent
-captured dependency-to-import mapping evidence or stays unknown. Maven/Gradle
-coordinates alone do not prove a namespace.
+- Only JDK `javax` packages in public **unqualified exports** of the pinned OpenJDK module descriptors receive `standardLibrary: true`. Qualified exports, `opens` clauses, comments, parent packages, and unexported descendants are excluded.
+- Named imports and qualified type references check their containing package; wildcard imports check their exact package prefix. Local captured package/type precedence and wildcard competition rules run first.
+- Examples: `javax.net`, `javax.net.ssl`, and `javax.security.auth` are admitted independently; `javax.security` (not itself exported) is not. For `java`, only the first segment is checked, so the label does not prove that the package exists.
+- Authoritative membership is the sorted `JDK_JAVAX_PACKAGES` literal in [`src/references/external.rs`](../src/references/external.rs) (exact list, not a prefix allowlist).
 
-## Fixed source and review
+## Pinned upstream source
 
-- OpenJDK 25 GA, build 36; tag `jdk-25+36`.
-- Tag object: `e8600ecfd0aed19084116e66c79aeecac1aa8811`.
-- Commit: `6c48f4ed707bf0b15f9b6098de30db8aae6fa40f`.
-- [Pinned upstream source](https://github.com/openjdk/jdk/tree/6c48f4ed707bf0b15f9b6098de30db8aae6fa40f).
-- Reviewed all 69 `src/*/share/classes/module-info.java` descriptors.
-  Exactly 99 javax packages from 16 modules meet the definition.
-- The sorted literal `JDK_JAVAX_PACKAGES` in
-  [`src/references/external.rs`](../src/references/external.rs) is the admission list.
-  It is not a prefix allowlist.
+- **Source:** OpenJDK 25 GA, build 36 (`jdk-25+36`)
+- **Tag object:** `e8600ecfd0aed19084116e66c79aeecac1aa8811`
+- **Commit:** [`6c48f4ed707bf0b15f9b6098de30db8aae6fa40f`](https://github.com/openjdk/jdk/tree/6c48f4ed707bf0b15f9b6098de30db8aae6fa40f)
+- **Scope reviewed:** all 69 `src/*/share/classes/module-info.java` descriptors; 16 modules contribute the 99 `javax` packages.
 
-The source acquisition and an independent source review agreed on the complete
-package-to-module map and each contributing source hash. The table below pins
-the contributing descriptors. Source text, archives, a Java toolchain and network
-access are not runtime or test dependencies. Updating this catalog requires a
-new reviewed source pin; it never discovers packages from the host JDK.
+Updating this catalog requires a new reviewed source pin; Trellis never inspects a host JDK or requires a Java toolchain at runtime or test time.
 
 ## Contributing module descriptors (SHA-256)
 

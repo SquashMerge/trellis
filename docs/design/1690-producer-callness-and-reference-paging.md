@@ -19,6 +19,26 @@ No product code is in this change. It builds on #1684 phase 1
 ([design](1684-producer-evidence-in-native-gaps.md), merged in #1721). It lists the contract
 amendments each slice will propose, but does not write them yet.
 
+> **Summary (not part of the contract).** Design for extending the resident `rust-analyzer` driver to report calls inside macros and unifying reference and call paging.
+> - Calls that only the producer reports stay separate from native calls and don't expand call graphs.
+> - Part C5 no longer lets Rust macro calls count as fully covered: [amendment #1793](../amendments/mcp-readonly-pilot-contract/1793-no-rust-gap-reference-credit.md) withdrew that credit.
+> The rules below win.
+
+**Contents**
+- [The rulings this design implements](#the-rulings-this-design-implements)
+- [What exists today](#what-exists-today)
+- [Part A: what the driver emits](#part-a-what-the-driver-emits)
+- [Part B: transport, validation and storage in Trellis](#part-b-transport-validation-and-storage-in-trellis)
+- [Part C: admission](#part-c-admission)
+- [Part D: reporting and paging](#part-d-reporting-and-paging)
+- [Phase 3 plan: the full producer evidence](#phase-3-plan-the-full-producer-evidence)
+- [Tests](#tests)
+- [Measurements](#measurements)
+- [Amendments the slices will propose](#amendments-the-slices-will-propose)
+- [Slice plan](#slice-plan)
+- [Alternatives considered](#alternatives-considered)
+- [Remaining questions](#remaining-questions)
+
 ## The rulings this design implements
 
 ### #1684 owner rulings (2026-12-13)

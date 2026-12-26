@@ -1,5 +1,11 @@
 # Quieter diagram defaults
 
+> **Summary (not part of the contract).** Frontend display defaults that quiet Sequence and Class diagrams without changing stored evidence. For everyday use, see [File → method → sequence](file-method-sequence.md).
+> - Sequence shows calls and control flow and hides routine steps behind **Show all steps**. Uncertainty and truncation notices must stay visible.
+> - The class-diagram section is history: [amendment #1585](amendments/class-diagram-contract/1585-declarations-only.md) removed its arrows and related-class chooser.
+> - Later amendments apply; they are linked at the rule or written into the page.
+> The rules below win.
+
 Simplify verbose sequence labels and large class views with repeated paths and member lists.
 Simplify defaults, not evidence. Frontend-only; DO NOT edit native extraction, API, cache/schema,
 providers or inspected repositories. Preserve snapshots/tokens/views/notes/budgets.

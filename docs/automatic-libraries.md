@@ -1,94 +1,51 @@
-# Automatic library catalog (Rust first)
+# Automatic library catalog (Rust)
 
-Trellis discovers included Rust/Cargo libraries from the selected workspace and indexes local
-declarations automatically. There are no downloads, Cargo invocations, build scripts, proc macros,
-or provider calls during library indexing. The shared catalog/API is ecosystem-neutral, but the
-first discovery adapter supports Rust/Cargo on the existing Unix secure filesystem reader.
-This is not support for every language or Windows yet.
+Trellis automatically discovers local Rust/Cargo dependencies and standard-library sources for the selected checkout and indexes their declarations in memory. It never downloads crates, runs `cargo`, executes build scripts or proc macros, or modifies repository files.
 
-## Current interface (revision 7)
+The shared catalog API is ecosystem-neutral, but discovery currently supports **Rust/Cargo on Unix only** (not Maven, Gradle, npm, pip, or Windows).
 
-The workbench has no Libraries tab (removed in #450). Select a call to inspect
-its target and evidence, then choose **Open call site** to read the cached workspace source.
-**Open in library**, on an external call or reference, opens the library's definitions in the
-source dock's **Library** tab. Selecting either source does not expand
-third-party behavior. Compact diagram labels retain full evidence in the inspector and Show all.
-See [the workbench contract](design-refresh-contract.md) and
-[validation](design-refresh-validation.json).
+## Open library definitions in the web app
 
-## Use it
+There is no top-level Libraries tab (removed by owner decision #450). Library declarations open in context:
 
-Libraries is not a tab (owner decision 2026-10-29, #450). Choose **Open in library** on an
-Architecture reference into an external package, or in the step inspector of an external call
-whose SCIP symbol names a catalogued package. The source dock's **Library** tab shows that
-package's indexed definitions without entering library paths or knowing source filenames.
-Filter them and select a definition to open its source. Source reads are explicit, hash-checked and separate from your workspace source
-pane. The source window shows at most 600 lines; Previous/Next uses the cached text.
+1. Select an Architecture reference into an external Cargo package, or select an external call in the Sequence **Inspector** whose SCIP symbol names a catalogued package.
+2. Choose **Open in library**. The action appears once the background catalog build finishes and covers that package.
+3. The source dock opens its **Library** tab showing indexed definitions for that package. Filter and select a definition to read its hash-checked source. The panel shows at most **600 lines** at a time; **Previous**/**Next** move through the file.
 
-The catalog builds in the background at startup and after Index, and the browser re-reads its
-status with the workspace status (header ⋯ → Refresh). **Open in library** appears only once the
-catalog is ready and indexes the package. This does not call a model.
+The catalog builds in the background at daemon startup and after explicit re-indexing; use **⋯ → Refresh** in the web app header to re-read status.
 
-`src/acp.rs → check_file_with_unlinked` is the primary example: its fluent OpenOptions chain can be
-collapsed or expanded. A collapsed chain retains an arrow for its first measured call and labels
-additional calls as collapsed. It does not assign every call in the chain to the first receiver.
-Unused and hidden-only lanes are omitted. Unresolved calls show source receiver/callee names where
-available (for example `file` and `check_file_metadata`), explicitly not resolved types.
-A matching external type is a **candidate**, not a resolved receiver or runtime object. Receiver calls such as `.open()` and `file.metadata()` stay unresolved without
-semantic evidence. Show all restores the original measured steps.
+**Fluent Rust chain grouping:** in Sequence diagrams, fluent method chains can collapse to a single arrow for the first measured call with a collapsed-count label, or expand back to every measured step via **Show all steps**. Collapsed chains never reassign later calls to the first receiver, and a matching library type is a **candidate**, not a resolved receiver. Calls such as `.open()` stay unresolved without semantic evidence.
 
-## Boundaries
+## Boundaries and what the catalog does not prove
 
-- The declaration catalog is separate from workspace behavior and provider packets.
-- Third-party symbols are not valid sequence roots. Library implementations are not expanded.
-- Candidate annotations do not change measured call IDs, ranges or resolution.
-- Rust cfg, exports, traits, receiver inference and dispatch are not resolved. A future semantic
-  adapter is still required for reliable receiver/type binding.
-- Catalog configuration is captured at refresh; it is not compiler evidence attested to cached
-  workspace source. Use Index after changing manifests or toolchains.
-- Local registry entries are name/version source candidates, not checksum-verified package origins.
-- Missing, blocked, ambiguous and partial packages remain visible. Workspace inheritance,
-  custom source replacement, unsupported git sources, outside-workspace path dependencies,
-  custom library roots and generated code are not silently guessed.
-- Memory catalog snapshots rebuild on startup; there is no disk catalog cache or file watcher yet.
-- The manual Rust source-root endpoints remain a fallback API; the browser no longer offers them (#450).
+- **Separate from workspace evidence:** library declarations are read-only reference candidates. Third-party symbols cannot seed workspace Sequence or Class diagrams, and library implementations are never expanded.
+- **Syntax-only scan:** Rust `cfg`, re-exports, traits, receiver inference, and dispatch are not resolved by this catalog. Local registry entries are name/version source candidates, not checksum-verified package origins.
+- **Unresolved layouts stay visible:** workspace inheritance, custom source replacements, unsupported git sources, outside-workspace path dependencies, custom library roots, and generated code are reported as missing, blocked, ambiguous, or partial rather than guessed.
+- **In-memory only:** snapshots rebuild on daemon startup (no disk cache or library file watcher). Re-index after changing manifests or toolchains. The catalog shows the configuration at that time, which is not evidence about the indexed source.
+- The legacy manual `--rust-source-root` browser UI was removed (#450), though its backend endpoints remain ([External Rust source contract](external-rust-source-contract.md)).
 
-## Trusted toolchain configuration
+## Trusted toolchain options (`trellis serve`)
 
-Cargo sources use `--cargo-home`, otherwise `CARGO_HOME` or the normal user Cargo home.
-Standard sources use `--rust-library` or `RUST_SRC_PATH`. Alternatively configure an explicitly
-trusted absolute compiler with `--trusted-rustc /absolute/path/to/rustc`.
+- **Cargo cache:** `--cargo-home PATH`, else `CARGO_HOME`, else `~/.cargo`.
+- **Rust standard library:** `--rust-library PATH`, else `RUST_SRC_PATH`, else the probe below. With none of the three, the catalog has no standard library.
+- **Optional sysroot probe:** `--trusted-rustc /absolute/path/to/rustc` (outside the checkout) runs only `rustc --print sysroot` once at startup outside the workspace with a cleared environment, a 3-second timeout, and bounded output. This is not an OS sandbox. Never pass a repository-supplied wrapper; missing standard-library sources are never downloaded.
 
-That optional startup probe runs only `--print sysroot`, outside the workspace with a cleared
-environment, a three-second deadline and bounded output. It does not run during indexing or
-execute project commands. Do not provide a project-supplied wrapper. This is not an OS sandbox.
-Missing standard-library sources are not downloaded. No filesystem layout is hard-coded.
+## HTTP API and resource limits
 
-## APIs
+All endpoints require loopback bearer auth and Host/Origin checks, enforce revision guards, retain directory handles against pathname replacement, and never follow symlinks below source roots:
 
-- `GET /api/dependencies`: catalog state, package availability, counts and warnings.
-- `GET /api/dependencies/symbols?catalogId=…&packageId=…&q=…`: paged declarations.
-- `GET /api/dependencies/source?catalogId=…&sourceRef=…`: hash-checked explicit source view.
-- `POST /api/dependencies/refresh {}`: rebuild local catalog; does not index workspace or call a model.
+- `GET /api/dependencies` — catalog state, package availability, counts, and warnings.
+- `GET /api/dependencies/symbols?catalogId=…&packageId=…&q=…` — paged declarations.
+- `GET /api/dependencies/source?catalogId=…&sourceRef=…` — hash-checked read of the whole file; the 600-line window is only in the web app.
+- `POST /api/dependencies/refresh` (`{}`) — rebuilds the local library catalog without re-indexing the workspace.
 
-All routes use the existing authentication/origin checks. Catalog and workspace revision checks
-reject obsolete requests. Retained directory handles prevent source roots from being retargeted
-through pathname replacement. Symlinks below those roots are not followed.
+**Resource limits** (reaching a limit gives an explicit partial status; traversal, signatures and metadata have limits of their own):
 
-## Resource limits
+| Scope | Limit |
+| --- | --- |
+| Single file | 2 MiB |
+| Catalog total | 1,024 packages, 2,000 files, 64 MiB source, 50,000 declaration records, 64 MiB declaration text |
+| Single package | 500 files, 16 MiB source, 2,500 declaration records |
+| Concurrency | One catalog builder per daemon; refreshes coalesce and cancel superseded builds |
 
-2 MiB per file; 2,000 files and 64 MiB source per catalog; 500 files and 16 MiB per package;
-50,000 declaration records globally, 2,500 per package, and 64 MiB of declaration text. Additional metadata, traversal,
-namespace, signature and per-package record bounds apply. Limits produce explicit partial status.
-Only one catalog builder runs per daemon; refreshes coalesce and superseded work is canceled.
-Parsing is byte-bounded, not protected by a hard tree-sitter parsing deadline.
-
-The initial catalog release was revision 5. The collapsed-call/source-hint display fix is deployed
-at revision 6: 261 Rust tests and 143 UI tests passed; formatting, Clippy with warnings denied and
-build passed. Remote CI was not run. See [display validation](collapsed-call-preview-validation.json).
-
-The real catalog discovers 244 packages. 80 currently have indexed declarations; the remaining
-164 have no declarations under the current bounds. The catalog contains 50,000 records across
-1,742 captured source identities. Package status is 73 complete within the supported syntax scan
-and 171 partial. These are not claims of complete compiled APIs or active dependencies.
-See [validation details](automatic-library-validation.json).
+Parsing is byte-bounded, without a hard per-file tree-sitter wall-clock deadline.

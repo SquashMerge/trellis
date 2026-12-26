@@ -240,8 +240,8 @@ FIELDS = {
                     ("the next call's, with its extent", first(lambda r: r.update({k: NEXT[k] for k in ("calleeRange", "calleeText", "range")})), "doesn't agree"),
                     ("a shorter one", put("calleeRange", {"start": 9, "end": 12}), "doesn't agree")],
     "calleeText": [("another name", put("calleeText", "x::g"), "isn't at its range")],
-    "inMacro": [("a call outside any macro", put("inMacro", True), "doesn't agree"), ("not a mark", put("inMacro", False), "doesn't agree")],
-    "inClosure": [("a call of a named function", put("inClosure", True), "doesn't agree"), ("not a mark", put("inClosure", False), "doesn't agree")],
+    "inMacro": [("a call outside any macro", put("inMacro", True), "doesn't agree"), *(("not a mark", put("inMacro", odd), "doesn't agree") for odd in (False, "absent"))],
+    "inClosure": [("a call of a named function", put("inClosure", True), "doesn't agree"), *(("not a mark", put("inClosure", odd), "doesn't agree") for odd in (False, "absent"))],
     "range": [("the next call's", put("range", NEXT["range"]), "isn't the extent"), ("both calls", put("range", {"start": 9, "end": 20}), "isn't the extent")],
     "lines": [("another line", put("lines", {"start": 1, "end": 2}), "doesn't agree"), ("a line before it", put("lines", {"start": 0, "end": 1}), "doesn't agree")],
     "callerDisplayKey": [("another caller", put("callerDisplayKey", "a.rs#b"), "the caller")],
@@ -510,6 +510,15 @@ class Pages(unittest.TestCase):
         source = b"f(); m!(f(), [f()]); f(); n! { f() } f(); macro_rules! d { () => { f() }; } if a != (f()) { }"
         here = [check.in_macro(source, {"start": m.start(), "end": m.end()}) for m in re.finditer(rb"f\(\)", source)]
         self.assertEqual(here, [False, True, True, False, True, False, False, False])
+        for negated in (b"if!(f()) {}", b"return!(f())", b"while!(f()) {}"):
+            start = negated.index(b"f()")
+            self.assertFalse(check.in_macro(negated, {"start": start, "end": start + 3}), negated)
+        self.assertTrue(check.in_macro(b"r#match!(f())", {"start": 9, "end": 12}))
+        # One that never closes is in a comment or a string: the check can't tell what is in it.
+        for unclosed in (b"// m!(\nfn a() { f(); }", b'let _ = "m!("; f();'):
+            start = unclosed.index(b"f()")
+            with self.assertRaisesRegex(Broken, "no end of the macro call"):
+                check.in_macro(unclosed, {"start": start, "end": start + 3})
         self.assertFalse(check.in_macro(source, {"start": source.index(b"m!"), "end": source.index(b";", 5)}))
 
     def test_every_field_has_a_control(self):

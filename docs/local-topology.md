@@ -4,6 +4,26 @@
 
 **Status: the local daemon, queue, reconciliation, watcher and read-only MCP tools are implemented.** This #23 topology remains the behavior contract, as amended by [Decision 0008](semantic-evidence/decisions/0008-daemon-sole-writer.md) and [Decision 0009](semantic-evidence/decisions/0009-checkout-worker.md). The owner accepted the direction on 2026-09-23. [#22](semantic-evidence/contract-v1.md) owns semantic identity and evidence meaning; [#24](https://github.com/SquashMerge/trellis/issues/24) owns MCP wire form. These are behavior requirements, not prescribed SQL schemas or internal tuning values. The error names below describe refusal outcomes, not a separate error API.
 
+> **Summary (not part of the contract).** How Trellis runs locally: storage layout, write ownership, and threat model. For everyday use, see [Daemon operations](daemon-operations.md).
+> - Only the per-user daemon writes indexes and the request queue.
+> - Indexes are disposable, never migrated. The request queue survives rebuilds, but not deletion of an obsolete index.
+> - [Threat model](#t00--threat-model): same-user programs aren't attackers; repository content and callers are untrusted.
+> - Later amendments apply; they are linked at the rule or written into the page.
+> The rules below win.
+
+**Contents**
+- [T00 — Threat model](#t00--threat-model)
+- [T01 — Discovery and identity](#t01--discovery-and-identity)
+- [T02 — Locations and store responsibilities](#t02--locations-and-store-responsibilities)
+- [T03 — Use locks, daemon ownership and reads](#t03--use-locks-daemon-ownership-and-reads)
+- [T04 — One native queue and explicit requests](#t04--one-native-queue-and-explicit-requests)
+- [T05 — Watch, capture, reassembly and publication](#t05--watch-capture-reassembly-and-publication)
+- [T06 — Rebuild and cleanup](#t06--rebuild-and-cleanup)
+- [T07 — Ownership and limits](#t07--ownership-and-limits)
+- [T08 — Worked checks for Stages 2–4](#t08--worked-checks-for-stages-24)
+- [T09 — Semantic producer orchestration (#21)](#t09--semantic-producer-orchestration-21)
+- [#64 one-capture admission boundary (intermediate, not a rebuild lifecycle)](#64-one-capture-admission-boundary-intermediate-not-a-rebuild-lifecycle)
+
 Each selected checkout has a disposable, path-keyed index outside the checkout. Its Git directory holds a workspace UUID used by shared native evidence identity; a non-Git root uses path identity. `trellis mcp` is a local stdio client of the per-user daemon. The daemon is the sole index and queue writer; one event-driven checkout worker owns startup reconciliation (formerly mandatory H), the watcher, publication, FIFO work, retention and GC for each active checkout. CLI and browser data operations route through that daemon, not a standalone leader or follower. The UUID marker is the sole permitted topology write into Git metadata, which can itself be inside the checkout.
 
 <a id="threat-model"></a>

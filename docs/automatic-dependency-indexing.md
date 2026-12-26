@@ -1,5 +1,7 @@
 # Automatic dependency indexing
 
+> Outdated: superseded by [Automatic library catalog (Rust)](automatic-libraries.md). Kept as history.
+
 Status: architecture and staged implementation plan. The first bounded Rust catalog and candidate-only participants are implemented; see [current behavior and limits](automatic-libraries.md). Exact semantic receiver/dispatch resolution and additional ecosystem adapters remain unimplemented.
 
 ## User requirement
