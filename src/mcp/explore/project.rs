@@ -2198,7 +2198,7 @@ mod tests {
         };
         let mut rows = vec![json!("call")];
         let mut meta = json!({"native":{"incoming":{}}});
-        append_uses(&mut rows, &mut meta, &(0..1), 1, &target, &uses).unwrap();
+        append_uses(&mut rows, &mut meta, &(0..1), 1, target, &uses).unwrap();
         assert_eq!(rows, [json!("call")]);
         assert_eq!(
             meta["native"]["incoming"]["uses"],
