@@ -675,7 +675,13 @@ fn reference_header(header: &Value) -> Value {
         }
     }
     slim["limits"] = Value::Array(limits);
-    for field in ["counts", "partialFileCount", "semanticDocumentStatus"] {
+    for field in [
+        "counts",
+        "partialFileCount",
+        "semanticDocumentStatus",
+        "files",
+        "fullDetailOnly",
+    ] {
         if let Some(value) = header.get(field) {
             slim[field] = value.clone();
         }

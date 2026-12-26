@@ -805,6 +805,141 @@ fn semantic() -> Spec {
     spec
 }
 
+/// #1956: a producer's binding for the path of a Python package says nothing about the names
+/// imported from it. At its own basis it changes no target and no reason. As evidence of an
+/// older basis (#620) it stays what it was: labelled, for the package's file, and possibly
+/// stale.
+#[test]
+fn a_package_path_binding_proves_no_imported_name_and_stays_labelled_when_older() {
+    const PACKAGE_RULES: &str = "version = 1\n[layers.package]\norder = 1\npaths = [\"P/__init__.py\"]\n[layers.use]\norder = 2\npaths = [\"use.py\"]\n[layers.part]\norder = 3\npaths = [\"P/n.py\"]\n";
+    let mut spec = Spec::new(&[
+        ("P/__init__.py", "if x:\n    g = 1\n"),
+        ("P/n.py", ""),
+        ("use.py", "from P import n, g\ndef own(): pass\n"),
+        ("other.py", "value = 1\n"),
+    ]);
+    spec.languages = vec![s::Language::Python];
+    spec.declaration_bindings = vec!["own".into()];
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut publisher = Publisher::open(state.path(), root.path());
+    publisher.publish(&spec);
+    let native = publisher.native();
+    let path = native
+        .references
+        .iter()
+        .find(|r| r.document.path == "use.py" && r.spelling == "P")
+        .unwrap()
+        .clone();
+    let module = native
+        .declarations
+        .iter()
+        .find(|d| d.document.path == "P/__init__.py" && d.kind == "module")
+        .unwrap()
+        .clone();
+    let current = publisher.publish_with_semantic(&spec, |semantic, _| {
+        let mut proof = semantic
+            .provenance
+            .iter()
+            .find(|proof| proof.id == "decl-own")
+            .unwrap()
+            .clone();
+        proof.id = "ref-package".into();
+        proof.evidence_kind = s::EvidenceKind::SemanticReference;
+        semantic.references.push(s::Reference {
+            id: path.id.clone(),
+            owner_syntax_id: path.owner_syntax_id.clone(),
+            ordinal: path.ordinal,
+            document: (*path.document).clone(),
+            revision_id: proof.revision_id.clone(),
+            range: path.range.clone(),
+            spelling: path.spelling.clone(),
+            lookup_key: path.lookup_key.clone(),
+            site: s::ReferenceSite::Use,
+            roles: vec![s::Role::Read],
+            resolution: Resolution::Resolved,
+            declared_target: Some(s::Target::Internal {
+                syntax_id: module.syntax_id.clone(),
+                document: (*module.document).clone(),
+                revision_id: proof.revision_id.clone(),
+            }),
+            candidates: vec![],
+            provenance_id: "ref-package".into(),
+        });
+        semantic.provenance.push(proof);
+        semantic.provenance.sort_by(|a, b| a.id.cmp(&b.id));
+        for coverage in &mut semantic.coverage {
+            coverage.supported_roles.push(s::Role::Read);
+            coverage.supported_roles.sort();
+            if coverage.document_path == "use.py" {
+                coverage.observed_roles.push(s::Role::Read);
+                coverage.observed_roles.sort();
+            }
+        }
+    });
+    fs::create_dir_all(root.path().join(".trellis")).unwrap();
+    fs::write(root.path().join(".trellis/rules.toml"), PACKAGE_RULES).unwrap();
+
+    let references = read(
+        &publisher.store,
+        "references",
+        json!({"expectedBasis":current}),
+    );
+    assert_eq!(references["partial"], false, "{references}");
+    assert_eq!(references["counts"]["semanticSites"], 0, "{references}");
+    assert!(edge(&references, "use.py", "P/n.py").is_some());
+    assert!(edge(&references, "use.py", "P/__init__.py").is_none());
+    assert_eq!(
+        references["unresolved"][0]["reason"],
+        "python_imported_name_unproved"
+    );
+    let layers = |store: &Store, pin| -> Vec<Value> {
+        read(store, "check", json!({"expectedBasis":pin}))["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["rule"] == "$layers" && row["target"]["path"] == "use.py")
+            .cloned()
+            .collect()
+    };
+    let rows = layers(&publisher.store, current);
+    let statuses: BTreeSet<_> = rows
+        .iter()
+        .map(|row| row["status"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        statuses,
+        BTreeSet::from(["conforms".to_owned(), "unknown".to_owned()])
+    );
+
+    // Only another file changes, and no producer runs: `use.py` keeps the older evidence.
+    spec.producer = false;
+    spec.files[3].1 = "value = 2\n".into();
+    let projected = publisher.publish(&spec);
+    let references = read(
+        &publisher.store,
+        "references",
+        json!({"expectedBasis":projected}),
+    );
+    assert_eq!(references["partial"], true, "{references}");
+    let older = edge(&references, "use.py", "P/__init__.py").expect("the older target");
+    assert!(edge(&references, "use.py", "P/n.py").is_none());
+    assert_eq!(
+        older["projection"]["semanticStatus"], "olderBasis",
+        "{older}"
+    );
+    let site = &older["sites"][0];
+    assert_eq!(site["mapping"], "semantic", "{site}");
+    assert_eq!(site["freshness"], "possiblyStale", "{site}");
+    let rows = layers(&publisher.store, projected);
+    let judged = rows
+        .iter()
+        .find(|row| row["destination"]["path"] == "P/__init__.py")
+        .expect("the older target is judged");
+    assert_eq!(judged["status"], "deviates", "{judged}");
+    assert_eq!(judged["projection"]["semanticStatus"], "olderBasis");
+}
+
 fn architecture_index_db(state: &tempfile::TempDir) -> rusqlite::Connection {
     let path = fs::read_dir(state.path().join("cache/indexes"))
         .unwrap()

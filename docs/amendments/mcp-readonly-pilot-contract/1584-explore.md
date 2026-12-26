@@ -346,6 +346,8 @@ closure/counts/status/labels each time, never rereading or timing hints.
 Count final JSON-RPC, structuredContent, escaped text summary and LF against65536 bytes;
 summary ≤512 UTF-8 bytes. Ordinary architecture continuation alone is not truncated.
 
+*Amended by [#1957: files that use a target, and how many are missing](1957-importing-files-first.md).*
+
 *Amended by [#1684: section offsets page the combined native and reference stream](1684-producer-references-in-native-gaps.md#explore-and-architecture-display).*
 Unrequested/not-applicable are not failed partial reads.
 
