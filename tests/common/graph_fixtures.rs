@@ -201,7 +201,8 @@ fn language_name(language: s::Language) -> &'static str {
 }
 
 /// The declaration named `name`, or for `anonymous#N` (#888) the Nth anonymous function
-/// (an arrow, closure or lambda) in source order, counted from 0.
+/// (an arrow, closure or lambda) in source order, counted from 0. `Owner.name` is the one
+/// directly inside a declaration named `Owner`.
 fn declaration<'a>(native: &'a n::Artifact, name: &str) -> &'a n::Declaration {
     if let Some(nth) = name.strip_prefix("anonymous#") {
         let mut anonymous: Vec<_> = native
@@ -212,10 +213,21 @@ fn declaration<'a>(native: &'a n::Artifact, name: &str) -> &'a n::Declaration {
         anonymous.sort_by_key(|d| (d.document.path.clone(), d.range.start));
         return anonymous[nth.parse::<usize>().unwrap()];
     }
+    let (owner, name) = name
+        .split_once('.')
+        .map_or((None, name), |(owner, name)| (Some(owner), name));
     native
         .declarations
         .iter()
-        .find(|d| d.name.as_deref() == Some(name) && d.name_range.is_some())
+        .find(|d| {
+            d.name.as_deref() == Some(name)
+                && d.name_range.is_some()
+                && owner.is_none_or(|owner| {
+                    d.ancestors
+                        .last()
+                        .is_some_and(|parent| parent.name.as_deref() == Some(owner))
+                })
+        })
         .unwrap_or_else(|| panic!("no declaration named {name}"))
 }
 

@@ -182,13 +182,18 @@ Compact answer (`structuredContent`, or `content[0].text` with `--text-results`)
 
 - **`inMacro: true`** on a call: it is written inside a macro's arguments, so it may expand to nothing, to several calls, or only in some builds.
 - **`inClosure: true`** on a call or caller: it is written in a closure. The compact `callerLookupKey` is then the nearest named function, while `callerRole` stays the closure's. The marker doesn't say who runs the closure.
+- **`unprovenBindings`** in the `completeness` of `callers`: what is known of the `unprovenSites`. It is there only when there are some, and leaves out zero counts:
+  - `pointsHere`: the type checker binds the call to this declaration, but another body, such as a subclass's override, may run.
+  - `pointsElsewhere`: it binds the call to another declaration. This one may still run, so it isn't ruled out.
+  - `noTarget`: no binding, or no single target.
+  - `stale`: the binding isn't current. The row's `bindingMatch` still says what it named.
 - **`semanticStatus`**: languages whose semantic evidence is catching up or needs a re-import, with the reason.
 
 Compact warnings are only `{code}` or `{code, count}`; `detail: "full"` has the text. The most important codes:
 
 | Code | Meaning |
 | --- | --- |
-| `unprovenSites` | Listed sites whose target isn't proved. |
+| `unprovenSites` | Listed sites whose target isn't proved. For `callers`, `unprovenBindings` splits them. |
 | `unprovenMentions` | Unmeasured source spells the name; look at `gapCandidates`. |
 | `unreadSource`, `unmeasuredSource`, `macroText` | Source wasn't read, was only partly measured, or has macro text that doesn't spell the name in code. |
 | `unverifiedInclude` | A build-generated `OUT_DIR` include wasn't checked and could hold a call. |
