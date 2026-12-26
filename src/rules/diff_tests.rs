@@ -497,12 +497,9 @@ fn a_diff_across_worktrees_names_each_side_and_the_base_rules_file() {
         json!({"root":"/work/base","rulesFile":base["rulesFile"]})
     );
     assert_eq!(across["rulesFile"], head["rulesFile"]);
-    assert!(
-        across["limitations"][0]
-            .as_str()
-            .unwrap()
-            .contains("own .trellis/rules.toml")
-    );
+    let limitation = across["limitations"][0].as_str().unwrap();
+    assert!(limitation.contains("own .trellis/rules.toml"));
+    assert!(limitation.contains("unchanged can mean another declaration"));
     // One checkout: no hint names a workspace, and no base worktree is reported.
     assert!(within.get("baseWorkspace").is_none());
     assert!(

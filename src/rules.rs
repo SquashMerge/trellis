@@ -26,6 +26,7 @@ pub(crate) mod inheritance;
 pub mod output;
 mod parse;
 mod patch;
+mod places;
 mod rules_for;
 pub(crate) use explanation_groups::{ExplanationGroups, GROUP_LIMIT};
 
@@ -1044,11 +1045,29 @@ pub(crate) struct DocumentRuleRows {
     /// forbids unassigned files and the module is production; it is reported only when no
     /// layer assigns the file.
     unassigned: Option<Value>,
+    /// The place (#1908) of each declaration with a row in `instances`, by SID. Found here, since
+    /// a core keeps no declarations and no source.
+    places: Arc<places::Places>,
 }
 
 impl RulesBase {
     pub(crate) fn work_limit(&self) -> usize {
         self.limit
+    }
+
+    /// The places of the declarations with an instance (#1908), by document. Shared, not copied.
+    pub(crate) fn places(
+        &self,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Vec<Arc<places::Places>>> {
+        let mut found = Vec::new();
+        for rows in &self.documents {
+            check()?;
+            if !rows.places.is_empty() {
+                found.push(rows.places.clone());
+            }
+        }
+        Ok(found)
     }
 
     /// Set the evaluation's work allowance, for a budget-boundary test.
@@ -1084,8 +1103,9 @@ impl RulesBase {
                         instances,
                         test_only,
                         unassigned,
+                        places,
                     } = rows.as_ref();
-                    json!([instances, test_only, unassigned])
+                    json!([instances, test_only, unassigned, places])
                 })
                 .collect::<Vec<_>>(),
             "workUsed": work_used,
@@ -1175,6 +1195,9 @@ mod rules_for_tests;
 
 #[cfg(test)]
 mod closure_call_tests;
+
+#[cfg(test)]
+mod worktree_diff_tests;
 
 #[cfg(test)]
 pub(crate) mod inheritance_tests;

@@ -4,6 +4,7 @@ use super::{
     Bases, Config, Constraint, DocumentEvaluation, DocumentRuleRows, Selector, Targets,
     evaluate::{decorate, semantic_evidence},
     glob_matches, identity, native_evidence, parse_bases,
+    places::{Places, places},
 };
 use crate::{
     closures::Closures,
@@ -128,6 +129,7 @@ impl DocumentEvaluation<'_> {
                     instances: rows.instances,
                     test_only: rows.test_only,
                     unassigned: rows.unassigned,
+                    places: Arc::new(rows.places),
                 }));
                 request.result(request.check())?;
             }
@@ -140,6 +142,7 @@ pub(super) struct DocumentRows {
     instances: Vec<Value>,
     test_only: Vec<Value>,
     unassigned: Option<Value>,
+    places: Places,
     pub(super) work: Work,
 }
 
@@ -192,6 +195,7 @@ pub(super) fn evaluate_document(
     let mut callers = None;
     let mut instances = Vec::new();
     let mut test_only = Vec::new();
+    let mut wanted = BTreeSet::new();
     let bases = if inheritance {
         parse_bases(doc, check)?
     } else {
@@ -301,7 +305,8 @@ pub(super) fn evaluate_document(
             if test {
                 test_only.push(row)
             } else {
-                instances.push(row)
+                wanted.insert(d.syntax_id.as_str());
+                instances.push(row);
             }
         }
     }
@@ -309,6 +314,7 @@ pub(super) fn evaluate_document(
         instances,
         test_only,
         unassigned: unassigned_row(config, doc)?,
+        places: places(doc, &wanted, check)?,
         work,
     })
 }

@@ -47,6 +47,7 @@ old path and new under the new one.
 *Amended by [#1267: `unassigned = "forbid"` makes unassigned production files deviations](1267-unassigned-forbid.md): a `$unassigned` instance is identified by its rule, its source and a null destination.*
 *Amended by [#1273: `[[centralize]]` and endpoint destinations](1273-centralize.md): a resource instance is identified by its rule, source and endpoint destination.*
 *Amended by [#1269: the Rust dependency-declaration policy](1269-dependency-declarations.md): a Cargo dependency declaration is a pair from its member's crate root to its package.*
+*Amended by [#1908: a declaration rule's instances pair across worktrees](1908-declarations-across-worktrees.md): across two worktrees a declaration is identified by its place in the file, not by its SID.*
 
 ## Classification
 
