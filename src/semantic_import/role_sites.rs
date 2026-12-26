@@ -146,10 +146,95 @@ fn java_clause_rows(
     })
 }
 
+/// Whether a syntax node of `kind` is an import statement.
+fn import_statement(language: &str, kind: &str) -> bool {
+    match language {
+        "java" => kind == "import_declaration",
+        "javascript" | "typescript" => kind == "import_statement",
+        "python" => matches!(kind, "import_statement" | "import_from_statement"),
+        "rust" => kind == "use_declaration",
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RoleSites {
     pub(super) types: BTreeSet<(usize, usize)>,
     pub(super) imports: BTreeSet<(usize, usize)>,
+    /// The names a call may call, by their place alone (#1966).
+    pub(super) calls: BTreeSet<(usize, usize)>,
+}
+
+impl RoleSites {
+    pub(super) fn syntax(&self, site: &(usize, usize)) -> semantic::ReferenceSyntax {
+        if self.imports.contains(site) {
+            semantic::ReferenceSyntax::Import
+        } else if self.calls.contains(site) {
+            semantic::ReferenceSyntax::MaybeCall
+        } else {
+            semantic::ReferenceSyntax::Other
+        }
+    }
+}
+
+/// The fields of a call of `kind` that hold what it calls, or `None` when it is no call.
+fn callee_fields(kind: &str) -> Option<&'static [&'static str]> {
+    Some(match kind {
+        "call_expression" | "call" => &["function"],
+        "new_expression" | "explicit_constructor_invocation" => &["constructor"],
+        "method_invocation" => &["name", "object"],
+        "object_creation_expression" => &["type"],
+        "jsx_opening_element" | "jsx_closing_element" | "jsx_self_closing_element" => &["name"],
+        _ => return None,
+    })
+}
+
+/// Collects the names that `node` may call. A decorator calls what it names, or what the call
+/// in it returns. A Rust macro's tokens, and source with a syntax error, may hold any call.
+fn collect_callee_spans(
+    node: tree_sitter::Node<'_>,
+    spans: &mut BTreeSet<(usize, usize)>,
+    reserve: &mut impl FnMut(LazyBytes<'_>) -> Result<()>,
+) -> Result<()> {
+    if let Some(fields) = callee_fields(node.kind()) {
+        for field in fields {
+            if let Some(callee) = node.child_by_field_name(field) {
+                collect_callee_names(callee, spans, reserve)?;
+            }
+        }
+    } else if node.kind() == "decorator" || node.kind() == "token_tree" || node.is_error() {
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            collect_callee_names(child, spans, reserve)?;
+        }
+    }
+    Ok(())
+}
+
+/// The names under `callee` that its call may reach directly. What a nested call calls is
+/// that call's own, so no name is walked once per enclosing call.
+fn collect_callee_names(
+    callee: tree_sitter::Node<'_>,
+    spans: &mut BTreeSet<(usize, usize)>,
+    reserve: &mut impl FnMut(LazyBytes<'_>) -> Result<()>,
+) -> Result<()> {
+    walk_named_reverse(callee, &mut |node| {
+        let kind = node.kind();
+        if kind.ends_with("identifier") && node.named_child_count() == 0 {
+            reserve_role_span(spans, (node.start_byte(), node.end_byte()), reserve)?;
+            return Ok(false);
+        }
+        Ok(callee_fields(kind).is_none()
+            && !matches!(
+                kind,
+                "token_tree"
+                    | "arguments"
+                    | "argument_list"
+                    | "block"
+                    | "statement_block"
+                    | "class_body"
+            ))
+    })
 }
 
 /// Visits `root`'s named subtree in reverse pre-order (a node, then its named children last to
@@ -448,14 +533,8 @@ pub(super) fn source_role_sites_parsed(
         {
             js_direct_class_span(right, &mut sites.types, reserve)?;
         }
-        let import_root = match language {
-            "java" => kind == "import_declaration",
-            "javascript" | "typescript" => kind == "import_statement",
-            "python" => matches!(kind, "import_statement" | "import_from_statement"),
-            "rust" => kind == "use_declaration",
-            _ => false,
-        };
-        if import_root {
+        collect_callee_spans(node, &mut sites.calls, reserve)?;
+        if import_statement(language, kind) {
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 if language == "python"
@@ -959,5 +1038,76 @@ mod typescript_tests {
             call_dispatch("typescript", Plain, Constructor),
             semantic::Dispatch::Unknown
         );
+    }
+}
+
+#[cfg(test)]
+mod reference_syntax_tests {
+    use super::*;
+    use semantic::ReferenceSyntax::{self, Import, MaybeCall, Other};
+
+    /// `«name»` marks the use.
+    fn syntax(path: &str, marked: &str) -> ReferenceSyntax {
+        let language = match path.rsplit_once('.').unwrap().1 {
+            "py" => "python",
+            "ts" | "tsx" => "typescript",
+            "js" => "javascript",
+            "rs" => "rust",
+            _ => "java",
+        };
+        let start = marked.find('«').unwrap();
+        let end = marked.find('»').unwrap() - '«'.len_utf8();
+        let source = marked.replace(['«', '»'], "");
+        source_role_sites_parsed(language, path, source.as_bytes(), None, &mut |_| Ok(()))
+            .unwrap()
+            .0
+            .syntax(&(start, end))
+    }
+
+    #[test]
+    fn a_use_is_an_import_a_possible_call_or_neither() {
+        for (path, source, expected) in [
+            ("a.py", "from m import «f»\n", Import),
+            ("a.py", "from m import f as «g»\n", Import),
+            ("a.py", "register(«f»)\n", Other),
+            ("a.py", "register(m.«f»)\n", Other),
+            ("a.py", "register(«f»)(1)\n", Other),
+            ("a.py", "def h():\n    return «f»\n", Other),
+            ("a.py", "TABLE = {'a': «f»}\n", Other),
+            ("a.py", "m.«f» = g\n", Other),
+            ("a.py", "@route(«f»)\ndef h(): pass\n", Other),
+            ("a.py", "(«f»)(1)\n", MaybeCall),
+            ("a.py", "(«f» or g)(1)\n", MaybeCall),
+            ("a.py", "@«f»\ndef h(): pass\n", MaybeCall),
+            ("a.ts", "import { «f» } from './m';", Import),
+            ("a.ts", "export { «f» } from './m';", Other),
+            ("a.ts", "type F = typeof «f»;", Other),
+            ("a.ts", "xs.map(«f»).join();", Other),
+            ("a.ts", "const g = { «f» };", Other),
+            ("a.ts", "«f»!(1);", MaybeCall),
+            ("a.ts", "«f».call(null, 1);", MaybeCall),
+            ("a.ts", "«f»`x`;", MaybeCall),
+            ("a.tsx", "const a = <«F» x={1} />;", MaybeCall),
+            ("a.tsx", "const a = <G x={«f»} />;", Other),
+            ("a.js", "import «f» from './m';", Import),
+            ("a.js", "on('x', «f»);", Other),
+            ("a.js", "(0, m.«f»)(1);", MaybeCall),
+            ("a.rs", "use crate::m::«f»;", Import),
+            ("a.rs", "pub use crate::m::{g, f as «h»};", Import),
+            ("a.rs", "fn h() { xs.iter().map(m::«f»); }", Other),
+            ("a.rs", "fn h() { let g: fn() = «f»; }", Other),
+            ("a.rs", "fn h() { («f» as fn())(); }", MaybeCall),
+            ("a.rs", "fn h() { vec![«f»]; }", MaybeCall),
+            ("A.java", "import static m.B.«f»;", Import),
+            ("A.java", "class A { void h() { on(B::«f»); } }", Other),
+            ("A.java", "class A { Runnable r = this::«f»; }", Other),
+            (
+                "A.java",
+                "class A { void h() { ((Runnable) B::«f»).run(); } }",
+                MaybeCall,
+            ),
+        ] {
+            assert_eq!(syntax(path, source), expected, "{source}");
+        }
     }
 }

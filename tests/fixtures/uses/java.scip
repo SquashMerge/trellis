@@ -1,0 +1,22 @@
+¾
+java/shop/Rates.java3scip-java maven . . shop/Rates#BZ
+ 6*scip-java maven . . shop/Rates#`<init>`().B<&scip-java maven . . shop/Rates#flat().BZ local 0BRlocal 0B>(scip-java maven . . shop/Rates#scaled().BZ	 local 1BRlocal 1B?
+scip-java maven . . shop/Rates#(2Rates:"java*class RatesG
+*scip-java maven . . shop/Rates#`<init>`().(	2<init>:"java*Rates()U
+&scip-java maven . . shop/Rates#flat().(P2flat:#"java*static int flat(int amount)M
+local 02amount:"java*
+int amountB&scip-java maven . . shop/Rates#flat().T
+(scip-java maven . . shop/Rates#scaled().(2scaled:"java*int scaled(int amount)O
+local 12amount:"java*
+int amountB(scip-java maven . . shop/Rates#scaled()."javaŠ
+java/shop/Table.java#scip-java maven . . shop/B)scip-java maven . . shop/Rates#B#scip-java maven . . java/B(scip-java maven . . java/util/B1'scip-java maven . . java/util/function/BE;scip-java maven jdk 25 java/util/function/IntUnaryOperator#B*#scip-java maven . . java/B(scip-java maven . . java/util/B/%scip-java maven . . java/util/stream/B<2scip-java maven jdk 25 java/util/stream/IntStream#B!3scip-java maven . . shop/Table#BZ 6*scip-java maven . . shop/Table#`<init>`().BE;scip-java maven jdk 25 java/util/function/IntUnaryOperator#B":&scip-java maven . . shop/Table#byName.B#)R8)scip-java maven . . shop/Rates#B,10&scip-java maven . . shop/Rates#flat().B37>(scip-java maven . . shop/Table#direct().B
+Z
+ 0&scip-java maven . . shop/Rates#flat().B>(scip-java maven . . shop/Table#mapped().BZ )scip-java maven . . shop/Rates#Blocal 0BR<2scip-java maven jdk 25 java/util/stream/IntStream#BC9scip-java maven jdk 25 java/util/stream/IntStream#of(+1).BB8scip-java maven jdk 25 java/util/stream/IntStream#map().B"%)scip-java maven . . shop/Rates#B&+0&scip-java maven . . shop/Rates#flat().B-1B8scip-java maven jdk 25 java/util/stream/IntStream#map().B36local 0B7<2(scip-java maven . . shop/Rates#scaled().B>DB8scip-java maven jdk 25 java/util/stream/IntStream#sum().BFI<&scip-java maven . . shop/Table#cast().BZ E;scip-java maven jdk 25 java/util/function/IntUnaryOperator#B!)scip-java maven . . shop/Rates#B#(0&scip-java maven . . shop/Rates#flat().B*.RHscip-java maven jdk 25 java/util/function/IntUnaryOperator#applyAsInt().B0:?
+scip-java maven . . shop/Table#(2Table:"java*class TableG
+*scip-java maven . . shop/Table#`<init>`().(	2<init>:"java*Table()a
+&scip-java maven . . shop/Table#byName.(2byName:-"java*%private final IntUnaryOperator byNameJ
+(scip-java maven . . shop/Table#direct().(2direct:"java*int direct()U
+(scip-java maven . . shop/Table#mapped().(2mapped:"java*int mapped(Rates rates)O
+local 02rates:"java*Rates ratesB(scip-java maven . . shop/Table#mapped().D
+&scip-java maven . . shop/Table#cast().(2cast:"java*
+int cast()"java

@@ -106,6 +106,8 @@ and then `sourceSetId` and `language` to every key.
 | `source_line` | `evidenceTier` |
 | `rule_instance`, `rule_test_only` | `rule`, `status`, `sourceLayer`, `destinationLayer`, `target` |
 
+*Amended by [#1966: defaults of `use` rows](1966-uses-in-callers.md#what-stays-the-same).*
+
 - `sourceSetId` and `language` are shared by every key in the page's rows, checker, governance
   and endpoint rows included. A key is an object with a `path`, a `package` or a
   `callerLookupKey`, at any depth outside a `nextCall`. Any other object keeps its values.
@@ -132,6 +134,8 @@ and then `sourceSetId` and `language` to every key.
 | `rule_instance`, `rule_test_only` | short evidence, below. `target` and `destination` have no `sid` beside a `path`, except where the target is one declaration of its file. `kindCounts` holds the nonzero counts. No `excepted:false` or `omittedEvidence:0`. |
 | `governance` | each path's `references` is an index into `meta.rules.governance.verdicts`, which holds each distinct verdict list once |
 | `configured_dependency` | layers by name, apps by ordinal |
+
+*Amended by [#1966: `callers` also lists a function's other uses](1966-uses-in-callers.md#rows).*
 
 A `reference_group` row keeps #1783's compact form, and the rule for missing fields doesn't
 apply to it: `target:null` means unresolved sites, and `noApp`'s `target:null` that nothing

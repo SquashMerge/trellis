@@ -49,6 +49,14 @@ The list is a **name match, not proof**. Read each caller's `bindingMatch` (in
   - `textual`: every site the text shows is listed or counted, but some aren't proved.
   - `partial`: check the unproven sites and the places in `gapCandidates` (path and line).
 
+After the calls come `use` rows: other places that the type checker resolved to this function.
+
+- `use` is `call` (by another name), `import`, or `reference`: passed on, stored, re-exported,
+  assigned to or named in a type. With `maybeCall`, a `reference` may be a call.
+- `meta.uses.notFresh` and `filesNotChecked` count what isn't listed because the evidence is
+  older or missing. A use that the type checker couldn't resolve isn't counted anywhere, so
+  search the text for the name before you rename or remove the function.
+
 Name matching misses calls through function values, trait objects, callbacks,
 reflection and macros. For dynamic dispatch, also look at the trait or interface methods
 and their implementations.

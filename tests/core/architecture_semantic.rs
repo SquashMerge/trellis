@@ -2474,6 +2474,7 @@ fn shapes(reference: bool, relationship: bool) -> Published {
                 declared_target: Some(shape),
                 candidates: vec![],
                 provenance_id: "ref-shape".into(),
+                syntax: None,
             });
             semantic.provenance.push(proof);
             roles.push(s::Role::Read);

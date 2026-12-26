@@ -1,6 +1,9 @@
 //! Narrow MCP projections over the already admitted selected SQLite snapshot.
 use super::*;
 
+mod uses;
+pub use uses::{McpUse, McpUses};
+
 use crate::{
     batch_descriptor::GenerationOrigin,
     call_selection::GraphDirection,
@@ -5237,6 +5240,59 @@ pub(crate) mod producer_reference_tests {
                  (SELECT target_id FROM semantic_producer_references) WHERE reference_id=zeroblob(16);",
         );
         assert_eq!(count(), 0, "an equivalent resolved native reference wins");
+        // #1966: the place isn't lost with the producer's row: it is a use of the target.
+        let read = fixture.store.evidence_response().unwrap();
+        let documents = BTreeSet::from([(*fixture.target.document).clone()]);
+        let uses = || {
+            read.mcp_uses(
+                fixture.pin,
+                &fixture.target,
+                &documents,
+                ReferenceWindow::ALL,
+                &mut || Ok(()),
+            )
+        };
+        let found = uses().unwrap();
+        assert_eq!((found.total, found.rows.len()), (1, 1));
+        assert!(found.rows[0].maybe_call && !found.rows[0].import);
+    }
+
+    /// #1966: more uses than the site bound fail as bounded work, never as a shorter list.
+    #[test]
+    fn uses_past_the_site_bound_are_bounded_work() {
+        let fixture = ReferenceFixture::new();
+        let read = fixture.store.evidence_response().unwrap();
+        let documents = BTreeSet::from([(*fixture.target.document).clone()]);
+        let matching: i64 = fixture
+            .store
+            .with_index_read_for_tests(|db| {
+                Ok(db.query_row(
+                    "SELECT count(*) FROM semantic_references WHERE site='use'
+                       AND resolution='resolved' AND declared_internal_syntax_id=?1",
+                    [id_codec::encode_sid(&fixture.target.syntax_id).unwrap()],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert!(matching > 0, "the fixture has a resolved use of its target");
+        let matching = usize::try_from(matching).unwrap();
+        for (limit, fits) in [(matching, true), (matching - 1, false)] {
+            let _sites = crate::references::set_site_limit_for_tests(limit);
+            let uses = read.mcp_uses(
+                fixture.pin,
+                &fixture.target,
+                &documents,
+                ReferenceWindow::ALL,
+                &mut || Ok(()),
+            );
+            match uses {
+                Ok(_) => assert!(fits, "limit {limit}"),
+                Err(error) => {
+                    assert!(!fits, "limit {limit}: {error:#}");
+                    assert_eq!(error.to_string(), "bounded_work: reference site count");
+                }
+            }
+        }
     }
 
     #[test]

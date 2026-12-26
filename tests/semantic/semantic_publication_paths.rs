@@ -216,6 +216,7 @@ fn evidence_for(
         declared_target: Some(target.clone()),
         candidates: vec![],
         provenance_id: format!("{path}:reference"),
+        syntax: None,
     };
     let call_binding = s::CallBinding {
         call_id: Some(call.id.clone()),

@@ -432,6 +432,7 @@ Some calls fail with the [errors above](#errors-and-what-to-do-next) instead: `i
 - **`partial` is never proof of absence:** when `partial: true` or `completeness.status: "partial"`, read `warnings` and `completeness` (`gapDocuments`, `gapCandidates`) to see what was unmeasured or cut off.
 - **What `complete` still excludes:**
   - `callers` `limits`: `aliases`, `functionValues`, `reExports`, `dynamicDispatch`, `implicitCalls`, `procMacros`.
+    - A function's `callers` also list its other uses that a type checker resolved, as `use` rows: `call` (by another name), `reference` or `import`. `meta.uses` counts them, with `notFresh` and `filesNotChecked` for what wasn't listed or checked. A use the type checker could not resolve isn't there, so these rows never prove that a function has no other use.
   - `callees` `limits`: `functionValues`, `dynamicDispatch`, `implicitCalls`, `procMacros`.
   - **Zero callers in a `complete` answer does not prove a function is unused.** Check repository text and see [What `complete` leaves out](known-limitations.md#what-complete-leaves-out).
 - **`textual` (callers only):** unmeasured source did not spell the symbol's name outside `gapCandidates`, but macro-constructed names and build-generated `OUT_DIR` includes are not checked (warning `unverifiedInclude`; `unverifiedIncludes` in full detail).

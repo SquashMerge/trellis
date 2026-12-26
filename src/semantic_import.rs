@@ -192,6 +192,18 @@ impl TargetCallable {
     }
 }
 
+/// #1966: whether a name that resolves to `declaration` can only run its one body. `parent` is
+/// the `impl` block of a Rust method. An overridable method, or one not classified, can't tell.
+pub(crate) fn runs_one_body(
+    declaration: &native::Declaration,
+    parent: Option<&native::Declaration>,
+) -> bool {
+    matches!(
+        TargetCallable::of(declaration, parent),
+        TargetCallable::FreeFunction | TargetCallable::Constructor | TargetCallable::FixedMethod
+    )
+}
+
 /// A settled call binding's dispatch (#470): its join-time classification holds only while
 /// the settled row still resolves, with a verified target, to the same internal declaration it
 /// was classified against. Ambiguous, external, unresolved and stale outcomes are `unknown`.

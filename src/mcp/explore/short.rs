@@ -312,7 +312,7 @@ fn stale(value: &Value) -> bool {
 
 fn row(tag: &str, row: &mut Value, verdicts: &mut Vec<Value>) {
     match tag {
-        "incoming_call" | "producerCalls" => {
+        "incoming_call" | "producerCalls" | "use" => {
             // A lookup key starts with its file's path, up to the first `::`.
             let named = row["path"].as_str().is_some_and(|path| {
                 row["callerLookupKey"]
@@ -573,6 +573,10 @@ fn header(meta: &mut Value, verdicts: Vec<Value>) {
             }
         }
         meta["completeness"] = summary;
+        // #1966: beside the calls' status, which never counts these.
+        if direction["uses"].is_object() {
+            meta["uses"] = direction["uses"].clone();
+        }
         // An endpoint's callees are its handler's; elsewhere the root is the resolved target.
         if !meta["endpoints"].is_null() {
             let root = &native["root"];
@@ -792,7 +796,8 @@ const SHARED: &[(&[&str], &str, &[&str])] = &[
     ),
     (&["membership"], "/row", &["app", "layer", "freshness"]),
     (&["reference_group"], "/row", &["view"]),
-    (&["incoming_call"], "/row", &["bindingMatch"]),
+    (&["incoming_call", "use"], "/row", &["bindingMatch"]),
+    (&["use"], "/row", &["callerRole", "evidenceTier"]),
     (&["declaration"], "/row", &["path"]),
     (&["metric"], "/row", &["path", "kind", "role"]),
     (&["source_line"], "/row", &["evidenceTier"]),

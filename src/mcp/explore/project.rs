@@ -2,7 +2,7 @@
 use super::{ASPECTS, NAME};
 use crate::mcp::{architecture, projection, tools, wire};
 use crate::store::mcp_read::{
-    McpDeclarationWithLines, McpNativeIncoming, McpOutgoingWithLines, McpReferenceRelation,
+    McpDeclarationWithLines, McpNativeIncoming, McpOutgoingWithLines, McpReferenceRelation, McpUses,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -62,6 +62,8 @@ pub(super) enum Rows {
         /// syntax ID (#1671).
         keys: BTreeMap<String, String>,
         references: McpReferenceRelation,
+        /// #1966: the function's uses that its callers by name leave out; `None` for another target.
+        uses: Option<McpUses>,
     },
     Outgoing {
         facts: Box<McpOutgoingWithLines>,
@@ -176,8 +178,15 @@ impl Rows {
             Self::Structure(structure) => structure.len(),
             Self::Source(source) => source.as_ref().map_or(0, |source| source.total_lines()),
             Self::Incoming {
-                facts, references, ..
-            } => facts.relation.calls.len() + reference_total(references),
+                facts,
+                references,
+                uses,
+                ..
+            } => {
+                facts.relation.calls.len()
+                    + reference_total(references)
+                    + uses.as_ref().map_or(0, |uses| uses.total)
+            }
             Self::Outgoing {
                 facts, references, ..
             } => facts.calls.len() + reference_total(references),
@@ -394,7 +403,56 @@ fn append_references(
     Ok(())
 }
 
+/// #1966: what a function's uses by the type checker never include, and what a label means.
+const USES_NOTE: &str = "Places the type checker resolved to this function that the calls above leave out. One it did not resolve is not listed. maybeCall: the place may be a call that no evidence marks as one";
+
+/// #1966: the page's uses that the calls by name leave out, after the native calls and the producer
+/// rows (`before`), and their header beside the calls' completeness, which never counts them.
+fn append_uses(
+    rows: &mut Vec<Value>,
+    meta: &mut Value,
+    range: &std::ops::Range<usize>,
+    before: usize,
+    target: &crate::native_records::Declaration,
+    uses: &McpUses,
+) -> Result<()> {
+    let start = range.start.max(before) - before;
+    let end = range.end.max(before) - before;
+    if start < end {
+        let listed = start
+            .checked_sub(uses.offset)
+            .zip(end.checked_sub(uses.offset))
+            .and_then(|(start, end)| uses.rows.get(start..end))
+            .context("store_unavailable: uses outside the read window")?;
+        let one_body = crate::semantic_import::runs_one_body(target, uses.container.as_ref());
+        rows.extend(
+            listed
+                .iter()
+                .map(|found| tagged("use", projection::use_row(found, one_body))),
+        );
+    }
+    let mut header = json!({"total":uses.total,"limits":["unresolvedUses"],"note":USES_NOTE});
+    if uses.older > 0 {
+        header["notFresh"] = json!(uses.older);
+    }
+    if uses.unchecked_files > 0 {
+        header["filesNotChecked"] = json!(uses.unchecked_files);
+    }
+    meta["native"]["incoming"]["uses"] = header;
+    Ok(())
+}
+
 impl Section {
+    /// #1966: how many of the section's rows, its last ones, the calls by name leave out.
+    fn uses(&self) -> usize {
+        match &self.rows {
+            Rows::Incoming {
+                uses: Some(uses), ..
+            } => uses.total,
+            _ => 0,
+        }
+    }
+
     pub fn total(&self) -> usize {
         self.rows.len()
     }
@@ -408,7 +466,10 @@ impl Section {
     fn place(&self, range: &std::ops::Range<usize>) -> projection::completeness::SectionPage {
         projection::completeness::SectionPage {
             offset: range.start,
-            next: self.next(range),
+            // #1966: the calls by name end where the other uses start.
+            next: self
+                .next(range)
+                .filter(|next| *next < self.total() - self.uses()),
             pinned: self.pinned,
         }
     }
@@ -420,7 +481,7 @@ impl Section {
         if !self.no_file.is_empty() {
             return found;
         }
-        let last = self.next(range).is_none();
+        let last = self.place(range).next.is_none();
         match &self.rows {
             // #1855: no call names a closure, so its callers have no sites to count.
             Rows::Incoming { facts, .. }
@@ -544,6 +605,7 @@ impl Section {
                 semantic,
                 keys,
                 references,
+                uses,
             } => {
                 let calls = facts.relation.calls.len();
                 let window = native_window(&range, calls);
@@ -586,14 +648,25 @@ impl Section {
                         tagged("incoming_call", row)
                     })
                     .collect();
+                let before = calls + reference_total(references);
                 append_references(
                     &mut rows,
                     &mut meta,
-                    &range,
+                    &(range.start.min(before)..range.end.min(before)),
                     calls,
                     references,
                     self.compact,
                 )?;
+                if let Some(uses) = uses {
+                    append_uses(
+                        &mut rows,
+                        &mut meta,
+                        &range,
+                        before,
+                        &facts.relation.selected.selected.declaration,
+                        uses,
+                    )?;
+                }
                 rows
             }
             Rows::Outgoing {
@@ -1683,6 +1756,7 @@ mod tests {
                     offset: 0,
                     unmeasured: Default::default(),
                 },
+                uses: None,
             },
             meta: meta(),
             compact: false,
@@ -1813,6 +1887,7 @@ mod tests {
                         offset: 0,
                         unmeasured: Default::default(),
                     },
+                    uses: None,
                 },
                 meta: meta(),
                 compact: false,
@@ -1962,6 +2037,7 @@ mod tests {
                         offset: 0,
                         unmeasured: Default::default(),
                     },
+                    uses: None,
                 },
                 meta: meta(),
                 compact: false,
@@ -2050,6 +2126,7 @@ mod tests {
                         offset: 0,
                         unmeasured: Default::default(),
                     },
+                    uses: None,
                 },
                 meta: meta(),
                 compact,
@@ -2144,6 +2221,7 @@ mod tests {
                         offset: 0,
                         unmeasured: Default::default(),
                     },
+                    uses: None,
                 },
                 meta: meta(),
                 compact: true,

@@ -239,6 +239,13 @@ fn expected_row(tag: &str, short: &Value, detail: &Value, whole: &Value) -> Valu
     };
     let mut row = detail.clone();
     match tag {
+        // #1966: a place in its file, named by the function around it or by the file.
+        "use" => {
+            remove(&mut row, &["document", "lines", "ownerSyntaxId", "range"]);
+            merge(&mut row, &detail["document"]);
+            row["line"] = detail["lines"]["start"].clone();
+            named(short, &mut row);
+        }
         "incoming_call" | "outgoing_call" => {
             remove(
                 &mut row,
@@ -633,6 +640,11 @@ fn expected_meta(short: &Value, whole: &Value) -> Value {
         .find(|direction| direction.is_object());
     if let Some(direction) = direction {
         meta["completeness"] = summary(direction);
+        // #1966: beside the calls' summary, without its note.
+        if direction["uses"].is_object() {
+            meta["uses"] = direction["uses"].clone();
+            remove(&mut meta["uses"], &["note"]);
+        }
         if detail["endpoints"].is_object() {
             let root = &native["root"];
             let named = ["stableLookupKey", "symbolId"]

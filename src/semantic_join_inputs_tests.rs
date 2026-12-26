@@ -324,7 +324,7 @@ const NON_OUTPUT_STORE_ITEMS: &[(&str, &str)] = &[
         "the test oracle's re-authenticated producer descriptor",
     ),
     (
-        "CACHE_SCHEMA_V64",
+        "CACHE_SCHEMA_V65",
         "the schema text; a change bumps the schema version",
     ),
     (
@@ -420,6 +420,7 @@ const NON_OUTPUT_STORE_ITEMS: &[(&str, &str)] = &[
         "selected_ensure",
         "a typed failure macro; it can only abort",
     ),
+    ("reference_syntax", "decodes a stored enum number"),
     ("semantic_enum", "decodes a stored enum text"),
     ("semantic_ordered", "reads an ordered stored list"),
     ("semantic_pin_key", "the text form of an index pin"),

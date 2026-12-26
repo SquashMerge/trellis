@@ -11,6 +11,8 @@ A `complete` answer about calls accounts for every call Trellis can see by name.
 - **For callers:** aliases, function values, re-exports, dynamic dispatch, implicit calls, and procedural macros.
 - **For callees:** function values, dynamic dispatch, implicit calls, and procedural macros.
 
+When a type checker resolved them, `callers` also lists a function's other uses: passed as a value, imported, re-exported, or called by another name. That list is never said to be complete. A use the type checker could not resolve is missing, older evidence is only counted (`notFresh`), Java's `import static` is not reported by scip-java, and reading a property that runs a getter is listed as a `reference`, not as a call.
+
 **Zero callers in a `complete` answer does not prove that a function is unused.** Search the repository's text for its name. That also finds calls Trellis misses in a [Rust file that several modules load](#rust-files-that-several-modules-load). Trellis's reference answers do not replace a text search: they report file-level references, not single functions, and exclude uses within the same file (such as a callback passed where it is defined).
 
 A function can still be in use even when its name appears nowhere else:

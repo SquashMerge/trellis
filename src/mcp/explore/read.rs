@@ -1097,11 +1097,29 @@ pub(super) fn attempt(
                     },
                     check,
                 )?;
+                let declaration = &facts.relation.selected.selected.declaration;
+                let before =
+                    facts.relation.calls.len() + references.totals.first().copied().unwrap_or(0);
+                let uses = if matches!(
+                    declaration.kind.as_str(),
+                    "function" | "method" | "constructor"
+                ) {
+                    Some(response.mcp_uses(
+                        pin,
+                        declaration,
+                        &sources,
+                        reference_window(offset, effective_limit, before),
+                        check,
+                    )?)
+                } else {
+                    None
+                };
                 Rows::Incoming {
                     facts: Box::new(facts),
                     semantic,
                     keys,
                     references,
+                    uses,
                 }
             }
             "callees" => {

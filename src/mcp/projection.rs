@@ -106,6 +106,51 @@ fn producer_call(row: &mut Value, call: &McpProducerReference) -> Result<(), &'s
     Ok(())
 }
 
+/// #1966: a use of the selected function that its callers by name leave out. `one_body`: the
+/// name can only run this body, so its fresh evidence is `boundHere`.
+pub(super) fn use_row(found: &crate::store::mcp_read::McpUse, one_body: bool) -> Value {
+    use crate::store::BindingMatch;
+    let label = if found.call {
+        "call"
+    } else if found.import {
+        "import"
+    } else {
+        "reference"
+    };
+    let binding = if one_body {
+        BindingMatch::BoundHere
+    } else {
+        BindingMatch::PointsHere
+    };
+    let mut row = json!({"document":found.document,"range":found.range,
+        "lines":found.lines.map(|lines| json!({"start":lines.start,"end":lines.end})),
+        "ownerSyntaxId":found.owner_id,"callerLookupKey":found.caller_lookup_key,
+        "callerRole":found.role,"use":label,"bindingMatch":binding.as_str(),
+        "evidenceTier":"semantic","freshness":"fresh"});
+    if found.in_closure {
+        row["inClosure"] = json!(true);
+    }
+    if found.maybe_call {
+        row["maybeCall"] = json!(true);
+    }
+    row
+}
+
+/// [`use_row`] in a compact answer: a use at a file's top level names only the file.
+pub(super) fn compact_use(row: &Value) -> Value {
+    let document = &row["document"];
+    let mut slim = json!({"path":document["path"],"sourceSetId":document["sourceSetId"],
+        "language":document["language"],"line":row["lines"]["start"],"use":row["use"],
+        "bindingMatch":row["bindingMatch"],"callerRole":row["callerRole"],"evidenceTier":row["evidenceTier"],
+        "freshness":row["freshness"]});
+    for field in ["callerLookupKey", "inClosure", "maybeCall"] {
+        if let Some(value) = row.get(field).filter(|value| !value.is_null()) {
+            slim[field] = value.clone();
+        }
+    }
+    slim
+}
+
 /// #1690: a compact producer call, beside the compact native rows: its location, callee text
 /// and expansion, with its caller's key (the caller's syntax ID without one) or its target.
 /// It writes every value out, so a list's `defaults` never apply to it.
