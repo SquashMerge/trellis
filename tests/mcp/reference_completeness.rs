@@ -210,6 +210,35 @@ async fn reference_completeness_names_the_importers_of_a_python_submodule() {
     }
 }
 
+/// #1959: a file that imports a Rust module by name is one of its users, and no longer one of
+/// the file that declares the module.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reference_completeness_names_the_importers_of_a_rust_module() {
+    let checkout = Checkout::with_files(&[
+        ("src/lib.rs", "mod a;\nmod user;\n"),
+        ("src/a/mod.rs", "pub mod b;\n"),
+        ("src/a/b.rs", "pub fn run() {}\n"),
+        ("src/user.rs", "use crate::a::b as part;\n"),
+    ])
+    .await;
+    let mut session = checkout.session();
+    for (path, users) in [
+        ("src/a/b.rs", vec!["src/user.rs"]),
+        ("src/a/mod.rs", vec![]),
+    ] {
+        let references = file_references(&mut session, path);
+        let rows = expanded_rows(&references);
+        let found: Vec<_> = rows
+            .iter()
+            .filter(|row| row["type"] == "reference_production" && row["row"]["view"] == "in")
+            .map(|row| row["row"]["value"]["source"]["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(found, users, "{references}");
+        let incoming = &references["meta"]["references"]["in"]["completeness"];
+        assert_eq!(incoming["status"], "complete", "{references}");
+    }
+}
+
 /// A layer's observed users carry their own completeness, beside an unchanged rules section.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reference_completeness_covers_observed_users() {

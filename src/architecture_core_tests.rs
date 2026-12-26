@@ -1104,6 +1104,72 @@ fn a_clean_source_that_resolves_differently_is_never_reused() {
     );
 }
 
+/// #1959: a second file for a module, or a macro of its name anywhere in the checkout,
+/// reaches the importing file that did not change, in a build that starts from the last one.
+#[test]
+fn rust_module_edits_reach_an_unchanged_importer() {
+    let (_state, root, store) = incremental_checkout();
+    let source = |path: &str| format!("crates/alpha/src/{path}");
+    let main = "mod a;\nmod macros;\nmod user;\nfn main() {}\n";
+    for (path, text) in [
+        ("main.rs", main),
+        ("a/mod.rs", "pub mod b;\n"),
+        ("a/b.rs", "pub fn f() {}\n"),
+        ("macros.rs", ""),
+        ("user.rs", "use crate::a::b;\n"),
+    ] {
+        write(root.path(), &source(path), text);
+    }
+    publish(&store, root.path());
+    let mut base = store.architecture_build_for_tests(None, None).unwrap().core;
+    let module = source("a/b.rs");
+    let alias = format!("{main}pub use crate::other as b;\n");
+    let ambiguous = Some("rust_name_ambiguous");
+    for (path, text, target, unproved) in [
+        ("a/b/mod.rs", Some(""), false, Some("rust_name_unproved")),
+        ("a/b/mod.rs", None, true, None),
+        (
+            "macros.rs",
+            Some("macro_rules! b { () => {} }\n"),
+            true,
+            ambiguous,
+        ),
+        (
+            "macros.rs",
+            Some("macro_rules! other { () => {} }\n"),
+            true,
+            None,
+        ),
+        // An alias in a file that neither the importing file nor the module reads.
+        ("main.rs", Some(alias.as_str()), true, ambiguous),
+    ] {
+        match text {
+            Some(text) => write(root.path(), &source(path), text),
+            None => fs::remove_file(root.path().join(source(path))).unwrap(),
+        }
+        publish(&store, root.path());
+        let built = store
+            .architecture_build_for_tests(Some(&base), None)
+            .unwrap();
+        let candidate = built.core.canonical().unwrap();
+        let full = store.architecture_build_for_tests(None, None).unwrap();
+        let oracle = full.core.canonical().unwrap();
+        assert_eq!(first_difference(&candidate, &oracle), None, "{path}");
+        let data = &candidate["references"]["selected"]["data"];
+        let texts = |rows: &str, pointer: &str| -> Vec<String> {
+            let rows = data[rows].as_array().unwrap().iter();
+            rows.filter(|row| row["source"]["path"] == source("user.rs"))
+                .map(|row| row.pointer(pointer).unwrap().as_str().unwrap().to_owned())
+                .collect()
+        };
+        let targets: Vec<_> = target.then(|| module.clone()).into_iter().collect();
+        assert_eq!(texts("production", "/target/path"), targets, "{path}");
+        let reasons: Vec<_> = unproved.map(str::to_owned).into_iter().collect();
+        assert_eq!(texts("unresolved", "/reason"), reasons, "{path}");
+        base = built.core;
+    }
+}
+
 #[test]
 fn architecture_incremental_catalog_gate_and_margin() {
     let (_state, root, store) = incremental_checkout();

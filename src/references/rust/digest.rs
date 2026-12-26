@@ -88,6 +88,7 @@ impl Encoder {
             uncertain,
             conditional,
             own_crate,
+            file_module,
         } = binding;
         self.flag(candidate.is_some());
         if let Some(candidate) = candidate {
@@ -102,6 +103,7 @@ impl Encoder {
         self.flag(*uncertain);
         self.flag(*conditional);
         self.flag(*own_crate);
+        self.flag(*file_module);
     }
     fn imports(&mut self, document: usize, imports: &Imports) {
         let Imports { all, named, stars } = imports;
@@ -113,6 +115,7 @@ impl Encoder {
                 path,
                 global,
                 alias,
+                module_only,
                 star,
                 public,
                 crate_only,
@@ -127,6 +130,7 @@ impl Encoder {
             if let Some(alias) = alias {
                 self.text(alias);
             }
+            self.flag(*module_only);
             self.flag(*star);
             self.flag(*public);
             self.flag(*crate_only);
@@ -208,6 +212,7 @@ impl Encoder {
             variants,
             shadows,
             statement_macros,
+            macro_aliases,
         } = catalog;
         self.text("trellis:rust-catalog:v1");
         self.word(scopes.len());
@@ -342,6 +347,10 @@ impl Encoder {
             self.flag(*global);
             self.flag(*settled);
             self.flag(*failed);
+        }
+        self.word(macro_aliases.len());
+        for alias in macro_aliases {
+            self.text(alias);
         }
     }
 }
@@ -533,6 +542,7 @@ mod tests {
             end: 9,
             path: vec!["crate".into(), "f".into()],
             alias: Some("g".into()),
+            module_only: false,
             star: false,
             public: true,
             crate_only: false,
@@ -557,6 +567,7 @@ mod tests {
                         uncertain: false,
                         conditional: false,
                         own_crate: false,
+                        file_module: false,
                     }],
                 )]),
                 imports,
@@ -619,6 +630,7 @@ mod tests {
                 settled: false,
                 failed: false,
             }],
+            macro_aliases: BTreeSet::from(["alias".into()]),
         }
     }
 
@@ -662,6 +674,7 @@ mod tests {
             |c| binding(c).uncertain = true,
             |c| binding(c).conditional = true,
             |c| binding(c).own_crate = true,
+            |c| binding(c).file_module = true,
             |c| candidate(c).module = None,
             |c| candidate(c).follow += 1,
             |c| {
@@ -677,6 +690,7 @@ mod tests {
             |c| c.scopes[0].imports.all[0].path.push("x".into()),
             |c| c.scopes[0].imports.all[0].global = true,
             |c| c.scopes[0].imports.all[0].alias = None,
+            |c| c.scopes[0].imports.all[0].module_only = true,
             |c| c.scopes[0].imports.all[0].star = true,
             |c| c.scopes[0].imports.all[0].public = false,
             |c| c.scopes[0].imports.all[0].crate_only = true,
@@ -825,6 +839,7 @@ mod tests {
             |c| c.statement_macros[0].global = true,
             |c| c.statement_macros[0].settled = true,
             |c| c.statement_macros[0].failed = true,
+            |c| c.macro_aliases.clear(),
         ];
         for (index, mutate) in mutations.iter().enumerate() {
             let mut changed = fixture();
@@ -856,6 +871,7 @@ mod tests {
                         },
                     )]),
                     unknown: true,
+                    file_module: false,
                 },
             )]),
             unknown_set: true,
