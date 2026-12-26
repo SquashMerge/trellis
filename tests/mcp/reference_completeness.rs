@@ -1,7 +1,7 @@
 #![cfg(feature = "test-support")]
 //! #1688: file-level references answers carry their own completeness, scoped to the sites
 //! and searched documents of the answer, not to the checkout.
-use crate::explore_catalog::{Checkout, Session, section, success};
+use crate::explore_catalog::{Checkout, Session, expanded_rows, section, success};
 use serde_json::{Value, json};
 
 const RULES: &str = "version = 1\n\
@@ -173,6 +173,41 @@ async fn reference_completeness_scopes_inbound_answers() {
     assert_eq!(incoming["status"], "complete", "{narrow}");
     assert!(incoming["boundSites"].as_u64().unwrap() > 0, "{narrow}");
     assert_eq!(references["meta"]["labels"]["partial"], false, "{narrow}");
+}
+
+/// #1956: a file that imports a Python submodule by name is one of its users, under an alias
+/// and beside other names. The answer is complete until a statement has a name nothing proves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reference_completeness_names_the_importers_of_a_python_submodule() {
+    for (extra, status) in [("", "complete"), ("from pkg import missing\n", "partial")] {
+        let late = format!("def late():\n    from . import util as u\n    return u\n{extra}");
+        let checkout = Checkout::with_files(&[
+            ("pkg/__init__.py", "def helper(): pass\n"),
+            ("pkg/util.py", "def run(): pass\n"),
+            ("pkg/late.py", &late),
+            ("app.py", "from pkg import helper, util\nutil.run()\n"),
+        ])
+        .await;
+        let mut session = checkout.session();
+        let references = file_references(&mut session, "pkg/util.py");
+        let users: std::collections::BTreeSet<_> = expanded_rows(&references)
+            .iter()
+            .filter(|row| row["type"] == "reference_production" && row["row"]["view"] == "in")
+            .map(|row| {
+                row["row"]["value"]["source"]["path"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            users,
+            std::collections::BTreeSet::from(["app.py".to_owned(), "pkg/late.py".to_owned()]),
+            "{references}"
+        );
+        let incoming = &references["meta"]["references"]["in"]["completeness"];
+        assert_eq!(incoming["status"], status, "{references}");
+    }
 }
 
 /// A layer's observed users carry their own completeness, beside an unchanged rules section.

@@ -436,3 +436,47 @@ fn architecture_incremental_seeded_mixed_edits() {
         );
     }
 }
+
+/// #1956: an edit to a Python package reaches the importing files that did not change. Every
+/// `expect` also compares the core with a full build of the same revision.
+#[test]
+fn python_package_edits_reach_unchanged_importers() {
+    use crate::architecture_incremental_support::{CapturedArchitecture, Expected};
+    use trellis::http::FullReason;
+    let fixture = CapturedArchitecture::new_with(&[
+        ("P/__init__.py", ""),
+        ("P/n.py", ""),
+        ("use.py", "from P import n\n"),
+    ]);
+    let step = |reason, expected: Option<&str>| {
+        let (_, core) = fixture.expect(fixture.native(), Expected::Full(reason));
+        let data = &core.canonical().unwrap()["references"]["selected"]["data"];
+        let rows = |name: &str| -> Vec<Value> {
+            let rows = data[name].as_array().unwrap().iter();
+            rows.filter(|row| row["source"]["path"] == "use.py")
+                .cloned()
+                .collect()
+        };
+        let targets: Vec<_> = rows("production")
+            .iter()
+            .map(|row| row["target"]["path"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(targets, expected.into_iter().collect::<Vec<_>>());
+        let unresolved = rows("unresolved");
+        assert_eq!(unresolved.len(), usize::from(expected.is_none()));
+        for row in unresolved {
+            assert_eq!(row["reason"], "python_imported_name_unproved");
+        }
+    };
+    let write = |path: &str, text: &str| std::fs::write(fixture.root.join(path), text).unwrap();
+    step(FullReason::NoBase, Some("P/n.py"));
+    write("P/__init__.py", "n = 1\n");
+    step(FullReason::PythonCatalogChanged, None);
+    std::fs::remove_file(fixture.root.join("P/n.py")).unwrap();
+    step(FullReason::DocumentSetChanged, Some("P/__init__.py"));
+    write("P/__init__.py", "n = 1\ndef f():\n    return globals()\n");
+    step(FullReason::PythonCatalogChanged, None);
+    write("P/__init__.py", "");
+    write("P/n.py", "");
+    step(FullReason::DocumentSetChanged, Some("P/n.py"));
+}

@@ -602,6 +602,7 @@ fn bucket_resolution(
         item: None,
         reexport: None,
         glob_reexport: None,
+        per_name: false,
     })
 }
 fn standard_library(

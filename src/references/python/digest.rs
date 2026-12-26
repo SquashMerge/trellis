@@ -18,6 +18,7 @@ fn import(encoder: &mut Encoder, document: usize, import: &Import) {
         star,
         module_scope,
         uncertain,
+        private,
     } = import;
     encoder.position(document, *start);
     encoder.position(document, *end);
@@ -29,6 +30,7 @@ fn import(encoder: &mut Encoder, document: usize, import: &Import) {
     encoder.flag(*star);
     encoder.flag(*module_scope);
     encoder.flag(*uncertain);
+    encoder.flag(*private);
 }
 
 fn binding(encoder: &mut Encoder, document: usize, binding: &Binding) {
@@ -382,6 +384,7 @@ mod tests {
             star: false,
             module_scope: true,
             uncertain: false,
+            private: false,
         };
         let unit = Unit {
             imports: vec![import],
@@ -433,6 +436,7 @@ mod tests {
                     item: None,
                     reexport: None,
                     glob_reexport: None,
+                    per_name: false,
                 },
             )]),
         }
@@ -489,6 +493,7 @@ mod tests {
             |c| import(c).star = true,
             |c| import(c).module_scope = false,
             |c| import(c).uncertain = true,
+            |c| import(c).private = true,
             |c| unit(c).bindings.clear(),
             |c| {
                 let value = unit(c).bindings.remove("go").unwrap();
@@ -585,6 +590,7 @@ mod tests {
             },
             |c| result(c).residual = None,
             |c| result(c).residual = Some("other"),
+            |c| result(c).per_name = true,
         ];
         for (index, mutate) in mutations.iter().enumerate() {
             let mut changed = fixture();
@@ -643,7 +649,7 @@ mod tests {
             .iter()
             .position(|doc| doc.key.path == "provider.py")
             .unwrap();
-        let resolver = catalog.resolver();
+        let resolver = catalog.resolver(BTreeMap::new());
         resolver
             .exports(provider, 1, &mut Route::new(), &mut work, &mut || Ok(()))
             .unwrap();
@@ -651,7 +657,11 @@ mod tests {
         assert_eq!(before, catalog.digest());
         drop(resolver);
         assert!(
-            catalog.resolver().export_memo.borrow().is_empty(),
+            catalog
+                .resolver(BTreeMap::new())
+                .export_memo
+                .borrow()
+                .is_empty(),
             "each resolver starts cold"
         );
     }

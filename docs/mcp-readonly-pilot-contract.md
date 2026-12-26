@@ -1350,6 +1350,9 @@ unknown under the literal-list-only contract. Child-module imports such as
 missing child edges are a follow-up. Dynamic writes via module `setattr`,
 `vars()[...]` or `__dict__.update` are not fully tracked, so no complete dynamic
 namespace-mutation detection is claimed.
+
+*Amended by [#1956: names imported from a Python package](amendments/rules/1956-python-imported-names.md).*
+
 Captured manifests are selected through the same
 admitted transaction and revision as source, never read live. Package evidence is not
 native measured syntax provenance or library member/API resolution. Browser source
