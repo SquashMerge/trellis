@@ -5,9 +5,9 @@ description: Check what depends on a function or method before changing its sign
 
 # Impact analysis before changing a function
 
-Work in this order: find the declaration, list its callers, look for module-level uses
-that are not calls, then check the architecture rules. Keep the first answer's `basis` and
-pass it as `expectedBasis` on every later call, so all of them read one snapshot.
+Work in this order: find the declaration, list its callers, search the text for its other
+uses, then check the architecture rules. Keep the first answer's `basis` and pass it as
+`expectedBasis` on every later call, so all of them read one snapshot.
 `revision_conflict` means the index moved on; start again.
 
 ## 1. Pin the declaration
@@ -21,9 +21,12 @@ section confirms the signature and line range.
 ## 2. Callers
 
 `trellis_explore` with the target, `aspects:["callers"]`, `limit:50` and `expectedBasis`.
-Production callers come first.
+Production callers come first, apart from the `producerCalls` and `references` rows at the
+end. If the question is only about some folders, limit the list with `paths`, such as
+`["src/**"]`. It picks files, not callers: tests inside `src/` stay, and production code
+outside it is missing.
 
-The list is a **name match, not proof**. Read each caller's `bindingMatch` (in
+The list is a **name match, not proof**. Read each native caller's `bindingMatch` (in
 `meta.defaults` when the row leaves it out):
 
 | `bindingMatch` | Meaning |
@@ -31,40 +34,56 @@ The list is a **name match, not proof**. Read each caller's `bindingMatch` (in
 | `boundHere` | A semantic binding proves this call reaches this declaration. |
 | `pointsHere` | A binding names this declaration, without proof: another body, such as an override, may run, or the binding isn't current. |
 | `pointsElsewhere` | A binding names another declaration, without proof that this one can't run. |
-| `noTarget` | No binding; only the callee name matches. |
+| `noTarget` | No single proved target; only the callee name matches. |
 
 - Only `boundHere` is proof. Treat the others as possibly affected until the source shows
   otherwise: a stale binding can point elsewhere, so never rule a caller out on
   `pointsElsewhere` alone. Check them at their paths and lines with your own file-reading
   tool.
 - `meta.completeness.unprovenBindings` counts the unproven callers the same way, with those
-  whose binding isn't current in `stale` instead. The first page counts the whole list.
-- `boundElsewhereOmitted` and `pointsElsewhereOmitted` count callers left out because a fresh
-  binding proves they call another declaration with the same name.
-- While `page.nextOffset` is not null there are more callers. Send it as `offset`, with the
-  same `aspects` and `expectedBasis`. Read at that basis, the last page's completeness covers
-  every caller. Without it, the last page can't prove the whole list.
-- `meta.completeness.status` says how much the list proves:
-  - `complete`: every site is listed and bound. It needs no grep, apart from its `limits`.
-  - `textual`: every site the text shows is listed or counted, but some aren't proved.
-  - `partial`: check the unproven sites and the places in `gapCandidates` (path and line).
+  whose binding isn't current in `stale` instead. The first page counts the whole list,
+  without the `producerCalls` and `references` rows.
+- `producerCalls` and `references` rows, after the native callers, come from the semantic
+  producer. They have no `bindingMatch`; check them too.
+- `boundElsewhereOmitted` and `pointsElsewhereOmitted` count calls of the same name that were
+  left out because a current binding proves they go elsewhere. Before the last page, the real
+  number can be higher.
+- While `page.nextOffset` is not null there are more rows. Send it as `offset` and change
+  nothing else: the same target, `aspects`, `paths` and `expectedBasis`. Without
+  `expectedBasis`, the last page can't speak for the whole list.
+- `meta.completeness.status` is about the calls found by name in the files searched, not about
+  the `producerCalls` and `references` rows:
+  - `complete`: every such call in the list is bound, and no unread source was found that could
+    hide another. Calls proved to go elsewhere are only counted.
+  - `textual`: every such call is listed or counted, but some may be unproved. In captured source
+    Trellis didn't measure for calls, a text search that skips comments and some strings found
+    the name only in the files in `gapCandidates`, if at all. The warning `unverifiedInclude`
+    means Trellis couldn't verify where an `OUT_DIR` include leads.
+  - `partial`: read the remaining pages, then check the unproven sites, the files in
+    `gapCandidates` if there are any, and the warnings about unread source.
+- `gapCandidates` names each file once, at its first place (`path` and `line`): search the rest
+  of that file for the name too. It lists at most eight files; `gapCandidateCount` gives the
+  number when there are more.
 
-Name matching misses calls through function values, trait objects, callbacks,
-reflection and macros. For dynamic dispatch, also look at the trait or interface methods
-and their implementations.
+**Even `complete` is only about calls found by this name.** Search the text for the name to
+find imports, re-exports and uses as a value, and follow each to the places that use it: a new
+name (`export { decode as load }`) to its calls, and a callback (`register(decode)`) or a
+variable to the code that calls it, which may never spell the name. For dynamic dispatch, also
+look at the trait or interface methods and their implementations.
 
-## 3. References: uses that are not calls
+## 3. References: when a file moves
 
-A file target's `aspects:["references"]` reads file-to-file reference sites: imports and
-module paths from the syntax, plus the selected producer's call and type bindings (`fresh`
-ones, and `possiblyStale` ones labelled so; never `stale` ones). Production and test sites
-are separate rows.
+You don't need this when one function or method changes. Before you move, rename or remove a
+file, ask for `aspects:["references"]` with its old path as the target. It lists
+file-to-file sites: imports and module paths from the syntax, plus the selected producer's
+call and type bindings (`fresh` ones, and `possiblyStale` ones labelled so). Production and
+test sites are separate rows.
 
 - Rows with `view:"in"` are the files that depend on the declaring file. Rows with
   `view:"out"` are what it depends on.
 - A directory, app or layer target gives the same for all of its files.
 - `paths` globs select the **source** files, never the destinations.
-- Page with `offset` until `nextOffset` is null.
+- Page with `offset` until `nextOffset` is null, and change nothing else.
 
 A public type or function used from other apps or packages widens the change. Check the
 file's `endpoints` aspect too when the function is an HTTP handler.
@@ -90,8 +109,9 @@ To see one instance's evidence, make the row's `nextCall`. Don't write an `insta
 
 ## Partial answers and boundaries
 
-- `partial:true` means known missing evidence. A caller absent from a partial answer is not
-  proven absent. Rules sections nearly always say it, because their evidence is structural.
+- `partial:true` means that evidence is missing or unproved, or that more pages follow. A
+  caller absent from a partial answer is not proven absent. Rules sections nearly always say
+  it, because their evidence is structural.
 - `catchingUp:true` on the envelope means the index is behind the disk (startup, watcher
   work or queued requests). The answer is coherent for its `basis` but may miss recent edits,
   including your own.
@@ -106,7 +126,7 @@ See the evidence-freshness skill for what each freshness state allows you to con
 
 ## Report
 
-List the proven callers, the unproven ones you checked by reading source, the
-module-level dependents, any rule deviations the change would add, and every gap
-(`partial`, truncation, languages without fresh semantic evidence) that limits the
-conclusion.
+List the proven callers, the unproven ones you checked by reading source, the imports,
+re-exports and other uses you found by searching, the files that depend on a moved file, any
+rule deviations the change would add, and every gap (`partial`, truncation, languages without
+fresh semantic evidence) that limits the conclusion.
