@@ -111,6 +111,8 @@ whole document is uncovered; a `partialFiles` row is not the probe. Every gap ha
 | `noReferenceInventory` | the document has no reference inventory to credit |
 | `other` | any other partial tuple |
 
+*Amended by [#1958: a path or import in a measured macro is a gap](1958-macro-paths.md): the grouped read below covers the documents and recorded gaps. Measured macros are read separately for each file, from the same snapshot, with a deadline check for each macro.*
+
 The probe reads only the admitted snapshot, in one grouped read, checks the deadline per
 row, and reads a document's leading bytes only for a sampled line. A slow scope fails with
 the retryable `deadline_exceeded`, never with a partial answer.

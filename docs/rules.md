@@ -1376,6 +1376,7 @@ uncertainty unless an explicit/local binding settles them. This is **syntactic,
 structurally mapped reference evidence**, not a compiler dependency graph,
 resolved library membership or call binding. A positive mapped upward reference can deviate under this syntax contract;
 no observed edges cannot prove no semantic dependencies.
+*Amended by [#1958: a path or import in a measured macro is a gap](amendments/mcp-readonly-pilot-contract/1958-macro-paths.md): such a gap can make a list of file references partial. A rule check reports the path or import neither as a deviation nor as unknown; it checks only a call or type in the checkout that a semantic binding proves there.*
 
 Counts aggregate `(source module, destination module, source role)`, with bounded
 deterministic sample sites and exact omitted-sample counts. Sampling does not
