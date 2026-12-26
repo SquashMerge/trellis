@@ -2,6 +2,7 @@
 //! #1688: file-level references answers carry their own completeness, scoped to the sites
 //! and searched documents of the answer, not to the checkout.
 use crate::explore_catalog::{Checkout, Session, section, success};
+use crate::graph_fixtures::{Spec, bind};
 use serde_json::{Value, json};
 
 const RULES: &str = "version = 1\n\
@@ -106,6 +107,124 @@ async fn reference_completeness_scopes_outbound_answers() {
     );
     assert!(completeness["unprovenSites"].as_u64().unwrap() > 0);
     assert_eq!(completeness["status"], "partial");
+}
+
+/// #1958: a path in a measured macro is source no structural reference is read from, so its
+/// file is a gap in both directions, at the path. A macro without a path leaves its file
+/// complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_path_in_a_measured_macro_is_a_gap() {
+    let mut files = vec![
+        (
+            "Cargo.toml",
+            "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/a/b.rs", "pub fn f() -> u8 {\n    1\n}\n"),
+        ("src/a/mod.rs", "pub mod b;\n"),
+    ];
+    let gaps = [
+        (
+            "value",
+            "pub fn go() -> usize {\n    vec![crate::a::b::f].len()\n}\n",
+        ),
+        (
+            "call",
+            "pub fn go() -> String {\n    format!(\"{}\", crate::a::b::f())\n}\n",
+        ),
+        (
+            "nested",
+            "pub fn go() {\n    assert_eq!(vec![crate::a::b::f()], [1]);\n}\n",
+        ),
+        (
+            "qualified",
+            "pub fn go() -> String {\n    std::format!(\"{}\", crate::a::b::f())\n}\n",
+        ),
+    ];
+    let complete = [
+        (
+            "numbers",
+            "pub fn go() -> usize {\n    vec![1, 2].len()\n}\n",
+        ),
+        (
+            "text",
+            "pub fn go() {\n    println!(\"x\");\n    println!(\"a::b\"); // a::b\n}\n",
+        ),
+        (
+            "name",
+            "use crate::a::b::f;\npub fn go() -> usize {\n    vec![f].len()\n}\n",
+        ),
+        (
+            "turbofish",
+            "pub fn go(x: &str) {\n    println!(\"{}\", x.parse::<u8>().is_ok());\n}\n",
+        ),
+    ];
+    let mut lib = "pub mod a;\n".to_owned();
+    let mut paths = Vec::new();
+    for (name, _) in gaps.iter().chain(&complete) {
+        lib.push_str(&format!("pub mod {name};\n"));
+        paths.push(format!("src/{name}.rs"));
+    }
+    files.push(("src/lib.rs", &lib));
+    for ((_, text), path) in gaps.iter().chain(&complete).zip(&paths) {
+        files.push((path, text));
+    }
+    let checkout = Checkout::with_files(&files).await;
+    let mut session = checkout.session();
+    for (at, path) in paths.iter().enumerate() {
+        let references = file_references(&mut session, path);
+        let completeness = &references["meta"]["references"]["out"]["completeness"];
+        assert_eq!(completeness["unprovenSites"], 0, "{path}: {references}");
+        if at < gaps.len() {
+            assert_eq!(completeness["status"], "partial", "{path}: {references}");
+            assert_eq!(
+                completeness["gaps"],
+                json!([{"path":path,"line":2,"cause":"opaqueMacros"}])
+            );
+        } else {
+            assert_eq!(completeness["status"], "complete", "{path}: {references}");
+        }
+    }
+    let references = file_references(&mut session, "src/a/b.rs");
+    let incoming = &references["meta"]["references"]["in"]["completeness"];
+    assert_eq!(incoming["status"], "partial", "{references}");
+    assert_eq!(incoming["gapDocuments"], gaps.len(), "{references}");
+}
+
+/// #1958: a fresh binding of a call in a measured macro is listed, and the file stays a gap:
+/// the macro's other paths are still unread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bound_call_in_a_macro_is_listed_and_its_file_stays_a_gap() {
+    for bound in [false, true] {
+        let mut spec = Spec::new(&[
+            ("src/lib.rs", "pub mod high;\npub mod low;\n"),
+            ("src/high.rs", "pub fn upper() -> u8 {\n    1\n}\n"),
+            (
+                "src/low.rs",
+                "pub fn lower() -> String {\n    format!(\"{}\", crate::high::upper())\n}\n",
+            ),
+        ]);
+        if bound {
+            spec.bindings = vec![bind("lower", 0, "upper")];
+        }
+        let checkout = crate::explore_short::published(&spec).await;
+        let references = file_references(&mut checkout.session(), "src/high.rs");
+        let users = references["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| {
+                row["row"]["view"] == "in" && row["row"]["value"]["source"]["path"] == "src/low.rs"
+            })
+            .count();
+        assert_eq!(users, usize::from(bound), "{references}");
+        let incoming = &references["meta"]["references"]["in"]["completeness"];
+        assert_eq!(incoming["status"], "partial", "{references}");
+        assert_eq!(
+            incoming["gaps"],
+            json!([{"path":"src/low.rs","line":2,"cause":"opaqueMacros"}]),
+            "{references}"
+        );
+    }
 }
 
 /// Inbound answers: any uncovered region in the searched sources counts, even one that

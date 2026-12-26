@@ -3572,11 +3572,67 @@ impl EvidenceResponse {
     }
 }
 
+/// Where the first path in the arguments of a document's measured macros is, or where the
+/// tokenizer stopped unsure in one (#1958).
+fn first_macro_path(db: &rusqlite::Connection, vid: i64) -> Result<Option<usize>> {
+    let mut ranges = db.prepare_cached(
+        "SELECT start_byte,end_byte FROM native_version_macro_expansions WHERE vid=?1 ORDER BY ordinal",
+    )?;
+    let mut ranges = ranges.query([vid])?;
+    let blob = db.blob_open(
+        rusqlite::MAIN_DB,
+        "document_versions",
+        "source_bytes",
+        vid,
+        true,
+    )?;
+    while let Some(range) = ranges.next()? {
+        let start = usize::try_from(range.get::<_, i64>(0)?)?;
+        let end = usize::try_from(range.get::<_, i64>(1)?)?;
+        let mut text = vec![0; end.saturating_sub(start)];
+        blob.read_at_exact(&mut text, start)?;
+        if let Some(at) = macro_argument_path(&text) {
+            return Ok(Some(start + at));
+        }
+    }
+    Ok(None)
+}
+
+/// Where the first path (`::` and a name) starts in the arguments of the macro call `text`,
+/// at its `::`, or where the tokenizer stopped unsure. The macro's own path is before its
+/// `!`. Strings and comments hold none. A single name needs no gap: its declaration or the
+/// `use` that brings it in is read outside the macro.
+fn macro_argument_path(text: &[u8]) -> Option<usize> {
+    let mut lexer = Lexer::new(text);
+    let mut arguments = false;
+    // The two tokens before this one, as punctuation: `:` and `:`, adjacent.
+    let (mut colon, mut colons) = (None, None);
+    for (start, end, lexeme) in lexer.by_ref() {
+        match lexeme {
+            Lexeme::Comment => continue,
+            Lexeme::Punct if text[start] == b'!' => arguments = true,
+            Lexeme::Punct if arguments && text[start] == b':' => {
+                colons = colon
+                    .filter(|&(_, before)| before == start)
+                    .map(|(at, _)| at);
+                colon = Some((start, end));
+                continue;
+            }
+            Lexeme::Word if !text[start].is_ascii_digit() && colons.is_some() => return colons,
+            _ => {}
+        }
+        (colon, colons) = (None, None);
+    }
+    lexer.stopped
+}
+
 impl EvidenceResponse {
     /// #1688: which of `documents` have uncovered source that could hold a file-level
     /// reference: any region #1684's reference inventory leaves unproved, or the whole
     /// document when that inventory cannot be credited (a failed or otherwise partial tuple,
-    /// an unread source, no reference inventory). No name or call test narrows it: under
+    /// an unread source, no reference inventory). In a document without such a region, a path
+    /// in a measured macro is one (#1958): measurement reads calls there, but no structural
+    /// reference is taken from it. No name or call test narrows it: under
     /// re-exports and aliases a reference need not spell its destination. Rows of documents
     /// outside `documents` are read and skipped, never probed; only a sampled document's
     /// leading bytes are read, for its line.
@@ -3605,7 +3661,8 @@ impl EvidenceResponse {
             "SELECT n.source_set_id,m.language,m.path,m.vid,m.coverage_state,
                     m.coverage_diagnostic,f.available,
                     EXISTS(SELECT 1 FROM native_version_capability_gaps known WHERE known.vid=m.vid),
-                    g.start_byte,proof.start_byte IS NOT NULL
+                    g.start_byte,proof.start_byte IS NOT NULL,
+                    EXISTS(SELECT 1 FROM native_version_macro_expansions e WHERE e.vid=m.vid)
              FROM revision_documents m
              JOIN native_revisions n ON n.id=m.revision_id
              LEFT JOIN native_version_capability_families f ON f.vid=m.vid AND f.kind='reference'
@@ -3628,7 +3685,8 @@ impl EvidenceResponse {
                     WHERE cf.revision_id=c.revision_id AND cf.tuple_id=c.tuple_id AND cf.freshness<>'fresh'
                 )
              WHERE m.revision_id=?1 AND m.coverage_selected=1
-               AND (m.coverage_state IN ('partial','failed') OR f.available IS NOT 1 OR g.vid IS NOT NULL)
+               AND (m.coverage_state IN ('partial','failed') OR f.available IS NOT 1 OR g.vid IS NOT NULL
+                    OR EXISTS(SELECT 1 FROM native_version_macro_expansions e WHERE e.vid=m.vid))
              ORDER BY m.path,m.language,n.source_set_id,g.start_byte,g.end_byte",
         )?;
         let mut rows = statement.query(params![selected.key, producers])?;
@@ -3648,6 +3706,7 @@ impl EvidenceResponse {
             let recorded = available == Some(true)
                 && (state == "complete"
                     || (has_inventory && recorded_only(&state, diagnostic.as_deref())));
+            let measured_macros: bool = first.get(10)?;
             let mut first_gap = None;
             while let Some(row) = next {
                 if row.get::<_, i64>(3)? != vid {
@@ -3673,6 +3732,9 @@ impl EvidenceResponse {
                 continue;
             }
             let unread = unread(diagnostic.as_deref());
+            if first_gap.is_none() && measured_macros && !unread && recorded {
+                first_gap = first_macro_path(&self.db, vid)?;
+            }
             let (at, cause) = if !unread && recorded {
                 match first_gap {
                     Some(at) => (at, "opaqueMacros"),
@@ -3899,6 +3961,32 @@ mod tests {
             first_match("é".as_bytes(), "rust", true, Probe::Name("é")),
             Some(0)
         );
+    }
+
+    /// #1958: only a path in a macro's arguments is one, not the macro's own path, a single
+    /// name, a string, a comment or a turbofish. Text the tokenizer can't read is a gap.
+    #[test]
+    fn a_macro_argument_path_is_found_in_code_alone() {
+        for (text, path) in [
+            ("vec![1, 2]", None),
+            ("println!(\"x\")", None),
+            ("vec![f]", None),
+            ("std::println!(\"a::b {}\", x /* a::b */) // a::b", None),
+            ("vec![xs.iter().collect::<Vec<u8>>()]", None),
+            ("vec![S { a: 1 }]", None),
+            ("vec![crate::a::f]", Some("::a")),
+            ("std::format!(\"{}\", a :: f())", Some(":: f")),
+            ("vec![<T>::f()]", Some("::f")),
+            ("vec![x.f::<a::T>()]", Some("::T")),
+            ("assert_eq!(vec![a::r#f], [])", Some("::r#f")),
+            ("vec![x\"a\"]", Some("x\"a")),
+        ] {
+            assert_eq!(
+                macro_argument_path(text.as_bytes()),
+                path.map(|path| text.find(path).unwrap()),
+                "{text}"
+            );
+        }
     }
 
     /// #1820: a list of searched documents is read once, not once for every document.
