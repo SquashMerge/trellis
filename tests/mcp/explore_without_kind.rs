@@ -2,6 +2,8 @@
 //! #1939: a call without `kind` whose target can only be a declaration doesn't wait for the
 //! architecture build.
 use crate::explore_catalog::{Checkout, files, rows, section, success};
+use crate::mcp_protocol::published_inactive_checkout;
+use crate::rules_revisions::republish;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -17,17 +19,6 @@ fn call(target: &str, aspects: Option<&[&str]>) -> Value {
         call["aspects"] = json!(aspects);
     }
     call
-}
-
-fn syntax_id(checkout: &Checkout, target: &str) -> String {
-    let answer = checkout
-        .session()
-        .explore(json!({"schemaVersion":1,"target":target,"kind":"symbol","detail":"full"}));
-    success(&answer);
-    answer["data"]["resolved"]["identity"]["syntaxId"]
-        .as_str()
-        .unwrap()
-        .to_owned()
 }
 
 /// The build is held at its last step, before the owner publishes the core. A declaration's
@@ -49,13 +40,21 @@ async fn a_declaration_without_a_kind_answers_during_the_build() {
         "bad/package.json",
         "{\"name\":\"src/outside.rs::outside\"}\n",
     ));
-    // A directory named like a declaration's ID, which is the same in every checkout.
-    let taken = syntax_id(&Checkout::with_files(&files).await, "src/twin.rs::twin");
-    let inside = format!("{taken}/inside.rs");
-    files.push((&inside, "pub fn inside() {}\n"));
-    let checkout = Checkout::with_files(&files).await;
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, topology) = published_inactive_checkout(temp.path(), &files);
+    // A directory named like a declaration's ID.
+    let (_, native) = republish(temp.path(), &identity.root);
+    let taken = crate::graph_fixtures::syntax_id(&native, "twin");
+    std::fs::create_dir(identity.root.join(&taken)).unwrap();
+    std::fs::write(
+        identity.root.join(&taken).join("inside.rs"),
+        "pub fn inside() {}\n",
+    )
+    .unwrap();
+    republish(temp.path(), &identity.root);
+    let checkout = Checkout::published(temp, identity, topology).await;
     let runtime = checkout.runtime().await;
-    let id = syntax_id(&checkout, "src/lib.rs::target");
+    let id = crate::graph_fixtures::syntax_id(&native, "target");
     let scheduler = runtime.browser_scheduler().unwrap();
     let (entered, reached) = mpsc::channel();
     let (release, held) = mpsc::channel::<()>();
