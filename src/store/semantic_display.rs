@@ -303,14 +303,18 @@ impl BindingMatch {
         }
     }
 
-    /// #1946: what is known of an unproven site's binding. A tag that names a declaration
-    /// holds only for a fresh binding with a dispatch boundary: the checker sees that
-    /// declaration, and another body may run.
+    /// #1946: what is known of an unproven site's binding. One that isn't current is `Stale`
+    /// whatever its tag. A tag that names a declaration holds only with a dispatch boundary
+    /// and a located target: the checker sees that declaration, and another body may run.
     pub fn unproven(bound: Option<&CallSemantic>, selected: &str) -> UnprovenBinding {
-        let dispatches = bound.is_some_and(|bound| {
-            bound.effective_freshness == sem::Freshness::Fresh
-                && bound.boundary_reason == BoundaryReason::Dispatch
-        });
+        let Some(binding) = bound else {
+            return UnprovenBinding::NoTarget;
+        };
+        if binding.effective_freshness != sem::Freshness::Fresh {
+            return UnprovenBinding::Stale;
+        }
+        let dispatches =
+            binding.boundary_reason == BoundaryReason::Dispatch && binding.target_id.is_some();
         match Self::of(bound, selected) {
             Self::NoTarget => UnprovenBinding::NoTarget,
             Self::PointsHere if dispatches => UnprovenBinding::PointsHere,
