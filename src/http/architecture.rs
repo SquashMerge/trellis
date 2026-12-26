@@ -1515,11 +1515,16 @@ impl DaemonState {
         // Hooks can order a publication or retirement here too. Nothing checked before
         // the hook proves this operation is still current afterwards.
         let built = recheck_build(check().and(built), || self.architecture_current_rules(&key));
+        owner.hook("architecture_build_judged");
         let mut state = owner.state.lock().unwrap();
         let moved = state.moved(&key);
         let finished = state.finish_running();
         let built = if built.as_ref().is_err_and(cancelled) {
             built
+        } else if moved && built.is_ok() {
+            // A step read other rules after that last read: the core of the old ones must not
+            // take the place of a published core of theirs.
+            Err(anyhow::anyhow!("cancelled: architecture rules superseded"))
         } else {
             // Episode cancellation outranks a carried integrity or contention error,
             // without replacing an earlier give-way/stop.
@@ -3094,6 +3099,25 @@ mod tests {
             edits.write("", Some("old"));
             edits.observe_only();
         });
+    }
+
+    /// #1877: rules B are built, change to A, and return once A's build has read them for the
+    /// last time. A's core is not published: B's stays, and nothing is built again.
+    #[test]
+    fn a_core_whose_rules_changed_after_its_last_read_does_not_replace_the_heads() {
+        let edits = RulesEdits::new();
+        let builds = edits.builds();
+        edits.write("", Some("b"));
+        edits.step();
+        edits.answered(builds + 1);
+        let (reached, release) = hold_at(&edits.state, "architecture_build_judged", 0);
+        edits.write("", Some("a"));
+        edits.step();
+        reached.recv_timeout(crate::testing::HANG_BACKSTOP).unwrap();
+        edits.write("", Some("b"));
+        edits.step();
+        drop(release);
+        edits.answered(builds + 2);
     }
 
     /// #1877: when a due attempt panics and so does the read that follows it, the failure already
