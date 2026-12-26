@@ -259,6 +259,16 @@ pub enum BindingMatch {
     NoTarget,
 }
 
+/// #1946: how an unproven incoming site counts in `unprovenBindings`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnprovenBinding {
+    PointsHere,
+    PointsElsewhere,
+    NoTarget,
+    /// It has a binding, but not one that currently names a dispatch target.
+    Stale,
+}
+
 impl BindingMatch {
     pub const ALL: [Self; 4] = [
         Self::BoundHere,
@@ -290,6 +300,26 @@ impl BindingMatch {
             Self::BoundHere => Some(true),
             Self::PointsElsewhere if bound.is_some_and(CallSemantic::proves_target) => None,
             _ => Some(false),
+        }
+    }
+
+    /// #1946: what is known of an unproven site's binding. One that isn't current is `Stale`
+    /// whatever its tag. A tag that names a declaration holds only with a dispatch boundary
+    /// and a located target: the checker sees that declaration, and another body may run.
+    pub fn unproven(bound: Option<&CallSemantic>, selected: &str) -> UnprovenBinding {
+        let Some(binding) = bound else {
+            return UnprovenBinding::NoTarget;
+        };
+        if binding.effective_freshness != sem::Freshness::Fresh {
+            return UnprovenBinding::Stale;
+        }
+        let dispatches =
+            binding.boundary_reason == BoundaryReason::Dispatch && binding.target_id.is_some();
+        match Self::of(bound, selected) {
+            Self::NoTarget => UnprovenBinding::NoTarget,
+            Self::PointsHere if dispatches => UnprovenBinding::PointsHere,
+            Self::PointsElsewhere if dispatches => UnprovenBinding::PointsElsewhere,
+            _ => UnprovenBinding::Stale,
         }
     }
 

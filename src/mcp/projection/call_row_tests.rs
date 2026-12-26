@@ -184,6 +184,73 @@ fn section(result: &McpIncomingWithLines, semantic: &crate::store::McpSemantic) 
     super::test_support::incoming(result, semantic, &tiers)
 }
 
+/// #1946: a binding that isn't current is `stale`, also without a single target. A current one
+/// names a declaration only with a dispatch boundary and a located target.
+#[test]
+fn unproven_bindings_count_only_current_bindings_outside_stale() {
+    use crate::{
+        graph_query::BoundaryReason as Boundary,
+        semantic_evidence::{
+            Freshness::{Fresh, PossiblyStale, Stale},
+            Resolution::{Ambiguous, Resolved, Unresolved},
+        },
+        store::{BindingMatch, UnprovenBinding},
+    };
+    let (facts, semantic) = incoming(1);
+    let selected = &facts.selected.selected.declaration.syntax_id;
+    let count = |resolution, boundary, freshness, located: bool| {
+        let mut bound = semantic.calls[0].clone().unwrap();
+        bound.binding.resolution = resolution;
+        if resolution != Resolved {
+            bound.binding.declared_target = None;
+        }
+        bound.boundary_reason = boundary;
+        bound.effective_freshness = freshness;
+        if !located {
+            bound.target_id = None;
+        }
+        // `selected`, then a declaration the binding doesn't name.
+        [selected.as_str(), "sid:v1:other"].map(|id| BindingMatch::unproven(Some(&bound), id))
+    };
+    let none = [UnprovenBinding::NoTarget; 2];
+    let stale = [UnprovenBinding::Stale; 2];
+    let named = [
+        UnprovenBinding::PointsHere,
+        UnprovenBinding::PointsElsewhere,
+    ];
+    for (resolution, boundary, freshness, located, expected) in [
+        (Resolved, Boundary::Dispatch, Fresh, true, named),
+        (Resolved, Boundary::Dispatch, Fresh, false, stale),
+        (Resolved, Boundary::Dispatch, PossiblyStale, true, stale),
+        // What `call_disposition` gives a direct binding without a located target.
+        (Resolved, Boundary::Stale, Fresh, false, stale),
+        (Resolved, Boundary::CatchingUp, PossiblyStale, false, stale),
+        (Ambiguous, Boundary::Ambiguous, Fresh, false, none),
+        (Unresolved, Boundary::Unresolved, Fresh, false, none),
+        (Ambiguous, Boundary::Stale, Stale, false, stale),
+        (Unresolved, Boundary::Stale, Stale, false, stale),
+        // An older basis keeps the resolution's boundary, and is possibly stale.
+        (Ambiguous, Boundary::Ambiguous, PossiblyStale, false, stale),
+        (
+            Unresolved,
+            Boundary::Unresolved,
+            PossiblyStale,
+            false,
+            stale,
+        ),
+    ] {
+        assert_eq!(
+            count(resolution, boundary, freshness, located),
+            expected,
+            "{resolution:?} {boundary:?} {freshness:?} {located}"
+        );
+    }
+    assert_eq!(
+        BindingMatch::unproven(None, selected),
+        UnprovenBinding::NoTarget
+    );
+}
+
 #[test]
 fn explore_native_closure_incoming_rebases_offset_rows_counts_proofs_and_own_statuses() {
     use super::native::{RetainedRows, incoming_rows};

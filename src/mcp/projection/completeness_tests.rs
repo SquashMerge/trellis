@@ -3277,6 +3277,12 @@ fn the_textual_summary_is_bounded() {
             relation: completeness::Relation::Callers,
             bound: max,
             unproven: max,
+            unproven_bindings: completeness::UnprovenBindings {
+                points_here: max,
+                points_elsewhere: max,
+                no_target: max,
+                stale: max,
+            },
             unmeasured: &unmeasured,
             more,
             offset,
@@ -3319,6 +3325,7 @@ fn the_producer_call_clause_fits_the_note_at_any_count() {
             relation: completeness::Relation::Callers,
             bound: n,
             unproven: n,
+            unproven_bindings: Default::default(),
             unmeasured: &crate::store::unmeasured::Unmeasured {
                 documents: n,
                 samples: Vec::new(),
