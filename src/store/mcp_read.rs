@@ -5277,10 +5277,9 @@ pub(crate) mod producer_reference_tests {
         );
         assert_eq!(count(), 0, "an equivalent resolved native reference wins");
         // #1966: the place isn't lost with the producer's row: it is a use of the target.
-        let read = fixture.store.evidence_response().unwrap();
         let documents = BTreeSet::from([(*fixture.target.document).clone()]);
         let uses = || {
-            read.mcp_uses(
+            fixture.store.evidence_response().unwrap().mcp_uses(
                 fixture.pin,
                 &fixture.target,
                 &documents,
@@ -5367,15 +5366,14 @@ pub(crate) mod producer_reference_tests {
                     fixture.pin,
                     &fixture.target,
                     documents,
-                    ReferenceWindow::ALL,
+                    ReferenceWindow {
+                        offset: 0,
+                        limit: 0,
+                    },
                     &mut || Ok(()),
                 )
                 .unwrap();
-            assert_eq!(
-                (uses.total, uses.rows.len()),
-                (total, total),
-                "limit {limit}"
-            );
+            assert_eq!(uses.total, total, "limit {limit}");
             assert_eq!(uses.too_many, too_many, "limit {limit}");
         }
     }

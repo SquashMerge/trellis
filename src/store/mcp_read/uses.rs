@@ -50,7 +50,9 @@ pub struct McpUses {
 /// row that a resolved reference to the same target already proves.
 ///
 /// Each function's calls and the target's producer calls are read once, into sets that every
-/// use is looked up in: an owner's calls have no index by place.
+/// use is looked up in: an owner's calls have no index by place. Each lookup is a `CASE`
+/// condition, where NULL counts as false. Elsewhere SQLite scans the whole set after a miss, to
+/// tell false from NULL.
 fn uses_sql() -> String {
     format!(
         "{REFERENCE_PAYLOADS}, matching AS MATERIALIZED (
@@ -74,11 +76,12 @@ fn uses_sql() -> String {
                 AND o.role='import') AS import,
             EXISTS (SELECT 1 FROM semantic_reference_roles o WHERE o.payload_id=r.payload_id
                 AND o.reference_id=r.reference_id AND o.role='call')
-              OR (m.vid,r.owner_id,r.start_byte,r.end_byte)
-                IN (SELECT vid,owner,start,end FROM measured)
-              OR (r.payload_id,r.start_byte,r.end_byte)
+              OR CASE WHEN (m.vid,r.owner_id,r.start_byte,r.end_byte)
+                IN (SELECT vid,owner,start,end FROM measured) THEN 1 ELSE 0 END
+              OR CASE WHEN (r.payload_id,r.start_byte,r.end_byte)
                 IN (SELECT c.payload_id,c.start_byte,c.end_byte FROM semantic_producer_references c
-                    WHERE c.target_id=?3 AND c.target_language=?5 AND c.target_path=?6 AND c.is_call),
+                    WHERE c.target_id=?3 AND c.target_language=?5 AND c.target_path=?6 AND c.is_call)
+                THEN 1 ELSE 0 END,
             r.syntax IS NOT 2
         FROM matching m
         JOIN semantic_references r ON r.rowid=m.fact_row
@@ -88,8 +91,8 @@ fn uses_sql() -> String {
           AND f.tuple_id=m.tuple_id AND f.basis_id=p.basis_id
         WHERE NOT EXISTS (SELECT 1 FROM semantic_reference_roles o WHERE o.payload_id=r.payload_id
             AND o.reference_id=r.reference_id AND o.role='definition')
-          AND NOT (m.language=?5 AND (m.vid,r.owner_id,r.start_byte,r.end_byte)
-            IN (SELECT vid,owner,start,end FROM measured WHERE name=?7))
+          AND CASE WHEN m.language=?5 AND (m.vid,r.owner_id,r.start_byte,r.end_byte)
+            IN (SELECT vid,owner,start,end FROM measured WHERE name=?7) THEN 0 ELSE 1 END
         ORDER BY import,owner.role='test',m.path,m.language,r.start_byte,r.end_byte"
     )
 }
