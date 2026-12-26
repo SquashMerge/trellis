@@ -1209,12 +1209,16 @@ pub(super) fn attempt(
                     &architecture_labels(&out, semantic),
                     &architecture_labels(&incoming, semantic),
                 )?;
-                Rows::References(
-                    reference_rows(&out, "out", &members)?
-                        .into_iter()
-                        .chain(reference_rows(&incoming, "in", &members)?)
-                        .collect(),
-                )
+                Rows::References(project::References::new(
+                    reference_rows(&out, "out", &members)?,
+                    reference_rows(&incoming, "in", &members)?,
+                    offset,
+                    if compact {
+                        Some(&mut meta["references"]["in"])
+                    } else {
+                        None
+                    },
+                ))
             }
             "rules" => {
                 let mut rows = Vec::new();
@@ -1517,6 +1521,10 @@ pub(super) fn attempt(
                 message: crate::references::completeness::no_target_file(aspect),
             });
         }
+        let offset = match &rows {
+            Rows::References(list) => list.start(),
+            _ => offset,
+        };
         sections.push(Section {
             aspect,
             rows,

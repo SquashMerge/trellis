@@ -45,7 +45,7 @@ pub(super) enum Rows {
         fixed: Vec<Value>,
         apps: Vec<Value>,
     },
-    References(Vec<Value>),
+    References(References),
     Structure(super::structure::Structure),
     Source(Option<crate::store::mcp_read::McpSourceLines>),
     Declarations {
@@ -78,6 +78,87 @@ pub(super) enum Rows {
         /// page: the pages count its groups.
         groups: Option<RuleGroups>,
     },
+}
+
+/// A `references` section's rows: outgoing, then incoming. Both detail modes count positions in
+/// the full list. A compact section leaves out the module and package rows that the incoming
+/// ones start with, and steps over their positions (#1957).
+pub(super) struct References {
+    rows: Vec<Value>,
+    /// The positions of the rows left out.
+    left_out: std::ops::Range<usize>,
+    /// The index of each importing file's last row, in a compact section.
+    files: Vec<usize>,
+    /// The position the call asked for.
+    requested: usize,
+}
+
+impl References {
+    /// `header` is a compact section's incoming header, which counts what is left out.
+    pub fn new(
+        mut rows: Vec<Value>,
+        mut incoming: Vec<Value>,
+        requested: usize,
+        header: Option<&mut Value>,
+    ) -> Self {
+        let start = rows.len();
+        let mut list = Self {
+            rows: Vec::new(),
+            left_out: start..start,
+            files: Vec::new(),
+            requested,
+        };
+        if let Some(header) = header {
+            let mut counts = serde_json::Map::new();
+            let supports = incoming.iter().map_while(|row| match row["type"].as_str() {
+                Some("reference_module") => Some("modules"),
+                Some("reference_external_package") => Some("externalPackages"),
+                _ => None,
+            });
+            for field in supports {
+                let count = counts.get(field).and_then(Value::as_u64).unwrap_or(0);
+                counts.insert(field.to_owned(), json!(count + 1));
+                list.left_out.end += 1;
+            }
+            incoming.drain(..list.left_out.len());
+            let mut last = BTreeMap::new();
+            for (index, row) in incoming.iter().enumerate() {
+                if let Some(path) = row["row"]["value"]["source"]["path"].as_str() {
+                    last.insert(path, start + index);
+                }
+            }
+            list.files = last.into_values().collect();
+            header["fullDetailOnly"] = Value::Object(counts);
+        }
+        rows.append(&mut incoming);
+        list.rows = rows;
+        list
+    }
+
+    /// The index of the first row at or after the requested position.
+    pub fn start(&self) -> usize {
+        let std::ops::Range { start, end } = self.left_out;
+        if self.requested < end {
+            self.requested.min(start)
+        } else {
+            self.requested - (end - start)
+        }
+    }
+
+    /// The position a page that ends before the row at `index` goes on from. Before the first
+    /// row after the ones left out, that is where those start: full detail still has them.
+    fn position(&self, index: usize) -> usize {
+        if index <= self.left_out.start {
+            index
+        } else {
+            index + self.left_out.len()
+        }
+    }
+
+    /// The length of the full list.
+    fn total(&self) -> usize {
+        self.rows.len() + self.left_out.len()
+    }
 }
 
 /// The groups of an explained instance (#1903): `total` of them, read from `offset` on.
@@ -165,9 +246,8 @@ impl Rows {
         match self {
             Self::Metrics { total, .. } => *total,
             Self::Workspace { apps, .. } => apps.len(),
-            Self::Values(rows) | Self::References(rows) | Self::Declarations { rows, .. } => {
-                rows.len()
-            }
+            Self::Values(rows) | Self::Declarations { rows, .. } => rows.len(),
+            Self::References(list) => list.rows.len(),
             Self::Check {
                 groups: Some(groups),
                 ..
@@ -467,8 +547,8 @@ impl Section {
                 .chain(apps[range.clone()].iter().cloned())
                 .collect(),
             Rows::Values(rows) => rows[range.clone()].to_vec(),
-            Rows::References(rows) => {
-                let rows = rows[range.clone()].to_vec();
+            Rows::References(list) => {
+                let rows = list.rows[range.clone()].to_vec();
                 let semantic = rows.iter().any(|row| {
                     matches!(
                         row["type"].as_str(),
@@ -721,6 +801,14 @@ impl Section {
                 meta["labels"]["truncationReason"] = json!(reason);
             }
         }
+        let mut files_cut = false;
+        if let Rows::References(list) = &self.rows
+            && self.compact
+        {
+            let omitted = list.files.iter().filter(|last| **last >= range.end).count();
+            meta["references"]["in"]["files"] = json!({"total":list.files.len(),"omitted":omitted});
+            files_cut = omitted > 0;
+        }
         if next.is_some() && !matches!(self.rows, Rows::Workspace { .. }) && !self.architecture {
             meta["labels"]["partial"] = json!(true);
             meta["labels"]["truncated"] = json!(true);
@@ -737,11 +825,26 @@ impl Section {
         // #1790: after compaction, so `meta.defaults` never holds a marker. Every fit projects
         // through here, so it measures the marked rows.
         mark_rows(&mut rows, &meta);
-        let page = json!({"offset":range.start,"nextOffset":next,"total":self.total()});
+        let mut page = json!({"offset":range.start,"nextOffset":next,"total":self.total()});
+        if let Rows::References(list) = &self.rows {
+            page = json!({"offset":if range.start == self.offset {
+                    list.requested
+                } else {
+                    list.position(range.start)
+                },
+                "nextOffset":next.map(|next| list.position(next)),
+                "total":list.total()});
+        }
         let mut section = json!({"aspect":self.aspect,"rows":rows,"meta":meta,"page":page});
         // #1852: last, so that every fit measures the short form.
         if self.compact {
             super::short::section(&mut section, &self.unlisted(&range));
+        }
+        // #1957: after the warning codes, which take a cut as the reason for `partial`. Here
+        // `partial` is only about evidence, and keeps its own code.
+        if files_cut {
+            section["meta"]["labels"]["truncated"] = json!(true);
+            section["meta"]["labels"]["truncationReason"] = json!("response_bytes");
         }
         Ok(section)
     }
@@ -818,7 +921,11 @@ impl Section {
         }
         page["meta"]["labels"]["truncated"] = json!(true);
         page["meta"]["labels"]["truncationReason"] = json!("response_bytes");
-        json!({"aspect":self.aspect,"reason":"over_budget","offset":next,
+        let offset = match &self.rows {
+            Rows::References(list) => list.position(next),
+            _ => next,
+        };
+        json!({"aspect":self.aspect,"reason":"over_budget","offset":offset,
             "count":self.total()-next})
     }
 }
@@ -2258,6 +2365,168 @@ mod tests {
         unmarked(&rows, &[]);
     }
 
+    /// #1957: a page that leaves importing files out says so, and a gap in the evidence keeps
+    /// its own code beside the cut.
+    #[test]
+    fn a_cut_list_of_importing_files_keeps_the_warning_about_its_evidence() {
+        let header = |status: &str| {
+            json!({"referencesVersion":"v","limitations":[],"completeness":{"status":status,"boundSites":0,
+                "unprovenSites":0,"gapDocuments":0,"gapCauses":[],"limits":[]}})
+        };
+        let user = |tag: &str, path: &str| {
+            tagged(
+                tag,
+                json!({"view":"in","value":{"source":{"path":path},"target":{"path":"t.rs"},
+                    "semanticSites":1,"sites":[]}}),
+            )
+        };
+        let section = |status: &str| {
+            let mut meta = meta();
+            meta["references"] = json!({"out":header("complete"),"in":header(status),
+                "users":null});
+            let list = References::new(
+                Vec::new(),
+                vec![
+                    user("reference_production", "a.rs"),
+                    user("reference_production", "b.rs"),
+                    user("reference_test", "a.rs"),
+                ],
+                0,
+                Some(&mut meta["references"]["in"]),
+            );
+            Section {
+                aspect: "references",
+                rows: Rows::References(list),
+                meta,
+                compact: true,
+                offset: 0,
+                limit: 20,
+                architecture: true,
+                no_file: Vec::new(),
+                pinned: false,
+            }
+        };
+        let tiers = projection::Tiers::default();
+        for (status, partial) in [("partial", true), ("complete", false)] {
+            for (count, omitted) in [(1, 2), (2, 1), (3, 0)] {
+                let page = section(status).project(count, &tiers, 0).unwrap();
+                let labels = &page["meta"]["labels"];
+                let files = &page["meta"]["references"]["in"]["files"];
+                assert_eq!(files, &json!({"total":2,"omitted":omitted}), "{page}");
+                assert_eq!(labels["truncated"], omitted > 0, "{page}");
+                assert_eq!(
+                    labels["truncationReason"],
+                    if omitted > 0 {
+                        json!("response_bytes")
+                    } else {
+                        Value::Null
+                    }
+                );
+                assert_eq!(labels["partial"], partial, "{page}");
+                let codes = if partial {
+                    json!([{"code":"coverageIncomplete"}])
+                } else {
+                    json!([])
+                };
+                assert_eq!(labels["warnings"], codes, "{page}");
+            }
+        }
+    }
+
+    /// #1957: a compact page that ends right before the rows it leaves out goes on from where
+    /// they start, so full detail shows them. A list that ends with them ends in both details.
+    #[test]
+    fn a_page_that_ends_before_the_rows_left_out_goes_on_from_their_start() {
+        let row = |tag: &str, view: &str, path: &str| {
+            tagged(tag, json!({"view":view,"value":{"source":{"path":path}}}))
+        };
+        let out = || {
+            vec![
+                row("reference_production", "out", "t.rs"),
+                row("reference_production", "out", "t.rs"),
+            ]
+        };
+        let supports = [
+            "reference_module",
+            "reference_module",
+            "reference_external_package",
+        ];
+        // `next` is where a page that starts at `offset` and has `count` rows goes on.
+        let page = |users: &[&str], offset: usize, count: usize, compact: bool| {
+            let mut incoming: Vec<_> = supports.iter().map(|tag| row(tag, "in", "u.rs")).collect();
+            incoming.extend(
+                users
+                    .iter()
+                    .map(|path| row("reference_production", "in", path)),
+            );
+            let mut meta = meta();
+            meta["references"] = json!({"out":{},"in":{},"users":null});
+            let header = if compact {
+                Some(&mut meta["references"]["in"])
+            } else {
+                None
+            };
+            let list = References::new(out(), incoming, offset, header);
+            let section = Section {
+                aspect: "references",
+                offset: list.start(),
+                rows: Rows::References(list),
+                meta,
+                compact,
+                limit: 20,
+                architecture: true,
+                no_file: Vec::new(),
+                pinned: false,
+            };
+            let mut page = section
+                .project(count, &projection::Tiers::default(), 0)
+                .unwrap();
+            let next = page["page"]["nextOffset"].clone();
+            if !next.is_null() {
+                let cut = section.budget_omission(&mut page, section.offset + count);
+                assert_eq!(cut["offset"], next, "{cut}");
+            }
+            assert_eq!(page["page"]["offset"], offset);
+            assert_eq!(page["page"]["total"], 5 + users.len());
+            next
+        };
+        for (offset, count, next) in [
+            (0, 1, json!(1)),
+            (0, 2, json!(2)),
+            (0, 3, json!(6)),
+            (0, 4, Value::Null),
+            (2, 1, json!(6)),
+            (3, 1, json!(6)),
+            (5, 1, json!(6)),
+            (6, 1, Value::Null),
+            (7, 0, Value::Null),
+        ] {
+            assert_eq!(
+                page(&["a.rs", "b.rs"], offset, count, true),
+                next,
+                "{offset} {count}"
+            );
+        }
+        for (count, next) in [
+            (2, json!(2)),
+            (3, json!(3)),
+            (5, json!(5)),
+            (7, Value::Null),
+        ] {
+            assert_eq!(
+                page(&["a.rs", "b.rs"], 0, count, false),
+                next,
+                "full {count}"
+            );
+        }
+        assert_eq!(page(&[], 0, 1, true), 1);
+        for offset in [2, 3, 5] {
+            assert_eq!(page(&[], offset, 0, true), Value::Null, "{offset}");
+        }
+        assert_eq!(page(&[], 0, 2, true), Value::Null);
+        assert_eq!(page(&[], 0, 2, false), 2);
+    }
+
     /// A section of `rows` (each a `tag` row holding `sizes[i]` bytes of padding) as Explore
     /// pages it for `aspect`: an architecture section, at `offset` and `limit`.
     fn padded_section(
@@ -2293,7 +2562,7 @@ mod tests {
                     groups: None,
                 }
             } else {
-                Rows::References(rows)
+                Rows::References(References::new(rows, Vec::new(), offset, None))
             },
             meta: meta(),
             compact: false,

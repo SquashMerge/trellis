@@ -15,7 +15,7 @@ fn fixture() -> Snapshot {
     ])
 }
 
-fn full(snapshot: &Snapshot, workers: usize) -> ReferenceBase {
+pub(super) fn full(snapshot: &Snapshot, workers: usize) -> ReferenceBase {
     let mut check = || Ok(());
     let request = parallel_check::RequestCheck::new(&mut check);
     request
@@ -29,7 +29,7 @@ fn full(snapshot: &Snapshot, workers: usize) -> ReferenceBase {
         .unwrap()
 }
 
-fn replay(
+pub(super) fn replay(
     snapshot: &Snapshot,
     base: &ReferenceBase,
     dirty: BTreeSet<DocumentKey>,

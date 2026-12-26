@@ -391,6 +391,7 @@ mod tests {
                     item: None,
                     reexport: None,
                     glob_reexport: None,
+                    per_name: false,
                 },
             )]),
             packages: BTreeMap::from([((1, package.identity.clone()), package)]),

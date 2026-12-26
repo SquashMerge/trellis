@@ -219,3 +219,43 @@ fn nested_pyproject_without_a_declaring_root_stays_unknown() {
         None
     );
 }
+
+/// #1956: `from shop import web` is judged on the submodule, whatever layer the package's
+/// initializer is in, and a name nothing proves gives an unknown, never a deviation.
+#[test]
+fn layers_judge_the_imported_submodule_not_its_package() {
+    for shared in [
+        "",
+        "[layers.shared]\norder = 3\npaths = [\"shop/__init__.py\"]\n",
+    ] {
+        let rules = format!(
+            "version = 1\n[layers.web]\norder = 1\npaths = [\"shop/web/**\"]\n[layers.base]\norder = 2\npaths = [\"shop/base.py\", \"shop/other.py\"]\n{shared}"
+        );
+        let (_state, _root, store, pin) = fixture(&[
+            ("shop/__init__.py", ""),
+            ("shop/web/__init__.py", ""),
+            ("shop/base.py", "from shop import web\n"),
+            ("shop/other.py", "from . import missing\n"),
+            (".trellis/rules.toml", &rules),
+        ]);
+        let checked = read(&store, "check", pin);
+        assert_eq!(
+            layer_status(&checked, "shop/base.py", "shop/web/__init__.py"),
+            Some(json!("deviates")),
+            "{checked}"
+        );
+        assert_eq!(
+            layer_status(&checked, "shop/base.py", "shop/__init__.py"),
+            None,
+            "{checked}"
+        );
+        let other: Vec<_> = checked["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["rule"] == "$layers" && row["target"]["path"] == "shop/other.py")
+            .map(|row| row["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(other, ["unknown"], "{checked}");
+    }
+}
