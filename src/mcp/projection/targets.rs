@@ -9,6 +9,9 @@ use crate::store::unmeasured::Unmeasured;
 /// The row fields a value shared by at least two rows is written once for, in `defaults`.
 const HOISTED: [&str; 5] = ["kind", "symbolKind", "role", "path", "matchedBy"];
 
+/// #1935: every answer's note. A list of declarations was read as one of call sites. `kind`
+/// keeps the call from waiting for the architecture, as a target of any kind can.
+const NOTE: &str = "Declarations only. For callers, pass `target` to trellis_explore with `kind:\"symbol\"`, `aspects:[\"callers\"]`.";
 const EXACT_NOTE: &str = "match:\"name\" also lists prefix and substring matches; it takes no role, and with app it scans the same first 500 ranked names.";
 
 /// One page before fitting: its rows in order, each with what matched it.
@@ -145,7 +148,7 @@ fn envelope(
     hoist_defaults(hits.iter_mut().collect(), &HOISTED, &mut defaults);
 
     let truncated = emitted < found.symbols.len() || found.has_more;
-    let mut data = json!({"match":page.mode,"hits":hits});
+    let mut data = json!({"match":page.mode,"note":NOTE,"hits":hits});
     let (coverage, partial) = match &page.evidence {
         Evidence::Name(unmeasured) => {
             let completeness = completeness(unmeasured, truncated);
