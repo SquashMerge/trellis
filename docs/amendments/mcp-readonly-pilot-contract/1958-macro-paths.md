@@ -1,9 +1,9 @@
 # Amendment (#1958): a path or import in a measured macro is a gap
 
 - **Issue:** [#1958](https://github.com/SquashMerge/trellis/issues/1958)
-- **Owner ruling:** none yet. The text is proposed for the owner's approval
+- **Owner ruling:** the change goes into 0.3, and the text below is approved (owner, 2026-12-26)
 - **Date:** 2026-12-26
-- **Ratification:** pending the owner's approval
+- **Ratification:** ratified by the owner, 2026-12-26
 - **Amends:** [#1688 searched documents and gaps](1688-reference-completeness.md#searched-documents-and-gaps), [What a reference means](../../rules.md#what-a-reference-means)
 
 Trellis measures calls in selected Rust macro arguments ([Decision 0019](../../semantic-evidence/decisions/0019-rust-expression-macro-measurement.md)). This does not measure structural file references, so a reference could be missing from a `complete` answer.
