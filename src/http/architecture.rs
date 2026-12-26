@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 #[path = "architecture_proposal.rs"]
 mod proposal;
 pub use crate::architecture_core::ArchitectureBuilding;
-pub(crate) use crate::architecture_core::{CoreRules, RETRY_AFTER_MS, WantedRules};
+pub(crate) use crate::architecture_core::{BuildFailed, CoreRules, RETRY_AFTER_MS, WantedRules};
 pub(crate) use proposal::{ProposalKey, ProposalRequest};
 
 /// How long a browser read waits before it answers `building`; the page asks again.

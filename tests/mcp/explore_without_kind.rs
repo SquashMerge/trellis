@@ -19,6 +19,17 @@ fn call(target: &str, aspects: Option<&[&str]>) -> Value {
     call
 }
 
+fn syntax_id(checkout: &Checkout, target: &str) -> String {
+    let answer = checkout
+        .session()
+        .explore(json!({"schemaVersion":1,"target":target,"kind":"symbol","detail":"full"}));
+    success(&answer);
+    answer["data"]["resolved"]["identity"]["syntaxId"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
 /// The build is held at its last step, before the owner publishes the core. A declaration's
 /// lookup key and syntax ID answer then, exactly as they do once the core is published. What
 /// may also be an app, a layer or an endpoint, or asks for what the core holds, waits.
@@ -29,6 +40,7 @@ async fn a_declaration_without_a_kind_answers_during_the_build() {
         "src/twice.rs",
         "#[cfg(unix)]\npub fn twice() {}\n#[cfg(windows)]\npub fn twice() {}\n",
     ));
+    files.push(("src/twin.rs", "pub fn twin() {}\n"));
     files.push(("package.json", "{\"name\":\"chart.js\"}\n"));
     files.push(("chart.js", "export function load() {}\n"));
     // A name npm forbids. A nested manifest is captured beside a source.
@@ -37,19 +49,13 @@ async fn a_declaration_without_a_kind_answers_during_the_build() {
         "bad/package.json",
         "{\"name\":\"src/outside.rs::outside\"}\n",
     ));
+    // A directory named like a declaration's ID, which is the same in every checkout.
+    let taken = syntax_id(&Checkout::with_files(&files).await, "src/twin.rs::twin");
+    let inside = format!("{taken}/inside.rs");
+    files.push((&inside, "pub fn inside() {}\n"));
     let checkout = Checkout::with_files(&files).await;
     let runtime = checkout.runtime().await;
-    let id = {
-        let answer = checkout.session().explore(
-            json!({"schemaVersion":1,"target":"src/lib.rs::target","kind":"symbol",
-                "detail":"full"}),
-        );
-        success(&answer);
-        answer["data"]["resolved"]["identity"]["syntaxId"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    };
+    let id = syntax_id(&checkout, "src/lib.rs::target");
     let scheduler = runtime.browser_scheduler().unwrap();
     let (entered, reached) = mpsc::channel();
     let (release, held) = mpsc::channel::<()>();
@@ -122,6 +128,7 @@ async fn a_declaration_without_a_kind_answers_during_the_build() {
         // Also the name of an app, and of a layer by its app's.
         ("src/lib.rs::caller", None, true),
         ("chart.js::load", None, true),
+        (&taken, None, true),
         // Names, paths and endpoints.
         ("target", None, true),
         ("src/lib.rs", Some(&["source"][..]), true),
@@ -152,6 +159,7 @@ async fn a_declaration_without_a_kind_answers_during_the_build() {
     for (call, kinds) in [
         (&waited[0], ["symbol", "app"]),
         (&waited[1], ["symbol", "layer"]),
+        (&waited[2], ["symbol", "directory"]),
         (&misnamed, ["symbol", "app"]),
     ] {
         let answer = session.explore(call.clone());
