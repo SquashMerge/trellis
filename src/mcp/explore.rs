@@ -133,7 +133,12 @@ pub(super) fn failed(id: &Value, error: anyhow::Error) -> anyhow::Result<Value> 
 /// #1783: a `building` answer to a call that asked for `structure` with other aspects names the
 /// requested aspects that apply to the target and wait for the architecture core, and those
 /// that apply and don't. Without a kind, resolving the target itself waits, so nothing is named.
-pub(super) fn name_waiting(envelope: &mut Value, args: &serde_json::Map<String, Value>) {
+/// `ruled` is whether the read found a rules file.
+pub(super) fn name_waiting(
+    envelope: &mut Value,
+    args: &serde_json::Map<String, Value>,
+    ruled: bool,
+) {
     if envelope["error"]["code"] != "building" {
         return;
     }
@@ -156,7 +161,7 @@ pub(super) fn name_waiting(envelope: &mut Value, args: &serde_json::Map<String, 
     let (waiting, ready): (Vec<&str>, Vec<&str>) = aspects
         .into_iter()
         .filter(|aspect| applicable(kind, aspect, true))
-        .partition(|aspect| read::waits_for_core(kind, target, aspect));
+        .partition(|aspect| read::waits_for_core(kind, target, aspect, ruled));
     if waiting.is_empty() {
         return;
     }
