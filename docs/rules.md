@@ -1512,7 +1512,8 @@ Its descriptor is `{path:".trellis/rules.toml",source:"checkout-config",contentH
 **The code pin does not identify these rules bytes.** Editing only rules can change
 the digest and outcome at an unchanged code pin. Code evidence never falls back
 to live source. Missing config permits a proposal from scratch; check/explain fail
-`rules_not_found`, whose MCP message names the `trellis_propose_rules` prompt (#769).
+`rules_not_found`, whose MCP message names the `trellis_propose_rules` prompt (#769). Explore fails so only for a rule; for any
+other target it leaves its `rules` section out (#1940).
 Malformed config fails all three atomically with a located error.
 *Amended by [#1569: a nested app's own rules file](amendments/rules/1569-nested-rules-files.md): each nested app's `<root>/.trellis/rules.toml` is read the same way, and the descriptor's `contentHash` covers every file read. (Proposed.)*
 
