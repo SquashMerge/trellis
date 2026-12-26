@@ -1149,7 +1149,7 @@
             ]
           },
           "query": {
-            "description": "1024 bytes; 256 for name.",
+            "description": "1024 bytes; name: 256.",
             "type": "string"
           },
           "role": {
@@ -1244,7 +1244,7 @@
             ]
           },
           "query": {
-            "description": "1024 bytes; 256 for name.",
+            "description": "1024 bytes; name: 256.",
             "maxLength": 1024,
             "minLength": 1,
             "type": "string"

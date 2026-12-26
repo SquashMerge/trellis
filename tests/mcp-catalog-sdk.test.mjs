@@ -56,7 +56,7 @@ test("the default catalog is Explore, search and show, valid for the MCP SDK", (
   } });
   assert.ok("basis" in explore.outputSchema.properties);
   assert.deepEqual(Object.keys(search.outputSchema.properties.data.properties).sort(),
-    ["completeness", "defaults", "exactName", "hits", "match", "searchIndex"]);
+    ["completeness", "defaults", "exactName", "hits", "match", "note", "searchIndex"]);
 });
 
 test("architecture prompt messages and catalog use SDK prompt shapes", () => {
@@ -115,13 +115,15 @@ test("search status, hits and match arms are closed", () => {
   const validate = ajv.compile(searchFull.outputSchema);
   const status = { state: "unavailable", declarations: 3, embedded: 0, lexical: "complete", unavailableReason: null };
   const row = { target: `sid:v1:${"a".repeat(32)}`, name: "f", line: 1, rank: 1, matchedBy: ["lexical"] };
-  const answer = (searchIndex, hit = row) => validate({
+  const note = "Declarations only.";
+  const answer = (searchIndex, hit = row, noted = { note }) => validate({
     schemaVersion: 1, requestId: 1, workspace: "/w", catchingUp: false,
     evidenceBasis: { indexGeneration: "123e4567-e89b-42d3-a456-426614174000", indexRevision: 7 },
-    data: { match: "meaning", hits: [hit], searchIndex }, warnings: [], partial: false,
+    data: { match: "meaning", ...noted, hits: [hit], searchIndex }, warnings: [], partial: false,
     truncated: false, truncationReason: null,
   });
   assert.ok(answer(status), JSON.stringify(validate.errors));
+  assert.equal(answer(status, row, {}), false, "every answer has its note");
   assert.ok(answer({ ...status, unavailableReason: "vector_budget_exceeded" }));
   assert.equal(answer({ ...status, unavailableReason: "other" }), false);
   assert.equal(answer({ ...status, score: 1 }), false);
