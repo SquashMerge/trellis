@@ -537,15 +537,31 @@ async fn a_missing_rules_file_waits_for_no_build() {
         assert_eq!(left_out(&answer), RULES_NOT_FOUND, "{target}: {answer}");
         assert_eq!(sections(&answer), answered, "{target}: {answer}");
     }
-    // Only the workspace's `structure` waits, and the message says so.
-    let building = session.explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
-        "aspects":["rules","structure"]}));
-    assert_eq!(building["error"]["code"], "building", "{building}");
-    let message = building["error"]["message"].as_str().unwrap();
-    assert!(
-        message.ends_with(". Not ready: structure; rules can be asked for now"),
-        "{message}"
-    );
+    // The message names only what waits: `rules` does where finding the target needs the core.
+    for (target, kind, aspects, waiting) in [
+        (
+            ".",
+            "workspace",
+            &["rules", "structure"][..],
+            "structure; rules can be asked for now",
+        ),
+        (
+            "src/lib.rs",
+            "file",
+            &["references", "rules", "structure"],
+            "references; rules can be asked for now",
+        ),
+        ("web", "app", &["rules", "structure"], "rules, structure"),
+    ] {
+        let building = session
+            .explore(json!({"schemaVersion":1,"target":target,"kind":kind,"aspects":aspects}));
+        assert_eq!(building["error"]["code"], "building", "{building}");
+        let message = building["error"]["message"].as_str().unwrap();
+        assert!(
+            message.ends_with(&format!(". Not ready: {waiting}")),
+            "{target}: {message}"
+        );
+    }
     release.send(()).unwrap();
 }
 
