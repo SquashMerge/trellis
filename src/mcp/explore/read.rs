@@ -526,6 +526,11 @@ fn only_core_missing(error: &anyhow::Error) -> bool {
     error.is::<ArchitectureBuilding>() || error.is::<BuildFailed>()
 }
 
+/// Whether `literal` is a built-in rule's name or an authored one's.
+fn names_rule(literal: &str, configuration: &ArchitectureConfiguration) -> bool {
+    BUILT_IN_RULES.contains(&literal) || configuration.has_rule_name(literal)
+}
+
 /// #1940: how an answer leaves out `rules` when the checkout has no rules file.
 fn no_rules_file() -> Value {
     json!({"aspect":"rules","reason":"rules_not_found"})
@@ -680,6 +685,11 @@ pub(super) fn attempt(
     let configuration = response.capture_architecture_configuration(strict)?;
     let ruled = configuration.config().is_some();
     cx.ruled.store(ruled, std::sync::atomic::Ordering::Relaxed);
+    // #1940: without a rules file a rule target fails, whatever its aspects, and that is known
+    // before the core is.
+    let explicit_rule =
+        kind == Some("rule") && (instance.is_some() || names_rule(literal, &configuration));
+    ensure!(ruled || !explicit_rule, "rules_not_found");
     let core_needed = needs_core(kind, ruled);
     let declaration = kind.is_none()
         && !needs_core(Some("symbol"), ruled)
@@ -770,11 +780,9 @@ pub(super) fn attempt(
     // #1705: a rule is a target only when no other kind resolves, or by `kind:"rule"`.
     if targets.is_empty()
         && kind.is_none_or(|kind| kind == "rule")
-        && (instance.is_some()
-            || BUILT_IN_RULES.contains(&literal)
-            || configuration.has_rule_name(literal))
+        && (instance.is_some() || names_rule(literal, configuration))
     {
-        // #1940: whatever aspects the call asks for.
+        // A rule named without a kind: only now is it known that nothing else has the name.
         ensure!(ruled, "rules_not_found");
         let mut identity = json!({"rule":literal,"configuration":descriptor});
         if let Some(instance) = instance {

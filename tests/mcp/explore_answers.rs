@@ -545,6 +545,22 @@ async fn a_missing_rules_file_waits_for_no_build() {
         assert_eq!(left_out(&answer), RULES_NOT_FOUND, "{target}: {answer}");
         assert_eq!(sections(&answer), answered, "{target}: {answer}");
     }
+    // #1953: that a rule target fails is known too, whatever its aspects.
+    let instance = json!({"target":{"sourceSetId":"none","language":"rust",
+        "path":"src/lib.rs","sid":"sid:v1:00000000000000000000000000000000"}});
+    for mut call in [
+        json!({"target":"$layers","kind":"rule"}),
+        json!({"target":"$layers","kind":"rule","aspects":["source"]}),
+        json!({"target":"$layers","kind":"rule","instance":instance}),
+        json!({"target":"$layers","instance":instance}),
+    ] {
+        call["schemaVersion"] = json!(1);
+        let answer = session.explore(call);
+        assert_eq!(answer["error"]["code"], "rules_not_found", "{answer}");
+    }
+    // Without a kind, another target can still have a rule's name.
+    let answer = session.explore(json!({"schemaVersion":1,"target":"$layers"}));
+    assert_eq!(answer["error"]["code"], "building", "{answer}");
     // The message names only what waits: `rules` does where finding the target needs the core.
     for (target, kind, aspects, waiting) in [
         (
