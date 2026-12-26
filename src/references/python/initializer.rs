@@ -24,7 +24,7 @@ const DYNAMIC: [&str; 9] = [
 /// Every node kind of Python 3 syntax this reader accounts for: what it can bind stands in it
 /// as an `identifier`. Left out are Python 2's `print` and `exec` statements, and stars, which
 /// bind names they don't show.
-const KINDS: [&str; 119] = [
+pub(super) const KINDS: [&str; 119] = [
     "aliased_import",
     "argument_list",
     "as_pattern",
@@ -192,6 +192,7 @@ impl Initializer {
         // Python sets names such as `__file__` on every package itself.
         let dunder = name.starts_with("__") && name.ends_with("__");
         !dunder
+            && !is_renamed(name)
             && self.0.as_ref().is_some_and(|names| {
                 names
                     .get(name)
@@ -203,6 +204,7 @@ impl Initializer {
     pub(super) fn binds(&self, name: &str) -> bool {
         self.0
             .as_ref()
+            .filter(|_| !is_renamed(name))
             .and_then(|names| names.get(name))
             .is_some_and(|uses| uses.bound && !uses.submodule && !uses.path && !uses.other)
     }
@@ -240,6 +242,13 @@ impl Initializer {
         }
         Ok(Self(Some(reader.names)))
     }
+}
+
+/// Whether `name` has the form `_Class__name`, to which Python renames `__name` in a class: the
+/// initializer can bind or delete it without showing it.
+fn is_renamed(name: &str) -> bool {
+    name.strip_prefix('_')
+        .is_some_and(|rest| !rest.starts_with('_') && !rest.ends_with("__") && rest.contains("__"))
 }
 
 /// Whether the parser and Python read the same text: UTF-8 without another declared encoding
@@ -340,15 +349,6 @@ impl Reader<'_> {
                     matches!(mode, Mode::Statement { top: true }),
                     check,
                 );
-            }
-            // In a class, Python binds `global __n` as `_Class__n`.
-            "global_statement" => {
-                let mut cursor = node.walk();
-                for name in node.named_children(&mut cursor) {
-                    let name = crate::native_evidence::lookup("python", text(self.doc, name));
-                    self.opaque |=
-                        name.is_ok_and(|name| name.starts_with("__") && !name.ends_with("__"));
-                }
             }
             _ => {}
         }
@@ -477,7 +477,11 @@ impl Reader<'_> {
                 self.opaque = true;
                 return Ok(());
             };
-            let renamed = alias.filter(|alias| text(self.doc, *alias) != text(self.doc, name));
+            let same = |alias| {
+                let spelled = |node| crate::native_evidence::lookup("python", text(self.doc, node));
+                spelled(alias).ok() == spelled(name).ok()
+            };
+            let renamed = alias.filter(|alias| !same(*alias));
             match (own, renamed) {
                 (true, None) => self.note(name, Use::Submodule, check)?,
                 (true, Some(alias)) => {
