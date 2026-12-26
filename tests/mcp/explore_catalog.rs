@@ -150,7 +150,8 @@ async fn explore_workspace_1775_startup_failure_schemas() {
             "src",
             "directory",
             json!(["declaration", "structure"]),
-            "declaration, structure",
+            // Whether an earlier core has the `structure` isn't known (#1953).
+            "declaration",
             None,
         ),
         ("src", "directory", json!(["structure"]), "", None),

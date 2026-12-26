@@ -134,7 +134,9 @@ pub(super) fn failed(id: &Value, error: anyhow::Error) -> anyhow::Result<Value> 
 /// requested aspects that apply to the target and wait for the architecture core, and those
 /// that apply and don't. Without a kind, resolving the target itself waits, so no aspect is
 /// named, but the kind that avoids the wait for a declaration is (#1939).
-/// `ruled` is whether the read found a rules file.
+/// `ruled` is whether the read found a rules file. A directory's `structure` can come from an
+/// earlier core, and a read that stops at another aspect never tries it, so it is named only
+/// when nothing else waits (#1953).
 pub(super) fn name_waiting(
     envelope: &mut Value,
     args: &serde_json::Map<String, Value>,
@@ -171,12 +173,15 @@ pub(super) fn name_waiting(
     if aspects.len() < 2 || !aspects.contains(&"structure") {
         return;
     }
-    let (waiting, ready): (Vec<&str>, Vec<&str>) = aspects
+    let (mut waiting, ready): (Vec<&str>, Vec<&str>) = aspects
         .into_iter()
         .filter(|aspect| applicable(kind, aspect, true))
         .partition(|aspect| read::waits_for_core(kind, target, aspect, ruled));
     if waiting.is_empty() {
         return;
+    }
+    if kind == "directory" && waiting.len() > 1 {
+        waiting.retain(|aspect| *aspect != "structure");
     }
     let mut message = format!(
         "{}. Not ready: {}",

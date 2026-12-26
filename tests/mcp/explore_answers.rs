@@ -453,7 +453,15 @@ async fn a_missing_rules_file_leaves_out_the_rules_and_nothing_else() {
             assert_eq!(sections(&answer), answered, "{target}: {answer}");
         }
     }
-    // Asked about a rule, there is nothing else to answer.
+    // Asked about a rule, there is nothing else to answer, whatever the aspects (#1953).
+    for call in [
+        json!({"schemaVersion":1,"target":"$layers","kind":"rule","aspects":["source"]}),
+        json!({"schemaVersion":1,"target":"$layers","aspects":["source"]}),
+        json!({"schemaVersion":1,"target":"$layers"}),
+    ] {
+        let rule = session.explore(call);
+        assert_eq!(rule["error"]["code"], "rules_not_found", "{rule}");
+    }
     let rule = session.explore(json!({"schemaVersion":1,"target":"$layers","kind":"rule"}));
     assert_eq!(rule["error"]["code"], "rules_not_found", "{rule}");
     // #769: the message names the prompt that drafts the missing file.
@@ -537,6 +545,22 @@ async fn a_missing_rules_file_waits_for_no_build() {
         assert_eq!(left_out(&answer), RULES_NOT_FOUND, "{target}: {answer}");
         assert_eq!(sections(&answer), answered, "{target}: {answer}");
     }
+    // #1953: that a rule target fails is known too, whatever its aspects.
+    let instance = json!({"target":{"sourceSetId":"none","language":"rust",
+        "path":"src/lib.rs","sid":"sid:v1:00000000000000000000000000000000"}});
+    for mut call in [
+        json!({"target":"$layers","kind":"rule"}),
+        json!({"target":"$layers","kind":"rule","aspects":["source"]}),
+        json!({"target":"$layers","kind":"rule","instance":instance}),
+        json!({"target":"$layers","instance":instance}),
+    ] {
+        call["schemaVersion"] = json!(1);
+        let answer = session.explore(call);
+        assert_eq!(answer["error"]["code"], "rules_not_found", "{answer}");
+    }
+    // Without a kind, another target can still have a rule's name.
+    let answer = session.explore(json!({"schemaVersion":1,"target":"$layers"}));
+    assert_eq!(answer["error"]["code"], "building", "{answer}");
     // The message names only what waits: `rules` does where finding the target needs the core.
     for (target, kind, aspects, waiting) in [
         (
@@ -552,6 +576,13 @@ async fn a_missing_rules_file_waits_for_no_build() {
             "references; rules can be asked for now",
         ),
         ("web", "app", &["rules", "structure"], "rules, structure"),
+        // #1953: asked for alone, `structure` answers here from the earlier core, as above.
+        (
+            "src",
+            "directory",
+            &["declaration", "structure", "rules"],
+            "declaration; rules can be asked for now",
+        ),
     ] {
         let building = session
             .explore(json!({"schemaVersion":1,"target":target,"kind":kind,"aspects":aspects}));
