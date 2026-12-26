@@ -4645,7 +4645,9 @@ impl RustResolver<'_> {
         let mut explicit_imports = Vec::new();
         for other in others {
             self.step(check)?;
-            if !other.star && other.binding_name() == Some(key.1.as_str()) {
+            // `{self}` binds no value, so it hides none (#1959).
+            let binds = !(other.module_only && key.0 == VALUE);
+            if !other.star && binds && other.binding_name() == Some(key.1.as_str()) {
                 self.step(check)?;
                 explicit_imports.push(other.clone());
             }
@@ -5010,6 +5012,9 @@ fn statement_macro(
 /// The whitespace and comments read between `macro_rules`, `!` and the name of one
 /// definition (#1210). A longer run is not followed: the definition could take any name.
 const RULES_TRIVIA: usize = 128;
+/// The bytes one file's scan may read beyond the length of its text, before a run longer than
+/// `RULES_TRIVIA` ends it (#1959).
+const RULES_EXTRA: usize = 64 * RULES_TRIVIA;
 /// What one file's text says about its `macro_rules!` definitions (#1210).
 #[derive(Default, Debug, PartialEq, Eq)]
 struct RulesText {
@@ -5018,14 +5023,15 @@ struct RulesText {
     /// The work read: a step for each `macro_rules`, and each byte of trivia and name after
     /// one.
     read: usize,
-    /// A definition's trivia ran past `RULES_TRIVIA`, so it could take any name; the scan
-    /// stopped there.
+    /// A definition's trivia ran past `RULES_TRIVIA`, so it could take any name.
     unbounded: bool,
 }
 /// Every name a `macro_rules!` definition in `text` could take: an identifier, `r#` removed,
 /// after `macro_rules` and `!`, with whitespace or comments between. Each occurrence reads
-/// at most `RULES_TRIVIA` bytes of trivia and its name, and one that needs more ends the
-/// scan as `unbounded`, so the work is linear in the text, and every byte read is counted.
+/// at most `RULES_TRIVIA` bytes of trivia and its name. One that needs more, such as a comment
+/// that mentions `macro_rules!`, sets `unbounded`, and the scan goes on until it has read
+/// `RULES_EXTRA` bytes more than the text has: the work is linear in the text, and every byte
+/// read is counted.
 fn macro_rules_names(text: &str) -> RulesText {
     let ident = |c: char| c.is_alphanumeric() || c == '_';
     let mut result = RulesText::default();
@@ -5046,7 +5052,10 @@ fn macro_rules_names(text: &str) -> RulesText {
         result.read += RULES_TRIVIA - budget;
         let Some(rest) = name else {
             result.unbounded = true;
-            return result;
+            if result.read > text.len() + RULES_EXTRA {
+                return result;
+            }
+            continue;
         };
         let rest = rest.strip_prefix("r#").unwrap_or(rest);
         let name: String = rest.chars().take_while(|&c| ident(c)).collect();
@@ -6505,17 +6514,27 @@ mod macro_rules_name_tests {
     }
 
     /// The shape #1229's review found quadratic: comment-only text that nests a comment after
-    /// each `macro_rules`. The scan reads one bounded run of trivia, finds it longer than
-    /// `RULES_TRIVIA`, and stops: the work read does not grow with the nesting.
+    /// each `macro_rules`. Each run read is bounded and so is their sum: the work stays linear
+    /// in the text.
     #[test]
-    fn nested_comments_after_macro_rules_read_one_bounded_run() {
+    fn nested_comments_after_macro_rules_read_linear_work() {
         let nested = |n: usize| format!("/* {}{} */", "macro_rules /* ".repeat(n), "*/".repeat(n));
-        let small = macro_rules_names(&nested(100));
-        let large = macro_rules_names(&nested(20_000));
-        assert!(small.unbounded && large.unbounded);
-        assert!(large.names.is_empty());
-        assert!(large.read <= 1 + RULES_TRIVIA, "{}", large.read);
-        assert_eq!(large.read, small.read);
+        for count in [100, 20_000] {
+            let text = nested(count);
+            let rules = macro_rules_names(&text);
+            assert!(rules.unbounded && rules.names.is_empty());
+            let most = text.len() + RULES_EXTRA + 1 + RULES_TRIVIA;
+            assert!(rules.read <= most, "{} > {most}", rules.read);
+        }
+    }
+
+    /// #1959: a mention in a long comment doesn't hide the definitions after it.
+    #[test]
+    fn a_long_comment_after_macro_rules_hides_no_later_definition() {
+        let comment = format!("//! Defined with macro_rules!\n//! {}\n", "-".repeat(200));
+        let rules = macro_rules_names(&format!("{comment}{comment}macro_rules! b {{}}\n"));
+        assert!(rules.unbounded);
+        assert_eq!(rules.names, BTreeSet::from(["b".to_owned()]));
     }
 
     /// Many definitions, each with trivia within the bound, are read once each: the work is

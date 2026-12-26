@@ -1765,7 +1765,7 @@ fn references_rust_literal_macro_rules_of_the_name_keeps_the_bare_call_unknown()
     );
     assert_eq!(beside(&spaced), (vec![], 1));
     // Trivia past the scan's bound (#1229's nested-comment shape) could hide any name: every
-    // bare name fails, as with an unread file, and the scan stops there.
+    // bare name fails, as with an unread file.
     let keyword = format!("{} /* ", concat!("macro_", "rules"));
     let nested = format!("/* {}{} */", keyword.repeat(2_000), "*/".repeat(2_000));
     assert_eq!(beside(&nested), (vec![], 1));

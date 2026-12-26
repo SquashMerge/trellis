@@ -98,6 +98,21 @@ fn a_name_that_is_a_module_and_a_function_leads_to_both() {
     );
 }
 
+/// `{self}` binds no value, so a glob's function of the module's name stays (#1959).
+#[test]
+fn an_import_of_the_module_alone_hides_no_function_of_a_glob() {
+    let uses = |glob: &str| {
+        format!("use crate::a::b::{{self}};\nuse crate::{glob}::*;\nfn run() {{ b(); }}\n")
+    };
+    let expect = |glob, root, targets| {
+        let other = ("src/other.rs", "pub fn b() {}\n");
+        expect(&fixture(BOTH, &uses(glob), &[root, other]), targets, &[]);
+    };
+    let root = (ROOT, "pub mod a;\npub mod other;\nmod user;\n");
+    expect("a", root, &[MODULE, DECLARING]);
+    expect("other", root, &[MODULE, "src/other.rs"]);
+}
+
 #[test]
 fn a_module_import_is_unproven_where_its_file_or_its_name_is() {
     let ambiguous = ["rust_name_ambiguous"];
@@ -145,6 +160,13 @@ fn a_macro_that_can_have_the_modules_name_leaves_its_import_unproven() {
         &[MODULE],
         &[],
     );
+    // A mention in a long comment doesn't hide the definition below it.
+    let documented = "//! Helpers defined with macro_rules!\n\
+        //! These macros are exported at the crate root and used across modules\n\
+        //! to keep boilerplate small in callers throughout the workspace.\n\
+        #[macro_export]\nmacro_rules! b { () => {} }\n";
+    let file = ("src/macros.rs", documented);
+    expect(&fixture(ONE, import, &[file]), &[MODULE], &ambiguous);
     // Under another name, in one step and in two.
     let two = "mod macros;\nmod a;\nmod user;\npub fn implementation() {}\npub use crate::implementation as step;\n";
     let step = "pub mod b;\npub use crate::step as b;\n";
