@@ -431,7 +431,12 @@ fn append_uses(
                 .map(|found| tagged("use", projection::use_row(found, one_body))),
         );
     }
-    let mut header = json!({"total":uses.total,"limits":["unresolvedUses"],"note":USES_NOTE});
+    let mut header = json!({"limits":["unresolvedUses"],"note":USES_NOTE});
+    if uses.too_many {
+        header["notListed"] = json!("tooMany");
+    } else {
+        header["total"] = json!(uses.total);
+    }
     if uses.older > 0 {
         header["notFresh"] = json!(uses.older);
     }
@@ -866,7 +871,11 @@ impl Section {
         count: usize,
         tiers: &projection::Tiers,
     ) -> Result<bool> {
-        if !self.allows_from(start, count) {
+        // Only these sections have a size of their own. The rows of another were read for the
+        // requested window alone, so a trial could ask for one that wasn't (#1966).
+        if !self.allows_from(start, count)
+            || (self.aspect != "source" && (!self.architecture || count == 0))
+        {
             return Ok(false);
         }
         let trial = self.project_range(start..start + count + 1, tiers, 0)?;
@@ -879,9 +888,7 @@ impl Section {
                 .sum();
             return Ok(bytes > 16384);
         }
-        Ok(self.architecture
-            && count > 0
-            && serde_json::to_vec(&trial)?.len() > architecture::PAGE_BYTES)
+        Ok(serde_json::to_vec(&trial)?.len() > architecture::PAGE_BYTES)
     }
 
     fn budget_omission(&self, page: &mut Value, next: usize) -> Value {
@@ -2070,6 +2077,27 @@ mod tests {
                 "{page}"
             );
         }
+    }
+
+    /// #1966: uses past their bound leave the calls' rows as they are, and the header says why.
+    #[test]
+    fn explore_callers_say_that_too_many_uses_are_left_out() {
+        let fixture = PublishedFixture::new(&[("src/lib.rs", "pub fn target() {}\n")], &[]);
+        let target = fixture.declaration("src/lib.rs", "target");
+        let uses = McpUses {
+            too_many: true,
+            unchecked_files: 1,
+            ..Default::default()
+        };
+        let mut rows = vec![json!("call")];
+        let mut meta = json!({"native":{"incoming":{}}});
+        append_uses(&mut rows, &mut meta, &(0..1), 1, &target, &uses).unwrap();
+        assert_eq!(rows, [json!("call")]);
+        assert_eq!(
+            meta["native"]["incoming"]["uses"],
+            json!({"notListed":"tooMany","filesNotChecked":1,"limits":["unresolvedUses"],
+                "note":USES_NOTE})
+        );
     }
 
     /// #1795 P1: an Explore `callers` section carries the incoming answer's `textual` status

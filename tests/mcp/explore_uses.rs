@@ -167,6 +167,8 @@ async fn rust_callers_list_the_other_uses() {
             "src/table.rs:15 reference?",
             "src/table.rs:18 reference?",
             "src/table.rs:22 call",
+            // Tests come after production code, although this file's path comes first.
+            "src/lib.rs:7 reference",
             "src/lib.rs:3 import",
             "src/lib.rs:3 import",
             "src/table.rs:1 import",
@@ -225,6 +227,9 @@ async fn typescript_callers_list_the_other_uses() {
             "ts/table.tsx:24 reference",
             "ts/table.tsx:27 call",
             "ts/table.tsx:30 reference",
+            // `typeof flat` in a cast is a type, and `flat.name.trim()` calls `trim`.
+            "ts/table.tsx:33 reference",
+            "ts/table.tsx:36 reference",
             "ts/plain.js:10 import",
             "ts/table.tsx:1 import",
             "ts/table.tsx:25 import",
@@ -265,6 +270,31 @@ async fn java_callers_list_the_other_uses() {
     .await;
 }
 
+/// A constructor is called by its class's name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_constructors_callers_list_its_uses() {
+    assert_uses(
+        "scip-java",
+        "java/shop/Rates.java::Rates::Rates",
+        &[
+            // scip-java's place for `Rates::new` in line 24 is no name, so it isn't listed.
+            "java/shop/Table.java:25 reference?",
+        ],
+    )
+    .await;
+}
+
+/// A JSX element runs the function it names, which only its framework's code calls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_components_callers_list_its_elements() {
+    assert_uses(
+        "scip-typescript",
+        "ts/rates.ts::Box",
+        &["ts/table.tsx:30 reference?", "ts/table.tsx:1 import"],
+    )
+    .await;
+}
+
 /// A use of a method that a subclass may override names it, but doesn't prove what runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_a_function_with_one_body_is_bound_here() {
@@ -273,6 +303,7 @@ async fn only_a_function_with_one_body_is_bound_here() {
     for (checkout, target, expected) in [
         (&java, "java/shop/Rates.java::Rates::scaled", "pointsHere"),
         (&java, "java/shop/Rates.java::Rates::flat", "boundHere"),
+        (&java, "java/shop/Rates.java::Rates::Rates", "boundHere"),
         (&rust, "src/rates.rs::Rates::scaled", "boundHere"),
     ] {
         let section = callers(&mut checkout.session(), target, json!({"detail":"full"}));
@@ -355,6 +386,15 @@ async fn uses_by_older_evidence_are_only_counted() {
         json!({"total":0,"notFresh":listed,"filesNotChecked":1,"limits":["unresolvedUses"]}),
         "{after:#}"
     );
+    // The function's own file changed, and the files that use it didn't.
+    let body = "def flat(amount):\n    return amount // 20\n";
+    let target_changed = imported("pyrefly", Some(("rates.py", body))).await;
+    let after = callers(&mut target_changed.session(), target, json!({}));
+    assert_eq!(
+        after["meta"]["uses"],
+        json!({"total":0,"notFresh":listed,"filesNotChecked":1,"limits":["unresolvedUses"]}),
+        "{after:#}"
+    );
     let changed = imported("pyrefly", Some(("table.py", "from rates import flat\n"))).await;
     let after = callers(&mut changed.session(), target, json!({}));
     assert_eq!(after["meta"]["uses"]["total"], 0, "{after:#}");
@@ -370,4 +410,109 @@ async fn no_evidence_lists_no_use() {
         section["meta"]["uses"],
         json!({"total":0,"filesNotChecked":2,"limits":["unresolvedUses"]})
     );
+}
+
+/// An answer about the callers in [`mixed`].
+fn page(session: &mut Session, arguments: Value) -> Value {
+    let mut all = json!({"schemaVersion":1,"kind":"symbol","target":"src/endpoint.rs::target",
+        "aspects":["callers"]});
+    all.as_object_mut()
+        .unwrap()
+        .extend(arguments.as_object().unwrap().clone());
+    let answer = session.explore(all);
+    assert!(answer.get("error").is_none(), "{answer}");
+    answer
+}
+
+/// One native call, three producer calls, two producer references, then one use in each of
+/// `functions` functions.
+async fn mixed(functions: usize) -> Checkout {
+    let world = crate::graph_query_store::ReferenceCheckout::publish_used(functions);
+    Checkout::published(world.temp, world.identity, world.topology).await
+}
+
+/// One list of native calls, producer calls, producer references and uses gives the same rows
+/// on pages of any size, read at one basis. The calls' status is final once only uses follow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pinned_list_of_calls_producer_rows_and_uses_pages_without_a_gap() {
+    let checkout = mixed(4).await;
+    let mut session = checkout.session();
+    for detail in ["compact", "full"] {
+        let whole = page(&mut session, json!({"limit":50,"detail":detail}));
+        let types: Vec<_> = crate::explore_catalog::typed_rows(section(&whole, "callers"))
+            .iter()
+            .map(|row| row["type"].as_str().unwrap().to_owned())
+            .collect();
+        let mut expected = vec!["incoming_call"];
+        expected.extend(["producerCalls"; 3]);
+        expected.extend(["references"; 2]);
+        expected.extend(["use"; 4]);
+        assert_eq!(types, expected, "{whole:#}");
+        let status = |answer: &Value| {
+            crate::explore_catalog::completeness(section(answer, "callers")).clone()
+        };
+        let rows = |answer: &Value| -> Vec<Value> {
+            crate::explore_catalog::expanded_rows(section(answer, "callers"))
+                .into_iter()
+                .map(|mut row| {
+                    if detail == "full" {
+                        // Other fields point into the page's own header.
+                        return json!({"type":row["type"],"range":row["row"]["range"]});
+                    }
+                    // Only a page's first call carries the status.
+                    row["row"].as_object_mut().unwrap().remove("list");
+                    row
+                })
+                .collect()
+        };
+        for limit in [1, 2, 3, 5, 7] {
+            let mut paged = Vec::new();
+            let mut offset = json!(0);
+            while !offset.is_null() {
+                let answer = page(
+                    &mut session,
+                    json!({"limit":limit,"detail":detail,"offset":offset,
+                        "expectedBasis":whole["basis"]}),
+                );
+                paged.extend(rows(&answer));
+                let calls_left = paged.len() < 6;
+                if detail == "full" {
+                    assert_eq!(status(&answer)["truncated"], calls_left, "{answer:#}");
+                }
+                if !calls_left {
+                    assert_eq!(status(&answer)["boundSites"], status(&whole)["boundSites"]);
+                    assert_eq!(status(&answer)["status"], status(&whole)["status"]);
+                }
+                offset = section(&answer, "callers")["page"]["nextOffset"].clone();
+            }
+            assert_eq!(paged, rows(&whole), "{detail} {limit}");
+        }
+    }
+}
+
+/// A page that its size ends exactly at the last row it asked for still says where to go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_cut_by_size_at_its_last_row_gives_the_next_offset() {
+    let checkout = mixed(60).await;
+    let mut session = checkout.text_session();
+    let first = page(&mut session, json!({"limit":50}));
+    let next = section(&first, "callers")["page"]["nextOffset"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(first["truncationReason"], "response_bytes", "{first}");
+    assert!((7..50).contains(&next), "{next}");
+    // The row that doesn't fit is the last one read.
+    let cut = page(&mut session, json!({"limit":next + 1}));
+    assert_eq!(section(&cut, "callers")["page"]["nextOffset"], next);
+    assert_eq!(cut["truncationReason"], "response_bytes", "{cut}");
+    let following = page(
+        &mut session,
+        json!({"limit":1,"offset":next,"expectedBasis":cut["basis"]}),
+    );
+    let row = |answer: &Value, index: usize| {
+        crate::explore_catalog::expanded_rows(section(answer, "callers"))[index]["row"]["line"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(row(&following, 0), row(&cut, next as usize - 1) + 1);
 }

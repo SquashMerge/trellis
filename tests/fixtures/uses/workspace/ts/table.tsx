@@ -29,3 +29,9 @@ export function renamed() {
 export function box() {
   return <Box on={flat} />;
 }
+export function typed(given: () => number) {
+  return (given as unknown as typeof flat)(7);
+}
+export function named() {
+  return flat.name.trim();
+}
