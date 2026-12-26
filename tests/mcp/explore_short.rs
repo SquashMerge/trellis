@@ -271,7 +271,6 @@ async fn explore_short_restores_every_section_from_its_defaults() {
     assert!(missing.is_empty(), "never compared: {missing:?}");
 }
 
-/// Every way a section is partial today, and the code that says why.
 /// #1946: the callers of a method that dispatches say how many unproven sites a current
 /// binding ties to it, to another method, or to nothing, in both detail modes. The first page
 /// and a pinned last page count the whole list, as `unprovenSites` does.
@@ -375,6 +374,7 @@ async fn explore_short_unproven_callers_are_split_by_binding() {
     }
 }
 
+/// Every way a section is partial today, and the code that says why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_short_every_partial_answer_says_why() {
     let macros = "macro_rules! wrap { ($($t:tt)*) => { $($t)* }; }\n";

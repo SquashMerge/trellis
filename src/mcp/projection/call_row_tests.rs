@@ -184,6 +184,45 @@ fn section(result: &McpIncomingWithLines, semantic: &crate::store::McpSemantic) 
     super::test_support::incoming(result, semantic, &tiers)
 }
 
+/// #1946: a binding names a declaration in `unprovenBindings` only while it is fresh with a
+/// dispatch boundary. A direct one whose target is gone, or one still catching up, is `stale`.
+#[test]
+fn unproven_bindings_count_a_missing_target_and_catching_up_as_stale() {
+    use crate::{
+        graph_query::BoundaryReason,
+        semantic_evidence::Freshness,
+        store::{BindingMatch, UnprovenBinding},
+    };
+    let (facts, semantic) = incoming(1);
+    let selected = &facts.selected.selected.declaration.syntax_id;
+    let count = |boundary, freshness, target: bool| {
+        let mut bound = semantic.calls[0].clone().unwrap();
+        bound.boundary_reason = boundary;
+        bound.effective_freshness = freshness;
+        if !target {
+            bound.target_id = None;
+        }
+        // `selected`, then a declaration the binding doesn't name.
+        [selected.as_str(), "sid:v1:other"].map(|id| BindingMatch::unproven(Some(&bound), id))
+    };
+    assert_eq!(
+        count(BoundaryReason::Dispatch, Freshness::Fresh, true),
+        [
+            UnprovenBinding::PointsHere,
+            UnprovenBinding::PointsElsewhere
+        ]
+    );
+    let stale = [UnprovenBinding::Stale; 2];
+    for (boundary, freshness) in [
+        // What `call_disposition` gives a direct binding without a located target.
+        (BoundaryReason::Stale, Freshness::Fresh),
+        (BoundaryReason::CatchingUp, Freshness::Fresh),
+        (BoundaryReason::Dispatch, Freshness::PossiblyStale),
+    ] {
+        assert_eq!(count(boundary, freshness, false), stale, "{boundary:?}");
+    }
+}
+
 #[test]
 fn explore_native_closure_incoming_rebases_offset_rows_counts_proofs_and_own_statuses() {
     use super::native::{RetainedRows, incoming_rows};
