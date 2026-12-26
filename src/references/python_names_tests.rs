@@ -3,12 +3,14 @@ use super::*;
 use incremental_tests::{full, replay};
 use parallel_tests::snapshot_of;
 
-const PATHS: [&str; 5] = [
+const PATHS: [&str; 7] = [
     "from P import n",
     "from P import g, n",
     "from P import g",
     "from requests import get",
     "import P",
+    "if x: from P import n",
+    "from P . Q import n, missing",
 ];
 
 /// One importing file per statement of [`PATHS`], beside the package.
@@ -24,6 +26,8 @@ fn fixture() -> Snapshot {
         .collect();
     files.push(("P/__init__.py", "if x:\n    g = 1\n"));
     files.push(("P/n.py", ""));
+    files.push(("P/Q/__init__.py", ""));
+    files.push(("P/Q/n.py", ""));
     snapshot_of(&files)
 }
 
@@ -41,8 +45,12 @@ fn bound(outcome: impl Fn(&Snapshot) -> SemanticOutcome, freshness: &str) -> Sna
     let outcome = outcome(&snapshot);
     for (index, statement) in PATHS.iter().enumerate() {
         let source = document(&snapshot, &format!("use{index}.py"));
-        let start = statement.find(' ').unwrap() + 1;
-        let name = statement[start..].split(' ').next().unwrap();
+        let word = ["from ", "import "]
+            .into_iter()
+            .find(|word| statement.contains(word))
+            .unwrap();
+        let start = statement.find(word).unwrap() + word.len();
+        let name = statement[start..].split(" import").next().unwrap();
         let semantic = &mut snapshot.documents[source].semantic;
         semantic.producer_id = Some("pyrefly".into());
         semantic.complete = true;
@@ -114,12 +122,15 @@ fn evidence_on_a_package_path_never_replaces_its_imported_names() {
     let plain = full(&fixture(), 1);
     let unproved = || vec!["python_imported_name_unproved".to_owned()];
     let submodule = || vec!["P/n.py".to_owned()];
+    let conditional = vec!["python_conditional_import".to_owned()];
     let names = [
-        (submodule(), vec![], 0, (1, 0)),
-        (submodule(), unproved(), 0, (0, 1)),
-        (vec![], unproved(), 0, (0, 1)),
+        (0, (submodule(), vec![], 0, (1, 0))),
+        (1, (submodule(), unproved(), 0, (0, 1))),
+        (2, (vec![], unproved(), 0, (0, 1))),
+        (5, (vec![], conditional, 0, (0, 1))),
+        (6, (vec!["P/Q/n.py".to_owned()], unproved(), 0, (0, 1))),
     ];
-    for (index, expected) in names.iter().enumerate() {
+    for (index, expected) in &names {
         assert_eq!(&answer(&plain, &format!("use{index}.py")), expected);
     }
     let outcomes: [fn(&Snapshot) -> SemanticOutcome; 4] = [
@@ -132,12 +143,12 @@ fn evidence_on_a_package_path_never_replaces_its_imported_names() {
         for freshness in ["fresh", "possiblyStale"] {
             let snapshot = bound(outcome, freshness);
             let base = full(&snapshot, 1);
-            for (index, expected) in names.iter().enumerate() {
+            for (index, expected) in &names {
                 assert_eq!(
                     &answer(&base, &format!("use{index}.py")),
                     expected,
                     "{freshness} {}",
-                    PATHS[index]
+                    PATHS[*index]
                 );
             }
             // A build that reuses every source resolves them the same way.

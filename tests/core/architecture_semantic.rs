@@ -885,6 +885,7 @@ fn a_package_path_binding_proves_no_imported_name_and_stays_labelled_when_older(
         "references",
         json!({"expectedBasis":current}),
     );
+    assert_eq!(references["partial"], false, "{references}");
     assert_eq!(references["counts"]["semanticSites"], 0, "{references}");
     assert!(edge(&references, "use.py", "P/n.py").is_some());
     assert!(edge(&references, "use.py", "P/__init__.py").is_none());
@@ -920,6 +921,7 @@ fn a_package_path_binding_proves_no_imported_name_and_stays_labelled_when_older(
         "references",
         json!({"expectedBasis":projected}),
     );
+    assert_eq!(references["partial"], true, "{references}");
     let older = edge(&references, "use.py", "P/__init__.py").expect("the older target");
     assert!(edge(&references, "use.py", "P/n.py").is_none());
     assert_eq!(

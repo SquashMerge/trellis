@@ -137,6 +137,16 @@ const FORMS: &[(&str, Proves)] = &[
     ("# vim: set fileencoding=latin-1 :\nn = 1", Unproved),
     ("#!/usr/bin/python\n# coding=utf8\nn = 1", Initializer),
     ("x = 1\nn = 2 +", Unproved),
+    // Syntax the parser accepts and the reader doesn't list, here Python 2's.
+    ("print 1", Unproved),
+    ("n = 1\nprint 1", Unproved),
+    ("print >>f, 1", Unproved),
+    ("def f():\n print 1", Unproved),
+    ("from __future__ import annotations", Submodule),
+    ("from __future__ import annotations\nn = 1", Initializer),
+    ("from . \\\n import (n, # here\n o)", Submodule),
+    ("from . o import n", Initializer),
+    ("import P . n as m", Submodule),
 ];
 
 fn documents(files: &[(&str, &str)]) -> Vec<DocumentInput> {
@@ -261,6 +271,12 @@ fn imported_names_are_compared_as_python_identifiers() {
         ("R/annotations.py", ""),
         ("R/n.py", ""),
         ("plain.py", "def f(): pass\n"),
+        ("S/__init__.py", ""),
+        ("S/n.py", ""),
+        ("Ｓ/__init__.py", ""),
+        ("Ｓ/n.py", ""),
+        ("S/T/__init__.py", ""),
+        ("S/T/n.py", ""),
     ];
     let init = || (paths(&["Q/__init__.py"]), None);
     let none = || (Vec::new(), UNPROVED);
@@ -287,6 +303,14 @@ fn imported_names_are_compared_as_python_identifiers() {
         ),
         ("import Q.n\n", (paths(&["Q/n.py"]), None)),
         ("import Q\n", init()),
+        // The path is compared the same way, and file names stay as they are.
+        ("from Ｓ import n\n", (paths(&["S/n.py"]), None)),
+        ("import Ｓ.𝐧\n", (paths(&["S/n.py"]), None)),
+        (
+            "from S . T import n, missing\n",
+            (paths(&["S/T/n.py"]), UNPROVED),
+        ),
+        ("import S . T . n as m\n", (paths(&["S/T/n.py"]), None)),
         (
             "if x:\n    from Q import n\n",
             (Vec::new(), Some("python_conditional_import")),
@@ -329,7 +353,7 @@ fn relative_imports_name_submodules() {
             ("P/__init__.py", "from . import a\nfrom .util import run\n"),
             (
                 "P/a.py",
-                "from . import util\nfrom .util import run\nfrom . import run\n",
+                "from . import util\nfrom .util import run\nfrom . import run\nfrom . util import run\n",
             ),
             ("P/util.py", "def run(): pass\n"),
         ]),
@@ -342,6 +366,7 @@ fn relative_imports_name_submodules() {
             (paths(&["P/util.py"]), None),
             (paths(&["P/util.py"]), None),
             (paths(&["P/__init__.py"]), None),
+            (paths(&["P/util.py"]), None),
         ]
     );
     let own = resolved(
