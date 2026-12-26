@@ -54,9 +54,9 @@ The list is a **name match, not proof**. Read each native caller's `bindingMatch
 - `meta.completeness.status` is about the calls found by name in the files searched:
   - `complete`: every listed call is bound, and no unread source was found that could hide
     another. Calls proved to go elsewhere are only counted.
-  - `textual`: the text shows no further call by this name, but some of those found aren't
-    proved. Generated files it couldn't check are reported separately, by the warning
-    `unverifiedInclude`.
+  - `textual`: the text shows no further call by this name, but some of those found may be
+    unproved, or some source couldn't be fully read. Generated files it couldn't check are
+    reported separately, by the warning `unverifiedInclude`.
   - `partial`: read the remaining pages, then check the unproven sites, the places in
     `gapCandidates` (path and line) if there are any, and the warnings about unread source.
 
