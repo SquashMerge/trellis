@@ -6,10 +6,7 @@
 - **Ratification:** pending the owner's approval
 - **Amends:** [#1688 searched documents and gaps](1688-reference-completeness.md#searched-documents-and-gaps), [What a reference means](../../rules.md#what-a-reference-means)
 
-Trellis reads the calls in some Rust macros, such as `format!`, `vec!` and `assert_eq!`
-([Decision 0019](../../semantic-evidence/decisions/0019-rust-expression-macro-measurement.md)),
-so these macros aren't recorded as unread. It doesn't read file references from them, though,
-and an answer could be `complete` while a use in such a macro was missing.
+Trellis measures calls in selected Rust macro arguments ([Decision 0019](../../semantic-evidence/decisions/0019-rust-expression-macro-measurement.md)). This does not measure structural file references, so a reference could be missing from a `complete` answer.
 
 The row for `opaqueMacros` becomes:
 
@@ -18,8 +15,8 @@ The row for `opaqueMacros` becomes:
 | `opaqueMacros` | Rust macro or attribute text wasn't read for file references: a recorded gap, or a path, an import or an unreadable token in a macro that Decision 0019 measures |
 
 - **What counts.** Every path with `::`, every `use` import and every `extern crate` in the text of the macro. The macro's own path counts too, also one of the standard library: `tracing::info!("x")` and `std::println!("x")` make the file a gap.
-- **What doesn't.** Strings, comments, the lifetimes in `impl use<'a> T`, and single names such as `f` in `vec![f]`. `parse::<u8>()` doesn't count either, but `parse::<crate::T>()` does.
-- **Limit.** A single name is normally declared in the same file or brought in by a `use` that is read. A macro that comes from `#[macro_use]`, or from `macro_rules!` in an outer module, isn't, and a call such as `info!("x")` then doesn't make the file a gap. The limit `rustNames`, which every answer about Rust files carries, covers this: names that come from macros remain uncertain.
+- **What doesn't.** These don't count under this rule: strings, comments, an `impl Trait` capture list such as `use<'a>`, and single names such as `f` in `vec![f]`. `parse::<u8>()` doesn't count either, but `parse::<crate::T>()` does.
+- **Limit.** A bare call such as `info!("x")` doesn't add a gap by itself, even if the macro's name comes from `#[macro_use]` or an outer `macro_rules!`. Such names remain uncertain under `rustNames`, which the completeness summary lists when the answer searches Rust source.
 - **Where the gap is.** At the first recorded gap if the file has one, otherwise at the first path, import or unreadable token.
 - **Semantic evidence.** A call or type in the checkout that a semantic producer proves in such a macro is still listed. The file remains a gap even if every path is proved, because the check doesn't compare the two.
 - **Rule checks.** A rule check reports such a path or import neither as a deviation nor as unknown. Only a call or type in the checkout that a semantic producer proves is checked.
