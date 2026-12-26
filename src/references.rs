@@ -625,7 +625,8 @@ struct SiteResolution {
     glob_reexport: Option<GlobSite>,
     /// The targets are those of each name the statement imports, not of the path before them,
     /// so no current semantic evidence at this site replaces them or the residual. Set for a
-    /// Python `from P import a, b` whose `P` is a package (#1956).
+    /// Python `from P import a, b` whose `P` is a package (#1956), and for a Rust import of a
+    /// `mod name;`, unless the module is unproved and nothing else can have the name (#1959).
     per_name: bool,
 }
 /// A Rust module's `pub` or `pub(crate)` glob import (#1717), as its own site's resolution
@@ -4240,6 +4241,9 @@ mod classification_tests;
 
 #[cfg(all(test, feature = "test-support"))]
 mod python_names_tests;
+
+#[cfg(all(test, feature = "test-support"))]
+mod rust_module_tests;
 
 #[cfg(test)]
 mod nested_workspace_tests;
