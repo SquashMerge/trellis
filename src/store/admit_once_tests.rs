@@ -33,8 +33,8 @@ fn a_response_validates_the_index_once() {
     let response = store.evidence_response().unwrap();
     assert_eq!(validations() - before, 1, "admission validates the head");
     response.mcp_language_counts().unwrap();
-    response.mcp_find("Alpha", 5, None).unwrap();
-    response.mcp_find("Alpha", 5, Some(pin)).unwrap();
+    response.mcp_find_in("Alpha", 5, None, None).unwrap();
+    response.mcp_find_in("Alpha", 5, Some(pin), None).unwrap();
     assert!(response.source_at("a.js", None).unwrap().is_some());
     assert!(response.source_at("a.js", Some(pin)).unwrap().is_some());
     response.finish(()).unwrap();

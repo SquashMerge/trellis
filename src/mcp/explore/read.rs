@@ -517,7 +517,7 @@ fn unsearched(
     sources: &BTreeSet<DocumentKey>,
     members: &BTreeSet<DocumentKey>,
 ) -> Vec<project::NoFile> {
-    use crate::references::completeness::{no_file, no_relation_file};
+    use crate::references::completeness::{NO_FILES, no_relation_file};
     let relations = [
         (
             "out",
@@ -545,7 +545,7 @@ fn unsearched(
             .map(|(_, _, pointer, _)| project::NoFile {
                 pointer: Some(pointer),
                 code: "indexEmpty",
-                message: no_file(&json!({})),
+                message: NO_FILES.into(),
             })
             .collect();
     }
@@ -1189,10 +1189,11 @@ pub(super) fn attempt(
                         context
                             .explain_groups(response, &arguments, check)
                             .map_err(|error| {
-                                if error.to_string() == "not_found: rule instance"
-                                    && instance.get("destination").is_none()
-                                {
-                                    anyhow::anyhow!("not_found: {}", architecture::NO_DESTINATION)
+                                if error.is::<crate::rules::DestinationNeeded>() {
+                                    anyhow::anyhow!(
+                                        "invalid_request: {}",
+                                        architecture::NO_DESTINATION
+                                    )
                                 } else {
                                     error
                                 }

@@ -1,7 +1,7 @@
 #![cfg(feature = "test-support")]
 //! #1688: file-level references answers carry their own completeness, scoped to the sites
 //! and searched documents of the answer, not to the checkout.
-use crate::explore_catalog::{Checkout, section, success};
+use crate::explore_catalog::{Checkout, Session, section, success};
 use serde_json::{Value, json};
 
 const RULES: &str = "version = 1\n\
@@ -39,16 +39,16 @@ fn files() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-/// The whole references answer that Explore's sections page, with the labels they give it.
-async fn references(checkout: &Checkout, arguments: Value) -> Value {
-    use trellis::mcp::architecture::{envelope_with, uses_semantic_evidence};
-    let data = checkout.whole("references", arguments).await;
-    let semantic = uses_semantic_evidence(&data);
-    envelope_with(&Value::Null, data, semantic)
+/// The `references` section of a file, all of it. The sources of `out` are the file's alone.
+fn file_references(session: &mut Session, path: &str) -> Value {
+    let answer = session.explore(json!({"schemaVersion":1,"target":path,"kind":"file",
+        "aspects":["references"],"detail":"full"}));
+    success(&answer);
+    section(&answer, "references").clone()
 }
 
-fn codes(envelope: &Value) -> Vec<&str> {
-    envelope["warnings"]
+fn codes(labels: &Value) -> Vec<&str> {
+    labels["warnings"]
         .as_array()
         .into_iter()
         .flatten()
@@ -65,82 +65,27 @@ fn gap_paths(completeness: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// #1856: a references answer that searched no file: its note, and one warning with
-/// the same message.
-fn assert_no_file(answer: &Value, note: &str) {
-    let completeness = &answer["data"]["completeness"];
-    assert_eq!(completeness["status"], "partial", "{answer}");
-    assert_eq!(completeness["note"], note, "{answer}");
-    let warnings: Vec<_> = answer["warnings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|warning| warning["code"] == "noFileSelected")
-        .collect();
-    assert_eq!(
-        json!(warnings),
-        json!([{"code":"noFileSelected","message":note,"provenanceId":null}])
-    );
-}
-
-/// Outbound answers: filters that select no file say so and are partial (#1856); a clean file
-/// is complete and not partial; an opaque token tree makes its own file's answer partial with
-/// a located, coded gap; an unresolved import is an unproven site, not a gap.
+/// Outbound answers: a clean file is complete; an opaque token tree makes its own file's
+/// answer partial with a located, coded gap; an unresolved import is an unproven site, not a
+/// gap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reference_completeness_scopes_outbound_answers() {
     let checkout = Checkout::with_files(&files()).await;
+    let mut session = checkout.session();
+    let mut out = |path: &str| {
+        let references = file_references(&mut session, path);
+        references["meta"]["references"]["out"].clone()
+    };
 
-    // #1856: filters that select no file prove nothing: a glob or directory that isn't there,
-    // a file given as `prefix`, and `paths` outside `prefix`. The note names the filters given.
-    for (filters, named) in [
-        (json!({"paths":["nowhere/**"]}), "`paths`."),
-        (
-            json!({"prefix":"no_such_directory"}),
-            "`prefix`; `prefix` is a directory of source files.",
-        ),
-        (
-            json!({"prefix":"src/clean.rs"}),
-            "`prefix`; `prefix` is a directory of source files.",
-        ),
-        (
-            json!({"paths":["src/clean.rs"],"prefix":"web"}),
-            "`paths` and `prefix` together; `prefix` is a directory of source files.",
-        ),
-        (
-            json!({"prefix":"no_such_directory","groupBy":"directory"}),
-            "`prefix`; `prefix` is a directory of source files.",
-        ),
-        (
-            json!({"prefix":"no_such_directory","groupBy":"package"}),
-            "`prefix`; `prefix` is a directory of source files.",
-        ),
-    ] {
-        let empty = references(&checkout, filters).await;
-        let completeness = &empty["data"]["completeness"];
-        assert_eq!(completeness["status"], "partial", "{empty}");
-        assert_eq!(completeness["boundSites"], 0);
-        assert_eq!(completeness["unprovenSites"], 0);
-        assert_eq!(completeness["gapDocuments"], 0);
-        assert_eq!(completeness["limits"], json!(["structuralConventions"]));
-        assert_no_file(&empty, &format!("No indexed file matches {named}"));
-        assert_eq!(empty["partial"], true);
-        assert_eq!(codes(&empty), ["noFileSelected", "syntaxOnly"]);
-        assert_eq!(empty["data"]["semanticComplete"], false);
-    }
-
-    let clean = references(&checkout, json!({"paths":["src/clean.rs"]})).await;
+    let clean = out("src/clean.rs");
+    assert_eq!(clean["completeness"]["status"], "complete", "{clean}");
     assert_eq!(
-        clean["data"]["completeness"]["status"], "complete",
-        "{clean}"
-    );
-    assert_eq!(clean["partial"], false);
-    assert_eq!(
-        clean["data"]["completeness"]["limits"],
+        clean["completeness"]["limits"],
         json!(["structuralConventions", "rustNames"])
     );
 
-    let consumer = references(&checkout, json!({"paths":["src/consumer.rs"]})).await;
-    let completeness = &consumer["data"]["completeness"];
+    let consumer = out("src/consumer.rs");
+    let completeness = &consumer["completeness"];
     assert_eq!(completeness["status"], "partial", "{consumer}");
     assert_eq!(completeness["gapDocuments"], 1);
     assert_eq!(completeness["gaps"][0]["path"], "src/consumer.rs");
@@ -151,19 +96,16 @@ async fn reference_completeness_scopes_outbound_answers() {
         json!([{"cause":"opaqueMacros","count":1}])
     );
     assert!(completeness["boundSites"].as_u64().unwrap() > 0);
-    assert_eq!(consumer["partial"], true);
-    assert_eq!(codes(&consumer)[0], "coverageIncomplete");
 
-    let missing = references(&checkout, json!({"paths":["src/missing.rs"]})).await;
-    let completeness = &missing["data"]["completeness"];
+    let missing = out("src/missing.rs");
+    let completeness = &missing["completeness"];
     assert_eq!(completeness["gapDocuments"], 0, "{missing}");
     assert_eq!(
         completeness["unprovenSites"],
-        missing["data"]["counts"]["unresolvedSites"]
+        missing["counts"]["unresolvedSites"]
     );
     assert!(completeness["unprovenSites"].as_u64().unwrap() > 0);
     assert_eq!(completeness["status"], "partial");
-    assert_eq!(missing["partial"], true);
 }
 
 /// Inbound answers: any uncovered region in the searched sources counts, even one that
@@ -263,18 +205,38 @@ async fn reference_completeness_covers_observed_users() {
     }
 }
 
-/// Every grouping mode repeats the same whole-relation summary.
+/// The whole checkout's sums carry the same summary by app and by directory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reference_completeness_is_whole_on_every_mode() {
     let checkout = Checkout::with_files(&files()).await;
-    let file = references(&checkout, json!({})).await;
-    let whole = file["data"]["completeness"].clone();
-    assert_eq!(whole["status"], "partial", "{file}");
-    for group in ["directory", "package"] {
-        let grouped = references(&checkout, json!({"groupBy":group})).await;
-        assert_eq!(grouped["data"]["completeness"], whole, "{group}");
-        assert_eq!(grouped["partial"], file["partial"], "{group}");
-        assert_eq!(grouped["warnings"], file["warnings"], "{group}");
+    let mut session = checkout.session();
+    let mut structure = |fields: Value| {
+        let mut arguments = json!({"schemaVersion":1,"aspects":["structure"],"detail":"full"});
+        let all = arguments.as_object_mut().unwrap();
+        all.extend(fields.as_object().unwrap().clone());
+        let answer = session.explore(arguments);
+        success(&answer);
+        let structure = section(&answer, "structure");
+        (
+            structure["meta"]["references"]["out"]["completeness"].clone(),
+            structure["meta"]["labels"].clone(),
+        )
+    };
+    let (whole, labels) = structure(json!({"target":".","kind":"workspace"}));
+    assert_eq!(whole["status"], "partial", "{whole}");
+    assert_eq!(gap_paths(&whole), ["src/consumer.rs"], "{whole}");
+    assert_eq!(labels["partial"], true, "{labels}");
+    assert_eq!(codes(&labels)[0], "coverageIncomplete", "{labels}");
+    // Every source is in `src`.
+    for depth in [json!({}), json!({"depth":1})] {
+        let mut fields = json!({"target":"src","kind":"directory"});
+        let all = fields.as_object_mut().unwrap();
+        all.extend(depth.as_object().unwrap().clone());
+        assert_eq!(
+            structure(fields),
+            (whole.clone(), labels.clone()),
+            "{depth}"
+        );
     }
 }
 
@@ -294,12 +256,9 @@ async fn reference_completeness_counts_an_unread_source_as_a_gap() {
     let (identity, topology) =
         crate::mcp_protocol::published_inactive_checkout_bytes(temp.path(), &files);
     let checkout = Checkout::published(temp, identity, topology).await;
-    let unread = references(&checkout, json!({"paths":["src/unread.rs"]})).await;
-    let completeness = &unread["data"]["completeness"];
-    assert_eq!(
-        unread["data"]["partialFiles"][0]["reason"], "not_utf8",
-        "{unread}"
-    );
+    let references = file_references(&mut checkout.session(), "src/unread.rs");
+    let unread = &references["meta"]["references"]["out"];
+    let completeness = &unread["completeness"];
     assert_eq!(completeness["status"], "partial", "{unread}");
     assert_eq!(completeness["gapDocuments"], 1);
     assert_eq!(
@@ -310,8 +269,9 @@ async fn reference_completeness_counts_an_unread_source_as_a_gap() {
         completeness["gapCauses"],
         json!([{"cause":"notUtf8","count":1}])
     );
-    assert_eq!(unread["partial"], true);
-    assert_eq!(codes(&unread)[0], "coverageIncomplete");
+    let labels = &references["meta"]["labels"];
+    assert_eq!(labels["partial"], true);
+    assert_eq!(codes(labels)[0], "coverageIncomplete");
 }
 
 /// An unresolved site in one of the destinations' own files can be a missing row of the
@@ -402,31 +362,6 @@ async fn reference_completeness_first_rows_keep_partial_and_complete() {
         }
         assert!(marked, "{target} has an outgoing row");
     }
-}
-
-/// #1856: `app` narrows with the other filters, and an empty index has no file to select.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reference_completeness_without_a_file_covers_apps_and_an_empty_index() {
-    let checkout = Checkout::new().await;
-    let web = references(&checkout, json!({"app":"web","paths":["web/**"]})).await;
-    assert!(!codes(&web).contains(&"noFileSelected"), "{web}");
-    let none = references(&checkout, json!({"app":"web","paths":["src/**"]})).await;
-    assert_no_file(&none, "No indexed file matches `paths` and `app` together.");
-    let none = references(
-        &checkout,
-        json!({"app":"web","paths":["src/**"],"prefix":"src"}),
-    )
-    .await;
-    assert_no_file(
-        &none,
-        "No indexed file matches `paths`, `prefix` and `app` together; `prefix` is a directory of source files.",
-    );
-
-    let empty = Checkout::with_files(&[("README.md", "nothing to index\n")]).await;
-    assert_no_file(
-        &references(&empty, json!({})).await,
-        "The index has no files.",
-    );
 }
 
 /// #1856: Explore's `paths` select sources after the target resolves. A relation they leave no
@@ -691,8 +626,7 @@ fn warned(labels: &Value, code: &str) -> Vec<Value> {
         .collect()
 }
 
-/// #1863: over an index without files, no Explore relation is complete. Without `paths`, the
-/// workspace's says what the whole references answer says.
+/// #1863: over an index without files, no Explore relation is complete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_relations_over_an_empty_index_are_not_complete() {
     let empty = Checkout::with_files(&[
@@ -703,7 +637,6 @@ async fn explore_relations_over_an_empty_index_are_not_complete() {
         ),
     ])
     .await;
-    let whole = references(&empty, json!({"groupBy":"package"})).await;
     let mut session = empty.session();
     for (target, kind, aspect, views) in [
         (".", "workspace", "structure", &["out"][..]),
@@ -732,9 +665,10 @@ async fn explore_relations_over_an_empty_index_are_not_complete() {
                 assert_eq!(completeness["status"], "partial", "{answer}");
                 assert_eq!(completeness["note"], "The index has no files.", "{answer}");
                 assert_eq!(completeness["truncated"], false, "{answer}");
-                if kind == "workspace" && paths == json!([]) {
-                    assert_eq!(completeness, &whole["data"]["completeness"], "{answer}");
+                for count in ["boundSites", "unprovenSites", "gapDocuments"] {
+                    assert_eq!(completeness[count], 0, "{answer}");
                 }
+                assert_eq!(completeness["limits"], json!(["structuralConventions"]));
             }
             let none = json!({"code":"noFileSelected","message":"The index has no files.",
                 "provenanceId":null});

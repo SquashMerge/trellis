@@ -98,7 +98,7 @@ fn mcp_reads_check_the_producer_binding_once_per_request() {
         store
             .evidence_response()
             .unwrap()
-            .mcp_find("f0", 20, Some(pin))
+            .mcp_find_in("f0", 20, Some(pin), None)
             .unwrap()
             .symbols
             .into_iter()
@@ -138,12 +138,13 @@ fn mcp_reads_check_the_producer_binding_once_per_request() {
         store
             .evidence_response()
             .unwrap()
-            .mcp_outgoing(
+            .mcp_native_outgoing(
                 &id,
-                20,
                 Some(pin),
+                None,
                 &|| now,
                 now + std::time::Duration::from_secs(5),
+                &mut || Ok(()),
             )
             .unwrap()
             .unwrap()
@@ -228,9 +229,10 @@ fn incoming_reads_each_selected_source_once_for_repeated_callers() {
         store
             .evidence_response()
             .unwrap()
-            .mcp_incoming_with_lines(&target.syntax_id, 20, Some(pin))
+            .mcp_native_incoming(&target.syntax_id, Some(pin), None, None, &mut || Ok(()))
             .unwrap()
             .unwrap()
+            .relation
     });
     assert_eq!(incoming.calls.len(), 5);
     assert!(incoming.calls.iter().all(|call| {
@@ -300,9 +302,10 @@ fn rust_lookup_keys_reuse_the_checked_source_for_sid_answers() {
         store
             .evidence_response()
             .unwrap()
-            .mcp_incoming_with_lines(&target.syntax_id, 20, Some(pin))
+            .mcp_native_incoming(&target.syntax_id, Some(pin), None, None, &mut || Ok(()))
             .unwrap()
             .unwrap()
+            .relation
     });
     assert_eq!(incoming.calls.len(), 2);
     assert_eq!(counts.source_reads, 1);

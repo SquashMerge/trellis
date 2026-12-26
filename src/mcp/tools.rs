@@ -642,9 +642,6 @@ fn details(code: &str) -> (&'static str, bool) {
             "Architecture is being computed for this revision; retry shortly",
             true,
         ),
-        // #1376 part 2: retryable only while the workspace catches up, which the envelope
-        // sets once it knows.
-        "patch_conflict" => ("The patch does not apply at the admitted head", false),
         _ => ("Store is unavailable", false),
     }
 }

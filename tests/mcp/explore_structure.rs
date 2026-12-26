@@ -197,10 +197,8 @@ async fn explore_structure_equals_the_grouped_references() {
     );
     // An unresolved import is a row without a target.
     assert!(apps.iter().any(|row| row["target"].is_null()), "{apps:?}");
-    // #1688: one completeness, the grouped answer's own.
     let header = &meta["references"]["out"];
     assert_eq!(header["counts"], package["counts"]);
-    assert_eq!(header["completeness"], package["completeness"]);
     assert!(header.get("groupBy").is_none());
     assert_eq!(whole["truncated"], false);
     assert_eq!(

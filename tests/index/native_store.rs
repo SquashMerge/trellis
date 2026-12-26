@@ -4244,7 +4244,7 @@ fn caller() { Self::target(); module::target(); Type::target(); Type::<u8>::targ
     drop(db);
     let read = store.evidence_response().unwrap();
     let selected = read
-        .mcp_find("target", 20, Some(pin))
+        .mcp_find_in("target", 20, Some(pin), None)
         .unwrap()
         .symbols
         .into_iter()
@@ -4255,9 +4255,10 @@ fn caller() { Self::target(); module::target(); Type::target(); Type::<u8>::targ
         .unwrap()
         .declaration;
     let incoming = read
-        .mcp_incoming_with_lines(&selected.syntax_id, 20, Some(pin))
+        .mcp_native_incoming(&selected.syntax_id, Some(pin), None, None, &mut || Ok(()))
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .relation;
     assert_eq!(incoming.calls.len(), 6);
     assert!(
         incoming
@@ -4341,9 +4342,10 @@ fn rust_scoped_non_identifier_name_has_no_verified_token_or_incoming_match() {
     drop(db);
     let read = store.evidence_response().unwrap();
     let incoming = read
-        .mcp_incoming_with_lines(&selected_id, 20, Some(pin))
+        .mcp_native_incoming(&selected_id, Some(pin), None, None, &mut || Ok(()))
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .relation;
     assert_eq!(incoming.same_name_declarations, 1);
     assert!(incoming.calls.is_empty());
     read.finish(()).unwrap();
@@ -4384,7 +4386,7 @@ fn incoming_read_keeps_reverse_roles_scope_and_required_lines() {
     .unwrap();
     let read = store.evidence_response().unwrap();
     let target = read
-        .mcp_find("Target", 20, Some(pin))
+        .mcp_find_in("Target", 20, Some(pin), None)
         .unwrap()
         .symbols
         .into_iter()
@@ -4396,12 +4398,12 @@ fn incoming_read_keeps_reverse_roles_scope_and_required_lines() {
         .declaration;
     assert_eq!(target.role, DeclarationRole::Production);
     let incoming = read
-        .mcp_incoming_with_lines(&target.syntax_id, 3, Some(pin))
+        .mcp_native_incoming(&target.syntax_id, Some(pin), None, None, &mut || Ok(()))
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .relation;
     assert_eq!(incoming.same_name_declarations, 2);
-    assert!(incoming.has_more);
-    assert_eq!(incoming.calls.len(), 3);
+    assert!(!incoming.has_more);
     assert_eq!(incoming.calls[0].caller.syntax_id, target.syntax_id);
     assert_eq!(incoming.calls[0].call.document.path, "flow.js");
     assert_eq!(incoming.calls[1].caller.name.as_deref(), Some("Other"));
@@ -4414,13 +4416,9 @@ fn incoming_read_keeps_reverse_roles_scope_and_required_lines() {
                 && call.source.lines.is_some()
                 && call.call.owner_syntax_id == call.caller.syntax_id)
     );
-    let all = read
-        .mcp_incoming_with_lines(&target.syntax_id, 20, Some(pin))
-        .unwrap()
-        .unwrap();
-    assert!(!all.has_more);
     assert_eq!(
-        all.calls
+        incoming
+            .calls
             .iter()
             .map(|c| c.call.document.path.as_str())
             .collect::<Vec<_>>(),
@@ -4433,11 +4431,14 @@ fn incoming_read_keeps_reverse_roles_scope_and_required_lines() {
             "near.test.js"
         ]
     );
-    assert_eq!(all.calls.last().unwrap().caller.role, DeclarationRole::Test);
-    assert_eq!(all.scope[3][0], 5);
-    assert!(all.scope[..3].iter().all(|counts| *counts == [0; 5]));
+    assert_eq!(
+        incoming.calls.last().unwrap().caller.role,
+        DeclarationRole::Test
+    );
+    assert_eq!(incoming.scope[3][0], 5);
+    assert!(incoming.scope[..3].iter().all(|counts| *counts == [0; 5]));
     let java = read
-        .mcp_find("Demo", 20, Some(pin))
+        .mcp_find_in("Demo", 20, Some(pin), None)
         .unwrap()
         .symbols
         .into_iter()
@@ -4445,9 +4446,10 @@ fn incoming_read_keeps_reverse_roles_scope_and_required_lines() {
         .unwrap()
         .declaration;
     let no_calls = read
-        .mcp_incoming_with_lines(&java.syntax_id, 20, Some(pin))
+        .mcp_native_incoming(&java.syntax_id, Some(pin), None, None, &mut || Ok(()))
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .relation;
     assert!(no_calls.calls.is_empty());
     assert_eq!(no_calls.same_name_declarations, 1);
     assert_eq!(no_calls.scope[0][0], 1);
@@ -4457,11 +4459,17 @@ fn incoming_read_keeps_reverse_roles_scope_and_required_lines() {
         index_revision: pin.index_revision,
     };
     assert!(
-        read.mcp_incoming_with_lines("sid:v1:00000000000000000000000000000000", 1, Some(wrong))
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("revision conflict")
+        read.mcp_native_incoming(
+            "sid:v1:00000000000000000000000000000000",
+            Some(wrong),
+            None,
+            None,
+            &mut || Ok(())
+        )
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("revision conflict")
     );
     read.finish(()).unwrap();
     drop(state);
@@ -4497,7 +4505,10 @@ fn incoming_read_scope_counts_and_null_key_are_not_call_hits() {
     )
     .unwrap();
     let before = store.evidence_response().unwrap();
-    let symbols = before.mcp_find("sid:v1:", 50, Some(pin)).unwrap().symbols;
+    let symbols = before
+        .mcp_find_in("sid:v1:", 50, Some(pin), None)
+        .unwrap()
+        .symbols;
     let target = symbols
         .iter()
         .find(|s| s.declaration.name.as_deref() == Some("Target"))
@@ -4521,9 +4532,10 @@ fn incoming_read_scope_counts_and_null_key_are_not_call_hits() {
         .unwrap();
     let read = store.evidence_response().unwrap();
     let incoming = read
-        .mcp_incoming_with_lines(&target, 20, Some(pin))
+        .mcp_native_incoming(&target, Some(pin), None, None, &mut || Ok(()))
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .relation;
     assert_eq!(
         incoming
             .calls
@@ -4536,9 +4548,10 @@ fn incoming_read_scope_counts_and_null_key_are_not_call_hits() {
     assert!(incoming.scope[..3].iter().all(|row| *row == [0; 5]));
     assert_eq!(incoming.same_name_declarations, 1);
     let empty = read
-        .mcp_incoming_with_lines(&anonymous, 20, Some(pin))
+        .mcp_native_incoming(&anonymous, Some(pin), None, None, &mut || Ok(()))
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .relation;
     assert_eq!(empty.same_name_declarations, 0);
     assert!(empty.calls.is_empty());
     assert!(!empty.has_more);
@@ -4571,7 +4584,7 @@ fn incoming_read_excludes_other_language_and_prior_revision() {
     .unwrap();
     let old = store.evidence_response().unwrap();
     let old_target = old
-        .mcp_find("Target", 20, Some(old_pin))
+        .mcp_find_in("Target", 20, Some(old_pin), None)
         .unwrap()
         .symbols
         .into_iter()
@@ -4583,9 +4596,10 @@ fn incoming_read_excludes_other_language_and_prior_revision() {
         .declaration
         .syntax_id;
     assert_eq!(
-        old.mcp_incoming_with_lines(&old_target, 20, Some(old_pin))
+        old.mcp_native_incoming(&old_target, Some(old_pin), None, None, &mut || Ok(()))
             .unwrap()
             .unwrap()
+            .relation
             .calls
             .len(),
         1
@@ -4595,7 +4609,7 @@ fn incoming_read_excludes_other_language_and_prior_revision() {
     let pin = publish(&store, root.path(), &cancel, old_pin, &leader).unwrap();
     let read = store.evidence_response().unwrap();
     let current = read
-        .mcp_find("Target", 20, Some(pin))
+        .mcp_find_in("Target", 20, Some(pin), None)
         .unwrap()
         .symbols
         .into_iter()
@@ -4607,21 +4621,23 @@ fn incoming_read_excludes_other_language_and_prior_revision() {
         .declaration
         .syntax_id;
     assert!(
-        read.mcp_incoming_with_lines(&current, 20, Some(pin))
+        read.mcp_native_incoming(&current, Some(pin), None, None, &mut || Ok(()))
             .unwrap()
             .unwrap()
+            .relation
             .calls
             .is_empty()
     );
     assert_eq!(
-        read.mcp_incoming_with_lines(&current, 20, Some(pin))
+        read.mcp_native_incoming(&current, Some(pin), None, None, &mut || Ok(()))
             .unwrap()
             .unwrap()
+            .relation
             .same_name_declarations,
         1
     );
     assert!(
-        read.mcp_incoming_with_lines(&current, 20, Some(old_pin))
+        read.mcp_native_incoming(&current, Some(old_pin), None, None, &mut || Ok(()))
             .err()
             .unwrap()
             .to_string()
@@ -4651,7 +4667,7 @@ fn incoming_read_rejects_mismatched_indexed_call_language() {
     .unwrap();
     let first = store.evidence_response().unwrap();
     let target = first
-        .mcp_find("Target", 20, Some(pin))
+        .mcp_find_in("Target", 20, Some(pin), None)
         .unwrap()
         .symbols
         .into_iter()
@@ -4661,9 +4677,10 @@ fn incoming_read_rejects_mismatched_indexed_call_language() {
         .syntax_id;
     assert_eq!(
         first
-            .mcp_incoming_with_lines(&target, 20, Some(pin))
+            .mcp_native_incoming(&target, Some(pin), None, None, &mut || Ok(()))
             .unwrap()
             .unwrap()
+            .relation
             .calls
             .len(),
         1
@@ -4677,7 +4694,7 @@ fn incoming_read_rejects_mismatched_indexed_call_language() {
         .unwrap();
     let read = store.evidence_response().unwrap();
     let error = read
-        .mcp_incoming_with_lines(&target, 20, Some(pin))
+        .mcp_native_incoming(&target, Some(pin), None, None, &mut || Ok(()))
         .err()
         .unwrap();
     assert!(
@@ -4735,7 +4752,7 @@ fn incoming_read_non_root_directory_does_not_rank_descendants_as_siblings() {
     .unwrap();
     let read = store.evidence_response().unwrap();
     let target = read
-        .mcp_find("Target", 20, Some(pin))
+        .mcp_find_in("Target", 20, Some(pin), None)
         .unwrap()
         .symbols
         .into_iter()
@@ -4744,9 +4761,10 @@ fn incoming_read_non_root_directory_does_not_rank_descendants_as_siblings() {
         .declaration
         .syntax_id;
     let incoming = read
-        .mcp_incoming_with_lines(&target, 20, Some(pin))
+        .mcp_native_incoming(&target, Some(pin), None, None, &mut || Ok(()))
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .relation;
     assert_eq!(
         incoming
             .calls
@@ -4760,7 +4778,7 @@ fn incoming_read_non_root_directory_does_not_rank_descendants_as_siblings() {
 
 #[test]
 #[cfg(feature = "test-support")]
-fn incoming_read_invalid_role_after_limited_valid_hits_fails_typed() {
+fn incoming_read_invalid_role_after_valid_hits_fails_typed() {
     let (_state, root, store, cancel) = fixture();
     fs::write(root.path().join("target.js"), "function Target() {}\n").unwrap();
     for n in 0..4 {
@@ -4786,7 +4804,7 @@ fn incoming_read_invalid_role_after_limited_valid_hits_fails_typed() {
     .unwrap();
     let initial = store.evidence_response().unwrap();
     let target = initial
-        .mcp_find("Target", 20, Some(pin))
+        .mcp_find_in("Target", 20, Some(pin), None)
         .unwrap()
         .symbols
         .into_iter()
@@ -4796,23 +4814,21 @@ fn incoming_read_invalid_role_after_limited_valid_hits_fails_typed() {
         .syntax_id;
     assert_eq!(
         initial
-            .mcp_incoming_with_lines(&target, 2, Some(pin))
+            .mcp_native_incoming(&target, Some(pin), None, None, &mut || Ok(()))
             .unwrap()
             .unwrap()
+            .relation
             .calls
             .len(),
-        2
+        5
     );
     drop(initial);
     store
         .mcp_corrupt_caller_role_for_tests(&leader, "BadCaller")
         .unwrap();
     let read = store.evidence_response().unwrap();
-    let outcome = read.mcp_incoming_with_lines(&target, 2, Some(pin));
-    assert!(
-        outcome.is_err(),
-        "malformed keyed role must fail despite the limit"
-    );
+    let outcome = read.mcp_native_incoming(&target, Some(pin), None, None, &mut || Ok(()));
+    assert!(outcome.is_err(), "a malformed role must fail");
     let error = outcome.err().unwrap();
     assert!(
         format!("{error:#}").contains("invalid declaration role"),
@@ -4859,7 +4875,7 @@ fn incoming_read_separates_two_valid_source_set_roots() {
         .unwrap();
         let read = store.evidence_response().unwrap();
         let target = read
-            .mcp_find("Target", 20, Some(pin))
+            .mcp_find_in("Target", 20, Some(pin), None)
             .unwrap()
             .symbols
             .into_iter()
@@ -4868,9 +4884,10 @@ fn incoming_read_separates_two_valid_source_set_roots() {
             .declaration
             .syntax_id;
         let result = read
-            .mcp_incoming_with_lines(&target, 20, Some(pin))
+            .mcp_native_incoming(&target, Some(pin), None, None, &mut || Ok(()))
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .relation;
         source_sets.push(
             result
                 .selected
@@ -4957,10 +4974,11 @@ fn incoming_four_languages_restrict_to_measured_name_and_order_near_before_test(
         .unwrap();
         let read = store.evidence_response().unwrap();
         let selected = read
-            .mcp_find(
+            .mcp_find_in(
                 if extension == "java" { "go" } else { "target" },
                 20,
                 Some(pin),
+                None,
             )
             .unwrap()
             .symbols
@@ -4973,9 +4991,10 @@ fn incoming_four_languages_restrict_to_measured_name_and_order_near_before_test(
             .unwrap()
             .declaration;
         let incoming = read
-            .mcp_incoming_with_lines(&selected.syntax_id, 20, Some(pin))
+            .mcp_native_incoming(&selected.syntax_id, Some(pin), None, None, &mut || Ok(()))
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .relation;
         let paths: Vec<_> = incoming
             .calls
             .iter()

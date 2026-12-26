@@ -524,13 +524,17 @@ async fn explore_rules_instance_sums_references_by_declaration() {
             "Cargo.toml",
             "[package]\nname = \"srv\"\nversion = \"0.1.0\"\n",
         ),
-        ("src/lib.rs", "mod app;\nmod db;\n"),
+        ("src/lib.rs", "mod app;\nmod both;\nmod db;\n"),
         ("src/db.rs", "pub fn save() {}\n"),
         ("src/app.rs", &source),
         (
+            "src/both.rs",
+            "use crate::gone::thing;\npub fn both() { crate::db::save(); }\n",
+        ),
+        (
             ".trellis/rules.toml",
             "version = 1\n[layers.db]\norder = 1\npaths = [\"src/db.rs\"]\n\
-             [layers.app]\norder = 2\npaths = [\"src/app.rs\"]\n",
+             [layers.app]\norder = 2\npaths = [\"src/app.rs\", \"src/both.rs\"]\n",
         ),
     ])
     .await;
@@ -700,15 +704,40 @@ async fn explore_rules_instance_sums_references_by_declaration() {
     assert_eq!(compact, expected);
     assert_eq!(compact_tests, [owned("tests::check", 1)]);
 
-    // Without the row's destination there is no such instance, and the message says what to pass.
-    let answer = explore(
-        &mut session,
-        json!({"schemaVersion":1,"target":"$layers","kind":"rule",
-            "instance":{"target":row["target"],"groupBy":"declaration"}}),
-    );
-    assert_eq!(answer["error"]["code"], "not_found", "{answer}");
+    // Without a destination: a target whose rows all have one asks for it, one without rows is
+    // not found, and one that also has a row without a destination answers with that row.
+    let mut without = |target: &Value| {
+        explore(
+            &mut session,
+            json!({"schemaVersion":1,"target":"$layers","kind":"rule","detail":"full",
+                "instance":{"target":target,"groupBy":"declaration"}}),
+        )
+    };
+    let answer = without(&row["target"]);
+    assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
     let message = answer["error"]["message"].as_str().unwrap();
     assert!(message.contains("`destination`"), "{message}");
+    let answer = without(&row["destination"]);
+    assert_eq!(answer["error"]["code"], "not_found", "{answer}");
+    let both: Vec<_> = rows(section(&listed, "rules"), "rule_instance")
+        .into_iter()
+        .filter(|row| row["target"]["path"] == "src/both.rs")
+        .collect();
+    let unresolved = both
+        .iter()
+        .find(|row| row["destination"].is_null())
+        .unwrap_or_else(|| panic!("no unresolved instance: {listed}"));
+    assert!(
+        both.iter()
+            .any(|row| row["destination"]["path"] == "src/db.rs")
+    );
+    let answer = without(&unresolved["target"]);
+    success(&answer);
+    let explained = rows(section(&answer, "rules"), "rule_instance");
+    assert_eq!(explained.len(), 1, "{answer}");
+    assert!(explained[0]["destination"].is_null(), "{answer}");
+    assert_eq!(explained[0]["declarationGroups"]["referenceCount"], 1);
+
     let mut past = json!({"schemaVersion":1,"target":"$layers","kind":"rule",
         "instance":instance,"aspects":["rules"],"offset":total + 1});
     let answer = explore(&mut session, past.clone());

@@ -12,7 +12,6 @@ use std::{
 };
 use tempfile::{Builder, TempDir};
 use trellis::{
-    graph_query::GraphQuery,
     indexer::IndexOptions,
     model::{DocumentSemanticStatus, IndexPin, IndexStatus, SemanticReimport, SemanticStatus},
     store::{
@@ -398,47 +397,41 @@ fn relabel_status_applies_labels_after_the_committed_status() {
     assert_eq!(rows, committed);
 }
 
-/// The call-graph boundary is committed: the labels never reach it.
+/// A call's boundary is committed: the labels never reach it.
 #[test]
-fn graph_query_boundary_stays_needs_reimport_with_labels_set() {
+fn a_calls_boundary_stays_needs_reimport_with_labels_set() {
     let (world, head) = stale_world();
     let (native, _) = world.store.retained_native_snapshot_at(head).unwrap();
-    let root = native
+    let run = native
         .declarations
         .iter()
         .find(|declaration| declaration.name.as_deref() == Some("run"))
-        .unwrap()
-        .syntax_id
-        .clone();
-    let query = GraphQuery {
-        root_syntax_id: root,
-        semantic_producer_id: Some(PRODUCER.into()),
-        depth: 2,
-        max_nodes: 20,
-        max_calls: 20,
-        include_external: true,
-        include_tests: true,
-        app_paths: None,
-    };
+        .unwrap();
     let ask = |labels: AutoRunLabels| {
-        world
+        let read = world
             .store
             .evidence_response()
             .unwrap()
             .with_auto_run_labels(labels)
-            .graph_query(&query, Some(head), &mut || Ok(()))
-            .unwrap()
-            .outcome
-            .unwrap()
+            .mcp_native_call_semantics(
+                Some(PRODUCER),
+                &run.document,
+                &native.calls,
+                [&*run.document],
+                &mut || Ok(()),
+            )
+            .unwrap();
+        (read.documents, format!("{:?}", read.calls))
     };
     let committed = ask(AutoRunLabels::default());
+    assert!(!committed.0.is_empty());
     assert!(
         committed
-            .semantic_projections
+            .0
             .iter()
-            .any(|projection| projection.semantic_status == SemanticStatus::NeedsReimport),
+            .all(|document| document.projection.semantic_status == SemanticStatus::NeedsReimport),
         "{:?}",
-        committed.semantic_projections
+        committed.0
     );
     assert_eq!(ask(catching_up()), committed);
     assert_eq!(ask(failed()), committed);

@@ -122,7 +122,8 @@ pub(super) fn failed(id: &Value, error: anyhow::Error) -> anyhow::Result<Value> 
         failure["error"]["code"].as_str(),
         // #1705: `not_found` is an explained rule instance that does not exist.
         Some("invalid_rules" | "rules_not_found" | "bounded_work" | "not_found")
-    ) {
+    ) || failure["error"]["message"] == super::architecture::NO_DESTINATION
+    {
         Ok(failure)
     } else {
         Err(error)
