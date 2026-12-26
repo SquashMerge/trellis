@@ -98,9 +98,10 @@ fn without_importers_rows(short: &Value, whole: &Value) -> Value {
             left_out.insert(field.to_owned(), json!(count));
         }
     }
+    // Both details count positions in the full list, the rows left out included.
     let after = short["page"]["nextOffset"]
         .as_u64()
-        .map_or(kept.len(), |next| next as usize);
+        .map_or(kept.len(), |next| next as usize - dropped.len());
     let complete = whole["page"]["offset"] == 0 && whole["page"]["nextOffset"].is_null();
     let (files, left_out) = if complete {
         let files = json!({"total":importing(&kept),"omitted":importing(&kept[after..])});
@@ -108,20 +109,19 @@ fn without_importers_rows(short: &Value, whole: &Value) -> Value {
     } else {
         (header["files"].clone(), header["fullDetailOnly"].clone())
     };
-    whole["page"]["total"] = json!(
-        whole["page"]["total"].as_u64().unwrap()
-            - ["modules", "externalPackages"]
-                .map(|field| left_out[field].as_u64().unwrap_or(0))
-                .iter()
-                .sum::<u64>()
-    );
     whole["meta"]["references"]["in"]["files"] = files;
     whole["meta"]["references"]["in"]["fullDetailOnly"] = left_out;
-    if let Some(next) = whole["page"]["nextOffset"].as_u64() {
-        whole["page"]["nextOffset"] = json!(next - dropped.len() as u64);
-    }
     whole["rows"] = Value::Array(kept);
     whole
+}
+
+/// How many positions of the list a compact page steps over (#1957).
+pub(super) fn left_out(page: &Value) -> usize {
+    let counts = &page["meta"]["references"]["in"]["fullDetailOnly"];
+    ["modules", "externalPackages"]
+        .iter()
+        .map(|field| counts[*field].as_u64().unwrap_or(0) as usize)
+        .sum()
 }
 
 /// How many files have a row with `view:"in"`.

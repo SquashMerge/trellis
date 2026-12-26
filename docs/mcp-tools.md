@@ -75,7 +75,7 @@ Inspect one literal entity across independently paged sections. Replaces per-ent
   - `rule`: `["rules"]`
 - **`paths`** (optional): anchored source path globs scoping relation sources (`M ∩ S`). Destinations are never filtered; `workspace` `declaration` ignores `paths`.
 - **`limit`** (optional): `1`–`50`. Rows per page: `6` by default for `callers` and `callees`, `20` for other sections. For a `workspace` `declaration` it counts the app rows and the row for files in no app, which are listed by file count, largest first; `meta.workspace.apps` says how many apps there are (`total`) and how many come after the page (`omitted`). Pass `expectedBasis` with an `offset` there, because an added file can change the order between two pages. Three cases differ: in `references` it is the number of sample sites per edge (default `5`), in `rules` it counts only finding rows, and with a rule `instance` it is the number of evidence samples (default `5`).
-- **`offset`** (optional): `0`+. Requires **exactly one** explicit aspect. For `metrics`, `offset > 0` requires `expectedBasis`. Use it only with the `detail` it came from: the full `references` list has more rows.
+- **`offset`** (optional): `0`+. Requires **exactly one** explicit aspect. For `metrics`, `offset > 0` requires `expectedBasis`.
 - **`detail`** (optional): `"compact"` (default) or `"full"`. In compact mode, apply `meta.defaults` first; any other omitted field has nothing to report (`freshness: "fresh"`, `boundaryReason: "none"`, `disposition: "resolved"`, `partial: false`, `catchingUp: false`, empty `warnings` and `semanticStatus`). Pass `"full"` for internal IDs, byte ranges, proofs, provenance, coverage tables, full warning messages, and, for the `workspace`, the server's limits, the search model's configuration, and a row for each language without files (compact answers name those in `meta.workspace.languagesWithoutFiles`).
 - **`metric`** (optional): `"cognitive"` (default), `"cyclomatic"`, `"loc"`, or `"parameters"`. Valid only when `aspects` includes `"metrics"`.
 - **`depth`** (optional): `1`–`32`. Valid only when `aspects` includes `"structure"`; omitted groups by full directory path.
@@ -180,10 +180,12 @@ Compact answer (`structuredContent`, or `content[0].text` with `--text-results`)
 
 ### Files that use the target (`references`)
 
-Rows with `view: "in"` are the files that use the target. In a compact answer, `meta.references.in` says what isn't on the page:
+Rows with `view: "out"` are what the target uses, and come first. In a compact answer, rows with `view: "in"` are the files that use the target, and `meta.references.in` says what isn't on the page:
 
-- **`files`**: how many files use the target (`total`), and how many of them have rows after this page (`omitted`). If some do, the answer has `truncated: true`; pass `page.nextOffset` as `offset` to go on.
-- **`fullDetailOnly`**: how many rows about the modules and packages those files use were left out. `detail: "full"` lists them.
+- **`files`**: how many files use the target (`total`), and how many of them have rows after this page (`omitted`), even if another row of that file was already shown. If any do, the answer has `truncated: true`; pass `page.nextOffset` as `offset` to go on.
+- **`fullDetailOnly`**: how many rows were left out that describe the importing files, the target, and the other modules and the packages those files use. `detail: "full"` lists them.
+
+Offsets count positions in the full list, so you can change `detail` between two pages, and a compact page can have fewer rows than its offsets suggest.
 
 ### Markers and warnings in an answer
 

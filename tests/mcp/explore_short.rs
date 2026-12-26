@@ -77,15 +77,7 @@ pub(super) fn compare(
     success(&compact);
     success(&full);
     for field in ["partial", "truncated"] {
-        let page = |answer: &Value| {
-            let mut page = answer["data"]["sections"][0]["page"].clone();
-            // Full detail alone lists what the importing files use (#1957).
-            if page["nextOffset"].is_null() {
-                page["total"] = json!(null);
-            }
-            page
-        };
-        if page(&compact) == page(&full) {
+        if compact["data"]["sections"][0]["page"] == full["data"]["sections"][0]["page"] {
             assert_eq!(
                 compact.get(field).unwrap_or(&json!(false)),
                 &full[field],
@@ -974,8 +966,8 @@ fn text(answer: &Value) -> usize {
 fn follow(session: &mut Session, mut arguments: Value) -> Vec<Value> {
     arguments["schemaVersion"] = json!(1);
     let mut all = Vec::new();
+    arguments["offset"] = json!(0);
     loop {
-        arguments["offset"] = json!(all.len());
         if !all.is_empty() && arguments.get("expectedBasis").is_none() {
             panic!("a continuation needs its basis");
         }
@@ -993,12 +985,18 @@ fn follow(session: &mut Session, mut arguments: Value) -> Vec<Value> {
         );
         all.extend(expanded_rows(page));
         let next = &page["page"]["nextOffset"];
+        // The positions of the rows only full detail has count too (#1957).
+        let left_out = explore_restore::left_out(page);
         if next.is_null() {
-            assert_eq!(page["page"]["total"], all.len());
+            assert_eq!(page["page"]["total"], all.len() + left_out);
             return all;
         }
         assert!(!rows.is_empty(), "{answer}");
-        assert_eq!(*next, all.len());
+        assert!(
+            *next == all.len() || *next == all.len() + left_out,
+            "{answer}"
+        );
+        arguments["offset"] = next.clone();
     }
 }
 
@@ -1063,9 +1061,13 @@ async fn explore_short_text_pages_fit_and_reach_every_row() {
         for page in answer["data"]["sections"].as_array().unwrap() {
             let count = page["rows"].as_array().unwrap().len();
             let next = &page["page"]["nextOffset"];
-            assert!(next.is_null() || *next == count, "{page}");
+            let left_out = explore_restore::left_out(page);
+            assert!(
+                next.is_null() || *next == count || *next == count + left_out,
+                "{page}"
+            );
             if next.is_null() {
-                assert_eq!(page["page"]["total"], count, "{page}");
+                assert_eq!(page["page"]["total"], count + left_out, "{page}");
             }
         }
     }
@@ -1133,14 +1135,15 @@ async fn explore_short_text_pages_take_a_large_row_and_page_candidates() {
 fn follow_any(session: &mut Session, mut arguments: Value) -> Vec<Value> {
     arguments["schemaVersion"] = json!(1);
     let mut all = Vec::new();
+    arguments["offset"] = json!(0);
     loop {
-        arguments["offset"] = json!(all.len());
         let answer = session.explore(arguments.clone());
         success(&answer);
         arguments["expectedBasis"] = answer["basis"].clone();
         let page = &answer["data"]["sections"][0];
         all.extend(expanded_rows(page));
-        if page["page"]["nextOffset"].is_null() {
+        arguments["offset"] = page["page"]["nextOffset"].clone();
+        if arguments["offset"].is_null() {
             return all;
         }
     }

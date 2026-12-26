@@ -6,7 +6,7 @@ use crate::store::mcp_read::{
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 pub(super) fn labels() -> Value {
     json!({"warnings":[],"semanticStatus":[],"partial":false,
@@ -45,7 +45,7 @@ pub(super) enum Rows {
         fixed: Vec<Value>,
         apps: Vec<Value>,
     },
-    References(Vec<Value>),
+    References(References),
     Structure(super::structure::Structure),
     Source(Option<crate::store::mcp_read::McpSourceLines>),
     Declarations {
@@ -78,6 +78,81 @@ pub(super) enum Rows {
         /// page: the pages count its groups.
         groups: Option<RuleGroups>,
     },
+}
+
+/// A `references` section's rows: outgoing, then incoming. Both detail modes count positions in
+/// the full list. A compact section leaves out the module and package rows that the incoming
+/// ones start with, and steps over their positions (#1957).
+pub(super) struct References {
+    rows: Vec<Value>,
+    /// The positions of the rows left out.
+    left_out: std::ops::Range<usize>,
+    /// The index of each importing file's last row, in a compact section.
+    files: Vec<usize>,
+    /// The position the call asked for.
+    requested: usize,
+}
+
+impl References {
+    /// `header` is a compact section's incoming header, which counts what is left out.
+    pub fn new(
+        mut rows: Vec<Value>,
+        mut incoming: Vec<Value>,
+        requested: usize,
+        header: Option<&mut Value>,
+    ) -> Self {
+        let start = rows.len();
+        let mut list = Self {
+            rows: Vec::new(),
+            left_out: start..start,
+            files: Vec::new(),
+            requested,
+        };
+        if let Some(header) = header {
+            let mut counts = serde_json::Map::new();
+            let supports = incoming.iter().map_while(|row| match row["type"].as_str() {
+                Some("reference_module") => Some("modules"),
+                Some("reference_external_package") => Some("externalPackages"),
+                _ => None,
+            });
+            for field in supports {
+                let count = counts.get(field).and_then(Value::as_u64).unwrap_or(0);
+                counts.insert(field.to_owned(), json!(count + 1));
+                list.left_out.end += 1;
+            }
+            incoming.drain(..list.left_out.len());
+            let mut last = BTreeMap::new();
+            for (index, row) in incoming.iter().enumerate() {
+                if let Some(path) = row["row"]["value"]["source"]["path"].as_str() {
+                    last.insert(path, start + index);
+                }
+            }
+            list.files = last.into_values().collect();
+            header["fullDetailOnly"] = Value::Object(counts);
+        }
+        rows.append(&mut incoming);
+        list.rows = rows;
+        list
+    }
+
+    /// The index of the first row at or after the requested position.
+    pub fn start(&self) -> usize {
+        let std::ops::Range { start, end } = self.left_out;
+        if self.requested < end {
+            self.requested.min(start)
+        } else {
+            self.requested - (end - start)
+        }
+    }
+
+    /// The position of the row at `index`, or of the list's end.
+    fn position(&self, index: usize) -> usize {
+        if index < self.left_out.start {
+            index
+        } else {
+            index + self.left_out.len()
+        }
+    }
 }
 
 /// The groups of an explained instance (#1903): `total` of them, read from `offset` on.
@@ -165,9 +240,8 @@ impl Rows {
         match self {
             Self::Metrics { total, .. } => *total,
             Self::Workspace { apps, .. } => apps.len(),
-            Self::Values(rows) | Self::References(rows) | Self::Declarations { rows, .. } => {
-                rows.len()
-            }
+            Self::Values(rows) | Self::Declarations { rows, .. } => rows.len(),
+            Self::References(list) => list.rows.len(),
             Self::Check {
                 groups: Some(groups),
                 ..
@@ -467,8 +541,8 @@ impl Section {
                 .chain(apps[range.clone()].iter().cloned())
                 .collect(),
             Rows::Values(rows) => rows[range.clone()].to_vec(),
-            Rows::References(rows) => {
-                let rows = rows[range.clone()].to_vec();
+            Rows::References(list) => {
+                let rows = list.rows[range.clone()].to_vec();
                 let semantic = rows.iter().any(|row| {
                     matches!(
                         row["type"].as_str(),
@@ -722,12 +796,11 @@ impl Section {
             }
         }
         let mut files_cut = false;
-        if let Rows::References(rows) = &self.rows
+        if let Rows::References(list) = &self.rows
             && self.compact
         {
-            let omitted = importing_files(&rows[range.end..]);
-            meta["references"]["in"]["files"] =
-                json!({"total":importing_files(rows),"omitted":omitted});
+            let omitted = list.files.iter().filter(|last| **last >= range.end).count();
+            meta["references"]["in"]["files"] = json!({"total":list.files.len(),"omitted":omitted});
             files_cut = omitted > 0;
         }
         if next.is_some() && !matches!(self.rows, Rows::Workspace { .. }) && !self.architecture {
@@ -746,7 +819,16 @@ impl Section {
         // #1790: after compaction, so `meta.defaults` never holds a marker. Every fit projects
         // through here, so it measures the marked rows.
         mark_rows(&mut rows, &meta);
-        let page = json!({"offset":range.start,"nextOffset":next,"total":self.total()});
+        let mut page = json!({"offset":range.start,"nextOffset":next,"total":self.total()});
+        if let Rows::References(list) = &self.rows {
+            page = json!({"offset":if range.start == self.offset {
+                    list.requested
+                } else {
+                    list.position(range.start)
+                },
+                "nextOffset":next.map(|next| list.position(next)),
+                "total":list.position(self.total())});
+        }
         let mut section = json!({"aspect":self.aspect,"rows":rows,"meta":meta,"page":page});
         // #1852: last, so that every fit measures the short form.
         if self.compact {
@@ -833,7 +915,11 @@ impl Section {
         }
         page["meta"]["labels"]["truncated"] = json!(true);
         page["meta"]["labels"]["truncationReason"] = json!("response_bytes");
-        json!({"aspect":self.aspect,"reason":"over_budget","offset":next,
+        let offset = match &self.rows {
+            Rows::References(list) => list.position(next),
+            _ => next,
+        };
+        json!({"aspect":self.aspect,"reason":"over_budget","offset":offset,
             "count":self.total()-next})
     }
 }
@@ -981,37 +1067,6 @@ fn merge_labels(sections: &[Value]) -> Result<Value> {
         .filter_map(|language| statuses.remove(*language))
         .collect();
     Ok(combined)
-}
-
-/// #1957: a compact `references` section lists who uses the target, not what the importing
-/// files use: their module and package rows stay in full detail, and the header counts them.
-pub(super) fn importing_files_only(rows: &mut Vec<Value>, header: &mut Value) {
-    let (mut modules, mut packages) = (0, 0);
-    rows.retain(|row| {
-        let count = match row["type"].as_str() {
-            Some("reference_module") => &mut modules,
-            Some("reference_external_package") => &mut packages,
-            _ => return true,
-        };
-        *count += 1;
-        false
-    });
-    let mut left_out = json!({});
-    for (field, count) in [("modules", modules), ("externalPackages", packages)] {
-        if count > 0 {
-            left_out[field] = json!(count);
-        }
-    }
-    header["fullDetailOnly"] = left_out;
-}
-
-/// #1957: how many files have a row with `view:"in"`.
-fn importing_files(rows: &[Value]) -> usize {
-    rows.iter()
-        .filter(|row| row["row"]["view"] == "in")
-        .filter_map(|row| row["row"]["value"]["source"]["path"].as_str())
-        .collect::<BTreeSet<_>>()
-        .len()
 }
 
 /// How a call selects one of an ambiguity answer's endpoint candidates (#1783).
@@ -2323,13 +2378,19 @@ mod tests {
             let mut meta = meta();
             meta["references"] = json!({"out":header("complete"),"in":header(status),
                 "users":null});
-            Section {
-                aspect: "references",
-                rows: Rows::References(vec![
+            let list = References::new(
+                Vec::new(),
+                vec![
                     user("reference_production", "a.rs"),
                     user("reference_production", "b.rs"),
                     user("reference_test", "a.rs"),
-                ]),
+                ],
+                0,
+                Some(&mut meta["references"]["in"]),
+            );
+            Section {
+                aspect: "references",
+                rows: Rows::References(list),
                 meta,
                 compact: true,
                 offset: 0,
@@ -2401,7 +2462,7 @@ mod tests {
                     groups: None,
                 }
             } else {
-                Rows::References(rows)
+                Rows::References(References::new(rows, Vec::new(), offset, None))
             },
             meta: meta(),
             compact: false,

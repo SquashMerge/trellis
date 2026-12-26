@@ -44,8 +44,18 @@ async fn shop(count: usize) -> Checkout {
 
 /// Every page of the target's references, by following `nextOffset` in one detail mode.
 fn pages(session: &mut Session, kind: &str, target: &str, detail: &str) -> Vec<Value> {
+    pages_from(session, kind, target, detail, 0)
+}
+
+fn pages_from(
+    session: &mut Session,
+    kind: &str,
+    target: &str,
+    detail: &str,
+    offset: usize,
+) -> Vec<Value> {
     let mut arguments = json!({"schemaVersion":1,"kind":kind,"target":target,
-        "aspects":["references"],"detail":detail,"offset":0});
+        "aspects":["references"],"detail":detail,"offset":offset});
     let mut pages = Vec::new();
     loop {
         let answer = session.explore(arguments.clone());
@@ -85,8 +95,9 @@ fn names(rows: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// Both page sizes: each page counts the files after it, the pages reach every file once, and
-/// full detail, paged with its own offsets, has the same rows and the ones left out.
+/// Both page sizes: each page counts the files after it, and the pages reach every file once.
+/// Full detail has the same rows, and the ones left out, at the same positions. So the list
+/// goes on in the other detail from any page's `nextOffset` without a missing or repeated row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_importing_files_pages_reach_every_file_in_both_details() {
     let checkout = shop(140).await;
@@ -111,6 +122,10 @@ async fn explore_importing_files_pages_reach_every_file_in_both_details() {
     kept.retain(|row| !importers_row(row));
     let expected = names(&kept);
 
+    let start = detailed.iter().position(importers_row).unwrap();
+    let end = start + modules + packages;
+    assert!(detailed[start..end].iter().all(importers_row));
+    let mut full_session = checkout.session();
     let mut lengths = Vec::new();
     for mut session in [checkout.session(), checkout.text_session()] {
         let compact = pages(&mut session, "file", TARGET, "compact");
@@ -120,11 +135,19 @@ async fn explore_importing_files_pages_reach_every_file_in_both_details() {
         assert_eq!(names(&every), expected);
         assert_eq!(importing(&every), 141);
         let mut seen = 0;
+        let mut next = json!(0);
         for answer in &compact {
             let page = section(answer, "references");
-            assert_eq!(page["page"]["offset"], seen);
+            assert_eq!(page["page"]["offset"], next);
+            next = page["page"]["nextOffset"].clone();
             seen += page["rows"].as_array().unwrap().len();
-            assert_eq!(page["page"]["total"], every.len(), "{page}");
+            assert_eq!(page["page"]["total"], detailed.len(), "{page}");
+            if let Some(next) = next.as_u64() {
+                assert_eq!(next as usize, seen + modules + packages);
+                // On in full detail: exactly the rows this page didn't reach.
+                let rest = pages_from(&mut full_session, "file", TARGET, "full", next as usize);
+                assert_eq!(names(&all_rows(&rest)), expected[seen..]);
+            }
             let header = &page["meta"]["references"]["in"];
             let omitted = importing(&every[seen..]);
             assert_eq!(header["files"], json!({"total":141,"omitted":omitted}));
@@ -138,9 +161,30 @@ async fn explore_importing_files_pages_reach_every_file_in_both_details() {
             let reason = answer.get("truncationReason").and_then(Value::as_str);
             assert_eq!(reason, (!last).then_some("response_bytes"));
         }
-        // An offset of full detail means another row here, or none.
+        // On in compact detail, from every full page and from inside the rows left out: what is
+        // left of the list, without those.
+        let ends = full
+            .iter()
+            .filter_map(|answer| section(answer, "references")["page"]["nextOffset"].as_u64());
+        let mut offsets: Vec<_> = ends.map(|offset| offset as usize).collect();
+        assert!(
+            offsets
+                .iter()
+                .any(|offset| (start + 1..end).contains(offset))
+        );
+        assert!(offsets.iter().any(|offset| *offset > end));
+        offsets.extend([0, start, start + 1, end - 1, end, detailed.len()]);
+        for offset in offsets {
+            let rest = pages_from(&mut session, "file", TARGET, "compact", offset);
+            assert_eq!(section(&rest[0], "references")["page"]["offset"], offset);
+            let mut left = detailed[offset..].to_vec();
+            left.retain(|row| !importers_row(row));
+            assert_eq!(names(&all_rows(&rest)), names(&left), "{offset}");
+            let last = section(rest.last().unwrap(), "references");
+            assert!(last["page"]["nextOffset"].is_null(), "{last}");
+        }
         let answer = session.explore(json!({"schemaVersion":1,"kind":"file","target":TARGET,
-            "aspects":["references"],"offset":detailed.len()}));
+            "aspects":["references"],"offset":detailed.len() + 1}));
         assert_eq!(answer["error"]["code"], "range_too_large", "{answer}");
     }
     assert!(lengths[1] > lengths[0], "{lengths:?}");
