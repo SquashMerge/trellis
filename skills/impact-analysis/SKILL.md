@@ -21,9 +21,10 @@ section confirms the signature and line range.
 ## 2. Callers
 
 `trellis_explore` with the target, `aspects:["callers"]`, `limit:50` and `expectedBasis`.
-Production callers come first. If the question is only about some folders, limit the list with
-`paths`, such as `["src/**"]`. It picks files, not callers: tests inside `src/` stay, and
-production code outside it is missing.
+Production callers come first, apart from the `producerCalls` and `references` rows at the
+end. If the question is only about some folders, limit the list with `paths`, such as
+`["src/**"]`. It picks files, not callers: tests inside `src/` stay, and production code
+outside it is missing.
 
 The list is a **name match, not proof**. Read each native caller's `bindingMatch` (in
 `meta.defaults` when the row leaves it out):
@@ -40,24 +41,29 @@ The list is a **name match, not proof**. Read each native caller's `bindingMatch
   `pointsElsewhere` alone. Check them at their paths and lines with your own file-reading
   tool.
 - `meta.completeness.unprovenBindings` counts the unproven callers the same way, with those
-  whose binding isn't current in `stale` instead. The first page counts the whole list.
+  whose binding isn't current in `stale` instead. The first page counts the whole list,
+  without the `producerCalls` and `references` rows.
 - `producerCalls` and `references` rows, after the native callers, come from the semantic
   producer. They have no `bindingMatch`; check them too.
-- `boundElsewhereOmitted` and `pointsElsewhereOmitted` count callers left out because a fresh
-  binding proves they call something else with the same name.
+- `boundElsewhereOmitted` and `pointsElsewhereOmitted` count calls of the same name that were
+  left out because a current binding proves they go elsewhere. Before the last page, the real
+  number can be higher.
 - While `page.nextOffset` is not null there are more rows. Send it as `offset` and change
   nothing else: the same target, `aspects`, `paths` and `expectedBasis`. Without
   `expectedBasis`, the last page can't speak for the whole list.
-- `meta.completeness.status` is about the native calls in the files searched:
-  - `complete`: every call that uses the name is listed and bound.
-  - `textual`: every place that spells the name is accounted for, but some aren't proved.
-  - `partial`: read the remaining pages, then check the unproven sites and the places in
-    `gapCandidates` (path and line).
+- `meta.completeness.status` is about the calls found by name in the files searched:
+  - `complete`: every listed call is bound, and no unread source was found that could hide
+    another. Calls proved to go elsewhere are only counted.
+  - `textual`: the text shows no further call by this name, but some of those found aren't
+    proved. Generated files it couldn't check are reported separately, by the warning
+    `unverifiedInclude`.
+  - `partial`: read the remaining pages, then check the unproven sites, the places in
+    `gapCandidates` (path and line) if there are any, and the warnings about unread source.
 
-**Even a complete list has only calls by this name.** Search the text for the name to find
-imports, re-exports and uses as a value, such as a callback. When one gives the function a new
-name (`export { decode as load }`), follow the new name to the places that use it. For dynamic
-dispatch, also look at the trait or interface methods and their implementations.
+**Even `complete` is only about calls found by this name.** Search the text for the name to
+find imports, re-exports and uses as a value, such as a callback. When one gives the function a
+new name (`export { decode as load }`), follow the new name to the places that use it. For
+dynamic dispatch, also look at the trait or interface methods and their implementations.
 
 ## 3. References: when a file moves
 
