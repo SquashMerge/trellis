@@ -1027,6 +1027,7 @@ by document version, exact byte range and relation kind; it is not a fabricated
 `occ:v2` call or semantic relationship. Native links retain their real declaration
 or occurrence IDs and proof; derived structural mapping is labelled as such.
 *Amended by [#1271: native path reach sites for Cargo path dependencies, `#[path]` and `include!`](amendments/rules/1271-path-reach-sites.md): a Cargo path dependency's site is structural, at range `{0,0}` with no lines; it is not a source position.*
+*Amended by [#1959: imports of a Rust module lead to the module's file](amendments/rules/1959-module-imports.md).*
 
 Supported mapping is deliberately narrow:
 
@@ -1389,6 +1390,8 @@ through `setattr(sys.modules[__name__], ...)`, `vars()[...] = ...` and
 `__dict__.update(...)` are not fully tracked; this projection does not claim
 complete detection of dynamic namespace mutation. Tuple `__all__` remains
 unknown under the ratified literal-list-only rule.
+
+*Amended by [#1956: names imported from a Python package](amendments/rules/1956-python-imported-names.md).*
 
 ## Production and test evidence
 
@@ -1800,6 +1803,8 @@ carry no separate current-target flag); its module is the declaration's file.
   an external binding resolves the site without a destination unless structural
   evidence proved a package. An ambiguous or unresolved binding keeps the
   structural result.
+
+  *Amended by [#1959: imports of a Rust module lead to the module's file](amendments/rules/1959-module-imports.md).*
 
   *Amended by [#1493: the `self` leaf of a Rust use list is a reference candidate](amendments/contract-v1/1493-use-list-self-leaf.md): a `path as _` import site is bound by the binding where its path ends.*
 

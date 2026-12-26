@@ -103,6 +103,8 @@ struct Candidate {
 struct Bucket {
     candidates: BTreeMap<DeclarationId, Candidate>,
     unknown: bool,
+    /// One of the items it was read from is a `mod name;` (#1959).
+    file_module: bool,
 }
 #[derive(Default)]
 struct Names {
@@ -124,6 +126,9 @@ struct Import {
     /// A leading `::`: read through the extern prelude, not local bindings.
     global: bool,
     alias: Option<String>,
+    /// A `self` in a use list: it imports the path before it from the type namespace only,
+    /// so never a function, constant, static or macro of that name (#1959).
+    module_only: bool,
     star: bool,
     public: bool,
     /// `pub(crate)`: visible in its own crate only.
@@ -178,6 +183,8 @@ struct Binding {
     conditional: bool,
     /// An `extern crate name;` that keeps the crate's own name (#1166).
     own_crate: bool,
+    /// A `mod name;`, whose module is another file (#1959).
+    file_module: bool,
 }
 impl Binding {
     fn visible(&self, context: ResolveContext<'_, '_>) -> bool {
@@ -253,6 +260,9 @@ pub(super) struct Catalog {
     /// The statement macro calls, the standard library's (#1210) and dependencies' (#1223),
     /// read as binding nothing until a proof fails.
     statement_macros: Vec<StatementMacro>,
+    /// The names an `as` in some import could give a `macro_rules!` macro of the checkout,
+    /// also in several steps (#1959).
+    macro_aliases: BTreeSet<String>,
 }
 
 /// Accounting and lookup state for one build, not resolution-semantic identity.
@@ -525,6 +535,7 @@ impl Catalog {
             variants: BTreeMap::new(),
             shadows: MacroShadows::default(),
             statement_macros: Vec::new(),
+            macro_aliases: BTreeSet::new(),
         }
     }
 
@@ -564,7 +575,38 @@ impl RustResolver<'_> {
         self.mark_roots(docs, documents, workspace, packages, edges, check)?;
         self.keep_lost_owners_unknown(docs, has_error, edges, check)?;
         self.prove_known_macros(docs, packages, check)?;
+        self.follow_macro_aliases(check)?;
         self.build_scope_indexes(check)
+    }
+    /// Fills `macro_aliases`: from the names `macro_rules!` definitions could take, through
+    /// every import that renames one of them or a name already found (#1959).
+    fn follow_macro_aliases(&mut self, check: &mut impl FnMut() -> Result<()>) -> Result<()> {
+        let mut renamed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for scope in 0..self.scopes.len() {
+            self.charge(self.scopes[scope].imports.all.len(), check)?;
+            for import in &self.catalog.scopes[scope].imports.all {
+                if let (Some(alias), Some(name), false) =
+                    (&import.alias, import.path.last(), import.module_only)
+                {
+                    let aliases = renamed.entry(name.clone()).or_default();
+                    aliases.push(alias.clone());
+                }
+            }
+        }
+        let mut queue: Vec<String> = renamed
+            .keys()
+            .filter(|name| self.shadows.rules.contains(*name))
+            .cloned()
+            .collect();
+        while let Some(name) = queue.pop() {
+            for alias in renamed.remove(&name).into_iter().flatten() {
+                self.step(check)?;
+                if self.macro_aliases.insert(alias.clone()) {
+                    queue.push(alias);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1134,6 +1176,7 @@ impl RustResolver<'_> {
                             uncertain: true,
                             conditional: false,
                             own_crate: false,
+                            file_module: false,
                         });
                 }
             }
@@ -1167,10 +1210,6 @@ impl RustResolver<'_> {
             let text = doc.file.text.as_str();
             if crate::skipped_source::skipped(&doc.file.language, text).is_some() {
                 self.shadows.unread = true;
-                continue;
-            }
-            // Once a definition could take any name, every bare proof fails: none is read.
-            if self.shadows.unread {
                 continue;
             }
             let rules = macro_rules_names(text);
@@ -1760,6 +1799,7 @@ impl RustResolver<'_> {
                     uncertain: true,
                     conditional: false,
                     own_crate: child.child_by_field_name("alias").is_none(),
+                    file_module: false,
                 });
         }
     }
@@ -1859,6 +1899,7 @@ impl RustResolver<'_> {
                     uncertain: item_uncertain || unread || item_custom || test,
                     conditional: item_conditional && !unread && !item_custom && !test,
                     own_crate: false,
+                    file_module: false,
                 });
         }
         Ok(name)
@@ -1897,6 +1938,10 @@ impl RustResolver<'_> {
             )?;
             Some(child_scope)
         } else {
+            let bindings = self.scopes[scope].explicit.get_mut(&(TYPE, name.clone()));
+            if let Some(binding) = bindings.and_then(|bindings| bindings.last_mut()) {
+                binding.file_module = true;
+            }
             None
         };
         if !item_custom {
@@ -1992,6 +2037,7 @@ impl RustResolver<'_> {
                                 uncertain: true,
                                 conditional: false,
                                 own_crate: false,
+                                file_module: false,
                             });
                     }
                 }
@@ -2113,6 +2159,7 @@ impl RustResolver<'_> {
                     Some(path) if exported => !self.restriction_admits(scope, path, site, check)?,
                     _ => false,
                 };
+                bucket.file_module |= binding.file_module;
                 if binding.uncertain || hidden {
                     bucket.unknown = true;
                 } else if let Some(mut candidate) = binding.candidate {
@@ -2130,6 +2177,11 @@ impl RustResolver<'_> {
         let stars: Vec<Import> = self.scopes[scope].imports.stars().cloned().collect();
         self.charge(named.len() + stars.len(), check)?;
         for import in &named {
+            let namespaces: &[u8] = if import.module_only {
+                &[TYPE]
+            } else {
+                &[TYPE, VALUE]
+            };
             // Absolute imports cannot supply local candidates, even when their extern
             // prelude target is unproved (including under the edition-2015 guard).
             let mut resolved = if import.uncertain || import.global {
@@ -2155,7 +2207,7 @@ impl RustResolver<'_> {
             };
             if resolved.unknown_set && (!exported || import.visible(context)) {
                 // An unproved named import has a known spelling but unproved namespace.
-                for namespace in [TYPE, VALUE] {
+                for &namespace in namespaces {
                     result
                         .names
                         .entry((namespace, name.to_owned()))
@@ -2165,9 +2217,12 @@ impl RustResolver<'_> {
                 }
             }
             if resolved.unknown_set {
-                explicit_namespaces.extend([TYPE, VALUE]);
+                explicit_namespaces.extend(namespaces);
             }
             for ((namespace, _), bucket) in std::mem::take(&mut resolved.names) {
+                if !namespaces.contains(&namespace) {
+                    continue;
+                }
                 explicit_namespaces.insert(namespace);
                 if exported && !import.visible(context) {
                     continue;
@@ -2250,6 +2305,7 @@ impl RustResolver<'_> {
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
         into.unknown |= from.unknown;
+        into.file_module |= from.file_module;
         for (identity, candidate) in from.candidates {
             self.step(check)?;
             self.charge(candidate.proof.len(), check)?;
@@ -3523,7 +3579,11 @@ impl RustResolver<'_> {
                 names
             } else {
                 let cuts = self.execution.follow_cuts;
-                let names = self.path(scope, &import.path, true, 1, &mut route, context, check)?;
+                let mut names =
+                    self.path(scope, &import.path, true, 1, &mut route, context, check)?;
+                if import.module_only {
+                    names.names.retain(|(namespace, _), _| *namespace == TYPE);
+                }
                 let cut = self.execution.follow_cuts > cuts;
                 reexport = self.reexport_site(document, scope, import, &names, cut);
                 names
@@ -4585,7 +4645,9 @@ impl RustResolver<'_> {
         let mut explicit_imports = Vec::new();
         for other in others {
             self.step(check)?;
-            if !other.star && other.binding_name() == Some(key.1.as_str()) {
+            // `{self}` binds no value, so it hides none (#1959).
+            let binds = !(other.module_only && key.0 == VALUE);
+            if !other.star && binds && other.binding_name() == Some(key.1.as_str()) {
                 self.step(check)?;
                 explicit_imports.push(other.clone());
             }
@@ -4624,6 +4686,30 @@ impl RustResolver<'_> {
         if names.unknown_set {
             result.residual = Some("rust_export_name_set_unknown");
         }
+        // #1959: an import of a `mod name;` leads to the module's own file.
+        let module_import = import.as_ref().filter(|import| {
+            !import.star
+                && names
+                    .names
+                    .iter()
+                    .any(|((namespace, _), bucket)| *namespace == TYPE && bucket.file_module)
+        });
+        if let Some(import) = module_import {
+            let macro_named = !import.module_only
+                && import.path.last().is_some_and(|name| {
+                    self.shadows.rules.contains(name) || self.macro_aliases.contains(name)
+                });
+            if macro_named {
+                result.residual = Some("rust_name_ambiguous");
+            }
+            // With nothing else of that name, evidence for an unproved module is for the
+            // module, and counts as for any other import.
+            result.per_name = macro_named
+                || names.unknown_set
+                || names.names.iter().any(|((namespace, _), bucket)| {
+                    *namespace == VALUE && (bucket.unknown || !bucket.candidates.is_empty())
+                });
+        }
         for ((namespace, _), bucket) in std::mem::take(&mut names.names) {
             if site.namespace.is_some_and(|wanted| wanted != namespace) {
                 continue;
@@ -4633,10 +4719,20 @@ impl RustResolver<'_> {
                 result.residual = Some("rust_name_ambiguous");
                 continue;
             }
+            let file_module = module_import.is_some() && bucket.file_module;
             for candidate in bucket.candidates.into_values() {
-                result
-                    .targets
-                    .insert(Target::Native(candidate.declaration.document));
+                let mut target = candidate.declaration.document;
+                if file_module {
+                    // No captured file, or two, can be this module.
+                    let Some(module) = candidate.module else {
+                        result.residual = Some("rust_name_unproved");
+                        continue;
+                    };
+                    target = self.scopes[module].document;
+                    result.proof.insert(target);
+                    result.per_name = true;
+                }
+                result.targets.insert(Target::Native(target));
                 result.proof.extend(candidate.proof);
             }
         }
@@ -4916,6 +5012,9 @@ fn statement_macro(
 /// The whitespace and comments read between `macro_rules`, `!` and the name of one
 /// definition (#1210). A longer run is not followed: the definition could take any name.
 const RULES_TRIVIA: usize = 128;
+/// The bytes one file's scan may read beyond the length of its text, before a run longer than
+/// `RULES_TRIVIA` ends it (#1959).
+const RULES_EXTRA: usize = 64 * RULES_TRIVIA;
 /// What one file's text says about its `macro_rules!` definitions (#1210).
 #[derive(Default, Debug, PartialEq, Eq)]
 struct RulesText {
@@ -4924,14 +5023,15 @@ struct RulesText {
     /// The work read: a step for each `macro_rules`, and each byte of trivia and name after
     /// one.
     read: usize,
-    /// A definition's trivia ran past `RULES_TRIVIA`, so it could take any name; the scan
-    /// stopped there.
+    /// A definition's trivia ran past `RULES_TRIVIA`, so it could take any name.
     unbounded: bool,
 }
 /// Every name a `macro_rules!` definition in `text` could take: an identifier, `r#` removed,
 /// after `macro_rules` and `!`, with whitespace or comments between. Each occurrence reads
-/// at most `RULES_TRIVIA` bytes of trivia and its name, and one that needs more ends the
-/// scan as `unbounded`, so the work is linear in the text, and every byte read is counted.
+/// at most `RULES_TRIVIA` bytes of trivia and its name. One that needs more, such as a comment
+/// that mentions `macro_rules!`, sets `unbounded`, and the scan goes on until it has read
+/// `RULES_EXTRA` bytes more than the text has: the work is linear in the text, and every byte
+/// read is counted.
 fn macro_rules_names(text: &str) -> RulesText {
     let ident = |c: char| c.is_alphanumeric() || c == '_';
     let mut result = RulesText::default();
@@ -4952,7 +5052,10 @@ fn macro_rules_names(text: &str) -> RulesText {
         result.read += RULES_TRIVIA - budget;
         let Some(rest) = name else {
             result.unbounded = true;
-            return result;
+            if result.read > text.len() + RULES_EXTRA {
+                return result;
+            }
+            continue;
         };
         let rest = rest.strip_prefix("r#").unwrap_or(rest);
         let name: String = rest.chars().take_while(|&c| ident(c)).collect();
@@ -5283,6 +5386,7 @@ fn imports(
                     Some(alias) => identifier(&alias),
                     None => Some(String::new()),
                 };
+                let module_only = !star && !prefix.is_empty() && path.trim() == "self";
                 let (Some((path, global)), Some(alias)) = (combine(path), alias) else {
                     cut = true;
                     continue;
@@ -5294,6 +5398,7 @@ fn imports(
                     path,
                     global,
                     alias,
+                    module_only,
                     star,
                     public,
                     crate_only,
@@ -5615,6 +5720,7 @@ mod cache_tests {
                 uncertain: false,
                 conditional: false,
                 own_crate: false,
+                file_module: false,
             }],
         );
     }
@@ -5626,6 +5732,7 @@ mod cache_tests {
             path: path.iter().map(|s| (*s).to_owned()).collect(),
             global: false,
             alias: None,
+            module_only: false,
             star: true,
             public: true,
             crate_only: false,
@@ -5654,6 +5761,7 @@ mod cache_tests {
                 variants: BTreeMap::new(),
                 shadows: MacroShadows::default(),
                 statement_macros: Vec::new(),
+                macro_aliases: BTreeSet::new(),
             },
             RustExecution::new(Work::new(work::reference_limit(0, 0))),
         )
@@ -6406,17 +6514,27 @@ mod macro_rules_name_tests {
     }
 
     /// The shape #1229's review found quadratic: comment-only text that nests a comment after
-    /// each `macro_rules`. The scan reads one bounded run of trivia, finds it longer than
-    /// `RULES_TRIVIA`, and stops: the work read does not grow with the nesting.
+    /// each `macro_rules`. Each run read is bounded and so is their sum: the work stays linear
+    /// in the text.
     #[test]
-    fn nested_comments_after_macro_rules_read_one_bounded_run() {
+    fn nested_comments_after_macro_rules_read_linear_work() {
         let nested = |n: usize| format!("/* {}{} */", "macro_rules /* ".repeat(n), "*/".repeat(n));
-        let small = macro_rules_names(&nested(100));
-        let large = macro_rules_names(&nested(20_000));
-        assert!(small.unbounded && large.unbounded);
-        assert!(large.names.is_empty());
-        assert!(large.read <= 1 + RULES_TRIVIA, "{}", large.read);
-        assert_eq!(large.read, small.read);
+        for count in [100, 20_000] {
+            let text = nested(count);
+            let rules = macro_rules_names(&text);
+            assert!(rules.unbounded && rules.names.is_empty());
+            let most = text.len() + RULES_EXTRA + 1 + RULES_TRIVIA;
+            assert!(rules.read <= most, "{} > {most}", rules.read);
+        }
+    }
+
+    /// #1959: a mention in a long comment doesn't hide the definitions after it.
+    #[test]
+    fn a_long_comment_after_macro_rules_hides_no_later_definition() {
+        let comment = format!("//! Defined with macro_rules!\n//! {}\n", "-".repeat(200));
+        let rules = macro_rules_names(&format!("{comment}{comment}macro_rules! b {{}}\n"));
+        assert!(rules.unbounded);
+        assert_eq!(rules.names, BTreeSet::from(["b".to_owned()]));
     }
 
     /// Many definitions, each with trivia within the bound, are read once each: the work is

@@ -458,3 +458,32 @@ fn review_public_reexport_through_crate_private_modules_resolves() {
         "public re-export must produce its structural edge: {data}"
     );
 }
+
+/// #1959: an import of a module is judged on the module's own file, whatever layer the file
+/// that declares it is in.
+#[test]
+fn layers_judge_the_imported_module_not_the_file_that_declares_it() {
+    for declaring in [
+        "",
+        "[layers.shared]\norder = 3\npaths = [\"crates/app/src/lib.rs\"]\n",
+    ] {
+        let rules = format!(
+            "version = 1\n[layers.app]\norder = 1\npaths = [\"crates/app/src/view.rs\"]\n[layers.core]\norder = 2\npaths = [\"crates/core/**\"]\n{declaring}"
+        );
+        let (_state, _root, store, pin) = fixture(&[
+            (
+                "crates/core/src/model.rs",
+                "use acme_app::view;\npub struct Model;\n",
+            ),
+            (".trellis/rules.toml", &rules),
+        ]);
+        let checked = read(&store, "check", pin);
+        let status = |target| layer_status(&checked, "crates/core/src/model.rs", target);
+        assert_eq!(
+            status("crates/app/src/view.rs"),
+            Some(json!("deviates")),
+            "{checked}"
+        );
+        assert_eq!(status("crates/app/src/lib.rs"), None, "{checked}");
+    }
+}
