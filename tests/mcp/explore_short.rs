@@ -45,13 +45,6 @@ const TAGS: [&str; 28] = [
 ];
 
 pub(super) async fn published(spec: &Spec) -> Checkout {
-    published_with(spec, |_| {}).await
-}
-
-async fn published_with(
-    spec: &Spec,
-    change: impl FnOnce(&mut trellis::semantic_evidence::SemanticPublication),
-) -> Checkout {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("checkout");
     std::fs::create_dir_all(root.join(".git")).unwrap();
@@ -64,7 +57,7 @@ async fn published_with(
         .store
         .mcp_prepare_virgin_queue_for_tests()
         .unwrap();
-    publisher.publish_with_semantic(spec, |semantic, _| change(semantic));
+    publisher.publish(spec);
     drop(publisher);
     let topology =
         TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
@@ -434,27 +427,15 @@ async fn explore_short_every_partial_answer_says_why() {
 /// for which no other code speaks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_short_a_cut_overview_says_that_coverage_is_partial() {
-    use trellis::semantic_evidence::{CoverageReasons, CoverageState};
-    let spec = Spec::new(&[
-        (
-            "one/Cargo.toml",
-            "[package]\nname = \"one\"\nversion = \"0.1.0\"\n",
-        ),
-        ("one/src/lib.rs", "fn a() { b(); }\nfn b() {}\n"),
-        (
-            "two/Cargo.toml",
-            "[package]\nname = \"two\"\nversion = \"0.1.0\"\n",
-        ),
-        ("two/src/lib.rs", "fn c() {}\n"),
+    let rules = "version = 1\n[apps.one]\nroots = [\"one\"]\n[apps.two]\nroots = [\"two\"]\n";
+    let mut spec = Spec::new(&[
+        ("one/lib.rs", "fn a() { b(); }\nfn b() {}\n"),
+        ("two/lib.rs", "fn c() {}\n"),
+        (".trellis/rules.toml", rules),
     ]);
-    let checkout = published_with(&spec, |semantic| {
-        for row in &mut semantic.coverage {
-            row.state = CoverageState::Partial;
-            row.diagnostic = Some("unsupported_native_gap".into());
-            row.reasons = Some(CoverageReasons::new([1, 0, 0, 0], false, false, false));
-        }
-    })
-    .await;
+    let partial = trellis::semantic_evidence::CoverageState::Partial;
+    spec.states.insert("two/lib.rs".into(), partial);
+    let checkout = published(&spec).await;
     let mut session = checkout.session();
     for (limit, truncated) in [(20, false), (1, true)] {
         let answer = compare(
