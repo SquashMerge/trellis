@@ -3166,7 +3166,7 @@ mod tests {
         edits.step();
         edits.state.await_architecture_idle_for_tests();
         assert_eq!(edits.builds(), builds + 1 + CONTENTION_RETRIES as usize);
-        let read = edits.explored().unwrap_err();
+        let read = edits.explored().err().unwrap();
         assert!(read.to_string().starts_with("deadline_exceeded"), "{read}");
         edits.stop_failing();
         edits.step();
