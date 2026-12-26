@@ -1,9 +1,9 @@
 # Amendment (#1959): imports of a Rust module lead to the module's file
 
 - **Issue:** [#1959](https://github.com/SquashMerge/trellis/issues/1959)
-- **Owner ruling:** pending; the text below is proposed to the owner
+- **Owner ruling:** the change goes into 0.3, and the text below is approved (owner, 2026-12-26)
 - **Date:** 2026-12-26
-- **Ratification:** proposed, pending the owner's approval
+- **Ratification:** ratified by the owner, 2026-12-26
 - **Amends:** [What a reference means](../../rules.md#what-a-reference-means), [Semantic bindings (#523)](../../rules.md#semantic-bindings-523)
 
 A `use` that names a module declared as `mod name;` leads to the module's own file, not to the file that declares it. If the same path also names a function, constant or static, the import leads to that item's file too. `{self}` imports only the module, and doesn't hide a function, constant or static that a glob imports. The import is unproven when the module's file isn't found or isn't the only candidate. It is also unproven, and keeps its targets, when something Trellis can't read could define the same name, or when a macro of the checkout can have that name.
