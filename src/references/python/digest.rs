@@ -433,6 +433,7 @@ mod tests {
                     item: None,
                     reexport: None,
                     glob_reexport: None,
+                    per_name: false,
                 },
             )]),
         }
@@ -585,6 +586,7 @@ mod tests {
             },
             |c| result(c).residual = None,
             |c| result(c).residual = Some("other"),
+            |c| result(c).per_name = true,
         ];
         for (index, mutate) in mutations.iter().enumerate() {
             let mut changed = fixture();
@@ -643,7 +645,7 @@ mod tests {
             .iter()
             .position(|doc| doc.key.path == "provider.py")
             .unwrap();
-        let resolver = catalog.resolver();
+        let resolver = catalog.resolver(BTreeMap::new());
         resolver
             .exports(provider, 1, &mut Route::new(), &mut work, &mut || Ok(()))
             .unwrap();
@@ -651,7 +653,11 @@ mod tests {
         assert_eq!(before, catalog.digest());
         drop(resolver);
         assert!(
-            catalog.resolver().export_memo.borrow().is_empty(),
+            catalog
+                .resolver(BTreeMap::new())
+                .export_memo
+                .borrow()
+                .is_empty(),
             "each resolver starts cold"
         );
     }

@@ -3,6 +3,9 @@ use super::shared::{Bucket, Candidate, DeclarationId, add_bucket, charge, unknow
 use super::*;
 
 mod digest;
+mod initializer;
+#[cfg(test)]
+mod initializer_tests;
 
 type ModuleKey = (String, Vec<String>);
 type Route = BTreeSet<(usize, String)>;
@@ -79,6 +82,8 @@ pub(super) struct Catalog {
 struct Resolver<'c> {
     catalog: &'c Catalog,
     export_memo: std::cell::RefCell<BTreeMap<(usize, usize, Route), std::sync::Arc<Names>>>,
+    /// What each package initializer does with each name (#1956), by document.
+    initializers: BTreeMap<usize, initializer::Initializer>,
 }
 
 impl std::ops::Deref for Resolver<'_> {
@@ -89,10 +94,11 @@ impl std::ops::Deref for Resolver<'_> {
 }
 
 impl Catalog {
-    fn resolver(&self) -> Resolver<'_> {
+    fn resolver(&self, initializers: BTreeMap<usize, initializer::Initializer>) -> Resolver<'_> {
         Resolver {
             catalog: self,
             export_memo: std::cell::RefCell::new(BTreeMap::new()),
+            initializers,
         }
     }
 
@@ -126,7 +132,7 @@ impl Catalog {
         // Catalog work happens before request-source filters. Each unit merges its stars once;
         // resolving an observed site below is an indexed lookup, never a catalog scan.
         result.check_followed_bodies(docs, trees, selected, work, check)?;
-        result.resolve_imports(selected, work, check)?;
+        result.resolve_imports(docs, trees, selected, work, check)?;
         Ok(result)
     }
 
@@ -264,11 +270,24 @@ impl Catalog {
     /// once.
     fn resolve_imports(
         &mut self,
+        docs: &[&DocumentInput],
+        trees: &[Tree],
         selected: &[usize],
         work: &mut Work,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
-        let results = self.resolver().resolve_imports(selected, work, check)?;
+        let mut initializers = BTreeMap::new();
+        for &(document, package, _) in self.modules.values().flatten() {
+            owner_step(work, check)?;
+            if package && !initializers.contains_key(&document) {
+                let root = trees[document].root_node();
+                let read = initializer::Initializer::read(docs[document], root, work, check)?;
+                initializers.insert(document, read);
+            }
+        }
+        let results = self
+            .resolver(initializers)
+            .resolve_imports(selected, work, check)?;
         self.results = results;
         Ok(())
     }
@@ -281,7 +300,7 @@ impl Resolver<'_> {
         work: &mut Work,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<BTreeMap<(usize, usize, usize), SiteResolution>> {
-        let mut results = BTreeMap::new();
+        let mut results = BTreeMap::<_, SiteResolution>::new();
         for (&document, unit) in &self.units {
             if !selected.binary_search(&document).is_ok() {
                 continue;
@@ -315,7 +334,21 @@ impl Resolver<'_> {
                     resolution.residual = Some("python_external_members_unknown");
                 }
                 owner_step(work, check)?;
-                results.insert((document, import.start, import.end), resolution);
+                // The names of one statement share its site: every proved name's target, and
+                // one residual if any name is unproved.
+                match results.entry((document, import.start, import.end)) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(resolution);
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut entry) => {
+                        charge(resolution.proof.len(), work, check)?;
+                        let merged = entry.get_mut();
+                        merged.targets.extend(resolution.targets);
+                        merged.proof.extend(resolution.proof);
+                        merged.residual = merged.residual.or(resolution.residual);
+                        merged.per_name |= resolution.per_name;
+                    }
+                }
             }
         }
         Ok(results)
@@ -1092,7 +1125,7 @@ impl Resolver<'_> {
     }
 }
 
-impl Catalog {
+impl Resolver<'_> {
     fn explicit(
         &self,
         document: usize,
@@ -1100,16 +1133,27 @@ impl Catalog {
         work: &mut Work,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<SiteResolution> {
-        if import.uncertain {
-            return Ok(SiteResolution::unknown("python_conditional_import"));
-        }
-        let Some(path) = self.path(document, import, work, check)? else {
-            return Ok(SiteResolution::unknown(
-                "python_package_membership_unproved",
-            ));
+        let path = self.path(document, import, work, check)?;
+        let layout = match &path {
+            Some(path) => self.layout(&self.source_sets[&document], path, work, check)?,
+            None => Err("python_package_membership_unproved"),
         };
-        match self.layout(&self.source_sets[&document], &path, work, check)? {
+        let layout = if import.uncertain {
+            // Names imported from a package stay per name: no evidence for the package's own
+            // path proves them.
+            let per_name = import.name.is_some() && layout.is_ok_and(|layout| layout.package);
+            return Ok(SiteResolution {
+                per_name,
+                ..SiteResolution::unknown("python_conditional_import")
+            });
+        } else {
+            layout
+        };
+        match layout {
             Ok(layout) => {
+                if let (true, Some(name), Some(path)) = (layout.package, &import.name, path) {
+                    return self.imported_name(document, path, name, layout, work, check);
+                }
                 owner_step(work, check)?;
                 Ok(SiteResolution {
                     targets: BTreeSet::from([Target::Native(layout.document)]),
@@ -1118,8 +1162,12 @@ impl Catalog {
                     item: None,
                     reexport: None,
                     glob_reexport: None,
+                    per_name: false,
                 })
             }
+            Err(_) if path.is_none() => Ok(SiteResolution::unknown(
+                "python_package_membership_unproved",
+            )),
             Err(reason) => {
                 if let Some(package) = self.external(document, import, work, check)? {
                     owner_step(work, check)?;
@@ -1133,6 +1181,63 @@ impl Catalog {
             }
         }
     }
+
+    /// What `from P import name` loads when `P`, at `path`, is a proved package (#1956): the
+    /// submodule when exactly one captured file is it and the initializer leaves the name
+    /// alone, or the initializer when it binds the name and nothing captured is the
+    /// submodule. Anything else is unproved and names no target.
+    fn imported_name(
+        &self,
+        document: usize,
+        mut path: Vec<String>,
+        name: &str,
+        package: Layout,
+        work: &mut Work,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<SiteResolution> {
+        owner_step(work, check)?;
+        let proved = |document, proof| SiteResolution {
+            targets: BTreeSet::from([Target::Native(document)]),
+            proof,
+            per_name: true,
+            ..SiteResolution::default()
+        };
+        let unproved = SiteResolution {
+            per_name: true,
+            ..SiteResolution::unknown("python_imported_name_unproved")
+        };
+        let (Ok(name), Some(initializer)) = (
+            crate::native_evidence::lookup("python", name),
+            self.initializers.get(&package.document),
+        ) else {
+            return Ok(unproved);
+        };
+        charge(path.len() + name.len() + 1, work, check)?;
+        let source_set = &self.source_sets[&document];
+        path.push(name);
+        let name = path.last().expect("the imported name");
+        if let Ok(child) = self.layout(source_set, &path, work, check)? {
+            return Ok(if initializer.leaves_submodule(name) {
+                proved(child.document, child.proof)
+            } else {
+                unproved
+            });
+        }
+        // An ambiguous submodule, or files below a directory of that name, are not absence.
+        let captured = self
+            .modules
+            .range((source_set.clone(), path.clone())..)
+            .next()
+            .is_some_and(|((set, module), _)| set == source_set && module.starts_with(&path));
+        Ok(if !captured && initializer.binds(name) {
+            proved(package.document, package.proof)
+        } else {
+            unproved
+        })
+    }
+}
+
+impl Catalog {
     pub(super) fn resolve(
         &self,
         document: usize,
@@ -1147,6 +1252,7 @@ impl Catalog {
         };
         let mut resolution = SiteResolution {
             residual: result.residual,
+            per_name: result.per_name,
             ..SiteResolution::default()
         };
         for target in &result.targets {
@@ -2015,7 +2121,7 @@ mod tests {
             ("provider.py", "def public_name():\n    pass\n"),
         ])
     }
-    fn documents_with(files: &[(&str, &str)]) -> Vec<DocumentInput> {
+    pub(super) fn documents_with(files: &[(&str, &str)]) -> Vec<DocumentInput> {
         let root = tempfile::tempdir().unwrap();
         for (path, text) in files {
             let path = root.path().join(path);
@@ -2079,7 +2185,7 @@ mod tests {
         let catalog =
             Catalog::new(&docs, &trees, &[], &[source], &mut work, &mut || Ok(())).unwrap();
         // A fresh resolver: the build's export memo was execution state and is gone.
-        let resolver = catalog.resolver();
+        let resolver = catalog.resolver(BTreeMap::new());
         test(
             &resolver,
             source,
@@ -2243,7 +2349,7 @@ packages = ["core", "pkgs/one/one", "pkgs/two/two"]
     /// same steps, so the same budget stops them at the same step with the same error.
     #[test]
     fn catalog_build_and_site_resolution_charge_exact_steps() {
-        const BUILD: usize = 344;
+        const BUILD: usize = 348;
         let documents = documents_with(&[
             (
                 "use.py",

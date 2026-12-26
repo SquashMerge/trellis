@@ -1390,6 +1390,8 @@ through `setattr(sys.modules[__name__], ...)`, `vars()[...] = ...` and
 complete detection of dynamic namespace mutation. Tuple `__all__` remains
 unknown under the ratified literal-list-only rule.
 
+*Amended by [#1956: names imported from a Python package](amendments/rules/1956-python-imported-names.md).*
+
 ## Production and test evidence
 
 A site's role comes from its innermost enclosing **stored** native declaration,
