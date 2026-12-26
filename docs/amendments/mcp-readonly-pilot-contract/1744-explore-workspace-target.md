@@ -51,6 +51,8 @@ and `semantic.{available,freshness,documentStatus}`. Compact apps retain
 
 *Amended by [#1852: a compact answer leaves out what has nothing to report](1852-short-compact-answers.md#a-missing-field).*
 
+*Amended by [#1941: the workspace overview](1941-workspace-overview.md): order of the apps, truncation, the compact languages and configuration, and a next call.*
+
 `meta.workspace={workspaceLabel,limits,apps:{state}}`. App state is sampled
 passively from the selected pin and that attempt's captured rules, never by
 requesting or waiting for a core. Only `ready` emits app/no-app rows;

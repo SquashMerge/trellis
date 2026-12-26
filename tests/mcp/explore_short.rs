@@ -91,7 +91,12 @@ pub(super) fn compare(
     short["meta"]["labels"] = json!({"warnings":compact["warnings"]});
     explore_restore::same_section(&short, whole);
     let count = short["rows"].as_array().unwrap().len();
-    let detailed = whole["rows"].as_array().unwrap().len();
+    let detailed = whole["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| !explore_restore::without_files(row))
+        .count();
     assert!(count >= detailed, "{arguments}");
     if full["truncated"] == false {
         assert_eq!(count, detailed, "{arguments}");
@@ -415,6 +420,32 @@ async fn explore_short_every_partial_answer_says_why() {
                 .contains("noFileSelected"),
             "{answer}"
         );
+    }
+}
+
+/// #1941: an overview that leaves apps out still says that its semantic coverage is partial,
+/// for which no other code speaks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_a_cut_overview_says_that_coverage_is_partial() {
+    let rules = "version = 1\n[apps.one]\nroots = [\"one\"]\n[apps.two]\nroots = [\"two\"]\n";
+    let mut spec = Spec::new(&[
+        ("one/lib.rs", "fn a() { b(); }\nfn b() {}\n"),
+        ("two/lib.rs", "fn c() {}\n"),
+        (".trellis/rules.toml", rules),
+    ]);
+    let partial = trellis::semantic_evidence::CoverageState::Partial;
+    spec.states.insert("two/lib.rs".into(), partial);
+    let checkout = published(&spec).await;
+    let mut session = checkout.session();
+    for (limit, truncated) in [(20, false), (1, true)] {
+        let answer = compare(
+            &mut session,
+            json!({"kind":"workspace","target":".","aspects":["declaration"],"limit":limit}),
+            &mut BTreeSet::new(),
+        );
+        assert_eq!(answer["partial"], true, "{answer}");
+        assert_eq!(answer["truncated"] == true, truncated, "{answer}");
+        assert_eq!(codes(&answer), ["coverageIncomplete"], "{answer}");
     }
 }
 

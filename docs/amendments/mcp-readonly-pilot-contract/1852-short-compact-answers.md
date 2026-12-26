@@ -178,6 +178,7 @@ opens the group. Only its type, `view` and an external target's shared fields ca
   When `paths` left the file out, `noFileSelected` says that it wasn't read
   ([#1863](1863-explore-empty-paths.md#compact-answers)).
   **`meta.metrics.partialFileCount`** is there when it isn't zero.
+  *Amended by [#1941: `meta.workspace` has no limits](1941-workspace-overview.md).*
 - **`data.omitted`** lists the sections that weren't asked for in one entry,
   `{reason:"not_requested", aspects:[…]}`, after the others.
 - **`data.resolved.identity`** is left out for a symbol, file or directory, which its

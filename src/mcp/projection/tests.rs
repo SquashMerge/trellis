@@ -419,7 +419,8 @@ fn workspace_inventory_1775_fixed_rows_and_four_app_states() {
     let configuration = Some(serde_json::json!({"path":".trellis/rules.toml",
         "source":"checkout-config","contentHash":"a".repeat(64)}));
     let apps = serde_json::json!({"state":"ready","items":[
-        {"name":"authored","manifest":null},{"name":"detected","manifest":"app/package.json"}],
+        {"name":"authored","manifest":null,"fileCount":1},
+        {"name":"detected","manifest":"app/package.json","fileCount":4}],
         "noApp":{"fileCount":3}});
     let (fixed, items, meta) = super::workspace_inventory(data, &apps, &configuration);
     assert_eq!(fixed.len(), 6);
@@ -433,14 +434,17 @@ fn workspace_inventory_1775_fixed_rows_and_four_app_states() {
         *data["languages"].as_array().unwrap()
     );
     assert_eq!(items.len(), 3);
+    // The largest first (#1941); an app's identity keeps its place in the inventory.
     assert_eq!(
-        items[0]["row"]["identity"],
-        serde_json::json!({"ordinal":0,"configuration":configuration})
+        items[0],
+        serde_json::json!({"type":"app","row":{"app":apps["items"][1],
+            "identity":{"ordinal":1,"configuration":configuration}}})
     );
     assert_eq!(
-        items[2],
+        items[1],
         serde_json::json!({"type":"no_app","row":{"fileCount":3}})
     );
+    assert_eq!(items[2]["row"]["identity"]["ordinal"], 0);
     assert_eq!(meta["limits"], data["limits"]);
     for state in ["building", "invalidRules", "unavailable"] {
         let mut passive = apps.clone();
