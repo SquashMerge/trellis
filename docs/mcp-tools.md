@@ -178,6 +178,15 @@ Compact answer (`structuredContent`, or `content[0].text` with `--text-results`)
 
 **Note on envelopes:** `trellis_explore` names its snapshot basis `basis` (unlike `trellis_search` and `trellis_show`, which use `evidenceBasis`). Pass it back as `expectedBasis` on follow-up calls. When a literal matches multiple targets, `resolved` is `null` and `data.candidates` lists each `{kind, path, lookupKey, identity}`. Call again with a candidate's `identity.syntaxId` as `target`, or, for an endpoint, with its `identity` as `instance` and with `expectedBasis`.
 
+### Files that use the target (`references`)
+
+Rows with `view: "out"` are what the target uses, and come first. In a compact answer, rows with `view: "in"` are the files that use the target, and `meta.references.in` says what isn't on the page:
+
+- **`files`**: how many files use the target (`total`), and how many of them have rows after this page (`omitted`), even if another row of that file was already shown. If any do, the answer has `truncated: true`; pass `page.nextOffset` as `offset` to go on.
+- **`fullDetailOnly`**: how many rows were left out that describe the importing files, the target, and the other modules and the packages those files use. `detail: "full"` lists them.
+
+Offsets count positions in the full list, so you can change `detail` between two pages, and a compact page can have fewer rows than its offsets suggest.
+
 ### Markers and warnings in an answer
 
 - **`inMacro: true`** on a call: it is written inside a macro's arguments, so it may expand to nothing, to several calls, or only in some builds.

@@ -15,6 +15,8 @@ was read without `expectedBasis` also says to pass it, to count every listed sit
 replace what #1640, #1672, #1744 and the others say about the same field. Rows, order,
 counts, totals, completeness status and omissions are those of the full answer.
 
+*Amended by [#1957: files that use a target, and how many are missing](1957-importing-files-first.md).*
+
 ## A missing field
 
 A field that a compact answer leaves out, and that `meta.defaults` doesn't have, has nothing to
@@ -170,6 +172,7 @@ opens the group. Only its type, `view` and an external target's shared fields ca
 - **`meta.references`** headers are `{status, boundSites, unprovenSites, gapDocuments, limits,
   counts}`, with `partialFileCount` and `semanticDocumentStatus` counts when they aren't zero.
   `limits` holds the codes of both `completeness.limits` and `limitationCodes`.
+  *Amended by [#1957: files that use a target, and how many are missing](1957-importing-files-first.md).*
 - **`meta.rules`**: `rulesFile` is its path. `check` keeps its counts, and
   `unassignedFileCount`, `partialFileCount` and `semanticDocumentStatus` when they aren't zero.
   Its `apps` and `noApp`, the same counts for each app, are full-only. Of its `limitations`,

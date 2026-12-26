@@ -987,11 +987,12 @@ async fn explore_detail_compact_identities_restore_the_full_keys() {
 
     let references = section(&compact, "references");
     let restored = crate::explore_catalog::expanded_rows(references);
-    let detailed = section(&full, "references")["rows"].as_array().unwrap();
+    let mut detailed = section_rows(&full, "references");
+    detailed.retain(|row| !crate::explore_restore::importers_row(row));
     let shared = restored.len().min(detailed.len());
     assert!(shared > 0);
     let mut checked = 0;
-    for (row, whole) in restored.iter().zip(detailed).take(shared) {
+    for (row, whole) in restored.iter().zip(&detailed).take(shared) {
         assert_eq!(row["type"], whole["type"]);
         let ends: &[&str] = match row["type"].as_str().unwrap() {
             "reference_module" | "reference_external_package" => &["identity"],
@@ -1040,7 +1041,8 @@ async fn explore_detail_defaults_never_add_a_field_a_row_lacks() {
         "{section}"
     );
     let restored = crate::explore_catalog::expanded_rows(section);
-    let detailed = section_rows(&full, "references");
+    let mut detailed = section_rows(&full, "references");
+    detailed.retain(|row| !crate::explore_restore::importers_row(row));
     let (mut edges, mut unresolved) = (0, 0);
     for (row, whole) in restored.iter().zip(&detailed) {
         assert_eq!(row["type"], whole["type"]);
