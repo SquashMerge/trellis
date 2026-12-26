@@ -31,7 +31,8 @@ async fn a_declaration_without_a_kind_answers_during_the_build() {
     ));
     files.push(("package.json", "{\"name\":\"chart.js\"}\n"));
     files.push(("chart.js", "export function load() {}\n"));
-    // A name npm forbids.
+    // A name npm forbids. A nested manifest is captured beside a source.
+    files.push(("bad/index.js", "export function bad() {}\n"));
     files.push((
         "bad/package.json",
         "{\"name\":\"src/outside.rs::outside\"}\n",
@@ -140,7 +141,8 @@ async fn a_declaration_without_a_kind_answers_during_the_build() {
     }
 
     drop(release);
-    tokio::task::spawn_blocking(move || scheduler.await_architecture_idle_for_tests())
+    let owner = scheduler.clone();
+    tokio::task::spawn_blocking(move || owner.await_architecture_idle_for_tests())
         .await
         .unwrap();
     for (call, held) in answered {
@@ -162,4 +164,18 @@ async fn a_declaration_without_a_kind_answers_during_the_build() {
             .collect();
         assert_eq!(found, kinds, "{call}");
     }
+
+    // Rules that parse but don't fit the checkout still fail the call.
+    std::fs::write(
+        checkout.identity.root.join(".trellis/rules.toml"),
+        "version = 1\n[layers.web]\napp = \"nosuch\"\norder = 1\npaths = [\"src\"]\n",
+    )
+    .unwrap();
+    scheduler.architecture_hint();
+    tokio::task::spawn_blocking(move || scheduler.await_architecture_idle_for_tests())
+        .await
+        .unwrap();
+    let answer = session.explore(call("src/lib.rs::target", None));
+    assert_eq!(answer["error"]["code"], "invalid_rules", "{answer}");
+    assert!(answer["error"]["diagnostic"].is_object(), "{answer}");
 }

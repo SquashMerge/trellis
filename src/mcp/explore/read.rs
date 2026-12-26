@@ -695,8 +695,10 @@ pub(super) fn attempt(
         match runtime.explore_architecture_context(response, configuration, check) {
             Ok(context) => (Some(context), None),
             // #1939: what can only name a declaration, and does, is a symbol without the core.
-            Err(_)
+            // Rules that are wrong for this checkout still fail the call.
+            Err(error)
                 if declaration
+                    && crate::rules::diagnostic(&error).is_none()
                     && !resolve(
                         literal,
                         Some("symbol"),
