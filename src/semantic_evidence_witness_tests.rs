@@ -46,6 +46,7 @@ fn narrow_source_witness_rejects_source_drift_and_missing_current_target() {
         declared_target: None,
         candidates: vec![],
         provenance_id: "raw".into(),
+        syntax: None,
     };
     let mut current = Reference {
         revision_id: "new".into(),
@@ -124,6 +125,7 @@ fn admitted_reference_requires_exact_proof_and_one_original_association() {
         declared_target: None,
         candidates: vec![],
         provenance_id: "old".into(),
+        syntax: None,
     };
     let mut original = SemanticSnapshot {
         producers: vec![],

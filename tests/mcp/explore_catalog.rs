@@ -449,6 +449,15 @@ impl Session {
     pub fn explore(&mut self, arguments: Value) -> Value {
         self.ask("trellis_explore", arguments)
     }
+    /// An Explore answer to a request whose ID, which the answer repeats, is `length` long.
+    pub fn explore_with_id(&mut self, length: usize, arguments: Value) -> Value {
+        let call = json!({"name":"trellis_explore","arguments":arguments});
+        let request = modern(json!("i".repeat(length)), "tools/call", call);
+        writeln!(self.client.as_mut().unwrap(), "{request}").unwrap();
+        let reply = self.reply();
+        assert!(reply.get("error").is_none(), "{reply}");
+        reply["result"]["structuredContent"].clone()
+    }
     /// An Explore answer, with the bytes of its whole `tools/call` reply line as written,
     /// trailing LF included (#1699).
     pub fn explore_wire(&mut self, arguments: Value) -> (Value, usize) {
@@ -546,6 +555,7 @@ pub(super) fn expanded_rows(section: &Value) -> Vec<Value> {
                     "freshness",
                 ],
             )],
+            "use" => &[("/row", &["callerRole", "bindingMatch", "evidenceTier"])],
             "outgoing_call" => &[(
                 "/row",
                 &["path", "boundaryReason", "evidenceTier", "freshness"],

@@ -252,6 +252,7 @@ fn row(r: &native::Reference, site: ReferenceSite, role: Role) -> Reference {
         declared_target: None,
         candidates: vec![],
         provenance_id: "proof".into(),
+        syntax: None,
     }
 }
 

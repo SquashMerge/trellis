@@ -69,6 +69,8 @@ the whole relation the section lists. An unpinned page past offset 0 is `partial
 page its note says to pass `expectedBasis`; when more pages follow, it gives the next offset.
 A page that has a `nextOffset` is never `complete`.
 
+*Amended by [#1966: the calls can be `complete` while uses follow](1966-uses-in-callers.md#what-stays-the-same).*
+
 `boundSites` and `unprovenSites` count the whole relation on a page at offset 0, as before, and
 on such a last page. Any other page counts only the native calls it lists, as #1700 does.
 
