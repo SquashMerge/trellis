@@ -1,9 +1,9 @@
 # Amendment (#1966): `callers` also lists a function's other uses
 
 - **Issue:** [#1966](https://github.com/SquashMerge/trellis/issues/1966)
-- **Owner ruling:** "We should definitely include the extra uses in the caller list" (owner, 2026-12-26). The text below is not approved yet.
+- **Owner ruling:** "We should definitely include the extra uses in the caller list" (owner, 2026-12-26). On the text below: "If you, opencode, and agy approve the contract text you can merge it" (owner, 2026-12-26).
 - **Date:** 2026-12-26
-- **Ratification:** proposed, pending the owner's approval
+- **Ratification:** ratified under the owner's ruling above, after the supervisor and both reviewers approved this text
 - **Amends:** [#1690 Explore and the graph](1690-producer-call-rows.md#explore-and-the-graph), [#1852 written once](1852-short-compact-answers.md#written-once), [#1852 rows](1852-short-compact-answers.md#rows), [#1744 callers and callees](1744-explore-parity.md#callers-and-callees), [contract-v1 lookup and reference roles](../../semantic-evidence/contract-v1.md#lookup-and-reference-roles)
 
 `callers` finds calls by name. So it can miss a function that is passed on as a value, imported,
