@@ -200,6 +200,7 @@ pub(crate) struct OriginalReference {
     pub resolution: sem::Resolution,
     pub declared_target: Option<sem::Target>,
     pub provenance_id: String,
+    pub(crate) syntax: Option<sem::ReferenceSyntax>,
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct OriginalCall {
@@ -559,6 +560,7 @@ fn cache_rows(
             resolution: reference.resolution,
             declared_target: reference.declared_target.clone(),
             provenance_id: reference.provenance_id.clone(),
+            syntax: reference.syntax,
         }));
         for (child, role) in reference.roles.iter().enumerate() {
             rows.push(OriginalRow::ReferenceRole {
@@ -1143,6 +1145,7 @@ fn association_unit(
                             resolution: semantic_enum(row.get(9)?)?,
                             declared_target: semantic_target_read(row, 10, &scope)?,
                             provenance_id: pid(row.get(20)?)?,
+                            syntax: reference_syntax(row.get(21)?)?,
                         };
                         Ok(ParentRow {
                             id: 0,

@@ -1,0 +1,726 @@
+#![cfg(feature = "test-support")]
+//! #1966: the callers of a function also list the uses that its callers by name leave out. The
+//! rows come from real producer output (`tests/fixtures/uses`).
+use crate::explore_catalog::{Checkout, Session, section, success};
+use crate::semantic_batch_support::BatchFixture;
+use protobuf::Message;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    sync::{Arc, atomic::AtomicBool},
+};
+use trellis::{
+    index_coordinator::IndexJobCoordinator,
+    indexer::IndexOptions,
+    semantic_batch::{BatchLimits, testing},
+    store::{Store, topology::WorkspaceIdentity},
+};
+
+macro_rules! workspace {
+    ($($path:literal),* $(,)?) => {
+        &[$(($path, include_str!(concat!("../fixtures/uses/workspace/", $path)))),*]
+    };
+}
+const FILES: &[(&str, &str)] = workspace![
+    "Cargo.toml",
+    "java/shop/Rates.java",
+    "java/shop/Table.java",
+    "pyproject.toml",
+    "rates.py",
+    "src/lib.rs",
+    "src/rates.rs",
+    "src/table.rs",
+    "table.py",
+    "ts/half.js",
+    "ts/plain.js",
+    "ts/rates.ts",
+    "ts/table.tsx",
+    "tsconfig.json",
+];
+
+fn captured(producer: &str) -> (&'static [&'static str], &'static [u8]) {
+    match producer {
+        "scip-java" => (&["java"], include_bytes!("../fixtures/uses/java.scip")),
+        "pyrefly" => (&["python"], include_bytes!("../fixtures/uses/python.scip")),
+        "rust-analyzer" => (&["rust"], include_bytes!("../fixtures/uses/rust.scip")),
+        "scip-typescript" => (
+            &["javascript", "typescript"],
+            include_bytes!("../fixtures/uses/typescript.scip"),
+        ),
+        _ => unreachable!(),
+    }
+}
+
+/// The workspace with `producer`'s captured output imported, then `edit` written and indexed
+/// without a new producer run.
+async fn imported(producer: &str, edit: Option<(&str, &str)>) -> Checkout {
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, topology) = crate::mcp_protocol::published_inactive_checkout(temp.path(), FILES);
+    let root = &identity.root;
+    let store = trellis::testing::retry_admission(|| {
+        Store::open(
+            topology.clone(),
+            WorkspaceIdentity::discover(Some(root), root)?,
+        )
+    });
+    let native = store.index_baseline().unwrap();
+    let mut batch =
+        BatchFixture::from_published(&topology.index_db(&identity), root).reference(producer);
+    let (languages, documents) = captured(producer);
+    let docs: Vec<_> = languages
+        .iter()
+        .flat_map(|language| batch.paths(language))
+        .collect();
+    let mut index =
+        scip::types::Index::parse_from_bytes(&batch.scip_bytes(languages[0], &docs)).unwrap();
+    index.documents = scip::types::Index::parse_from_bytes(documents)
+        .unwrap()
+        .documents;
+    let ordinal = batch.artifact_languages(languages, docs);
+    batch.override_artifact_raw(ordinal, index.write_to_bytes().unwrap());
+    let (descriptor, digest) = batch.write(&root.join(".trellis-semantic-batch"));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (mut admitted, joined, _) = testing::stage_and_join_admitted(
+        &store,
+        root,
+        &descriptor,
+        &digest,
+        &BatchLimits::PRODUCTION,
+        Default::default(),
+        &cancel,
+    )
+    .unwrap();
+    let writer = store.publication_for_tests().unwrap();
+    let pin = store
+        .publish_semantic_batch(&joined, admitted.stage_mut(), native, &writer, &cancel)
+        .unwrap();
+    drop(writer);
+    drop(admitted);
+    if let Some((path, text)) = edit {
+        fs::write(root.join(path), text).unwrap();
+        let writer = store.writer_session_for_tests().unwrap();
+        let head = IndexJobCoordinator::prepare_with_session(&store, Some(pin), writer)
+            .unwrap()
+            .run_serving(&IndexOptions::new(root.clone()), &cancel, |_| {})
+            .unwrap();
+        assert_ne!(head, pin);
+    }
+    drop(store);
+    Checkout::published(temp, identity, topology).await
+}
+
+fn callers(session: &mut Session, target: &str, extra: Value) -> Value {
+    let mut arguments = json!({"schemaVersion":1,"kind":"symbol","target":target,
+        "aspects":["callers"],"limit":50});
+    arguments
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let answer = session.explore(arguments);
+    success(&answer);
+    section(&answer, "callers").clone()
+}
+
+/// Each row as `file:line`, with `native` for a call by name or else the use's label, and `?`
+/// for a use that may be a call.
+fn lines(section: &Value) -> Vec<String> {
+    let defaults = &section["meta"]["defaults"];
+    section["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tagged| {
+            let tag = tagged.get("type").unwrap_or(&defaults["type"]);
+            let row = &tagged["row"];
+            let path = row["path"]
+                .as_str()
+                .or_else(|| row["callerLookupKey"].as_str()?.split("::").next())
+                .unwrap();
+            let label = match tag.as_str().unwrap() {
+                "use" => row["use"].as_str().unwrap(),
+                "incoming_call" => "native",
+                other => other,
+            };
+            let maybe = if row["maybeCall"] == true { "?" } else { "" };
+            format!("{path}:{} {label}{maybe}", row["line"])
+        })
+        .collect()
+}
+
+async fn assert_uses(producer: &str, target: &str, expected: &[&str]) {
+    let checkout = imported(producer, None).await;
+    let mut session = checkout.session();
+    let section = callers(&mut session, target, json!({}));
+    assert_eq!(lines(&section), expected, "{section:#}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rust_callers_list_the_other_uses() {
+    assert_uses(
+        "rust-analyzer",
+        "src/rates.rs::flat",
+        &[
+            "src/table.rs:6 native",
+            "src/table.rs:3 reference",
+            "src/table.rs:9 reference",
+            "src/table.rs:12 reference?",
+            "src/table.rs:15 reference?",
+            "src/table.rs:18 reference",
+            "src/table.rs:22 call",
+            // Tests come after production code, although this file's path comes first.
+            "src/lib.rs:7 reference",
+            "src/lib.rs:3 import",
+            "src/lib.rs:3 import",
+            "src/table.rs:1 import",
+            "src/table.rs:20 import",
+            "src/table.rs:20 import",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn python_callers_list_the_other_uses() {
+    assert_uses(
+        "pyrefly",
+        "rates.py::flat",
+        &[
+            "table.py:11 native",
+            "table.py:7 reference",
+            "table.py:7 reference",
+            "table.py:15 reference",
+            "table.py:19 reference",
+            "table.py:23 reference?",
+            "table.py:27 reference?",
+            "table.py:30 reference",
+            "table.py:35 reference?",
+            // An assignment, which no producer marks: the label doesn't say it is read.
+            "table.py:42 reference",
+            "table.py:42 reference",
+            "table.py:46 call",
+            "table.py:4 import",
+            "table.py:5 import",
+            "table.py:5 import",
+        ],
+    )
+    .await;
+}
+
+/// A JavaScript file's call of the TypeScript function is no native caller of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typescript_callers_list_the_other_uses() {
+    assert_uses(
+        "scip-typescript",
+        "ts/rates.ts::flat",
+        &[
+            "ts/table.tsx:9 native",
+            "ts/plain.js:12 call",
+            "ts/table.tsx:2 reference",
+            "ts/table.tsx:2 reference",
+            "ts/table.tsx:5 reference",
+            "ts/table.tsx:6 reference",
+            "ts/table.tsx:6 reference",
+            "ts/table.tsx:12 reference",
+            "ts/table.tsx:15 reference?",
+            "ts/table.tsx:18 reference?",
+            "ts/table.tsx:23 reference",
+            "ts/table.tsx:24 reference",
+            "ts/table.tsx:27 call",
+            "ts/table.tsx:30 reference",
+            // `typeof flat` in a cast is a type, and `flat.name.trim()` calls `trim`.
+            "ts/table.tsx:33 reference",
+            "ts/table.tsx:36 reference",
+            "ts/plain.js:10 import",
+            "ts/table.tsx:1 import",
+            "ts/table.tsx:25 import",
+            "ts/table.tsx:25 import",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn javascript_callers_list_the_other_uses() {
+    assert_uses(
+        "scip-typescript",
+        "ts/half.js::half",
+        &[
+            "ts/plain.js:4 native",
+            "ts/plain.js:7 reference",
+            "ts/plain.js:9 reference",
+            "ts/plain.js:1 import",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn java_callers_list_the_other_uses() {
+    assert_uses(
+        "scip-java",
+        "java/shop/Rates.java::Rates::flat",
+        &[
+            "java/shop/Table.java:12 native",
+            "java/shop/Table.java:9 reference",
+            "java/shop/Table.java:16 reference",
+            // Whether `applyAsInt` runs it is up to the interface, so it has no mark.
+            "java/shop/Table.java:20 reference",
+            // scip-java reports no name in an `import static`, so the import isn't listed.
+        ],
+    )
+    .await;
+}
+
+/// A constructor is called by its class's name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_constructors_callers_list_its_uses() {
+    assert_uses(
+        "scip-java",
+        "java/shop/Rates.java::Rates::Rates",
+        &[
+            // scip-java's place for `Rates::new` in line 24 is no name, so it isn't listed.
+            "java/shop/Table.java:25 reference?",
+        ],
+    )
+    .await;
+}
+
+/// A JSX element runs the function it names, which only its framework's code calls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_components_callers_list_its_elements() {
+    assert_uses(
+        "scip-typescript",
+        "ts/rates.ts::Box",
+        &["ts/table.tsx:30 reference?", "ts/table.tsx:1 import"],
+    )
+    .await;
+}
+
+/// A use of a method that a subclass may override names it, but doesn't prove what runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_function_with_one_body_is_bound_here() {
+    let java = imported("scip-java", None).await;
+    let rust = imported("rust-analyzer", None).await;
+    for (checkout, target, expected) in [
+        (&java, "java/shop/Rates.java::Rates::scaled", "pointsHere"),
+        (&java, "java/shop/Rates.java::Rates::flat", "boundHere"),
+        (&java, "java/shop/Rates.java::Rates::Rates", "boundHere"),
+        (&rust, "src/rates.rs::Rates::scaled", "boundHere"),
+    ] {
+        let section = callers(&mut checkout.session(), target, json!({"detail":"full"}));
+        let uses: Vec<_> = section["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["type"] == "use")
+            .collect();
+        assert!(!uses.is_empty(), "{target}: {section:#}");
+        for row in uses {
+            assert_eq!(row["row"]["bindingMatch"], expected, "{target}");
+            assert_eq!(row["row"]["freshness"], "fresh");
+            assert!(row["row"]["ownerSyntaxId"].is_string() && row["row"]["range"].is_object());
+        }
+    }
+}
+
+/// Pages of any size list the same rows in the same order, and the calls' status never waits
+/// for, counts or rests on a use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uses_page_in_one_order_and_leave_the_calls_status_alone() {
+    let checkout = imported("scip-typescript", None).await;
+    let mut session = checkout.session();
+    let target = "ts/rates.ts::flat";
+    let whole = callers(&mut session, target, json!({}));
+    let expected = lines(&whole);
+    let total = expected.len();
+    assert_eq!(whole["page"]["total"], total);
+    assert_eq!(
+        whole["meta"]["uses"],
+        json!({"total":total - 1,"limits":["unresolvedUses"]})
+    );
+    let status = whole["meta"]["completeness"].clone();
+    assert_eq!(status["boundSites"], 1, "{status}");
+    let limits = status["limits"].as_array().unwrap();
+    assert!(limits.contains(&json!("functionValues")));
+    for limit in [1, 2, 4] {
+        let mut paged = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page = callers(&mut session, target, json!({"limit":limit,"offset":offset}));
+            if offset == 0 {
+                assert_eq!(page["meta"]["completeness"], status, "limit {limit}");
+            }
+            paged.extend(lines(&page));
+            match page["page"]["nextOffset"].as_u64() {
+                Some(next) => offset = next,
+                None => break,
+            }
+        }
+        assert_eq!(paged, expected, "limit {limit}");
+    }
+    let full = callers(&mut session, target, json!({"detail":"full"}));
+    crate::explore_restore::same_section(&whole, &full);
+    // A selection of files applies to the rows and to the count.
+    let one = callers(&mut session, target, json!({"paths":["ts/plain.js"]}));
+    assert_eq!(one["meta"]["uses"]["total"], 2, "{one:#}");
+    assert_eq!(
+        lines(&one),
+        ["ts/plain.js:12 call", "ts/plain.js:10 import"]
+    );
+    // #1972: a search for native calls needs a file in the function's own language. That there
+    // was none says nothing of the uses, which are still listed.
+    let one_full = callers(
+        &mut session,
+        target,
+        json!({"paths":["ts/plain.js"],"detail":"full"}),
+    );
+    for section in [&one, &one_full] {
+        let status = crate::explore_catalog::completeness(section);
+        assert_eq!(status["status"], "gaps", "{section:#}");
+        assert_eq!(status["reasons"], json!(["noFileSelected"]), "{section:#}");
+        assert_eq!(section["rows"].as_array().unwrap().len(), 2, "{section:#}");
+    }
+}
+
+/// Uses by evidence older than the index are counted and not listed, and so are the files that
+/// changed since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uses_by_older_evidence_are_only_counted() {
+    let target = "rates.py::flat";
+    let before = callers(
+        &mut imported("pyrefly", None).await.session(),
+        target,
+        json!({}),
+    );
+    let listed = before["meta"]["uses"]["total"].as_u64().unwrap();
+    let added = imported("pyrefly", Some(("other.py", "def other():\n    pass\n"))).await;
+    let after = callers(&mut added.session(), target, json!({}));
+    assert_eq!(
+        after["meta"]["uses"],
+        json!({"total":0,"notFresh":listed,"filesNotChecked":1,"limits":["unresolvedUses"]}),
+        "{after:#}"
+    );
+    // The function's own file changed, and the files that use it didn't.
+    let body = "def flat(amount):\n    return amount // 20\n";
+    let target_changed = imported("pyrefly", Some(("rates.py", body))).await;
+    let after = callers(&mut target_changed.session(), target, json!({}));
+    assert_eq!(
+        after["meta"]["uses"],
+        json!({"total":0,"notFresh":listed,"filesNotChecked":1,"limits":["unresolvedUses"]}),
+        "{after:#}"
+    );
+    let changed = imported("pyrefly", Some(("table.py", "from rates import flat\n"))).await;
+    let after = callers(&mut changed.session(), target, json!({}));
+    assert_eq!(after["meta"]["uses"]["total"], 0, "{after:#}");
+    assert_eq!(after["meta"]["uses"]["filesNotChecked"], 1, "{after:#}");
+}
+
+/// Without type checker evidence nothing is listed, and the header says how many files that is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_evidence_lists_no_use() {
+    let checkout = Checkout::with_files(FILES).await;
+    let section = callers(&mut checkout.session(), "rates.py::flat", json!({}));
+    assert_eq!(
+        section["meta"]["uses"],
+        json!({"total":0,"filesNotChecked":2,"limits":["unresolvedUses"]})
+    );
+}
+
+/// The arguments that ask for the callers in [`mixed`], with `arguments` added.
+fn target_callers(arguments: Value) -> Value {
+    let mut all = json!({"schemaVersion":1,"kind":"symbol","target":"src/endpoint.rs::target",
+        "aspects":["callers"]});
+    all.as_object_mut()
+        .unwrap()
+        .extend(arguments.as_object().unwrap().clone());
+    all
+}
+
+/// An answer about the callers in [`mixed`].
+fn page(session: &mut Session, arguments: Value) -> Value {
+    let answer = session.explore(target_callers(arguments));
+    assert!(answer.get("error").is_none(), "{answer}");
+    answer
+}
+
+/// One native call, three producer calls, two producer references, then one use in each of
+/// `functions` functions.
+async fn mixed(functions: usize) -> Checkout {
+    let world = crate::graph_query_store::ReferenceCheckout::publish_used(functions);
+    Checkout::published(world.temp, world.identity, world.topology).await
+}
+
+/// One list of native calls, producer calls, producer references and uses gives the same rows
+/// on pages of any size, read at one basis. The calls' status is final once only uses follow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pinned_list_of_calls_producer_rows_and_uses_pages_without_a_gap() {
+    let checkout = mixed(4).await;
+    let mut session = checkout.session();
+    for detail in ["compact", "full"] {
+        let whole = page(&mut session, json!({"limit":50,"detail":detail}));
+        let types: Vec<_> = crate::explore_catalog::typed_rows(section(&whole, "callers"))
+            .iter()
+            .map(|row| row["type"].as_str().unwrap().to_owned())
+            .collect();
+        let mut expected = vec!["incoming_call"];
+        expected.extend(["producerCalls"; 3]);
+        expected.extend(["references"; 2]);
+        expected.extend(["use"; 4]);
+        assert_eq!(types, expected, "{whole:#}");
+        let status = |answer: &Value| {
+            crate::explore_catalog::completeness(section(answer, "callers")).clone()
+        };
+        let rows = |answer: &Value| -> Vec<Value> {
+            crate::explore_catalog::expanded_rows(section(answer, "callers"))
+                .into_iter()
+                .map(|mut row| {
+                    if detail == "full" {
+                        // Other fields point into the page's own header.
+                        return json!({"type":row["type"],"range":row["row"]["range"]});
+                    }
+                    // Only a page's first call carries the status.
+                    row["row"].as_object_mut().unwrap().remove("list");
+                    row
+                })
+                .collect()
+        };
+        for limit in [1, 2, 3, 5, 7] {
+            let mut paged = Vec::new();
+            let mut offset = json!(0);
+            while !offset.is_null() {
+                let answer = page(
+                    &mut session,
+                    json!({"limit":limit,"detail":detail,"offset":offset,
+                        "expectedBasis":whole["basis"]}),
+                );
+                paged.extend(rows(&answer));
+                let calls_left = paged.len() < 6;
+                if detail == "full" {
+                    assert_eq!(status(&answer)["truncated"], calls_left, "{answer:#}");
+                }
+                if !calls_left {
+                    assert_eq!(status(&answer)["boundSites"], status(&whole)["boundSites"]);
+                    assert_eq!(status(&answer)["status"], status(&whole)["status"]);
+                }
+                offset = section(&answer, "callers")["page"]["nextOffset"].clone();
+            }
+            assert_eq!(paged, rows(&whole), "{detail} {limit}");
+        }
+    }
+}
+
+/// With more uses than a read may count, every page lists the calls and the producer rows as
+/// usual and no use, and its header says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn too_many_uses_leave_every_page_its_calls() {
+    // SAFETY: nextest gives this test its own process, and nothing reads the environment yet:
+    // each thread takes its limit from it once, when it first needs one.
+    unsafe { std::env::set_var("TRELLIS_TEST_SITE_LIMIT", "6") };
+    let checkout = mixed(8).await;
+    let mut session = checkout.session();
+    for detail in ["compact", "full"] {
+        let mut types = Vec::new();
+        let mut offset = json!(0);
+        let mut basis = json!(null);
+        while !offset.is_null() {
+            let mut arguments = json!({"limit":2,"detail":detail,"offset":offset});
+            if !basis.is_null() {
+                arguments["expectedBasis"] = basis;
+            }
+            let answer = page(&mut session, arguments);
+            basis = answer["basis"].clone();
+            let callers = section(&answer, "callers");
+            types.extend(
+                crate::explore_catalog::typed_rows(callers)
+                    .iter()
+                    .map(|row| row["type"].as_str().unwrap().to_owned()),
+            );
+            assert_eq!(callers["page"]["total"], 6, "{answer:#}");
+            let uses = if detail == "full" {
+                let uses = &callers["meta"]["native"]["incoming"]["uses"];
+                let note = uses["note"].as_str().unwrap();
+                assert!(note.contains("too many"), "{note}");
+                uses
+            } else {
+                &callers["meta"]["uses"]
+            };
+            assert_eq!(uses["notListed"], "tooMany", "{answer:#}");
+            for count in ["total", "notFresh"] {
+                assert!(uses.get(count).is_none(), "{answer:#}");
+            }
+            offset = callers["page"]["nextOffset"].clone();
+        }
+        let mut expected = vec!["incoming_call"];
+        expected.extend(["producerCalls"; 3]);
+        expected.extend(["references"; 2]);
+        assert_eq!(types, expected, "{detail}");
+    }
+}
+
+/// A page that its size ends exactly at the last row it asked for still says where to go on.
+///
+/// An answer cut by its size says so in more bytes than one that ends at its limit. So the last
+/// row may fit with a limit of exactly that many rows, but not with a higher limit. Which of the
+/// two happens depends on every byte of the answer, also on its folder's path. So the test makes
+/// the answer longer in small steps, with the request's ID, until it has seen both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_cut_by_size_at_its_last_row_gives_the_next_offset() {
+    let checkout = mixed(60).await;
+    let mut session = checkout.text_session();
+    let lines = |answer: &Value| -> Vec<u64> {
+        crate::explore_catalog::expanded_rows(section(answer, "callers"))
+            .iter()
+            .filter(|row| row["type"] == "use")
+            .map(|row| row["row"]["line"].as_u64().unwrap())
+            .collect()
+    };
+    let next = |answer: &Value| {
+        section(answer, "callers")["page"]["nextOffset"]
+            .as_u64()
+            .unwrap()
+    };
+    let (mut cut, mut fitted) = (false, false);
+    // The steps are shorter than what a cut adds, and together longer than a row.
+    for length in (1..=640).step_by(16) {
+        let mut ask = |arguments| session.explore_with_id(length, target_callers(arguments));
+        let first = ask(json!({"limit":50}));
+        let fits = next(&first);
+        assert_eq!(first["truncationReason"], "response_bytes", "{first}");
+        assert!((7..50).contains(&fits), "{fits}");
+        // The row that didn't fit is the last one read.
+        let last = ask(json!({"limit":fits + 1}));
+        let shown = next(&last);
+        if shown == fits {
+            assert_eq!(last["truncationReason"], "response_bytes", "{last}");
+            cut = true;
+        } else {
+            assert_eq!(shown, fits + 1, "{last}");
+            assert_eq!(last["truncationReason"], "limit", "{last}");
+            fitted = true;
+        }
+        let rows = section(&last, "callers")["rows"].as_array().unwrap().len();
+        assert_eq!(rows as u64, shown);
+        let following = ask(json!({"limit":1,"offset":shown,"expectedBasis":last["basis"]}));
+        assert_eq!(lines(&following), [lines(&last).last().unwrap() + 1]);
+        if cut && fitted {
+            break;
+        }
+    }
+    assert!(cut && fitted, "cut {cut}, fitted {fitted}");
+}
+
+/// #1972: the groups of a list of callers come in one order, also where a page ends by its size
+/// between the producer calls and the unproven native calls, and `detail` can change there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_cut_between_producer_and_unproven_calls_continues_in_either_detail() {
+    const CALLS: u64 = 30;
+    const UNPROVEN: u64 = 12;
+    let world =
+        crate::graph_query_store::ReferenceCheckout::publish_mixed(CALLS as u16, UNPROVEN as usize);
+    let root = world.identity.root.clone();
+    let source = fs::read_to_string(root.join("src/lib.rs")).unwrap();
+    let checkout = Checkout::published(world.temp, world.identity, world.topology).await;
+    let mut session = checkout.text_session();
+    // The lines of the source, from its first macro use: calls, references, the proven call,
+    // two lines without a row, two uses and the unproven calls.
+    let macros = 4;
+    let proven = macros + CALLS + 2;
+    let uses = proven + 3;
+    let unproven = uses + 2;
+    let of = |tag: &'static str, from: u64, count: u64| (from..from + count).map(move |l| (tag, l));
+    let expected: Vec<(&str, u64)> = of("incoming_call", proven, 1)
+        .chain(of("producerCalls", macros, CALLS))
+        .chain(of("incoming_call", unproven, UNPROVEN))
+        .chain(of("references", macros + CALLS, 2))
+        .chain(of("use", uses, 2))
+        .collect();
+    let rows = |answer: &Value| -> Vec<(String, u64)> {
+        crate::explore_catalog::typed_rows(section(answer, "callers"))
+            .iter()
+            .map(|row| {
+                let line = row["row"]["line"].as_u64().unwrap_or_else(|| {
+                    let start = row["row"]["range"]["start"].as_u64().unwrap() as usize;
+                    source[..start].matches('\n').count() as u64 + 1
+                });
+                (row["type"].as_str().unwrap().to_owned(), line)
+            })
+            .collect()
+    };
+    let next = |answer: &Value| section(answer, "callers")["page"]["nextOffset"].as_u64();
+    let basis = page(&mut session, json!({"limit":1}))["basis"].clone();
+    // The answer repeats the request's ID, which is `id` long.
+    let mut read_with = |id: usize, detail: &str, offset: u64, limit: u64| {
+        let arguments =
+            json!({"detail":detail,"offset":offset,"limit":limit,"expectedBasis":basis});
+        session.explore_with_id(id, target_callers(arguments))
+    };
+    // A compact row names its caller, on whichever page the row is.
+    let caller = |(tag, line): (&str, u64)| match (tag, line.checked_sub(unproven)) {
+        ("incoming_call", Some(index)) => Some(format!("src/lib.rs::unproven_{index:03}")),
+        ("incoming_call", None) => Some("src/lib.rs::caller".to_owned()),
+        _ => None,
+    };
+    let assert_callers = |answer: &Value, offset: u64| {
+        let listed = crate::explore_catalog::expanded_rows(section(answer, "callers"));
+        for (row, expected) in listed.iter().zip(&expected[offset as usize..]) {
+            if let Some(caller) = caller(*expected) {
+                assert_eq!(row["row"]["callerLookupKey"], caller, "{answer}");
+            }
+        }
+    };
+    let boundary = 1 + CALLS;
+    // Compact pages whose limit ends them at the border, and a full page whose size does. Where
+    // that is depends on every byte of the answer, also on its folder's path: some page of 50
+    // rows ends there with an ID of some length.
+    let mut starts: Vec<_> = (0..boundary)
+        .step_by(10)
+        .map(|offset| {
+            let first = read_with(1, "compact", offset, boundary - offset);
+            (offset, first, "full")
+        })
+        .collect();
+    let (offset, cut) = (1..=1280)
+        .step_by(64)
+        .flat_map(|id| (0..boundary).map(move |offset| (id, offset)))
+        .map(|(id, offset)| (offset, read_with(id, "full", offset, 50)))
+        .find(|(_, answer)| next(answer) == Some(boundary))
+        .expect("a page that its size ends at the border");
+    assert_eq!(cut["truncationReason"], "response_bytes", "{cut}");
+    starts.push((offset, cut, "compact"));
+    let mut read = |detail: &str, offset: u64, limit: u64| read_with(1, detail, offset, limit);
+    for (start, first, then) in starts {
+        let mut listed = rows(&first);
+        if then == "full" {
+            assert_callers(&first, start);
+        }
+        let mut cursor = next(&first);
+        assert_eq!(cursor, Some(boundary), "{first}");
+        while let Some(offset) = cursor {
+            let answer = read(then, offset, 50);
+            listed.extend(rows(&answer));
+            if then == "compact" {
+                assert_callers(&answer, offset);
+            }
+            cursor = next(&answer);
+        }
+        let listed: Vec<_> = listed.iter().map(|(tag, at)| (tag.as_str(), *at)).collect();
+        assert_eq!(listed, expected[start as usize..], "{start} {then}");
+    }
+    // Pages of a few rows meet every border.
+    for limit in [1, 3] {
+        for detail in ["compact", "full"] {
+            let mut listed = Vec::new();
+            let mut cursor = Some(0);
+            while let Some(offset) = cursor {
+                let answer = read(detail, offset, limit);
+                if detail == "compact" {
+                    assert_callers(&answer, offset);
+                }
+                listed.extend(rows(&answer));
+                cursor = next(&answer);
+            }
+            let listed: Vec<_> = listed.iter().map(|(tag, at)| (tag.as_str(), *at)).collect();
+            assert_eq!(listed, expected, "{detail} {limit}");
+        }
+    }
+}

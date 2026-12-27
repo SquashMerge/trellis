@@ -107,15 +107,12 @@ fn coverage_incomplete_names_each_tier_and_its_languages() {
         "Selected syntax coverage is incomplete for javascript; \
          selected semantic coverage is incomplete for rust"
     );
-    // #1674: document coverage no longer reaches a call answer's warnings; only the
-    // answer's scoped `coverageIncomplete` does, ahead of the rest.
+    // #1674, #1972: coverage no longer reaches a call answer's warnings; its completeness has
+    // the reasons.
     let semantic = crate::store::McpSemantic::syntax_only("note", 0);
-    let warnings = call_warnings(None, &semantic, []);
+    let warnings = call_warnings(&semantic, []);
+    assert_eq!(warnings.len(), 1);
     assert_eq!(warnings[0]["code"], "syntaxOnly");
-    let scoped = json!({"code":"coverageIncomplete","message":"m","provenanceId":null});
-    let warnings = call_warnings(Some(scoped.clone()), &semantic, []);
-    assert_eq!(warnings[0], scoped);
-    assert_eq!(warnings[1]["code"], "syntaxOnly");
 }
 
 #[test]
@@ -167,7 +164,7 @@ fn describe_closed_ready_and_missing_head() {
     );
     assert_eq!(ready["evidenceBasis"], basis);
     assert_eq!(ready["data"]["watcherDegraded"], true);
-    assert_eq!(ready["data"]["toolVersion"], 90);
+    assert_eq!(ready["data"]["toolVersion"], 92);
     assert_eq!(
         ready["data"]["languages"][1]["coverage"],
         json!({

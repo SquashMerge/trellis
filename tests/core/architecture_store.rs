@@ -1050,6 +1050,7 @@ fn architecture_dependency_endpoints_include_current_alternatives_without_eviden
             declared_target: None,
             candidates,
             provenance_id: "reference".into(),
+            syntax: None,
         });
         semantic.provenance.sort_by(|a, b| a.id.cmp(&b.id));
         for coverage in &mut semantic.coverage {

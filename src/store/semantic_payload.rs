@@ -1340,6 +1340,7 @@ mod tests {
                 declared_target: Some(internal("reference-declared.js")),
                 candidates: vec![internal("reference-candidate.js")],
                 provenance_id: "p".into(),
+                syntax: None,
             }],
             call_bindings: vec![sem::CallBinding {
                 call_id: None,
@@ -1403,7 +1404,7 @@ mod tests {
     #[test]
     fn writer_rejects_dependency_endpoint_missing_from_revision() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V64).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V65).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         db.execute("INSERT INTO native_revisions VALUES('key','set',?1,?1,?1,'native','[]','[]','{}','[]','[]',NULL,'[]',0,'{}','[]',1)", ["a".repeat(64)]).unwrap();
         let (_, mut publication) = every_endpoint();
@@ -1438,7 +1439,7 @@ mod tests {
     #[test]
     fn unbatched_payload_records_null_terms_and_no_targets() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V64).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V65).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         db.execute("INSERT INTO native_revisions VALUES('key','set',?1,?1,?1,'native','[]','[]','{}','[]','[]',NULL,'[]',0,'{}','[]',1)", ["a".repeat(64)]).unwrap();
         let (_, mut publication) = every_endpoint();
@@ -1483,7 +1484,7 @@ mod tests {
     }
 
     fn payload_with_children(db: &Connection, key: Option<&str>, symbols: usize) {
-        db.execute_batch(CACHE_SCHEMA_V64).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V65).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         db.execute(
             "INSERT INTO semantic_payloads(payload_id,payload_key,producer_id,producer_version,language,path,version_id,batch_id) VALUES(1,?1,'p','1','javascript','a.js','v',1)",
@@ -1625,7 +1626,7 @@ mod tests {
     /// hash `1…` at `same` and `2…` at `edited`.
     fn bound_call(bound: bool, captured: Option<&str>) -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V64).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V65).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for (tuple, revision) in [(1, "same"), (2, "edited")] {
             db.execute("INSERT INTO native_revisions VALUES(?1,'set',?2,?2,?2,?1,'[]','[]','{}','[]','[]',NULL,'[]',0,'{}','[]',?3)", params![revision, "a".repeat(64), tuple]).unwrap();
@@ -1786,6 +1787,8 @@ mod tests {
             ("src/http/normal_post_capture_cancellation_tests.rs", 1),
             // #1248's digest storage tests: the stored join_content_hash only, no dispatch.
             ("src/store/digest_blob_tests.rs", 4),
+            // A test of #1966 that points a stored call at another target; it reads no dispatch.
+            ("src/store/mcp_read.rs", 1),
         ]
         .into_iter()
         .collect();

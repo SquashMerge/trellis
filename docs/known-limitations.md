@@ -6,10 +6,12 @@ What Trellis cannot prove, measure, or do yet. Read this before relying on Trell
 
 ### What `complete` leaves out
 
-A `complete` answer about calls accounts for every call Trellis can see by name. Uses without such a name do **not** make the answer `partial`. `completeness.limits` lists them on every answer:
+A `complete` answer about calls accounts for every call by name that Trellis can see in the files it searched. Uses without such a name do **not** keep an answer from being `complete`. `completeness.limits` lists them on every answer:
 
 - **For callers:** aliases, function values, re-exports, dynamic dispatch, implicit calls, and procedural macros.
 - **For callees:** function values, dynamic dispatch, implicit calls, and procedural macros.
+
+Explore's `callers` also lists other uses of a function as `use` rows: passed as a value, imported, re-exported, or called by another name. It lists those that the selected type checker's current evidence resolves to the function and that Trellis can match to a place in the source. Matching uses by older evidence are only counted (`notFresh`). If there are too many matching uses, `notListed: "tooMany"` replaces their counts and no `use` row is shown. Any other use can be missing, for example one that the type checker missed: scip-java doesn't report Java's `import static`. Reading a property that is resolved to its getter can be listed as a `reference`, not as a call.
 
 **Zero callers in a `complete` answer does not prove that a function is unused.** Search the repository's text for its name. That also finds calls Trellis misses in a [Rust file that several modules load](#rust-files-that-several-modules-load). Trellis's reference answers do not replace a text search: they report file-level references, not single functions, and exclude uses within the same file (such as a callback passed where it is defined).
 

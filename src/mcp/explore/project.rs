@@ -2,11 +2,14 @@
 use super::{ASPECTS, NAME};
 use crate::mcp::{architecture, projection, tools, wire};
 use crate::store::mcp_read::{
-    McpDeclarationWithLines, McpNativeIncoming, McpOutgoingWithLines, McpReferenceRelation,
+    McpDeclarationWithLines, McpNativeIncoming, McpOutgoingWithLines, McpReferenceRelation, McpUses,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+/// Where `meta` has the headers of the native call lists.
+const NATIVE: &str = "/native/";
 
 pub(super) fn labels() -> Value {
     json!({"warnings":[],"semanticStatus":[],"partial":false,
@@ -56,14 +59,20 @@ pub(super) enum Rows {
         scope: Option<[[u64; 5]; 5]>,
     },
     Incoming {
+        /// #1972: the whole relation's, counted once for every projection of the section.
+        tally: projection::completeness::Tally,
         facts: Box<McpNativeIncoming>,
         semantic: crate::store::McpSemantic,
         /// Compact rows only: the stable lookup keys of the requested window's callers, by
         /// syntax ID (#1671).
         keys: BTreeMap<String, String>,
         references: McpReferenceRelation,
+        /// #1966: the function's uses that its callers by name leave out; `None` for another target.
+        uses: Option<Box<McpUses>>,
     },
     Outgoing {
+        /// As for `Incoming`, after an endpoint's handler has narrowed the calls.
+        tally: projection::completeness::Tally,
         facts: Box<McpOutgoingWithLines>,
         semantic: crate::store::McpSemantic,
         references: McpReferenceRelation,
@@ -78,6 +87,54 @@ pub(super) enum Rows {
         /// page: the pages count its groups.
         groups: Option<RuleGroups>,
     },
+}
+
+/// The order of a call list: the native calls, with the producer calls after the first `proven`
+/// of them (#1972), and then the producer references (#1690).
+pub(super) struct Stream {
+    proven: usize,
+    native: usize,
+    calls: usize,
+    references: usize,
+}
+
+impl Stream {
+    pub fn new(proven: usize, native: usize, relation: &McpReferenceRelation) -> Self {
+        let first = |counts: &[usize]| counts.first().copied().unwrap_or(0);
+        let calls = first(&relation.call_totals);
+        Self {
+            proven,
+            native,
+            calls,
+            references: first(&relation.totals) - calls,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.native + self.calls + self.references
+    }
+
+    /// The native calls among the list's rows in `range`.
+    pub fn native(&self, range: &std::ops::Range<usize>) -> std::ops::Range<usize> {
+        let before = |row: usize| {
+            row.min(self.proven)
+                + row
+                    .saturating_sub(self.proven + self.calls)
+                    .min(self.native - self.proven)
+        };
+        before(range.start)..before(range.end)
+    }
+
+    /// The producer rows among them, counted from the first producer call.
+    fn producer(&self, range: &std::ops::Range<usize>) -> std::ops::Range<usize> {
+        let before = |row: usize| {
+            row.saturating_sub(self.proven).min(self.calls)
+                + row
+                    .saturating_sub(self.native + self.calls)
+                    .min(self.references)
+        };
+        before(range.start)..before(range.end)
+    }
 }
 
 /// A `references` section's rows: outgoing, then incoming. Both detail modes count positions in
@@ -256,8 +313,15 @@ impl Rows {
             Self::Structure(structure) => structure.len(),
             Self::Source(source) => source.as_ref().map_or(0, |source| source.total_lines()),
             Self::Incoming {
-                facts, references, ..
-            } => facts.relation.calls.len() + reference_total(references),
+                facts,
+                references,
+                uses,
+                ..
+            } => {
+                facts.relation.calls.len()
+                    + reference_total(references)
+                    + uses.as_ref().map_or(0, |uses| uses.total)
+            }
             Self::Outgoing {
                 facts, references, ..
             } => facts.calls.len() + reference_total(references),
@@ -413,28 +477,19 @@ fn reference_total(relation: &McpReferenceRelation) -> usize {
     relation.totals.first().copied().unwrap_or(0)
 }
 
-fn native_window(range: &std::ops::Range<usize>, calls: usize) -> std::ops::Range<usize> {
-    range.start.min(calls)..range.end.min(calls)
-}
-
 fn append_references(
     rows: &mut Vec<Value>,
     meta: &mut Value,
     range: &std::ops::Range<usize>,
-    calls: usize,
+    stream: &Stream,
     references: &McpReferenceRelation,
     compact: bool,
 ) -> Result<()> {
     // #1690: the read holds only the page's window of the segment, from `offset`.
     let window = references.groups.first().map_or(&[][..], Vec::as_slice);
-    let requested = range
-        .start
-        .saturating_sub(calls)
-        .saturating_sub(references.offset)
-        ..range
-            .end
-            .saturating_sub(calls)
-            .saturating_sub(references.offset);
+    let requested = stream.producer(range);
+    let requested = requested.start.saturating_sub(references.offset)
+        ..requested.end.saturating_sub(references.offset);
     let listed = if requested.is_empty() {
         &[][..]
     } else {
@@ -446,8 +501,11 @@ fn append_references(
     for reference in listed {
         page.push(reference, None).map_err(anyhow::Error::msg)?;
     }
-    // #1690: the stream's order: native calls, producer calls, producer references.
-    rows.extend(
+    // The producer calls come after the proven native calls, the producer references last.
+    let at = stream.proven.saturating_sub(stream.native(range).start);
+    let at = at.min(rows.len());
+    rows.splice(
+        at..at,
         page.calls
             .items
             .into_iter()
@@ -474,7 +532,65 @@ fn append_references(
     Ok(())
 }
 
+/// #1966: what a function's uses by the type checker never include, and what a label means.
+const USES_NOTE: &str = "Places the type checker resolved to this function that the calls above leave out. One it did not resolve is not listed. maybeCall: the place may be a call that no evidence marks as one";
+/// #1966: what [`USES_NOTE`] adds when no use is listed because there are too many.
+const TOO_MANY_USES_NOTE: &str =
+    "There are too many to list or count here: ask with narrower paths";
+
+/// #1966: the page's uses that the calls by name leave out, after the native calls and the producer
+/// rows (`before`), and their header beside the calls' completeness, which never counts them.
+fn append_uses(
+    rows: &mut Vec<Value>,
+    meta: &mut Value,
+    range: &std::ops::Range<usize>,
+    before: usize,
+    target: &crate::native_records::Declaration,
+    uses: &McpUses,
+) -> Result<()> {
+    let start = range.start.max(before) - before;
+    let end = range.end.max(before) - before;
+    if start < end {
+        let listed = start
+            .checked_sub(uses.offset)
+            .zip(end.checked_sub(uses.offset))
+            .and_then(|(start, end)| uses.rows.get(start..end))
+            .context("store_unavailable: uses outside the read window")?;
+        let one_body = crate::semantic_import::runs_one_body(target, uses.container.as_ref());
+        rows.extend(
+            listed
+                .iter()
+                .map(|found| tagged("use", projection::use_row(found, one_body))),
+        );
+    }
+    let mut header = json!({"limits":["unresolvedUses"],"note":USES_NOTE});
+    if uses.too_many {
+        header["notListed"] = json!("tooMany");
+        header["note"] = json!(format!("{USES_NOTE}. {TOO_MANY_USES_NOTE}"));
+    } else {
+        header["total"] = json!(uses.total);
+    }
+    if uses.older > 0 {
+        header["notFresh"] = json!(uses.older);
+    }
+    if uses.unchecked_files > 0 {
+        header["filesNotChecked"] = json!(uses.unchecked_files);
+    }
+    meta["native"]["incoming"]["uses"] = header;
+    Ok(())
+}
+
 impl Section {
+    /// #1966: how many of the section's rows, its last ones, the calls by name leave out.
+    fn uses(&self) -> usize {
+        match &self.rows {
+            Rows::Incoming {
+                uses: Some(uses), ..
+            } => uses.total,
+            _ => 0,
+        }
+    }
+
     pub fn total(&self) -> usize {
         self.rows.len()
     }
@@ -483,43 +599,22 @@ impl Section {
         (range.end < self.total()).then_some(range.end)
     }
 
-    /// #1783: a call page's place in the section's stream, which decides whether its counts
-    /// may claim the whole relation (#1700).
+    /// #1783: a call page's place in the section's stream.
     fn place(&self, range: &std::ops::Range<usize>) -> projection::completeness::SectionPage {
         projection::completeness::SectionPage {
             offset: range.start,
-            next: self.next(range),
+            // #1966: the calls by name end where the other uses start.
+            next: self
+                .next(range)
+                .filter(|next| *next < self.total() - self.uses()),
             pinned: self.pinned,
+            observed: !self.meta["endpoints"].is_null(),
+            no_file: self
+                .no_file
+                .iter()
+                .filter_map(|none| none.pointer)
+                .any(|pointer| pointer.starts_with(NATIVE)),
         }
-    }
-
-    /// #1852: what a call list's page leaves out for a reason that only its note gives in full
-    /// detail, as compact codes. A relation without a file to search has none of them.
-    fn unlisted(&self, range: &std::ops::Range<usize>) -> Vec<(&'static str, Option<u64>)> {
-        let mut found = Vec::new();
-        if !self.no_file.is_empty() {
-            return found;
-        }
-        let last = self.next(range).is_none();
-        match &self.rows {
-            // #1855: no call names a closure, so its callers have no sites to count.
-            Rows::Incoming { facts, .. }
-                if crate::closures::is_closure(&facts.relation.selected.selected.declaration) =>
-            {
-                found.push(("closureTarget", None));
-                return found;
-            }
-            Rows::Outgoing { facts, .. } if last && facts.left_out > 0 => {
-                found.push(("closureCallsLeftOut", Some(facts.left_out as u64)));
-            }
-            Rows::Incoming { .. } | Rows::Outgoing { .. } => {}
-            _ => return found,
-        }
-        // #1700: the sites of earlier pages aren't counted.
-        if last && self.place(range).counted_from() > 0 {
-            found.push(("earlierSitesUncounted", None));
-        }
-        found
     }
 
     fn project(&self, count: usize, tiers: &projection::Tiers, hints: usize) -> Result<Value> {
@@ -620,13 +715,16 @@ impl Section {
                     .collect()
             }
             Rows::Incoming {
+                tally,
                 facts,
                 semantic,
                 keys,
                 references,
+                uses,
             } => {
-                let calls = facts.relation.calls.len();
-                let window = native_window(&range, calls);
+                let stream =
+                    Stream::new(tally.bound as usize, facts.relation.calls.len(), references);
+                let window = stream.native(&range);
                 let projected = projection::native::incoming_rows(
                     &facts.relation,
                     semantic,
@@ -634,11 +732,7 @@ impl Section {
                     projection::native::RetainedRows {
                         range: window.clone(),
                         producer_calls: references.call_totals.iter().sum::<usize>() as u64,
-                        section: Some(self.place(&range)),
-                    },
-                    projection::native::IncomingOmitted {
-                        bound_elsewhere: facts.bound_elsewhere_omitted(window.start, self.limit),
-                        points_elsewhere: facts.points_elsewhere_omitted(window.start, self.limit),
+                        section: Some((self.place(&range), *tally)),
                     },
                 )
                 .map_err(anyhow::Error::msg)?;
@@ -666,23 +760,36 @@ impl Section {
                         tagged("incoming_call", row)
                     })
                     .collect();
+                let before = stream.len();
                 append_references(
                     &mut rows,
                     &mut meta,
-                    &range,
-                    calls,
+                    &(range.start.min(before)..range.end.min(before)),
+                    &stream,
                     references,
                     self.compact,
                 )?;
+                if let Some(uses) = uses {
+                    append_uses(
+                        &mut rows,
+                        &mut meta,
+                        &range,
+                        before,
+                        &facts.relation.selected.selected.declaration,
+                        uses,
+                    )?;
+                }
                 rows
             }
             Rows::Outgoing {
+                tally,
                 facts,
                 semantic,
                 references,
             } => {
                 let calls = facts.calls.len();
-                let window = native_window(&range, calls);
+                let stream = Stream::new(calls, calls, references);
+                let window = stream.native(&range);
                 let shown: Vec<_> = facts.calls[window.clone()]
                     .iter()
                     .map(|call| {
@@ -698,7 +805,7 @@ impl Section {
                     projection::native::RetainedRows {
                         range: window,
                         producer_calls: references.call_totals.iter().sum::<usize>() as u64,
-                        section: Some(self.place(&range)),
+                        section: Some((self.place(&range), *tally)),
                     },
                     &shown,
                 )
@@ -718,7 +825,7 @@ impl Section {
                     &mut rows,
                     &mut meta,
                     &range,
-                    calls,
+                    &stream,
                     references,
                     self.compact,
                 )?;
@@ -753,6 +860,13 @@ impl Section {
         };
         // #1856: a relation without a file to search proves nothing, whatever its counts say.
         for none in &self.no_file {
+            // #1972: a call list has it among its reasons.
+            if none
+                .pointer
+                .is_some_and(|pointer| pointer.starts_with(NATIVE))
+            {
+                continue;
+            }
             let message = json!(none.message);
             let mut warning = architecture::no_file_warning(&message);
             // #1852: a compact warning has no message, so its code says which it is.
@@ -838,7 +952,7 @@ impl Section {
         let mut section = json!({"aspect":self.aspect,"rows":rows,"meta":meta,"page":page});
         // #1852: last, so that every fit measures the short form.
         if self.compact {
-            super::short::section(&mut section, &self.unlisted(&range));
+            super::short::section(&mut section);
         }
         // #1957: after the warning codes, which take a cut as the reason for `partial`. Here
         // `partial` is only about evidence, and keeps its own code.
@@ -896,7 +1010,11 @@ impl Section {
         count: usize,
         tiers: &projection::Tiers,
     ) -> Result<bool> {
-        if !self.allows_from(start, count) {
+        // Only these sections have a size of their own. The rows of another were read for the
+        // requested window alone, so a trial could ask for one that wasn't (#1966).
+        if !self.allows_from(start, count)
+            || (self.aspect != "source" && (!self.architecture || count == 0))
+        {
             return Ok(false);
         }
         let trial = self.project_range(start..start + count + 1, tiers, 0)?;
@@ -909,14 +1027,14 @@ impl Section {
                 .sum();
             return Ok(bytes > 16384);
         }
-        Ok(self.architecture
-            && count > 0
-            && serde_json::to_vec(&trial)?.len() > architecture::PAGE_BYTES)
+        Ok(serde_json::to_vec(&trial)?.len() > architecture::PAGE_BYTES)
     }
 
     fn budget_omission(&self, page: &mut Value, next: usize) -> Value {
         // #1744: `partial` of the workspace's apps is only about coverage.
-        if !matches!(self.rows, Rows::Workspace { .. }) {
+        // #1972: a compact call list says how it stands in its status.
+        let calls = matches!(self.rows, Rows::Incoming { .. } | Rows::Outgoing { .. });
+        if !(calls && self.compact) && !matches!(self.rows, Rows::Workspace { .. }) {
             page["meta"]["labels"]["partial"] = json!(true);
         }
         page["meta"]["labels"]["truncated"] = json!(true);
@@ -1329,7 +1447,8 @@ impl Frame<'_> {
                 continue;
             };
             let range = section.offset..section.offset + counts[index];
-            let maximum: usize = facts.calls[native_window(&range, facts.calls.len())]
+            let maximum: usize = facts.calls
+                [range.start.min(facts.calls.len())..range.end.min(facts.calls.len())]
                 .iter()
                 .map(|call| call.selected.candidates.len())
                 .sum();
@@ -1492,6 +1611,7 @@ mod tests {
             let mut section = Section {
                 aspect: "callees",
                 rows: Rows::Outgoing {
+                    tally: projection::tally_callees(facts.calls.len(), &semantic),
                     facts: Box::new(facts.clone()),
                     semantic,
                     references: relation.clone(),
@@ -1601,6 +1721,7 @@ mod tests {
         let mut section = Section {
             aspect: "callees",
             rows: Rows::Outgoing {
+                tally: projection::tally_callees(facts.calls.len(), &semantic),
                 facts: Box::new(facts.clone()),
                 semantic,
                 references: references.clone(),
@@ -1779,6 +1900,7 @@ mod tests {
         let section = Section {
             aspect: "callers",
             rows: Rows::Incoming {
+                tally: projection::tally_callers(&facts.relation, &semantic),
                 facts: Box::new(facts),
                 semantic,
                 keys: BTreeMap::new(),
@@ -1790,6 +1912,7 @@ mod tests {
                     offset: 0,
                     unmeasured: Default::default(),
                 },
+                uses: None,
             },
             meta: meta(),
             compact: false,
@@ -1812,12 +1935,144 @@ mod tests {
         assert_eq!(page["meta"]["native"]["documents"], json!([]), "{page}");
     }
 
+    /// #1972: a page tries many row counts to fit its size, and none of them counts the whole
+    /// list again.
+    #[test]
+    fn a_page_counts_its_whole_call_list_once() {
+        const CALLS: usize = 40;
+        let source = format!(
+            "fn Target() {{}}\nfn Caller() {{ {}}}\n",
+            "Target(); ".repeat(CALLS)
+        );
+        let fixture = PublishedFixture::new(&[("src/a.rs", &source)], &[]);
+        let read = fixture.store.evidence_response().unwrap();
+        let references = || McpReferenceRelation {
+            groups: Vec::new(),
+            totals: Vec::new(),
+            call_totals: Vec::new(),
+            candidate_calls: Default::default(),
+            offset: 0,
+            unmeasured: Default::default(),
+        };
+        let target = &fixture.declaration("src/a.rs", "Target").syntax_id;
+        let mut facts = read
+            .mcp_native_incoming(target, Some(fixture.pin), None, None, &mut || Ok(()))
+            .unwrap()
+            .unwrap();
+        let semantic = read
+            .mcp_native_incoming_semantics(&mut facts, &mut || Ok(()))
+            .unwrap();
+        projection::take_tallied_for_tests();
+        let callers = Rows::Incoming {
+            tally: projection::tally_callers(&facts.relation, &semantic),
+            facts: Box::new(facts),
+            semantic,
+            keys: BTreeMap::new(),
+            references: references(),
+            uses: None,
+        };
+        let caller = fixture.declaration("src/a.rs", "Caller");
+        let facts = read
+            .mcp_native_outgoing(
+                &caller.syntax_id,
+                Some(fixture.pin),
+                None,
+                &std::time::Instant::now,
+                std::time::Instant::now() + crate::testing::HANG_BACKSTOP,
+                &mut || Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        let semantic = read
+            .mcp_native_call_semantics(
+                None,
+                &caller.document,
+                facts.calls.iter().map(|row| &row.selected.call),
+                std::iter::empty(),
+                &mut || Ok(()),
+            )
+            .unwrap();
+        let callees = Rows::Outgoing {
+            tally: projection::tally_callees(facts.calls.len(), &semantic),
+            facts: Box::new(facts),
+            semantic,
+            references: references(),
+        };
+        assert_eq!(projection::take_tallied_for_tests(), 2 * CALLS);
+        for (aspect, rows) in [("callers", callers), ("callees", callees)] {
+            let mut section = Section {
+                aspect,
+                rows,
+                meta: meta(),
+                compact: false,
+                offset: 0,
+                limit: CALLS,
+                architecture: false,
+                no_file: Vec::new(),
+                pinned: true,
+            };
+            let count = &mut || Ok(());
+            for (compact, limit) in [(false, 5), (false, CALLS), (true, CALLS)] {
+                (section.compact, section.limit) = (compact, limit);
+                let frame = Frame {
+                    id: &json!(1),
+                    root: std::path::Path::new("/workspace"),
+                    sampled: false,
+                    pin: fixture.pin,
+                    modern: true,
+                    tiers: &Default::default(),
+                    compact,
+                    text_results: false,
+                };
+                let resolved = json!({"kind":"symbol","path":"src/a.rs"});
+                let sections = std::slice::from_ref(&section);
+                let answer = frame.sections(&resolved, sections, &[], count).unwrap();
+                let rows = &answer["data"]["sections"][0]["rows"];
+                assert!(rows.as_array().unwrap().len() > 1, "{answer}");
+                assert_eq!(projection::take_tallied_for_tests(), 0, "{aspect} {limit}");
+            }
+        }
+    }
+
+    /// #1972: pages of any size show each row of a call list once and in one order, with the
+    /// producer calls between the proven native calls and the others. Pages of one row show the
+    /// order; a longer page takes its native and producer rows apart, so those are compared as sets.
+    #[test]
+    fn a_call_list_pages_in_one_order_across_its_groups() {
+        for (proven, native, calls) in [(2, 5, 3), (0, 3, 2), (3, 3, 2), (2, 4, 0)] {
+            let stream = super::Stream {
+                proven,
+                native,
+                calls,
+                references: 2,
+            };
+            let mut expected: Vec<_> = (0..proven).map(|row| ("native", row)).collect();
+            expected.extend((0..calls).map(|row| ("producer", row)));
+            expected.extend((proven..native).map(|row| ("native", row)));
+            expected.extend((calls..calls + 2).map(|row| ("producer", row)));
+            assert_eq!(stream.len(), expected.len());
+            for limit in 1..=stream.len() {
+                for start in 0..stream.len() {
+                    let page = start..(start + limit).min(stream.len());
+                    let mut rows: Vec<_> =
+                        stream.native(&page).map(|row| ("native", row)).collect();
+                    rows.extend(stream.producer(&page).map(|row| ("producer", row)));
+                    let mut listed = expected[page.clone()].to_vec();
+                    rows.sort_unstable();
+                    listed.sort_unstable();
+                    assert_eq!(rows, listed, "{proven} {native} {calls} {page:?}");
+                }
+            }
+        }
+    }
+
     /// #1783 (owner answer 6): a caller that points elsewhere is left out only when its fresh
     /// binding proves its one other target. Every other name match is listed once. The
-    /// expected relation is written out here, not read from the standalone tool. The pinned
-    /// last page recounts all of it, and an unpinned one does not.
+    /// expected relation is written out here, not read from the standalone tool. #1972: the callers
+    /// proven here come first and the ones that may go elsewhere last, and every page counts them
+    /// all; one read without `expectedBasis` says so.
     #[test]
-    fn explore_callers_omit_only_proven_elsewhere_and_recount_on_a_pinned_last_page() {
+    fn explore_callers_omit_only_proven_elsewhere_and_every_page_counts_them_all() {
         let sources = [
             ("a_here", "defs/target.rs", Some("boundHere")),
             ("b_fresh_elsewhere", "defs/other.rs", None),
@@ -1885,11 +2140,11 @@ mod tests {
         let read = fixture.store.evidence_response().unwrap();
         let root = fixture.declaration("defs/target.rs", "Target");
         let producer = Some(crate::store::mcp_read::explore_semantic_tests::PRODUCER);
-        let expected: Vec<_> = paths
-            .iter()
-            .zip(&sources)
-            .filter_map(|(path, (_, _, tag))| tag.map(|tag| (path.clone(), tag.to_owned())))
-            .collect();
+        let order = [0, 6, 4, 5, 7, 8, 9, 3];
+        let expected = order.map(|index: usize| {
+            let (_, _, tag) = sources[index];
+            (paths[index].clone(), tag.unwrap().to_owned())
+        });
         let project = |offset: usize, limit: usize, pinned: bool| {
             let mut facts = read
                 .mcp_native_incoming(
@@ -1909,6 +2164,7 @@ mod tests {
             let section = Section {
                 aspect: "callers",
                 rows: Rows::Incoming {
+                    tally: projection::tally_callers(&facts.relation, &semantic),
                     facts: Box::new(facts),
                     semantic,
                     keys: BTreeMap::new(),
@@ -1920,6 +2176,7 @@ mod tests {
                         offset: 0,
                         unmeasured: Default::default(),
                     },
+                    uses: None,
                 },
                 meta: meta(),
                 compact: false,
@@ -1967,53 +2224,41 @@ mod tests {
             json!({"pointsHere":1,"pointsElsewhere":1,"noTarget":2,"stale":3}),
             "{whole}"
         );
-        // The last page of two, pinned and not.
-        let last =
-            |pinned| project(3, 50, pinned)["meta"]["native"]["incoming"]["completeness"].clone();
-        let pinned = last(true);
-        for field in [
-            "status",
-            "boundSites",
-            "unprovenSites",
-            "unprovenBindings",
-            "gapDocuments",
-        ] {
-            assert_eq!(pinned[field], completeness[field], "{field}: {pinned}");
-        }
-        let unpinned = last(false);
-        assert_eq!(unpinned["status"], "partial", "{unpinned}");
-        assert!(
-            unpinned["note"].as_str().unwrap().contains("expectedBasis"),
-            "{unpinned}"
-        );
-        // #1700: it counts its own five callers, as a pinned page that is not the last does.
-        assert_eq!(unpinned["boundSites"], 0, "{unpinned}");
-        assert_eq!(unpinned["unprovenSites"], 5, "{unpinned}");
-        assert_eq!(
-            unpinned["unprovenBindings"],
-            json!({"pointsHere":1,"noTarget":1,"stale":3}),
-            "{unpinned}"
-        );
-        let middle = project(1, 2, true)["meta"]["native"]["incoming"]["completeness"].clone();
-        assert_eq!(middle["status"], "partial", "{middle}");
-        assert_eq!(middle["boundSites"], 0, "{middle}");
-        assert_eq!(middle["unprovenSites"], 2, "{middle}");
-        assert_eq!(
-            middle["unprovenBindings"],
-            json!({"pointsElsewhere":1,"noTarget":1}),
-            "{middle}"
-        );
-        // The first page counts the whole relation, whatever it lists.
-        let first = project(0, 2, true)["meta"]["native"]["incoming"]["completeness"].clone();
-        assert_eq!(first["status"], "partial", "{first}");
-        for field in ["boundSites", "unprovenSites", "unprovenBindings"] {
-            assert_eq!(first[field], completeness[field], "{field}: {first}");
+        assert_eq!(completeness["status"], "listed", "{whole}");
+        assert_eq!(completeness["reasons"], json!(["unprovenSites"]), "{whole}");
+        for (offset, limit) in [(0, 2), (1, 2), (3, 50), (8, 1)] {
+            for pinned in [true, false] {
+                let page = project(offset, limit, pinned);
+                let incoming = &page["meta"]["native"]["incoming"];
+                for field in ["boundElsewhereOmitted", "pointsElsewhereOmitted"] {
+                    assert_eq!(incoming[field], 1, "{page}");
+                }
+                let page = &incoming["completeness"];
+                for field in ["boundSites", "unprovenSites", "unprovenBindings"] {
+                    assert_eq!(page[field], completeness[field], "{offset} {field}: {page}");
+                }
+                let unchecked = offset > 0 && !pinned;
+                assert_eq!(page["status"], if unchecked { "gaps" } else { "listed" });
+                assert_eq!(
+                    page["reasons"],
+                    if unchecked {
+                        json!(["basisNotPinned", "unprovenSites"])
+                    } else {
+                        json!(["unprovenSites"])
+                    }
+                );
+                assert_eq!(
+                    page["note"].as_str().unwrap().contains("expectedBasis"),
+                    unchecked,
+                    "{page}"
+                );
+            }
         }
     }
 
-    /// #1674: a callers page that holds less than the relation is partial, and its summary
-    /// says which offset continues it; the last page completes the relation. #1790: each
-    /// page's first native call carries that status.
+    /// #1972: a callers page that holds less than the relation still says how all of it stands,
+    /// and its summary says which offset continues it. #1790: each page's first native call
+    /// carries that status.
     #[test]
     fn explore_callers_page_summary_names_the_next_offset() {
         let fixture = PublishedFixture::new(
@@ -2030,10 +2275,7 @@ mod tests {
         let read = fixture.store.evidence_response().unwrap();
         let root = fixture.declaration("defs/target.rs", "Target");
         let producer = Some(crate::store::mcp_read::explore_semantic_tests::PRODUCER);
-        for (offset, status, note) in [
-            (0, "partial", "More sites: page with offset 1"),
-            (1, "complete", "All 2 name-matched call sites are bound"),
-        ] {
+        for (offset, more) in [(0, "; more rows: page with offset 1."), (1, "the name.")] {
             crate::store::semantic_display::take_target_lookups_for_tests();
             let mut facts = read
                 .mcp_native_incoming(
@@ -2058,6 +2300,7 @@ mod tests {
             let section = Section {
                 aspect: "callers",
                 rows: Rows::Incoming {
+                    tally: projection::tally_callers(&facts.relation, &semantic),
                     facts: Box::new(facts),
                     semantic,
                     keys: BTreeMap::new(),
@@ -2069,6 +2312,7 @@ mod tests {
                         offset: 0,
                         unmeasured: Default::default(),
                     },
+                    uses: None,
                 },
                 meta: meta(),
                 compact: false,
@@ -2080,18 +2324,21 @@ mod tests {
             };
             let page = section.project(1, &Default::default(), 0).unwrap();
             let completeness = &page["meta"]["native"]["incoming"]["completeness"];
-            assert_eq!(completeness["status"], status, "{page}");
+            assert_eq!(completeness["status"], "complete", "{page}");
+            assert_eq!(completeness["reasons"], json!([]), "{page}");
             assert_eq!(completeness["truncated"], offset == 0, "{page}");
+            let note = completeness["note"].as_str().unwrap();
             assert!(
-                completeness["note"].as_str().unwrap().starts_with(note),
+                note.starts_with("All 2 retained native name matches are bound here"),
                 "{page}"
             );
+            assert!(note.ends_with(more), "{page}");
             assert_eq!(page["meta"]["labels"]["partial"], offset == 0, "{page}");
             // #1790: the page's one native call carries the section's status, scoped to its
             // native calls; the page is a cursor only.
             assert_eq!(
                 page["rows"][0]["row"]["list"],
-                json!({"scope":"nativeCalls","status":status,
+                json!({"scope":"nativeCalls","status":"complete",
                     "gapDocuments":completeness["gapDocuments"]}),
                 "{page}"
             );
@@ -2103,10 +2350,91 @@ mod tests {
         }
     }
 
-    /// #1795 P1: an Explore `callers` section carries the incoming answer's `textual` status
+    /// #1966: with too many uses, the calls still page as they do without any, and each page's
+    /// header says why no use is listed.
+    #[test]
+    fn explore_callers_page_the_calls_when_there_are_too_many_uses() {
+        let fixture = PublishedFixture::new(
+            &[
+                ("defs/target.rs", "fn Target() {}\n"),
+                ("src/a.rs", "fn A() { Target(); }\n"),
+                ("src/b.rs", "fn B() { Target(); }\n"),
+            ],
+            &[
+                ("src/a.rs", "defs/target.rs"),
+                ("src/b.rs", "defs/target.rs"),
+            ],
+        );
+        let read = fixture.store.evidence_response().unwrap();
+        let root = fixture.declaration("defs/target.rs", "Target");
+        let producer = Some(crate::store::mcp_read::explore_semantic_tests::PRODUCER);
+        for (compact, offset) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+            let mut facts = read
+                .mcp_native_incoming(
+                    &root.syntax_id,
+                    Some(fixture.pin),
+                    producer,
+                    None,
+                    &mut || Ok(()),
+                )
+                .unwrap()
+                .unwrap();
+            let semantic = read
+                .mcp_native_incoming_semantics(&mut facts, &mut || Ok(()))
+                .unwrap();
+            let callers = facts.relation.calls.iter().map(|call| &call.caller);
+            let keys = read.mcp_stable_lookup_keys(callers, fixture.pin).unwrap();
+            let section = Section {
+                aspect: "callers",
+                rows: Rows::Incoming {
+                    tally: projection::tally_callers(&facts.relation, &semantic),
+                    facts: Box::new(facts),
+                    semantic,
+                    keys,
+                    references: McpReferenceRelation {
+                        groups: Vec::new(),
+                        totals: Vec::new(),
+                        call_totals: Vec::new(),
+                        candidate_calls: Default::default(),
+                        offset: 0,
+                        unmeasured: Default::default(),
+                    },
+                    uses: Some(Box::new(McpUses {
+                        too_many: true,
+                        unchecked_files: 1,
+                        ..Default::default()
+                    })),
+                },
+                meta: meta(),
+                compact,
+                offset,
+                limit: 1,
+                architecture: false,
+                no_file: Vec::new(),
+                pinned: true,
+            };
+            let page = section.project(1, &Default::default(), 0).unwrap();
+            assert_eq!(page["rows"].as_array().unwrap().len(), 1, "{page}");
+            assert_eq!(
+                page["page"],
+                json!({"offset":offset,"nextOffset":(offset == 0).then_some(1),"total":2}),
+                "{page}"
+            );
+            let mut header =
+                json!({"notListed":"tooMany","filesNotChecked":1,"limits":["unresolvedUses"]});
+            if compact {
+                assert_eq!(page["meta"]["uses"], header, "{page}");
+            } else {
+                header["note"] = json!(format!("{USES_NOTE}. {TOO_MANY_USES_NOTE}"));
+                assert_eq!(page["meta"]["native"]["incoming"]["uses"], header, "{page}");
+            }
+        }
+    }
+
+    /// #1795 P1: an Explore `callers` section carries the incoming answer's status and its reasons
     /// in its header and on its first native call, in both detail modes.
     #[test]
-    fn explore_callers_carry_the_textual_status() {
+    fn explore_callers_carry_their_status_in_both_details() {
         let fixture = PublishedFixture::new(
             &[
                 (
@@ -2146,6 +2474,7 @@ mod tests {
             let section = Section {
                 aspect: "callers",
                 rows: Rows::Incoming {
+                    tally: projection::tally_callers(&facts.relation, &semantic),
                     facts: Box::new(facts),
                     semantic,
                     keys: BTreeMap::new(),
@@ -2157,6 +2486,7 @@ mod tests {
                         offset: 0,
                         unmeasured: Default::default(),
                     },
+                    uses: None,
                 },
                 meta: meta(),
                 compact,
@@ -2167,35 +2497,42 @@ mod tests {
                 pinned: true,
             };
             let page = section.project(1, &Default::default(), 0).unwrap();
-            if compact {
-                assert_eq!(page["meta"]["completeness"]["status"], "textual", "{page}");
-                assert_eq!(
-                    page["meta"]["labels"]["warnings"],
-                    json!([{"code":"unprovenSites","count":1},{"code":"macroText","count":1}]),
-                    "{page}"
-                );
+            let completeness = if compact {
+                &page["meta"]["completeness"]
             } else {
-                let completeness = &page["meta"]["native"]["incoming"]["completeness"];
-                assert_eq!(completeness["status"], "textual", "{page}");
+                &page["meta"]["native"]["incoming"]["completeness"]
+            };
+            assert_eq!(completeness["scope"], "nativeCalls", "{page}");
+            assert_eq!(completeness["status"], "listed", "{page}");
+            assert_eq!(
+                completeness["reasons"],
+                json!(["unprovenSites", "macroText"]),
+                "{page}"
+            );
+            assert_eq!(completeness["unprovenSites"], 1, "{page}");
+            assert_eq!(completeness["macroText"], 1, "{page}");
+            if compact {
+                // The reasons say it, so no warning and no flag repeats it.
+                assert_eq!(page["meta"]["labels"]["warnings"], json!([]), "{page}");
+            } else {
                 assert_eq!(
                     completeness["causes"],
                     json!([{"cause":"macroText","count":1}]),
                     "{page}"
                 );
             }
-            assert_eq!(page["meta"]["labels"]["partial"], true, "{page}");
+            assert_eq!(page["meta"]["labels"]["partial"], !compact, "{page}");
             assert_eq!(
                 page["rows"][0]["row"]["list"],
-                json!({"scope":"nativeCalls","status":"textual","gapDocuments":1}),
+                json!({"scope":"nativeCalls","status":"listed","gapDocuments":1}),
                 "{page}"
             );
         }
     }
 
-    /// #1852: a compact last page whose `paths` left no file to search says only that: there are
-    /// no earlier sites to count.
+    /// #1972: a page whose `paths` left no file to search says so beside its other reasons.
     #[test]
-    fn explore_callers_without_a_file_have_no_earlier_sites() {
+    fn explore_callers_without_a_file_say_so() {
         let fixture = PublishedFixture::new(
             &[(
                 "src/lib.rs",
@@ -2206,17 +2543,16 @@ mod tests {
         let read = fixture.store.evidence_response().unwrap();
         let root = fixture.declaration("src/lib.rs", "target");
         let producer = Some(crate::store::mcp_read::explore_semantic_tests::PRODUCER);
-        for (no_file, listed, missing) in [
+        for (no_file, reasons) in [
             (
                 vec![NoFile {
                     pointer: Some("/native/incoming/completeness"),
                     code: "noFileSelected",
                     message: "No file.".to_owned(),
                 }],
-                "noFileSelected",
-                "earlierSitesUncounted",
+                json!(["basisNotPinned", "noFileSelected", "unprovenSites"]),
             ),
-            (Vec::new(), "earlierSitesUncounted", "noFileSelected"),
+            (Vec::new(), json!(["basisNotPinned", "unprovenSites"])),
         ] {
             let facts = read
                 .mcp_native_incoming(
@@ -2240,6 +2576,7 @@ mod tests {
             let section = Section {
                 aspect: "callers",
                 rows: Rows::Incoming {
+                    tally: projection::tally_callers(&facts.relation, &semantic),
                     facts: Box::new(facts),
                     semantic,
                     keys: BTreeMap::new(),
@@ -2251,6 +2588,7 @@ mod tests {
                         offset: 0,
                         unmeasured: Default::default(),
                     },
+                    uses: None,
                 },
                 meta: meta(),
                 compact: true,
@@ -2262,9 +2600,9 @@ mod tests {
             };
             assert_eq!(section.total(), 1);
             let page = section.project(0, &Default::default(), 0).unwrap();
-            let codes = page["meta"]["labels"]["warnings"].to_string();
-            assert!(codes.contains(listed), "{page}");
-            assert!(!codes.contains(missing), "{page}");
+            assert_eq!(page["meta"]["completeness"]["status"], "gaps", "{page}");
+            assert_eq!(page["meta"]["completeness"]["reasons"], reasons, "{page}");
+            assert_eq!(page["meta"]["labels"]["warnings"], json!([]), "{page}");
         }
     }
 

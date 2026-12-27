@@ -2,7 +2,7 @@
 //! #1852: a compact Explore answer says what the full one says, in fewer bytes: the same rows
 //! and counts, every sign of incompleteness as a code, and a page that fits a text client.
 use crate::explore_catalog::{
-    Checkout, Session, codes, completeness, expanded_rows, files, rows, section, success,
+    Checkout, Session, codes, completeness, expanded_rows, files, reasons, rows, section, success,
     typed_rows,
 };
 use crate::explore_restore;
@@ -76,8 +76,15 @@ pub(super) fn compare(
     let full = session.explore(arguments.clone());
     success(&compact);
     success(&full);
+    // #1972: a compact call list has its status and no `partial`.
+    let calls = completeness(&full["data"]["sections"][0]).is_object();
+    if calls {
+        assert!(compact.get("partial").is_none(), "{compact}");
+    }
     for field in ["partial", "truncated"] {
-        if compact["data"]["sections"][0]["page"] == full["data"]["sections"][0]["page"] {
+        if compact["data"]["sections"][0]["page"] == full["data"]["sections"][0]["page"]
+            && !(calls && field == "partial")
+        {
             assert_eq!(
                 compact.get(field).unwrap_or(&json!(false)),
                 &full[field],
@@ -272,8 +279,8 @@ async fn explore_short_restores_every_section_from_its_defaults() {
 }
 
 /// #1946: the callers of a method that dispatches say how many unproven sites a current
-/// binding ties to it, to another method, or to nothing, in both detail modes. The first page
-/// and a pinned last page count the whole list, as `unprovenSites` does.
+/// binding ties to it, to another method, or to nothing, in both detail modes. Every page counts
+/// the whole list (#1972), and those that may call another method come last.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_short_unproven_callers_are_split_by_binding() {
     use trellis::semantic_evidence::{Dispatch, Language, Resolution};
@@ -332,7 +339,7 @@ async fn explore_short_unproven_callers_are_split_by_binding() {
         assert_eq!(summary["unprovenBindings"], split, "{answer}");
         assert_eq!(summary["pointsElsewhereOmitted"], 1, "{answer}");
 
-        // Pages of one caller: the first counts them all, the next its own.
+        // Pages of one caller: each counts them all.
         let mut arguments = ask.clone();
         arguments["limit"] = json!(1);
         let mut found = Vec::new();
@@ -340,16 +347,16 @@ async fn explore_short_unproven_callers_are_split_by_binding() {
             arguments["offset"] = json!(offset);
             let page = compare(&mut session, arguments.clone(), &mut BTreeSet::new());
             arguments["expectedBasis"] = page["basis"].clone();
-            found.push(completeness(section(&page, "callers"))["unprovenBindings"].clone());
+            let callers = section(&page, "callers");
+            let summary = completeness(callers);
+            assert_eq!(summary["unprovenBindings"], split, "{page}");
+            assert_eq!(summary["pointsElsewhereOmitted"], 1, "{page}");
+            assert_eq!(summary["status"], "listed", "{page}");
+            found.push(expanded_rows(callers)[0]["row"]["bindingMatch"].clone());
         }
         assert_eq!(
             found,
-            [
-                split.clone(),
-                json!({"pointsElsewhere":1}),
-                json!({"noTarget":1}),
-                split
-            ]
+            ["pointsHere", "pointsHere", "noTarget", "pointsElsewhere"]
         );
 
         // No callee has the split.
@@ -376,7 +383,7 @@ async fn explore_short_unproven_callers_are_split_by_binding() {
 
 /// Every way a section is partial today, and the code that says why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explore_short_every_partial_answer_says_why() {
+async fn explore_short_every_incomplete_answer_says_why() {
     let macros = "macro_rules! wrap { ($($t:tt)*) => { $($t)* }; }\n";
     let hidden = format!("{macros}fn hides() {{ wrap!(helper()); }}\n");
     let text = "fn says() { let _ = relay!(\"read failed\"); }\n".to_owned();
@@ -386,40 +393,51 @@ async fn explore_short_every_partial_answer_says_why() {
     let beside = format!("{output}fn says() {{ let _ = relay!(\"helper failed\"); }}\n");
     let blocked = format!("{output}{hidden}");
     let missing = "include!(concat!(env!(\"OUT_DIR\"), \"/none.rs\"));\nfn other() {}\n";
-    // The callers of `helper`: what is off, and the codes it gives.
-    for (name, extra, bound, expected) in [
-        ("proved", None, true, vec![]),
-        ("unbound", None, false, vec!["unprovenSites"]),
+    // The callers of `helper`: what is off, the list's status and its reasons.
+    for (name, extra, bound, status, expected) in [
+        ("proved", None, true, "complete", vec![]),
+        ("unbound", None, false, "listed", vec!["unprovenSites"]),
         (
             "name in a macro",
             Some(&hidden),
             true,
+            "gaps",
             vec!["unprovenMentions"],
         ),
-        ("a macro's text", Some(&text), true, vec!["macroText"]),
+        (
+            "a macro's text",
+            Some(&text),
+            true,
+            "listed",
+            vec!["macroText"],
+        ),
         (
             "an unverified include",
             Some(&output),
             true,
+            "listed",
             vec!["unverifiedInclude"],
         ),
         (
             "an unverified include and a name in a string",
             Some(&beside),
             true,
-            vec!["macroText", "unverifiedInclude"],
+            "listed",
+            vec!["gapCandidates", "unverifiedInclude"],
         ),
         (
             "an unverified include and a name in a macro",
             Some(&blocked),
             true,
+            "gaps",
             vec!["unprovenMentions", "unverifiedInclude"],
         ),
         (
             "both",
             Some(&hidden),
             false,
-            vec!["unprovenSites", "unprovenMentions"],
+            "gaps",
+            vec!["unprovenMentions", "unprovenSites"],
         ),
     ] {
         let mut sources = vec![("a.rs", "fn run() { helper(); }\nfn helper() {}\n")];
@@ -436,7 +454,20 @@ async fn explore_short_every_partial_answer_says_why() {
             json!({"kind":"symbol","target":"a.rs::helper","aspects":["callers"]}),
             &mut BTreeSet::new(),
         );
-        assert_eq!(codes(&answer), expected, "{name}: {answer}");
+        let callers = section(&answer, "callers");
+        let summary = completeness(callers);
+        assert_eq!(summary["status"], status, "{name}: {answer}");
+        assert_eq!(reasons(callers), expected, "{name}: {answer}");
+        assert!(codes(&answer).is_empty(), "{name}: {answer}");
+        // Each reason's count has a field.
+        for reason in expected {
+            let count = match reason {
+                "gapCandidates" => "gapCandidateCount",
+                "unverifiedInclude" => "unverifiedIncludes",
+                reason => reason,
+            };
+            assert_eq!(summary[count], 1, "{name}: {answer}");
+        }
         // #1946: split only when a site is unproven.
         let bindings = completeness(section(&answer, "callers")).get("unprovenBindings");
         assert_eq!(
@@ -444,9 +475,6 @@ async fn explore_short_every_partial_answer_says_why() {
             (!bound).then_some(&json!({"noTarget":1})),
             "{name}"
         );
-        for warning in answer["warnings"].as_array().into_iter().flatten() {
-            assert_eq!(warning["count"], 1, "{name}: {answer}");
-        }
     }
     let checkout = published(&Spec::syntax_only(&[
         ("src/lib.rs", missing),
@@ -458,8 +486,9 @@ async fn explore_short_every_partial_answer_says_why() {
         json!({"kind":"symbol","target":"src/a.rs::helper","aspects":["callers"]}),
         &mut BTreeSet::new(),
     );
-    assert_eq!(answer["partial"], true, "{answer}");
-    assert!(codes(&answer).contains(&"unreadSource"), "{answer}");
+    let callers = section(&answer, "callers");
+    assert_eq!(completeness(callers)["status"], "gaps", "{answer}");
+    assert!(reasons(callers).contains(&"unreadSource"), "{answer}");
 
     // A callee list whose own body has unmeasured source, and what always is observed only.
     let sources = [
@@ -503,8 +532,14 @@ async fn explore_short_every_partial_answer_says_why() {
             json!({"kind":kind,"target":target,"aspects":[aspect]}),
             &mut BTreeSet::new(),
         );
-        assert_eq!(answer["partial"], true, "{target} {aspect}: {answer}");
-        if !codes(&answer).contains(&code) {
+        let mut given = codes(&answer);
+        if aspect == "callees" {
+            given = reasons(section(&answer, aspect));
+            assert_eq!(completeness(section(&answer, aspect))["status"], "gaps");
+        } else {
+            assert_eq!(answer["partial"], true, "{target} {aspect}: {answer}");
+        }
+        if !given.contains(&code) {
             missing.push(format!("{target} {aspect} lacks {code}: {answer}"));
         }
     }
@@ -522,6 +557,11 @@ async fn explore_short_every_partial_answer_says_why() {
             json!({"kind":kind,"target":target,"aspects":[aspect],"paths":["nowhere/**"]}),
             &mut BTreeSet::new(),
         );
+        if ["callers", "callees"].contains(&aspect) {
+            assert_eq!(reasons(section(&answer, aspect)), ["noFileSelected"]);
+            assert_eq!(completeness(section(&answer, aspect))["status"], "gaps");
+            continue;
+        }
         assert_eq!(answer["partial"], true, "{aspect}: {answer}");
         assert!(codes(&answer).contains(&"noFileSelected"), "{answer}");
         assert!(
@@ -599,6 +639,38 @@ async fn explore_short_counts_what_the_rules_did_not_judge() {
     assert!(!codes(&answer).contains(&"unjudgedCalls"), "{answer}");
 }
 
+/// #1972: a file that includes a searched file with the name has its own reason and number, in
+/// both details, also when nothing else is open. No other field counts it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_counts_the_files_that_include_the_name() {
+    let mut spec = Spec::new(&[
+        ("a.rs", "fn run() { helper(); }\nfn helper() {}\n"),
+        ("b.rs", "fn b() { let _ = include!(\"c.rs\"); }\n"),
+        ("c.rs", "fn c() { helper(); }\n"),
+    ]);
+    for (bound, expected) in [
+        (vec![("run", 0)], vec!["unprovenSites", "included"]),
+        (vec![("run", 0), ("c", 0)], vec!["included"]),
+    ] {
+        spec.bindings = bound
+            .iter()
+            .map(|(caller, nth)| bind(caller, *nth, "helper"))
+            .collect();
+        let checkout = published(&spec).await;
+        let mut session = checkout.session();
+        for detail in ["compact", "full"] {
+            let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol",
+                "target":"a.rs::helper","aspects":["callers"],"detail":detail}));
+            let callers = section(&answer, "callers");
+            let summary = completeness(callers);
+            assert_eq!(summary["status"], "listed", "{answer}");
+            assert_eq!(reasons(callers), expected, "{answer}");
+            assert_eq!(summary["included"], 1, "{answer}");
+            assert!(summary.get("gapCandidateCount").is_none(), "{answer}");
+        }
+    }
+}
+
 /// Ten files spell the name only in a macro's strings: eight are listed, and the total is
 /// there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -655,7 +727,7 @@ async fn explore_short_shows_stale_and_truncated_answers() {
 }
 
 /// Which function handles an endpoint is only observed, so its call lists say so, whatever
-/// else they report. A complete list of the handler's calls has no gap to report.
+/// else they report: the list of its handler's calls is never `complete` (#1972).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_short_endpoint_calls_say_that_the_handler_was_observed() {
     let mut calling = files();
@@ -664,33 +736,46 @@ async fn explore_short_endpoint_calls_say_that_the_handler_was_observed() {
             *text = "async fn health() { check(); }\nfn check() {}\nfn router() -> Router { Router::new().route(\"/health\", get(health)) }\nfn main() {}\n";
         }
     }
+    let mut hidden = files();
+    for (path, text) in &mut hidden {
+        if *path == "src/main.rs" {
+            *text = "macro_rules! wrap { ($($t:tt)*) => { $($t)* }; }\nasync fn health() { wrap!(check()); }\nfn check() {}\nfn router() -> Router { Router::new().route(\"/health\", get(health)) }\nfn main() {}\n";
+        }
+    }
     for (sources, status, expected) in [
-        (files(), "complete", vec!["observedOnly", "syntaxOnly"]),
-        (
-            calling,
-            "partial",
-            vec!["unprovenSites", "observedOnly", "syntaxOnly"],
-        ),
+        (files(), "listed", vec!["observedOnly"]),
+        (calling, "listed", vec!["unprovenSites", "observedOnly"]),
+        (hidden, "gaps", vec!["unmeasuredSource", "observedOnly"]),
     ] {
         let checkout = Checkout::with_files(&sources).await;
         let mut session = checkout.session();
-        let mut ask = |aspect: &str| {
+        let mut ask = |aspect: &str, paths: Value| {
             compare(
                 &mut session,
-                json!({"kind":"endpoint","target":"GET /health","aspects":[aspect]}),
+                json!({"kind":"endpoint","target":"GET /health","aspects":[aspect],"paths":paths}),
                 &mut BTreeSet::new(),
             )
         };
-        let answer = ask("callees");
+        let answer = ask("callees", json!([]));
         assert_eq!(
             completeness(section(&answer, "callees"))["status"],
             status,
             "{answer}"
         );
+        assert_eq!(reasons(section(&answer, "callees")), expected, "{answer}");
+        assert_eq!(codes(&answer), ["syntaxOnly"], "{answer}");
+        // A filter that leaves the handler out doesn't change that.
+        let answer = ask("callees", json!(["nowhere/**"]));
+        assert_eq!(
+            reasons(section(&answer, "callees")),
+            ["noFileSelected", "observedOnly"],
+            "{answer}"
+        );
+        // The calls to the endpoint have no such status, and keep their labels.
+        let answer = ask("callers", json!([]));
         assert_eq!(answer["partial"], true, "{answer}");
-        assert_eq!(codes(&answer), expected, "{answer}");
-        let answer = ask("callers");
         assert!(codes(&answer).contains(&"observedOnly"), "{answer}");
+        assert!(completeness(section(&answer, "callers")).is_null());
     }
 }
 
@@ -730,20 +815,23 @@ async fn explore_short_tells_a_file_left_out_from_an_empty_one() {
     }
 }
 
-/// A last page read without `expectedBasis` doesn't count the sites of earlier pages, and says so
-/// beside any other reason. One read at a basis counts them all.
+/// #1972: every page counts the whole list. One past the first that is read without
+/// `expectedBasis` says so beside any other reason, whether rows follow it or not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explore_short_last_page_says_when_it_does_not_count_earlier_sites() {
+async fn explore_short_a_later_page_says_that_its_basis_is_not_pinned() {
     let sources = [
-        ("a.rs", "fn run() { helper(); helper(); }\nfn helper() {}\n"),
+        (
+            "a.rs",
+            "fn run() { helper(); helper(); helper(); }\nfn helper() {}\n",
+        ),
         ("b.rs", "fn says() { let _ = relay!(\"helper failed\"); }\n"),
     ];
     let mut spec = Spec::new(&sources);
-    spec.bindings = vec![bind("run", 0, "helper"), bind("run", 1, "helper")];
+    spec.bindings = (0..3).map(|call| bind("run", call, "helper")).collect();
     let checkout = published(&spec).await;
     let mut session = checkout.session();
     for (target, aspect, other) in [
-        ("a.rs::helper", "callers", vec!["macroText"]),
+        ("a.rs::helper", "callers", vec!["gapCandidates"]),
         ("a.rs::run", "callees", vec![]),
     ] {
         let mut page = |offset: usize, basis: Option<&Value>| {
@@ -756,20 +844,77 @@ async fn explore_short_last_page_says_when_it_does_not_count_earlier_sites() {
         };
         let first = page(0, None);
         assert_eq!(first["truncated"], true, "{first}");
-        assert_eq!(codes(&first), other, "{first}");
-        let last = page(1, None);
-        assert_eq!(last["partial"], true, "{last}");
-        assert_eq!(
-            codes(&last),
-            [other.clone(), vec!["earlierSitesUncounted"]].concat(),
-            "{last}"
-        );
-        let summary = completeness(section(&last, aspect));
-        assert_eq!(summary["boundSites"], 1, "{last}");
-        let pinned = page(1, Some(&first["basis"]));
-        assert_eq!(codes(&pinned), other, "{pinned}");
-        let summary = completeness(section(&pinned, aspect));
-        assert_eq!(summary["boundSites"], 2, "{pinned}");
+        let status = if other.is_empty() {
+            "complete"
+        } else {
+            "listed"
+        };
+        // The last offset is past the last call.
+        for offset in 0..=3 {
+            for basis in [None, Some(&first["basis"])] {
+                let answer = page(offset, basis);
+                let calls = section(&answer, aspect);
+                let mut expected = other.clone();
+                let unpinned = offset > 0 && basis.is_none();
+                if unpinned {
+                    expected.insert(0, "basisNotPinned");
+                }
+                assert_eq!(reasons(calls), expected, "{answer}");
+                let summary = completeness(calls);
+                assert_eq!(summary["status"], if unpinned { "gaps" } else { status });
+                assert_eq!(summary["scope"], "nativeCalls", "{answer}");
+                assert_eq!(summary["boundSites"], 3, "{answer}");
+                assert!(codes(&answer).is_empty(), "{answer}");
+            }
+        }
+    }
+}
+
+/// #1972: positions are the same in both detail modes, so a list can be read by turns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_detail_can_change_between_two_pages_of_calls() {
+    let ReferenceCheckout {
+        temp,
+        identity,
+        topology,
+        ..
+    } = ReferenceCheckout::publish_expanded(true, 5, 3);
+    let checkout = Checkout::published(temp, identity, topology).await;
+    let mut session = checkout.session();
+    for (target, aspect) in [
+        ("src/endpoint.rs::target", "callers"),
+        ("src/lib.rs::caller", "callees"),
+    ] {
+        let place = |row: &Value| {
+            let line = [&row["row"]["line"], &row["row"]["lines"]["start"]]
+                .into_iter()
+                .find(|line| line.is_u64())
+                .cloned();
+            (row["type"].clone(), line)
+        };
+        let mut read = |detail: &str, offset: usize, limit: usize| {
+            let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol",
+                "target":target,"aspects":[aspect],"detail":detail,"limit":limit,
+                "offset":offset}));
+            success(&answer);
+            let page = section(&answer, aspect);
+            let places: Vec<_> = expanded_rows(page).iter().map(place).collect();
+            (places, page["page"]["nextOffset"].as_u64())
+        };
+        let (whole, next) = read("compact", 0, 50);
+        assert!(whole.len() > 4 && next.is_none(), "{whole:?}");
+        for limit in [1, 2, 4] {
+            for first in [0, 1] {
+                let (mut found, mut offset, mut turn) = (Vec::new(), Some(0), first);
+                while let Some(at) = offset {
+                    let detail = ["compact", "full"][turn % 2];
+                    let (places, next) = read(detail, at as usize, limit);
+                    found.extend(places);
+                    (offset, turn) = (next, turn + 1);
+                }
+                assert_eq!(found, whole, "{aspect} {limit}");
+            }
+        }
     }
 }
 
@@ -782,7 +927,8 @@ async fn explore_short_labels_name_the_section_they_are_about() {
     let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol",
         "target":"src/lib.rs::target","aspects":["declaration","callers"]}));
     success(&answer);
-    assert_eq!(answer["partial"], true, "{answer}");
+    // #1972: neither section sets it.
+    assert!(answer.get("partial").is_none(), "{answer}");
     assert!(answer.get("catchingUp").is_none(), "{answer}");
     let declaration = section(&answer, "declaration");
     assert_eq!(
@@ -790,7 +936,6 @@ async fn explore_short_labels_name_the_section_they_are_about() {
         json!({"warnings":[{"code":"syntaxOnly"}]})
     );
     let labels = &section(&answer, "callers")["meta"]["labels"];
-    assert_eq!(labels["partial"], true, "{labels}");
     assert_eq!(codes(labels), codes(&answer));
     // The sections that weren't asked for are one entry.
     assert_eq!(
@@ -905,7 +1050,7 @@ async fn explore_short_calls_in_macros_and_closures_are_marked() {
         json!({"kind":"symbol","target":late,"aspects":["callers"]}),
         &mut BTreeSet::new(),
     );
-    assert!(codes(&answer).contains(&"closureTarget"), "{answer}");
+    assert_eq!(reasons(section(&answer, "callers")), ["closureTarget"]);
     for detail in ["compact", "full"] {
         for (caller, expected) in [
             ("both", vec!["", "inMacro"]),
@@ -922,8 +1067,8 @@ async fn explore_short_calls_in_macros_and_closures_are_marked() {
     }
 }
 
-/// A class's own calls are listed, unproven, and its closure's are left out: a compact answer
-/// says both, and on a last page read alone also that earlier sites aren't counted.
+/// A class's own calls are listed, unproven, and its closure's are left out: every page of a
+/// compact answer says both, and a later page read alone also that it isn't pinned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_short_says_that_closure_calls_are_left_out() {
     let mut spec = Spec::new(&[(
@@ -934,26 +1079,23 @@ async fn explore_short_says_that_closure_calls_are_left_out() {
     spec.languages = vec![trellis::semantic_evidence::Language::Java];
     let checkout = published(&spec).await;
     let mut session = checkout.session();
-    for (offset, limit, unproven, left_out, uncounted) in [
-        (0, 20, 2, true, false),
-        // A first page counts the whole list.
-        (0, 1, 2, false, false),
-        (1, 20, 1, true, true),
-    ] {
+    for (offset, limit) in [(0, 20), (0, 1), (1, 20)] {
         let answer = compare(
             &mut session,
             json!({"kind":"symbol","target":"A.java::A","aspects":["callees"],
                 "offset":offset,"limit":limit}),
             &mut BTreeSet::new(),
         );
-        let warnings = answer["warnings"].as_array().unwrap();
-        for (warning, given) in [
-            (json!({"code":"unprovenSites","count":unproven}), true),
-            (json!({"code":"closureCallsLeftOut","count":1}), left_out),
-            (json!({"code":"earlierSitesUncounted"}), uncounted),
-        ] {
-            assert_eq!(warnings.contains(&warning), given, "{warning}: {answer}");
+        let callees = section(&answer, "callees");
+        let mut expected = vec!["closureCallsLeftOut", "unprovenSites"];
+        if offset > 0 {
+            expected.insert(1, "basisNotPinned");
         }
+        assert_eq!(reasons(callees), expected, "{answer}");
+        let summary = completeness(callees);
+        assert_eq!(summary["status"], "gaps", "{answer}");
+        assert_eq!(summary["unprovenSites"], 2, "{answer}");
+        assert_eq!(summary["closureCallsLeftOut"], 1, "{answer}");
     }
 }
 

@@ -1950,6 +1950,7 @@ mod reservation_tests {
             declared_target: None,
             candidates: vec![],
             provenance_id: "proof".into(),
+            syntax: None,
         };
         let payload =
             sizes::reference(&row).unwrap() - std::mem::size_of::<semantic::Reference>() as u64;
@@ -2386,7 +2387,8 @@ mod reservation_tests {
         assert_eq!(sites.imports, expected.imports);
         assert!(!sites.types.is_empty());
         assert!(!sites.imports.is_empty());
-        let charged = root + (sites.types.len() + sites.imports.len()) as u64 * entry;
+        let charged =
+            root + (sites.types.len() + sites.imports.len() + sites.calls.len()) as u64 * entry;
         let remaining = budget
             .reserve(BatchLimits::PRODUCTION.unit_expansion_bytes - charged)
             .unwrap();

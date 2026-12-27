@@ -276,6 +276,7 @@ fn fixture() -> (s::SemanticPublication, n::Artifact, s::CapturedComponents) {
             declared_target: Some(internal.clone()),
             candidates: vec![],
             provenance_id: "ref".into(),
+            syntax: None,
         }],
         call_bindings: vec![s::CallBinding {
             call_id: Some(call_id.clone()),

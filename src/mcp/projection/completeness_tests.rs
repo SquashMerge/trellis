@@ -45,15 +45,16 @@ fn section_page(
         native::RetainedRows {
             range: offset..end,
             producer_calls: 0,
-            section: Some(completeness::SectionPage {
-                offset,
-                next: (end < calls).then_some(end),
-                pinned: true,
-            }),
-        },
-        native::IncomingOmitted {
-            bound_elsewhere: facts.bound_elsewhere_omitted(offset, limit),
-            points_elsewhere: facts.points_elsewhere_omitted(offset, limit),
+            section: Some((
+                completeness::SectionPage {
+                    offset,
+                    next: (end < calls).then_some(end),
+                    pinned: true,
+                    observed: false,
+                    no_file: false,
+                },
+                tally_callers(&facts.relation, &semantic),
+            )),
         },
     )
     .unwrap();
@@ -186,7 +187,7 @@ fn bound_callers_are_complete_beside_unrelated_partial_documents() {
         completeness["note"]
             .as_str()
             .unwrap()
-            .starts_with("All 2 name-matched")
+            .starts_with("All 2 retained native name matches are bound here;")
     );
     assert_eq!(page["partial"], false, "{page}");
     assert!(!codes(&page).contains(&"coverageIncomplete"), "{page}");
@@ -194,7 +195,7 @@ fn bound_callers_are_complete_beside_unrelated_partial_documents() {
 }
 
 /// A macro token tree that spells the name could hide a call: the answer is partial, names
-/// the place, and warns `coverageIncomplete` for it alone.
+/// the place, and gives `unprovenMentions` as its only reason, without a warning of it.
 #[test]
 fn a_macro_gap_spelling_the_name_makes_the_answer_partial() {
     let fixture = PublishedFixture::new(
@@ -214,7 +215,7 @@ fn a_macro_gap_spelling_the_name_makes_the_answer_partial() {
     );
     let page = incoming_page(&fixture, ("defs/target.rs", "Target"), 50);
     let completeness = &page["data"]["completeness"];
-    assert_eq!(completeness["status"], "partial", "{page}");
+    assert_eq!(completeness["status"], "gaps", "{page}");
     assert_eq!(completeness["boundSites"], 1, "{page}");
     assert_eq!(completeness["unprovenSites"], 0, "{page}");
     assert_eq!(completeness["gapDocuments"], 1, "{page}");
@@ -225,15 +226,13 @@ fn a_macro_gap_spelling_the_name_makes_the_answer_partial() {
     );
     assert_eq!(page["partial"], true, "{page}");
     assert_eq!(page["truncated"], false, "{page}");
-    assert_eq!(page["warnings"][0]["code"], "coverageIncomplete", "{page}");
-    assert!(
-        page["warnings"][0]["message"]
-            .as_str()
-            .unwrap()
-            // #1795: an incoming warning names no path or name; the place is a candidate.
-            .ends_with("could hold a site of this answer (name 1); see completeness.gaps and gapCandidates."),
+    assert_eq!(
+        completeness["reasons"],
+        json!(["unprovenMentions"]),
         "{page}"
     );
+    assert_eq!(completeness["unprovenMentions"], 1, "{page}");
+    assert!(!codes(&page).contains(&"coverageIncomplete"), "{page}");
 }
 
 /// A parse-recovered document may leave any source unmeasured, so one that spells the name
@@ -253,7 +252,7 @@ fn a_parse_recovered_document_that_spells_the_name_makes_it_partial() {
     );
     let page = incoming_page(&fixture, ("defs/target.rs", "Target"), 50);
     let completeness = &page["data"]["completeness"];
-    assert_eq!(completeness["status"], "partial", "{page}");
+    assert_eq!(completeness["status"], "gaps", "{page}");
     assert_eq!(
         completeness["gaps"],
         json!([{"path":"src/broken.rs","line":1}]),
@@ -322,7 +321,7 @@ fn a_javascript_unicode_escape_could_spell_the_name() {
         json!([{"path":"src/escaped.js","line":1},{"path":"src/nbsp.js","line":2}]),
         "{page}"
     );
-    assert_eq!(completeness["status"], "partial", "{page}");
+    assert_eq!(completeness["status"], "gaps", "{page}");
     assert_eq!(page["partial"], true, "{page}");
 }
 
@@ -344,15 +343,15 @@ fn a_cut_or_unproven_answer_is_partial_with_the_reason() {
     );
     let page = incoming_page(&fixture, ("defs/target.rs", "Target"), 1);
     let completeness = &page["data"]["completeness"];
-    assert_eq!(completeness["status"], "partial", "{page}");
+    assert_eq!(completeness["status"], "listed", "{page}");
     assert_eq!(completeness["truncated"], true, "{page}");
-    // A first page counts its whole relation (#1783).
+    // A page counts its whole relation (#1972).
     assert_eq!(completeness["boundSites"], 2, "{page}");
     assert!(
         completeness["note"]
             .as_str()
             .unwrap()
-            .ends_with("more sites: page with offset 1."),
+            .ends_with("more rows: page with offset 1."),
         "{page}"
     );
     assert_eq!(page["partial"], true, "{page}");
@@ -361,8 +360,9 @@ fn a_cut_or_unproven_answer_is_partial_with_the_reason() {
     assert_eq!(completeness["truncated"], false, "{page}");
     assert_eq!(completeness["boundSites"], 2, "{page}");
     assert_eq!(completeness["unprovenSites"], 1, "{page}");
-    // #1795: the whole relation, listed, with no gap: `textual`, not `complete`.
-    assert_eq!(completeness["status"], "textual", "{page}");
+    // #1795: every site is listed and there is no gap, so it isn't `gaps`.
+    assert_eq!(completeness["reasons"], json!(["unprovenSites"]), "{page}");
+    assert_eq!(completeness["status"], "listed", "{page}");
     assert!(
         completeness["note"]
             .as_str()
@@ -385,7 +385,7 @@ fn an_opaque_gap_with_a_call_shape_in_the_body_makes_outgoing_partial() {
     );
     let page = outgoing_page(&fixture, "src/o.rs", "O");
     let completeness = &page["data"]["completeness"];
-    assert_eq!(completeness["status"], "partial", "{page}");
+    assert_eq!(completeness["status"], "gaps", "{page}");
     assert_eq!(completeness["boundSites"], 1, "{page}");
     assert_eq!(
         completeness["gaps"],
@@ -402,7 +402,12 @@ fn an_opaque_gap_with_a_call_shape_in_the_body_makes_outgoing_partial() {
         ])
     );
     assert_eq!(page["partial"], true, "{page}");
-    assert_eq!(page["warnings"][0]["code"], "coverageIncomplete", "{page}");
+    assert_eq!(
+        completeness["reasons"],
+        json!(["unmeasuredSource"]),
+        "{page}"
+    );
+    assert!(!codes(&page).contains(&"coverageIncomplete"), "{page}");
     let page = outgoing_page(&fixture, "src/o.rs", "P");
     let completeness = &page["data"]["completeness"];
     assert_eq!(completeness["status"], "complete", "{page}");
@@ -433,8 +438,9 @@ fn a_kelvin_sign_in_a_macro_gap_could_spell_a_rust_name() {
         let completeness = &page["data"]["completeness"];
         assert_eq!(completeness["unprovenSites"], 1, "{page}");
         assert_eq!(completeness["gapDocuments"], u64::from(partial), "{page}");
+        let reasons = completeness["reasons"].as_array().unwrap();
         assert_eq!(
-            page["warnings"][0]["code"] == "coverageIncomplete",
+            reasons.contains(&json!("unprovenMentions")),
             partial,
             "{page}"
         );
@@ -652,7 +658,7 @@ fn an_external_call_is_proven_only_by_a_fresh_binding() {
         &[("src/o.rs", "fn O() { ext(); }\n")],
         &[("src/o.rs", "external:pkg ext")],
     );
-    for (stale, status) in [(false, "complete"), (true, "partial")] {
+    for (stale, status) in [(false, "complete"), (true, "listed")] {
         if stale {
             // An unrelated native publication: the external binding becomes possibly stale.
             fixture.advance_native();
@@ -744,7 +750,7 @@ fn names_in_literals_comments_and_format_strings_are_not_call_gaps() {
         assert_eq!(completeness["boundSites"], 1, "{page}");
         assert_eq!(
             completeness["status"],
-            if partial { "partial" } else { "complete" },
+            if partial { "gaps" } else { "complete" },
             "{page}"
         );
         assert_eq!(page["partial"], partial, "{page}");
@@ -793,7 +799,7 @@ fn a_hidden_call_beside_tricky_tokens_or_a_user_format_stays_a_gap() {
     for (name, line) in [("first_target", 6), ("second_target", 6)] {
         let page = incoming_page(&fixture, ("src/lib.rs", name), 50);
         let completeness = &page["data"]["completeness"];
-        assert_eq!(completeness["status"], "partial", "{name} {page}");
+        assert_eq!(completeness["status"], "gaps", "{name} {page}");
         assert_eq!(completeness["gapDocuments"], 1, "{name} {page}");
         assert_eq!(
             completeness["gaps"],
@@ -822,7 +828,7 @@ fn an_included_fragment_could_hold_a_call() {
         );
         let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50);
         let completeness = &page["data"]["completeness"];
-        assert_eq!(completeness["status"], "partial", "{path} {page}");
+        assert_eq!(completeness["status"], "gaps", "{path} {page}");
         assert_eq!(completeness["gapDocuments"], 1, "{path} {page}");
         assert_eq!(
             completeness["gaps"],
@@ -953,7 +959,7 @@ fn an_include_in_a_body_is_always_an_outgoing_gap() {
             .position(|line| line.contains("include!"))
             .unwrap()
             + 1;
-        assert_eq!(completeness["status"], "partial", "{page}");
+        assert_eq!(completeness["status"], "gaps", "{page}");
         assert_eq!(
             completeness["gaps"],
             json!([{"path":"src/lib.rs","line":line}]),
@@ -1049,7 +1055,7 @@ fn include_reads_are_shared_and_bounded() {
             assert_eq!(completeness["gapDocuments"], 0, "{page}");
             assert_eq!(completeness["status"], "complete", "{page}");
         } else {
-            assert_eq!(completeness["status"], "partial", "{page}");
+            assert_eq!(completeness["status"], "gaps", "{page}");
             assert!(completeness["gapDocuments"].as_u64().unwrap() > 0, "{page}");
         }
     }
@@ -1491,7 +1497,7 @@ fn literal_inert_and_qualified_macros_leave_unrelated_calls_complete() {
     // P1 with the target as an argument identifier: partial at the invocation.
     let lib = "pub fn target() -> i32 { 1 }\nmacro_rules! ensure_that { ($c:expr, $($m:tt)+) => { if !$c { return Err(format!($($m)+)); } }; }\npub fn caller() -> Result<(), String> {\n    ensure_that!(target() > 0, \"message\");\n    Ok(())\n}\n";
     let completeness = target_completeness(&[("src/lib.rs", lib)]);
-    assert_eq!(completeness["status"], "partial", "{completeness}");
+    assert_eq!(completeness["status"], "gaps", "{completeness}");
     assert_eq!(
         completeness["gaps"],
         json!([{"path":"src/lib.rs","line":4}]),
@@ -2333,7 +2339,7 @@ fn an_include_rename_outside_the_searched_documents_still_counts() {
         json!([{"path":"other/facade.rs","line":1}]),
         "{page}"
     );
-    assert_eq!(completeness["status"], "partial", "{page}");
+    assert_eq!(completeness["status"], "gaps", "{page}");
     // Without the rename, the same answer is complete.
     let fixture = PublishedFixture::new(
         &[
@@ -2562,7 +2568,7 @@ fn a_metavariable_forwarder_is_a_gap_in_its_own_document() {
         );
         let page = incoming_page(&fixture, ("src/lib.rs", "open_store"), 50);
         let completeness = &page["data"]["completeness"];
-        assert_eq!(completeness["status"], "partial", "{macros} {page}");
+        assert_eq!(completeness["status"], "gaps", "{macros} {page}");
         assert!(
             gap_places(completeness)
                 .iter()
@@ -2619,7 +2625,7 @@ fn list_markers_are_smaller_than_the_sentences_they_replace() {
     let wire = |gaps: u64, scope: Option<&str>| {
         let mut row = json!({"path":"a.rs"});
         let bare = serde_json::to_vec(&row).unwrap().len();
-        let summary = json!({"status":"partial","gapDocuments":gaps});
+        let summary = json!({"status":"listed","gapDocuments":gaps});
         row["list"] = completeness::list_marker(&summary, scope).unwrap();
         let complete = json!({"status":"complete","gapDocuments":0});
         let mut done = json!({"path":"a.rs"});
@@ -2629,9 +2635,9 @@ fn list_markers_are_smaller_than_the_sentences_they_replace() {
     };
     let calls = Some(completeness::NATIVE_CALLS);
     for (marker, sentence, bytes) in [
-        (wire(max, calls), CALLERS, 82),
+        (wire(max, calls), CALLERS, 81),
         (wire(1, calls), CALLEES, 68),
-        (wire(max, None), REFERENCES, 60),
+        (wire(max, None), REFERENCES, 59),
     ] {
         assert_eq!(marker, bytes, "{sentence}");
         assert!(
@@ -2752,7 +2758,7 @@ fn a_searched_rename_is_not_called_outside_the_search() {
     let fixture = textual_fixture(&[("src/a.rs", "pub use std::include as inc;\npub fn f() {}\n")]);
     let page = textual_page_at(&fixture, 0, 50);
     let completeness = &page["data"]["completeness"];
-    assert_eq!(completeness["status"], "partial", "{page}");
+    assert_eq!(completeness["status"], "gaps", "{page}");
     assert_eq!(
         completeness["causes"],
         json!([{"cause":"include","count":1}]),
@@ -2766,16 +2772,6 @@ fn a_searched_rename_is_not_called_outside_the_search() {
     assert!(!note.contains("outside the searched documents"), "{note}");
 }
 
-/// The `coverageIncomplete` message of an envelope, if it has one.
-fn coverage_message(page: &Value) -> Option<String> {
-    page["warnings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|warning| warning["code"] == "coverageIncomplete")
-        .map(|warning| warning["message"].as_str().unwrap().to_owned())
-}
-
 /// #1795 P1: a user macro's literal that does not spell the name is `macroText`: the answer
 /// is `textual`, names no place, and says what no text search can see.
 #[test]
@@ -2786,7 +2782,7 @@ fn a_floor_document_leaves_the_answer_textual() {
     )]);
     let page = textual_page_at(&fixture, 0, 50);
     let completeness = &page["data"]["completeness"];
-    assert_eq!(completeness["status"], "textual", "{page}");
+    assert_eq!(completeness["status"], "listed", "{page}");
     assert_eq!(completeness["gapDocuments"], 1, "{page}");
     assert_eq!(
         completeness["causes"],
@@ -2806,10 +2802,6 @@ fn a_floor_document_leaves_the_answer_textual() {
         "{note}"
     );
     assert!(!note.contains("open_store"), "{note}");
-    assert_eq!(
-        coverage_message(&page).as_deref(),
-        Some("Unmeasured source in 1 document; none spells the name in code.")
-    );
     assert_eq!(page["partial"], true, "{page}");
 }
 
@@ -2825,7 +2817,7 @@ fn literal_candidates_name_their_document_once() {
         let fixture = textual_fixture(&[("src/a.rs", a.as_str())]);
         let page = textual_page_at(&fixture, 0, 50);
         let completeness = &page["data"]["completeness"];
-        assert_eq!(completeness["status"], "textual", "{page}");
+        assert_eq!(completeness["status"], "listed", "{page}");
         assert_eq!(
             completeness["gapCandidates"],
             json!([{"path":"src/a.rs","line":2,"cause":"literal","region":"macro","unverified":true}]),
@@ -2853,14 +2845,13 @@ fn listed_unproven_callers_are_textual() {
     let fixture = textual_fixture(&[("src/b.rs", "pub fn b() { crate::open_store(); }\n")]);
     let page = textual_page_at(&fixture, 0, 50);
     let completeness = &page["data"]["completeness"];
-    assert_eq!(completeness["status"], "textual", "{page}");
+    assert_eq!(completeness["status"], "listed", "{page}");
     assert_eq!(completeness["gapDocuments"], 0, "{page}");
     assert_eq!(
         completeness["unprovenSites"],
         page["data"]["callers"].as_array().unwrap().len(),
         "{page}"
     );
-    assert!(coverage_message(&page).is_none(), "{page}");
 }
 
 /// #1795 P5: a direct leading `..` include of a searched document accounts for its text: one
@@ -2881,12 +2872,18 @@ fn a_followed_parent_include_accounts_for_its_text() {
     ]);
     let page = textual_page_at(&fixture, 0, 50);
     let completeness = &page["data"]["completeness"];
-    assert_eq!(completeness["status"], "textual", "{page}");
+    assert_eq!(completeness["status"], "listed", "{page}");
     assert_eq!(
         completeness["causes"],
         json!([{"cause":"included","count":1}]),
         "{page}"
     );
+    assert_eq!(
+        completeness["reasons"],
+        json!(["unprovenSites", "included"]),
+        "{page}"
+    );
+    assert_eq!(completeness["included"], 1, "{page}");
     assert!(
         page["data"]["callers"]
             .to_string()
@@ -2895,11 +2892,9 @@ fn a_followed_parent_include_accounts_for_its_text() {
     );
 }
 
-/// #1795 P6 and N6: a pinned last page of a `textual` relation is `textual` and says its counts
-/// cover the relation; the page before it is `partial`, cut, and its warning says the page
-/// does not cover the relation.
+/// #1795, #1972: every page says how the whole relation stands, and counts all of it.
 #[test]
-fn pages_are_textual_only_when_they_cover_the_relation() {
+fn every_page_says_how_the_whole_relation_stands() {
     let fixture = textual_fixture(&[
         (
             "src/a.rs",
@@ -2907,27 +2902,20 @@ fn pages_are_textual_only_when_they_cover_the_relation() {
         ),
         ("src/b.rs", "pub fn b() { crate::open_store(); }\n"),
     ]);
-    let first = textual_page_at(&fixture, 0, 1);
-    assert_eq!(
-        first["data"]["completeness"]["status"], "partial",
-        "{first}"
-    );
-    assert!(
-        coverage_message(&first)
-            .unwrap()
-            .ends_with("this page does not cover the whole relation (see note)."),
-        "{first}"
-    );
-    let last = textual_page_at(&fixture, 1, 1);
-    let completeness = &last["data"]["completeness"];
-    assert_eq!(completeness["status"], "textual", "{last}");
-    assert!(
-        completeness["note"]
-            .as_str()
-            .unwrap()
-            .contains("counts cover the whole relation at the pinned basis; previous pages"),
-        "{last}"
-    );
+    for (offset, truncated) in [(0, true), (1, false)] {
+        let page = textual_page_at(&fixture, offset, 1);
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["status"], "listed", "{page}");
+        assert_eq!(
+            completeness["reasons"],
+            json!(["unprovenSites", "macroText"]),
+            "{page}"
+        );
+        assert_eq!(completeness["unprovenSites"], 2, "{page}");
+        assert_eq!(completeness["macroText"], 1, "{page}");
+        assert_eq!(completeness["truncated"], truncated, "{page}");
+        assert_eq!(page["partial"], true, "{page}");
+    }
 }
 
 /// #1795 P8: a direct, plain `OUT_DIR` include is an unverified include: the answer is
@@ -2947,7 +2935,7 @@ fn an_unverified_out_dir_include_is_disclosed_whatever_wins() {
     };
     let alone = page_of(shape.to_owned());
     let completeness = &alone["data"]["completeness"];
-    assert_eq!(completeness["status"], "textual", "{alone}");
+    assert_eq!(completeness["status"], "listed", "{alone}");
     assert_eq!(
         completeness["causes"],
         json!([{"cause":"unverifiedInclude","count":1}])
@@ -2961,14 +2949,23 @@ fn an_unverified_out_dir_include_is_disclosed_whatever_wins() {
         completeness["note"]
             .as_str()
             .unwrap()
-            .contains("1 unverified OUT_DIR include is beyond this claim (see gaps)")
+            .contains("1 file with unverified `OUT_DIR` includes")
     );
-    let message = coverage_message(&alone).unwrap();
-    assert!(message.contains("beyond this claim"), "{message}");
     assert!(!alone.to_string().contains("generated"), "{alone}");
+    // The number is of files, however many such includes a file has.
+    let twice = page_of(format!("{shape}{shape}"));
+    let completeness = &twice["data"]["completeness"];
+    assert_eq!(completeness["unverifiedIncludes"], 1, "{twice}");
+    assert!(
+        completeness["note"]
+            .as_str()
+            .unwrap()
+            .contains("1 file with unverified `OUT_DIR` includes"),
+        "{twice}"
+    );
     let mixed = page_of(format!("{shape}{literal}"));
     let completeness = &mixed["data"]["completeness"];
-    assert_eq!(completeness["status"], "textual", "{mixed}");
+    assert_eq!(completeness["status"], "listed", "{mixed}");
     assert_eq!(
         completeness["causes"],
         json!([{"cause":"literal","count":1}])
@@ -2978,7 +2975,7 @@ fn an_unverified_out_dir_include_is_disclosed_whatever_wins() {
     assert_eq!(completeness["gaps"][0]["cause"], "unverifiedInclude");
     let blocked = page_of(format!("{shape}{computed}"));
     let completeness = &blocked["data"]["completeness"];
-    assert_eq!(completeness["status"], "partial", "{blocked}");
+    assert_eq!(completeness["status"], "gaps", "{blocked}");
     assert_eq!(
         completeness["causes"],
         json!([{"cause":"include","count":1}])
@@ -2991,11 +2988,17 @@ fn an_unverified_out_dir_include_is_disclosed_whatever_wins() {
             {"path":"src/g.rs","line":2,"cause":"unverifiedInclude"}
         ])
     );
+    assert_eq!(
+        completeness["reasons"],
+        json!(["unreadSource", "unprovenSites", "unverifiedInclude"])
+    );
+    // The disclosure stays, whichever reason decides the status.
     assert!(
-        !completeness["note"]
+        completeness["note"]
             .as_str()
             .unwrap()
-            .contains("beyond this claim")
+            .contains("1 file with unverified `OUT_DIR` includes"),
+        "{blocked}"
     );
     let blocker = page_of(computed.to_owned());
     let completeness = &blocker["data"]["completeness"];
@@ -3006,7 +3009,7 @@ fn an_unverified_out_dir_include_is_disclosed_whatever_wins() {
     assert_eq!(completeness["unverifiedIncludes"], 0);
     // A user macro's code spelling of the name is not swallowed: `name`, `partial`.
     let named = page_of(format!("{shape}    let _ = relay! {{ open_store }};\n"));
-    assert_eq!(named["data"]["completeness"]["status"], "partial");
+    assert_eq!(named["data"]["completeness"]["status"], "gaps");
     assert_eq!(
         named["data"]["completeness"]["gapCandidates"][0]["cause"],
         "name"
@@ -3025,7 +3028,7 @@ fn built_identifiers_are_not_promised() {
         let fixture = textual_fixture(&[("src/g.rs", text.as_str())]);
         let page = textual_page_at(&fixture, 0, 50);
         let completeness = &page["data"]["completeness"];
-        assert_eq!(completeness["status"], "textual", "{page}");
+        assert_eq!(completeness["status"], "listed", "{page}");
         assert_eq!(
             completeness["causes"],
             json!([{"cause":"macroText","count":1}]),
@@ -3071,7 +3074,7 @@ fn a_recovered_document_keeps_its_causes_and_disclosure() {
         let fixture = textual_fixture(&[("src/g.rs", text.as_str())]);
         let page = textual_page_at(&fixture, 0, 50);
         let completeness = &page["data"]["completeness"];
-        assert_eq!(completeness["status"], "textual", "{text} {page}");
+        assert_eq!(completeness["status"], "listed", "{text} {page}");
         assert_eq!(
             completeness["causes"],
             json!([{"cause":cause,"count":1}]),
@@ -3143,7 +3146,7 @@ fn blocking_causes_keep_the_answer_partial() {
         let fixture = textual_fixture(&files);
         let page = textual_page_at(&fixture, 0, 50);
         let completeness = &page["data"]["completeness"];
-        assert_eq!(completeness["status"], "partial", "{page}");
+        assert_eq!(completeness["status"], "gaps", "{page}");
         assert_eq!(
             completeness["causes"],
             json!([{"cause":cause,"count":1}]),
@@ -3161,12 +3164,6 @@ fn blocking_causes_keep_the_answer_partial() {
                 assert_eq!(completeness["gaps"][0]["cause"], cause, "{page}");
             }
         }
-        let message = coverage_message(&page).unwrap();
-        assert!(message.contains(&format!("({cause} 1)")), "{message}");
-        assert!(
-            !message.contains("open_store") && !message.contains("src/"),
-            "{message}"
-        );
     }
 }
 
@@ -3215,7 +3212,7 @@ fn candidates_that_do_not_fit_are_bounds() {
         assert_eq!(bounded, bounds, "{page}");
         assert_eq!(
             completeness["status"],
-            if bounds == 0 { "textual" } else { "partial" },
+            if bounds == 0 { "listed" } else { "gaps" },
             "{page}"
         );
     }
@@ -3265,29 +3262,36 @@ fn the_textual_summary_is_bounded() {
         samples: Vec::new(),
         textual: Some(textual),
     };
-    for (more, offset, pinned) in [
-        (completeness::More::None, 0, true),
+    for (more, offset, next) in [
+        (completeness::More::None, 0, None),
         (
-            completeness::More::Offset(max as usize),
+            completeness::More::Unnamed,
             max as usize,
-            false,
+            Some(max as usize),
         ),
     ] {
         let sites = completeness::Sites {
             relation: completeness::Relation::Callers,
-            bound: max,
-            unproven: max,
-            unproven_bindings: completeness::UnprovenBindings {
-                points_here: max,
-                points_elsewhere: max,
-                no_target: max,
-                stale: max,
+            tally: completeness::Tally {
+                bound: max,
+                unproven: max,
+                unproven_bindings: completeness::UnprovenBindings {
+                    points_here: max,
+                    points_elsewhere: max,
+                    no_target: max,
+                    stale: max,
+                },
             },
             unmeasured: &unmeasured,
             more,
-            offset,
+            page: completeness::SectionPage {
+                offset,
+                next,
+                pinned: false,
+                observed: false,
+                no_file: false,
+            },
             producer_calls: max,
-            pinned,
         };
         let value = sites.value();
         assert!(value["gapCandidates"].to_string().len() <= 2048, "{value}");
@@ -3298,10 +3302,110 @@ fn the_textual_summary_is_bounded() {
             "{}",
             value.to_string().len()
         );
-        let warning = sites.warning().unwrap();
-        assert!(warning.to_string().len() <= 256, "{warning}");
-        assert!(!warning.to_string().contains("src/"), "{warning}");
     }
+}
+
+/// #1972: a filter that leaves no file to search doesn't hide what holds without it: a page
+/// that isn't pinned, a handler that was only observed, and an include that can bring in source
+/// from outside the filter (#1802). It does hide what a closure leaves out.
+#[test]
+fn a_list_without_a_file_keeps_its_other_reasons() {
+    use crate::store::unmeasured::{Cause, Textual, Unmeasured};
+    let list = |relation, outside: u64, offset, observed, more| {
+        let mut textual = Textual {
+            outside,
+            ..Default::default()
+        };
+        if outside > 0 {
+            textual.causes.insert(Cause::Include.code(), outside);
+        }
+        completeness::Sites {
+            relation,
+            tally: Default::default(),
+            unmeasured: &Unmeasured {
+                documents: outside,
+                samples: Vec::new(),
+                textual: (relation == completeness::Relation::Callers).then_some(textual),
+            },
+            more,
+            page: completeness::SectionPage {
+                offset,
+                next: None,
+                pinned: false,
+                observed,
+                no_file: true,
+            },
+            producer_calls: 0,
+        }
+        .value()
+    };
+    use completeness::{More, Relation::*};
+    for (value, reasons, note) in [
+        (
+            list(Callers, 0, 0, false, More::Unnamed),
+            json!(["noFileSelected"]),
+            "No indexed file to search for callers matches `paths`.",
+        ),
+        (
+            list(Callers, 1, 5, false, More::None),
+            json!(["unreadSource", "basisNotPinned", "noFileSelected"]),
+            "outside the searched documents",
+        ),
+        (
+            list(Callees, 0, 0, true, More::LeftOut(2)),
+            json!(["noFileSelected", "observedOnly"]),
+            "No indexed file to search for callees matches `paths`; that this function",
+        ),
+    ] {
+        assert_eq!(value["status"], "gaps", "{value}");
+        assert_eq!(value["reasons"], reasons, "{value}");
+        assert_eq!(value["truncated"], false, "{value}");
+        assert!(value.get("closureCallsLeftOut").is_none(), "{value}");
+        assert!(value["note"].as_str().unwrap().contains(note), "{value}");
+    }
+}
+
+/// #1972: the files that spell the name are counted even when none of them fits in the list, and
+/// calls left out as proven elsewhere don't make an empty list's note claim more.
+#[test]
+fn a_candidate_that_does_not_fit_is_still_counted() {
+    use crate::store::unmeasured::{Cause, Textual, Unmeasured};
+    let summary = |bounds: u64| {
+        let mut textual = Textual::default();
+        if bounds > 0 {
+            textual.causes.insert(Cause::Bounds.code(), bounds);
+        }
+        completeness::Sites {
+            relation: completeness::Relation::Callers,
+            tally: Default::default(),
+            unmeasured: &Unmeasured {
+                documents: bounds,
+                samples: Vec::new(),
+                textual: Some(textual),
+            },
+            more: completeness::More::None,
+            page: completeness::SectionPage {
+                offset: 0,
+                next: None,
+                pinned: true,
+                observed: false,
+                no_file: false,
+            },
+            producer_calls: 0,
+        }
+        .value()
+    };
+    let value = summary(1);
+    assert_eq!(value["status"], "gaps", "{value}");
+    assert_eq!(value["reasons"], json!(["unprovenMentions"]), "{value}");
+    assert_eq!(value["gapCandidates"], json!([]), "{value}");
+    assert_eq!(value["gapCandidateCount"], 1, "{value}");
+    let value = summary(0);
+    assert_eq!(value["status"], "complete", "{value}");
+    assert_eq!(
+        value["note"],
+        "All 0 retained native name matches are bound here; no unmeasured source in scope was found to match the name."
+    );
 }
 
 /// #1690: the producer-call clause is in the note at any count, and its longest forms keep the
@@ -3309,8 +3413,7 @@ fn the_textual_summary_is_bounded() {
 #[test]
 fn the_producer_call_clause_fits_the_note_at_any_count() {
     use crate::store::unmeasured::Textual;
-    use completeness::More;
-    let summary = |n: u64, more: More, producer_calls: u64| {
+    let summary = |n: u64, next: Option<usize>, producer_calls: u64| {
         let mut textual = Textual {
             searched: n,
             unverified_includes: n,
@@ -3320,29 +3423,35 @@ fn the_producer_call_clause_fits_the_note_at_any_count() {
         for code in crate::store::unmeasured::CAUSES {
             textual.causes.insert(code, n);
         }
-        let last = more == More::None;
         completeness::Sites {
             relation: completeness::Relation::Callers,
-            bound: n,
-            unproven: n,
-            unproven_bindings: Default::default(),
+            tally: completeness::Tally {
+                bound: n,
+                unproven: n,
+                ..Default::default()
+            },
             unmeasured: &crate::store::unmeasured::Unmeasured {
                 documents: n,
                 samples: Vec::new(),
                 textual: Some(textual),
             },
-            more,
-            offset: if last { 0 } else { n as usize },
+            more: completeness::More::None,
+            page: completeness::SectionPage {
+                offset: next.unwrap_or(0),
+                next,
+                pinned: next.is_none(),
+                observed: false,
+                no_file: false,
+            },
             producer_calls,
-            pinned: last,
         }
         .value()
     };
     for n in [9_999_999, (1_u64 << 53) - 1] {
         let clause = format!("; {n} producer calls also listed, not counted.");
-        for more in [More::None, More::Offset(n as usize)] {
-            let mut with = summary(n, more, n);
-            let mut without = summary(n, more, 0);
+        for next in [None, Some(n as usize)] {
+            let mut with = summary(n, next, n);
+            let mut without = summary(n, next, 0);
             let note = with["note"].as_str().unwrap().to_owned();
             let base = without["note"].as_str().unwrap().to_owned();
             assert!(with["note"].to_string().len() <= 640, "{note}");
@@ -3354,13 +3463,15 @@ fn the_producer_call_clause_fits_the_note_at_any_count() {
     }
 }
 
-/// #1795 N9: only incoming calls are `textual`: outgoing calls keep `complete` and `partial`.
+/// #1795 N9: only callers have the text search's reasons.
 #[test]
-fn outgoing_calls_are_never_textual() {
+fn outgoing_calls_have_no_text_reason() {
     let fixture = textual_fixture(&[(
         "src/a.rs",
         "pub fn a() {\n    let _ = relay!(\"read failed\");\n}\n",
     )]);
     let page = outgoing_page(&fixture, "src/lib.rs", "caller");
-    assert_ne!(page["data"]["completeness"]["status"], "textual", "{page}");
+    let completeness = &page["data"]["completeness"];
+    assert_eq!(completeness["reasons"], json!(["unprovenSites"]), "{page}");
+    assert!(completeness["causes"].is_null(), "{page}");
 }

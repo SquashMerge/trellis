@@ -10,9 +10,10 @@ pub use crate::semantic_records::{
     DerivedFrom, Dispatch, EvidenceKind, Freshness, GAP_KINDS, GeneratedUse, Join, JoinKind,
     JoinStatus, LANGUAGE_ORDER, Language, MeasuredAnchor, PositionEncoding, Producer,
     ProducerReference, ProducerReferenceEvidence, ProducerUseKind, ProjectedEvidence, Provenance,
-    RecordKind, Reference, ReferenceRegionProof, ReferenceSite, RelationshipKind, Resolution, Role,
-    SemanticBasis, SemanticHead, SemanticKind, SemanticPublication, SemanticSnapshot, Symbol,
-    SymbolKey, SymbolScheme, SymbolScope, Target, TypeRelationship, UseExtension, language_order,
+    RecordKind, Reference, ReferenceRegionProof, ReferenceSite, ReferenceSyntax, RelationshipKind,
+    Resolution, Role, SemanticBasis, SemanticHead, SemanticKind, SemanticPublication,
+    SemanticSnapshot, Symbol, SymbolKey, SymbolScheme, SymbolScope, Target, TypeRelationship,
+    UseExtension, language_order,
 };
 fn text(s: &str) -> Result<()> {
     ensure!(!s.is_empty(), "empty semantic text");
@@ -2551,7 +2552,8 @@ impl EmissionValidator<'_> {
                         && original.spelling == row.spelling
                         && original.lookup_key == row.lookup_key
                         && original.site == row.site
-                        && original.roles == row.roles,
+                        && original.roles == row.roles
+                        && original.syntax == row.syntax,
                     "witnessed reference source differs"
                 );
                 current_targets(row.resolution, &row.declared_target, &row.candidates)?;

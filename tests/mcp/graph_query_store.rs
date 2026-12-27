@@ -1743,14 +1743,21 @@ impl ReferenceCheckout {
     }
 
     pub(super) fn publish_repeated(with_native_call: bool, references: u16) -> Self {
-        Self::prepare(with_native_call, references, None, None, &USE)
+        Self::prepare(with_native_call, references, None, None, &USE, [0; 2])
     }
 
     /// #1690: the same checkout, imported from a resident rust-analyzer run whose expansion
     /// sidecar says that the first `calls` of the `references` in-macro uses are calls, each
     /// passed to the macro at the use site. The others have no annotation.
     pub(super) fn publish_expanded(with_native_call: bool, references: u16, calls: u16) -> Self {
-        Self::prepare(with_native_call, references, None, Some(calls), &USE)
+        Self::prepare(
+            with_native_call,
+            references,
+            None,
+            Some(calls),
+            &USE,
+            [0; 2],
+        )
     }
 
     /// The same run, whose sidecar instead says that the bodies of the first `calls` macros
@@ -1760,18 +1767,30 @@ impl ReferenceCheckout {
             from_body: true,
             ..USE
         };
-        Self::prepare(true, references, None, Some(calls), &usage)
+        Self::prepare(true, references, None, Some(calls), &usage, [0; 2])
     }
 
     /// The same run over one producer call, on the source line `usage` gives.
     pub(super) fn publish_expanded_line(usage: &MacroLine<'_>) -> Self {
-        Self::prepare(true, 1, None, Some(1), usage)
+        Self::prepare(true, 1, None, Some(1), usage, [0; 2])
     }
 
     /// The same indexed bytes with no producer, a covered capture, or a capture
     /// with an independent uncovered region. Only the generated import knows origin.
     pub(super) fn coverage_case(publish: bool, mixed: bool) -> Self {
-        Self::prepare(true, 1, Some((publish, mixed)), None, &USE)
+        Self::prepare(true, 1, Some((publish, mixed)), None, &USE, [0; 2])
+    }
+
+    /// #1966: the checkout of [`Self::publish_expanded`] with five in-macro uses, three of them
+    /// calls, and then `functions` more functions that each use `target` as a value.
+    pub(super) fn publish_used(functions: usize) -> Self {
+        Self::prepare(true, 5, None, Some(3), &USE, [functions, 0])
+    }
+
+    /// #1972: the same with `calls` producer calls, two producer references, two such uses, and
+    /// `unproven` last functions that each call `target` where the producer names no target.
+    pub(super) fn publish_mixed(calls: u16, unproven: usize) -> Self {
+        Self::prepare(true, calls + 2, None, Some(calls), &USE, [2, unproven])
     }
 
     fn prepare(
@@ -1780,6 +1799,7 @@ impl ReferenceCheckout {
         coverage: Option<(bool, bool)>,
         calls: Option<u16>,
         usage: &MacroLine<'_>,
+        [functions, unproven]: [usize; 2],
     ) -> Self {
         use protobuf::Message;
         use std::{
@@ -1805,6 +1825,18 @@ impl ReferenceCheckout {
         text.push_str("pub fn entry() { caller(); }\n");
         if coverage.is_some() {
             text.push_str("use crate::endpoint::target;\nmod endpoint;\n");
+        }
+        // A long name, so that a page fills up before it has its most rows.
+        let before_value =
+            |index: usize| format!("pub fn {}_{index:03}() {{ let _ = ", "keeps".repeat(30));
+        for index in 0..functions {
+            text.push_str(&format!("{}{}; }}\n", before_value(index), usage.name));
+        }
+        for index in 0..unproven {
+            text.push_str(&format!(
+                "pub fn unproven_{index:03}() {{ {}(); }}\n",
+                usage.name
+            ));
         }
         let temp = tempfile::tempdir().unwrap();
         let mut files = vec![
@@ -1908,6 +1940,17 @@ impl ReferenceCheckout {
             symbol: caller_symbol,
             ..Default::default()
         });
+        source
+            .occurrences
+            .extend((0..functions).map(|index| scip::types::Occurrence {
+                range: vec![
+                    7 + extra + i32::try_from(index).unwrap(),
+                    i32::try_from(before_value(index).len()).unwrap(),
+                    i32::try_from(before_value(index).len() + usage.name.len()).unwrap(),
+                ],
+                symbol: definition.symbol.clone(),
+                ..Default::default()
+            }));
         if coverage.is_some() {
             source.occurrences.push(scip::types::Occurrence {
                 range: vec![7, 21, 27],

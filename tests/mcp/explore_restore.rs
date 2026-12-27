@@ -313,6 +313,13 @@ fn expected_row(tag: &str, short: &Value, detail: &Value, whole: &Value) -> Valu
     };
     let mut row = detail.clone();
     match tag {
+        // #1966: a place in its file, named by the function around it or by the file.
+        "use" => {
+            remove(&mut row, &["document", "lines", "ownerSyntaxId", "range"]);
+            merge(&mut row, &detail["document"]);
+            row["line"] = detail["lines"]["start"].clone();
+            named(short, &mut row);
+        }
         "incoming_call" | "outgoing_call" => {
             remove(
                 &mut row,
@@ -707,6 +714,11 @@ fn expected_meta(short: &Value, whole: &Value) -> Value {
         .find(|direction| direction.is_object());
     if let Some(direction) = direction {
         meta["completeness"] = summary(direction);
+        // #1966: beside the calls' summary, without its note.
+        if direction["uses"].is_object() {
+            meta["uses"] = direction["uses"].clone();
+            remove(&mut meta["uses"], &["note"]);
+        }
         if detail["endpoints"].is_object() {
             let root = &native["root"];
             let named = ["stableLookupKey", "symbolId"]
@@ -791,39 +803,21 @@ fn expected_meta(short: &Value, whole: &Value) -> Value {
     meta
 }
 
-/// A call list's `meta.completeness`.
+/// A call list's `meta.completeness`: the full one without what only explains it (#1972).
 fn summary(direction: &Value) -> Value {
     let mut summary = direction["completeness"].clone();
-    let counts = |causes: &[&str]| -> u64 {
-        let listed = direction["completeness"]["causes"].as_array();
-        listed
-            .into_iter()
-            .flatten()
-            .filter(|entry| causes.iter().any(|cause| entry["cause"] == *cause))
-            .map(|entry| entry["count"].as_u64().unwrap())
-            .sum()
-    };
-    no_file(&mut summary);
-    // The causes and the unverified includes are counted warnings; see [`warnings`].
-    remove(
-        &mut summary,
-        &[
-            "causes",
-            "gapCauses",
-            "gaps",
-            "note",
-            "truncated",
-            "unverifiedIncludes",
-        ],
-    );
-    let listed = summary["gapCandidates"].as_array().map_or(0, Vec::len) as u64;
+    remove(&mut summary, &["causes", "gaps", "note", "truncated"]);
+    // Only a `complete` list has none: `explore_catalog::reasons` checks both details.
+    if summary["reasons"] == json!([]) {
+        assert_eq!(summary["status"], "complete", "{direction}");
+        remove(&mut summary, &["reasons"]);
+    }
+    if summary["unverifiedIncludes"] == 0 {
+        remove(&mut summary, &["unverifiedIncludes"]);
+    }
     each(&mut summary["gapCandidates"], |place| {
         remove(place, &["region", "unverified"]);
     });
-    let places = counts(&["name", "alias", "literal", "bounds"]);
-    if places > listed {
-        summary["gapCandidateCount"] = json!(places);
-    }
     for omitted in ["boundElsewhereOmitted", "pointsElsewhereOmitted"] {
         if direction[omitted].as_u64().is_some_and(|count| count > 0) {
             summary[omitted] = direction[omitted].clone();
@@ -924,28 +918,25 @@ fn warnings(short: &Value, whole: &Value, found: &mut Vec<String>) {
     if whole["aspect"] == "rules" && !observed && given.contains_key("observedOnly") {
         found.push("rules that nothing was checked for have observedOnly".to_owned());
     }
+    // #1972: a call list's reasons, compared with its summary, stand for these codes.
+    let calls = ["incoming", "outgoing"]
+        .iter()
+        .any(|direction| detail["native"][*direction].is_object());
     for warning in detail["labels"]["warnings"].as_array().unwrap() {
         let code = if warning["message"] == EMPTY_INDEX {
             "indexEmpty"
         } else {
             warning["code"].as_str().unwrap()
         };
-        if code != "coverageIncomplete" && !given.contains_key(code) {
+        let reason = calls && code == "noFileSelected";
+        if code != "coverageIncomplete" && !reason && !given.contains_key(code) {
             found.push(format!("the warning {code} is missing"));
         }
     }
-    if detail["endpoints"].is_object() && !given.contains_key("observedOnly") {
-        found.push("an endpoint's section has no observedOnly".to_owned());
+    if detail["endpoints"].is_object() && calls == given.contains_key("observedOnly") {
+        found.push("observedOnly is not where an endpoint's section has it".to_owned());
     }
-    let native = ["incoming", "outgoing"].map(|direction| &detail["native"][direction]);
-    let mut counts = [
-        "unprovenSites",
-        "unprovenMentions",
-        "unreadSource",
-        "unmeasuredSource",
-        "macroText",
-    ]
-    .map(|code| (code, 0));
+    let mut counts = ["unprovenSites", "unmeasuredSource"].map(|code| (code, 0));
     let mut add = |code: &str, count: u64| {
         counts
             .iter_mut()
@@ -954,28 +945,10 @@ fn warnings(short: &Value, whole: &Value, found: &mut Vec<String>) {
             .1 += count;
     };
     let number = |value: &Value| value.as_u64().unwrap_or(0);
-    let headers = ["out", "in", "users"].map(|view| &detail["references"][view]);
-    for relation in native.into_iter().chain(headers) {
-        let completeness = &relation["completeness"];
+    for view in ["out", "in", "users"] {
+        let completeness = &detail["references"][view]["completeness"];
         add("unprovenSites", number(&completeness["unprovenSites"]));
-        let Some(causes) = completeness["causes"].as_array() else {
-            add("unmeasuredSource", number(&completeness["gapDocuments"]));
-            continue;
-        };
-        let spelled = causes.iter().any(|entry| {
-            let cause = entry["cause"].as_str().unwrap();
-            ["name", "alias", "bounds", "unread", "include"].contains(&cause)
-        });
-        for entry in causes {
-            match entry["cause"].as_str().unwrap() {
-                "name" | "alias" | "bounds" => add("unprovenMentions", number(&entry["count"])),
-                "unread" | "include" => add("unreadSource", number(&entry["count"])),
-                // Counted by its own field, below.
-                "unverifiedInclude" => {}
-                _ if spelled => {}
-                _ => add("macroText", number(&entry["count"])),
-            }
-        }
+        add("unmeasuredSource", number(&completeness["gapDocuments"]));
     }
     let files = detail["rules"]["check"]["partialFiles"]
         .as_array()
@@ -995,56 +968,6 @@ fn warnings(short: &Value, whole: &Value, found: &mut Vec<String>) {
         if given.get(code).map_or(0, number) != count {
             found.push(format!("{code} is not {count}: {given:?}"));
         }
-    }
-    let includes: u64 = native
-        .iter()
-        .filter_map(|direction| direction["completeness"]["unverifiedIncludes"].as_u64())
-        .sum();
-    if given
-        .get("unverifiedInclude")
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        != includes
-    {
-        found.push(format!("{includes} unverified includes, not {given:?}"));
-    }
-    let notes = native.map(|direction| {
-        let note = direction["completeness"]["note"].as_str();
-        note.unwrap_or_default().to_lowercase()
-    });
-    let left_out: u64 = notes
-        .iter()
-        .filter_map(|note| note.split_once(" in closures that no named function links"))
-        .map(|(before, _)| before.rsplit(' ').nth(1).unwrap().parse::<u64>().unwrap())
-        .sum();
-    if given.get("closureCallsLeftOut").map_or(0, number) != left_out {
-        found.push(format!("{left_out} closure calls left out, not {given:?}"));
-    }
-    let closure = notes
-        .iter()
-        .any(|note| note.contains("a closure has no name to call"));
-    if given.contains_key("closureTarget") != closure {
-        found.push(format!("a closure is the target: {closure}, not {given:?}"));
-    }
-    // A call list's truncation is the section's, or one of these codes says it.
-    let codes = ["closureCallsLeftOut", "closureTarget"];
-    let cut = !whole["page"]["nextOffset"].is_null()
-        || codes.iter().any(|code| given.contains_key(*code));
-    for direction in native.iter().filter(|direction| direction.is_object()) {
-        // A byte cut can end the two pages at different rows.
-        if short["page"] == whole["page"] && direction["completeness"]["truncated"] != cut {
-            found.push(format!("the list's truncation isn't {cut}: {given:?}"));
-        }
-    }
-    let uncounted = native.iter().any(|direction| {
-        direction["completeness"]["note"]
-            .as_str()
-            .is_some_and(|note| note.to_lowercase().contains("pass expectedbasis"))
-    });
-    if given.contains_key("earlierSitesUncounted") != uncounted {
-        found.push(format!(
-            "earlier sites uncounted: {uncounted}, not {given:?}"
-        ));
     }
     let mut unjudged = Map::new();
     for text in detail["rules"]["check"]["limitations"]

@@ -150,6 +150,7 @@ impl TargetCallable {
                 Self::FixedMethod
             }
             ("java", "method") => Self::DynamicMethod,
+            ("java", "constructor") => Self::Constructor,
             _ => Self::Other,
         }
     }
@@ -190,6 +191,18 @@ impl TargetCallable {
             _ => anyhow::bail!("corrupt staged target callable"),
         })
     }
+}
+
+/// #1966: whether a name that resolves to `declaration` can only run its one body. `parent` is
+/// the `impl` block of a Rust method. An overridable method, or one not classified, can't tell.
+pub(crate) fn runs_one_body(
+    declaration: &native::Declaration,
+    parent: Option<&native::Declaration>,
+) -> bool {
+    matches!(
+        TargetCallable::of(declaration, parent),
+        TargetCallable::FreeFunction | TargetCallable::Constructor | TargetCallable::FixedMethod
+    )
 }
 
 /// A settled call binding's dispatch (#470): its join-time classification holds only while

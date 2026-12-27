@@ -82,6 +82,7 @@ envelope only.
   no news by itself. What the answer counts as not read or not judged has its own code beside
   it. An endpoint's `callees` can be `complete` for the handler that was found: the code is
   about finding it.
+  *Amended by [#1972: every page says how the whole list stands, and why](1972-call-list-status.md#an-endpoints-callees).*
 - Neither `closureCallsLeftOut` nor `closureTarget` comes with `noFileSelected` or
   `indexEmpty`: nothing was searched. The list's `completeness.truncated` is then false in full
   detail.
@@ -91,6 +92,7 @@ envelope only.
   *Amended by [#1863: an empty index, and sections that `paths` leave empty](1863-explore-empty-paths.md#compact-answers).*
 - Counts of the same code add up across an envelope's sections. A document that several
   sections count is counted once for each.
+  *Amended by [#1972: every page says how the whole list stands, and why](1972-call-list-status.md#the-reasons).*
 
 ## Written once
 
@@ -107,6 +109,8 @@ and then `sourceSetId` and `language` to every key.
 | `metric` | `path`, `kind`, `role` |
 | `source_line` | `evidenceTier` |
 | `rule_instance`, `rule_test_only` | `rule`, `status`, `sourceLayer`, `destinationLayer`, `target` |
+
+*Amended by [#1966: defaults of `use` rows](1966-uses-in-callers.md#what-stays-the-same).*
 
 - `sourceSetId` and `language` are shared by every key in the page's rows, checker, governance
   and endpoint rows included. A key is an object with a `path`, a `package` or a
@@ -135,6 +139,8 @@ and then `sourceSetId` and `language` to every key.
 | `governance` | each path's `references` is an index into `meta.rules.governance.verdicts`, which holds each distinct verdict list once |
 | `configured_dependency` | layers by name, apps by ordinal |
 
+*Amended by [#1966: `callers` also lists a function's other uses](1966-uses-in-callers.md#rows).*
+
 A `reference_group` row keeps #1783's compact form, and the rule for missing fields doesn't
 apply to it: `target:null` means unresolved sites, and `noApp`'s `target:null` that nothing
 opens the group. Only its type, `view` and an external target's shared fields can be defaults.
@@ -160,11 +166,13 @@ opens the group. Only its type, `view` and an external target's shared fields ca
   unchanged.
   *Amended by [#1744: the 15 older tools are removed](1744-remove-legacy-catalog.md): `externalOmitted` is gone.*
   *Amended by [#1946: unproven callers are split by what their bindings say](1946-unproven-bindings.md).*
+  *Amended by [#1972: every page says how the whole list stands, and why](1972-call-list-status.md#where-it-is).*
 - **`gapCandidates`** keeps `path`, `line`, `cause` and `producerCall`, for at most eight
   places. `gapCandidateCount` is the number of documents with such a place, when there are more
   than are listed. By owner ruling of 2026-12-24
   (recorded on #1852) these places stay, although lists of uncovered files move to full
   detail: each spells the name, and may be a call that still needs a look.
+  *Amended by [#1972: every page says how the whole list stands, and why](1972-call-list-status.md#the-reasons).*
 - **`meta.root`** is `{path, lookupKey}`, and only for an endpoint's callees, whose root is the
   handler. Elsewhere it is the resolved target.
 - **`meta.referenceCoverage`** is there when its `gapDocuments` isn't zero.

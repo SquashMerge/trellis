@@ -643,6 +643,8 @@ Resolution and lookup dependencies use lookup keys; every hash input uses measur
 
 Java import names are import uses, not aliases. Rust `use … as …`, Python import aliases, and JavaScript and TypeScript renamed imports, including `type`-only specifiers, are legitimate aliases. Roles may combine only when one occurrence supports each role and remain enum ordered. Each `Reference` record counts once, not once per role, toward the later corpus floor of 40 reference facts **per language**. Every applicable role must occur in that later corpus. This contract adds no corpus facts and permits no further omission without a separate owner-approved decision.
 
+*Amended by [#1966: a `Reference` records the syntax around it](../amendments/mcp-readonly-pilot-contract/1966-uses-in-callers.md#the-stored-field).*
+
 ## Dispatch
 
 Resolution has exact cardinality:

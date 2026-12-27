@@ -33,6 +33,7 @@ matches `paths`. The section's labels are `partial`, with a `noFileSelected` war
 same text. The counts are those of an empty relation: a file that wasn't searched adds no gap.
 
 *Amended by [#1852: a compact answer has the code in the relation's `limits` and in its warnings, without the text](1852-short-compact-answers.md#warnings-are-codes).*
+*Amended by [#1972: every page says how the whole list stands, and why](1972-call-list-status.md#the-reasons).*
 
 | Header | Has no file to search when `paths` select |
 | --- | --- |

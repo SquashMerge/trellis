@@ -70,7 +70,7 @@ A few rarely used filters are also gone; see the [list of narrowed inputs](desig
 ### Ask about code
 
 - **One question, several answers.** One `trellis_explore` call can return a function's declaration, callers, and callees together. It also works on files, directories, apps, endpoints, and rules.
-- **`complete`, `partial`, or `textual`.** Each list of calls says how far you can trust it. Even `complete` [doesn't prove that a function is unused](known-limitations.md#what-complete-leaves-out).
+- **`complete`, `listed`, or `gaps`.** The first page of a list of calls already says how far you can trust the whole list, and why. Callers with current proof come first. Even `complete` [doesn't prove that a function is unused](known-limitations.md#what-complete-leaves-out).
 - **More calls found.** Calls inside closures now lead to the function around them. In Rust, Trellis also reads the arguments of common logging macros, and finds calls written by other macros if you use the resident server described below.
 - **For agents that see only text,** such as Antigravity, `trellis mcp --text-results` puts the whole answer in the text.
 
