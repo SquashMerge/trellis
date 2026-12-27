@@ -26,7 +26,7 @@ Follow every step below in order. Any blocking condition stops the release until
    - Native test suite on each target. It runs beside the build: `tests` and `checks` together run every default lane of `./tools/verify`, and macOS also has `metal` (clippy and the tests with the Metal feature).
    - Archived-binary indexing, status, and browser smoke on the exact packaged bytes.
    - Linux ELF architecture, interpreter, dynamic dependency, and imported GLIBC `<= 2.31` audit, plus clean glibc `2.31` userspace execution smoke.
-   - Every archive packages `trellis`, `LICENSE`, and the target's pinned resident drivers (`trellis-rust-analyzer-driver`, `trellis-pyrefly-driver`).
+   - Every archive packages `trellis`, `LICENSE`, `THIRD-PARTY-NOTICES`, and the target's pinned resident drivers (`trellis-rust-analyzer-driver`, `trellis-pyrefly-driver`).
 
 4. **Run the installed-binary MCP dogfood check (blocking).**
    Stop any existing daemon first, clean-install the candidate archive, index and import Rust and JavaScript semantic evidence, configure the optional search model, wait for background embedding to finish, and run `./tools/mcp-smoke` (details under [Installed-binary MCP dogfood](#installed-binary-mcp-dogfood)). Any nonzero exit blocks publication: finish the setup or fix the cause and rerun, and never mark a failed or partial run as qualified. Retain `mcp-smoke.json` with the archive checksum and tested checkout SHA.
