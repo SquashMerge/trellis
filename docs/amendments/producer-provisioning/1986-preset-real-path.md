@@ -1,9 +1,9 @@
 # Amendment (#1986): a preset is read at its real path
 
 - **Issue:** [#1986](https://github.com/SquashMerge/trellis/issues/1986)
-- **Owner ruling:** none yet; proposed as the fix for [#1986](https://github.com/SquashMerge/trellis/issues/1986)
+- **Owner ruling:** "yes" to this text (owner, 2026-12-27)
 - **Date:** 2026-12-27
-- **Ratification:** proposed, pending the owner's approval
+- **Ratification:** ratified under the owner's ruling above, after both reviewers approved this text
 - **Amends:** [scip-typescript project config](../../semantic-evidence/producer-provisioning.md#scip-typescript-project-config)
 
 This changes step 1, "Supply the base config", for configs that the lookup through the checkout's `node_modules` finds. The lookup starts at the path that TypeScript 5.9 uses for the extending config, and each config is generated at that path:
