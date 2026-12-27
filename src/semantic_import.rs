@@ -150,6 +150,7 @@ impl TargetCallable {
                 Self::FixedMethod
             }
             ("java", "method") => Self::DynamicMethod,
+            ("java", "constructor") => Self::Constructor,
             _ => Self::Other,
         }
     }

@@ -4639,6 +4639,42 @@ pub(crate) mod producer_reference_tests {
                 .unwrap();
         }
 
+        /// #1966: gives one function `places` uses of the target and as many calls of another
+        /// name. Returns how many resolved uses there were, each an ordinary call.
+        fn add_uses(&self, places: usize) -> i64 {
+            let before = self
+                .store
+                .with_index_read_for_tests(|db| {
+                    Ok(db.query_row(
+                        "SELECT count(*) FROM semantic_references WHERE site='use'
+                           AND resolution='resolved' AND declared_internal_syntax_id=?1",
+                        [id_codec::encode_sid(&self.target.syntax_id).unwrap()],
+                        |row| row.get(0),
+                    )?)
+                })
+                .unwrap();
+            self.edit(&format!(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{places})
+                 INSERT INTO semantic_references(
+                     payload_id,reference_id,ordinal,owner_id,start_byte,end_byte,spelling,
+                     lookup_key,site,resolution,declared_kind,declared_internal_syntax_id,
+                     declared_internal_language,declared_internal_path,provenance_ordinal)
+                   SELECT payload_id,CAST(printf('%016d',i) AS BLOB),10000+i,owner_id,
+                     100000+2*i,100001+2*i,'target','target','use','resolved','internal',
+                     target_id,target_language,target_path,provenance_ordinal
+                   FROM semantic_producer_references,n;
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{places})
+                 INSERT INTO native_version_calls(
+                     vid,id,owner_syntax_id,ordinal,start_byte,end_byte,callee_start,callee_end,
+                     spelling,language,callee_lookup_key)
+                   SELECT d.vid,CAST(printf('%016d',i) AS BLOB),f.owner_id,10000+i,
+                     900000+2*i,900002+2*i,900000+2*i,900001+2*i,'other','rust','other'
+                   FROM semantic_producer_references f JOIN semantic_payloads p USING(payload_id)
+                   JOIN document_versions d ON d.id=p.version_id,n;"
+            ));
+            before
+        }
+
         pub(crate) fn relation(
             &self,
             pin: IndexPin,
@@ -5214,10 +5250,9 @@ pub(crate) mod producer_reference_tests {
         );
         assert_eq!(count(), 0, "an equivalent resolved native reference wins");
         // #1966: the place isn't lost with the producer's row: it is a use of the target.
-        let read = fixture.store.evidence_response().unwrap();
         let documents = BTreeSet::from([(*fixture.target.document).clone()]);
         let uses = || {
-            read.mcp_uses(
+            fixture.store.evidence_response().unwrap().mcp_uses(
                 fixture.pin,
                 &fixture.target,
                 &documents,
@@ -5228,43 +5263,91 @@ pub(crate) mod producer_reference_tests {
         let found = uses().unwrap();
         assert_eq!((found.total, found.rows.len()), (1, 1));
         assert!(found.rows[0].maybe_call && !found.rows[0].import);
+        // A producer call at the place makes it a call.
+        fixture.edit("UPDATE semantic_producer_references SET is_call=1;");
+        assert!(uses().unwrap().rows[0].call);
+        // Evidence for the current text always has its freshness: without it the index is broken,
+        // and the use isn't merely older.
+        fixture.edit("PRAGMA foreign_keys=OFF; DELETE FROM semantic_coverage_freshness;");
+        let error = uses().unwrap_err();
+        assert!(error.is::<SelectedIntegrity>(), "{error:#}");
     }
 
-    /// #1966: more uses than the site bound fail as bounded work, never as a shorter list.
+    /// #1966: the uses are looked up among a function's calls in work that grows with their
+    /// number, not with its square, and SQLite itself stops at the deadline.
     #[test]
-    fn uses_past_the_site_bound_are_bounded_work() {
-        let fixture = ReferenceFixture::new();
-        let read = fixture.store.evidence_response().unwrap();
-        let documents = BTreeSet::from([(*fixture.target.document).clone()]);
-        let matching: i64 = fixture
-            .store
-            .with_index_read_for_tests(|db| {
-                Ok(db.query_row(
-                    "SELECT count(*) FROM semantic_references WHERE site='use'
-                       AND resolution='resolved' AND declared_internal_syntax_id=?1",
-                    [id_codec::encode_sid(&fixture.target.syntax_id).unwrap()],
-                    |row| row.get(0),
-                )?)
-            })
-            .unwrap();
-        assert!(matching > 0, "the fixture has a resolved use of its target");
-        let matching = usize::try_from(matching).unwrap();
-        for (limit, fits) in [(matching, true), (matching - 1, false)] {
-            let _sites = crate::references::set_site_limit_for_tests(limit);
+    fn reading_uses_grows_with_their_number_and_stops_inside_sqlite() {
+        let documents =
+            |fixture: &ReferenceFixture| BTreeSet::from([(*fixture.target.document).clone()]);
+        // One check for every 1,000 steps of SQLite, and one for each row.
+        let checks = |fixture: &ReferenceFixture, most: usize| {
+            let mut checks = 0;
+            let read = fixture.store.evidence_response().unwrap();
             let uses = read.mcp_uses(
                 fixture.pin,
                 &fixture.target,
-                &documents,
-                ReferenceWindow::ALL,
-                &mut || Ok(()),
+                &documents(fixture),
+                ReferenceWindow {
+                    offset: 0,
+                    limit: 0,
+                },
+                &mut || {
+                    checks += 1;
+                    ensure!(checks < most, "deadline_exceeded");
+                    Ok(())
+                },
             );
-            match uses {
-                Ok(_) => assert!(fits, "limit {limit}"),
-                Err(error) => {
-                    assert!(!fits, "limit {limit}: {error:#}");
-                    assert_eq!(error.to_string(), "bounded_work: reference site count");
-                }
-            }
+            (checks, uses)
+        };
+        let steps = |places: usize| {
+            let fixture = ReferenceFixture::new();
+            fixture.add_uses(places);
+            let (checks, uses) = checks(&fixture, usize::MAX);
+            let total = uses.unwrap().total;
+            assert_eq!(total, places);
+            (fixture, checks - total)
+        };
+        let (_, small) = steps(1_000);
+        let (fixture, large) = steps(4_000);
+        assert!(small > 0 && large < 8 * small, "{small} to {large}");
+        let (stopped, uses) = checks(&fixture, large / 2);
+        assert_eq!(uses.unwrap_err().to_string(), "deadline_exceeded");
+        assert_eq!(stopped, large / 2, "nothing runs on after the deadline");
+    }
+
+    /// #1966: more uses than the site bound leave the uses out, and never fail the callers. Only
+    /// uses in the selected files count toward it, and never an ordinary call.
+    #[test]
+    fn uses_past_the_site_bound_are_left_out() {
+        let fixture = ReferenceFixture::new();
+        let ordinary = fixture.add_uses(3);
+        assert!(ordinary > 0, "the fixture has a resolved call by name");
+        let read = fixture.store.evidence_response().unwrap();
+        let here = BTreeSet::from([(*fixture.target.document).clone()]);
+        let elsewhere = BTreeSet::from([DocumentKey {
+            path: "src/elsewhere.rs".into(),
+            ..(*fixture.target.document).clone()
+        }]);
+        for (limit, documents, total, too_many) in [
+            (3, &here, 3, false),
+            (2, &here, 0, true),
+            (0, &elsewhere, 0, false),
+        ] {
+            let _sites = crate::references::set_site_limit_for_tests(limit);
+            let uses = read
+                .mcp_uses(
+                    fixture.pin,
+                    &fixture.target,
+                    documents,
+                    ReferenceWindow {
+                        offset: 0,
+                        limit: 0,
+                    },
+                    &mut || Ok(()),
+                )
+                .unwrap();
+            assert_eq!(uses.total, total, "limit {limit}");
+            assert_eq!(uses.too_many, too_many, "limit {limit}");
         }
     }
 

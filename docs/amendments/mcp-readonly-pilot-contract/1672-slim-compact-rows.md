@@ -94,6 +94,8 @@ handle in a compact row: the row carries neither `callerDisplayKey` nor
 
 *Amended by [#1852: shorter rows in Explore](1852-short-compact-answers.md#rows).*
 
+*Amended by [#1957: files that use a target, and how many are missing](1957-importing-files-first.md).*
+
 ## Compact metadata
 
 Each compact reference header (`meta.references.out`, `in` and `users`) replaces

@@ -151,6 +151,7 @@ pub(super) fn resolve_charge_site(
     let semantic = site
         .semantic
         .as_ref()
+        .filter(|_| !structural.as_ref().is_some_and(|names| names.per_name))
         .and_then(|charge| semantic_charge_resolution(charge, structural.as_ref(), locate));
     Ok(ChargedSite {
         structural,

@@ -2,7 +2,7 @@ package shop;
 
 import static shop.Rates.flat;
 
-import java.util.function.IntUnaryOperator;
+import java.util.function.IntUnaryOperator; import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
 class Table {
@@ -18,5 +18,10 @@ class Table {
 
     int cast() {
         return ((IntUnaryOperator) Rates::flat).applyAsInt(4);
+    }
+
+    int made() {
+        Supplier<Rates> later = Rates::new;
+        return new Rates().scaled(5);
     }
 }

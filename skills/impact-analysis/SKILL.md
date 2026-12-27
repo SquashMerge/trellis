@@ -68,17 +68,22 @@ The list is a **name match, not proof**. Read each native caller's `bindingMatch
 After these rows come `use` rows: other places that the type checker resolved to this function.
 
 - `use` is `call` (one that the calls above leave out, such as a call by an import's other name),
-  `import`, or `reference`: passed on, stored, re-exported, assigned to or named in a type. With
-  `maybeCall`, a `reference` may be a call.
-- `meta.uses.notFresh` and `filesNotChecked` count what isn't listed because the evidence is
-  older or missing. A use that the type checker couldn't resolve isn't counted anywhere.
+  `import`, or `reference`: passed on, stored, re-exported with `export`, assigned to or named in
+  a type. With `maybeCall`, a `reference` may be a call.
+- The imports are at the end of the list. Read that far: a re-export with Rust's `pub use` is an
+  `import` too.
+- `meta.uses.notListed: "tooMany"` means that the uses were left out. Ask again with narrower
+  `paths`.
+- `meta.uses.notFresh` counts older uses that aren't listed. `meta.uses.filesNotChecked` counts
+  files whose current text has no usable evidence, or whose evidence was cut short. A use that
+  the type checker couldn't resolve isn't counted anywhere.
 
-**Even `complete` is only about calls found by this name.** The `use` rows list the imports,
-re-exports and uses as a value that the type checker resolved. Search the text for the name to
-find the rest. Follow each to the places that use it: a new name (`export { decode as load }`)
-to its calls, and a callback (`register(decode)`) or a variable to the code that calls it, which
-may never spell the name. For dynamic dispatch, also look at the trait or interface methods and
-their implementations.
+**Even `complete` is only about calls found by this name.** More `use` rows can follow on later
+pages. They list the imports, re-exports and uses as a value that the type checker resolved.
+Search the text for the name to find uses that the list may have missed. Follow each to the
+places that use it: a new name (`export { decode as load }`) to its calls, and a callback
+(`register(decode)`) or a variable to the code that calls it, which may never spell the name.
+For dynamic dispatch, also look at the trait or interface methods and their implementations.
 
 ## 3. References: when a file moves
 

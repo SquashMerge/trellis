@@ -3,6 +3,9 @@ use super::shared::{Bucket, Candidate, DeclarationId, add_bucket, charge, unknow
 use super::*;
 
 mod digest;
+mod initializer;
+#[cfg(test)]
+mod initializer_tests;
 
 type ModuleKey = (String, Vec<String>);
 type Route = BTreeSet<(usize, String)>;
@@ -29,6 +32,8 @@ struct Import {
     star: bool,
     module_scope: bool,
     uncertain: bool,
+    /// In a class, with a part Python renames there: `__n` in `class C` is `_C__n`.
+    private: bool,
 }
 #[derive(Clone)]
 enum BindingKind {
@@ -79,6 +84,8 @@ pub(super) struct Catalog {
 struct Resolver<'c> {
     catalog: &'c Catalog,
     export_memo: std::cell::RefCell<BTreeMap<(usize, usize, Route), std::sync::Arc<Names>>>,
+    /// What each package initializer does with each name (#1956), by document.
+    initializers: BTreeMap<usize, initializer::Initializer>,
 }
 
 impl std::ops::Deref for Resolver<'_> {
@@ -89,10 +96,11 @@ impl std::ops::Deref for Resolver<'_> {
 }
 
 impl Catalog {
-    fn resolver(&self) -> Resolver<'_> {
+    fn resolver(&self, initializers: BTreeMap<usize, initializer::Initializer>) -> Resolver<'_> {
         Resolver {
             catalog: self,
             export_memo: std::cell::RefCell::new(BTreeMap::new()),
+            initializers,
         }
     }
 
@@ -126,7 +134,7 @@ impl Catalog {
         // Catalog work happens before request-source filters. Each unit merges its stars once;
         // resolving an observed site below is an indexed lookup, never a catalog scan.
         result.check_followed_bodies(docs, trees, selected, work, check)?;
-        result.resolve_imports(selected, work, check)?;
+        result.resolve_imports(docs, trees, selected, work, check)?;
         Ok(result)
     }
 
@@ -264,11 +272,24 @@ impl Catalog {
     /// once.
     fn resolve_imports(
         &mut self,
+        docs: &[&DocumentInput],
+        trees: &[Tree],
         selected: &[usize],
         work: &mut Work,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
-        let results = self.resolver().resolve_imports(selected, work, check)?;
+        let mut initializers = BTreeMap::new();
+        for &(document, package, _) in self.modules.values().flatten() {
+            owner_step(work, check)?;
+            if package && !initializers.contains_key(&document) {
+                let root = trees[document].root_node();
+                let read = initializer::Initializer::read(docs[document], root, work, check)?;
+                initializers.insert(document, read);
+            }
+        }
+        let results = self
+            .resolver(initializers)
+            .resolve_imports(selected, work, check)?;
         self.results = results;
         Ok(())
     }
@@ -281,7 +302,7 @@ impl Resolver<'_> {
         work: &mut Work,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<BTreeMap<(usize, usize, usize), SiteResolution>> {
-        let mut results = BTreeMap::new();
+        let mut results = BTreeMap::<_, SiteResolution>::new();
         for (&document, unit) in &self.units {
             if !selected.binary_search(&document).is_ok() {
                 continue;
@@ -315,7 +336,21 @@ impl Resolver<'_> {
                     resolution.residual = Some("python_external_members_unknown");
                 }
                 owner_step(work, check)?;
-                results.insert((document, import.start, import.end), resolution);
+                // The names of one statement share its site: every proved name's target, and
+                // one residual if any name is unproved.
+                match results.entry((document, import.start, import.end)) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(resolution);
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut entry) => {
+                        charge(resolution.proof.len(), work, check)?;
+                        let merged = entry.get_mut();
+                        merged.targets.extend(resolution.targets);
+                        merged.proof.extend(resolution.proof);
+                        merged.residual = merged.residual.or(resolution.residual);
+                        merged.per_name |= resolution.per_name;
+                    }
+                }
             }
         }
         Ok(results)
@@ -1092,7 +1127,7 @@ impl Resolver<'_> {
     }
 }
 
-impl Catalog {
+impl Resolver<'_> {
     fn explicit(
         &self,
         document: usize,
@@ -1100,16 +1135,37 @@ impl Catalog {
         work: &mut Work,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<SiteResolution> {
-        if import.uncertain {
-            return Ok(SiteResolution::unknown("python_conditional_import"));
+        if import.private {
+            return Ok(SiteResolution {
+                per_name: true,
+                ..SiteResolution::unknown(if import.uncertain {
+                    "python_conditional_import"
+                } else {
+                    "python_imported_name_unproved"
+                })
+            });
         }
-        let Some(path) = self.path(document, import, work, check)? else {
-            return Ok(SiteResolution::unknown(
-                "python_package_membership_unproved",
-            ));
+        let path = self.path(document, import, work, check)?;
+        let layout = match &path {
+            Some(path) => self.layout(&self.source_sets[&document], path, work, check)?,
+            None => Err("python_package_membership_unproved"),
         };
-        match self.layout(&self.source_sets[&document], &path, work, check)? {
+        let layout = if import.uncertain {
+            // Names imported from a package stay per name: no evidence for the package's own
+            // path proves them.
+            let per_name = import.name.is_some() && layout.is_ok_and(|layout| layout.package);
+            return Ok(SiteResolution {
+                per_name,
+                ..SiteResolution::unknown("python_conditional_import")
+            });
+        } else {
+            layout
+        };
+        match layout {
             Ok(layout) => {
+                if let (true, Some(name), Some(path)) = (layout.package, &import.name, path) {
+                    return self.imported_name(document, path, name, layout, work, check);
+                }
                 owner_step(work, check)?;
                 Ok(SiteResolution {
                     targets: BTreeSet::from([Target::Native(layout.document)]),
@@ -1118,8 +1174,12 @@ impl Catalog {
                     item: None,
                     reexport: None,
                     glob_reexport: None,
+                    per_name: false,
                 })
             }
+            Err(_) if path.is_none() => Ok(SiteResolution::unknown(
+                "python_package_membership_unproved",
+            )),
             Err(reason) => {
                 if let Some(package) = self.external(document, import, work, check)? {
                     owner_step(work, check)?;
@@ -1133,6 +1193,63 @@ impl Catalog {
             }
         }
     }
+
+    /// What `from P import name` loads when `P`, at `path`, is a proved package (#1956): the
+    /// submodule when exactly one captured file is it and the initializer leaves the name
+    /// alone, or the initializer when it binds the name and nothing captured is the
+    /// submodule. Anything else is unproved and names no target.
+    fn imported_name(
+        &self,
+        document: usize,
+        mut path: Vec<String>,
+        name: &str,
+        package: Layout,
+        work: &mut Work,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<SiteResolution> {
+        owner_step(work, check)?;
+        let proved = |document, proof| SiteResolution {
+            targets: BTreeSet::from([Target::Native(document)]),
+            proof,
+            per_name: true,
+            ..SiteResolution::default()
+        };
+        let unproved = SiteResolution {
+            per_name: true,
+            ..SiteResolution::unknown("python_imported_name_unproved")
+        };
+        let (Ok(name), Some(initializer)) = (
+            crate::native_evidence::lookup("python", name),
+            self.initializers.get(&package.document),
+        ) else {
+            return Ok(unproved);
+        };
+        charge(path.len() + name.len() + 1, work, check)?;
+        let source_set = &self.source_sets[&document];
+        path.push(name);
+        let name = path.last().expect("the imported name");
+        if let Ok(child) = self.layout(source_set, &path, work, check)? {
+            return Ok(if initializer.leaves_submodule(name) {
+                proved(child.document, child.proof)
+            } else {
+                unproved
+            });
+        }
+        // An ambiguous submodule, or files below a directory of that name, are not absence.
+        let captured = self
+            .modules
+            .range((source_set.clone(), path.clone())..)
+            .next()
+            .is_some_and(|((set, module), _)| set == source_set && module.starts_with(&path));
+        Ok(if !captured && initializer.binds(name) {
+            proved(package.document, package.proof)
+        } else {
+            unproved
+        })
+    }
+}
+
+impl Catalog {
     pub(super) fn resolve(
         &self,
         document: usize,
@@ -1147,6 +1264,7 @@ impl Catalog {
         };
         let mut resolution = SiteResolution {
             residual: result.residual,
+            per_name: result.per_name,
             ..SiteResolution::default()
         };
         for target in &result.targets {
@@ -1337,13 +1455,8 @@ fn import_nodes(
             return Ok(result);
         };
         charge(module.end_byte() - module.start_byte(), work, check)?;
-        let spelling = text(doc, module);
-        let dots = spelling.bytes().take_while(|b| *b == b'.').count();
-        let path: Vec<_> = spelling[dots..]
-            .split('.')
-            .filter(|p| !p.is_empty())
-            .map(str::to_owned)
-            .collect();
+        let (dots, path) = import_path(doc, module);
+        let private_path = path.iter().any(|part| is_private(part)) && in_class(node);
         let mut cursor = node.walk();
         let star = node
             .named_children(&mut cursor)
@@ -1361,6 +1474,7 @@ fn import_nodes(
                 star: true,
                 module_scope,
                 uncertain,
+                private: private_path,
             });
         } else {
             let mut cursor = node.walk();
@@ -1376,6 +1490,7 @@ fn import_nodes(
                     start: module.start_byte(),
                     end: module.end_byte(),
                     path: path.clone(),
+                    private: private_path || (is_private(&name) && in_class(node)),
                     dots,
                     name: Some(name),
                     alias,
@@ -1392,6 +1507,7 @@ fn import_nodes(
             owner_step(work, check)?;
             let (name, alias) = import_name(doc, item);
             let source = item.child_by_field_name("name").unwrap_or(item);
+            let path = import_path(doc, source).1;
             charge(
                 name.len() + alias.as_ref().map_or(0, String::len),
                 work,
@@ -1400,7 +1516,8 @@ fn import_nodes(
             result.push(Import {
                 start: source.start_byte(),
                 end: source.end_byte(),
-                path: name.split('.').map(str::to_owned).collect(),
+                private: path.iter().any(|part| is_private(part)) && in_class(node),
+                path,
                 dots: 0,
                 name: None,
                 alias,
@@ -1412,6 +1529,46 @@ fn import_nodes(
         }
     }
     Ok(result)
+}
+/// Whether Python renames `name` inside a class.
+fn is_private(name: &str) -> bool {
+    crate::native_evidence::lookup("python", name)
+        .is_ok_and(|name| name.starts_with("__") && !name.ends_with("__"))
+}
+fn in_class(node: Node<'_>) -> bool {
+    std::iter::successors(node.parent(), Node::parent)
+        .any(|parent| parent.kind() == "class_definition")
+}
+/// The leading dots and the names of an import's module path, as Python compares names: the
+/// source may space the dots, or spell a name in another Unicode form.
+fn import_path(doc: &DocumentInput, module: Node<'_>) -> (usize, Vec<String>) {
+    let mut dots = 0;
+    let mut dotted = Some(module);
+    if module.kind() == "relative_import" {
+        dotted = None;
+        let mut cursor = module.walk();
+        for child in module.named_children(&mut cursor) {
+            match child.kind() {
+                "import_prefix" => dots = text(doc, child).matches('.').count(),
+                "dotted_name" => dotted = Some(child),
+                _ => {}
+            }
+        }
+    }
+    let Some(dotted) = dotted else {
+        return (dots, Vec::new());
+    };
+    let mut cursor = dotted.walk();
+    let path = dotted
+        .named_children(&mut cursor)
+        .filter(|part| part.kind() == "identifier")
+        .map(|part| {
+            let spelling = text(doc, part);
+            crate::native_evidence::lookup("python", spelling)
+                .unwrap_or_else(|_| spelling.to_owned())
+        })
+        .collect();
+    (dots, path)
 }
 fn import_name(doc: &DocumentInput, node: Node<'_>) -> (String, Option<String>) {
     if node.kind() == "aliased_import" {
@@ -2015,7 +2172,7 @@ mod tests {
             ("provider.py", "def public_name():\n    pass\n"),
         ])
     }
-    fn documents_with(files: &[(&str, &str)]) -> Vec<DocumentInput> {
+    pub(super) fn documents_with(files: &[(&str, &str)]) -> Vec<DocumentInput> {
         let root = tempfile::tempdir().unwrap();
         for (path, text) in files {
             let path = root.path().join(path);
@@ -2079,7 +2236,7 @@ mod tests {
         let catalog =
             Catalog::new(&docs, &trees, &[], &[source], &mut work, &mut || Ok(())).unwrap();
         // A fresh resolver: the build's export memo was execution state and is gone.
-        let resolver = catalog.resolver();
+        let resolver = catalog.resolver(BTreeMap::new());
         test(
             &resolver,
             source,
@@ -2243,7 +2400,7 @@ packages = ["core", "pkgs/one/one", "pkgs/two/two"]
     /// same steps, so the same budget stops them at the same step with the same error.
     #[test]
     fn catalog_build_and_site_resolution_charge_exact_steps() {
-        const BUILD: usize = 344;
+        const BUILD: usize = 348;
         let documents = documents_with(&[
             (
                 "use.py",

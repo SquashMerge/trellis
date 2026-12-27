@@ -32,6 +32,8 @@ pub struct McpUses {
     pub offset: usize,
     /// Every use by fresh evidence, in the window or not.
     pub total: usize,
+    /// There are more uses than the reference site bound, so none is listed or counted.
+    pub too_many: bool,
     /// The uses by evidence that isn't fresh, which are only counted.
     pub older: usize,
     /// The selected files of the languages that can use the function which have no type checker
@@ -42,38 +44,44 @@ pub struct McpUses {
 }
 
 /// The settled uses of the declaration `?3` of language `?5` at path `?6` by the selected
-/// evidence, found through its own index. A use is left out when the callers already list it as
-/// a measured call of the name `?7` in the function's language. A producer's row (#1690) at the
-/// same place isn't listed beside it: its reader leaves out a row that a resolved reference
-/// to the same target already proves.
-fn uses_sql(limit: bool) -> String {
-    let matching = "matching AS (
-        SELECT p.*,r.rowid AS fact_row FROM semantic_references r INDEXED BY semantic_references_target
-        CROSS JOIN semantic_payloads rp ON rp.payload_id=r.payload_id
-        CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.path=rp.path AND p.language=rp.language
-        WHERE r.declared_internal_syntax_id=?3 AND r.site='use' AND r.resolution='resolved'
-          AND r.declared_internal_language=?5 AND r.declared_internal_path=?6)";
-    if limit {
-        return format!(
-            "{REFERENCE_PAYLOADS}, {matching}
-            SELECT count(*) FROM (SELECT 1 FROM matching LIMIT ?7)"
-        );
-    }
+/// evidence of the files at the paths `?4`, found through its own index. A use is left out when
+/// the callers already list it as a measured call of the name `?7` in the function's language.
+/// A producer's row (#1690) at the same place isn't listed beside it: its reader leaves out a
+/// row that a resolved reference to the same target already proves.
+///
+/// Each function's calls and the target's producer calls are read once, into sets that every
+/// use is looked up in: an owner's calls have no index by place. Each lookup is a `CASE`
+/// condition, where NULL counts as false. Elsewhere SQLite scans the whole set after a miss, to
+/// tell false from NULL.
+fn uses_sql() -> String {
     format!(
-        "{REFERENCE_PAYLOADS}, {matching}
+        "{REFERENCE_PAYLOADS}, matching AS MATERIALIZED (
+            SELECT p.*,r.rowid AS fact_row,r.owner_id AS owner
+            FROM payloads p
+            CROSS JOIN semantic_payloads rp ON rp.payload_id=p.payload_id AND rp.path=p.path
+                AND rp.language=p.language
+            CROSS JOIN semantic_references r INDEXED BY semantic_references_target
+                ON r.declared_internal_syntax_id=?3 AND r.payload_id=p.payload_id
+            WHERE r.site='use' AND r.resolution='resolved'
+                AND r.declared_internal_language=?5 AND r.declared_internal_path=?6),
+        measured AS (SELECT c.vid,c.owner_syntax_id AS owner,c.callee_start AS start,
+                c.callee_end AS end,c.callee_lookup_key AS name
+            FROM (SELECT DISTINCT vid,owner FROM matching) o
+            CROSS JOIN native_version_calls c ON c.vid=o.vid AND c.owner_syntax_id=o.owner
+            WHERE c.callee_start IS NOT NULL)
         SELECT m.source_set,m.language,m.path,r.start_byte,r.end_byte,r.owner_id,owner.role,
-            m.basis_pin IS NULL AND f.freshness='fresh',
+            m.basis_pin IS NULL,f.freshness,
             r.syntax IS 0 OR EXISTS (SELECT 1 FROM semantic_reference_roles o
                 WHERE o.payload_id=r.payload_id AND o.reference_id=r.reference_id
                 AND o.role='import') AS import,
             EXISTS (SELECT 1 FROM semantic_reference_roles o WHERE o.payload_id=r.payload_id
                 AND o.reference_id=r.reference_id AND o.role='call')
-              OR EXISTS (SELECT 1 FROM native_version_calls c WHERE c.vid=m.vid
-                AND c.owner_syntax_id=r.owner_id
-                AND c.callee_start=r.start_byte AND c.callee_end=r.end_byte)
-              OR EXISTS (SELECT 1 FROM semantic_producer_references c
-                WHERE c.payload_id=r.payload_id AND c.target_id=?3 AND c.is_call
-                AND c.start_byte=r.start_byte AND c.end_byte=r.end_byte),
+              OR CASE WHEN (m.vid,r.owner_id,r.start_byte,r.end_byte)
+                IN (SELECT vid,owner,start,end FROM measured) THEN 1 ELSE 0 END
+              OR CASE WHEN (r.payload_id,r.start_byte,r.end_byte)
+                IN (SELECT c.payload_id,c.start_byte,c.end_byte FROM semantic_producer_references c
+                    WHERE c.target_id=?3 AND c.target_language=?5 AND c.target_path=?6 AND c.is_call)
+                THEN 1 ELSE 0 END,
             r.syntax IS NOT 2
         FROM matching m
         JOIN semantic_references r ON r.rowid=m.fact_row
@@ -83,9 +91,8 @@ fn uses_sql(limit: bool) -> String {
           AND f.tuple_id=m.tuple_id AND f.basis_id=p.basis_id
         WHERE NOT EXISTS (SELECT 1 FROM semantic_reference_roles o WHERE o.payload_id=r.payload_id
             AND o.reference_id=r.reference_id AND o.role='definition')
-          AND NOT EXISTS (SELECT 1 FROM native_version_calls c WHERE c.vid=m.vid
-            AND c.owner_syntax_id=r.owner_id AND m.language=?5 AND c.callee_lookup_key=?7
-            AND c.callee_start=r.start_byte AND c.callee_end=r.end_byte)
+          AND CASE WHEN m.language=?5 AND (m.vid,r.owner_id,r.start_byte,r.end_byte)
+            IN (SELECT vid,owner,start,end FROM measured WHERE name=?7) THEN 0 ELSE 1 END
         ORDER BY import,owner.role='test',m.path,m.language,r.start_byte,r.end_byte"
     )
 }
@@ -118,7 +125,8 @@ fn checked_files_sql() -> String {
 
 impl EvidenceResponse {
     /// The uses of `subject` in `documents` that its callers by name leave out. More of them than the
-    /// reference site bound fail `bounded_work`. Only a file with a use in `window` is read.
+    /// reference site bound leave every page without any (`too_many`), since the callers are an
+    /// answer without them. Only a file with a use in `window` is read.
     pub fn mcp_uses(
         &self,
         pin: IndexPin,
@@ -129,37 +137,9 @@ impl EvidenceResponse {
     ) -> Result<McpUses> {
         check()?;
         let selected = self.selected(Some(pin))?;
-        let producers = reference_producers(&self.db, &selected, None)?;
-        let mut uses = McpUses {
-            offset: window.offset,
-            ..McpUses::default()
-        };
-        uses.unchecked_files =
-            self.unchecked_files(&selected, &producers, subject, documents, check)?;
-        if subject.document.language == "rust" && subject.kind == "method" {
-            let scope = v8_native_scope_for(&self.db, &subject.document, &selected)?
-                .ok_or_else(|| self.corrupt_evidence("store_unavailable: used function's file"))?;
-            uses.container = read_native_declarations_v8(&self.db, &scope, None, true)?
-                .into_iter()
-                .filter(|around| {
-                    around.kind == "implementation"
-                        && around.range.start <= subject.range.start
-                        && subject.range.end <= around.range.end
-                })
-                .max_by_key(|around| around.range.start);
-        }
-        self.read_uses(&selected, &producers, subject, check, |found| {
-            match found {
-                Found::Fresh(found) if documents.contains(&found.document) => {
-                    if uses.total >= window.offset && uses.rows.len() < window.limit {
-                        uses.rows.push(found);
-                    }
-                    uses.total += 1;
-                }
-                Found::Older(document) if documents.contains(&document) => uses.older += 1,
-                _ => {}
-            }
-            Ok(())
+        // The SQL work itself stops at the deadline: it sorts before it gives the first row.
+        let mut uses = self.search_read(check, |check| {
+            self.selected_uses(&selected, subject, documents, window, check)
         })?;
         for rows in uses.rows.chunk_by_mut(|a, b| a.document == b.document) {
             check()?;
@@ -178,28 +158,93 @@ impl EvidenceResponse {
         Ok(uses)
     }
 
-    fn unchecked_files(
+    /// [`Self::mcp_uses`] without what only its listed rows need.
+    fn selected_uses(
         &self,
         selected: &ReadRevision,
-        producers: &str,
         subject: &Declaration,
         documents: &BTreeSet<DocumentKey>,
+        window: ReferenceWindow,
         check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<usize> {
+    ) -> Result<McpUses> {
         let languages = using_languages(&subject.document.language);
-        let mut unchecked: BTreeSet<&DocumentKey> = documents
+        let documents: BTreeSet<&DocumentKey> = documents
             .iter()
             .filter(|document| {
                 document.source_set_id == subject.document.source_set_id
                     && languages.contains(&document.language.as_str())
             })
             .collect();
+        let producers = reference_producers(&self.db, selected, None)?;
+        let mut uses = McpUses {
+            offset: window.offset,
+            unchecked_files: documents.len(),
+            ..McpUses::default()
+        };
+        if documents.is_empty() || producers == "{}" {
+            return Ok(uses);
+        }
+        let paths: BTreeSet<&str> = documents.iter().map(|document| &*document.path).collect();
+        let paths = serde_json::to_string(&paths)?;
+        uses.unchecked_files = self.unchecked_files(
+            selected,
+            &producers,
+            languages,
+            documents.clone(),
+            &paths,
+            check,
+        )?;
+        if subject.document.language == "rust" && subject.kind == "method" {
+            let scope = v8_native_scope_for(&self.db, &subject.document, selected)?
+                .ok_or_else(|| self.corrupt_evidence("store_unavailable: used function's file"))?;
+            uses.container = read_native_declarations_v8(&self.db, &scope, None, true)?
+                .into_iter()
+                .filter(|around| {
+                    around.kind == "implementation"
+                        && around.range.start <= subject.range.start
+                        && subject.range.end <= around.range.end
+                })
+                .max_by_key(|around| around.range.start);
+        }
+        let limit = crate::references::work::site_limit();
+        let mut read = 0;
+        self.read_uses(selected, &producers, subject, &paths, check, |found| {
+            read += 1;
+            uses.too_many = read > limit;
+            match found {
+                Found::Fresh(found) if documents.contains(&found.document) => {
+                    if uses.total >= window.offset && uses.rows.len() < window.limit {
+                        uses.rows.push(found);
+                    }
+                    uses.total += 1;
+                }
+                Found::Older(document) if documents.contains(&document) => uses.older += 1,
+                _ => {}
+            }
+            Ok(!uses.too_many)
+        })?;
+        if uses.too_many {
+            (uses.rows, uses.total, uses.older) = (Vec::new(), 0, 0);
+        }
+        Ok(uses)
+    }
+
+    /// How many of the files `unchecked` no usable evidence is about. `paths` are theirs.
+    fn unchecked_files(
+        &self,
+        selected: &ReadRevision,
+        producers: &str,
+        languages: &[&str],
+        mut unchecked: BTreeSet<&DocumentKey>,
+        paths: &str,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<usize> {
         let mut statement = self.db.prepare_cached(&checked_files_sql())?;
         let mut checked = statement.query(params![
             selected.key,
             producers,
             serde_json::to_string(languages)?,
-            None::<&str>
+            paths
         ])?;
         while let Some(row) = checked.next()? {
             check()?;
@@ -212,42 +257,25 @@ impl EvidenceResponse {
         Ok(unchecked.len())
     }
 
+    /// Gives `visit` each use in the files at `paths`, in the list's order, until it returns false.
     fn read_uses(
         &self,
         selected: &ReadRevision,
         producers: &str,
         subject: &Declaration,
+        paths: &str,
         check: &mut dyn FnMut() -> Result<()>,
-        mut visit: impl FnMut(Found) -> Result<()>,
+        mut visit: impl FnMut(Found) -> Result<bool>,
     ) -> Result<()> {
         let target = id_codec::encode_sid(&subject.syntax_id)
             .ok_or_else(|| self.corrupt_evidence("store_unavailable: used function ID"))?;
         let (language, path) = (&subject.document.language, &subject.document.path);
-        let limit = crate::references::work::site_limit();
-        // The read sorts its rows, so their number is bounded first (#1690).
-        let matched: i64 = self.db.prepare_cached(&uses_sql(true))?.query_row(
-            params![
-                selected.key,
-                producers,
-                target,
-                None::<&str>,
-                language,
-                path,
-                i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX)
-            ],
-            |row| row.get(0),
-        )?;
-        ensure!(
-            usize::try_from(matched).unwrap_or(usize::MAX) <= limit,
-            "bounded_work: reference site count"
-        );
-        check()?;
-        let mut statement = self.db.prepare_cached(&uses_sql(false))?;
+        let mut statement = self.db.prepare_cached(&uses_sql())?;
         let mut rows = statement.query(params![
             selected.key,
             producers,
             target,
-            None::<&str>,
+            paths,
             language,
             path,
             subject.lookup_key.as_deref()
@@ -259,12 +287,24 @@ impl EvidenceResponse {
                 language: row.get(1)?,
                 path: row.get(2)?,
             };
-            if !row.get::<_, Option<bool>>(7)?.unwrap_or(false) {
-                visit(Found::Older(document))?;
-                continue;
+            let (current, freshness): (bool, Option<String>) = (row.get(7)?, row.get(8)?);
+            match freshness.as_deref() {
+                Some("fresh") if current => {}
+                // A proof of the current text always has its freshness.
+                None if current => {
+                    return Err(
+                        self.corrupt_evidence("store_unavailable: use without its freshness")
+                    );
+                }
+                _ => {
+                    if !visit(Found::Older(document))? {
+                        break;
+                    }
+                    continue;
+                }
             }
-            let (import, call): (bool, bool) = (row.get(8)?, row.get(9)?);
-            visit(Found::Fresh(McpUse {
+            let (import, call): (bool, bool) = (row.get(9)?, row.get(10)?);
+            let more = visit(Found::Fresh(McpUse {
                 document,
                 range: crate::native_records::Range {
                     start: usize::try_from(row.get::<_, i64>(3)?)?,
@@ -279,8 +319,11 @@ impl EvidenceResponse {
                 in_closure: false,
                 import,
                 call,
-                maybe_call: row.get::<_, bool>(10)? && !call && !import,
+                maybe_call: row.get::<_, bool>(11)? && !call && !import,
             }))?;
+            if !more {
+                break;
+            }
         }
         Ok(())
     }

@@ -178,6 +178,15 @@ Compact answer (`structuredContent`, or `content[0].text` with `--text-results`)
 
 **Note on envelopes:** `trellis_explore` names its snapshot basis `basis` (unlike `trellis_search` and `trellis_show`, which use `evidenceBasis`). Pass it back as `expectedBasis` on follow-up calls. When a literal matches multiple targets, `resolved` is `null` and `data.candidates` lists each `{kind, path, lookupKey, identity}`. Call again with a candidate's `identity.syntaxId` as `target`, or, for an endpoint, with its `identity` as `instance` and with `expectedBasis`.
 
+### Files that use the target (`references`)
+
+Rows with `view: "out"` are what the target uses, and come first. In a compact answer, rows with `view: "in"` are the files that use the target, and `meta.references.in` says what isn't on the page:
+
+- **`files`**: how many files have a reported use of the target (`total`), and how many of them have rows after this page (`omitted`), even if another row of that file was already shown. If any do, the answer has `truncated: true`.
+- **`fullDetailOnly`**: how many rows were left out that describe the importing files, the target, and the other modules and the packages those files use. `detail: "full"` lists them.
+
+Keep going with `page.nextOffset` as `offset` until it is `null`, even if the answer isn't `truncated` and `omitted` is 0: the target's own `out` rows can take several pages too. Keep the target and the filters, and pass the answer's `basis` as `expectedBasis`. You can change `detail` between two pages, because both count positions in the full list. So a compact page can have fewer rows than its offsets suggest.
+
 ### Markers and warnings in an answer
 
 - **`inMacro: true`** on a call: it is written inside a macro's arguments, so it may expand to nothing, to several calls, or only in some builds.
@@ -428,11 +437,11 @@ Some calls fail with the [errors above](#errors-and-what-to-do-next) instead: `i
 
 ## What MCP answers do and do not prove
 
-- **Snapshot consistency:** every answer reflects one published snapshot (`basis` in Explore; `evidenceBasis` in Search and Show), not live unsaved disk files. `catchingUp: true` means recent edits may not yet be published. Always pass `expectedBasis` when paging, and restart from offset `0` on `revision_conflict`. A `callers` or `callees` list that takes several pages can be `complete` only on its last page, and only when that page was read with `expectedBasis`. A list that fits on its first page needs no pin.
+- **Snapshot consistency:** every answer reflects one published snapshot (`basis` in Explore; `evidenceBasis` in Search and Show), not live unsaved disk files. `catchingUp: true` means recent edits may not yet be published. Always pass `expectedBasis` when paging, and restart from offset `0` on `revision_conflict`. A `callers` or `callees` list that takes several pages can be `complete` only on its last page, or from the page on that leaves only `use` rows for later. A page after the first must also have been read with `expectedBasis`.
 - **`partial` is never proof of absence:** when `partial: true` or `completeness.status: "partial"`, read `warnings` and `completeness` (`gapDocuments`, `gapCandidates`) to see what was unmeasured or cut off.
 - **What `complete` still excludes:**
   - `callers` `limits`: `aliases`, `functionValues`, `reExports`, `dynamicDispatch`, `implicitCalls`, `procMacros`.
-    - A function's `callers` also list its other uses that a type checker resolved, as `use` rows: `call` (by another name), `reference` or `import`. `meta.uses` counts them, with `notFresh` and `filesNotChecked` for what wasn't listed or checked. A use the type checker could not resolve isn't there, so these rows never prove that a function has no other use.
+    - Explore's `callers` also lists other uses that a type checker resolved to the function, as `use` rows: `call` (for example by another name, or from JavaScript to TypeScript), `import` or `reference`. Their counts are in `meta.uses` in a compact answer and in `meta.native.incoming.uses` in a full one. `notFresh` counts older uses that aren't listed, and `filesNotChecked` counts files without usable evidence for their current text. `notListed: "tooMany"` means that there were too many uses to list; the calls are still there, and narrower `paths` can bring the uses back. These rows never prove that a function has no other use.
   - `callees` `limits`: `functionValues`, `dynamicDispatch`, `implicitCalls`, `procMacros`.
   - **Zero callers in a `complete` answer does not prove a function is unused.** Check repository text and see [What `complete` leaves out](known-limitations.md#what-complete-leaves-out).
 - **`textual` (callers only):** unmeasured source did not spell the symbol's name outside `gapCandidates`, but macro-constructed names and build-generated `OUT_DIR` includes are not checked (warning `unverifiedInclude`; `unverifiedIncludes` in full detail).

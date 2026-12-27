@@ -8,4 +8,7 @@ class Rates {
     int scaled(int amount) {
         return amount * 2;
     }
+
+    Rates() {
+    }
 }

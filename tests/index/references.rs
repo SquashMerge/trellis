@@ -1038,7 +1038,7 @@ fn references_relative_imports_and_java_unresolved_are_honest() {
     );
     assert_eq!(
         edge(&data, "production", "pkg/a.py", "pkg/b.py")["count"],
-        1
+        2
     );
     let reasons: Vec<_> = data["unresolved"]
         .as_array()
@@ -1046,10 +1046,8 @@ fn references_relative_imports_and_java_unresolved_are_honest() {
         .iter()
         .map(|u| u["reason"].as_str().unwrap())
         .collect();
-    assert_eq!(
-        edge(&data, "production", "pkg/a.py", "pkg/__init__.py")["count"],
-        1
-    );
+    // `from . import b` names the submodule, not the package's initializer (#1956).
+    assert!(!has_edge(&data, "pkg/a.py", "pkg/__init__.py"));
     let python_unknowns: Vec<_> = data["unresolved"]
         .as_array()
         .unwrap()
@@ -1767,7 +1765,7 @@ fn references_rust_literal_macro_rules_of_the_name_keeps_the_bare_call_unknown()
     );
     assert_eq!(beside(&spaced), (vec![], 1));
     // Trivia past the scan's bound (#1229's nested-comment shape) could hide any name: every
-    // bare name fails, as with an unread file, and the scan stops there.
+    // bare name fails, as with an unread file.
     let keyword = format!("{} /* ", concat!("macro_", "rules"));
     let nested = format!("/* {}{} */", keyword.repeat(2_000), "*/".repeat(2_000));
     assert_eq!(beside(&nested), (vec![], 1));
@@ -1968,8 +1966,9 @@ fn dependency_macro_lines(
         .iter()
         .filter(|pair| pair["source"]["path"] == "src/a.rs" && pair["target"]["path"] == "src/m.rs")
         .flat_map(|pair| pair["sites"].as_array().unwrap())
+        // An import of the module `m` leads to its file too (#1959).
+        .filter(|site| site["relationKind"] != "import")
         .map(|site| site["lines"]["start"].as_u64().unwrap())
-        .filter(|&line| line > 1)
         .collect();
     lines.sort_unstable();
     (lines, data["counts"]["unresolvedSites"].as_u64().unwrap())
@@ -10544,11 +10543,15 @@ fn references_rust_known_attribute_macros_need_their_package_proved() {
             &format!("{EDITION_2021}[dependencies]\n{dependencies}"),
         );
         let data = project_rust_source(&input, 20);
-        assert_eq!(
-            has_edge(&data, "src/lib.rs", "src/store.rs"),
-            *maps,
-            "{why}: {data}"
-        );
+        // The glob's own site: `use store as tokio` leads to the file too (#1959).
+        let mut sites = data["production"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|pair| pair["target"]["path"] == "src/store.rs")
+            .flat_map(|pair| pair["sites"].as_array().unwrap());
+        let called = sites.any(|site| site["spelling"] == "store::*");
+        assert_eq!(called, *maps, "{why}: {data}");
     }
 }
 
