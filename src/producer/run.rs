@@ -57,7 +57,8 @@ pub const STALE_DURING: &str = "stale_basis: the checkout changed during the run
 
 /// Asks one automatic run to end because the head moved on (#660). The owner raises it before
 /// it looks at the slot, so a run that installs later still finds it. The run marks it started
-/// once its `run.json` is written, so the owner can tell a run that ran from a refusal (#1216).
+/// once its `run.json` is written, so the owner can tell a run that ran from a refusal (#1216),
+/// and leaves its choice between the resident server and the batch command there (#2001).
 #[derive(Clone, Debug, Default)]
 pub struct SupersedeToken(Arc<TokenFlags>);
 
@@ -65,6 +66,7 @@ pub struct SupersedeToken(Arc<TokenFlags>);
 struct TokenFlags {
     requested: AtomicBool,
     started: AtomicBool,
+    fell_back: Mutex<Option<bool>>,
 }
 
 impl SupersedeToken {
@@ -83,6 +85,24 @@ impl SupersedeToken {
 
     pub(super) fn started(&self) -> bool {
         self.0.started.load(Ordering::SeqCst)
+    }
+
+    /// The token's run recorded the `resident` note `note`.
+    pub(super) fn note_resident(&self, note: &str) {
+        *self
+            .0
+            .fell_back
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(!resident_use::served(note));
+    }
+
+    /// Whether the token's run fell back to the batch command; `None` until it recorded that.
+    pub(super) fn fell_back(&self) -> Option<bool> {
+        *self
+            .0
+            .fell_back
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(super) fn same(&self, other: &Self) -> bool {
@@ -575,6 +595,16 @@ impl Recorder<'_> {
 }
 
 impl Run<'_> {
+    /// Record how the run used its resident server, and tell the automatic owner (#2001).
+    pub(super) fn note_resident(&mut self, note: String) -> Result<()> {
+        self.recorder
+            .update(|record| record.resident = Some(note.clone()))?;
+        if let Some(token) = &self.active.supersede {
+            token.note_resident(&note);
+        }
+        Ok(())
+    }
+
     fn cancel_finish(&self, diagnostics: Option<&Diagnostics>) -> Finish {
         let reason = self.active.control().reason;
         let finish = match reason {
@@ -823,8 +853,7 @@ impl Run<'_> {
                 None
             };
             if let Some(note) = note {
-                self.recorder
-                    .update(|record| record.resident = Some(note))?;
+                self.note_resident(note)?;
             }
             if self.cancelled() {
                 return Ok(self.cancel_finish(None));
@@ -1819,8 +1848,7 @@ impl Run<'_> {
         fs::rename(&staging, self.dir.join("out")).context("resident: move artifact")?;
         resident_fault("TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_HANDED_OFF")?;
         let note = resident_use::note(&reply, &mode);
-        self.recorder
-            .update(|record| record.resident = Some(note))?;
+        self.note_resident(note)?;
         self.expansions = trial;
         Ok(Driven::Produced(Box::new(Produced {
             diagnostics: None,

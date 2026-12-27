@@ -634,10 +634,6 @@ mod auto_run_admission {
             BTreeMap::new()
         }
 
-        fn fallbacks(&self) -> Option<std::collections::BTreeSet<String>> {
-            None
-        }
-
         fn repeats_manual_run(
             &self,
             _producer: &str,

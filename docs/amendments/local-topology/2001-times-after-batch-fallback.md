@@ -4,15 +4,18 @@
 - **Owner ruling:** none yet; this changes the times the owner ruled on 2026-12-01 for [#1417](1417-delta-cadence.md)
 - **Date:** 2026-12-27
 - **Ratification:** proposed, pending the owner's approval
-- **Amends:** [Automatic producer re-runs (#660)](../../local-topology.md#automatic-producer-re-runs-660)
+- **Amends:** [Automatic producer re-runs (#660)](../../local-topology.md#automatic-producer-re-runs-660), [#1417: delta runs get a lower cadence floor](1417-delta-cadence.md#amendment-1417-delta-runs-get-a-lower-cadence-floor)
 
-With `resident = true`, if P's last automatic run used the batch command because it couldn't use
-the resident server, P's next automatic run waits for at least 60 s without changes and 120 s since
-the last start. Longer times in `producers.toml` still apply. Shorter ones are meant for the server
-and don't shorten this wait. Every kind of fallback counts, including a server start held back by
-the battery or load gate. Once a run uses the server again, the [#1417](1417-delta-cadence.md)
-times are back, so a one-time problem slows only one run.
+With `resident = true`, if P's last recorded choice was to fall back to the batch command, P's next
+automatic run waits for at least 60 s without changes and 120 s since P's last automatic start.
+Longer times in `producers.toml` still apply. Shorter ones are meant for the server and don't
+shorten this wait. A battery or load gate that holds back the server's start, so that the run uses
+the batch command, counts as a fallback. A gate that only defers the run doesn't. Once a run uses
+the server again, the configured times are back, so a one-time problem slows only one run.
 
-The reason comes from the `resident` note in the automatic runs' `run.json`, also after a restart.
-A run with no note, such as one cancelled before it chose between the server and the batch command,
-changes nothing. A run cancelled after that choice counts.
+The choice is the `resident` note in an automatic run's `run.json`. It counts even if that run is
+cancelled later. A run without a note changes nothing: one cancelled before the note was written,
+even if it had already tried the server, or one that started just as `resident` was switched off or
+the approval ended. Manual runs and other producers' runs change nothing either. After a restart,
+the newest readable note of P decides. If there is none, because the records are missing or
+unreadable, the configured times apply.

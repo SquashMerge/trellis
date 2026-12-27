@@ -76,9 +76,6 @@ pub(crate) trait AutoRunSources: Send + Sync + 'static {
     fn config(&self) -> ConfigState;
     fn approval(&self, producer: &str) -> ApprovalRead;
     fn seed(&self) -> BTreeMap<String, Seed>;
-    /// The producers whose last automatic run fell back to the batch command
-    /// ([`fallbacks_from`]), or `None` when the run records can't be read.
-    fn fallbacks(&self) -> Option<BTreeSet<String>>;
     /// Whether run `run_id`, which wrote `producer`'s selected full batch at `pin`, was a manual
     /// run under `trust` with the settings an automatic run would use there (#1834). `None`: its
     /// record could not be read this time, so it isn't due but is asked again. An error is
@@ -154,6 +151,9 @@ pub(crate) struct Seed {
     pub run_id: String,
     pub created_at: u64,
     pub failure: Option<Failure>,
+    /// The newest automatic run with a `resident` note fell back to the batch command (#2001).
+    /// `None` without such a run.
+    pub fell_back: Option<bool>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -398,8 +398,8 @@ pub(crate) struct OwnerState {
     last_start: BTreeMap<String, u64>,
     last_failure: BTreeMap<String, Failure>,
     last_run_id: BTreeMap<String, String>,
-    /// Producers whose last automatic run couldn't use the resident server, from the run
-    /// records: the next run waits as one without the server does (#2001).
+    /// Producers whose last recorded choice was the batch command because the resident server
+    /// couldn't be used: the next run waits as one without the server does (#2001).
     fallbacks: BTreeSet<String>,
     active: Option<Active>,
     hold: Option<Hold>,
@@ -438,6 +438,9 @@ impl OwnerState {
                 .last_start
                 .insert(producer.clone(), seed.created_at.min(now_ms));
             state.last_run_id.insert(producer.clone(), seed.run_id);
+            if seed.fell_back == Some(true) {
+                state.fallbacks.insert(producer.clone());
+            }
             if let Some(failure) = seed.failure {
                 state.last_failure.insert(producer, failure);
             }
@@ -668,6 +671,16 @@ impl OwnerState {
             return false;
         };
         let producer = active.producer;
+        // Only a run that recorded its choice changes the times, and only its producer's.
+        match active.token.fell_back() {
+            Some(true) => {
+                self.fallbacks.insert(producer.clone());
+            }
+            Some(false) => {
+                self.fallbacks.remove(&producer);
+            }
+            None => {}
+        }
         let restore = |state: &mut Self| match active.prev_start {
             Some(previous) => {
                 state.last_start.insert(producer.clone(), previous);
@@ -1122,11 +1135,21 @@ pub(crate) fn run_ended(reply: &serde_json::Value, expected: &str) -> LaunchOutc
     }
 }
 
-/// The seed of each producer: its newest automatic run record (§6.6). `runs` is newest first.
+/// The seed of each producer: its newest automatic run record (§6.6), and the choice between
+/// the server and the batch command from the newest one that has it (#2001). `runs` is newest
+/// first.
 pub(crate) fn seed_from(runs: &[RunRecord]) -> BTreeMap<String, Seed> {
-    let mut seeds = BTreeMap::new();
+    let mut seeds: BTreeMap<String, Seed> = BTreeMap::new();
     for record in runs {
-        if record.origin != RunOrigin::Auto || seeds.contains_key(&record.producer) {
+        if record.origin != RunOrigin::Auto {
+            continue;
+        }
+        let fell_back = record
+            .resident
+            .as_deref()
+            .map(|note| !super::resident_use::served(note));
+        if let Some(seed) = seeds.get_mut(&record.producer) {
+            seed.fell_back = seed.fell_back.or(fell_back);
             continue;
         }
         let failure = (record.state.is_terminal()
@@ -1147,28 +1170,11 @@ pub(crate) fn seed_from(runs: &[RunRecord]) -> BTreeMap<String, Seed> {
                 run_id: record.run_id.clone(),
                 created_at: record.created_at,
                 failure,
+                fell_back,
             },
         );
     }
     seeds
-}
-
-/// The producers whose newest automatic run with a `resident` note fell back to the batch
-/// command (#2001). `runs` is newest first. A run that ended before it chose between the server
-/// and the batch command has no note, so the run before it decides.
-pub(crate) fn fallbacks_from(runs: &[RunRecord]) -> BTreeSet<String> {
-    let mut decided = BTreeSet::new();
-    let mut fallbacks = BTreeSet::new();
-    for record in runs {
-        if let Some(note) = &record.resident
-            && record.origin == RunOrigin::Auto
-            && decided.insert(&record.producer)
-            && !super::resident_use::served(note)
-        {
-            fallbacks.insert(record.producer.clone());
-        }
-    }
-    fallbacks
 }
 
 // --- Production sources ---
@@ -1190,15 +1196,6 @@ impl StoreSources {
 
     fn target(&self, producer: &str) -> Option<Target> {
         Target::parse(producer, self.stub.is_some())
-    }
-
-    /// Every readable run record, newest first; `None` when they can't be listed.
-    fn runs(&self) -> Option<Vec<RunRecord>> {
-        let (roots, identity) = self.store.state_topology();
-        match StateDir::existing(roots, identity).ok()? {
-            Some(state) => state.runs().ok(),
-            None => Some(Vec::new()),
-        }
     }
 }
 
@@ -1260,11 +1257,11 @@ impl AutoRunSources for StoreSources {
     }
 
     fn seed(&self) -> BTreeMap<String, Seed> {
-        seed_from(&self.runs().unwrap_or_default())
-    }
-
-    fn fallbacks(&self) -> Option<BTreeSet<String>> {
-        self.runs().map(|runs| fallbacks_from(&runs))
+        let (roots, identity) = self.store.state_topology();
+        match StateDir::existing(roots, identity).map(|state| state.map(|state| state.runs())) {
+            Ok(Some(Ok(runs))) => seed_from(&runs),
+            _ => BTreeMap::new(),
+        }
     }
 
     /// The record's origin, trust profile and settings are written when the run is created and
@@ -1616,12 +1613,6 @@ pub(crate) fn run_loop(deps: Deps) {
         // changed pin is seen and the approval is read again with it.
         let pin_failed = matches!(pin, Some(Err(_)));
         s.head_dirty |= pin_failed;
-        // The run that just ended wrote its record before its outcome (#2001).
-        if (s.first || taken)
-            && let Some(fallbacks) = sources.fallbacks()
-        {
-            s.fallbacks = fallbacks;
-        }
         if s.first || taken || manual_ended || pin_changed || now >= backstop_at {
             s.reload(&**sources);
             runtime.retain_resident(s.resident_policy());
