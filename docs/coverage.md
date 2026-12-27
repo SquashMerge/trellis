@@ -39,7 +39,7 @@ Trellis matches recognized clients and routes by method and path. Ties among the
 | aiohttp | Supported handler registrations on a recognized app router and supported `RouteTableDef` forms. Sub-app/domain mounts are not followed. | [aiohttp registrations](../src/interfaces/python_tests.rs) |
 | Spring MVC | HTTP mapping annotations on recognized controllers, including readable class prefixes and method paths. This is not Spring GraphQL, proxy, or bean-wiring coverage. | [Spring MVC mappings](../src/interfaces/java_tests.rs) |
 | JAX-RS | Resource `@Path` and supported HTTP method annotations (`javax.ws.rs` or `jakarta.ws.rs`), with a readable application prefix when declared. | [JAX-RS routes](../src/interfaces/java_tests.rs) |
-| axum, actix-web | Recognized axum `.route` registrations and supported actix-web route attributes and builder registrations. Not arbitrary dispatch or configuration callbacks. | [Rust route extraction](../src/interfaces/routes.rs) |
+| axum, actix-web | Recognized axum `.route` registrations and supported actix-web route attributes and builder registrations. For axum, prefixes from `.nest` aren't added to the route yet ([#1985](https://github.com/SquashMerge/trellis/issues/1985)). Not arbitrary dispatch or configuration callbacks. | [Rust route extraction](../src/interfaces/routes.rs) |
 
 ### HTTP clients
 
