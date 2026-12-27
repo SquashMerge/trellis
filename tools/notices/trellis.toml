@@ -1,0 +1,154 @@
+# What tools/notices.py adds to cargo-about's list for `trellis`.
+#
+# [crate.NAME]   c         what the package's C, assembly or Metal code is
+#                licenses  the licenses of what is listed here, besides the package's own
+#                include   license files inside the package that go into the notices
+#                ignore    license files that don't, each with the reason
+# [[text]]       a text from this repository; `packages` names the ones it is for, if any
+# [same]         a package without a license file, and the one from the same repository that has it
+
+[crate.candle-metal-kernels]
+c = "Metal programs, partly from Apple's MLX: texts/mlx.txt"
+
+[crate.esaxx-rs]
+c = "not built: its `cpp` feature is off"
+
+[crate.libgit2-sys]
+c = "libgit2 and its bundled libraries: texts/libgit2.txt"
+
+[crate.libgit2-sys.ignore]
+"libgit2/COPYING" = "texts/libgit2.txt has the parts that apply"
+"libgit2/deps/llhttp/LICENSE-MIT" = "in texts/libgit2.txt"
+"libgit2/deps/pcre2/LICENCE.md" = "in texts/libgit2.txt"
+"libgit2/deps/reftable/LICENSE" = "in texts/libgit2.txt"
+"libgit2/deps/winhttp/COPYING.GPL" = "Windows only"
+"libgit2/deps/winhttp/COPYING.LGPL" = "Windows only"
+"libgit2/deps/zlib/LICENSE" = "not built: libz-sys supplies zlib"
+
+[crate.libm]
+include = ["LICENSE.txt"]
+
+[crate.libsqlite3-sys]
+c = "SQLite, in the public domain"
+
+[crate.libz-sys]
+c = "zlib"
+licenses = ["Zlib"]
+include = ["src/zlib/LICENSE"]
+
+[crate.libz-sys.ignore]
+"src/zlib-ng/LICENSE.md" = "not built: its feature is off"
+"src/zlib/contrib/dotzlib/LICENSE_1_0.txt" = "not built"
+"src/zlib/contrib/minizip/LICENSE.Info-Zip" = "not built"
+
+[crate.onig_sys]
+c = "Oniguruma"
+licenses = ["BSD-2-Clause"]
+include = ["oniguruma/COPYING"]
+
+[crate.opentelemetry-proto]
+include = ["src/proto/opentelemetry-proto/LICENSE"]
+
+[crate.regex-syntax]
+licenses = ["Unicode-DFS-2016"]
+include = ["src/unicode_tables/LICENSE-UNICODE"]
+
+[crate.ring]
+c = "code from BoringSSL and fiat-crypto"
+licenses = ["Apache-2.0", "MIT"]
+include = [
+    "src/polyfill/once_cell/LICENSE-APACHE",
+    "src/polyfill/once_cell/LICENSE-MIT",
+    "third_party/fiat/LICENSE",
+]
+
+[crate.tracing-core]
+include = ["src/spin/LICENSE"]
+
+[crate.tree-sitter]
+c = "tree-sitter's own library, with parts of ICU"
+licenses = ["Unicode-3.0"]
+include = ["src/unicode/LICENSE"]
+
+[crate.tree-sitter.ignore]
+"src/wasm-stdlib/libc/LICENSE" = "not built: for WebAssembly only"
+
+[crate.tree-sitter-go]
+c = "the generated parser"
+
+[crate.tree-sitter-java]
+c = "the generated parser"
+
+[crate.tree-sitter-javascript]
+c = "the generated parser"
+
+[crate.tree-sitter-language]
+c = "not built: for WebAssembly only"
+
+[crate.tree-sitter-python]
+c = "the generated parser"
+
+[crate.tree-sitter-rust]
+c = "the generated parser"
+
+[crate.tree-sitter-typescript]
+c = "the generated parsers"
+
+[crate.walkdir]
+c = "not built: for a comparison only"
+
+[same]
+pulp-wasm-simd-flag = "pulp"
+
+# LGPL and GPL aren't accepted. libgit2 is an exception until gitoxide replaces it (#2011), which
+# removes this entry, [crate.libgit2-sys] and the text.
+[[text]]
+title = "libgit2 (libgit2-sys)"
+file = "tools/notices/texts/libgit2.txt"
+packages = ["libgit2-sys"]
+licenses = ["GPL-2.0-only WITH GCC-exception-2.0", "LGPL-2.1-or-later"]
+exception = "https://github.com/SquashMerge/trellis/issues/2011"
+
+[[text]]
+title = "objc2, objc2-encode, objc2-foundation, block2"
+file = "tools/notices/texts/objc2.txt"
+packages = ["block2", "objc2", "objc2-encode", "objc2-foundation"]
+licenses = ["MIT"]
+
+[[text]]
+title = "tree-sitter-java"
+file = "tools/notices/texts/tree-sitter-java.txt"
+packages = ["tree-sitter-java"]
+licenses = ["MIT"]
+
+[[text]]
+title = "tree-sitter-typescript"
+file = "tools/notices/texts/tree-sitter-typescript.txt"
+packages = ["tree-sitter-typescript"]
+licenses = ["MIT"]
+
+[[text]]
+title = "Metal programs in candle-metal-kernels"
+file = "tools/notices/texts/mlx.txt"
+packages = ["candle-metal-kernels"]
+licenses = ["MIT"]
+
+[[text]]
+title = "Pele, with an icon from Lucide (web/vendor)"
+file = "web/vendor/pele-1.10.0-trellis.2.LICENSE"
+licenses = ["MIT", "ISC"]
+
+[[text]]
+title = "code adapted from Candle (src/search_embed/qwen3.rs)"
+file = "src/search_embed/licenses/CANDLE-LICENSE"
+licenses = ["Apache-2.0"]
+
+[[text]]
+title = "the Voyage model design (src/search_embed/qwen3.rs), license"
+file = "src/search_embed/licenses/VOYAGE-LICENSE.txt"
+licenses = ["Apache-2.0"]
+
+[[text]]
+title = "the Voyage model design (src/search_embed/qwen3.rs), notice"
+file = "src/search_embed/licenses/VOYAGE-NOTICE.txt"
+licenses = ["Apache-2.0"]

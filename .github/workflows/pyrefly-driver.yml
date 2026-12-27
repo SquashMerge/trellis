@@ -10,6 +10,7 @@ on:
   pull_request:
     paths:
       - 'drivers/pyrefly/**'
+      - 'tools/notices/pyrefly.toml'
       - 'tools/resident-pyrefly/**'
       - 'tools/resident-ra/scip_read.py'
       - 'tests/fixtures/resident-pyrefly/**'
@@ -47,6 +48,8 @@ jobs:
           python3 tools/resident-pyrefly/build.py rich --dest corpora/rich
       - name: Build
         run: python3 tools/resident-pyrefly/build.py build --target-dir target-driver
+      - name: Check the licenses
+        run: python3 tools/notices.py check pyrefly
       - name: Lint and test
         env:
           CARGO_TARGET_DIR: target-driver
@@ -123,9 +126,27 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  # The license notices of the driver, published with its binaries (#1991).
+  notices:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: rustup show active-toolchain
+      - run: python3 tools/resident-pyrefly/build.py prepare
+      - run: python3 tools/notices.py generate --output THIRD-PARTY-NOTICES pyrefly
+      - uses: actions/upload-artifact@v7
+        with:
+          name: driver-notices
+          path: THIRD-PARTY-NOTICES
+          if-no-files-found: error
+
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: release
+    needs: [release, notices]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

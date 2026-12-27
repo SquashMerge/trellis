@@ -1,0 +1,87 @@
+# What tools/notices.py adds to cargo-about's list for trellis-pyrefly-driver. The keys are
+# explained in trellis.toml.
+
+[crate.blake3]
+c = "BLAKE3's own C and assembly code"
+
+[crate.psm]
+c = "its own assembly code"
+
+[crate.pyrefly_bundled]
+licenses = ["MIT", "BSD-3-Clause"]
+include = [
+    "third_party/stubs/boto3-stubs/LICENSE",
+    "third_party/stubs/botocore-stubs/LICENSE",
+    "third_party/stubs/conans-stubs/LICENSE",
+    "third_party/stubs/pandas-stubs/LICENSE",
+    "third_party/stubs/skimage-stubs/LICENSE",
+    "third_party/stubs/sklearn-stubs/LICENSE",
+    "third_party/stubs/sympy-stubs/LICENSE",
+    "third_party/stubs/vispy-stubs/LICENSE",
+]
+
+[crate.regex-syntax]
+licenses = ["Unicode-DFS-2016"]
+include = ["src/unicode_tables/LICENSE-UNICODE"]
+
+[crate.ruff_unicode_names2]
+include = ["data/LICENSE-UNICODE"]
+
+[crate.stacker]
+c = "its own C code"
+
+[crate.tikv-jemalloc-sys]
+c = "jemalloc"
+licenses = ["BSD-2-Clause"]
+include = ["jemalloc/COPYING"]
+
+[crate.tracing-core]
+include = ["src/spin/LICENSE"]
+
+[crate.walkdir]
+c = "not built: for a comparison only"
+
+[crate.zstd-sys]
+c = "Zstandard"
+include = ["zstd/LICENSE"]
+
+[crate.zstd-sys.ignore]
+"zstd/COPYING" = "the GPL-2.0, the other choice; Trellis uses Zstandard under BSD-3-Clause"
+
+[same]
+pyrefly_build = "pyrefly"
+pyrefly_config = "pyrefly"
+pyrefly_derive = "pyrefly"
+pyrefly_glean_schema = "pyrefly"
+pyrefly_graph = "pyrefly"
+pyrefly_python = "pyrefly"
+pyrefly_types = "pyrefly"
+pyrefly_util = "pyrefly"
+tsp_types = "pyrefly"
+
+[[text]]
+title = "ruff"
+file = "tools/notices/texts/ruff.txt"
+packages = [
+    "ruff_cache",
+    "ruff_diagnostics",
+    "ruff_notebook",
+    "ruff_python_ast",
+    "ruff_python_parser",
+    "ruff_python_trivia",
+    "ruff_source_file",
+    "ruff_text_size",
+]
+licenses = ["MIT"]
+
+[[text]]
+title = "seahash"
+file = "tools/notices/texts/seahash.txt"
+packages = ["seahash"]
+licenses = ["MIT"]
+
+[[text]]
+title = "typeshed, inside pyrefly_bundled"
+file = "tools/notices/texts/typeshed.txt"
+packages = ["pyrefly_bundled"]
+licenses = ["Apache-2.0", "MIT"]

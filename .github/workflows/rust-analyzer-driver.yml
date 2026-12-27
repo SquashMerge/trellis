@@ -10,6 +10,7 @@ on:
   pull_request:
     paths:
       - 'drivers/rust-analyzer/**'
+      - 'tools/notices/rust-analyzer.toml'
       - 'tools/resident-ra/**'
       - 'tests/fixtures/resident-ra/**'
       - '.github/workflows/rust-analyzer-driver.yml'
@@ -44,6 +45,8 @@ jobs:
           rustup component add rust-analyzer rustfmt clippy --toolchain 1.99.1
       - name: Build
         run: python3 tools/resident-ra/build.py build --target-dir target-driver
+      - name: Check the licenses
+        run: python3 tools/notices.py check rust-analyzer
       - name: Lint and test
         env:
           CARGO_TARGET_DIR: target-driver
@@ -120,9 +123,27 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  # The license notices of the driver, published with its binaries (#1991).
+  notices:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: rustup show active-toolchain
+      - run: python3 tools/resident-ra/build.py prepare
+      - run: python3 tools/notices.py generate --output THIRD-PARTY-NOTICES rust-analyzer
+      - uses: actions/upload-artifact@v7
+        with:
+          name: driver-notices
+          path: THIRD-PARTY-NOTICES
+          if-no-files-found: error
+
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: release
+    needs: [release, notices]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
