@@ -1184,7 +1184,6 @@ mod tests {
                 &[(document.key.clone(), basis)].into(),
                 1,
                 &[document.key.clone()].into(),
-                false,
             )
             .unwrap()
         });

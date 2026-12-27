@@ -33,9 +33,8 @@ struct World {
     index: PathBuf,
     requests: PathBuf,
     language: &'static str,
-    /// The symbol the stub's index gives `g`, and `u00000` too when `twice` is set.
+    /// The symbol the stub's index gives `g`.
     called: &'static str,
-    twice: bool,
 }
 
 fn reply(operation: &str, output: Output) -> Value {
@@ -123,7 +122,6 @@ impl World {
             requests,
             language,
             called: "pkg g().",
-            twice: false,
         }
     }
 
@@ -153,10 +151,7 @@ impl World {
         let docs = fixture
             .paths(self.language)
             .into_iter()
-            .map(|mut doc| {
-                if self.twice {
-                    doc = doc.occurrence(&definition, &[], self.called, 1);
-                }
+            .map(|doc| {
                 doc.occurrence(&definition, &[], "pkg u00000().", 1)
                     .occurrence(&call, &[], self.called, 0)
                     .occurrence(&target, &[], self.called, 1)
@@ -1623,13 +1618,12 @@ fn upgrade_automatically_readmits_original_generated_run_without_rerunning_produ
     assert_eq!(world.invocation_count(), 1);
 }
 
-/// #1979: an older index that points a call at one of several definitions of a made-up name is
-/// built again from the kept run, and the call then has no target.
+/// #1979: an older index that gives a call its target through a made-up name is built again from
+/// the kept run, and the call then has no target.
 #[test]
-fn upgrade_takes_the_target_of_an_ambiguous_made_up_name_from_an_old_call() {
+fn upgrade_takes_the_target_of_a_made_up_name_from_an_old_call() {
     let mut world = World::new();
     world.called = "scip-typescript npm p 1.0.0 `u00000.js`/x0:g().";
-    world.twice = true;
     world.run_once();
     let calls = || -> Vec<(String, Option<Vec<u8>>)> {
         let db =

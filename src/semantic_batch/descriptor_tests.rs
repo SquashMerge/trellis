@@ -680,38 +680,6 @@ fn origin_rule_binds_job_to_generation() {
     }
 }
 
-/// #1979: `singleProject` is optional on a run, never anything but `true`, and refused on a
-/// pickup, which doesn't know.
-#[test]
-fn a_run_may_say_that_it_is_of_one_project() {
-    let with_value = |origin: &str, single: Value| {
-        let mut generation = generation_json(origin);
-        generation["singleProject"] = single;
-        with_generation(generation)
-    };
-    for origin in ["trellisRun", "ownerPickup"] {
-        for single in [json!(false), Value::Null, json!(1)] {
-            let value = with_value(origin, single);
-            let refused = Descriptor::parse(&descriptor_bytes(&value)).unwrap_err();
-            assert_eq!(admission_detail(refused), "closed descriptor", "{value}");
-        }
-    }
-    let with = |origin: &str| with_value(origin, json!(true));
-    let value = with("trellisRun");
-    let run = Descriptor::parse(&descriptor_bytes(&value)).unwrap();
-    assert_eq!(serde_json::to_value(&run).unwrap(), value);
-    assert!(run.single_project());
-    run.context_profile().unwrap();
-    let plain = with_generation(generation_json("trellisRun"));
-    let plain = Descriptor::parse(&descriptor_bytes(&plain)).unwrap();
-    assert!(!plain.single_project());
-    let pickup = Descriptor::parse(&descriptor_bytes(&with("ownerPickup"))).unwrap();
-    assert_eq!(
-        admission_detail(pickup.context_profile().unwrap_err()),
-        "generation single project"
-    );
-}
-
 /// #1840: `residentFallback` is optional on a run, one of a closed list, never `null`, and
 /// refused on a pickup.
 #[test]

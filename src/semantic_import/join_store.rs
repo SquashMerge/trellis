@@ -348,14 +348,19 @@ pub(super) trait DocumentJoinState: GlobalJoinReads {
         end: usize,
         symbol: &str,
     ) -> Result<bool>;
-    /// Whether `uncertain` holds for a symbol used at the place (#1979), asked once per place:
-    /// all its occurrences get the first answer.
-    fn uncertain_place(
+    /// Marks a place where a made-up name is used (#1979): no name used there proves a target or
+    /// rules one out.
+    fn put_uncertain_place(
         &mut self,
         document: &native::DocumentKey,
         start: usize,
         end: usize,
-        uncertain: &mut dyn FnMut(&str) -> Result<bool>,
+    ) -> Result<()>;
+    fn uncertain_place(
+        &self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
     ) -> Result<bool>;
     fn put_occurrence(&mut self, row: OccurrenceRow) -> Result<()>;
     fn occurrence_count(&self) -> usize;
@@ -500,7 +505,7 @@ pub(super) trait JoinSink {
     ) -> Result<usize>;
     fn type_relationship(&mut self, row: semantic::TypeRelationship) -> Result<()>;
     fn diagnostic(&mut self, document: &native::DocumentKey, code: &str) -> Result<()>;
-    /// Counts a use whose name doesn't say which code it means (#1979).
+    /// Counts a use of a made-up name (#1979).
     fn uncertain_use(&mut self, language: &str);
 }
 
@@ -534,13 +539,17 @@ pub(super) trait JoinStore: JoinFacts + ProofIdentities {
     /// symbol both a global key and another key. Decided over every captured claim, on every
     /// side, so a key shared once stays suppressed in each rejoin.
     fn shared_symbol_information(&self, claim: &CapturedClaim) -> Result<bool>;
-    /// Whether `symbol`, used in `document`, is a name scip-typescript made up ([`made_up_name`])
-    /// that doesn't say which code it means (#1979): the batch defines it nowhere or at several
-    /// places, or the batch may come from several projects and `document` doesn't define it. Decided over
-    /// every captured claim, on every side.
+    /// Whether `symbol`, at a place in `document`, doesn't say which code it means (#1979): it is
+    /// a name scip-typescript made up ([`made_up_name`]). Such a name proves no target and rules
+    /// none out.
     ///
     /// [`made_up_name`]: super::keys::made_up_name
-    fn uncertain_name(&self, document: &native::DocumentKey, symbol: &str) -> Result<bool>;
+    fn uncertain_name(&self, document: &native::DocumentKey, symbol: &str) -> Result<bool> {
+        Ok(
+            matches!(document.language.as_str(), "javascript" | "typescript")
+                && super::keys::made_up_name(symbol),
+        )
+    }
     fn occurrence_range(
         &self,
         claim: &CapturedClaim,

@@ -159,7 +159,7 @@ Reasons are present exactly on import-derived `partial` rows and name at least o
 
 *Amended by [#1753: scip-java's tab columns and Lombok's synthesized definitions](../amendments/contract-v1/1753-scip-java-columns-and-lombok-definitions.md).*
 
-*Amended by [#1979: a use that Trellis didn't measure, at a place where the rule for made-up names leaves out the target, counts as `other`](../amendments/producer-provisioning/1979-numbered-names.md).*
+*Amended by [#1979: a use of a made-up name that Trellis didn't measure counts as `other`](../amendments/producer-provisioning/1979-numbered-names.md).*
 
 ## #279 amendment: production measurement capabilities
 
@@ -304,8 +304,6 @@ Trellis writes a batch itself in two flows: a producer run (`trellisRun`) and an
 **`generation`.** Every descriptor carries the required, nullable field `generation` (owner ruling 2026-10-30 (#21)): `null` for a batch Trellis did not generate, a closed object for one it did. Like every other descriptor key it must be present, so a descriptor without it fails the closed grammar (`invalid_request: closed descriptor`). `formatVersion` stays 1: the closed grammar itself rejects the old shape, and the format is pre-release. Every key of the object is required and unknown keys are rejected: `origin` (`trellisRun` or `ownerPickup`), `generationId` (32 lowercase hex characters, the run's `runId` for a run), `trustProfile` (`restricted`, `trusted` or null; null exactly for `ownerPickup`), `runtime` (a list of `{name, sha256}`, sorted by name, unique), `observed` and `asserted`. Each of the last two is a list of components drawn from `source`, `config`, `dependencyManifests`, `producerVersion`, `producerExecutable`, `runtime` and `externalInputs`; together they partition all seven. `runtime` is non-empty exactly when `runtime` is observed, and empty exactly when it is asserted. "Observed" means Trellis itself wrote, hashed or verified the component the producer consumed; "asserted" means it did not. `externalInputs` is always asserted.
 
 *Amended by [#1840: the optional `residentFallback` key](../amendments/mcp-readonly-pilot-contract/1840-resident-fallback.md#the-batch-records-the-fallback).*
-
-*Amended by [#1979: the optional `singleProject` key, and names without a certain target](../amendments/producer-provisioning/1979-numbered-names.md).*
 
 | Origin and producer | observed | `runtime` |
 |---|---|---|

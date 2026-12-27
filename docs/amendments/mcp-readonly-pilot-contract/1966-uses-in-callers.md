@@ -70,7 +70,7 @@ Trellis doesn't follow what a member, a macro or a framework does when the progr
 | `limits` | always `["unresolvedUses"]`: a use that the type checker couldn't resolve isn't listed. So the list of uses is never said to be complete, even without `filesNotChecked`. |
 | `note` | in a full answer only: what a `use` row and `maybeCall` mean, and with `notListed` that there are too many uses to list |
 
-*Amended by [#1979: names that scip-typescript makes up](../producer-provisioning/1979-numbered-names.md): `filesNotChecked` also counts a JavaScript or TypeScript file whose selected evidence has a use that Trellis didn't measure, at a place where the rule for made-up names leaves out the target.*
+*Amended by [#1979: names that scip-typescript makes up](../producer-provisioning/1979-numbered-names.md): `filesNotChecked` also counts a JavaScript or TypeScript file whose selected evidence has a use that Trellis didn't measure, at a place where scip-typescript uses a made-up name.*
 
 ## What stays the same
 

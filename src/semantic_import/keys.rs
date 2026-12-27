@@ -87,8 +87,8 @@ fn key_names_package(symbol: &str, name: &str, version: Option<&str>) -> bool {
 /// property of an object literal (`Box0:`) or an unnamed type (`typeLiteral2:`), which it writes
 /// as SCIP meta descriptors. The one other use it makes of them is the type reference around an
 /// unnamed type (`Partial:typeLiteral2:`). The number comes from a counter of the file being
-/// emitted, so two projects can number one declaration differently, and two declarations of a
-/// file that is reached through several others can get one number.
+/// emitted, so two declarations can get one number, and the evidence need not have a definition
+/// record of each.
 pub(super) fn made_up_name(symbol: &str) -> bool {
     symbol.starts_with("scip-typescript ")
         && symbol.contains(':')
@@ -98,21 +98,6 @@ pub(super) fn made_up_name(symbol: &str) -> bool {
                 .iter()
                 .any(|part| part.suffix.enum_value() == Ok(scip::types::descriptor::Suffix::Meta))
         })
-}
-
-/// Whether a made-up name used in `document` doesn't say which code it means, from the documents
-/// of its definitions, of which the first two are enough.
-pub(super) fn uncertain_definitions<D: PartialEq>(
-    definitions: &[D],
-    document: &D,
-    single_project: bool,
-) -> bool {
-    match definitions {
-        [only] => !single_project && only != document,
-        // Also without a definition: the file that has it may not be part of the project, so the
-        // name isn't known to be from outside the checkout.
-        _ => true,
-    }
 }
 
 /// The identity a use names (#394). A symbol present in the use's own Cargo target is that

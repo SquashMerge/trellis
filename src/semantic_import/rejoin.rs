@@ -48,7 +48,6 @@ pub fn rejoin_inventory(
         basis,
         admitted_encoding,
         None,
-        false,
     )?
     .0)
 }
@@ -66,7 +65,6 @@ impl RejoinResult {
         basis: &BTreeMap<native::DocumentKey, semantic::SemanticBasis>,
         admitted_encoding: u8,
         covered: &BTreeSet<native::DocumentKey>,
-        single_project: bool,
     ) -> Result<(Self, semantic::ProducerReferenceEvidence)> {
         Self::from_covered_inventory(
             inventory,
@@ -78,7 +76,6 @@ impl RejoinResult {
             basis,
             admitted_encoding,
             covered,
-            single_project,
         )
     }
 
@@ -94,7 +91,6 @@ impl RejoinResult {
         basis: &BTreeMap<native::DocumentKey, semantic::SemanticBasis>,
         admitted_encoding: u8,
         covered: &BTreeSet<native::DocumentKey>,
-        single_project: bool,
     ) -> Result<(Self, semantic::ProducerReferenceEvidence)> {
         Self::from_inventory(
             inventory,
@@ -106,7 +102,6 @@ impl RejoinResult {
             basis,
             admitted_encoding,
             Some(covered),
-            single_project,
         )
     }
 
@@ -121,7 +116,6 @@ impl RejoinResult {
         basis: &BTreeMap<native::DocumentKey, semantic::SemanticBasis>,
         admitted_encoding: u8,
         covered: Option<&BTreeSet<native::DocumentKey>>,
-        single_project: bool,
     ) -> Result<(Self, semantic::ProducerReferenceEvidence)> {
         // The destination facts are measured first, as before: their error precedes the rest.
         let r2 = MeasuredFacts::new(destination_native, destination_sources)?;
@@ -139,11 +133,9 @@ impl RejoinResult {
             captured_sources,
             admitted_encoding,
         )?;
-        let captured_store = MemoryJoinStore::new(&raw_index, &coordinates, &r1, captured_sources)
-            .of_projects(single_project);
+        let captured_store = MemoryJoinStore::new(&raw_index, &coordinates, &r1, captured_sources);
         let destination_store =
-            MemoryJoinStore::new(&raw_index, &coordinates, &r2, destination_sources)
-                .of_projects(single_project);
+            MemoryJoinStore::new(&raw_index, &coordinates, &r2, destination_sources);
         rejoin_with_stores(
             inventory,
             captured_native,

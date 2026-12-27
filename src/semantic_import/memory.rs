@@ -1,7 +1,7 @@
 //! In-memory `JoinStore` over fully materialized indexes.
 use super::{
     CoordinateMaps, InventoryIndex, MeasuredFacts, RoleSites, ScopedKey, TargetCallable,
-    join::{SettledFacts, any_symbol},
+    join::SettledFacts,
     join_store::{
         BasisFor, Bytes, DocumentJoinState, GlobalJoinReads, IndexedJoinStore, JoinFacts,
         JoinIndex, JoinSink, JoinStore, MethodSummary, NativeFacts, OccurrenceRow, ProofIdentities,
@@ -42,8 +42,6 @@ pub(super) struct MemoryJoinStore<'a> {
     sources: &'a BTreeMap<native::DocumentKey, Vec<u8>>,
     /// [`JoinStore::has_unclaimed_source`] by language, once computed.
     unread: std::cell::RefCell<BTreeMap<String, bool>>,
-    /// Whether the claims come from one project (#1979). A bare inventory doesn't say so.
-    single_project: bool,
 }
 
 impl<'a> MemoryJoinStore<'a> {
@@ -59,16 +57,6 @@ impl<'a> MemoryJoinStore<'a> {
             measured,
             sources,
             unread: Default::default(),
-            single_project: false,
-        }
-    }
-
-    /// The store of a batch that says whether it is of one project
-    /// ([`Descriptor::single_project`](crate::batch_descriptor::Descriptor::single_project)).
-    pub(super) fn of_projects(self, single_project: bool) -> Self {
-        Self {
-            single_project,
-            ..self
         }
     }
 }
@@ -344,16 +332,6 @@ impl<'a> JoinStore for MemoryJoinStore<'a> {
             .contains(&claim.captured_proof_id))
     }
 
-    fn uncertain_name(&self, document: &native::DocumentKey, symbol: &str) -> Result<bool> {
-        let place = (document.language.clone(), document.path.clone());
-        Ok(super::keys::made_up_name(symbol)
-            && super::keys::uncertain_definitions(
-                self.raw.made_up.get(symbol).map_or(&[], Vec::as_slice),
-                &place,
-                self.single_project,
-            ))
-    }
-
     fn occurrence_range(
         &self,
         claim: &CapturedClaim,
@@ -398,15 +376,12 @@ impl<'a> IndexedJoinStore for MemoryJoinStore<'a> {
         // counts.
         let mut raw = InventoryIndex::new(claims)?;
         raw.shared_information = shared;
-        // A definition in a document left out still makes its name uncertain (#1979).
-        raw.made_up = self.raw.made_up.clone();
         Ok(MemoryJoinStore {
             raw: RawIndex::Owned(raw),
             coordinates: self.coordinates,
             measured: self.measured,
             sources: self.sources,
             unread: Default::default(),
-            single_project: self.single_project,
         })
     }
 
@@ -423,7 +398,7 @@ pub(super) struct MemoryJoinIndex {
     declarations: BTreeMap<ScopedKey, BTreeSet<(native::DocumentKey, String)>>,
     callables: BTreeMap<(native::DocumentKey, String), TargetCallable>,
     type_uses: BTreeMap<(native::DocumentKey, usize, usize), BTreeSet<String>>,
-    uncertain_places: BTreeMap<(native::DocumentKey, usize, usize), bool>,
+    uncertain_places: BTreeSet<(native::DocumentKey, usize, usize)>,
     occurrences: Vec<OccurrenceRow>,
     relationships: BTreeMap<(String, String), Vec<RelationshipRow>>,
     relationship_endpoints: BTreeMap<(String, String, String, String), Vec<RelationshipRow>>,
@@ -564,20 +539,25 @@ impl DocumentJoinState for MemoryJoinIndex {
             .is_some_and(|symbols| symbols.len() == 1 && symbols.contains(symbol)))
     }
 
-    fn uncertain_place(
+    fn put_uncertain_place(
         &mut self,
         document: &native::DocumentKey,
         start: usize,
         end: usize,
-        uncertain: &mut dyn FnMut(&str) -> Result<bool>,
+    ) -> Result<()> {
+        self.uncertain_places.insert((document.clone(), start, end));
+        Ok(())
+    }
+
+    fn uncertain_place(
+        &self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
     ) -> Result<bool> {
-        let key = (document.clone(), start, end);
-        if let Some(known) = self.uncertain_places.get(&key) {
-            return Ok(*known);
-        }
-        let found = any_symbol(self.type_uses.get(&key), uncertain)?;
-        self.uncertain_places.insert(key, found);
-        Ok(found)
+        Ok(self
+            .uncertain_places
+            .contains(&(document.clone(), start, end)))
     }
 
     fn put_occurrence(&mut self, row: OccurrenceRow) -> Result<()> {

@@ -412,7 +412,7 @@ fn emit_base_relationships<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
         }
         let (source_symbol, target_symbol) =
             (owner.iter().next().unwrap(), base.iter().next().unwrap());
-        // Neither end is known when its name doesn't say which code it means (#1979).
+        // A made-up name doesn't say which code it means (#1979).
         if store.uncertain_name(doc, source_symbol)? || store.uncertain_name(doc, target_symbol)? {
             continue;
         }

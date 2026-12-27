@@ -4,7 +4,7 @@
 - **Owner ruling:** none yet; the supervisor scheduled the fix for 0.3 on 2026-12-27, recorded on [#1979](https://github.com/SquashMerge/trellis/issues/1979)
 - **Date:** 2026-12-27
 - **Ratification:** proposed, pending the owner's approval
-- **Amends:** [Project settings](../../semantic-evidence/producer-provisioning.md#project-settings), [Generated batches](../../semantic-evidence/contract-v1.md#generated-batches-21-amendment-owner-ruling-2026-10-30-21), [Coverage reasons (#520)](../../semantic-evidence/contract-v1.md#coverage-reasons-520), [the header of the other uses (#1966)](../mcp-readonly-pilot-contract/1966-uses-in-callers.md#the-header), [Searched documents and gaps (#1688)](../mcp-readonly-pilot-contract/1688-reference-completeness.md#searched-documents-and-gaps)
+- **Amends:** [Project settings](../../semantic-evidence/producer-provisioning.md#project-settings), [Coverage reasons (#520)](../../semantic-evidence/contract-v1.md#coverage-reasons-520), [the header of the other uses (#1966)](../mcp-readonly-pilot-contract/1966-uses-in-callers.md#the-header), [Searched documents and gaps (#1688)](../mcp-readonly-pilot-contract/1688-reference-completeness.md#searched-documents-and-gaps)
 
 **The problem.** scip-typescript makes up a name for some code: a property of an object literal
 (`Box0`, `Box1`) and an unnamed type (`typeLiteral2`). The number depends on the order in which it
@@ -13,15 +13,13 @@ reads the code. So one name can mean different code:
 - in two projects of one run, because each project counts again from the start;
 - in one project, when files import each other in a circle.
 
-A call could then point at the wrong function, and the right function's callers would rule that call
+Sometimes only one of the two has a definition record, and nothing in the evidence shows that the
+other is missing. That happens, for example, when scip-typescript stops in the middle of a file. A
+call could then point at the wrong function, and the right function's callers would rule that call
 out.
 
-**The rule.** Trellis doesn't use a made-up name to prove a target or to rule one out when:
-
-- the evidence has no definition record for it, because the file that defines it may not be part of
-  the run;
-- the evidence has more than one definition record for it; or
-- the evidence may come from several projects, and the only definition record is in another file.
+**The rule.** Trellis doesn't use a made-up name to prove a target or to rule one out. It makes no
+difference how many projects the run has, or how many definition records the name has.
 
 Trellis recognizes such a name by a part that SCIP calls `Meta`. scip-typescript uses it for
 numbered properties of object literals, for unnamed types, and for a type reference around an
@@ -29,9 +27,9 @@ unnamed type (`Partial:typeLiteral2:x.`). A name inside one of these counts too,
 `Box0:Box#open().`. The names of ordinary classes, functions, methods and types don't have this
 part, so the rule doesn't touch them, whatever digits they contain.
 
-**What happens to the use.** What Trellis measured there is kept, without a target. Everything else
-scip-typescript says about the same place loses its target too, because it would look like the only
-answer. A link that is proved in another way still counts.
+**What happens to the use.** What Trellis measured there is kept. If scip-typescript uses another
+name at the same place, Trellis doesn't use that one either, because it would look like the only
+answer. A target that is proved in another way still counts.
 
 - **A call that Trellis measured** stays unproven if its target depended on such a name. It counts
   in `unprovenSites`, so a list of calls that contains it isn't `complete`.
@@ -45,44 +43,36 @@ answer. A link that is proved in another way still counts.
     Trellis measured all its own references. If this is the file's only gap, the cause is `other`,
     with a sample at line 1. Otherwise the file keeps the cause it has, such as `syntaxError`
     ([#1688](../mcp-readonly-pilot-contract/1688-reference-completeness.md#searched-documents-and-gaps)).
-- **A key** such as the one in `{ open: 2 }` is a definition for scip-typescript, but a use for
-  Trellis. The rule covers it like any other use.
-- **A relationship**, such as `implements`, isn't recorded if one of its two names is uncertain.
+- **A shorthand** such as `{ cache }` defines a property and reads the variable `cache`. The
+  property's made-up name is only defined there, not used, so the variable keeps its target.
+- **A relationship**, such as `implements`, isn't recorded if one of its two names is made up.
 
-**What this costs.** Many of the flagged uses pointed at the right code, but Trellis can't tell
-which. Counted in scip-typescript's output, before any import, on two public repositories with
-several projects:
+**What this costs.** Most of these names pointed at the right code, but Trellis can't tell which.
+The calls below had a target when Trellis still trusted a name with one certain definition record.
+Now they are listed as unproven.
 
-| | astro | Apollo Server |
+| | Calls that lose their target | Calls with a target in the checkout |
 |---|---|---|
-| Uses that point into another file | 35,411 | 3,649 |
-| of these, uses flagged in scip-typescript's output | 3,016 (8.5%) | 140 (3.8%) |
-| property of an unnamed type | 2,488 | 131 |
-| property of an object literal | 514 | 9 |
-| method of an unnamed type | 14 | 0 |
-| of the flagged uses, calls | 118 | 0 |
+| got | 460 (5.8%) | 7,908 |
+| hono | 17 (0.1%) | 13,456 |
+| express | 0 | 1,592 |
 
-A further 623 and 253 records use a made-up name that has no definition record. An import could take
-such a name for code outside the checkout, and so rule a call out. Now it doesn't, with one project
-or several.
+All of them call a member of an unnamed type, such as `size` in
+`type Shape = { area: { size(): number } }`. In got, 410 of the 460 go to three members. The code
+`const api = { get() {…} }; api.get()` loses nothing. Of the uses that aren't calls, 1,958 in got and
+246 in hono lose their target. 26 of got's 182 files and 13 of hono's 429 have a gap through this
+rule.
 
-**One project or several.** Trellis writes `"singleProject": true` in a batch's `generation` for a
-scip-typescript run whose project has no `references`, not even to itself. The key is optional. A
-batch that says `false` is refused, and so is an `ownerPickup` batch with the key. Without the key,
-the evidence counts as coming from several projects. That is so for batches written before this
-change, and for every pickup, because an artifact doesn't say where it came from. A delta batch must
-say the same as its base, or it is refused. A resident run whose base says something else runs in
-full.
-
-`typescript.projectReferences` lists the root `tsconfig.json` too when it references itself.
+These are public repositories, imported on 2026-12-27 without their installed packages. got had a
+simpler `tsconfig.json` and one test file less. The files with a gap were counted from
+scip-typescript's output.
 
 **Files in several projects.** The first document is still the one that is kept
-([#1511](../../semantic-evidence/producer-provisioning.md#project-settings)). The rule above looks
-only at the documents that were kept.
+([#1511](../../semantic-evidence/producer-provisioning.md#project-settings)).
 
 **Report.** The import's report has `uncertainUses` for each language. `coverage` in the run's reply,
-`run.json` and `producer status` has the sum. It counts scip-typescript's records of a use that this
-rule covers:
+`run.json` and `producer status` has the sum. It counts scip-typescript's records of a use of a
+made-up name:
 
 - Several records at one place each count, so it isn't a number of places.
 - A record counts even if it had no target before this rule.

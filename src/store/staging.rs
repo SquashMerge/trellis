@@ -914,11 +914,6 @@ pub(crate) const SHARED_AT_DESTINATION: &str = "SELECT EXISTS(SELECT 1 FROM clai
      JOIN nat_docs b ON b.rev=1 AND b.language=s.language AND b.path=s.path \
      WHERE s.ord=o.source_ord AND b.content_hash=a.content_hash))";
 
-/// The documents of the first two definitions of the symbol `?1`, whatever document has them
-/// (#1979).
-pub(crate) const FIRST_DEFINITIONS: &str = "SELECT s.language,s.path FROM claims c \
-     JOIN sources s ON s.ord=c.source_ord WHERE c.symbol=?1 AND c.presence=1 LIMIT 2";
-
 /// Counts the symbol information claim `?1` toward its key (#1602).
 const COUNT_INFORMATION_KEY: &str = "INSERT INTO info_keys(artifact,symbol,scope,claims) \
      SELECT c.artifact,c.symbol,CASE WHEN substr(c.symbol,1,6)='local ' THEN c.source_ord \

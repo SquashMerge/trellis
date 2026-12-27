@@ -443,7 +443,6 @@ fn full_rejoin(
             sem::PositionEncoding::UnicodeScalar => 3,
         },
         &covered,
-        raw.descriptor.single_project(),
     )?;
     crate::semantic_evidence::validate_evidence_with_attested_batch(
         &full.0.publication,

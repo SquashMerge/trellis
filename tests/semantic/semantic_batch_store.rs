@@ -1066,7 +1066,6 @@ impl World {
             &basis,
             parsed.producer.position_encoding,
             covered,
-            parsed.single_project(),
         )
     }
 }
@@ -3035,78 +3034,19 @@ fn lookup_staged_row_and_output_limits_are_typed() {
     assert_eq!(detail(&error), "lookup steps");
 }
 
-/// #1979: a definition in a document that the rejoin leaves out, because it was edited, still
-/// makes a made-up name uncertain in the others, in both join stores.
+/// #1979: both join stores leave the uses of a made-up name without a target, also in the document
+/// that defines it, and agree on the count and on the gap of `box["solo"]()`. A file that was
+/// edited or deleted since the run counts no uses.
 #[test]
-fn a_made_up_name_stays_uncertain_when_a_definition_is_left_out() {
-    let symbol = "scip-typescript npm p 1.0.0 src/`A.js`/x0:open().";
-    let world = world(|root| {
-        write_files(
-            root,
-            &[
-                ("src/A.js", "function open(){ box[\"open\"](); open(); }\n"),
-                ("src/B.js", "function open(){ }\n"),
-            ],
-        )
-    });
-    let docs = vec![
-        DocSpec::new("src/A.js")
-            .occurrence(&[0, 9, 13], &[], symbol, 1)
-            .occurrence(&[0, 21, 27], &[], symbol, 0)
-            .occurrence(&[0, 32, 36], &[], symbol, 0),
-        DocSpec::new("src/B.js").occurrence(&[0, 9, 13], &[], symbol, 1),
-    ];
-    let descriptor = one_artifact_per_language(&world, vec![("javascript", docs)]);
-    write_files(
-        &world.root,
-        &[("src/B.js", "function open(){ return 1; }\n")],
-    );
-    world.republish();
-    let mutations = DestinationMutations::default();
-    let (mut admitted, sealed, _) = world
-        .join_with(&descriptor, &BatchLimits::PRODUCTION, mutations)
-        .unwrap();
-    let staged = testing::staged_publication(&mut admitted).unwrap();
-    let rejoined = world.memory_rejoin(&descriptor, mutations).unwrap();
-    assert_same_publication(&staged, &rejoined.publication, "a definition is left out");
-    assert_eq!(
-        report_tallies(sealed.report()),
-        report_tallies(&rejoined.report)
-    );
-    let own = staged
-        .coverage
-        .iter()
-        .find(|row| row.document_path == "src/A.js")
-        .unwrap();
-    assert_eq!(own.reasons.as_ref().unwrap().other, 1, "{own:?}");
-    let called: Vec<_> = staged
-        .references
-        .iter()
-        .filter(|row| row.document.path == "src/A.js" && row.range.start == 32)
-        .map(|row| row.resolution)
-        .collect();
-    assert_eq!(called, [Resolution::Unresolved]);
-}
-
-/// #1979: a made-up name with one definition, in another document, has a target only when the
-/// batch says that it is of one project. Both join stores agree, on the count too. A file that
-/// was edited or deleted since the run counts no uses.
-#[test]
-fn both_joins_read_whether_a_batch_is_of_one_project() {
+fn both_joins_leave_a_made_up_name_without_a_target() {
     let symbol = "scip-typescript npm p 1.0.0 src/`A.js`/x0:solo().";
-    let run = "0123456789abcdef0123456789abcdef";
-    for (single, changed) in [
-        (false, None),
-        (true, None),
-        (false, Some("edited")),
-        (false, Some("deleted")),
-    ] {
+    for changed in [None, Some("edited"), Some("deleted")] {
         let world = world(|root| {
             write_files(
                 root,
                 &[
                     ("src/A.js", "function solo(){ solo(); }\n"),
-                    ("src/B.js", "solo();\n"),
+                    ("src/B.js", "solo(); box[\"solo\"]();\n"),
                 ],
             )
         });
@@ -3115,22 +3055,11 @@ fn both_joins_read_whether_a_batch_is_of_one_project() {
                 .occurrence(&[0, 9, 13], &[], symbol, 1)
                 .occurrence(&[0, 17, 21], &[], symbol, 0)
                 .symbol(symbol, 17, &[]),
-            DocSpec::new("src/B.js").occurrence(&[0, 0, 4], &[], symbol, 0),
+            DocSpec::new("src/B.js")
+                .occurrence(&[0, 0, 4], &[], symbol, 0)
+                .occurrence(&[0, 12, 18], &[], symbol, 0),
         ];
-        let written = one_artifact_per_language(&world, vec![("javascript", docs)]);
-        let descriptor = edit_descriptor(&written.0, |value| {
-            value["generation"] = json!({
-                "origin": "trellisRun",
-                "generationId": run,
-                "trustProfile": "restricted",
-                "runtime": [],
-                "observed": ["source", "config", "dependencyManifests"],
-                "asserted": ["producerVersion", "producerExecutable", "runtime", "externalInputs"],
-            });
-            if single {
-                value["generation"]["singleProject"] = true.into();
-            }
-        });
+        let descriptor = one_artifact_per_language(&world, vec![("javascript", docs)]);
         if let Some(change) = changed {
             let used = world.root.join("src/B.js");
             if change == "edited" {
@@ -3140,99 +3069,33 @@ fn both_joins_read_whether_a_batch_is_of_one_project() {
             }
             world.republish();
         }
-        let limits = BatchLimits::PRODUCTION;
-        let mut counters = BatchCounters::default();
-        let origin = trellis::batch_descriptor::GenerationOrigin::TrellisRun;
-        let mut admitted = stage_batch(
-            &world.store,
-            &StageInput::generated(&world.root, origin, run, &world.root).unwrap(),
-            StageOwner {
-                request_id: "request-1",
-                incarnation: "claim-1",
-            },
-            &descriptor.0,
-            &descriptor.1,
-            &limits,
-            &mut counters,
-            &world.cancel,
-        )
-        .unwrap();
-        let joined = join_staged(
-            &mut admitted,
-            &world.store,
-            world.store.index_baseline().unwrap(),
-            &limits,
-            &mut LookupBudget::new(&limits),
-            &mut counters,
-            DestinationMutations::default(),
-            &world.cancel,
-        )
-        .unwrap();
-        let staged = testing::staged_publication(&mut admitted).unwrap();
-        let rejoined = world
-            .memory_rejoin(&descriptor, DestinationMutations::default())
+        let mutations = DestinationMutations::default();
+        let (mut admitted, joined, _) = world
+            .join_with(&descriptor, &BatchLimits::PRODUCTION, mutations)
             .unwrap();
-        let case = format!("one project: {single}, {changed:?}");
+        let staged = testing::staged_publication(&mut admitted).unwrap();
+        let rejoined = world.memory_rejoin(&descriptor, mutations).unwrap();
+        let case = format!("{changed:?}");
         assert_same_publication(&staged, &rejoined.publication, &case);
         let tallies = report_tallies(&rejoined.report);
         assert_eq!(report_tallies(joined.report()), tallies, "{case}");
-        let uncertain = !single && changed.is_none();
-        assert_eq!(tallies["javascript"][5], u64::from(uncertain), "{case}");
-        let resolution = |path: &str| {
-            let calls: Vec<_> = staged
-                .call_bindings
-                .iter()
-                .filter(|row| row.join.anchor.document.path == path)
-                .map(|row| row.resolution)
-                .collect();
-            assert!(calls.len() < 2, "{case}: {path}");
-            calls.first().copied()
-        };
-        assert_eq!(resolution("src/A.js"), Some(Resolution::Resolved), "{case}");
-        let other = match (single, changed) {
-            (true, _) => Some(Resolution::Resolved),
-            (false, None) => Some(Resolution::Unresolved),
-            (false, Some(_)) => None,
-        };
-        assert_eq!(resolution("src/B.js"), other, "{case}");
-    }
-}
-
-/// #1979: whether a place's names say which code they mean is decided once for the place and
-/// charged, so twice as many names at one place cost about twice as much, not four times.
-#[test]
-fn many_names_at_one_place_cost_linear_work() {
-    let used = |names: usize| {
-        let world = definitions_world();
-        let (mut uses, definitions) = definitions_docs();
-        for name in 0..names {
-            let symbol = format!("scip-typescript npm p 1.0.0 src/`C.js`/f{name}().");
-            uses = uses.occurrence(&[0, 16, 22], &[], &symbol, 0);
+        let kept = changed.is_none();
+        assert_eq!(tallies["javascript"][5], if kept { 3 } else { 1 }, "{case}");
+        assert!(!staged.call_bindings.is_empty(), "{case}");
+        for call in &staged.call_bindings {
+            assert_eq!(call.resolution, Resolution::Unresolved, "{case}: {call:?}");
         }
-        let descriptor =
-            one_artifact_per_language(&world, vec![("javascript", vec![uses, definitions])]);
-        let mut counters = BatchCounters::default();
-        let limits = BatchLimits::PRODUCTION;
-        let mut admitted = world.stage(&descriptor, &limits, &mut counters).unwrap();
-        let mut budget = LookupBudget::new(&limits);
-        join_staged(
-            &mut admitted,
-            &world.store,
-            world.store.index_baseline().unwrap(),
-            &limits,
-            &mut budget,
-            &mut counters,
-            DestinationMutations::default(),
-            &world.cancel,
-        )
-        .unwrap();
-        budget.used()
-    };
-    let [none, some, twice] = [0, 200, 400].map(used);
-    let [some, twice] = [some - none, twice - none];
-    // Each name is looked at.
-    assert!(some >= 200, "{some}");
-    assert!(twice < 3 * some, "{some} for 200 names, {twice} for 400");
+        let gaps = staged
+            .coverage
+            .iter()
+            .filter(|row| {
+                row.reasons
+                    .as_ref()
+                    .is_some_and(|reasons| reasons.other == 1)
+            })
+            .count();
+        assert_eq!(gaps, usize::from(kept), "{case}");
+    }
 }
 
 /// #1979: each name at a place in a type asks whether it is the only one there. The answer copies

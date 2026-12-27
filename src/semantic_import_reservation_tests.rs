@@ -185,9 +185,6 @@ impl JoinStore for Metered<'_, '_> {
     fn shared_symbol_information(&self, claim: &CapturedClaim) -> Result<bool> {
         self.inner.shared_symbol_information(claim)
     }
-    fn uncertain_name(&self, document: &native::DocumentKey, symbol: &str) -> Result<bool> {
-        self.inner.uncertain_name(document, symbol)
-    }
     fn occurrence_range(
         &self,
         claim: &CapturedClaim,

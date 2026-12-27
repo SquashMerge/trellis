@@ -86,8 +86,8 @@ pub struct Failure {
 pub struct Coverage {
     pub documents: u64,
     pub sources: u64,
-    /// Uses without a target, because the name scip-typescript made up for it doesn't say which
-    /// code it means (#1979). Documents that Trellis settled again since their last run count 0.
+    /// Uses of names that scip-typescript made up, which Trellis doesn't use to prove a target or
+    /// to rule one out (#1979). Documents that Trellis settled again since their last run count 0.
     #[serde(default)]
     pub uncertain_uses: u64,
     pub warning: Option<String>,

@@ -50,7 +50,7 @@ pub struct JoinedFacts {
 pub(super) struct SettledFacts {
     pub(super) native: JoinedFacts,
     pub(super) producer_uses: BTreeMap<String, ProducerUse>,
-    /// Uses whose name doesn't say which code it means (#1979), by language.
+    /// Uses of made-up names (#1979), by language.
     pub(super) uncertain_uses: BTreeMap<String, u64>,
 }
 
@@ -413,6 +413,7 @@ pub(super) fn build_join_index<S: IndexedJoinStore>(
             discover_join_claim(admitted_encoding, store, &mut index, &claim, &mut operation)?
         {
             index.put_type_use(&row.document, range.start, range.end, &row.symbol)?;
+            mark_uncertain_place(store, &mut index, &row, &range)?;
             index.put_occurrence(row)?;
         }
     }
@@ -557,33 +558,19 @@ impl Targets {
     };
 }
 
-/// Whether some symbol at a place doesn't say which code it means (#1979). Every use there is
-/// then left without a target: the other symbols alone would look like the only target.
-fn uncertain_place<S: JoinStore, I: DocumentJoinState>(
+/// Marks the place of an occurrence that uses a made-up name (#1979). The other names used there
+/// lose their target too: alone, they would look like the only target. A made-up name that is only
+/// defined at the place, as by the shorthand `{ cache }`, says nothing about them.
+pub(super) fn mark_uncertain_place<S: JoinStore, I: DocumentJoinState>(
     store: &S,
     index: &mut I,
-    doc: &native::DocumentKey,
+    row: &OccurrenceRow,
     range: &native::Range,
-) -> Result<bool> {
-    if !matches!(doc.language.as_str(), "javascript" | "typescript") {
-        return Ok(false);
+) -> Result<()> {
+    if row.roles & 1 == 0 && store.uncertain_name(&row.document, &row.symbol)? {
+        index.put_uncertain_place(&row.document, range.start, range.end)?;
     }
-    index.uncertain_place(doc, range.start, range.end, &mut |symbol| {
-        store.uncertain_name(doc, symbol)
-    })
-}
-
-/// Whether `uncertain` holds for one of the symbols used at a place.
-pub(super) fn any_symbol(
-    symbols: Option<&BTreeSet<String>>,
-    uncertain: &mut dyn FnMut(&str) -> Result<bool>,
-) -> Result<bool> {
-    for symbol in symbols.into_iter().flatten() {
-        if uncertain(symbol)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(())
 }
 
 pub(super) fn join_occurrence<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
@@ -614,7 +601,10 @@ pub(super) fn join_occurrence<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
             binding.status,
             semantic::JoinStatus::Exact | semantic::JoinStatus::Ambiguous
         );
-    let uncertain = !declared && uncertain_place(store, index, &doc, &reference.anchor.range)?;
+    let made_up = !declared && store.uncertain_name(&doc, &symbol)?;
+    let place = &reference.anchor.range;
+    let uncertain =
+        made_up || (!declared && index.uncertain_place(&doc, place.start, place.end)?);
     let (key, targets) = if uncertain {
         (symbol_key(&symbol, &doc), Targets::NONE)
     } else {
@@ -657,8 +647,7 @@ pub(super) fn join_occurrence<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
     } else {
         false
     };
-    // A definition at a place that Trellis doesn't measure is no use.
-    if uncertain && (roles & 1 == 0 || reference.status == semantic::JoinStatus::Exact) {
+    if made_up && roles & 1 == 0 {
         out.uncertain_use(&doc.language);
     }
     if roles & 1 == 0 {

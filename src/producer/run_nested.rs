@@ -258,7 +258,6 @@ impl Run<'_> {
             },
             source_set_id: prepared.basis.source_set_id.clone(),
             expansions: driver.writes_expansions(),
-            single_project: false,
         };
         let mode = resident_use::decide(&resident_use::ModeFacts {
             qualified: Some(prepared.pin.version.as_str()),

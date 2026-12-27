@@ -277,16 +277,6 @@ pub fn with_driver(mut runtime: Vec<GenerationRuntime>, driver: &Driver) -> Vec<
     runtime
 }
 
-/// Whether this is a scip-typescript run of one project (#1979): its project has no references
-/// (`typescript.projectReferences` is `[]`).
-pub fn single_project(row: &Row, settings: &[super::settings::Setting]) -> bool {
-    row.target == Target::Real(ProducerName::ScipTypescript)
-        && settings
-            .iter()
-            .find(|setting| setting.name == "typescript.projectReferences")
-            .is_some_and(|setting| setting.value.as_array().is_some_and(Vec::is_empty))
-}
-
 /// Why `row`'s resident mode does not serve this run, if it does not: a checkout whose
 /// scip-typescript project has references runs the batch command
 /// (`typescript.projectReferences` is not `[]`), and scip-java's resident row serves only a
@@ -1297,8 +1287,6 @@ pub struct Ours {
     /// This run's driver writes an expansion sidecar (#1690): a base without one cannot serve
     /// its delta.
     pub expansions: bool,
-    /// [`single_project`]: a base that doesn't say the same is joined differently.
-    pub single_project: bool,
 }
 
 /// Everything a use's mode depends on (design §4).
@@ -1366,7 +1354,6 @@ pub fn decide(facts: &ModeFacts<'_>) -> Mode {
         && descriptor.generation.as_ref().is_some_and(|generation| {
             generation.trust_profile == Some(trust_of(ours.trust))
                 && generation.runtime == ours.runtime
-                && generation.single_project == ours.single_project
         })
         && base.settings_sha256.as_deref() == Some(ours.settings_sha256.as_str());
     if !same_identity {

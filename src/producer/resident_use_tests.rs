@@ -238,7 +238,6 @@ fn ours() -> Ours {
         },
         source_set_id: "set".into(),
         expansions: false,
-        single_project: false,
     }
 }
 
@@ -281,7 +280,6 @@ fn base(ours: &Ours) -> SelectedBase {
         observed: Vec::new(),
         asserted: Vec::new(),
         resident_fallback: None,
-        single_project: false,
     });
     SelectedBase {
         descriptor_sha256: "b".repeat(64),
@@ -431,8 +429,6 @@ fn each_failed_condition_makes_the_use_full() {
         with(&|b| b.descriptor.generation = None),
         with(&|b| b.settings_sha256 = Some("t".repeat(64))),
         with(&|b| b.settings_sha256 = None),
-        // #1979: the base's evidence was joined as another number of projects.
-        with(&|b| b.descriptor.generation.as_mut().unwrap().single_project = true),
     ];
     for base in &identity {
         assert_eq!(full(facts(&ours, Some(base))), "base identity", "{base:?}");
@@ -520,13 +516,6 @@ fn project_references_keep_scip_typescript_on_its_batch_command() {
         ),
         Some(PROJECT_REFERENCES)
     );
-    // #1979: only an empty list says that the run is of one project.
-    assert!(single_project(&row, &[references(json!([]))]));
-    assert!(!single_project(
-        &row,
-        &[references(json!(["a/tsconfig.json"]))]
-    ));
-    assert!(!single_project(&row, &[]));
 }
 
 // --- scip-java's driver (#1547) ---

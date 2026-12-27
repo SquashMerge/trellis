@@ -928,8 +928,6 @@ pub(super) struct StagedSide<'a> {
     rev: u8,
     side: u8,
     filtered: bool,
-    /// The batch, and its base, say that they come from one TypeScript project (#1979).
-    single_project: bool,
     document: Option<native::DocumentKey>,
     local_claims: Option<Rc<DocumentClaims>>,
     local_group: Option<Rc<DocGroup>>,
@@ -1716,24 +1714,6 @@ impl<'a> JoinStore for StagedSide<'a> {
             .conn
             .prepare_cached(crate::store::staging::SHARED_AT_DESTINATION)?
             .query_row([&claim.captured_proof_id], |row| row.get(0))?)
-    }
-
-    fn uncertain_name(&self, document: &native::DocumentKey, symbol: &str) -> Result<bool> {
-        self.ctx.charge(1)?;
-        if !super::keys::made_up_name(symbol) {
-            return Ok(false);
-        }
-        let definitions = self
-            .ctx
-            .conn
-            .prepare_cached(crate::store::staging::FIRST_DEFINITIONS)?
-            .query_map([symbol], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
-        Ok(super::keys::uncertain_definitions(
-            &definitions,
-            &(document.language.clone(), document.path.clone()),
-            self.single_project,
-        ))
     }
 
     fn symbol_kind(&self, language: &str, path: &str, symbol: &str) -> Result<Option<i64>> {
@@ -3846,8 +3826,6 @@ fn build_join<'a>(
 ) -> StagedJoin<'a> {
     let descriptor = parts.descriptor;
     let destination_rev = if shared { 0 } else { 1 };
-    // A delta's base says the same (`semantic_batch::delta`).
-    let single_project = descriptor.single_project();
     let side = |reader, header, rev, side, filtered| StagedSide {
         ctx,
         reader,
@@ -3855,7 +3833,6 @@ fn build_join<'a>(
         rev,
         side,
         filtered,
-        single_project,
         document: None,
         local_claims: None,
         local_group: None,

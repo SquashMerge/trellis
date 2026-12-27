@@ -22,7 +22,7 @@ use support::{
 };
 
 use crate::semantic_batch_support;
-use semantic_batch_support::{BatchFixture, DocSpec, edit_scip, sha256, uniform_workspace};
+use semantic_batch_support::{BatchFixture, edit_scip, sha256, uniform_workspace};
 
 const LANGUAGES: [&str; 4] = ["java", "rust", "python", "javascript"];
 /// Many multiples of the 100 ms and 200 ms intervals the tests configure.
@@ -40,7 +40,7 @@ fn fast() -> Vec<(String, String)> {
     intervals(json!({"debounceMs": 100, "stableMs": 100}))
 }
 
-fn index_db(checkout: &Checkout) -> PathBuf {
+pub(crate) fn index_db(checkout: &Checkout) -> PathBuf {
     use trellis::store::topology::{TopologyRoots, WorkspaceIdentity};
     let roots =
         TopologyRoots::isolated_for_tests(cache_dir(&checkout.home), data_dir(&checkout.home));
@@ -781,53 +781,4 @@ fn a_stop_during_a_pickup_import_leaves_its_request_for_the_next_daemon() {
         support::request_state(&checkout, &id).as_deref() == Some("done")
     });
     stop_daemon(&checkout.home);
-}
-
-/// #1979: an artifact doesn't say how many projects it came from, so a pickup leaves the use of a
-/// name that scip-typescript made up in another document without a target, and reports it. The
-/// document that defines the name keeps its own use.
-#[test]
-fn pickup_reports_uses_of_made_up_names_from_other_documents() {
-    let checkout = start_checkout(
-        |root| {
-            fs::write(
-                root.join("data.js"),
-                "function open(){ }\nfunction own(){ open(); }\n",
-            )
-            .unwrap();
-            fs::write(root.join("use.js"), "function use(){ open(); }\n").unwrap();
-        },
-        &[],
-    );
-    let (tripwire, _) = tripwire_dir(checkout.temp.path());
-    let name = "scip-typescript npm p 1.0.0 `data.js`/k0:open().";
-    let docs = [
-        DocSpec::new("data.js")
-            .occurrence(&[0, 9, 13], &[], name, 1)
-            .symbol(name, 17, &[])
-            .occurrence(&[1, 16, 20], &[], name, 0),
-        DocSpec::new("use.js").occurrence(&[0, 16, 20], &[], name, 0),
-    ];
-    let bytes = BatchFixture::from_published(&index_db(&checkout), &checkout.root)
-        .reference("scip-typescript")
-        .scip_bytes("javascript", &docs);
-    let artifact = checkout.temp.path().join("index.scip");
-    fs::write(&artifact, bytes).unwrap();
-    let output = checkout
-        .cli()
-        .env("PATH", format!("{}:/usr/bin:/bin", tripwire.display()))
-        .args(["producer", "pickup", "--workspace"])
-        .arg(&checkout.root)
-        .args(["--producer", "scip-typescript", "--artifact"])
-        .arg(&artifact)
-        .output()
-        .unwrap();
-    crate::child::assert_cli_success_with(
-        &output,
-        "producer pickup set",
-        Some(&checkout.daemon_stderr()),
-    );
-    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let text = reply.to_string();
-    assert!(text.contains(r#""uncertainUses":1"#), "{text}");
 }
