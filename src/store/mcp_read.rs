@@ -847,7 +847,7 @@ impl EvidenceResponse {
 
     /// #1688: the documents of a file-level references answer whose uncovered source could
     /// hold another of its sites, at the answer's own pin.
-    pub(crate) fn architecture_reference_gaps(
+    pub fn architecture_reference_gaps(
         &self,
         pin: IndexPin,
         documents: &[DocumentKey],

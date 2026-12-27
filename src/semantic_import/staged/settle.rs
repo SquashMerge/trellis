@@ -45,6 +45,8 @@ pub(super) struct DocumentOutcome {
     pub(super) matched: u64,
     pub(super) ambiguous: u64,
     pub(super) opaque_gaps: [u64; 4],
+    /// Uses of made-up names (#1979); 0 for a witnessed settlement, which reads no claims.
+    pub(super) uncertain_uses: u64,
     /// The stored provenance template the document's provenance rows share, if it has any.
     pub(super) provenance: Option<String>,
 }
@@ -847,6 +849,7 @@ impl StagedJoin<'_> {
                 &destination.diagnostics,
                 doc,
             ),
+            uncertain_uses: captured.uncertain_uses.values().sum(),
             ..DocumentOutcome::default()
         };
         // Raw proofs that published a fact, by evidence kind, and every claim's final outcome.

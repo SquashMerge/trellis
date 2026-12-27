@@ -13,8 +13,8 @@ configured filters, fsmonitor, credential helpers or diff programs.
 
 ## Reader
 
-The reader uses exact-version-pinned `git2` 0.21.0 with vendored libgit2 and no
-network features. `Cargo.lock` pins `libgit2-sys` 0.18.8+1.9.7 (libgit2 1.9.7). It uses libgit2's built-in content conversions only. External filter
+The reader uses exact-version-pinned `git2` 0.22.0 with vendored libgit2 and no
+network features. `Cargo.lock` pins `libgit2-sys` 0.19.0+2.0.0 (libgit2 2.0.0). It uses libgit2's built-in content conversions only. External filter
 registration and transport/credential callbacks are not enabled. For paths with
 custom filters (for example Git LFS), the comparison is of stored/worktree bytes
 with those external transformations omitted; it does not claim native Git

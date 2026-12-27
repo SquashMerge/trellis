@@ -1071,7 +1071,7 @@ impl World {
 }
 
 /// The per-language claim tallies of a report, by language name.
-fn report_tallies(report: &Value) -> std::collections::BTreeMap<String, [u64; 5]> {
+fn report_tallies(report: &Value) -> std::collections::BTreeMap<String, [u64; 6]> {
     report["languages"]
         .as_array()
         .unwrap()
@@ -1086,6 +1086,7 @@ fn report_tallies(report: &Value) -> std::collections::BTreeMap<String, [u64; 5]
                     count("skipped"),
                     count("ambiguous"),
                     count("unsupported"),
+                    count("uncertainUses"),
                 ],
             )
         })
@@ -3031,6 +3032,110 @@ fn lookup_staged_row_and_output_limits_are_typed() {
     join(&limits, &mut budget).unwrap();
     let error = join(&limits, &mut budget).map(|_| ()).unwrap_err();
     assert_eq!(detail(&error), "lookup steps");
+}
+
+/// #1979: both join stores leave the uses of a made-up name without a target, also in the document
+/// that defines it, and agree on the count and on the gap of `box["solo"]()`. A file that was
+/// edited or deleted since the run counts no uses.
+#[test]
+fn both_joins_leave_a_made_up_name_without_a_target() {
+    let symbol = "scip-typescript npm p 1.0.0 src/`A.js`/x0:solo().";
+    for changed in [None, Some("edited"), Some("deleted")] {
+        let world = world(|root| {
+            write_files(
+                root,
+                &[
+                    ("src/A.js", "function solo(){ solo(); }\n"),
+                    ("src/B.js", "solo(); box[\"solo\"]();\n"),
+                ],
+            )
+        });
+        let docs = vec![
+            DocSpec::new("src/A.js")
+                .occurrence(&[0, 9, 13], &[], symbol, 1)
+                .occurrence(&[0, 17, 21], &[], symbol, 0)
+                .symbol(symbol, 17, &[]),
+            DocSpec::new("src/B.js")
+                .occurrence(&[0, 0, 4], &[], symbol, 0)
+                .occurrence(&[0, 12, 18], &[], symbol, 0),
+        ];
+        let descriptor = one_artifact_per_language(&world, vec![("javascript", docs)]);
+        if let Some(change) = changed {
+            let used = world.root.join("src/B.js");
+            if change == "edited" {
+                fs::write(used, "solo(); // edited\n").unwrap();
+            } else {
+                fs::remove_file(used).unwrap();
+            }
+            world.republish();
+        }
+        let mutations = DestinationMutations::default();
+        let (mut admitted, joined, _) = world
+            .join_with(&descriptor, &BatchLimits::PRODUCTION, mutations)
+            .unwrap();
+        let staged = testing::staged_publication(&mut admitted).unwrap();
+        let rejoined = world.memory_rejoin(&descriptor, mutations).unwrap();
+        let case = format!("{changed:?}");
+        assert_same_publication(&staged, &rejoined.publication, &case);
+        let tallies = report_tallies(&rejoined.report);
+        assert_eq!(report_tallies(joined.report()), tallies, "{case}");
+        let kept = changed.is_none();
+        assert_eq!(tallies["javascript"][5], if kept { 3 } else { 1 }, "{case}");
+        assert!(!staged.call_bindings.is_empty(), "{case}");
+        for call in &staged.call_bindings {
+            assert_eq!(call.resolution, Resolution::Unresolved, "{case}: {call:?}");
+        }
+        let gaps = staged
+            .coverage
+            .iter()
+            .filter(|row| {
+                row.reasons
+                    .as_ref()
+                    .is_some_and(|reasons| reasons.other == 1)
+            })
+            .count();
+        assert_eq!(gaps, usize::from(kept), "{case}");
+    }
+}
+
+/// #1979: each name at a place in a type asks whether it is the only one there. The answer copies
+/// no names, so twice as many names copy at most about twice as many, not four times.
+#[test]
+fn many_names_at_one_type_copy_linear_work() {
+    let copied = |names: usize| {
+        let world = world(|root| {
+            write_files(
+                root,
+                &[("src/T.js", "class Foo { }\nclass T extends Foo { }\n")],
+            )
+        });
+        let mut doc = DocSpec::new("src/T.js");
+        for name in 0..names {
+            let symbol = format!("scip-typescript npm p 1.0.0 src/`C.js`/F{name}#");
+            doc = doc.occurrence(&[1, 16, 19], &[], &symbol, 0);
+        }
+        let descriptor = one_artifact_per_language(&world, vec![("javascript", vec![doc])]);
+        trellis::semantic_import::take_copied_symbols_for_tests();
+        let (mut admitted, _, _) = world
+            .join_with(
+                &descriptor,
+                &BatchLimits::PRODUCTION,
+                DestinationMutations::default(),
+            )
+            .unwrap();
+        let copied = trellis::semantic_import::take_copied_symbols_for_tests();
+        let staged = testing::staged_publication(&mut admitted).unwrap();
+        let of_type = staged
+            .references
+            .iter()
+            .any(|row| row.roles.contains(&trellis::semantic_evidence::Role::Type));
+        (copied, of_type)
+    };
+    // The place is a type's: one name there gets the role, which several names don't.
+    assert!(copied(1).1);
+    let [(some, several), (twice, _)] = [200, 400].map(copied);
+    assert!(!several);
+    assert!(twice <= 3 * some, "{some} for 200 names, {twice} for 400");
 }
 
 #[test]

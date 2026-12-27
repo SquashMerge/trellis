@@ -440,6 +440,7 @@ pub(super) struct MemoryJoinIndex {
     declarations: BTreeMap<ScopedKey, BTreeSet<(native::DocumentKey, String)>>,
     callables: BTreeMap<(native::DocumentKey, String), TargetCallable>,
     type_uses: BTreeMap<(native::DocumentKey, usize, usize), BTreeSet<String>>,
+    uncertain_places: BTreeSet<(native::DocumentKey, usize, usize)>,
     occurrences: Vec<OccurrenceRow>,
     relationships: BTreeMap<(String, String), Vec<RelationshipRow>>,
     relationship_endpoints: BTreeMap<(String, String, String, String), Vec<RelationshipRow>>,
@@ -565,6 +566,40 @@ impl DocumentJoinState for MemoryJoinIndex {
             .get(&(document.clone(), start, end))
             .cloned()
             .unwrap_or_default())
+    }
+
+    fn only_type_use(
+        &self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
+        symbol: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .type_uses
+            .get(&(document.clone(), start, end))
+            .is_some_and(|symbols| symbols.len() == 1 && symbols.contains(symbol)))
+    }
+
+    fn put_uncertain_place(
+        &mut self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
+    ) -> Result<()> {
+        self.uncertain_places.insert((document.clone(), start, end));
+        Ok(())
+    }
+
+    fn uncertain_place(
+        &self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
+    ) -> Result<bool> {
+        Ok(self
+            .uncertain_places
+            .contains(&(document.clone(), start, end)))
     }
 
     fn put_occurrence(&mut self, row: OccurrenceRow) -> Result<()> {
@@ -863,6 +898,14 @@ impl JoinSink for MemoryJoinSink {
             .or_default()
             .insert(code.into());
         Ok(())
+    }
+
+    fn uncertain_use(&mut self, language: &str) {
+        *self
+            .facts
+            .uncertain_uses
+            .entry(language.to_owned())
+            .or_default() += 1;
     }
 }
 

@@ -65,8 +65,6 @@ pub(crate) use staged::cursor_sql as staged_cursor_sql;
 pub use staged::join_staged;
 #[cfg(feature = "test-support")]
 pub(crate) use staged::target_callable_sql as staged_target_callable_sql;
-#[cfg(feature = "test-support")]
-pub use work::take_gap_ranges_read_for_tests;
 #[cfg(test)]
 use work::{COMPLEXITY_WORK, ComplexityWork};
 #[cfg(feature = "test-support")]
@@ -79,6 +77,8 @@ pub(crate) use work::{
     note_witness_proof_read, publication_work, publication_work_checkpoint, reset_publication_work,
     restore_publication_work,
 };
+#[cfg(feature = "test-support")]
+pub use work::{take_copied_symbols_for_tests, take_gap_ranges_read_for_tests};
 
 /// How a call's exact bound target declaration can be called, measured from its native
 /// declaration (owner rulings 2026-10-30, #470, and 2026-10-31, #557). Python and a Rust
