@@ -147,6 +147,7 @@ class PackageProjects {
     this.authoredRoots = new Set();
     this.reserved = new Set();
     this.outside = new Set();
+    this.fatalFailure = undefined;
     this.report = {
       version: 1,
       authored: null,
@@ -177,6 +178,40 @@ class PackageProjects {
     for (const source of program.getSourceFiles()) this.observeFile(source.fileName);
   }
 
+  rememberFatal(error) {
+    if (fatal(error)) this.fatalFailure ??= error;
+  }
+
+  throwIfFatal() {
+    if (this.fatalFailure) throw this.fatalFailure;
+  }
+
+  // TypeScript turns read/stat/directory exceptions into missing inputs; Packages.js turns
+  // manifest exceptions into anonymous identities. Observe beneath those catches for just
+  // this synchronous phase, without changing their ordinary errors or successful results.
+  withFatalReads(action) {
+    const driver = this;
+    const originals = new Map();
+    try {
+      for (const name of ['readFileSync', 'statSync', 'lstatSync', 'readdirSync', 'existsSync']) {
+        const original = fs[name];
+        originals.set(name, original);
+        fs[name] = function (...args) {
+          try {
+            return original.apply(this, args);
+          } catch (error) {
+            driver.rememberFatal(error);
+            throw error;
+          }
+        };
+      }
+      return action();
+    } finally {
+      for (const [name, original] of originals) fs[name] = original;
+      this.throwIfFatal();
+    }
+  }
+
   // Every hook forwards the same receiver, arguments and result. In particular, the stock
   // compiler host and cache objects are left alone. A root file is reserved even without a
   // document, and outside reads survive a subsequently failed program or skipped package.
@@ -196,7 +231,8 @@ class PackageProjects {
       try {
         return fileIndex.apply(this, args);
       } catch (error) {
-        broken ??= error;
+        driver.rememberFatal(error);
+        if (!fatal(error)) broken ??= error;
         throw error;
       }
     };
@@ -215,7 +251,7 @@ class PackageProjects {
       this.files.FileIndexer.prototype.index = fileIndex;
       this.indexer.ProjectIndexer = this.Stock;
     }
-    if (broken && fatal(broken)) throw broken;
+    this.throwIfFatal();
     if (fs.existsSync(options.output)) {
       this.report.authored = 'documents';
     } else {
@@ -230,8 +266,10 @@ class PackageProjects {
 
   readConfig(file, system = this.ts.sys) {
     const { config, error } = this.ts.readConfigFile(file, system.readFile);
+    this.throwIfFatal();
     if (error) throw new Skip('config', this.diagnostic(error));
     const parsed = this.ts.parseJsonConfigFileContent(config, system, path.dirname(file));
+    this.throwIfFatal();
     // Empty files and no inputs are valid package projects, not compiler failures.
     const bad = parsed.errors.find((diagnostic) => diagnostic.code !== 18003 && diagnostic.code !== 18002);
     if (bad) {
@@ -314,6 +352,7 @@ class PackageProjects {
     } finally {
       console.error = log;
     }
+    this.throwIfFatal();
     return into;
   }
 
@@ -390,10 +429,12 @@ class PackageProjects {
         projectDisplayName: path.relative(this.root, file),
         writeIndex,
       }, { sources: new Map(), parsedCommandLines: new Map() });
+      this.throwIfFatal();
       this.observeProgramFiles(run.program);
       // Construct the complete program, but emit only effective roots belonging to this member.
       run.config = { ...config, fileNames: wanted };
       run.index();
+      this.throwIfFatal();
       if (this.fileFailure) throw this.fileFailure;
       for (const source of wanted) added.add(real(source));
     }
@@ -412,6 +453,7 @@ class PackageProjects {
   }
 
   commitPackage(member, result, output) {
+    this.throwIfFatal();
     if (!result.documents) {
       this.report.nothingToAdd++;
       return;
@@ -421,6 +463,7 @@ class PackageProjects {
       if (fs.existsSync(output)) fs.copyFileSync(output, temporary, fs.constants.COPYFILE_EXCL);
       else fs.writeFileSync(temporary, this.header(), { flag: 'wx' });
       for (const chunk of result.chunks) fs.appendFileSync(temporary, chunk);
+      this.throwIfFatal();
       fs.renameSync(temporary, output);
     } finally {
       removeFile(temporary);
@@ -430,6 +473,7 @@ class PackageProjects {
   }
 
   runPackages(options) {
+    this.throwIfFatal();
     if (this.report.authored === 'invalid') return;
     this.captured = this.capturedIdentities();
     this.installOverlay();
@@ -445,7 +489,8 @@ class PackageProjects {
       try {
         return fileIndex.apply(this, args);
       } catch (error) {
-        driver.fileFailure ??= error;
+        driver.rememberFatal(error);
+        if (!fatal(error)) driver.fileFailure ??= error;
         throw error;
       }
     };
@@ -457,7 +502,8 @@ class PackageProjects {
         try {
           result = this.indexPackage(member, options);
         } catch (error) {
-          if (fatal(error)) throw error;
+          this.rememberFatal(error);
+          this.throwIfFatal();
           this.report.skipped.push([member, error instanceof Skip ? error.reason : 'failed', detail(error, this.root)]);
           continue;
         }
@@ -472,9 +518,11 @@ class PackageProjects {
   }
 
   writeReport() {
+    this.throwIfFatal();
     const temporary = `${reportFile}.${process.pid}.tmp`;
     try {
       fs.writeFileSync(temporary, JSON.stringify(this.report, null, 1), { flag: 'wx' });
+      this.throwIfFatal();
       fs.renameSync(temporary, reportFile);
     } finally {
       removeFile(temporary);
@@ -503,8 +551,8 @@ try {
   removeFile(reportFile);
   const driver = new PackageProjects(validated);
   driver.cli.mainCommand((projects, options) => {
-    driver.indexAuthored(projects, options);
-    driver.runPackages(options);
+    driver.withFatalReads(() => driver.indexAuthored(projects, options));
+    driver.withFatalReads(() => driver.runPackages(options));
     driver.writeReport(); // Last: only a complete run has a usable report.
   }).parse(['node', launcher, ...args]);
 } catch (error) {

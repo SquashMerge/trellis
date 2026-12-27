@@ -9,7 +9,7 @@ const { createRequire } = require('node:module');
 const { spawnSync } = require('node:child_process');
 
 const [, , mode, launcher, driver, contract, scratch, resultFile] = process.argv;
-assert.ok(mode === 'ported' || mode === 'c22', 'select ported or c22');
+assert.ok(['ported', 'c22', 'c22-resource'].includes(mode), 'select ported, c22 or c22-resource');
 const load = createRequire(fs.realpathSync(launcher));
 const producer = load('../package.json').version;
 const typescript = load('typescript').version;
@@ -769,8 +769,10 @@ function check(id, name, assertion) {
 if (mode === 'ported') {
   for (const entry of cases) check(entry.id, entry.name, () => checkCase(entry));
   if (failed === 0) assert.deepEqual(completed, expectedIds, 'actual completed case IDs');
-} else {
+} else if (mode === 'c22') {
   runC22();
+} else {
+  runC22Resources();
 }
 
 write(resultFile, {
@@ -871,4 +873,201 @@ fs[${JSON.stringify(operation)}] = function (file, ...args) {
       assert.equal(fs.readdirSync(suite).some((name) => name.startsWith(`${id}.report.json.`)), false);
     });
   }
+  runC22Resources();
+}
+
+// Keep this selectable independently for a negative control against a supplied older driver.
+// Both the full C22 selector and this small group use the same fixtures and assertions.
+// node package_projects_raw.cjs c22-resource LAUNCHER DRIVER CONTRACT SCRATCH RESULT
+function runC22Resources() {
+  const faults = [
+    { id: 'C22-candidate-config-ENOMEM', kind: 'typescript', target: 'packages/a/tsconfig.json' },
+    { id: 'C22-candidate-source-ENOMEM', kind: 'typescript', target: 'packages/a/one.ts', buffered: true },
+    { id: 'C22-candidate-manifest-ENOMEM', kind: 'package-manifest', target: 'packages/a/package.json' },
+    { id: 'C22-captured-identity-ENOMEM', kind: 'captured-identity', target: 'packages/a/package.json' },
+    { id: 'C22-outside-identity-ENOMEM', kind: 'outside-identity', outside: true, buffered: true },
+    { id: 'C22-authored-files-ordinary-then-ENOMEM', kind: 'authored-files' },
+    { id: 'C22-package-files-ordinary-then-ENOMEM', kind: 'package-files', buffered: true },
+  ];
+  const ids = [
+    'C22-candidate-config-ENOMEM',
+    'C22-candidate-source-ENOMEM',
+    'C22-candidate-manifest-ENOMEM',
+    'C22-captured-identity-ENOMEM',
+    'C22-outside-identity-ENOMEM',
+    'C22-authored-files-ordinary-then-ENOMEM',
+    'C22-package-files-ordinary-then-ENOMEM',
+  ];
+  assert.deepEqual(faults.map((fault) => fault.id), ids, 'closed resource-fault inventory');
+  const start = completed.length;
+  const failures = failed;
+  for (const fault of faults) {
+    check(fault.id, 'swallowed resource failure is fatal, independently of ordinary file errors', () => {
+      const tree = { ...shop };
+      if (fault.kind === 'authored-files') {
+        tree['tsconfig.json'] = { files: ['root.ts', 'first.ts', 'second.ts'] };
+        tree['first.ts'] = fn('first');
+        tree['second.ts'] = fn('second');
+      } else if (fault.kind === 'package-files') {
+        tree['packages/a/tsconfig.json'] = {
+          extends: 'preset/tsconfig.json',
+          references: [{ path: './tsconfig.lib.json' }],
+          files: ['first.ts', 'second.ts'],
+        };
+        tree['packages/a/first.ts'] = fn('first');
+        tree['packages/a/second.ts'] = fn('second');
+      }
+      const prepared = prepare({ id: fault.id, tree, table: { contractTable: 'table-valid.json' } });
+      const preload = path.join(prepared.input, 'resource-fault.cjs');
+      const log = path.join(prepared.input, 'resource-fault.jsonl');
+      write(preload, resourceFaultPreloader());
+      const target = fault.outside
+        ? path.join(suite, 'node_modules/@types/zed/package.json')
+        : fault.target ? path.join(prepared.root, fault.target) : '';
+      const result = runDriver(prepared, {}, ['--require', preload], {
+        TRELLIS_RAW_FAULT_KIND: fault.kind,
+        TRELLIS_RAW_FAULT_TARGET: target,
+        TRELLIS_RAW_FAULT_LOG: log,
+      });
+      assert.ok(fs.existsSync(log), `fault was not reached: ${result.stderr}`);
+      const events = fs.readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+      let firstFault;
+      if (fault.kind.endsWith('-files')) {
+        const errors = events.filter((event) => event.event === 'ordinary-file' || event.event === 'fatal-file');
+        assert.deepEqual(errors.map((event) => event.event), ['ordinary-file', 'fatal-file'],
+          'ordinary error really precedes the fatal one');
+        assert.ok(errors.every((event) => event.stack.includes('ProjectIndexer.js')),
+          'both exceptions originate inside the upstream catch-and-continue loop');
+        assert.equal((result.stderr.match(/unexpected error indexing project root/g) || []).length, 2,
+          'upstream logs and swallows both file errors');
+        firstFault = events.indexOf(errors[0]);
+      } else {
+        const reads = events.filter((event) => event.event === 'read-ENOMEM');
+        assert.ok(reads.length > 0, 'ENOMEM was injected in the selected read');
+        const swallowed = events.filter((event) => event.event === 'typescript-swallowed'
+          || event.event === 'packages-swallowed');
+        assert.ok(swallowed.length > 0, 'upstream reader returned its missing/anonymous fallback');
+        if (fault.kind === 'typescript') {
+          assert.ok(reads.every((event) => event.stack.includes('typescript.js')));
+          assert.ok(swallowed.every((event) => event.event === 'typescript-swallowed' && event.missing === true));
+        } else {
+          assert.ok(reads.every((event) => event.stack.includes('Packages.js')));
+          assert.ok(swallowed.every((event) => event.event === 'packages-swallowed'
+            && event.symbol === 'scip-typescript npm . . '));
+        }
+        firstFault = events.indexOf(reads[0]);
+      }
+      if (fault.buffered || fault.kind === 'authored-files') {
+        const file = fault.buffered ? 'packages/a/lib.ts' : 'root.ts';
+        const indexed = events.findIndex((event) =>
+          event.event === 'indexed-file' && event.file === file && event.occurrences > 0);
+        assert.ok(indexed >= 0 && indexed < firstFault,
+          'a prior file/project succeeded before the fatal failure');
+      }
+      assert.equal(events.find((event) => event.event === 'read-observers-restored')?.restored, true,
+        'phase-scoped filesystem observers are restored on fatal exit');
+      console.log(`fault-evidence ${fault.id}: ${events.map((event) => event.event).join(', ')}`);
+      assert.equal(result.status, 1, 'fatal resource failures exit 1');
+      assert.equal(fs.existsSync(prepared.report), false, 'fatal resource failure has no usable report');
+      assert.deepEqual(readIndex(prepared.output).documents.map((document) => document.relative_path),
+        ['root.ts'], 'authored output is kept, but no failed package document is committed');
+    });
+  }
+  if (failed === failures) assert.deepEqual(completed.slice(start), ids, 'all resource-fault cases executed');
+}
+
+function resourceFaultPreloader() {
+  return String.raw`
+'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const Module = require('node:module');
+const kind = process.env.TRELLIS_RAW_FAULT_KIND;
+const log = process.env.TRELLIS_RAW_FAULT_LOG;
+const target = process.env.TRELLIS_RAW_FAULT_TARGET;
+const targets = target ? new Set([path.resolve(target), fs.realpathSync(target)]) : new Set();
+const root = process.cwd();
+Error.stackTraceLimit = 40;
+const record = (event, fields = {}) => fs.appendFileSync(log, JSON.stringify({ event, ...fields }) + '\n');
+const matches = (file) => typeof file === 'string' && targets.has(path.resolve(file));
+let pendingTypescript = false;
+let pendingPackages = false;
+const readFileSync = fs.readFileSync;
+fs.readFileSync = function (file, ...args) {
+  if (matches(file)) {
+    const stack = new Error().stack;
+    const inPackages = stack.includes('Packages.js');
+    const selected = kind === 'typescript' ? stack.includes('typescript.js')
+      : kind === 'package-manifest' ? inPackages && stack.includes('FileIndexer.js')
+      : kind === 'captured-identity' ? inPackages && stack.includes('capturedIdentities')
+      : kind === 'outside-identity' ? inPackages && stack.includes('checkPackageIdentities')
+      : false;
+    if (selected) {
+      pendingTypescript = kind === 'typescript';
+      pendingPackages = kind !== 'typescript';
+      record('read-ENOMEM', { stack });
+      throw Object.assign(new Error('injected ENOMEM read'), { code: 'ENOMEM' });
+    }
+  }
+  return readFileSync.call(this, file, ...args);
+};
+const load = Module._load;
+const systems = new WeakSet();
+const packages = new WeakSet();
+const indexers = new WeakSet();
+Module._load = function (request, ...args) {
+  const loaded = load.call(this, request, ...args);
+  if (request === 'typescript' && loaded.sys && !systems.has(loaded.sys)) {
+    systems.add(loaded.sys);
+    const read = loaded.sys.readFile;
+    loaded.sys.readFile = function (file, ...args) {
+      const result = read.call(this, file, ...args);
+      if (matches(file) && pendingTypescript) {
+        pendingTypescript = false;
+        record('typescript-swallowed', { missing: result === undefined });
+      }
+      return result;
+    };
+  }
+  if (/Packages$/.test(request) && loaded.Packages && !packages.has(loaded.Packages)) {
+    packages.add(loaded.Packages);
+    const symbol = loaded.Packages.prototype.symbol;
+    loaded.Packages.prototype.symbol = function (file, ...args) {
+      const result = symbol.call(this, file, ...args);
+      if (matches(path.join(file, 'package.json')) && pendingPackages) {
+        pendingPackages = false;
+        record('packages-swallowed', { symbol: result.value });
+      }
+      return result;
+    };
+  }
+  if (/FileIndexer$/.test(request) && loaded.FileIndexer && !indexers.has(loaded.FileIndexer)) {
+    indexers.add(loaded.FileIndexer);
+    const index = loaded.FileIndexer.prototype.index;
+    loaded.FileIndexer.prototype.index = function (...args) {
+      const file = path.relative(root, this.input.path);
+      const prefix = kind === 'authored-files' ? '' : kind === 'package-files' ? 'packages/a/' : null;
+      if (prefix !== null && file === prefix + 'first.ts') {
+        record('ordinary-file', { file, stack: new Error().stack });
+        throw new Error('injected ordinary file failure');
+      }
+      if (prefix !== null && file === prefix + 'second.ts') {
+        record('fatal-file', { file, stack: new Error().stack });
+        throw Object.assign(new Error('injected ENOMEM file failure'), { code: 'ENOMEM' });
+      }
+      const result = index.apply(this, args);
+      record('indexed-file', { file, occurrences: this.document.occurrences.length });
+      return result;
+    };
+  }
+  return loaded;
+};
+const reads = ['readFileSync', 'statSync', 'lstatSync', 'readdirSync', 'existsSync'];
+const observers = new Map(reads.map((name) => [name, fs[name]]));
+process.once('exit', () => {
+  record('read-observers-restored', {
+    restored: [...observers].every(([name, original]) => fs[name] === original),
+  });
+});
+`;
 }
