@@ -24,9 +24,9 @@ Two limits matter even with a producer: [Rust macro evidence](known-limitations.
 
 ## Frameworks and HTTP boundaries
 
-Trellis reads the registration patterns below from source when it has at least two detected or [authored app candidates](architecture-view.md#apps-and-http-interfaces-data-and-extraction-784-788), or a resource rule needs HTTP evidence. In a one-app checkout without such a rule, an empty endpoint list can mean extraction did not run.
+Trellis reads the registration patterns below from source when it has at least two detected or [authored app candidates](architecture-view.md#apps-and-http-interfaces-data-and-extraction-784-788), or when a resource rule needs HTTP evidence: a `[[centralize]]` rule or an access rule that selects an endpoint. Explore lists production routes and production client sites. Resource rules can also read test calls, but those are kept separate and do not appear in the endpoint inventory. In a one-app checkout without such a rule, an empty endpoint list can mean extraction did not run.
 
-Trellis matches recognized clients and routes by method and path, leaving ties unresolved. Sequence can show a boundary hop when the client and handler are assigned to different apps. These are **structural matches**, not proof that a request was sent or that a deployment routed it there. Code that constructs a route, mount, or client target at runtime may not match.
+Trellis matches recognized clients and routes by method and path. Ties among the best-ranked extracted routes remain unresolved. Sequence can show a boundary hop when the client and handler are assigned to different apps. These are **structural matches**, not proof that a request was sent or that a deployment routed it there. Code that constructs a route, mount, or client target at runtime may not match.
 
 ### Server routes
 
@@ -48,7 +48,7 @@ Trellis matches recognized clients and routes by method and path, leaving ties u
 | JavaScript / TypeScript | `fetch("/health")`, axios, and supported request wrappers, including [wrappers configured in `.trellis/rules.toml`](architecture-view.md#apps-and-http-interfaces-data-and-extraction-784-788). | [Client extraction and matching](../src/interfaces/js_tests.rs) |
 | Python | `requests.get`, `httpx.get`, and other supported calls with readable methods and paths. | [Python client matches](../src/interfaces/python_tests.rs) |
 | Java | JDK `HttpRequest.newBuilder` and supported Spring `RestTemplate` / `WebClient` calls. | [Java client matches](../src/interfaces/java_tests.rs) |
-| Rust | `reqwest::get` and supported `ureq` and `hyper` request forms. | [Rust client sites](../src/interfaces/rust_client_tests.rs) |
+| Rust | `reqwest::get` and supported `ureq` and `hyper` request forms. | [`reqwest_calls_match_actix_routes`](../src/interfaces/calls.rs), [Rust client sites](../src/interfaces/rust_client_tests.rs) |
 
 An endpoint may show a handler span rather than a named function. A client or server site with no match is not proof that the endpoint is unused or unreachable. For the matching rules and constraints, see the [HTTP interface contract](architecture-view.md#apps-and-http-interfaces-data-and-extraction-784-788) and the [matched and one-sided MCP fixture](../tests/mcp/apps.rs).
 
@@ -59,15 +59,17 @@ An endpoint may show a handler span rather than a named function. A client or se
 ## Check your checkout
 
 1. From the checkout, run `trellis producer doctor` to check the producer and prerequisites. **Ready** means the producer can be used; it does not mean an index was imported or is fresh. Follow the [producer setup](quickstart.md#5-add-semantic-evidence) if you need semantic bindings.
-2. Call [`trellis_explore`](mcp-tools.md#trellis_explore) with `{"schemaVersion":1,"kind":"workspace","target":"."}` to see detected languages, apps, and the state of semantic evidence. To inspect semantic evidence from the terminal, use `trellis status`; it is not an app inventory. The [status guide](quickstart.md#7-read-the-results) explains the coverage and freshness labels.
-3. To list HTTP evidence, use `{"schemaVersion":1,"kind":"workspace","target":".","aspects":["endpoints"],"detail":"full"}`. Check `meta.endpoints.query.extracted`: `false` means extraction did not run. Look here for `ANY` routes (for example Django or Next.js `pages/api`); a direct method-and-template lookup does not select `ANY` rows.
+2. Call [`trellis_explore`](mcp-tools.md#trellis_explore) with `{"schemaVersion":1,"kind":"workspace","target":"."}` to see detected languages, apps, and the state of semantic evidence. For `index_not_ready` or `building` on a cold checkout, follow the [retry guidance](mcp-tools.md#errors-and-what-to-do-next). To inspect semantic evidence from the terminal, use `trellis status`; it is not an app inventory. The [status guide](quickstart.md#7-read-the-results) explains the coverage and freshness labels.
+3. To list production HTTP evidence, use `{"schemaVersion":1,"kind":"workspace","target":".","aspects":["endpoints"],"detail":"full"}`. In the `endpoints` section of `data.sections`, check `meta.endpoints.query.extracted`: `false` means extraction did not run. Look here for `ANY` routes (for example Django or Next.js `pages/api`); a direct method-and-template lookup does not select `ANY` rows. The list defaults to 20 endpoint rows per page. Until the section's `page.nextOffset` is `null`, send the same request with that value as `offset` and the answer's `basis` as `expectedBasis`. A workspace row shows at most five `callSites`; compare the sample with `callSiteCount` to see whether more were found.
 4. For a route recorded with a concrete method, call Explore with that method and exact route template, for example:
 
    ```json
    {"schemaVersion":1,"kind":"endpoint","target":"GET /items/{id}","aspects":["endpoints"]}
    ```
 
-   Read the handler and client sites that were found, and check any unresolved or limited evidence before treating the list as exhaustive. For ordinary symbol queries, even `complete` with zero callers [does not prove the symbol is unused](known-limitations.md#what-complete-leaves-out).
+   The exact lookup shows the handler if known and at most 50 `callSites`. If `callSiteCount` exceeds the sample, request only the `callers` aspect for that endpoint to list its matched sites; follow that section's `page.nextOffset` with the same `expectedBasis` paging procedure. These are only the sites Trellis matched, not all possible runtime callers.
+
+   For ordinary symbol queries, [native call-list status](mcp-tools.md#how-a-list-of-calls-stands) explains `complete`, `listed`, `gaps`, and `reasons`. Those are not HTTP match statuses. Even `complete` with zero symbol callers [does not prove the symbol is unused](known-limitations.md#what-complete-leaves-out).
 
 If you use the browser, start with [Architecture, Sequence, or Files](quickstart.md#3-what-each-view-shows). See [platform and installation requirements](quickstart.md#1-install) separately from source-language support.
 
