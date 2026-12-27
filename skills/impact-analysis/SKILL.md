@@ -71,10 +71,14 @@ The list is a **name match, not proof**. Read each native caller's `bindingMatch
     parts.
   - `unverifiedInclude`: Trellis couldn't check where an `include!` with `OUT_DIR` leads; it may
     bring in more calls. Find out where it leads, or report that this wasn't checked.
-  - To find the files for `unreadSource` and `unverifiedInclude`, ask again with `detail:"full"` and
-    read `gaps`. It is only a sample: compare it with the reason's number.
+  - To find the files for `unreadSource` and `unverifiedInclude`, ask again with `detail:"full"`
+    at the same `basis` and read `gaps`. It is only a sample and can be empty. If it names fewer
+    files than the reason counts, look at the other includes that matter and at what they include.
+    For `unreadSource`, the file can be outside `paths`. For `unverifiedInclude`, look for includes
+    with `OUT_DIR`. Report what you couldn't check.
   - No answer names the files for `included` and `macroText`. Search the searched files for
-    `include!` or for macros, or narrow `paths` until the number tells you where they are.
+    `include!` or for macros. You can narrow `paths` to find an `included` file, but keep the file
+    that it includes in `paths`: without it, the reason can change to `unreadSource`.
   - `closureTarget`: ask about the function that contains the closure, if there is one.
   - `noFileSelected`: change `paths` so that they include a file in the function's language.
   - `basisNotPinned`: ask again with the first page's `basis` as `expectedBasis`, or start again

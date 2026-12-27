@@ -10,7 +10,11 @@
 could take that to mean that nothing else uses the function. The sentence is also not about `callees`,
 or about files that `paths` left out. It becomes:
 
-> A `callers` list with status `complete` needs no grep for more calls by that name in the files it searched, but it doesn't cover other uses, such as callbacks or calls by another name or from another language.
+> For a `complete` `callers` list, skip grep when you only need the measured calls by that name in the searched files. Search or trace other uses, such as callbacks or calls by another name or from another language.
 
-The rest of the block is unchanged. A rerun of `trellis install` updates a
-block written before.
+It says "measured calls" because a `complete` list can still miss a call by that name, for example
+when several modules load the same Rust file
+([known limitations](../../known-limitations.md#rust-files-that-several-modules-load), #1819).
+
+To keep the block short, "a change that crosses directories" becomes "a change across directories".
+The rest is unchanged. A rerun of `trellis install` updates a block written before.

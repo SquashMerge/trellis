@@ -2949,9 +2949,20 @@ fn an_unverified_out_dir_include_is_disclosed_whatever_wins() {
         completeness["note"]
             .as_str()
             .unwrap()
-            .contains("1 `OUT_DIR` include not verified (see gaps)")
+            .contains("1 file with unverified `OUT_DIR` includes")
     );
     assert!(!alone.to_string().contains("generated"), "{alone}");
+    // The number is of files, however many such includes a file has.
+    let twice = page_of(format!("{shape}{shape}"));
+    let completeness = &twice["data"]["completeness"];
+    assert_eq!(completeness["unverifiedIncludes"], 1, "{twice}");
+    assert!(
+        completeness["note"]
+            .as_str()
+            .unwrap()
+            .contains("1 file with unverified `OUT_DIR` includes"),
+        "{twice}"
+    );
     let mixed = page_of(format!("{shape}{literal}"));
     let completeness = &mixed["data"]["completeness"];
     assert_eq!(completeness["status"], "listed", "{mixed}");
@@ -2986,7 +2997,7 @@ fn an_unverified_out_dir_include_is_disclosed_whatever_wins() {
         completeness["note"]
             .as_str()
             .unwrap()
-            .contains("1 `OUT_DIR` include not verified (see gaps)"),
+            .contains("1 file with unverified `OUT_DIR` includes"),
         "{blocked}"
     );
     let blocker = page_of(computed.to_owned());

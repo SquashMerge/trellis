@@ -89,8 +89,9 @@ number fields are there only with their reason, except that a full answer always
 **One cause for each file.** For callers, a file counts for one cause, the first that applies, as in
 #1795. `unverifiedIncludes` is counted apart from that. So `unverifiedInclude` can stand beside a
 reason that makes the status `gaps`, and never turns that into `listed`. That it alone doesn't make
-the status `gaps` is the owner's ruling in #1795. If another `include!`, without `OUT_DIR`, leads to
-a captured file that was searched, that file's text was checked there.
+the status `gaps` is the owner's ruling in #1795. Trellis doesn't know where the `OUT_DIR` include
+leads. It still checks the text of every captured file in the search, whether or not an include names
+the file. The check doesn't cover text outside the search.
 
 **Candidates.** `gapCandidates` lists each file once, at the first place that Trellis reports for it,
 in path order: at most eight files and 2,048 bytes, as in #1795. The name can also be at other places
@@ -170,8 +171,9 @@ the pages may end at different rows:
   `coverageIncomplete`, `noFileSelected`, `observedOnly` and `unprovenSites` are no warnings anymore,
   and `noFileSelected` is no longer in the compact `limits`. Other warnings, such as
   `staleEvidence`, stay. Full answers keep `note` and the places in `gaps`, and
-  for callers also `causes` and `unverifiedIncludes`. The `note` names `OUT_DIR` includes that Trellis
-  couldn't check, also when another reason makes the status `gaps`.
+  for callers also `causes` and `unverifiedIncludes`. The `note` says how many files have `OUT_DIR`
+  includes that Trellis couldn't check, also when another reason makes the status `gaps`. `gaps` may
+  name some of these files.
 - **`partial`:** a compact list of calls never sets it. A full one sets it when the status isn't
   `complete`, when rows follow, or when the text of a call was shortened. Other sections keep their
   rules, so the answer as a whole can still be `partial`.

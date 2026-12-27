@@ -216,8 +216,8 @@ Every page of `callers` and `callees` says how the whole list of calls stands, e
 #### Files to check yourself
 
 - **For `unprovenMentions` and `gapCandidates`:** read the files in `gapCandidates` and compare their number with `gapCandidateCount`. If the list is empty or too short, search the text of the searched files for the name. Report the files that you couldn't account for.
-- **For `unreadSource` and `unverifiedInclude`:** a compact answer names no file. Ask again with `detail: "full"` and read `gaps`. It is only a sample: compare it with the reason's number.
-- **For `included` and `macroText`:** no answer names the files. Search the searched files for `include!` or for macros, or narrow `paths` until the number tells you where they are.
+- **For `unreadSource` and `unverifiedInclude`:** a compact answer names no file. Ask again with `detail: "full"` at the same `basis` and read `gaps`. It is only a sample and can be empty. If it names fewer files than the reason counts, look at the other includes that matter and at what they include. For `unreadSource`, the file can be outside `paths`. For `unverifiedInclude`, look for includes with `OUT_DIR` and check where they lead. Report what you couldn't check.
+- **For `included` and `macroText`:** no answer names the files. Search the searched files for `include!` or for macros. Then read the included source, or the macro's expansion if you have it. You can narrow `paths` to find an `included` file, but keep the file that it includes in `paths`: without it, the reason can change to `unreadSource`.
 
 The status and its numbers don't cover the `producerCalls`, `references` and `use` rows. No warning repeats a reason, and a compact list of calls doesn't set `partial`. A full one sets it when the status isn't `complete`, when rows follow, or when the text of a call was shortened.
 

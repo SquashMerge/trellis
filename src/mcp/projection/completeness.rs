@@ -467,8 +467,8 @@ fn plural(n: u64, one: &'static str, many: &'static str) -> &'static str {
 
 fn unverified_clause(n: u64) -> String {
     format!(
-        "{n} `OUT_DIR` {} not verified (see gaps)",
-        plural(n, "include", "includes")
+        "{n} {} with unverified `OUT_DIR` includes",
+        plural(n, "file", "files")
     )
 }
 
