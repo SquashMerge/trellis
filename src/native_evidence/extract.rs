@@ -4,7 +4,7 @@
 #[cfg(test)]
 use super::DOCUMENT_EXTRACTIONS;
 use super::{
-    awaited_callee, declaration_lookup, hash, in_macro_expansion, js_call_range, language_order,
+    awaited_callee, declaration_lookup, hash, js_call_range, language_order,
     native_extraction_context, occurrence_input, rust_test_attribute, safe_path, test_path,
 };
 use crate::model::SourceFile;
@@ -12,7 +12,7 @@ use crate::native_ids::{IdentityRegistry, canonical, digest};
 use crate::native_records::{
     Artifact, Call, CapabilityReport, ControlRegion, Coverage, Declaration, DeclarationRole,
     Document, DocumentKey, Header, Key, MeasurementGap, MeasurementKind, MeasurementSupport,
-    PRODUCER, Parameter, Provenance, Range, Reference, Signature, lookup,
+    PRODUCER, Parameter, Provenance, Range, Reference, Signature, in_macro_expansion, lookup,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
