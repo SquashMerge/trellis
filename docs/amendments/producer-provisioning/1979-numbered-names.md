@@ -48,10 +48,10 @@ answer. A target that is proved in another way still counts.
 - **A relationship**, such as `implements`, isn't recorded if one of its two names is made up.
 
 **What this costs.** Most of these names pointed at the right code, but Trellis can't tell which.
-The calls below had a target when Trellis still trusted a name with one certain definition record.
-Now they are listed as unproven.
+The calls below had a target in the checkout before this rule. Now they have none, and where a list
+shows them, they are unproven.
 
-| | Calls that lose their target | Calls with a target in the checkout |
+| | Calls that lose their target | Calls with a target in the checkout before |
 |---|---|---|
 | got | 460 (5.8%) | 7,908 |
 | hono | 17 (0.1%) | 13,456 |
@@ -71,12 +71,14 @@ scip-typescript's output.
 ([#1511](../../semantic-evidence/producer-provisioning.md#project-settings)).
 
 **Report.** The import's report has `uncertainUses` for each language. `coverage` in the run's reply,
-`run.json` and `producer status` has the sum. It counts scip-typescript's records of a use of a
-made-up name:
+`run.json` and `producer status` has the sum. It counts scip-typescript's records that use a made-up
+name:
 
-- Several records at one place each count, so it isn't a number of places.
-- A record counts even if it had no target before this rule.
-- A file that a delta takes over from its base counts as it did there. A file whose records are read
+- Different records at one place each count, so it isn't a number of places. Identical records count
+  once.
+- A record that only defines such a name doesn't count, nor does one that the import dropped.
+- A use counts even if it had no target before this rule.
+- A file that a delta copies keeps the count stored with its evidence. A file whose records are read
   again is counted again.
 - A file that is settled again without reading its records counts as 0 in that report.
 
@@ -86,8 +88,8 @@ A later delta or edit doesn't change the `coverage` that a run saved.
 targets. Trellis then imports the full batch it kept, if that batch still matches the source. After
 a delta, that is the full batch the delta was based on. Pickups aren't kept for this. If the batch
 is missing or no longer matches, the index reports `needsReimport` until new evidence is imported.
-`toolVersion` is **93** (previously 92): the shape of the answers stays the same, but some calls lose
-a target they had.
+`toolVersion` is **93** (previously 92): the MCP answers about calls and references keep their shape,
+but some calls lose a target they had.
 
 **Limits.** Two problems with names that aren't made up remain: two packages with the same name and
 version, and declarations that only one of the projects adds to a module. Both are in the
