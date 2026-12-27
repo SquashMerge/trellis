@@ -81,9 +81,11 @@ switcher and the drawing are [#789](https://github.com/SquashMerge/trellis/issue
   `.trellis/rules.toml`; see [rules.md Amendment (#794)](rules.md#amendment-794-authored-apps).
   The proposal prompt may draft authored apps for review; the browser never does.) The
   summary lists the apps,
-  each with its name, its kind (`cargo`, `npm`, `python`, `maven` or `gradle`; see
-  [Apps and HTTP interfaces](#apps-and-http-interfaces-data-and-extraction-784-788)), its
-  manifest path, its roots and its entries. It also gives each layer its app: `layers[].app` for an ordered layer, the served
+  each with its name, its kind, its manifest path, its roots and its entries. A detected app's
+  kind is `cargo`, `npm`, `python`, `maven` or `gradle`; an authored app has no kind or
+  manifest path (see
+  [Apps and HTTP interfaces](#apps-and-http-interfaces-data-and-extraction-784-788)). It also
+  gives each layer its app: `layers[].app` for an ordered layer, the served
   apps for a shared layer. #784 fixes the exact fields. The view never draws a layer or an
   app that `rules.toml` and the manifests don't define. It has no function-level layers:
   layers stay whole files.
@@ -241,9 +243,8 @@ snapshot as the rules. It is extracted only when two or more apps are detected (
 detected and authored apps together), with or without a rules file (#851: without one,
 every detected manifest is an app, for MCP `trellis_endpoints`). Documents
 with an evidence gap are skipped. Work is bounded; over the bound the read fails
-`bounded_work`. Only indexed files are read: `.rs`, `.java`, `.py`, `.js`, `.mjs`, `.cjs`,
-`.ts`, `.tsx`, `.mts` and `.cts`. `.jsx` files are not indexed, so their routes and calls are
-missing.
+`bounded_work`. Routes and calls are read only from indexed source files: `.rs`, `.java`, `.py`, `.js`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts` and `.cts`, in
+lower case. `.jsx` files are not indexed, so their routes and calls are missing.
 *Amended by [#1273: endpoint sites for resource rules](amendments/architecture-view/1273-endpoint-sites-for-rules.md): a resource rule also opens extraction, with test calls kept apart from the production calls.*
 
 - **Server routes.** Rust axum `<expr>.route("/literal", <method-router>)` registrations
@@ -252,9 +253,9 @@ missing.
   (method, handler) pair is one route. `:name` is read as `{name}` and `*name` as `{*name}`.
   Routes are one per method and path template; the first by path and position wins.
   `.nest(..)` and `.merge(..)` are not followed yet
-  ([#1985](https://github.com/SquashMerge/trellis/issues/1985)). A route on a router nested
-  under `/api` is listed without `/api`, so its path is wrong. `.merge(..)` adds no prefix, so
-  it changes no path by itself.
+  ([#1985](https://github.com/SquashMerge/trellis/issues/1985)). An otherwise
+  recognized route on a router nested under `/api` is listed without `/api`, so its path is
+  wrong. `.merge(..)` adds no prefix, so it changes no path by itself.
 - **Dispatch table.** A `match` on a two-element tuple inside `impl T { fn f(..) }`, with an
   arm of the form `(Method::M, "literal")`, is a dispatch table. The arm's variant `V` is the
   first `Self::V` or `T::V` in it, and arms nested inside the `_` arm give `<literal>/{*}`.
@@ -317,25 +318,31 @@ missing.
     framework word and is not a package `__init__.py` (such as a plain re-export module) is
     not parsed, so a mount that passes through it is omitted, never guessed.
   - **aiohttp (#952).** An application is a name bound to `web.Application(..)`, and a route
-    table a name bound to `web.RouteTableDef()`, with `web` or the class imported from
-    `aiohttp`. Routes come from:
-    - `app.router.add_get/post/put/patch/delete/head(path, handler)`, also on a name bound to
-      `app.router`;
-    - `app.router.add_route(method, path, handler)`, where `method` is a readable method name;
+    table a name bound to `web.RouteTableDef()`. Both, and the `web.get(..)` forms below, are
+    read through `aiohttp.web`: a `web` import or its alias, `aiohttp.web.X`, or a name
+    imported from `aiohttp.web`. A router is `app.router` or a name bound to it. Routes come
+    from:
+    - `router.add_get/post/put/patch/delete/head(path, handler)`;
+    - `router.add_route(method, path, handler)`, where `method` is a readable string: one of
+      `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD` or `OPTIONS`, in any case. `TRACE` and
+      `*` register nothing;
     - `app.add_routes([web.get(path, handler), ..])`, a list written in the call, with the same
-      six methods;
-    - `@routes.get/post/put/patch/delete/head(path)` on a route table, whether or not the table
-      is seen to be added to an application.
+      six methods as `add_get` and the others;
+    - `@routes.get/post/put/patch/delete/head(path)` on a route table, even when no
+      `add_routes` for that table is seen.
 
-    `{name}` and `{name:regex}` are `{name}`, one segment even for `{name:.*}`; a brace inside
+    Paths are read as for FastAPI: `{name}` and `{name:regex}` are `{name}`, one segment even
+    for `{name:.*}`, and `{name:path}` as the whole last segment is `{*name}`. A brace inside
     the regex makes the path unreadable. Not read: `web.route`, `web.view`, `web.static`,
     `@routes.route`, `@routes.view`, `add_view`, `add_static` and `add_resource`.
 
-    Sub-applications are not followed. The routes of an application that `add_subapp` or
-    `add_domain` names, and of a route table added only to such applications, are left out. An
-    application passed another way, such as `add_subapp("/api", make_app())`, is not
-    recognized as a sub-application: its routes are listed without the prefix, so their paths
-    are wrong.
+    Sub-applications are not followed. An application that `add_subapp` or `add_domain`
+    names, directly or as `module.app`, is left out with its routes. So is a route
+    table when every `add_routes` seen for it, as `add_routes(routes)` or
+    `add_routes([*routes])`, is on such an application. When the application or the table can't
+    be resolved, as in `add_subapp("/api", make_app())`, its routes can be listed without the
+    prefix, so their paths are wrong
+    ([#1993](https://github.com/SquashMerge/trellis/issues/1993)).
   - **Django.** A module-level `ROOT_URLCONF = "pkg.urls"` in any document names a root
     urlconf; without one no Django pattern is a route. A urlconf's `urlpatterns` is its one
     module-level list or tuple, extended by module-level `+=` of lists. `path(route, view)` and
@@ -363,8 +370,9 @@ missing.
     each prefix it is mounted at, and each Django list under each include, are charged
     before they are built.
   - **Duplicates.** Python routes are one per method, template and registering document.
-- **Spring MVC routes (#857).** Read in production Java documents that mention `Mapping`,
-  `Controller` or `ws.rs`. A controller is a class, not abstract, annotated `@RestController` or `@Controller` from
+- **Spring MVC routes (#857).** Spring and JAX-RS routes are read in production Java
+  documents that mention `Mapping`, `Controller` or `ws.rs`. Other production Java documents
+  are read for the types these resolve to, such as supertypes. A controller is a class, not abstract, annotated `@RestController` or `@Controller` from
   Spring (imported singly or on demand, or written qualified); any other class or interface,
   such as a Feign client, registers nothing. Its routes come from `@GetMapping`,
   `@PostMapping`, `@PutMapping`, `@DeleteMapping`, `@PatchMapping` (the method of the name)
@@ -403,8 +411,8 @@ missing.
   `{name:regex}` match one segment and are `{name}` (a regex such as `.+` never spans
   segments), only a last `{*name}` is `{*name}`, and a `*`, `**` or `?` wildcard or an
   unbalanced brace makes the path unreadable.
-- **JAX-RS routes (#857).** Read in the same documents (`javax.ws.rs` or `jakarta.ws.rs`). A
-  resource is a class, not abstract, with its own `@Path`. A resource method has exactly one
+- **JAX-RS routes (#857).** Read in the same documents, from `javax.ws.rs` or
+  `jakarta.ws.rs`. A resource is a class, not abstract, with its own `@Path`. A resource method has exactly one
   of `@GET`, `@POST`, `@PUT`, `@DELETE`, `@PATCH`, `@HEAD` or `@OPTIONS`, with an optional
   `@Path`; a method with JAX-RS annotations but no single method annotation (a sub-resource
   locator, a custom `@HttpMethod`) is not a route. A method with no JAX-RS annotation of its
@@ -485,11 +493,12 @@ missing.
     `closure`: its own span, inside the named callable around it.
   - **Next.js.** A `package.json` that depends on `next` (in `dependencies`,
     `devDependencies` or `peerDependencies`) makes its directory a Next.js root. Under it, or
-    under its `src/`, two kinds of `.js`, `.mjs`, `.cjs`, `.ts` or `.tsx` file are routes:
+    under its `src/`, two kinds of `.js`, `.mjs`, `.cjs`, `.ts` or `.tsx` file are routes
+    (`.d.ts` files are not):
     - `pages/api/**`, whose default export answers `ANY`;
     - `app/**/route.*`, whose exported `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD` and
-      `OPTIONS` (declarations, `const` exports or `export { h as GET }`)
-      each answer their method.
+      `OPTIONS` (function or variable declarations, or `export { h as GET }` without
+      `from`) each answer their method.
 
     In the path, `[id]` is `{id}` and `[...rest]` is `{*rest}`. `[[...rest]]` gives two
     routes, one without the segment and one with `{*rest}`. Route groups `(g)` and slots
