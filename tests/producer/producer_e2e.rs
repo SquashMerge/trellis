@@ -340,7 +340,7 @@ fn callers_section(mcp: &mut crate::producer_auto::Mcp, target: &str) -> serde_j
 
 /// The list of calls isn't `complete`, because of a call without a proved target.
 fn assert_unproven_list(section: &serde_json::Value) {
-    let completeness = &section["meta"]["completeness"];
+    let completeness = &section["meta"]["native"]["incoming"]["completeness"];
     assert!(
         ["listed", "gaps"].contains(&completeness["status"].as_str().unwrap()),
         "{section}"
@@ -450,7 +450,10 @@ fn typescript_numbered_names(projects: &[&str], availability: Availability) -> O
             .collect()
     };
     let shout = callers("shout");
-    assert_eq!(shout["meta"]["completeness"]["boundSites"], 1, "{shout}");
+    assert_eq!(
+        shout["meta"]["native"]["incoming"]["completeness"]["boundSites"], 1,
+        "{shout}"
+    );
     for (name, right) in [("k1::Box::open", false), ("k2::Box::open", true)] {
         let section = callers(name);
         let calls = foreign(&section, "incoming_call");

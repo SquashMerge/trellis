@@ -3702,7 +3702,7 @@ fn obsolete_schemas_recreate_exclusively_without_migration_and_preserve_queue() 
                     0
                 ))
                 .unwrap(),
-            65
+            66
         );
         for table in [
             "native_version_references",
