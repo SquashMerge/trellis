@@ -3224,14 +3224,18 @@ fn many_names_at_one_place_cost_linear_work() {
 #[test]
 fn many_names_at_one_type_copy_linear_work() {
     let copied = |names: usize| {
-        let world =
-            world(|root| write_files(root, &[("src/T.ts", "interface Foo { }\ntype T = Foo;\n")]));
-        let mut doc = DocSpec::new("src/T.ts");
+        let world = world(|root| {
+            write_files(
+                root,
+                &[("src/T.js", "class Foo { }\nclass T extends Foo { }\n")],
+            )
+        });
+        let mut doc = DocSpec::new("src/T.js");
         for name in 0..names {
-            let symbol = format!("scip-typescript npm p 1.0.0 src/`C.ts`/F{name}#");
-            doc = doc.occurrence(&[1, 9, 12], &[], &symbol, 0);
+            let symbol = format!("scip-typescript npm p 1.0.0 src/`C.js`/F{name}#");
+            doc = doc.occurrence(&[1, 16, 19], &[], &symbol, 0);
         }
-        let descriptor = one_artifact_per_language(&world, vec![("typescript", vec![doc])]);
+        let descriptor = one_artifact_per_language(&world, vec![("javascript", vec![doc])]);
         trellis::semantic_import::take_copied_symbols_for_tests();
         let (mut admitted, _, _) = world
             .join_with(
