@@ -1,11 +1,11 @@
 # What tools/notices.py adds to cargo-about's list for trellis-pyrefly-driver. The keys are
 # explained in trellis.toml.
 
-[crate.blake3]
-c = "BLAKE3's own C and assembly code"
+[crate.blake3.c]
+"c" = "BLAKE3's own"
 
-[crate.psm]
-c = "its own assembly code"
+[crate.psm.c]
+"src/arch" = "the package's own"
 
 [crate.pyrefly_bundled]
 licenses = ["MIT", "BSD-3-Clause"]
@@ -25,25 +25,38 @@ licenses = ["Unicode-DFS-2016"]
 include = ["src/unicode_tables/LICENSE-UNICODE"]
 
 [crate.ruff_unicode_names2]
+licenses = ["Unicode-DFS-2016"]
 include = ["data/LICENSE-UNICODE"]
 
-[crate.stacker]
-c = "its own C code"
+[crate.stacker.c]
+"src/arch" = "the package's own"
 
 [crate.tikv-jemalloc-sys]
-c = "jemalloc"
 licenses = ["BSD-2-Clause"]
 include = ["jemalloc/COPYING"]
 
+[crate.tikv-jemalloc-sys.c]
+"src" = "the package's own"
+"jemalloc/src" = "jemalloc"
+"jemalloc/include/**" = "jemalloc"
+"jemalloc/msvc/**" = "not built"
+
 [crate.tracing-core]
+licenses = ["MIT"]
 include = ["src/spin/LICENSE"]
 
-[crate.walkdir]
-c = "not built: for a comparison only"
+[crate.walkdir.c]
+"compare" = "not built: for a comparison only"
 
 [crate.zstd-sys]
-c = "Zstandard"
+licenses = ["BSD-3-Clause"]
 include = ["zstd/LICENSE"]
+
+[crate.zstd-sys.c]
+"." = "the package's own"
+"wasm-shim" = "not built: for WebAssembly only"
+"zstd/lib/**" = "Zstandard"
+"zstd/contrib/seekable_format" = "Zstandard"
 
 [crate.zstd-sys.ignore]
 "zstd/COPYING" = "the GPL-2.0, the other choice; Trellis uses Zstandard under BSD-3-Clause"

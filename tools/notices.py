@@ -7,6 +7,8 @@ tools/notices/<executable>.toml: texts that a package lacks, and C code and lice
 package.
 
 usage:
+  notices.py pinned DRIVER...                 fail if a driver's sources, its build.py or the toolchain
+                                              differ from the driver release that Trellis is pinned to
   notices.py check EXECUTABLE...              fail if a license or a text needs a decision
   notices.py generate --output FILE EXECUTABLE...
                                               the same check, then write the notices
@@ -55,7 +57,28 @@ OWN = {"trellis", "trellis-rust-analyzer-driver", "trellis-pyrefly-driver"}
 # Licenses whose standard text is enough: they don't ask for the copyright line.
 STANDARD_TEXT = {"Apache-2.0", "Apache-2.0 WITH LLVM-exception"}
 LICENSE_FILE = re.compile(r"(?i)(un)?(licen[cs]e|copying|copyright|notice)([-._].*)?")
-C_FILE = re.compile(r".*\.(c|cc|cpp|cxx|m|mm|s|S|asm|metal)")
+C_FILE = re.compile(r".*\.(c|cc|cpp|cxx|h|hh|hpp|inc|m|mm|s|S|asm|metal)")
+# Words that every copy of a license has, for the texts that the configuration names.
+TERMS = {
+    "Apache-2.0": "Apache License Version 2.0",
+    "Apache-2.0 WITH LLVM-exception": "LLVM Exceptions to the Apache 2.0 License",
+    "MIT": "included in all copies or substantial portions of the Software",
+    "BSD-2-Clause": "Redistribution and use in source and binary forms",
+    "BSD-3-Clause": "may be used to endorse or promote products derived from",
+    "ISC": "provided that the above copyright notice and this permission notice appear in all copies",
+    "Unicode-3.0": "to deal in the Data Files or Software without restriction",
+    "Unicode-DFS-2016": "to deal in the Data Files or Software without restriction",
+    "Zlib": "This software is provided 'as-is', without any express or implied warranty",
+    "BSL-1.0": "Boost Software License",
+    "0BSD": "Permission to use, copy, modify, and/or distribute this software",
+    "CC0-1.0": "CC0 1.0 Universal",
+    "CDLA-Permissive-2.0": "Community Data License Agreement - Permissive - Version 2.0",
+    "MPL-2.0": "Mozilla Public License",
+}
+# The one package that may have a license that isn't accepted, until #2011 replaces it.
+EXCEPTION = "libgit2-sys"
+# Each driver's build script; its `pinned` names the release whose binaries Trellis ships.
+DRIVERS = {"rust-analyzer": "tools/resident-ra/build.py", "pyrefly": "tools/resident-pyrefly/build.py"}
 NOT_BUILT = {"test", "tests", "testing", "example", "examples", "bench", "benches", "benchmarks"}
 
 
@@ -68,7 +91,7 @@ def cargo_about():
     machine = {"arm64": "aarch64", "AMD64": "x86_64"}.get(platform.machine(), platform.machine())
     host = machine + ("-apple-darwin" if sys.platform == "darwin" else "-unknown-linux-musl")
     if host not in ARCHIVES:
-        raise Refused("cargo-about has no pinned build for {}".format(host))
+        raise Refused("cargo-about has no pinned build for {}, so this host can't check the licenses".format(host))
     cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "trellis"
     binary = cache / "cargo-about-{}-{}".format(VERSION, ARCHIVES[host][:12])
     if binary.is_file():
@@ -130,15 +153,16 @@ class Package:
         self.texts = []      # (license, text, whether the text is the package's own)
 
     def own_files(self):
-        """The license files below the package's folder, and whether it has C code."""
-        files, c = [], False
+        """The license files below the package's folder, and the folders with C code."""
+        files, code = [], []
         for folder, folders, names in os.walk(self.root):
             folders[:] = sorted(f for f in folders if f not in NOT_BUILT and not f.startswith("."))
-            c = c or any(C_FILE.fullmatch(name) for name in names)
+            if any(C_FILE.fullmatch(name) for name in names):
+                code.append(Path(folder).relative_to(self.root).as_posix())
             if Path(folder) != self.root:
                 files += [(Path(folder) / name).relative_to(self.root).as_posix() for name in names
                           if LICENSE_FILE.fullmatch(name) and not name.endswith(".rs")]
-        return sorted(files), c
+        return sorted(files), sorted(code)
 
 
 def packages(about):
@@ -155,6 +179,41 @@ def packages(about):
     return [found[key] for key in sorted(found)]
 
 
+def names_license(text, license):
+    """Whether `text` contains the terms of `license`, by words that every copy has."""
+    # Without known words, as for the exception, a text that isn't empty is enough.
+    return bool(text.strip()) and TERMS.get(license, "").casefold() in " ".join(text.split()).casefold()
+
+
+def reviewed_texts(package, linked, config, root):
+    """The texts that stand in for the package's own: (license, text) for each license an entry names."""
+    crate, found = config.get("crate", {}).get(package.name, {}), []
+    entries = [(crate, package.root / file) for file in crate.get("include", [])]
+    entries += [(text, root / text["file"]) for text in config.get("text", [])
+                if package.name in text.get("packages", [])]
+    for entry, path in entries:
+        if path.is_file():
+            text = path.read_text(encoding="utf-8", errors="replace")
+            found += [(license, text) for license in entry.get("licenses", [])]
+    donor = config.get("same", {}).get(package.name)
+    found += [(license, text) for other in linked if other.name == donor for license, text, own in other.texts if own]
+    return found
+
+
+def needs_text(package, reviewed):
+    """The licenses of `package` without a text of their own, a standard one or a reviewed one."""
+    covered = {license for license, text in reviewed if names_license(text, license)}
+    covered |= {license for license, text, own in package.texts if text.strip() and (own or license in STANDARD_TEXT)}
+    return sorted({license for license, _, _ in package.texts} - covered)
+
+
+def covers(folder, path):
+    """Whether the `c` entry `folder` covers a file in the folder `path`."""
+    if folder.endswith("/**"):
+        return (path + "/").startswith(folder[:-2])
+    return path == folder
+
+
 def problems(executable, linked, config, accepted, root=ROOT):
     """What needs a decision before `executable` may ship, one message each."""
     where = "tools/notices/{}.toml".format(executable)
@@ -162,37 +221,40 @@ def problems(executable, linked, config, accepted, root=ROOT):
     crates, texts, same = config.get("crate", {}), config.get("text", []), config.get("same", {})
     found = []
 
-    def licenses(owner, entry):
+    def licenses(owner, entry, files, exception=False):
+        contents = [file.read_text(encoding="utf-8", errors="replace") for file in files if file.is_file()]
         for license in entry.get("licenses", []):
-            if license not in accepted and "exception" not in entry:
+            if license not in accepted and not exception:
                 found.append("{} in {} has the license {}, which tools/notices/about.toml doesn't accept. Remove the"
                              " code, or ask the owner to accept the license.".format(owner, where, license))
+            elif not any(names_license(content, license) for content in contents):
+                found.append("{} says that {} contains the license {}, but its text isn't there. Correct the"
+                             " text or the entry.".format(where, owner, license))
 
     for name in sorted({*crates, *same} - names):
         found.append("{} lists the package {}, which {} no longer contains. Remove the entry.".format(
             where, name, executable))
     for text in texts:
-        licenses(text["file"], text)
+        excepted = "exception" in text and text.get("packages") == [EXCEPTION]
+        licenses(text["file"], text, [root / text["file"]], excepted)
         if not (root / text["file"]).is_file():
             found.append("{} names {}, which doesn't exist. Name the new file, or remove the entry.".format(
                 where, text["file"]))
         for name in sorted(set(text.get("packages", [])) - names):
             found.append("{} has the text {} for the package {}, which {} no longer contains. Remove the package"
                          " there, and the text if nothing else needs it.".format(where, text["file"], name, executable))
-    covered = {name for text in texts for name in text.get("packages", [])}
     for package in linked:
         label, entry = "{} {}".format(package.name, package.version), crates.get(package.name, {})
-        licenses(package.name, entry)
-        missing = sorted({license for license, _, own in package.texts if not own} - STANDARD_TEXT)
-        if missing and not (package.name in covered or package.name in same or entry.get("include")):
+        licenses(package.name, entry, [package.root / file for file in entry.get("include", [])])
+        if not package.texts:
+            found.append("{} has no license in cargo-about's report. Find out its license before it"
+                         " ships.".format(label))
+        for license in needs_text(package, reviewed_texts(package, linked, config, root)):
             found.append("{} has no text for its license {}. Copy the text from its repository to"
-                         " tools/notices/texts/, and add a [[text]] for the package to {}.".format(
-                             label, " and ".join(missing), where))
-        if package.name in same and same[package.name] not in names:
-            found.append("{} says {} has the license text of {}, which {} doesn't contain. Add a text.".format(
-                where, package.name, same[package.name], executable))
-        files, c = package.own_files()
-        include, ignore = entry.get("include", []), entry.get("ignore", {})
+                         " tools/notices/texts/, and add a [[text]] for the package with this license to {}.".format(
+                             label, license, where))
+        files, code = package.own_files()
+        include, ignore, folders = entry.get("include", []), entry.get("ignore", {}), entry.get("c", {})
         for file in files:
             if file not in include and file not in ignore:
                 found.append("{} contains another license file, {}. Check what it covers, then add it to `include`"
@@ -201,11 +263,14 @@ def problems(executable, linked, config, accepted, root=ROOT):
             if not (package.root / file).is_file():
                 found.append("{} names {} in {}, which isn't there. Find the text's new place, or remove it.".format(
                     where, file, label))
-        if c and "c" not in entry:
-            found.append("{} contains C code that {} doesn't list. Check its license, then say what it is in `c` of"
-                         " [crate.{}].".format(label, where, package.name))
-        if "c" in entry and not c:
-            found.append("{} says {} contains C code, but it doesn't. Remove `c`.".format(where, label))
+        for path in code:
+            if not any(covers(folder, path) for folder in folders):
+                found.append("{} contains C code in {}, which {} doesn't list. Check its license, then add the folder"
+                             " to [crate.{}.c].".format(label, path, where, package.name))
+        for folder in folders:
+            if not any(covers(folder, path) for path in code):
+                found.append("{} lists C code in {} of {}, but there is none. Remove the folder.".format(
+                    where, folder, label))
     return found
 
 
@@ -225,9 +290,7 @@ def render(executable, linked, config, root=ROOT):
             owners.append(owner)
 
     lines = ["Packages, with the license that Trellis uses each one under:", ""]
-    crates, covered = config.get("crate", {}), set(config.get("same", {}))
-    covered |= {name for text in config.get("text", []) for name in text.get("packages", [])}
-    covered |= {name for name, entry in crates.items() if entry.get("include")}
+    crates = config.get("crate", {})
     for package in linked:
         label = "{} {}".format(package.name, package.version)
         used = sorted({license for license, _, _ in package.texts})
@@ -235,8 +298,8 @@ def render(executable, linked, config, root=ROOT):
         if "MPL-2.0" in used:
             lines.append("    Its source code is available under the MPL-2.0, at no charge: " + url(package))
         for license, text, own in package.texts:
-            # A standard text stands in for one that the package lacks and nothing below supplies.
-            if own or license in STANDARD_TEXT or package.name not in covered:
+            # Any other package that lacks a text has a reviewed one, added below.
+            if own or license in STANDARD_TEXT:
                 add(label, text)
         for file in crates.get(package.name, {}).get("include", []):
             add("{} ({})".format(label, file), (package.root / file).read_text(encoding="utf-8", errors="replace"))
@@ -279,18 +342,60 @@ def standard_library():
     return re.sub(r"\n\s*\n\s*\n+", "\n\n", "".join(parser.parts)).strip("\n") + "\n"
 
 
+def driver_build(driver, *args):
+    """What the driver's build.py prints for `args`."""
+    return subprocess.check_output([sys.executable, str(ROOT / DRIVERS[driver]), *args], text=True).strip()
+
+
+def pinned(driver, read=None):
+    """What differs between `driver` here and the release that Trellis is pinned to."""
+    script = DRIVERS[driver]
+    pin = json.loads(driver_build(driver, "pinned", "--target", "x86_64-unknown-linux-gnu") or "{}").get("tag")
+    if not pin:
+        return ["{} has no pinned driver release".format(driver)]
+
+    def tagged(path):
+        shown = subprocess.run(["git", "-C", str(ROOT), "show", "refs/tags/{}:{}".format(pin, path)],
+                               capture_output=True)
+        if shown.returncode:
+            raise Refused("could not read {} at {}: {}Run `git fetch origin tag {}`.".format(
+                path, pin, shown.stderr.decode(errors="replace"), pin))
+        return shown.stdout
+
+    read = read or tagged
+    channel = lambda data: tomllib.loads(data.decode())["toolchain"]["channel"]
+    differ = []
+    if driver_build(driver, "source-hash")[:12] != pin.rsplit("-", 1)[1]:
+        differ.append("its sources")
+    if read(script) != (ROOT / script).read_bytes():
+        differ.append(script)
+    if channel(read("rust-toolchain.toml")) != channel((ROOT / "rust-toolchain.toml").read_bytes()):
+        differ.append("the Rust toolchain")
+    return ["the {} driver that Trellis ships is {}, and {} changed since then. So its notices could describe"
+            " another program. Publish a new driver release and update the pin. If the sources are the same, raise"
+            " the version in drivers/{}/Cargo.toml first, which gives the release a new tag.".format(
+                driver, pin, " and ".join(differ), driver)] if differ else []
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("check", "generate"):
+    for name in ("pinned", "check", "generate"):
         command = commands.add_parser(name)
-        command.add_argument("executables", nargs="+", choices=EXECUTABLES, metavar="EXECUTABLE")
+        command.add_argument("executables", nargs="+", choices=DRIVERS if name == "pinned" else EXECUTABLES,
+                             metavar="DRIVER" if name == "pinned" else "EXECUTABLE")
         if name == "generate":
             command.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     accepted = tomllib.loads((CONFIG / "about.toml").read_text())["accepted"]
     parts, found = [], []
     for executable in args.executables:
+        if args.command == "pinned":
+            try:
+                found += pinned(executable)
+            except Refused as error:
+                found.append(str(error))
+            continue
         config = tomllib.loads((CONFIG / (executable + ".toml")).read_text())
         try:
             linked = packages(report(executable))

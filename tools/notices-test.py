@@ -16,6 +16,8 @@ SPEC.loader.exec_module(N)
 
 ROOT = Path(__file__).resolve().parents[1]
 ACCEPTED = ["Apache-2.0", "MIT", "MPL-2.0"]
+MIT = "Copyright (c) A. This notice shall be included in all copies or substantial portions of the Software."
+MIT_TEXT = '[[text]]\ntitle = "a"\nfile = "a.txt"\npackages = ["a"]\nlicenses = ["MIT"]\n'
 # What cargo-about 0.9.3 prints for a license that isn't on the list.
 REFUSAL = """error: failed to satisfy license requirements
    ┌─ /home/me/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/some-name-0.2.0+c.1/Cargo.toml:21:12
@@ -40,7 +42,7 @@ class NoticesTests(unittest.TestCase):
         for file in ("Cargo.toml", "src/lib.rs", *files):
             path = folder / file
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("text of " + file)
+            path.write_text("text of {}. {}".format(file, MIT))
         crate = {"name": name, "version": version, "manifest_path": str(folder / "Cargo.toml")}
         self.about["crates"].append({"package": crate})
         self.about["licenses"].append({"id": license, "text": text or "standard text of " + license,
@@ -63,18 +65,59 @@ class NoticesTests(unittest.TestCase):
                                                   r" doesn't accept\. Use another package, or ask the owner"):
             N.report("trellis")
 
-    def test_a_listed_license_must_be_accepted_or_an_exception(self):
-        self.package("a", files=["lib/a.c"])
-        entry = '[crate.a]\nc = "a library"\nlicenses = ["LGPL-2.1"]\n'
+    def test_a_listed_license_must_be_accepted(self):
+        self.package("a", files=["lib/LICENSE"])
+        entry = '[crate.a]\nlicenses = ["LGPL-2.1"]\ninclude = ["lib/LICENSE"]\n'
         self.one(entry, "a in tools/notices/trellis.toml has the license LGPL-2.1", "ask the owner")
-        self.assertEqual(self.problems(entry + 'exception = "#1"\n'), [])
+        self.one(entry + 'exception = "#1"\n', "has the license LGPL-2.1")
+
+    def test_only_libgit2_may_have_an_exception(self):
+        self.package("a")
+        self.package("libgit2-sys")
+        (self.root / "a.txt").write_text("GNU LESSER GENERAL PUBLIC LICENSE")
+        text = '[[text]]\ntitle = "a"\nfile = "a.txt"\npackages = %s\nlicenses = ["LGPL-2.1"]\nexception = "#1"\n'
+        self.one(text % '["a"]', "a.txt in tools/notices/trellis.toml has the license LGPL-2.1", "ask the owner")
+        self.one(text % '["a", "libgit2-sys"]', "has the license LGPL-2.1")
+        self.assertEqual(self.problems(text % '["libgit2-sys"]'), [])
+        (self.root / "a.txt").write_text(" ")
+        self.one(text % '["libgit2-sys"]', "its text isn't there")
+
+    def test_every_accepted_license_can_be_recognized(self):
+        accepted = tomllib.loads((ROOT / "tools/notices/about.toml").read_text())["accepted"]
+        self.assertEqual(sorted(set(accepted) - set(N.TERMS)), [])
+
+    def test_a_package_without_a_license_in_the_report(self):
+        self.package("a")
+        self.about["licenses"] = []
+        self.one("", "a 1.0.0 has no license in cargo-about's report")
 
     def test_a_missing_text(self):
         self.package("a", text=None)
         self.one("", "a 1.0.0 has no text for its license MIT", "tools/notices/texts/")
-        (self.root / "a.txt").write_text("Copyright (c) A")
-        self.assertEqual(self.problems('[[text]]\ntitle = "a"\nfile = "a.txt"\npackages = ["a"]\n'), [])
-        self.one('[[text]]\ntitle = "a"\nfile = "b.txt"\npackages = ["a"]\n', "b.txt, which doesn't exist")
+        (self.root / "a.txt").write_text(MIT)
+        self.assertEqual(self.problems(MIT_TEXT), [])
+        self.one(MIT_TEXT.replace('licenses = ["MIT"]\n', ""), "a 1.0.0 has no text for its license MIT")
+
+    def test_a_text_that_is_not_the_license(self):
+        self.package("a", text=None)
+        found = self.problems(MIT_TEXT)
+        self.assertEqual(len(found), 3, found)
+        self.assertIn("names a.txt, which doesn't exist", found[1])
+        for text in ("", "Copyright (c) A"):
+            (self.root / "a.txt").write_text(text)
+            found = self.problems(MIT_TEXT)
+            self.assertEqual(len(found), 2, found)
+            self.assertIn("a.txt contains the license MIT, but its text isn't there", found[0])
+            self.assertIn("a 1.0.0 has no text for its license MIT", found[1])
+
+    def test_a_package_that_changes_its_license_needs_the_new_text(self):
+        self.package("a", "2.0.0", license="MPL-2.0", text=None)
+        (self.root / "a.txt").write_text(MIT)
+        self.one(MIT_TEXT, "a 2.0.0 has no text for its license MPL-2.0")
+
+    def test_a_package_file_without_text(self):
+        self.package("a", text=" ")
+        self.one("", "a 1.0.0 has no text for its license MIT")
 
     def test_the_standard_apache_text_is_enough(self):
         self.package("a", license="Apache-2.0", text=None)
@@ -83,19 +126,24 @@ class NoticesTests(unittest.TestCase):
 
     def test_the_text_of_a_package_from_the_same_repository(self):
         self.package("a", text=None)
-        self.one('[same]\na = "b"\n', "a has the license text of b", "doesn't contain")
-        self.package("b", text="Copyright (c) B")
+        self.one('[same]\na = "b"\n', "a 1.0.0 has no text for its license MIT")
+        self.package("b", text="Copyright (c) B. " + MIT)
         self.assertEqual(self.problems('[same]\na = "b"\n'), [])
         text = N.render("trellis", N.packages(self.about), {"same": {"a": "b"}}, self.root)
         self.assertIn("For a 1.0.0, b 1.0.0:", text)
         self.assertNotIn("standard text", text)
 
+    def test_a_package_from_the_same_repository_without_its_own_text(self):
+        self.package("a", text=None)
+        self.package("b", text=None)
+        self.assertEqual(len(self.problems('[same]\na = "b"\n')), 2)
+
     def test_an_added_text_or_entry_that_is_no_longer_needed(self):
         self.package("a")
         (self.root / "b.txt").write_text("Copyright (c) B")
         self.one('[[text]]\ntitle = "b"\nfile = "b.txt"\npackages = ["b"]\n', "b.txt for the package b", "Remove")
-        self.one('[crate.b]\nc = "a library"\n', "the package b, which trellis no longer contains", "Remove")
-        self.one('[crate.a]\nc = "a library"\n', "a 1.0.0 contains C code, but it doesn't", "Remove `c`")
+        self.one('[crate.b]\ninclude = []\n', "the package b, which trellis no longer contains", "Remove")
+        self.one('[crate.a.c]\nlib = "a library"\n', "C code in lib of a 1.0.0, but there is none", "Remove")
         self.one('[crate.a]\ninclude = ["lib/LICENSE"]\n', "lib/LICENSE in a 1.0.0, which isn't there")
 
     def test_new_c_code_and_license_files_inside_a_package(self):
@@ -103,22 +151,31 @@ class NoticesTests(unittest.TestCase):
         found = self.problems()
         self.assertEqual(len(found), 2, found)
         self.assertIn("another license file, deps/lib/LICENSE.", found[0])
-        self.assertIn("a 1.0.0 contains C code that tools/notices/trellis.toml doesn't list", found[1])
-        config = '[crate.a]\nc = "lib"\ninclude = ["deps/lib/LICENSE"]\n'
+        self.assertIn("a 1.0.0 contains C code in deps/lib, which tools/notices/trellis.toml doesn't list", found[1])
+        config = '[crate.a]\ninclude = ["deps/lib/LICENSE"]\n[crate.a.c]\n"deps/lib" = "lib"\n'
         self.assertEqual(self.problems(config), [])
         text = N.render("trellis", N.packages(self.about), tomllib.loads(config), self.root)
         self.assertIn("text of deps/lib/LICENSE", text)
 
+    def test_new_c_code_beside_the_folders_that_are_listed(self):
+        config = '[crate.a.c]\n"src" = "own"\n"deps/lib/**" = "lib"\n'
+        self.package("a", files=["src/a.c", "src/new.c", "deps/lib/x.c", "deps/lib/sub/y.h"])
+        self.assertEqual(self.problems(config), [])
+        for file in ("deps/other/z.c", "deps/library/z.h", "src/vendored/z.S", "z.c"):
+            self.about = {"crates": [], "licenses": []}
+            self.package("a", file.replace("/", "-"), files=["src/a.c", "deps/lib/x.c", file])
+            self.one(config, "contains C code in {}, which".format(Path(file).parent.as_posix()), "[crate.a.c]")
+
     def test_an_included_file_replaces_the_standard_text(self):
         self.package("a", text=None, files=["LICENSE.txt"])
-        config = '[crate.a]\ninclude = ["LICENSE.txt"]\n'
+        config = '[crate.a]\nlicenses = ["MIT"]\ninclude = ["LICENSE.txt"]\n'
         self.assertEqual(self.problems(config), [])
         text = N.render("trellis", N.packages(self.about), tomllib.loads(config), self.root)
         self.assertIn("text of LICENSE.txt", text)
         self.assertNotIn("standard text", text)
 
     def test_a_new_version_with_the_same_licenses_passes(self):
-        config = '[crate.a]\nc = "lib"\ninclude = ["deps/lib/LICENSE"]\n'
+        config = '[crate.a]\ninclude = ["deps/lib/LICENSE"]\n[crate.a.c]\n"deps/lib" = "lib"\n'
         for version in ("1.0.0", "2.0.0"):
             self.about = {"crates": [], "licenses": []}
             self.package("a", version, files=["deps/lib/x.c", "deps/lib/LICENSE"])
@@ -131,6 +188,32 @@ class NoticesTests(unittest.TestCase):
         self.assertIn("a 1.0.0: MPL-2.0\n    Its source code is available under the MPL-2.0, at no charge:"
                       " https://crates.io/crates/a/1.0.0", text)
         self.assertNotIn("BUSL", text)
+
+
+class PinnedTests(unittest.TestCase):
+    """The notices are for the driver release whose binaries the packages carry."""
+    def differs(self, driver, source="0123456789ab", **changed):
+        def read(path):
+            return changed.get(Path(path).stem.replace("-", "_"), (ROOT / path).read_bytes())
+        answers = {"pinned": '{"tag": "some-driver-0123456789ab"}', "source-hash": source + "cdef"}
+        with patch.object(N, "driver_build", side_effect=lambda driver, command, *args: answers[command]):
+            return N.pinned(driver, read)
+
+    def test_other_sources_need_a_new_driver_release(self):
+        [found] = self.differs("pyrefly", source="ba9876543210")
+        self.assertIn("is some-driver-0123456789ab, and its sources changed since then", found)
+
+    def test_another_toolchain_or_preparation_needs_a_new_driver_release(self):
+        toolchain = b'[toolchain]\nchannel = "1.0.0"\n'
+        for driver, script in N.DRIVERS.items():
+            self.assertEqual(self.differs(driver), [])
+            [found] = self.differs(driver, build=b"", rust_toolchain=toolchain)
+            self.assertIn(script + " and the Rust toolchain changed since then", found)
+            self.assertIn("Publish a new driver release and update the pin", found)
+
+    def test_a_comment_in_the_toolchain_file_changes_nothing(self):
+        same = b"# another comment\n" + (ROOT / "rust-toolchain.toml").read_bytes()
+        self.assertEqual(self.differs("pyrefly", rust_toolchain=same), [])
 
 
 class Libgit2Tests(unittest.TestCase):

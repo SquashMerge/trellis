@@ -35,6 +35,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
@@ -132,6 +134,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
@@ -160,8 +164,17 @@ jobs:
           pattern: driver-*
           path: dist
           merge-multiple: true
+      # By its exact name: the pattern above doesn't fail when one artifact is missing.
+      - uses: actions/download-artifact@v8
+        with:
+          name: driver-notices
+          path: dist
       - name: Publish the driver release
         run: |
+          if [ ! -s dist/THIRD-PARTY-NOTICES ]; then
+            echo "::error::the license notices of this driver are missing"
+            exit 1
+          fi
           gh release create "$TAG" --verify-tag --prerelease --title "$TAG" \
             --notes "Trellis's resident Pyrefly driver (#1508), built from drivers/pyrefly at this tag for Pyrefly 1.6.0-dev.2. Each binary passed the equality harness against the pinned pyrefly CLI; a pin records the hashes it qualifies." \
             dist/*

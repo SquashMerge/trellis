@@ -1,20 +1,32 @@
 # What tools/notices.py adds to cargo-about's list for `trellis`.
 #
-# [crate.NAME]   c         what the package's C, assembly or Metal code is
-#                licenses  the licenses of what is listed here, besides the package's own
+# [crate.NAME]   c         the folders with C, assembly or Metal code, each with what it is.
+#                          "folder" is only the folder itself, "folder/**" also all below it
 #                include   license files inside the package that go into the notices
-#                ignore    license files that don't, each with the reason
-# [[text]]       a text from this repository; `packages` names the ones it is for, if any
+#                licenses  the licenses that the included files contain
+#                ignore    license files that aren't included, each with the reason
+# [[text]]       a text from this repository; `packages` names the ones it is for, if any, and
+#                `licenses` the licenses that it contains
 # [same]         a package without a license file, and the one from the same repository that has it
 
-[crate.candle-metal-kernels]
-c = "Metal programs, partly from Apple's MLX: texts/mlx.txt"
+[crate.candle-metal-kernels.c]
+"src/metal_src" = "Metal programs, partly from Apple's MLX: texts/mlx.txt"
 
-[crate.esaxx-rs]
-c = "not built: its `cpp` feature is off"
+[crate.esaxx-rs.c]
+"src" = "not built: its `cpp` feature is off"
 
-[crate.libgit2-sys]
-c = "libgit2 and its bundled libraries: texts/libgit2.txt"
+[crate.libgit2-sys.c]
+"libgit2/include/**" = "libgit2"
+"libgit2/src/**" = "libgit2, with parts of other projects: texts/libgit2.txt"
+"libgit2/script" = "not built"
+"libgit2/deps/clar/**" = "not built: for tests only"
+"libgit2/deps/llhttp/**" = "llhttp: texts/libgit2.txt"
+"libgit2/deps/ntlmclient/**" = "not built"
+"libgit2/deps/pcre2/**" = "PCRE2: texts/libgit2.txt"
+"libgit2/deps/reftable/**" = "reftable: texts/libgit2.txt"
+"libgit2/deps/winhttp/**" = "Windows only"
+"libgit2/deps/xdiff/**" = "LibXDiff: texts/libgit2.txt"
+"libgit2/deps/zlib/**" = "not built: libz-sys supplies zlib"
 
 [crate.libgit2-sys.ignore]
 "libgit2/COPYING" = "texts/libgit2.txt has the parts that apply"
@@ -26,15 +38,21 @@ c = "libgit2 and its bundled libraries: texts/libgit2.txt"
 "libgit2/deps/zlib/LICENSE" = "not built: libz-sys supplies zlib"
 
 [crate.libm]
+licenses = ["MIT"]
 include = ["LICENSE.txt"]
 
-[crate.libsqlite3-sys]
-c = "SQLite, in the public domain"
+[crate.libsqlite3-sys.c]
+"." = "the package's own"
+"sqlite3" = "SQLite, in the public domain"
 
 [crate.libz-sys]
-c = "zlib"
 licenses = ["Zlib"]
 include = ["src/zlib/LICENSE"]
+
+[crate.libz-sys.c]
+"src" = "the package's own"
+"src/zlib" = "zlib"
+"src/zlib-ng/**" = "not built: its feature is off"
 
 [crate.libz-sys.ignore]
 "src/zlib-ng/LICENSE.md" = "not built: its feature is off"
@@ -42,11 +60,18 @@ include = ["src/zlib/LICENSE"]
 "src/zlib/contrib/minizip/LICENSE.Info-Zip" = "not built"
 
 [crate.onig_sys]
-c = "Oniguruma"
 licenses = ["BSD-2-Clause"]
 include = ["oniguruma/COPYING"]
 
+[crate.onig_sys.c]
+"oniguruma/src" = "Oniguruma"
+"oniguruma/harnesses" = "not built"
+"oniguruma/sample" = "not built"
+"oniguruma/tis-ci" = "not built"
+"oniguruma/windows" = "Windows only"
+
 [crate.opentelemetry-proto]
+licenses = ["Apache-2.0"]
 include = ["src/proto/opentelemetry-proto/LICENSE"]
 
 [crate.regex-syntax]
@@ -54,7 +79,6 @@ licenses = ["Unicode-DFS-2016"]
 include = ["src/unicode_tables/LICENSE-UNICODE"]
 
 [crate.ring]
-c = "code from BoringSSL and fiat-crypto"
 licenses = ["Apache-2.0", "MIT"]
 include = [
     "src/polyfill/once_cell/LICENSE-APACHE",
@@ -62,40 +86,60 @@ include = [
     "third_party/fiat/LICENSE",
 ]
 
+[crate.ring.c]
+"crypto/**" = "BoringSSL"
+"include/ring-core" = "BoringSSL"
+"pregenerated/**" = "BoringSSL's assembly code"
+"third_party/fiat/**" = "fiat-crypto"
+
 [crate.tracing-core]
+licenses = ["MIT"]
 include = ["src/spin/LICENSE"]
 
 [crate.tree-sitter]
-c = "tree-sitter's own library, with parts of ICU"
-licenses = ["Unicode-3.0"]
+licenses = ["Unicode-DFS-2016"]
 include = ["src/unicode/LICENSE"]
+
+[crate.tree-sitter.c]
+"include/tree_sitter" = "the library's own"
+"src" = "the library's own"
+"src/portable" = "the library's own"
+"src/unicode" = "ICU"
+"src/wasm-stdlib/**" = "not built: for WebAssembly only"
 
 [crate.tree-sitter.ignore]
 "src/wasm-stdlib/libc/LICENSE" = "not built: for WebAssembly only"
 
-[crate.tree-sitter-go]
-c = "the generated parser"
+[crate.tree-sitter-go.c]
+"src" = "the generated parser"
+"src/tree_sitter" = "the generated parser"
 
-[crate.tree-sitter-java]
-c = "the generated parser"
+[crate.tree-sitter-java.c]
+"src" = "the generated parser"
+"src/tree_sitter" = "the generated parser"
 
-[crate.tree-sitter-javascript]
-c = "the generated parser"
+[crate.tree-sitter-javascript.c]
+"src" = "the generated parser"
+"src/tree_sitter" = "the generated parser"
 
-[crate.tree-sitter-language]
-c = "not built: for WebAssembly only"
+[crate.tree-sitter-language.c]
+"wasm/**" = "not built: for WebAssembly only"
 
-[crate.tree-sitter-python]
-c = "the generated parser"
+[crate.tree-sitter-python.c]
+"src" = "the generated parser"
+"src/tree_sitter" = "the generated parser"
 
-[crate.tree-sitter-rust]
-c = "the generated parser"
+[crate.tree-sitter-rust.c]
+"src" = "the generated parser"
+"src/tree_sitter" = "the generated parser"
 
-[crate.tree-sitter-typescript]
-c = "the generated parsers"
+[crate.tree-sitter-typescript.c]
+"common" = "the generated parser"
+"tsx/src/**" = "the generated parser"
+"typescript/src/**" = "the generated parser"
 
-[crate.walkdir]
-c = "not built: for a comparison only"
+[crate.walkdir.c]
+"compare" = "not built: for a comparison only"
 
 [same]
 pulp-wasm-simd-flag = "pulp"
@@ -151,4 +195,3 @@ licenses = ["Apache-2.0"]
 [[text]]
 title = "the Voyage model design (src/search_embed/qwen3.rs), notice"
 file = "src/search_embed/licenses/VOYAGE-NOTICE.txt"
-licenses = ["Apache-2.0"]

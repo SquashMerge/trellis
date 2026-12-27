@@ -36,6 +36,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
@@ -129,6 +131,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
@@ -157,8 +161,17 @@ jobs:
           pattern: driver-*
           path: dist
           merge-multiple: true
+      # By its exact name: the pattern above doesn't fail when one artifact is missing.
+      - uses: actions/download-artifact@v8
+        with:
+          name: driver-notices
+          path: dist
       - name: Publish the driver release
         run: |
+          if [ ! -s dist/THIRD-PARTY-NOTICES ]; then
+            echo "::error::the license notices of this driver are missing"
+            exit 1
+          fi
           gh release create "$TAG" --verify-tag --prerelease --title "$TAG" \
             --notes "Trellis's resident rust-analyzer driver (#1419), built from drivers/rust-analyzer at this tag for rust-analyzer 1.99.1. Each binary passed the equality harness on the rust-analyzer fixtures; a pin records the hashes it qualifies." \
             dist/*
