@@ -41,6 +41,19 @@ pub fn take_gap_ranges_read_for_tests() -> usize {
 }
 
 #[cfg(feature = "test-support")]
+thread_local! { static COPIED_SYMBOLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+/// The symbols used at one place, copied out of a document's join state (#1979).
+#[cfg(feature = "test-support")]
+pub(super) fn note_copied_symbols(count: usize) {
+    COPIED_SYMBOLS.with(|copied| copied.set(copied.get() + count));
+}
+/// The symbols joins on this thread copied since the last call.
+#[cfg(feature = "test-support")]
+pub fn take_copied_symbols_for_tests() -> usize {
+    COPIED_SYMBOLS.with(|copied| copied.replace(0))
+}
+
+#[cfg(feature = "test-support")]
 #[derive(Clone, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PublicationWork {

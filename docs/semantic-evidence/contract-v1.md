@@ -159,6 +159,8 @@ Reasons are present exactly on import-derived `partial` rows and name at least o
 
 *Amended by [#1753: scip-java's tab columns and Lombok's synthesized definitions](../amendments/contract-v1/1753-scip-java-columns-and-lombok-definitions.md).*
 
+*Amended by [#1979: a use of a made-up name that Trellis didn't measure counts as `other`](../amendments/producer-provisioning/1979-numbered-names.md).*
+
 ## #279 amendment: production measurement capabilities
 
 **Status: ratified by the owner, 2026-10-24.** This section defines native-v9's capability and join rules. [Decision 0017's Amendment 4](decisions/0017-conformance-corpus-storage-and-producers.md#amendment-4-2026-10-24-production-capability-reports) defines the corresponding corpus count authority. Other join, semantic resolution and publication rules remain unchanged.
