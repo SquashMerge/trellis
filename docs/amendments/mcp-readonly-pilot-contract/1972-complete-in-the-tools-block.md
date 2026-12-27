@@ -1,7 +1,7 @@
 # Amendment (#1972): the installed block says what `complete` doesn't cover
 
 - **Issue:** [#1972](https://github.com/SquashMerge/trellis/issues/1972)
-- **Owner ruling:** none yet. The sentence below is a proposal.
+- **Owner ruling:** see Ratification.
 - **Date:** 2026-12-26
 - **Ratification:** proposed, pending the owner's approval
 - **Amends:** [#1744 usage text](1744-usage-text.md#amendment-1744-usage-text-for-explore-search-and-show)
