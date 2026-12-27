@@ -1,14 +1,14 @@
 //! The structural checks behind `Artifact::validate`: `validate_structure`, its sections
 //! and the `StructureCheck` pass over calls, references, capability reports and regions.
 use super::{
-    MINT_CHUNK, declaration_lookup, in_macro_expansion, language_order, native_extraction_context,
-    occurrence_input, safe_path, span, text, valid_hash,
+    MINT_CHUNK, declaration_lookup, language_order, native_extraction_context, occurrence_input,
+    safe_path, span, text, valid_hash,
 };
 use crate::model::SourceFile;
 use crate::native_ids::{IdentityRegistry, canonical, digest};
 use crate::native_records::{
     Artifact, Call, ControlRegion, Declaration, DocumentKey, LANGUAGES, MeasurementKind,
-    NATIVE_VERSION, PRODUCER, Range, lookup,
+    NATIVE_VERSION, PRODUCER, Range, in_macro_expansion, lookup,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::json;

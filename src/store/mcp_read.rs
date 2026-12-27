@@ -1370,7 +1370,7 @@ impl McpCheckedSource {
             document: self.document.clone(),
             lines: self.lines.range(range)?,
             stable_lookup_key: None,
-            in_macro: crate::native_evidence::in_macro_expansion(&self.macro_expansions, range),
+            in_macro: crate::native_records::in_macro_expansion(&self.macro_expansions, range),
         })
     }
 }
