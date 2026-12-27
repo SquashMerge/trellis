@@ -1,7 +1,7 @@
 # Amendment (#1972): a call list says on every page how the whole list stands, and why
 
 - **Issue:** [#1972](https://github.com/SquashMerge/trellis/issues/1972)
-- **Owner ruling:** the owner agreed on 2026-12-26 to the order below and to the words `complete`, `listed` and `gaps`, both for 0.3. The text below is not approved yet.
+- **Owner ruling:** the owner agreed on 2026-12-26 to the order below and to the words `complete`, `listed` and `gaps`, both for 0.3.
 - **Date:** 2026-12-26
 - **Ratification:** proposed, pending the owner's approval
 - **Amends:** [#1674 the summary](1674-answer-completeness.md#the-summary), [#1674 labels](1674-answer-completeness.md#labels), [#1700 completeness of a page](1700-call-list-paging.md#completeness-of-a-page), [#1744 callers and callees](1744-explore-parity.md#callers-and-callees), [#1795 the text](1795-textual-completeness.md#amendment-1795-a-textual-status-for-incoming-calls), [#1790 the marker](1790-list-status-on-first-row.md#the-marker), [#1852 warnings](1852-short-compact-answers.md#warnings-are-codes), [#1852 metadata](1852-short-compact-answers.md#metadata), [#1855 stopping at a closure](1855-graph-through-closures.md#stopping-at-a-closure), [#1856 Explore](1856-references-no-file.md#explore), [#1690 Explore and the graph](1690-producer-call-rows.md#explore-and-the-graph), [#1638 shared paths](1638-incoming-omits-points-elsewhere.md#amendment-1638-incoming-calls-leave-out-pointselsewhere-callers-by-default), [#1966 what stays the same](1966-uses-in-callers.md#what-stays-the-same), [Decision 0012, point 4](../../semantic-evidence/decisions/0012-incoming-calls-syntax-tier.md#decision)
@@ -183,4 +183,4 @@ An endpoint's `callers` aren't native calls and have no such status, as before.
 `references`, `rules`, search and the workspace overview, with their `partial` and their warnings.
 Also the proofs, the text check of #1795, #1802's rules, the limits on size and time, and the errors.
 
-`toolVersion` changes once for the merge batch.
+`toolVersion` is **92** (previously 91).

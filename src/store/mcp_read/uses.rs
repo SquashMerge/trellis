@@ -132,15 +132,16 @@ fn checked_files_sql() -> String {
 }
 
 impl EvidenceResponse {
-    /// The uses of `subject` in `documents` that its callers by name, `listed`, leave out. More of
-    /// them than the reference site bound leave every page without any (`too_many`), since the
-    /// callers are an answer without them. Only a file with a use in `window` is read.
+    /// The uses of `subject` in `documents` that its callers by name, `native`, leave out, without
+    /// the calls that `native` proves to have another target. More uses than the reference site
+    /// bound leave every page without any (`too_many`), since the callers are an answer without
+    /// them. Only a file with a use in `window` is read.
     pub fn mcp_uses(
         &self,
         pin: IndexPin,
         subject: &Declaration,
         documents: &BTreeSet<DocumentKey>,
-        listed: &[McpIncomingCallWithLines],
+        native: &McpNativeIncoming,
         window: ReferenceWindow,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<McpUses> {
@@ -148,7 +149,7 @@ impl EvidenceResponse {
         let selected = self.selected(Some(pin))?;
         // The SQL work itself stops at the deadline.
         let mut uses = self.search_read(check, |check| {
-            self.selected_uses(&selected, subject, documents, listed, window, check)
+            self.selected_uses(&selected, subject, documents, native, window, check)
         })?;
         for rows in uses.rows.chunk_by_mut(|a, b| a.document == b.document) {
             check()?;
@@ -173,7 +174,7 @@ impl EvidenceResponse {
         selected: &ReadRevision,
         subject: &Declaration,
         documents: &BTreeSet<DocumentKey>,
-        listed: &[McpIncomingCallWithLines],
+        native: &McpNativeIncoming,
         window: ReferenceWindow,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<McpUses> {
@@ -221,7 +222,7 @@ impl EvidenceResponse {
             (selected, &producers),
             subject,
             (&documents, &paths),
-            listed,
+            native,
             limit.saturating_add(1),
             check,
         )?;
@@ -309,24 +310,30 @@ impl EvidenceResponse {
         Ok(unchecked.len())
     }
 
-    /// The first `most` places of uses in `documents`, at `paths`, that `listed` has no call at.
+    /// The first `most` places of uses in `documents`, at `paths`, that `native` neither lists
+    /// as a call nor proves to call another target.
     fn use_places(
         &self,
         (selected, producers): (&ReadRevision, &str),
         subject: &Declaration,
         (documents, paths): (&BTreeSet<&DocumentKey>, &str),
-        listed: &[McpIncomingCallWithLines],
+        native: &McpNativeIncoming,
         most: usize,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Vec<Place>> {
         let mut calls: BTreeMap<&DocumentKey, BTreeSet<(i64, i64)>> = BTreeMap::new();
-        for call in listed {
-            if let Some(range) = &call.call.callee_range {
-                calls
-                    .entry(&*call.call.document)
-                    .or_default()
-                    .insert((i64::try_from(range.start)?, i64::try_from(range.end)?));
-            }
+        let listed = native.relation.calls.iter().filter_map(|call| {
+            let range = call.call.callee_range.as_ref()?;
+            Some((&*call.call.document, range))
+        });
+        let elsewhere = native.proven_elsewhere.iter();
+        for (document, range) in
+            listed.chain(elsewhere.map(|(document, range)| (&**document, range)))
+        {
+            calls
+                .entry(document)
+                .or_default()
+                .insert((i64::try_from(range.start)?, i64::try_from(range.end)?));
         }
         let target = id_codec::encode_sid(&subject.syntax_id)
             .ok_or_else(|| self.corrupt_evidence("store_unavailable: used function ID"))?;
