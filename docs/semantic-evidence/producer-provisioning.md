@@ -84,6 +84,8 @@ The worktree holds no `node_modules`, so TypeScript cannot resolve a root `tscon
    - nothing is executed.
 
    Each config is generated at its own path under `worktree/node_modules/`, so relative options in it keep their meaning, and the root's package `extends` is rewritten to a relative path. The plan lists the root under `omitted` with the packages it extends, and lists the rewritten root and every supplied file under `generatedConfig`, so a change to any of them changes `planSha256`. A file with no package `extends` is supplied byte for byte.
+
+   *Amended by [#1986: a preset is read at its real path](../amendments/producer-provisioning/1986-preset-real-path.md).*
 2. **Fall back to the generated tsconfig.** When the package or its config file is absent from `node_modules`, for example because dependencies are not installed, the generated tsconfig above replaces the repo's (owner ruling #652, `default_only`). The plan lists `tsconfig.json` under `omitted`, with a reason that names the `extends` and says it was replaced. Only absence falls back.
 3. **Typed refusal.** Any other failure of an `extends` refuses `producer plan` and `producer run` with `producer_config_unresolved`. The message names the `extends` and the reason. Such failures include:
    - a permission or other I/O error;

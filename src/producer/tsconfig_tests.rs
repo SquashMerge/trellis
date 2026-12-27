@@ -443,6 +443,127 @@ fn a_non_regular_config_is_refused_not_replaced() {
     );
 }
 
+/// pnpm's layout: `node_modules/preset` is a link into `.pnpm`, and the preset's own
+/// dependency `base` is installed beside its real directory, in another version than the root's.
+fn pnpm_layout(workspace: &Path, preset: &[u8]) {
+    let store = "node_modules/.pnpm/preset@1.0.0/node_modules";
+    write(workspace, &format!("{store}/preset/tsconfig.json"), preset);
+    write(
+        workspace,
+        &format!("{store}/base/tsconfig.json"),
+        br#"{"compilerOptions":{"target":"es2015"}}"#,
+    );
+    write(
+        workspace,
+        "node_modules/base/tsconfig.json",
+        br#"{"compilerOptions":{"target":"es5"}}"#,
+    );
+    std::os::unix::fs::symlink(
+        ".pnpm/preset@1.0.0/node_modules/preset",
+        workspace.join("node_modules/preset"),
+    )
+    .unwrap();
+}
+
+/// #1986: a preset found by package name is read as the file at its real path, as TypeScript
+/// 5.9.3 reads it, so its own package `extends` finds the dependency beside it.
+#[test]
+fn a_linked_presets_own_package_extends_is_looked_up_from_its_real_path() {
+    let dir = tempfile::tempdir().unwrap();
+    pnpm_layout(dir.path(), br#"{"extends":"base/tsconfig.json"}"#);
+    let rules = apply(r#"{"extends":"preset/tsconfig.json"}"#, dir.path()).unwrap();
+
+    let store = "node_modules/.pnpm/preset@1.0.0/node_modules";
+    assert_eq!(
+        json_of(generated(&rules, "worktree/tsconfig.json"))["extends"],
+        format!("./{store}/preset/tsconfig.json")
+    );
+    assert_eq!(
+        json_of(generated(
+            &rules,
+            &format!("worktree/{store}/preset/tsconfig.json")
+        ))["extends"],
+        "../base/tsconfig.json"
+    );
+    assert_eq!(
+        json_of(generated(
+            &rules,
+            &format!("worktree/{store}/base/tsconfig.json")
+        ))["compilerOptions"]["target"],
+        "es2015"
+    );
+    assert_eq!(rules.generated.len(), 3, "{:?}", rules.generated);
+}
+
+/// The dependency exists only beside the real directory, so a lookup from the link finds none
+/// and the generated tsconfig would replace a root config whose install is complete (#1986).
+#[test]
+fn a_linked_presets_dependency_missing_from_the_root_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    pnpm_layout(dir.path(), br#"{"extends":"base/tsconfig.json"}"#);
+    fs::remove_dir_all(dir.path().join("node_modules/base")).unwrap();
+    let rules = apply(r#"{"extends":"preset/tsconfig.json"}"#, dir.path()).unwrap();
+    generated(
+        &rules,
+        "worktree/node_modules/.pnpm/preset@1.0.0/node_modules/base/tsconfig.json",
+    );
+}
+
+/// #1986: a relative `extends` keeps the path as written, even through a linked directory,
+/// since TypeScript bases that config's relative options, and its package lookups, on it.
+#[test]
+fn a_relative_extends_through_a_linked_directory_keeps_its_written_path() {
+    let dir = tempfile::tempdir().unwrap();
+    pnpm_layout(dir.path(), br#"{"extends":"./config/base.json"}"#);
+    let store = "node_modules/.pnpm/preset@1.0.0/node_modules";
+    let shared = br#"{"compilerOptions":{"baseUrl":"."},"extends":"base"}"#;
+    write(dir.path(), "node_modules/shared/deep/base.json", shared);
+    write(
+        dir.path(),
+        "node_modules/shared/node_modules/base/tsconfig.json",
+        b"{}",
+    );
+    std::os::unix::fs::symlink(
+        dir.path().join("node_modules/shared/deep"),
+        dir.path().join(format!("{store}/preset/config")),
+    )
+    .unwrap();
+    let rules = apply(r#"{"extends":"preset/tsconfig.json"}"#, dir.path()).unwrap();
+
+    // The relative specifier is unchanged, so the preset is supplied byte for byte.
+    assert_eq!(
+        generated(&rules, &format!("worktree/{store}/preset/tsconfig.json")).bytes,
+        br#"{"extends":"./config/base.json"}"#
+    );
+    let base = json_of(generated(
+        &rules,
+        &format!("worktree/{store}/preset/config/base.json"),
+    ));
+    assert_eq!(base["compilerOptions"]["baseUrl"], ".");
+    assert_eq!(base["extends"], "../../base/tsconfig.json");
+    generated(&rules, &format!("worktree/{store}/base/tsconfig.json"));
+    assert_eq!(rules.generated.len(), 4, "{:?}", rules.generated);
+}
+
+/// #1986: the nearest package decides. When it is there but invalid or outside the checkout's
+/// `node_modules`, the root's version is not used in its place.
+#[test]
+fn an_unusable_nearest_package_is_refused_not_passed_over() {
+    let store = "node_modules/.pnpm/preset@1.0.0/node_modules/base";
+    let root = r#"{"extends":"preset/tsconfig.json"}"#;
+
+    let dir = tempfile::tempdir().unwrap();
+    pnpm_layout(dir.path(), br#"{"extends":"base/tsconfig.json"}"#);
+    write(dir.path(), &format!("{store}/tsconfig.json"), b"{ nope");
+    assert!(refusal(root, dir.path()).contains("is not a JSON object"));
+
+    let outside = tempfile::tempdir().unwrap();
+    write(outside.path(), "tsconfig.json", b"{}");
+    fs::remove_dir_all(dir.path().join(store)).unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join(store)).unwrap();
+    assert!(refusal(root, dir.path()).contains("outside the checkout's node_modules"));
+}
+
 /// #808 review: a symlink whose real target is outside the checkout's `node_modules` is
 /// refused; one inside it (as pnpm lays packages out) is followed.
 #[test]
@@ -475,7 +596,11 @@ fn a_symlink_out_of_node_modules_is_refused() {
     .unwrap();
     let rules = apply(r#"{"extends":"base"}"#, dir.path()).unwrap();
     assert_eq!(
-        generated(&rules, "worktree/node_modules/base/tsconfig.json").bytes,
+        generated(
+            &rules,
+            "worktree/node_modules/.pnpm/base@1/node_modules/base/tsconfig.json"
+        )
+        .bytes,
         b"{}"
     );
 }

@@ -4,8 +4,10 @@
 //!
 //! 1. The package's config, and every config its `extends` chain reaches, is read from the
 //!    checkout's own `node_modules`, read-only, bounded and executing nothing. Each file is
-//!    generated at its own path under `worktree/node_modules/`, and package specifiers are
-//!    rewritten to relative paths, so every relative option keeps its meaning.
+//!    generated under `worktree/node_modules/` at the path TypeScript knows it by: its real
+//!    path when a package name found it, the path as written when a relative `extends` did
+//!    (#1986). Package specifiers are rewritten to relative paths, so every relative option
+//!    keeps its meaning.
 //! 2. When the checkout has no such package or file, the generated tsconfig (#652) replaces
 //!    the repo's, and the plan records the replacement under `omitted`.
 //! 3. Any other failure of an `extends` is the typed `producer_config_unresolved` refusal,
@@ -295,9 +297,7 @@ impl<'a> Chain<'a> {
             .as_ref()
             .is_some_and(|node_modules| real.starts_with(node_modules))
         {
-            return Err(Failure::Invalid(format!(
-                "{relative} resolves outside the checkout's node_modules"
-            )));
+            return Err(outside(relative));
         }
         let meta = fs::metadata(&real)
             .map_err(|error| Failure::Invalid(format!("{relative}: {error}")))?;
@@ -321,9 +321,10 @@ impl<'a> Chain<'a> {
         Ok(bytes)
     }
 
-    /// The config file a package specifier names. The `node_modules` of `from_dir` and of each
-    /// ancestor up to the checkout root are tried in turn, as TypeScript does: a package
-    /// directory with no config passes the lookup outward, unless its `exports` decided it.
+    /// The config file a package specifier names, at its real path. The `node_modules` of
+    /// `from_dir` and of each ancestor up to the checkout root are tried in turn, as TypeScript
+    /// does: a package directory with no config passes the lookup outward, unless its `exports`
+    /// decided it.
     fn resolve_package(&mut self, specifier: &str, from_dir: &str) -> Result<String, Failure> {
         let (name, subpath) = split_package(specifier)
             .ok_or_else(|| Failure::Invalid("is not a valid package name".into()))?;
@@ -337,12 +338,29 @@ impl<'a> Chain<'a> {
                 continue;
             }
             match self.resolve_in(&package, subpath.as_deref(), specifier)? {
-                Lookup::Found(path) => return Ok(path),
+                Lookup::Found(path) => return self.real(&path),
                 Lookup::Decided(reason) => return Err(Failure::Missing(reason)),
                 Lookup::Next(reason) => last = reason,
             }
         }
         Err(Failure::Missing(last))
+    }
+
+    /// The checkout-relative real path of a config found by package name. TypeScript resolves
+    /// such a config through its links (pnpm's `node_modules/preset` leads into `.pnpm`), and
+    /// looks up what that config extends, and bases its relative options, from there (#1986).
+    fn real(&self, relative: &str) -> Result<String, Failure> {
+        let real = fs::canonicalize(self.path(relative))
+            .map_err(|error| Failure::Invalid(format!("{relative}: {error}")))?;
+        let inside = self
+            .node_modules
+            .as_ref()
+            .and_then(|node_modules| real.strip_prefix(node_modules).ok())
+            .ok_or_else(|| outside(relative))?;
+        let inside = inside
+            .to_str()
+            .ok_or_else(|| Failure::Invalid(format!("{relative} has a non-UTF-8 real path")))?;
+        Ok(format!("{NODE_MODULES}/{inside}"))
     }
 
     /// The config `specifier` names inside one package directory.
@@ -493,6 +511,12 @@ enum Lookup {
     Decided(String),
     /// No config, and nothing stops the lookup going outward.
     Next(String),
+}
+
+fn outside(relative: &str) -> Failure {
+    Failure::Invalid(format!(
+        "{relative} resolves outside the checkout's node_modules"
+    ))
 }
 
 fn within(failure: Failure, context: &str) -> Failure {
