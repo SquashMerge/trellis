@@ -4666,6 +4666,22 @@ pub(crate) mod producer_reference_tests {
                 .unwrap();
         }
 
+        /// The callers by name, as an answer reads them before the uses.
+        fn listed(&self) -> Vec<McpIncomingCallWithLines> {
+            let read = self.store.evidence_response().unwrap();
+            read.mcp_native_incoming(
+                &self.target.syntax_id,
+                Some(self.pin),
+                None,
+                None,
+                &mut || Ok(()),
+            )
+            .unwrap()
+            .unwrap()
+            .relation
+            .calls
+        }
+
         /// #1966: gives one function `places` uses of the target and `calls` calls of another
         /// name. Returns how many resolved uses there were, each an ordinary call.
         fn add_uses(&self, places: usize, calls: usize) -> i64 {
@@ -5229,6 +5245,7 @@ pub(crate) mod producer_reference_tests {
     #[test]
     fn only_equivalent_resolved_native_reference_suppresses_a_producer_row() {
         let fixture = ReferenceFixture::new();
+        let listed = fixture.listed();
         let count = || {
             fixture
                 .relation(
@@ -5283,16 +5300,27 @@ pub(crate) mod producer_reference_tests {
                 fixture.pin,
                 &fixture.target,
                 &documents,
+                &listed,
                 ReferenceWindow::ALL,
                 &mut || Ok(()),
             )
         };
         let found = uses().unwrap();
         assert_eq!((found.total, found.rows.len()), (1, 1));
-        assert!(found.rows[0].maybe_call && !found.rows[0].import);
+        let labels = |found: &McpUses| {
+            let found = &found.rows[0];
+            (found.call, found.maybe_call, found.import)
+        };
+        assert_eq!(
+            labels(&found),
+            (false, false, false),
+            "no stored syntax, no mark"
+        );
+        fixture.edit("UPDATE semantic_references SET syntax=1 WHERE reference_id=zeroblob(16);");
+        assert_eq!(labels(&uses().unwrap()), (false, true, false));
         // A producer call at the place makes it a call.
         fixture.edit("UPDATE semantic_producer_references SET is_call=1;");
-        assert!(uses().unwrap().rows[0].call);
+        assert_eq!(labels(&uses().unwrap()), (true, false, false));
         // Evidence for the current text always has its freshness: without it the index is broken,
         // and the use isn't merely older.
         fixture.edit("PRAGMA foreign_keys=OFF; DELETE FROM semantic_coverage_freshness;");
@@ -5307,13 +5335,14 @@ pub(crate) mod producer_reference_tests {
         let documents =
             |fixture: &ReferenceFixture| BTreeSet::from([(*fixture.target.document).clone()]);
         // One check for every 1,000 steps of SQLite, and one for each row.
-        let checks = |fixture: &ReferenceFixture, most: usize| {
+        let checks = |fixture: &ReferenceFixture, listed: &[_], most: usize| {
             let mut checks = 0;
             let read = fixture.store.evidence_response().unwrap();
             let uses = read.mcp_uses(
                 fixture.pin,
                 &fixture.target,
                 &documents(fixture),
+                listed,
                 ReferenceWindow {
                     offset: 0,
                     limit: 0,
@@ -5328,26 +5357,29 @@ pub(crate) mod producer_reference_tests {
         };
         let steps = |places: usize| {
             let fixture = ReferenceFixture::new();
+            let listed = fixture.listed();
             fixture.add_uses(places, places);
-            let (checks, uses) = checks(&fixture, usize::MAX);
+            let (checks, uses) = checks(&fixture, &listed, usize::MAX);
             let total = uses.unwrap().total;
             assert_eq!(total, places);
-            (fixture, checks - total)
+            (fixture, listed, checks - total)
         };
-        let (_, small) = steps(1_000);
-        let (fixture, large) = steps(4_000);
+        let (_, _, small) = steps(1_000);
+        let (fixture, listed, large) = steps(4_000);
         assert!(small > 0 && large < 8 * small, "{small} to {large}");
-        let (stopped, uses) = checks(&fixture, large / 2);
+        let (stopped, uses) = checks(&fixture, &listed, large / 2);
         assert_eq!(uses.unwrap_err().to_string(), "deadline_exceeded");
         assert_eq!(stopped, large / 2, "nothing runs on after the deadline");
     }
 
-    /// #1966: far more uses than the site bound cost no more to refuse than a few more.
+    /// #1966: far more uses than the site bound cost no more to refuse than a few more, however
+    /// many other calls their function has.
     #[test]
     fn uses_past_the_site_bound_are_not_read() {
-        let checks = |places: usize| {
+        let checks = |places: usize, calls: usize| {
             let fixture = ReferenceFixture::new();
-            fixture.add_uses(places, 10);
+            let listed = fixture.listed();
+            fixture.add_uses(places, calls);
             let _sites = crate::references::set_site_limit_for_tests(100);
             let mut checks = 0;
             let uses = fixture
@@ -5358,6 +5390,7 @@ pub(crate) mod producer_reference_tests {
                     fixture.pin,
                     &fixture.target,
                     &BTreeSet::from([(*fixture.target.document).clone()]),
+                    &listed,
                     ReferenceWindow::ALL,
                     &mut || {
                         checks += 1;
@@ -5369,7 +5402,7 @@ pub(crate) mod producer_reference_tests {
             checks
         };
         // One check for every 1,000 steps of SQLite, and one for each row.
-        let (few, many) = (checks(200), checks(20_000));
+        let (few, many) = (checks(200, 10), checks(20_000, 30_000));
         assert!(many <= few + 5, "{few} to {many}");
     }
 
@@ -5378,6 +5411,7 @@ pub(crate) mod producer_reference_tests {
     #[test]
     fn uses_past_the_site_bound_are_left_out() {
         let fixture = ReferenceFixture::new();
+        let listed = fixture.listed();
         let ordinary = fixture.add_uses(3, 3);
         assert!(ordinary > 0, "the fixture has a resolved call by name");
         let read = fixture.store.evidence_response().unwrap();
@@ -5397,6 +5431,7 @@ pub(crate) mod producer_reference_tests {
                     fixture.pin,
                     &fixture.target,
                     documents,
+                    &listed,
                     ReferenceWindow {
                         offset: 0,
                         limit: 0,

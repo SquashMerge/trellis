@@ -192,8 +192,9 @@ fn callee<'t>(language: &str, node: tree_sitter::Node<'t>) -> Option<tree_sitter
     node.child_by_field_name(field)
 }
 
-/// Collects the names that `node` may call. A decorator calls what it names. A Rust macro's
-/// tokens, and source with a syntax error, hold no calls, only a name before a `(`.
+/// Collects the names that `node` may call, by its form alone. A decorator calls what it names. A
+/// Rust macro's tokens, and source with a syntax error, hold no calls, only a name before a `(`,
+/// which can also be text (`stringify!(f())`).
 fn collect_callee_spans(
     language: &str,
     node: tree_sitter::Node<'_>,
@@ -227,7 +228,7 @@ fn collect_callee_spans(
 }
 
 /// The function that a call of its own member runs: `f` in `f.call(..)`, `f.apply(..)` and
-/// Python's `f.__call__(..)`.
+/// Python's `f.__call__(..)`, unless the program replaced that member.
 fn function_of_member<'t>(
     language: &str,
     callee: tree_sitter::Node<'t>,
@@ -251,7 +252,7 @@ fn last_named_child(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>
 
 /// The names in `callee` whose own value its call may run. This is the whole list of the syntax
 /// that gives the value on unchanged. Any other syntax gives no name: a missing mark is only a
-/// weaker hint, and a wrong one is false.
+/// weaker hint.
 fn collect_callee_names(
     language: &str,
     callee: tree_sitter::Node<'_>,
@@ -290,7 +291,7 @@ fn collect_callee_names(
             | ("java", "generic_type") => [node.named_child(0), None],
             ("typescript", "type_assertion") => [last_named_child(node), None],
             ("rust", "generic_function") => [field("function"), None],
-            // `f as fn()` and `&f`.
+            // `f as fn()`, `&f` and `&mut f`.
             ("rust", "type_cast_expression" | "reference_expression") => [field("value"), None],
             // One of two values. An `and` gives its left on only when it is false, which no
             // function is.
@@ -1233,6 +1234,7 @@ mod reference_syntax_tests {
             ("a.rs", "fn h() { let g: fn() = «f»; }", Other),
             ("a.rs", "fn h() { («f» as fn())(); }", MaybeCall),
             ("a.rs", "fn h() { (&m::«f»)(); }", MaybeCall),
+            ("a.rs", "fn h() { (&mut «f»)(); }", MaybeCall),
             ("a.rs", "fn h() { («f»::<u8>)(); }", MaybeCall),
             ("a.rs", "fn h() { (if g { «f» } else { i })(); }", Other),
             ("a.rs", "fn h() { (!«f»)(); }", Other),

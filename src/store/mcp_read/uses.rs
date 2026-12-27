@@ -43,34 +43,20 @@ pub struct McpUses {
     pub container: Option<Declaration>,
 }
 
-/// The settled uses of the declaration `?3` of language `?5` at path `?6` by the selected
-/// evidence of the files at the paths `?4`, found through its own index, one file after the other.
-/// A producer's row (#1690) at the same place isn't listed beside it: its reader leaves out a
-/// row that a resolved reference to the same target already proves.
+/// The places of the settled uses of the declaration `?3` of language `?5` at path `?6` by the
+/// selected evidence of the files at the paths `?4`, found through its own index, one file after
+/// the other. A producer's row (#1690) at the same place isn't listed beside it: its reader
+/// leaves out a row that a resolved reference to the same target already proves.
 ///
-/// Nothing here sorts or collects, so a reader that stops early leaves the rest unread.
-fn uses_sql() -> String {
+/// Nothing here sorts, collects or reads what a row says, so counting up to a bound costs little.
+fn places_sql() -> String {
     format!(
         "{REFERENCE_PAYLOADS}
-        SELECT m.source_set,m.language,m.path,r.start_byte,r.end_byte,r.owner_id,owner.role,
-            m.basis_pin IS NULL,f.freshness,
-            r.syntax IS 0 OR EXISTS (SELECT 1 FROM semantic_reference_roles o
-                WHERE o.payload_id=r.payload_id AND o.reference_id=r.reference_id
-                AND o.role='import'),
-            EXISTS (SELECT 1 FROM semantic_reference_roles o WHERE o.payload_id=r.payload_id
-                AND o.reference_id=r.reference_id AND o.role='call')
-              OR EXISTS (SELECT 1 FROM semantic_producer_references c
-                WHERE c.payload_id=r.payload_id AND c.start_byte=r.start_byte
-                AND c.end_byte=r.end_byte AND c.target_language=?5 AND c.target_path=?6
-                AND c.target_id=?3 AND c.is_call),
-            r.syntax IS NOT 2,m.vid
+        SELECT m.vid,m.source_set,m.language,m.path,m.reading,m.tuple_id,m.basis_pin IS NULL,
+            r.rowid,r.start_byte,r.end_byte
         FROM payloads m
         CROSS JOIN semantic_references r INDEXED BY semantic_references_target
             ON r.declared_internal_syntax_id=?3 AND r.payload_id=m.payload_id
-        LEFT JOIN native_version_declarations owner ON owner.vid=m.vid AND owner.syntax_id=r.owner_id
-        LEFT JOIN semantic_provenance p ON p.payload_id=r.payload_id AND p.ordinal=r.provenance_ordinal
-        LEFT JOIN semantic_coverage_freshness f ON f.revision_id=m.reading
-          AND f.tuple_id=m.tuple_id AND f.basis_id=p.basis_id
         WHERE r.site='use' AND r.resolution='resolved'
           AND r.declared_internal_language=?5 AND r.declared_internal_path=?6
           AND NOT EXISTS (SELECT 1 FROM semantic_reference_roles o WHERE o.payload_id=r.payload_id
@@ -78,47 +64,45 @@ fn uses_sql() -> String {
     )
 }
 
-/// The measured calls of the functions in one file, each function's read once: a function's calls
-/// have no index by place.
-#[derive(Default)]
-struct MeasuredCalls {
+/// What the use in row `?1` says, by the version `?2` of its file and the coverage `?4` that the
+/// revision `?3` reads: what the order and the counts of the list need.
+const USE_SQL: &str = "SELECT r.owner_id,owner.role,f.freshness,
+        r.syntax IS 0 OR EXISTS (SELECT 1 FROM semantic_reference_roles o
+            WHERE o.payload_id=r.payload_id AND o.reference_id=r.reference_id
+            AND o.role='import'),
+        r.syntax IS 1
+    FROM semantic_references r
+    LEFT JOIN native_version_declarations owner ON owner.vid=?2 AND owner.syntax_id=r.owner_id
+    LEFT JOIN semantic_provenance p ON p.payload_id=r.payload_id AND p.ordinal=r.provenance_ordinal
+    LEFT JOIN semantic_coverage_freshness f ON f.revision_id=?3 AND f.tuple_id=?4
+      AND f.basis_id=p.basis_id
+    WHERE r.rowid=?1";
+
+/// Whether the producer marks the use in row `?1` as a call.
+const PRODUCER_CALL_SQL: &str = "SELECT EXISTS (SELECT 1 FROM semantic_reference_roles o
+        WHERE o.payload_id=r.payload_id AND o.reference_id=r.reference_id AND o.role='call')
+      OR EXISTS (SELECT 1 FROM semantic_producer_references c
+        WHERE c.payload_id=r.payload_id AND c.start_byte=r.start_byte AND c.end_byte=r.end_byte
+        AND c.target_language=r.declared_internal_language
+        AND c.target_path=r.declared_internal_path
+        AND c.target_id=r.declared_internal_syntax_id AND c.is_call)
+    FROM semantic_references r WHERE r.rowid=?1";
+
+/// A file with uses, as the selected evidence reads it.
+struct UsingFile {
     vid: i64,
-    /// By function, then by the place of the name called: whether the callers list it by name.
-    owners: BTreeMap<Vec<u8>, BTreeMap<(i64, i64), bool>>,
+    document: DocumentKey,
+    reading: String,
+    tuple: i64,
+    /// The evidence is about the current text.
+    current: bool,
 }
 
-impl MeasuredCalls {
-    /// Whether the callers by the name `name` list a call at `place`, or `None` for no call.
-    fn at(
-        &mut self,
-        db: &Connection,
-        (vid, owner): (i64, Vec<u8>),
-        place: (i64, i64),
-        name: Option<&str>,
-    ) -> Result<Option<bool>> {
-        use std::collections::btree_map::Entry;
-        if self.vid != vid {
-            (self.vid, self.owners) = (vid, BTreeMap::new());
-        }
-        let calls = match self.owners.entry(owner) {
-            Entry::Occupied(calls) => calls.into_mut(),
-            Entry::Vacant(entry) => {
-                let mut statement = db.prepare_cached(
-                    "SELECT callee_start,callee_end,coalesce(callee_lookup_key=?3,0)
-                     FROM native_version_calls
-                     WHERE vid=?1 AND owner_syntax_id=?2 AND callee_start IS NOT NULL",
-                )?;
-                let mut calls = BTreeMap::new();
-                let mut rows = statement.query(params![vid, entry.key(), name])?;
-                while let Some(row) = rows.next()? {
-                    *calls.entry((row.get(0)?, row.get(1)?)).or_default() |=
-                        row.get::<_, bool>(2)?;
-                }
-                entry.insert(calls)
-            }
-        };
-        Ok(calls.get(&place).copied())
-    }
+/// Where a use is, without what it says.
+struct Place {
+    file: std::rc::Rc<UsingFile>,
+    row: i64,
+    range: (i64, i64),
 }
 
 /// The languages whose code can use a function written in `language` by name.
@@ -148,14 +132,15 @@ fn checked_files_sql() -> String {
 }
 
 impl EvidenceResponse {
-    /// The uses of `subject` in `documents` that its callers by name leave out. More of them than the
-    /// reference site bound leave every page without any (`too_many`), since the callers are an
-    /// answer without them. Only a file with a use in `window` is read.
+    /// The uses of `subject` in `documents` that its callers by name, `listed`, leave out. More of
+    /// them than the reference site bound leave every page without any (`too_many`), since the
+    /// callers are an answer without them. Only a file with a use in `window` is read.
     pub fn mcp_uses(
         &self,
         pin: IndexPin,
         subject: &Declaration,
         documents: &BTreeSet<DocumentKey>,
+        listed: &[McpIncomingCallWithLines],
         window: ReferenceWindow,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<McpUses> {
@@ -163,7 +148,7 @@ impl EvidenceResponse {
         let selected = self.selected(Some(pin))?;
         // The SQL work itself stops at the deadline.
         let mut uses = self.search_read(check, |check| {
-            self.selected_uses(&selected, subject, documents, window, check)
+            self.selected_uses(&selected, subject, documents, listed, window, check)
         })?;
         for rows in uses.rows.chunk_by_mut(|a, b| a.document == b.document) {
             check()?;
@@ -188,6 +173,7 @@ impl EvidenceResponse {
         selected: &ReadRevision,
         subject: &Declaration,
         documents: &BTreeSet<DocumentKey>,
+        listed: &[McpIncomingCallWithLines],
         window: ReferenceWindow,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<McpUses> {
@@ -231,22 +217,28 @@ impl EvidenceResponse {
                 .max_by_key(|around| around.range.start);
         }
         let limit = crate::references::work::site_limit();
-        let mut read = 0;
-        self.read_uses(selected, &producers, subject, &paths, check, |found| {
-            read += 1;
-            uses.too_many = read > limit;
-            match found {
-                Found::Fresh(found) if documents.contains(&found.document) => uses.rows.push(found),
-                Found::Older(document) if documents.contains(&document) => uses.older += 1,
-                _ => {}
-            }
-            Ok(!uses.too_many)
-        })?;
-        if uses.too_many {
-            (uses.rows, uses.older) = (Vec::new(), 0);
+        let places = self.use_places(
+            (selected, &producers),
+            subject,
+            (&documents, &paths),
+            listed,
+            limit.saturating_add(1),
+            check,
+        )?;
+        if places.len() > limit {
+            uses.too_many = true;
+            return Ok(uses);
         }
-        uses.total = uses.rows.len();
-        fn order(found: &McpUse) -> impl Ord + '_ {
+        let mut found = Vec::new();
+        for place in places {
+            check()?;
+            match self.read_use(&place)? {
+                Some(read) => found.push((place, read)),
+                None => uses.older += 1,
+            }
+        }
+        uses.total = found.len();
+        fn order((_, found): &(Place, McpUse)) -> impl Ord + '_ {
             let document = &found.document;
             (
                 (found.import, found.role == "test"),
@@ -254,11 +246,39 @@ impl EvidenceResponse {
                 (found.range.start, found.range.end),
             )
         }
-        uses.rows.sort_by(|a, b| order(a).cmp(&order(b)));
-        uses.rows
-            .truncate(window.offset.saturating_add(window.limit));
-        uses.rows.drain(..window.offset.min(uses.rows.len()));
+        found.sort_by(|a, b| order(a).cmp(&order(b)));
+        // A function's calls have no index by place, so each function's are read once.
+        let mut measured: BTreeMap<(i64, String), BTreeSet<(i64, i64)>> = BTreeMap::new();
+        for (place, mut found) in found.into_iter().skip(window.offset).take(window.limit) {
+            check()?;
+            let owner = (place.file.vid, found.owner_id.clone());
+            if !measured.contains_key(&owner) {
+                let calls = self.measured_callees(&owner)?;
+                measured.insert(owner.clone(), calls);
+            }
+            found.call = measured[&owner].contains(&place.range)
+                || self
+                    .db
+                    .prepare_cached(PRODUCER_CALL_SQL)?
+                    .query_row([place.row], |row| row.get(0))?;
+            found.maybe_call &= !found.call && !found.import;
+            uses.rows.push(found);
+        }
         Ok(uses)
+    }
+
+    /// The places of the measured names that the function `owner` calls, in its file's version.
+    fn measured_callees(&self, (vid, owner): &(i64, String)) -> Result<BTreeSet<(i64, i64)>> {
+        let owner = id_codec::encode_sid(owner)
+            .ok_or_else(|| self.corrupt_evidence("store_unavailable: using function ID"))?;
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT callee_start,callee_end FROM native_version_calls
+                 WHERE vid=?1 AND owner_syntax_id=?2 AND callee_start IS NOT NULL",
+            )?
+            .query_map(params![vid, owner], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     /// How many of the files `unchecked` no usable evidence is about. `paths` are theirs.
@@ -289,92 +309,104 @@ impl EvidenceResponse {
         Ok(unchecked.len())
     }
 
-    /// Gives `visit` each use in the files at `paths` that the callers don't list by name, until
-    /// it returns false.
-    fn read_uses(
+    /// The first `most` places of uses in `documents`, at `paths`, that `listed` has no call at.
+    fn use_places(
         &self,
-        selected: &ReadRevision,
-        producers: &str,
+        (selected, producers): (&ReadRevision, &str),
         subject: &Declaration,
-        paths: &str,
+        (documents, paths): (&BTreeSet<&DocumentKey>, &str),
+        listed: &[McpIncomingCallWithLines],
+        most: usize,
         check: &mut dyn FnMut() -> Result<()>,
-        mut visit: impl FnMut(Found) -> Result<bool>,
-    ) -> Result<()> {
+    ) -> Result<Vec<Place>> {
+        let mut calls: BTreeMap<&DocumentKey, BTreeSet<(i64, i64)>> = BTreeMap::new();
+        for call in listed {
+            if let Some(range) = &call.call.callee_range {
+                calls
+                    .entry(&*call.call.document)
+                    .or_default()
+                    .insert((i64::try_from(range.start)?, i64::try_from(range.end)?));
+            }
+        }
         let target = id_codec::encode_sid(&subject.syntax_id)
             .ok_or_else(|| self.corrupt_evidence("store_unavailable: used function ID"))?;
-        let (language, path) = (&subject.document.language, &subject.document.path);
-        let mut statement = self.db.prepare_cached(&uses_sql())?;
+        let mut statement = self.db.prepare_cached(&places_sql())?;
         let mut rows = statement.query(params![
             selected.key,
             producers,
             target,
             paths,
-            language,
-            path
+            subject.document.language,
+            subject.document.path
         ])?;
-        let mut calls = MeasuredCalls::default();
-        while let Some(row) = rows.next()? {
+        let mut places: Vec<Place> = Vec::new();
+        let mut file: Option<std::rc::Rc<UsingFile>> = None;
+        while places.len() < most
+            && let Some(row) = rows.next()?
+        {
             check()?;
-            let document = DocumentKey {
-                source_set_id: row.get(0)?,
-                language: row.get(1)?,
-                path: row.get(2)?,
+            let (vid, tuple): (i64, i64) = (row.get(0)?, row.get(5)?);
+            let file = match &mut file {
+                Some(file) if (file.vid, file.tuple) == (vid, tuple) => &*file,
+                file => file.insert(std::rc::Rc::new(UsingFile {
+                    vid,
+                    document: DocumentKey {
+                        source_set_id: row.get(1)?,
+                        language: row.get(2)?,
+                        path: row.get(3)?,
+                    },
+                    reading: row.get(4)?,
+                    tuple,
+                    current: row.get(6)?,
+                })),
             };
-            let (start, end): (i64, i64) = (row.get(3)?, row.get(4)?);
-            let owner: Vec<u8> = row.get(5)?;
-            let measured = calls.at(
-                &self.db,
-                (row.get(12)?, owner.clone()),
-                (start, end),
-                subject.lookup_key.as_deref(),
-            )?;
-            if measured == Some(true) && document.language == *language {
-                continue;
-            }
-            let (current, freshness): (bool, Option<String>) = (row.get(7)?, row.get(8)?);
-            match freshness.as_deref() {
-                Some("fresh") if current => {}
-                // A proof of the current text always has its freshness.
-                None if current => {
-                    return Err(
-                        self.corrupt_evidence("store_unavailable: use without its freshness")
-                    );
-                }
-                _ => {
-                    if !visit(Found::Older(document))? {
-                        break;
-                    }
-                    continue;
-                }
-            }
-            let import: bool = row.get(9)?;
-            let call = measured.is_some() || row.get(10)?;
-            let more = visit(Found::Fresh(McpUse {
-                document,
-                range: crate::native_records::Range {
-                    start: usize::try_from(start)?,
-                    end: usize::try_from(end)?,
-                },
-                lines: None,
-                owner_id: id_codec::decode_sid(&owner)?,
-                role: row.get::<_, Option<String>>(6)?.ok_or_else(|| {
-                    self.corrupt_evidence("store_unavailable: use without its declaration")
-                })?,
-                caller_lookup_key: None,
-                in_closure: false,
-                import,
-                call,
-                maybe_call: row.get::<_, bool>(11)? && !call && !import,
-            }))?;
-            if !more {
-                break;
+            let range = (row.get(8)?, row.get(9)?);
+            let called = calls.get(&file.document);
+            if documents.contains(&file.document)
+                && !called.is_some_and(|called| called.contains(&range))
+            {
+                places.push(Place {
+                    file: file.clone(),
+                    row: row.get(7)?,
+                    range,
+                });
             }
         }
-        Ok(())
+        Ok(places)
     }
-}
 
-enum Found {
-    Fresh(McpUse),
-    Older(DocumentKey),
+    /// What the use at `place` says, without whether it is a call, or `None` by older evidence.
+    fn read_use(&self, place: &Place) -> Result<Option<McpUse>> {
+        let file = &place.file;
+        let mut statement = self.db.prepare_cached(USE_SQL)?;
+        let mut rows = statement.query(params![place.row, file.vid, file.reading, file.tuple])?;
+        let row = rows
+            .next()?
+            .ok_or_else(|| self.corrupt_evidence("store_unavailable: use absent"))?;
+        match row.get::<_, Option<String>>(2)?.as_deref() {
+            Some("fresh") if file.current => {}
+            // A proof of the current text always has its freshness.
+            None if file.current => {
+                return Err(self.corrupt_evidence("store_unavailable: use without its freshness"));
+            }
+            _ => return Ok(None),
+        }
+        Ok(Some(McpUse {
+            document: file.document.clone(),
+            range: crate::native_records::Range {
+                start: usize::try_from(place.range.0)?,
+                end: usize::try_from(place.range.1)?,
+            },
+            lines: None,
+            owner_id: id_codec::decode_sid(&row.get::<_, Vec<u8>>(0)?)?,
+            role: row.get::<_, Option<String>>(1)?.ok_or_else(|| {
+                self.corrupt_evidence("store_unavailable: use without its declaration")
+            })?,
+            caller_lookup_key: None,
+            in_closure: false,
+            call: false,
+            import: row.get(3)?,
+            maybe_call: row.get(4)?,
+        }))
+    }
 }
