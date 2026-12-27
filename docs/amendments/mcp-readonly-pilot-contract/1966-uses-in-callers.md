@@ -21,7 +21,7 @@ and the producer rows.
 | Field | Meaning |
 |---|---|
 | `use` | `call`: a call that the calls above leave out, such as one by an import's other name, or one in another language. `import`: the name in an import statement, including a re-export with Rust's `pub use`. `reference`: any other place. It doesn't say the function is read there: an assignment to it, a JavaScript or TypeScript re-export with `export`, and TypeScript's `typeof f` are references too. |
-| `maybeCall: true` | On a `reference` only. A hint from the form of the code: the function itself may be what is called here, but no evidence says that it is. Only the forms [listed below](#where-maybecall-is-set) get the mark. A place without it can still be a call. |
+| `maybeCall: true` | On a `reference` only. A hint: the code at this place has one of the forms [listed below](#where-maybecall-is-set). It doesn't prove a direct call, or say which function runs or when. A place without the mark can still be a call. |
 | `bindingMatch` | Both values say that the name means this function. `boundHere`: Trellis knows that the function has one fixed body. `pointsHere`: Trellis doesn't know that, for example because an override could run instead. Neither says that the function runs at this place. |
 | Place | A full row has `document`, `range` and `lines`. A compact row has `line`, and `path` unless `callerLookupKey` already names the file. |
 | `callerLookupKey`, `callerRole`, `inClosure` | As for a call. A use at the top level of a file has no `callerLookupKey` (null in a full row). |
@@ -29,7 +29,8 @@ and the producer rows.
 - **Order:** calls and other references first, imports last. Within each group, production code
   comes before tests, then the order is path and position. It is the same on every page.
 - Only evidence that is `fresh` gives `use` rows. A native call listed above isn't repeated as a
-  use. Where the rules for producer rows (#1684) drop one because an equal resolved reference
+  use. A call that is left out above because fresh evidence proves another target stays left out,
+  even if a reference at the same place names this function. Where the rules for producer rows (#1684) drop one because an equal resolved reference
   exists, that place can be listed as a `use` instead.
 - Producer references in Rust macros that Trellis didn't measure keep their `references` rows,
   as far as those rules still allow them.
@@ -52,9 +53,9 @@ gets no mark, even though the place can still be a call.
 | Rust | `f as fn()`, `&f`, `&mut f`, `f::<T>` |
 | All | a name directly before a `(` inside a Rust macro or a syntax error |
 
-Where the function clearly isn't the value that is called, there is no mark: `(!f)()`,
-`(g as typeof f)()`, `f.name.trim()`, or an argument. Java's `((Runnable) A::f).run()` has none
-either, because what the method does depends on the interface.
+These forms aren't on the list: `(!f)()`, `(g as typeof f)()`, `f.name.trim()`, a function passed
+as an ordinary argument, and Java's `((Runnable) A::f).run()`. Only the form of the code decides.
+Trellis doesn't follow what a member, a macro or a framework does when the program runs.
 
 ## The header
 
@@ -83,9 +84,10 @@ either, because what the method does depends on the interface.
   reference site limit), no page has `use` rows or counts of them, and the header says
   `notListed: "tooMany"`. The native and producer rows still page as usual, so the number of
   uses never turns the answer into a `bounded_work` error. Fresh and older uses both count toward
-  the limit; places that the native callers already list don't. Narrower `paths` can bring the
-  `use` rows back. Trellis checks the limit first, before it
-  reads the details of the uses or sorts them. The usual time limit of a read still applies.
+  the limit. Places that the native callers already list, or leave out because fresh evidence
+  proves another target, don't count. Narrower `paths` can bring the `use` rows back. Trellis
+  checks the limit first, before it reads the details of the uses or sorts them. The usual time
+  limit of a read still applies.
 - Reading a property that a type checker resolved to its getter can be listed as a `reference`
   without `maybeCall`. The code there has no call of its own, even though the getter runs.
 
@@ -107,4 +109,4 @@ real output for an invented project to the answer (`tests/fixtures/uses`). scip-
 name in an `import static`, so such an import isn't listed. For `Rates::new` it reports the whole
 expression, which Trellis can't match to a name, so that use isn't listed either.
 
-`toolVersion` changes once for the merge batch.
+`toolVersion` is **91** (previously 90).
