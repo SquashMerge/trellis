@@ -1,5 +1,6 @@
 //! Decision 0019 (#519): allowlisted Rust expression macros are measured as expressions.
 use super::*;
+use crate::native_records::in_macro_expansion;
 
 fn rust(path: &str, text: &str) -> SourceFile {
     SourceFile {
