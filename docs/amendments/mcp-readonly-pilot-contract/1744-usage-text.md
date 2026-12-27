@@ -46,3 +46,5 @@ heads ([#1459](../rules/1459-base-workspace.md#answer)). A null destination is l
 > - Read files with your own file-reading tool.
 > - Before finishing a change that crosses directories, read the workspace's rules: `target:"."`, `kind:"workspace"`, `aspects:["rules"]`.
 > - The skills `trellis:explore-checkout`, `trellis:impact-analysis`, `trellis:evidence-freshness` and `trellis:propose-rules` have the details.
+
+*Amended by [#1972: the installed block says what `complete` doesn't cover](1972-complete-in-the-tools-block.md).*
