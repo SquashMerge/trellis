@@ -1028,9 +1028,36 @@ fn other_gaps(world: &World, pin: IndexPin, path: &str) -> (CoverageState, u64) 
     (row.state, row.reasons.as_ref().map_or(0, |r| r.other))
 }
 
+/// The gaps of the file-level references of `path` at `pin`, by cause.
+fn file_reference_gaps(world: &World, pin: IndexPin, path: &str) -> Vec<(&'static str, u64)> {
+    let snapshot = world.store.semantic_at(pin).unwrap();
+    let row = snapshot
+        .coverage
+        .iter()
+        .find(|row| row.document_path == path)
+        .unwrap();
+    let key = trellis::native_evidence::DocumentKey {
+        source_set_id: row.source_set_id.clone(),
+        language: "javascript".into(),
+        path: path.into(),
+    };
+    let response = world.store.evidence_response().unwrap();
+    let gaps = response
+        .architecture_reference_gaps(pin, &[key], &mut || Ok(()))
+        .unwrap();
+    assert_eq!(gaps.documents, gaps.samples.len() as u64);
+    assert!(
+        gaps.samples
+            .iter()
+            .all(|gap| gap.path == path && gap.line == 1)
+    );
+    gaps.causes()
+}
+
 /// Trellis measures no reference and no call at the string in `box["open"]()`. A use of a made-up
 /// name there, whose target nobody knows, is a gap of its file: after the run, after a native edit
-/// of another file, and when a delta inherits the file. A use of a certain name is none.
+/// of another file, and when a delta inherits the file. A use of a certain name is none. The
+/// file-level references of the file have the same gap.
 #[test]
 fn an_uncertain_use_without_a_measured_place_is_a_gap_of_its_file() {
     let uses = "function use(box){ box[\"open\"](); }\n";
@@ -1038,6 +1065,11 @@ fn an_uncertain_use_without_a_measured_place_is_a_gap_of_its_file() {
         (MADE_UP, (CoverageState::Partial, 1)),
         (PLAIN, (CoverageState::Complete, 0)),
     ] {
+        let file_gaps = if expected.1 == 0 {
+            vec![]
+        } else {
+            vec![("other", 1)]
+        };
         let files = [MADE_UP_FILES[0], MADE_UP_FILES[1], ("src/u.js", uses)];
         let world = world_of(&files, "javascript");
         let docs = [
@@ -1050,16 +1082,19 @@ fn an_uncertain_use_without_a_measured_place_is_a_gap_of_its_file() {
         let run = made_up_run(&world, &docs, false, None);
         let pin = world.import(&run).unwrap();
         assert_eq!(other_gaps(&world, pin, "src/u.js"), expected, "{symbol}");
+        assert_eq!(file_reference_gaps(&world, pin, "src/u.js"), file_gaps);
         let report = report_languages(&world, pin, &run);
         assert_eq!(report[0]["uncertainUses"], expected.1, "{report}");
         let plain = format!("{}// edited\n", MADE_UP_FILES[1].1);
         world.edit(&[("src/p.js", Some(&plain))]);
         let head = world.head();
         assert_eq!(other_gaps(&world, head, "src/u.js"), expected, "{symbol}");
+        assert_eq!(file_reference_gaps(&world, head, "src/u.js"), file_gaps);
         let reemitted = BTreeSet::from(["src/p.js".to_owned()]);
         let delta = made_up_run(&world, &docs[1..2], false, Some(reemitted));
         let pin = world.import(&delta).unwrap();
         assert_eq!(other_gaps(&world, pin, "src/u.js"), expected, "{symbol}");
+        assert_eq!(file_reference_gaps(&world, pin, "src/u.js"), file_gaps);
     }
 }
 

@@ -656,6 +656,16 @@ fn typescript_numbered_name_not_included(availability: Availability) -> Option<(
     assert_unproven_list(section);
     // `use.ts`, and `data.ts`, which the project leaves out.
     assert_eq!(files_not_checked(section), 2, "{section}");
+    // Nobody knows what `["open"]` in `use.ts` means, so the file's references aren't complete.
+    let answer = mcp.tool(
+        "trellis_explore",
+        serde_json::json!({"schemaVersion": 1, "target": "use.ts", "kind": "file",
+            "aspects": ["references"], "detail": "full", "limit": 50}),
+    );
+    let completeness = &answer["data"]["sections"][0]["meta"]["references"]["out"]["completeness"];
+    assert_eq!(completeness["status"], "partial", "{answer}");
+    let gap = serde_json::json!([{"path": "use.ts", "line": 1, "cause": "other"}]);
+    assert_eq!(completeness["gaps"], gap, "{answer}");
     Some(())
 }
 

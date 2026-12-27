@@ -1066,12 +1066,13 @@ impl World {
             &basis,
             parsed.producer.position_encoding,
             covered,
+            parsed.single_project(),
         )
     }
 }
 
 /// The per-language claim tallies of a report, by language name.
-fn report_tallies(report: &Value) -> std::collections::BTreeMap<String, [u64; 5]> {
+fn report_tallies(report: &Value) -> std::collections::BTreeMap<String, [u64; 6]> {
     report["languages"]
         .as_array()
         .unwrap()
@@ -1086,6 +1087,7 @@ fn report_tallies(report: &Value) -> std::collections::BTreeMap<String, [u64; 5]
                     count("skipped"),
                     count("ambiguous"),
                     count("unsupported"),
+                    count("uncertainUses"),
                 ],
             )
         })
@@ -3086,6 +3088,100 @@ fn a_made_up_name_stays_uncertain_when_a_definition_is_left_out() {
     assert_eq!(called, [Resolution::Unresolved]);
 }
 
+/// #1979: a made-up name with one definition, in another document, has a target only when the
+/// batch says that it is of one project. Both join stores agree, on the count too.
+#[test]
+fn both_joins_read_whether_a_batch_is_of_one_project() {
+    let symbol = "scip-typescript npm p 1.0.0 src/`A.js`/x0:solo().";
+    let run = "0123456789abcdef0123456789abcdef";
+    for single in [false, true] {
+        let world = world(|root| {
+            write_files(
+                root,
+                &[
+                    ("src/A.js", "function solo(){ solo(); }\n"),
+                    ("src/B.js", "solo();\n"),
+                ],
+            )
+        });
+        let docs = vec![
+            DocSpec::new("src/A.js")
+                .occurrence(&[0, 9, 13], &[], symbol, 1)
+                .occurrence(&[0, 17, 21], &[], symbol, 0)
+                .symbol(symbol, 17, &[]),
+            DocSpec::new("src/B.js").occurrence(&[0, 0, 4], &[], symbol, 0),
+        ];
+        let written = one_artifact_per_language(&world, vec![("javascript", docs)]);
+        let descriptor = edit_descriptor(&written.0, |value| {
+            value["generation"] = json!({
+                "origin": "trellisRun",
+                "generationId": run,
+                "trustProfile": "restricted",
+                "runtime": [],
+                "observed": ["source", "config", "dependencyManifests"],
+                "asserted": ["producerVersion", "producerExecutable", "runtime", "externalInputs"],
+            });
+            if single {
+                value["generation"]["singleProject"] = true.into();
+            }
+        });
+        let limits = BatchLimits::PRODUCTION;
+        let mut counters = BatchCounters::default();
+        let origin = trellis::batch_descriptor::GenerationOrigin::TrellisRun;
+        let mut admitted = stage_batch(
+            &world.store,
+            &StageInput::generated(&world.root, origin, run, &world.root).unwrap(),
+            StageOwner {
+                request_id: "request-1",
+                incarnation: "claim-1",
+            },
+            &descriptor.0,
+            &descriptor.1,
+            &limits,
+            &mut counters,
+            &world.cancel,
+        )
+        .unwrap();
+        let joined = join_staged(
+            &mut admitted,
+            &world.store,
+            world.store.index_baseline().unwrap(),
+            &limits,
+            &mut LookupBudget::new(&limits),
+            &mut counters,
+            DestinationMutations::default(),
+            &world.cancel,
+        )
+        .unwrap();
+        let staged = testing::staged_publication(&mut admitted).unwrap();
+        let rejoined = world
+            .memory_rejoin(&descriptor, DestinationMutations::default())
+            .unwrap();
+        let case = format!("one project: {single}");
+        assert_same_publication(&staged, &rejoined.publication, &case);
+        let tallies = report_tallies(&rejoined.report);
+        assert_eq!(report_tallies(joined.report()), tallies, "{case}");
+        assert_eq!(tallies["javascript"][5], u64::from(!single), "{case}");
+        let resolution = |path: &str| {
+            let calls: Vec<_> = staged
+                .call_bindings
+                .iter()
+                .filter(|row| row.join.anchor.document.path == path)
+                .map(|row| row.resolution)
+                .collect();
+            assert_eq!(calls.len(), 1, "{case}: {path}");
+            calls[0]
+        };
+        assert_eq!(resolution("src/A.js"), Resolution::Resolved, "{case}");
+        let other = if single {
+            Resolution::Resolved
+        } else {
+            Resolution::Unresolved
+        };
+        assert_eq!(resolution("src/B.js"), other, "{case}");
+    }
+}
+
 /// #1979: whether a place's names say which code they mean is decided once for the place and
 /// charged, so twice as many names at one place cost about twice as much, not four times.
 #[test]
@@ -3121,6 +3217,42 @@ fn many_names_at_one_place_cost_linear_work() {
     // Each name is looked at.
     assert!(some >= 200, "{some}");
     assert!(twice < 3 * some, "{some} for 200 names, {twice} for 400");
+}
+
+/// #1979: each name at a place in a type asks whether it is the only one there. The answer copies
+/// no names, so twice as many names copy at most about twice as many, not four times.
+#[test]
+fn many_names_at_one_type_copy_linear_work() {
+    let copied = |names: usize| {
+        let world =
+            world(|root| write_files(root, &[("src/T.ts", "interface Foo { }\ntype T = Foo;\n")]));
+        let mut doc = DocSpec::new("src/T.ts");
+        for name in 0..names {
+            let symbol = format!("scip-typescript npm p 1.0.0 src/`C.ts`/F{name}#");
+            doc = doc.occurrence(&[1, 9, 12], &[], &symbol, 0);
+        }
+        let descriptor = one_artifact_per_language(&world, vec![("typescript", vec![doc])]);
+        trellis::semantic_import::take_copied_symbols_for_tests();
+        let (mut admitted, _, _) = world
+            .join_with(
+                &descriptor,
+                &BatchLimits::PRODUCTION,
+                DestinationMutations::default(),
+            )
+            .unwrap();
+        let copied = trellis::semantic_import::take_copied_symbols_for_tests();
+        let staged = testing::staged_publication(&mut admitted).unwrap();
+        let of_type = staged
+            .references
+            .iter()
+            .any(|row| row.roles.contains(&trellis::semantic_evidence::Role::Type));
+        (copied, of_type)
+    };
+    // The place is a type's: one name there gets the role, which several names don't.
+    assert!(copied(1).1);
+    let [(some, several), (twice, _)] = [200, 400].map(copied);
+    assert!(!several);
+    assert!(twice <= 3 * some, "{some} for 200 names, {twice} for 400");
 }
 
 #[test]

@@ -851,7 +851,7 @@ impl StagedJoin<'_> {
                 &destination.diagnostics,
                 doc,
             ),
-            uncertain_uses: captured.uncertain_uses,
+            uncertain_uses: captured.uncertain_uses.values().sum(),
             ..DocumentOutcome::default()
         };
         // Raw proofs that published a fact, by evidence kind, and every claim's final outcome.

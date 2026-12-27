@@ -3652,7 +3652,9 @@ impl EvidenceResponse {
     /// #1688: which of `documents` have uncovered source that could hold a file-level
     /// reference: any region #1684's reference inventory leaves unproved, or the whole
     /// document when that inventory cannot be credited (a failed or otherwise partial tuple,
-    /// an unread source, no reference inventory). In a document without such a region, a path
+    /// an unread source, no reference inventory). A JavaScript or TypeScript document whose
+    /// selected evidence has an `other` gap is one too: a use that Trellis has no place for,
+    /// whose target nobody knows (#1979). In a document without such a region, a path
     /// or import in a measured macro is one (#1958): measurement reads calls there, but no
     /// structural reference is taken from it. No name or call test narrows it: under
     /// re-exports and aliases a reference need not spell its destination. Rows of documents
@@ -3684,7 +3686,8 @@ impl EvidenceResponse {
                     m.coverage_diagnostic,f.available,
                     EXISTS(SELECT 1 FROM native_version_capability_gaps known WHERE known.vid=m.vid),
                     g.start_byte,proof.start_byte IS NOT NULL,
-                    EXISTS(SELECT 1 FROM native_version_macro_expansions e WHERE e.vid=m.vid)
+                    EXISTS(SELECT 1 FROM native_version_macro_expansions e WHERE e.vid=m.vid),
+                    coalesce(rp.other,rt.other,0)>0
              FROM revision_documents m
              JOIN native_revisions n ON n.id=m.revision_id
              LEFT JOIN native_version_capability_families f ON f.vid=m.vid AND f.kind='reference'
@@ -3706,8 +3709,13 @@ impl EvidenceResponse {
                     SELECT 1 FROM semantic_coverage_freshness cf
                     WHERE cf.revision_id=c.revision_id AND cf.tuple_id=c.tuple_id AND cf.freshness<>'fresh'
                 )
+             LEFT JOIN semantic_coverage_reasons rp ON rp.payload_id=c.payload_id
+                AND m.language IN ('javascript','typescript')
+             LEFT JOIN semantic_coverage_reasons rt ON rt.tuple_id=c.tuple_id
+                AND m.language IN ('javascript','typescript')
              WHERE m.revision_id=?1 AND m.coverage_selected=1
                AND (m.coverage_state IN ('partial','failed') OR f.available IS NOT 1 OR g.vid IS NOT NULL
+                    OR coalesce(rp.other,rt.other,0)>0
                     OR EXISTS(SELECT 1 FROM native_version_macro_expansions e WHERE e.vid=m.vid))
              ORDER BY m.path,m.language,n.source_set_id,g.start_byte,g.end_byte",
         )?;
@@ -3729,6 +3737,7 @@ impl EvidenceResponse {
                 && (state == "complete"
                     || (has_inventory && recorded_only(&state, diagnostic.as_deref())));
             let measured_macros: bool = first.get(10)?;
+            let unplaced_use: bool = first.get(11)?;
             let mut first_gap = None;
             while let Some(row) = next {
                 if row.get::<_, i64>(3)? != vid {
@@ -3760,6 +3769,7 @@ impl EvidenceResponse {
             let (at, cause) = if !unread && recorded {
                 match first_gap {
                     Some(at) => (at, "opaqueMacros"),
+                    None if unplaced_use => (0, "other"),
                     None => continue,
                 }
             } else {

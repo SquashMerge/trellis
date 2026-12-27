@@ -339,6 +339,15 @@ pub(super) trait DocumentJoinState: GlobalJoinReads {
         start: usize,
         end: usize,
     ) -> Result<BTreeSet<String>>;
+    /// Whether `symbol` is the only one used at the place. Copies nothing: every use at the place
+    /// asks (#1979).
+    fn only_type_use(
+        &self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
+        symbol: &str,
+    ) -> Result<bool>;
     /// Whether `uncertain` holds for a symbol used at the place (#1979), asked once per place:
     /// all its occurrences get the first answer.
     fn uncertain_place(
@@ -492,7 +501,7 @@ pub(super) trait JoinSink {
     fn type_relationship(&mut self, row: semantic::TypeRelationship) -> Result<()>;
     fn diagnostic(&mut self, document: &native::DocumentKey, code: &str) -> Result<()>;
     /// Counts a use whose name doesn't say which code it means (#1979).
-    fn uncertain_use(&mut self);
+    fn uncertain_use(&mut self, language: &str);
 }
 
 /// The final rows of a rejoin, emitted once every closure decision is made.

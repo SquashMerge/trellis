@@ -42,6 +42,8 @@ pub(super) struct MemoryJoinStore<'a> {
     sources: &'a BTreeMap<native::DocumentKey, Vec<u8>>,
     /// [`JoinStore::has_unclaimed_source`] by language, once computed.
     unread: std::cell::RefCell<BTreeMap<String, bool>>,
+    /// Whether the claims come from one project (#1979). A bare inventory doesn't say so.
+    single_project: bool,
 }
 
 impl<'a> MemoryJoinStore<'a> {
@@ -57,6 +59,16 @@ impl<'a> MemoryJoinStore<'a> {
             measured,
             sources,
             unread: Default::default(),
+            single_project: false,
+        }
+    }
+
+    /// The store of a batch that says whether it is of one project
+    /// ([`Descriptor::single_project`](crate::batch_descriptor::Descriptor::single_project)).
+    pub(super) fn of_projects(self, single_project: bool) -> Self {
+        Self {
+            single_project,
+            ..self
         }
     }
 }
@@ -332,14 +344,13 @@ impl<'a> JoinStore for MemoryJoinStore<'a> {
             .contains(&claim.captured_proof_id))
     }
 
-    /// The claims don't say how many projects they come from.
     fn uncertain_name(&self, document: &native::DocumentKey, symbol: &str) -> Result<bool> {
         let place = (document.language.clone(), document.path.clone());
         Ok(super::keys::made_up_name(symbol)
             && super::keys::uncertain_definitions(
                 self.raw.made_up.get(symbol).map_or(&[], Vec::as_slice),
                 &place,
-                false,
+                self.single_project,
             ))
     }
 
@@ -395,6 +406,7 @@ impl<'a> IndexedJoinStore for MemoryJoinStore<'a> {
             measured: self.measured,
             sources: self.sources,
             unread: Default::default(),
+            single_project: self.single_project,
         })
     }
 
@@ -537,6 +549,19 @@ impl DocumentJoinState for MemoryJoinIndex {
             .get(&(document.clone(), start, end))
             .cloned()
             .unwrap_or_default())
+    }
+
+    fn only_type_use(
+        &self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
+        symbol: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .type_uses
+            .get(&(document.clone(), start, end))
+            .is_some_and(|symbols| symbols.len() == 1 && symbols.contains(symbol)))
     }
 
     fn uncertain_place(
@@ -853,8 +878,12 @@ impl JoinSink for MemoryJoinSink {
         Ok(())
     }
 
-    fn uncertain_use(&mut self) {
-        self.facts.uncertain_uses += 1;
+    fn uncertain_use(&mut self, language: &str) {
+        *self
+            .facts
+            .uncertain_uses
+            .entry(language.to_owned())
+            .or_default() += 1;
     }
 }
 

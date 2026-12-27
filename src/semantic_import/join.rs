@@ -50,8 +50,8 @@ pub struct JoinedFacts {
 pub(super) struct SettledFacts {
     pub(super) native: JoinedFacts,
     pub(super) producer_uses: BTreeMap<String, ProducerUse>,
-    /// Uses whose name doesn't say which code it means (#1979).
-    pub(super) uncertain_uses: u64,
+    /// Uses whose name doesn't say which code it means (#1979), by language.
+    pub(super) uncertain_uses: BTreeMap<String, u64>,
 }
 
 impl std::ops::Deref for SettledFacts {
@@ -659,7 +659,7 @@ pub(super) fn join_occurrence<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
     };
     // A definition at a place that Trellis doesn't measure is no use.
     if uncertain && (roles & 1 == 0 || reference.status == semantic::JoinStatus::Exact) {
-        out.uncertain_use();
+        out.uncertain_use(&doc.language);
     }
     if roles & 1 == 0 {
         let measured = [reference.status, call.status].contains(&semantic::JoinStatus::Exact);
@@ -1220,13 +1220,10 @@ fn assign_roles<S: JoinStore, I: DocumentJoinState>(
     if roles & 2 != 0 && sites.imports.contains(&site) {
         assigned.insert(semantic::Role::Import);
     }
-    if !declaration_site && sites.types.contains(&site) && {
-        store.reserve_operation(operation, || {
-            index.type_uses_clone_bytes(doc, site.0, site.1)
-        })?;
-        let keys = index.type_uses(doc, site.0, site.1)?;
-        keys.len() == 1 && keys.contains(symbol)
-    } {
+    if !declaration_site
+        && sites.types.contains(&site)
+        && index.only_type_use(doc, site.0, site.1, symbol)?
+    {
         assigned.insert(semantic::Role::Type);
     }
     if roles & 4 != 0 {

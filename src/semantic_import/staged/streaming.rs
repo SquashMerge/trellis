@@ -991,11 +991,27 @@ impl DocumentJoinState for DocumentIndex<'_, '_> {
         end: usize,
     ) -> Result<BTreeSet<String>> {
         self.check_document(&document.language, &document.path)?;
-        Ok(self
+        let symbols = self
             .type_uses
             .get(&(start, end))
             .cloned()
-            .unwrap_or_default())
+            .unwrap_or_default();
+        #[cfg(feature = "test-support")]
+        crate::semantic_import::work::note_copied_symbols(symbols.len());
+        Ok(symbols)
+    }
+    fn only_type_use(
+        &self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
+        symbol: &str,
+    ) -> Result<bool> {
+        self.check_document(&document.language, &document.path)?;
+        Ok(self
+            .type_uses
+            .get(&(start, end))
+            .is_some_and(|symbols| symbols.len() == 1 && symbols.contains(symbol)))
     }
     fn uncertain_place(
         &mut self,
@@ -1424,8 +1440,12 @@ impl JoinSink for DocumentSink {
         )
     }
 
-    fn uncertain_use(&mut self) {
-        self.facts.uncertain_uses += 1;
+    fn uncertain_use(&mut self, language: &str) {
+        *self
+            .facts
+            .uncertain_uses
+            .entry(language.to_owned())
+            .or_default() += 1;
     }
 
     fn diagnostic(&mut self, document: &native::DocumentKey, code: &str) -> Result<()> {

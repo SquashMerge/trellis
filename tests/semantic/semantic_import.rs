@@ -723,6 +723,7 @@ fn rejoin_reference_fixture(
         &[(doc.clone(), basis)].into(),
         encoding,
         &[doc].into(),
+        false,
     )
     .unwrap()
 }
