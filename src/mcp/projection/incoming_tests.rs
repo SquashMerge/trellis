@@ -181,7 +181,6 @@ fn incoming_scope_and_page_cut_are_independent_of_emitted_calls() {
             producer_calls: 0,
             section: None,
         },
-        Default::default(),
     )
     .unwrap();
     // #1674: a partial scope tuple whose unmeasured source holds no site does not label the
@@ -257,10 +256,6 @@ mod points_elsewhere {
                 range: 0..limit.min(facts.relation.calls.len()),
                 producer_calls: 0,
                 section: None,
-            },
-            native::IncomingOmitted {
-                bound_elsewhere: facts.bound_elsewhere_omitted(0, limit),
-                points_elsewhere: facts.points_elsewhere_omitted(0, limit),
             },
         )
         .unwrap();
@@ -380,8 +375,7 @@ fn incoming_external_callers_are_omitted_by_the_keyed_read() {
         default["data"]["bindingMatches"],
         json!({"boundHere":2,"pointsHere":0,"pointsElsewhere":2,"noTarget":0})
     );
-    // Paging over the filtered list is unchanged: one caller; the scan passes both external
-    // callers and the bound-elsewhere one, then stops at the next kept caller.
+    // A page of one caller has the counts of the whole relation (#1972).
     let first = page(&fixture, 1);
     assert_eq!(
         callers(&first),

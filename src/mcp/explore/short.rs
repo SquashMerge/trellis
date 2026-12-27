@@ -13,17 +13,10 @@ const QUIET: [(&str, &str); 3] = [
 ];
 
 /// A compact answer's warning codes, in the order it lists them.
-pub(super) const CODES: [&str; 23] = [
+pub(super) const CODES: [&str; 16] = [
     "coverageIncomplete",
     "unprovenSites",
-    "unprovenMentions",
-    "unreadSource",
     "unmeasuredSource",
-    "macroText",
-    "unverifiedInclude",
-    "earlierSitesUncounted",
-    "closureCallsLeftOut",
-    "closureTarget",
     "observedOnly",
     "unjudgedReferences",
     "unjudgedEndpointCalls",
@@ -38,21 +31,16 @@ pub(super) const CODES: [&str; 23] = [
     "indexEmpty",
     "syntaxOnly",
 ];
-/// The codes that say which source or site could be missing, more exactly than
-/// `coverageIncomplete`.
-const COVERAGE: [&str; 5] = [
-    "unprovenMentions",
-    "unreadSource",
-    "unmeasuredSource",
-    "macroText",
-    "unverifiedInclude",
-];
 
 /// Shorten a projected compact section, its rows already marked. Its labels keep every field
-/// until [`finish`], since a byte cut still changes them. `unlisted` has the
-/// codes of what a call list leaves out that only its section knows.
-pub(super) fn section(section: &mut Value, unlisted: &[(&'static str, Option<u64>)]) {
-    let codes = codes(section, unlisted);
+/// until [`finish`], since a byte cut still changes them.
+pub(super) fn section(section: &mut Value) {
+    // #1972: a call list's reasons say what its status rests on, so no flag does.
+    let native = &section["meta"]["native"];
+    if native["incoming"].is_object() || native["outgoing"].is_object() {
+        section["meta"]["labels"]["partial"] = json!(false);
+    }
+    let codes = codes(section);
     let Value::Array(mut rows) = section["rows"].take() else {
         return;
     };
@@ -175,7 +163,7 @@ fn report_only(labels: &mut Map<String, Value>, flags: &[&str]) {
 
 /// Every reason the section reports, as `{code}` or `{code,count}`. A partial section that
 /// its cursor does not explain always has one.
-fn codes(section: &Value, unlisted: &[(&'static str, Option<u64>)]) -> Value {
+fn codes(section: &Value) -> Value {
     let (meta, labels) = (&section["meta"], &section["meta"]["labels"]);
     let mut found: Vec<(&str, Option<u64>)> = Vec::new();
     let mut add = |code: &'static str, count: Option<u64>| {
@@ -196,44 +184,17 @@ fn codes(section: &Value, unlisted: &[(&'static str, Option<u64>)]) -> Value {
         }
     }
     let number = |value: &Value| value.as_u64().unwrap_or(0);
-    let native = ["incoming", "outgoing"].map(|direction| &meta["native"][direction]);
     let references = ["out", "in", "users"].map(|header| &meta["references"][header]);
-    for relation in native.into_iter().chain(references) {
-        let completeness = &relation["completeness"];
+    for header in references {
+        let completeness = &header["completeness"];
         add(
             "unprovenSites",
             Some(number(&completeness["unprovenSites"])),
         );
-        let documents = number(&completeness["gapDocuments"]);
-        if let Some(causes) = completeness["causes"].as_array() {
-            let count = |codes: &[&str]| -> u64 {
-                causes
-                    .iter()
-                    .filter(|entry| codes.iter().any(|code| entry["cause"] == *code))
-                    .map(|entry| number(&entry["count"]))
-                    .sum()
-            };
-            let (mentions, unread) = (
-                count(&["name", "alias", "bounds"]),
-                count(&["unread", "include"]),
-            );
-            add("unprovenMentions", Some(mentions));
-            add("unreadSource", Some(unread));
-            // Beyond what `textual` claims: the included file could hold a caller (#1795).
-            add(
-                "unverifiedInclude",
-                Some(number(&completeness["unverifiedIncludes"])),
-            );
-            if mentions + unread == 0 {
-                let includes = count(&["unverifiedInclude"]);
-                add("macroText", Some(documents.saturating_sub(includes)));
-            }
-        } else {
-            add("unmeasuredSource", Some(documents));
-        }
-    }
-    for (code, count) in unlisted {
-        add(code, *count);
+        add(
+            "unmeasuredSource",
+            Some(number(&completeness["gapDocuments"])),
+        );
     }
     let check = &meta["rules"]["check"];
     let files = number(&check["partialFileCount"]) + number(&meta["metrics"]["partialFileCount"]);
@@ -262,7 +223,7 @@ fn codes(section: &Value, unlisted: &[(&'static str, Option<u64>)]) -> Value {
         add("staleEvidence", None);
     }
     // Rules, endpoints, metrics and structure report what the index holds, never the whole
-    // relation. An endpoint's callees do too: which function handles it was only observed.
+    // relation.
     if labels["partial"] == true
         && [
             check,
@@ -280,7 +241,7 @@ fn codes(section: &Value, unlisted: &[(&'static str, Option<u64>)]) -> Value {
     // A workspace's `partial` is about its evidence, also when the page leaves apps out (#1941).
     let cut = labels["truncated"] == true && meta["workspace"].is_null();
     let explained = has(&CODES[1..CODES.len() - 1]) || cut;
-    if unexplained && !has(&COVERAGE) || labels["partial"] == true && !explained {
+    if unexplained && !has(&["unmeasuredSource"]) || labels["partial"] == true && !explained {
         found.push(("coverageIncomplete", None));
     }
     found.sort_by_key(|(code, _)| CODES.iter().position(|known| known == code));
@@ -536,11 +497,25 @@ fn header(meta: &mut Value, verdicts: Vec<Value>) {
         .find(|direction| direction.is_object());
     if let Some(direction) = direction {
         let mut summary = status(&direction["completeness"]);
-        if let Some(bindings) = direction["completeness"].get("unprovenBindings") {
-            summary["unprovenBindings"] = bindings.clone();
+        for field in [
+            "scope",
+            "reasons",
+            "unprovenBindings",
+            "gapCandidateCount",
+            "unprovenMentions",
+            "unreadSource",
+            "included",
+            "macroText",
+            "unverifiedIncludes",
+            "closureCallsLeftOut",
+        ] {
+            if let Some(value) = direction["completeness"].get(field) {
+                summary[field] = value.clone();
+            }
         }
+        reported(&mut summary, &["unverifiedIncludes"]);
         if let Some(candidates) = direction["completeness"]["gapCandidates"].as_array() {
-            // The summary lists at most eight, and `causes` counts the documents of each cause.
+            // The summary lists at most eight, and `gapCandidateCount` counts them all.
             summary["gapCandidates"] = candidates
                 .iter()
                 .map(|row| {
@@ -552,20 +527,6 @@ fn header(meta: &mut Value, verdicts: Vec<Value>) {
                     slim
                 })
                 .collect();
-            let spelled: u64 = direction["completeness"]["causes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|entry| {
-                    ["name", "alias", "literal", "bounds"]
-                        .iter()
-                        .any(|cause| entry["cause"] == *cause)
-                })
-                .filter_map(|entry| entry["count"].as_u64())
-                .sum();
-            if spelled > candidates.len() as u64 {
-                summary["gapCandidateCount"] = json!(spelled);
-            }
         }
         for field in ["boundElsewhereOmitted", "pointsElsewhereOmitted"] {
             if direction[field].as_u64().is_some_and(|count| count > 0) {
@@ -957,7 +918,7 @@ mod tests {
             .map(|(tag, row)| json!({"type":tag,"row":row}))
             .collect();
         let mut section = json!({"rows":rows,"meta":{"labels":{"warnings":[],"partial":false}}});
-        super::section(&mut section, &[]);
+        super::section(&mut section);
         section
     }
 

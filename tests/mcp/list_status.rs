@@ -194,8 +194,8 @@ fn section_rows_status(section: &Value) -> Value {
     unwrapped[0]["list"]["status"].clone()
 }
 
-/// Every page of one Explore section, from offset 0: each page's first native call keeps
-/// `partial` until the last page, which keeps `complete`.
+/// Every page of one Explore section, from offset 0: each page's first native call says that
+/// the whole list is `complete` (#1972).
 fn section_pages(session: &mut Session, arguments: Value, whole: u64) {
     let aspect = arguments["aspects"][0].as_str().unwrap().to_owned();
     let mut arguments = arguments;
@@ -208,11 +208,10 @@ fn section_pages(session: &mut Session, arguments: Value, whole: u64) {
         let section = crate::explore_catalog::section(&answer, &aspect);
         let page = section_cursor(section);
         let status = section_rows_status(section);
+        assert_eq!(status, "complete", "{arguments}: {section}");
         if page["nextOffset"].is_null() {
-            assert_eq!(status, "complete", "{arguments}: {section}");
             return;
         }
-        assert_eq!(status, "partial", "{arguments}: {section}");
         arguments["offset"] = page["nextOffset"].clone();
         // #1783: the last page proves the whole relation only at the first page's basis.
         arguments["expectedBasis"] = answer["basis"].clone();
@@ -221,7 +220,7 @@ fn section_pages(session: &mut Session, arguments: Value, whole: u64) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn list_status_explore_sections_keep_partial_and_complete_on_their_first_row() {
+async fn list_status_explore_sections_keep_complete_on_every_pages_first_row() {
     let checkout = checkout().await;
     let mut session = checkout.paused_session().await;
     for detail in ["compact", "full"] {

@@ -63,6 +63,7 @@ has it. For `textual` it doesn't block, under these conditions:
 - no document is `unread`, `include`, `alias`, `name` or `bounds`.
 
 Otherwise it is `partial`. `textual` has the same `limits` as `complete`.
+*Amended by [#1972: every page says how the whole list stands, and why](1972-call-list-status.md#the-three-words).*
 
 **Summary.**
 
@@ -71,6 +72,7 @@ Otherwise it is `partial`. `textual` has the same `limits` as `complete`.
   added while there are fewer than 8 and the list stays within 2,048 encoded bytes. A
   `literal` document whose row isn't added is `bounds`.
   *Amended by [#1690: a candidate that is a listed producer call says so](1690-producer-call-rows.md#gap-candidates).*
+  *Amended by [#1972: every page says how the whole list stands, and why](1972-call-list-status.md#the-reasons).*
 - `unverifiedIncludes` counts the documents holding an `unverifiedInclude` shape, from a
   record kept apart from the document's cause, whatever that cause and whatever the status.
   A document whose cause is `include` because of another signal still counts. It is 0
@@ -89,6 +91,7 @@ Otherwise it is `partial`. `textual` has the same `limits` as `complete`.
 `coverageIncomplete` keeps its rule. For incoming calls its message is fixed text, counts and
 cause codes, with no path or name. Each whole encoded warning object (code, message and
 provenance) is at most 256 bytes.
+*Amended by [#1972: every page says how the whole list stands, and why](1972-call-list-status.md#where-it-is).*
 
 **Marker and payload.** #1790's `list.status` may be `textual` on incoming-call rows only.
 For the same retained rows and hints, a response may exceed its pre-#1740 shape by at most

@@ -570,12 +570,14 @@ async fn reference_completeness_first_rows_keep_partial_and_complete() {
 async fn explore_sections_without_a_selected_file_are_not_complete() {
     let checkout = Checkout::with_files(&files()).await;
     let mut explore = checkout.session();
-    // A compact header (#1852) has no note: its `limits` say it.
+    // A compact header (#1852) has no note: its `limits` say it, or a call list's `reasons`.
     let none = |completeness: &Value| match completeness["note"].as_str() {
         Some(note) => note.starts_with("No indexed file"),
-        None => completeness["limits"]
-            .as_array()
-            .is_some_and(|limits| limits.contains(&json!("noFileSelected"))),
+        None => ["limits", "reasons"].iter().any(|field| {
+            completeness[*field]
+                .as_array()
+                .is_some_and(|codes| codes.contains(&json!("noFileSelected")))
+        }),
     };
     let compact_header = |header: &Value| {
         let full = &header["completeness"];
@@ -659,14 +661,11 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
                 let completeness = crate::explore_catalog::completeness(section(&calls, aspect));
                 assert_eq!(none(completeness), expected, "{aspect}: {calls}");
                 if expected {
-                    assert_eq!(completeness["status"], "partial", "{aspect}: {calls}");
+                    assert_eq!(completeness["status"], "gaps", "{aspect}: {calls}");
                 }
             }
-            assert_eq!(
-                codes(&calls).contains(&"noFileSelected"),
-                expected,
-                "{calls}"
-            );
+            // A reason, so no warning (#1972).
+            assert!(!codes(&calls).contains(&"noFileSelected"), "{calls}");
             // The relation itself is empty: searched, it is still complete.
             if !expected {
                 assert_eq!(
@@ -709,7 +708,6 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
             !callers["labels"].to_string().contains("noFileSelected"),
             "{answer}"
         );
-        let callees = &section(&answer, "callees")["meta"];
         let completeness = crate::explore_catalog::completeness(section(&answer, "callees"));
         assert_eq!(none(completeness), !searched, "{answer}");
         assert_eq!(
@@ -718,8 +716,12 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
             "{answer}"
         );
         assert_eq!(
-            callees["labels"].to_string().contains("unmeasuredSource"),
-            searched,
+            completeness["reasons"],
+            json!([if searched {
+                "unmeasuredSource"
+            } else {
+                "noFileSelected"
+            }]),
             "{answer}"
         );
     }
@@ -731,7 +733,7 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
         "aspects":["callers"],"paths":["web/**"]}));
     success(&answer);
     let completeness = crate::explore_catalog::completeness(section(&answer, "callers"));
-    assert_eq!(completeness["status"], "partial", "{answer}");
+    assert_eq!(completeness["status"], "gaps", "{answer}");
     assert!(none(completeness), "{answer}");
 }
 
@@ -807,9 +809,15 @@ async fn explore_sections_that_paths_leave_empty_say_so() {
             ("callees", true),
             ("rules", true),
         ] {
-            let labels = &section(&answer, aspect)["meta"]["labels"];
+            let read = section(&answer, aspect);
+            // A call list has it among its reasons (#1972).
+            if ["callers", "callees"].contains(&aspect) {
+                let reasons = crate::explore_catalog::reasons(read);
+                assert_eq!(reasons.contains(&"noFileSelected"), empty, "{answer}");
+                continue;
+            }
             assert_eq!(
-                warned(labels, "noFileSelected").len(),
+                warned(&read["meta"]["labels"], "noFileSelected").len(),
                 usize::from(empty),
                 "{aspect}: {answer}"
             );

@@ -79,6 +79,7 @@ Trellis doesn't follow what a member, a macro or a framework does when the progr
   `status` follows the rules for a last page. So it can be `complete` while `page.nextOffset`
   still leads to more uses. This changes #1744's rule that a page with a `nextOffset` is never
   `complete`.
+  *Amended by [#1972: every page says how the whole list stands, and why](1972-call-list-status.md#every-page-counts-the-whole-list).*
 - `paths` applies to the rows and the counts.
 - **Too many uses:** if the selected files have more matching uses than one read may count (the
   reference site limit), no page has `use` rows or counts of them, and the header says

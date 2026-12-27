@@ -1062,23 +1062,9 @@ pub(super) fn attempt(
                     .mcp_native_incoming(symbol, None, None, Some(&sources), check)?
                     .context("not_found")?;
                 let semantic = response.mcp_native_incoming_semantics(&mut facts, check)?;
-                // #1671: a compact caller row names its caller by the key Explore accepts.
-                // A page never extends past the requested window, so only its callers need one.
-                let keys = if compact {
-                    let window = facts
-                        .relation
-                        .calls
-                        .iter()
-                        .skip(offset)
-                        .take(effective_limit);
-                    let callers: Vec<_> = window.map(|call| &call.caller).collect();
-                    let mut keys = response.mcp_stable_lookup_keys(callers.iter().copied(), pin)?;
-                    // #1852: a closure takes the key of its nearest named function.
-                    keys.extend(response.mcp_closure_lookup_keys(callers, pin)?);
-                    keys
-                } else {
-                    BTreeMap::new()
-                };
+                let native = facts.relation.calls.len();
+                let tally = crate::mcp::projection::tally_callers(&facts.relation, &semantic);
+                let proven = tally.bound as usize;
                 let candidates = crate::mcp::readers::gap_candidates(&facts.relation.unmeasured);
                 let references = response.mcp_producer_references(
                     pin,
@@ -1088,23 +1074,34 @@ pub(super) fn attempt(
                     &McpReferenceScope {
                         documents: Some(&sources),
                         candidates: &candidates,
-                        window: reference_window(
-                            offset,
-                            effective_limit,
-                            facts.relation.calls.len(),
-                        ),
+                        window: reference_window(offset, effective_limit, proven),
+                        between: native - proven,
                         ..Default::default()
                     },
                     check,
                 )?;
+                let stream = project::Stream::new(proven, native, &references);
+                // #1671: a compact caller row names its caller by the key Explore accepts.
+                // A page never extends past the requested window, so only its callers need one.
+                let keys = if compact {
+                    let window = stream.native(&(offset..offset.saturating_add(effective_limit)));
+                    let callers: Vec<_> = facts.relation.calls[window]
+                        .iter()
+                        .map(|call| &call.caller)
+                        .collect();
+                    let mut keys = response.mcp_stable_lookup_keys(callers.iter().copied(), pin)?;
+                    // #1852: a closure takes the key of its nearest named function.
+                    keys.extend(response.mcp_closure_lookup_keys(callers, pin)?);
+                    keys
+                } else {
+                    BTreeMap::new()
+                };
                 let declaration = &facts.relation.selected.selected.declaration;
-                let before =
-                    facts.relation.calls.len() + references.totals.first().copied().unwrap_or(0);
                 let uses = if matches!(
                     declaration.kind.as_str(),
                     "function" | "method" | "constructor"
                 ) {
-                    let window = reference_window(offset, effective_limit, before);
+                    let window = reference_window(offset, effective_limit, stream.len());
                     Some(Box::new(response.mcp_uses(
                         pin,
                         declaration,
@@ -1117,6 +1114,7 @@ pub(super) fn attempt(
                     None
                 };
                 Rows::Incoming {
+                    tally,
                     facts: Box::new(facts),
                     semantic,
                     keys,
@@ -1189,6 +1187,7 @@ pub(super) fn attempt(
                     check,
                 )?;
                 Rows::Outgoing {
+                    tally: crate::mcp::projection::tally_callees(facts.calls.len(), &semantic),
                     facts: Box::new(facts),
                     semantic,
                     references,
@@ -2036,7 +2035,7 @@ fn structure_section(
 }
 
 /// #1690: a callers or callees section's page reads only its own producer reference rows:
-/// the part of `offset .. offset + limit` past the section's `native` rows. Every row is
+/// the part of `offset .. offset + limit` past the `native` rows before them. Every row is
 /// still counted for the section's `total`.
 fn reference_window(
     offset: usize,
