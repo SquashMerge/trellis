@@ -81,8 +81,9 @@ switcher and the drawing are [#789](https://github.com/SquashMerge/trellis/issue
   `.trellis/rules.toml`; see [rules.md Amendment (#794)](rules.md#amendment-794-authored-apps).
   The proposal prompt may draft authored apps for review; the browser never does.) The
   summary lists the apps,
-  each with its name, its kind (`cargo`, `npm` or `python`; python added by owner ruling 2026-11-08, #807), its manifest path, its roots and its
-  entries. It also gives each layer its app: `layers[].app` for an ordered layer, the served
+  each with its name, its kind (`cargo`, `npm`, `python`, `maven` or `gradle`; see
+  [Apps and HTTP interfaces](#apps-and-http-interfaces-data-and-extraction-784-788)), its
+  manifest path, its roots and its entries. It also gives each layer its app: `layers[].app` for an ordered layer, the served
   apps for a shared layer. #784 fixes the exact fields. The view never draws a layer or an
   app that `rules.toml` and the manifests don't define. It has no function-level layers:
   layers stay whole files.
@@ -240,7 +241,9 @@ snapshot as the rules. It is extracted only when two or more apps are detected (
 detected and authored apps together), with or without a rules file (#851: without one,
 every detected manifest is an app, for MCP `trellis_endpoints`). Documents
 with an evidence gap are skipped. Work is bounded; over the bound the read fails
-`bounded_work`.
+`bounded_work`. Only indexed files are read: `.rs`, `.java`, `.py`, `.js`, `.mjs`, `.cjs`,
+`.ts`, `.tsx`, `.mts` and `.cts`. `.jsx` files are not indexed, so their routes and calls are
+missing.
 *Amended by [#1273: endpoint sites for resource rules](amendments/architecture-view/1273-endpoint-sites-for-rules.md): a resource rule also opens extraction, with test calls kept apart from the production calls.*
 
 - **Server routes.** Rust axum `<expr>.route("/literal", <method-router>)` registrations
@@ -248,6 +251,10 @@ with an evidence gap are skipped. Work is bounded; over the bound the read fails
   `head` or `options` applied to a handler, optionally path-qualified and chained; each
   (method, handler) pair is one route. `:name` is read as `{name}` and `*name` as `{*name}`.
   Routes are one per method and path template; the first by path and position wins.
+  `.nest(..)` and `.merge(..)` are not followed yet
+  ([#1985](https://github.com/SquashMerge/trellis/issues/1985)). A route on a router nested
+  under `/api` is listed without `/api`, so its path is wrong. `.merge(..)` adds no prefix, so
+  it changes no path by itself.
 - **Dispatch table.** A `match` on a two-element tuple inside `impl T { fn f(..) }`, with an
   arm of the form `(Method::M, "literal")`, is a dispatch table. The arm's variant `V` is the
   first `Self::V` or `T::V` in it, and arms nested inside the `_` arm give `<literal>/{*}`.
@@ -309,6 +316,26 @@ with an evidence gap are skipped. Work is bounded; over the bound the read fails
     supply, mounts nothing. Only candidate documents are read: a module that mentions no
     framework word and is not a package `__init__.py` (such as a plain re-export module) is
     not parsed, so a mount that passes through it is omitted, never guessed.
+  - **aiohttp (#952).** An application is a name bound to `web.Application(..)`, and a route
+    table a name bound to `web.RouteTableDef()`, with `web` or the class imported from
+    `aiohttp`. Routes come from:
+    - `app.router.add_get/post/put/patch/delete/head(path, handler)`, also on a name bound to
+      `app.router`;
+    - `app.router.add_route(method, path, handler)`, where `method` is a readable method name;
+    - `app.add_routes([web.get(path, handler), ..])`, a list written in the call, with the same
+      six methods;
+    - `@routes.get/post/put/patch/delete/head(path)` on a route table, whether or not the table
+      is seen to be added to an application.
+
+    `{name}` and `{name:regex}` are `{name}`, one segment even for `{name:.*}`; a brace inside
+    the regex makes the path unreadable. Not read: `web.route`, `web.view`, `web.static`,
+    `@routes.route`, `@routes.view`, `add_view`, `add_static` and `add_resource`.
+
+    Sub-applications are not followed. The routes of an application that `add_subapp` or
+    `add_domain` names, and of a route table added only to such applications, are left out. An
+    application passed another way, such as `add_subapp("/api", make_app())`, is not
+    recognized as a sub-application: its routes are listed without the prefix, so their paths
+    are wrong.
   - **Django.** A module-level `ROOT_URLCONF = "pkg.urls"` in any document names a root
     urlconf; without one no Django pattern is a route. A urlconf's `urlpatterns` is its one
     module-level list or tuple, extended by module-level `+=` of lists. `path(route, view)` and
@@ -336,8 +363,8 @@ with an evidence gap are skipped. Work is bounded; over the bound the read fails
     each prefix it is mounted at, and each Django list under each include, are charged
     before they are built.
   - **Duplicates.** Python routes are one per method, template and registering document.
-- **Spring MVC routes (#857).** Read in production Java documents that mention `Mapping`.
-  A controller is a class, not abstract, annotated `@RestController` or `@Controller` from
+- **Spring MVC routes (#857).** Read in production Java documents that mention `Mapping`,
+  `Controller` or `ws.rs`. A controller is a class, not abstract, annotated `@RestController` or `@Controller` from
   Spring (imported singly or on demand, or written qualified); any other class or interface,
   such as a Feign client, registers nothing. Its routes come from `@GetMapping`,
   `@PostMapping`, `@PutMapping`, `@DeleteMapping`, `@PatchMapping` (the method of the name)
@@ -458,10 +485,10 @@ with an evidence gap are skipped. Work is bounded; over the bound the read fails
     `closure`: its own span, inside the named callable around it.
   - **Next.js.** A `package.json` that depends on `next` (in `dependencies`,
     `devDependencies` or `peerDependencies`) makes its directory a Next.js root. Under it, or
-    under its `src/`, two kinds of file are routes:
+    under its `src/`, two kinds of `.js`, `.mjs`, `.cjs`, `.ts` or `.tsx` file are routes:
     - `pages/api/**`, whose default export answers `ANY`;
-    - `app/**/route.(js|jsx|ts|tsx|mjs|cjs)`, whose exported `GET`, `POST`, `PUT`, `PATCH`,
-      `DELETE`, `HEAD` and `OPTIONS` (declarations, `const` exports or `export { h as GET }`)
+    - `app/**/route.*`, whose exported `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD` and
+      `OPTIONS` (declarations, `const` exports or `export { h as GET }`)
       each answer their method.
 
     In the path, `[id]` is `{id}` and `[...rest]` is `{*rest}`. `[[...rest]]` gives two
@@ -658,8 +685,8 @@ with an evidence gap are skipped. Work is bounded; over the bound the read fails
   A client substitution segment matches only a server `{name}` or `{*name}`. If nothing
   matches as written, the call is matched again as assembled by the wrapper's prefix:
   `/api/` becomes `/api/checkouts/{root}/`, with `{root}` a substitution segment. That rule
-  applies to the built-in wrappers only, never to a configured wrapper or a reqwest,
-  requests, httpx or Java call.
+  applies to the built-in wrappers only, never to a configured wrapper, `fetch` or
+  axios, or to a Rust, Python or Java call.
   Among the matches the one with the most literal segments wins. Between equal counts, a route that names the method wins over an `ANY`
   route. Any other tie is no match.
 - **Confidence.** `wrapperInferred` when the prefix was needed. Otherwise `template` when the
@@ -1071,7 +1098,7 @@ reused for the same number of names, which the unchanged catalog digest guarante
 else is an incremental failure, retried in full.
 *Amended by [#1681: a changed Rust catalog builds incrementally when every clean source resolves as before](amendments/architecture-view/1681-rust-catalog-change-incremental.md).*
 
-Interface extraction is kept per extractor (#1315): the Rust route and `reqwest` extractors,
+Interface extraction is kept per extractor (#1315): the Rust route and client extractors,
 the JavaScript/TypeScript extractor (routes and calls), and the Python and Java extractors each
 keep their output and Work with a digest of what they read: the documents their own predicate
 selects (by key, stored version, and evidence and parse-work flags), the manifests and root
