@@ -330,6 +330,17 @@ fn scip_typescript_angular_references_restricted_end_to_end_strict() {
     assert!(typescript_angular(true, Availability::Required).is_some());
 }
 
+/// The list of calls isn't `complete`, because of a call without a proved target.
+fn assert_unproven_list(section: &serde_json::Value) {
+    let completeness = &section["meta"]["completeness"];
+    assert!(
+        ["listed", "gaps"].contains(&completeness["status"].as_str().unwrap()),
+        "{section}"
+    );
+    let reasons = completeness["reasons"].as_array().unwrap();
+    assert!(reasons.contains(&"unprovenSites".into()), "{section}");
+}
+
 /// The referenced projects of each layout; none is one project.
 const NUMBERED_PROJECTS: [&[&str]; 3] = [&["text", "shapes"], &["shapes", "text"], &[]];
 
@@ -342,6 +353,7 @@ fn typescript_numbered_names(projects: &[&str], availability: Availability) -> O
     let one_project = projects.is_empty();
     let checkout = support::start_checkout(
         |root| {
+            std::fs::create_dir(root.join(".git")).unwrap();
             let write = |path: &str, text: &str| {
                 let path = root.join(path);
                 std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -406,8 +418,10 @@ fn typescript_numbered_names(projects: &[&str], availability: Availability) -> O
         )
     });
     assert_eq!(reply["outcome"], "imported", "{reply}");
-    // `Box` three times, `open` twice and `make`.
-    let uncertain = if one_project { 0 } else { 6 };
+    // In `shapes`, `Box` three times, `open` and `make`; Trellis measures no reference in
+    // `["open"]`. In `text`, the names of the two class expressions: scip-typescript calls them
+    // uses, of names that it defines nowhere.
+    let uncertain = if one_project { 0 } else { 7 };
     assert_eq!(reply["coverage"]["uncertainUses"], uncertain, "{reply}");
 
     let mut mcp = crate::producer_auto::Mcp::start_in(
@@ -444,10 +458,9 @@ fn typescript_numbered_names(projects: &[&str], availability: Availability) -> O
             (false, _) => "noTarget",
         };
         assert_eq!(calls[0]["bindingMatch"], expected, "{name}: {section}");
-        assert_ne!(
-            section["meta"]["completeness"]["status"], "complete",
-            "{name}: {section}"
-        );
+        if !one_project {
+            assert_unproven_list(&section);
+        }
     }
     for (name, right) in [("k1::Box::make", false), ("k2::Box::make", true)] {
         let section = callers(name);
@@ -478,6 +491,7 @@ fn scip_typescript_numbered_names_of_several_projects_are_unproven_strict() {
 fn typescript_repeated_numbered_name(availability: Availability) -> Option<()> {
     let checkout = support::start_checkout(
         |root| {
+            std::fs::create_dir(root.join(".git")).unwrap();
             let src = root.join("src");
             std::fs::create_dir_all(&src).unwrap();
             for (path, text) in [
@@ -540,10 +554,7 @@ fn typescript_repeated_numbered_name(availability: Availability) -> Option<()> {
         for call in calls {
             assert_eq!(call["row"]["bindingMatch"], "noTarget", "{name}: {section}");
         }
-        assert_ne!(
-            section["meta"]["completeness"]["status"], "complete",
-            "{name}: {section}"
-        );
+        assert_unproven_list(section);
     }
     Some(())
 }

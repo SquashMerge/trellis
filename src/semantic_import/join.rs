@@ -656,7 +656,7 @@ pub(super) fn join_occurrence<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
                 )?)?;
             }
         }
-        // Not the name of a class written as a property's value, which the producer calls a use.
+        // Elsewhere Trellis has no reference, call or gap that could have had the target.
         if uncertain && site {
             out.uncertain_use();
         }

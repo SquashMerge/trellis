@@ -27,7 +27,8 @@ This covers every name that is made up or lies inside something with a made-up n
 method `Box0:Box#open().`. Trellis reads that from the parts of the name, not from its digits.
 
 **What happens to the use.** It stays in the index, without a target. A call is still listed, as
-unproven, so a list of callers with such a call isn't `complete`. If other evidence at the same
+unproven, so a list of calls that contains it isn't `complete`: `unprovenSites` is among its
+`reasons`. If other evidence at the same
 place names a target, that target is dropped too, because it would look like the only one. A
 relationship, such as `implements`, that involves such a name isn't recorded.
 
@@ -63,7 +64,8 @@ only at the documents that were kept.
 Files that Trellis processed again after an edit, without a new run, count as 0.
 
 **Existing indexes.** The index schema changes, so an older index is built again, and Trellis
-imports the batches it kept under this rule. No producer has to run again.
+imports the batches it kept under this rule. No producer has to run again. `toolVersion` is **93**
+(previously 92): the shape of the answers stays the same, but some calls lose a target they had.
 
 **Limits.** Two problems with names that aren't made up remain: two packages with the same name and
 version, and declarations that only one of the projects adds to a module. Both are in the

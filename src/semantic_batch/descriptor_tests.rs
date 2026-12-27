@@ -684,7 +684,6 @@ fn origin_rule_binds_job_to_generation() {
 /// pickup, which doesn't know.
 #[test]
 fn a_run_may_say_that_it_is_of_one_project() {
-    use super::descriptor::ImportOrigin;
     let with = |origin: &str| {
         let mut generation = generation_json(origin);
         generation["singleProject"] = json!(true);
@@ -694,7 +693,7 @@ fn a_run_may_say_that_it_is_of_one_project() {
     let run = Descriptor::parse(&descriptor_bytes(&value)).unwrap();
     assert_eq!(serde_json::to_value(&run).unwrap(), value);
     assert!(run.single_project());
-    run.check_origin(ImportOrigin::TrellisRun, None).unwrap();
+    run.context_profile().unwrap();
     let plain = with_generation(generation_json("trellisRun"));
     let plain = Descriptor::parse(&descriptor_bytes(&plain)).unwrap();
     assert!(!plain.single_project());

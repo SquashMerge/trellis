@@ -827,78 +827,86 @@ fn use_resolution(world: &World, pin: IndexPin, path: &str, spelling: &str) -> S
 #[test]
 fn a_made_up_name_that_does_not_say_which_code_it_means_has_no_target() {
     use SemanticResolution::{External, Resolved, Unresolved};
-    // `function two`: its name, and its keyword, which is no declaration's name.
-    let (measured, unmeasured) = ([1, 9, 12], [1, 0, 8]);
+    /// An artifact, the resolutions of the call of `one` in `src/d.js` and in `src/u.js` and of
+    /// `plain`, and how many uses lose their target (with several projects also that of `Base`).
+    struct Case {
+        name: &'static str,
+        single: bool,
+        /// More definitions of the name.
+        again: &'static [[i32; 3]],
+        defined: bool,
+        /// A made-up name is also used at the call of `plain`.
+        beside: bool,
+        expected: [SemanticResolution; 3],
+        uncertain: u64,
+    }
+    const SEVERAL: Case = Case {
+        name: "several projects",
+        single: false,
+        again: &[],
+        defined: true,
+        beside: false,
+        expected: [Resolved, Unresolved, Resolved],
+        uncertain: 2,
+    };
+    const ONE: Case = Case {
+        name: "one project",
+        single: true,
+        expected: [Resolved, Resolved, Resolved],
+        uncertain: 0,
+        ..SEVERAL
+    };
     let base = "scip-typescript npm p 1.0.0 src/`p.js`/y0:Base#";
-    let world = world_of(&MADE_UP_FILES, "javascript");
-    let cases: [(&str, bool, &[[i32; 3]], bool, bool, [_; 3], u64); 7] = [
-        // name, one project, other definitions, defined, claim beside `plain`, resolutions of
-        // `one` in d.js, `one` in u.js and `plain`, uncertain uses.
-        (
-            "several",
-            false,
-            &[],
-            true,
-            false,
-            [Resolved, Unresolved, Resolved],
-            2,
-        ),
-        (
-            "one",
-            true,
-            &[],
-            true,
-            false,
-            [Resolved, Resolved, Resolved],
-            0,
-        ),
-        (
-            "repeated",
-            true,
-            &[measured],
-            true,
-            false,
-            [Unresolved, Unresolved, Resolved],
-            2,
-        ),
-        (
-            "half measured",
-            true,
-            &[unmeasured],
-            true,
-            false,
-            [Unresolved, Unresolved, Resolved],
-            2,
-        ),
-        (
-            "beside",
-            false,
-            &[],
-            true,
-            true,
-            [Resolved, Unresolved, Unresolved],
-            4,
-        ),
-        (
-            "undefined, several",
-            false,
-            &[],
-            false,
-            false,
-            [Unresolved, Unresolved, Resolved],
-            3,
-        ),
-        (
-            "undefined, one",
-            true,
-            &[],
-            false,
-            false,
-            [External, External, Resolved],
-            0,
-        ),
+    let cases = [
+        SEVERAL,
+        ONE,
+        Case {
+            name: "one project, defined twice",
+            again: &[[1, 9, 12]],
+            expected: [Unresolved, Unresolved, Resolved],
+            uncertain: 2,
+            ..ONE
+        },
+        Case {
+            // At the keyword of `function two`, which is no declaration's name.
+            name: "one project, defined twice, measured once",
+            again: &[[1, 0, 8]],
+            expected: [Unresolved, Unresolved, Resolved],
+            uncertain: 2,
+            ..ONE
+        },
+        Case {
+            name: "several projects, beside a plain name",
+            beside: true,
+            expected: [Resolved, Unresolved, Unresolved],
+            uncertain: 4,
+            ..SEVERAL
+        },
+        Case {
+            // `External` would rule the call out.
+            name: "several projects, not defined",
+            defined: false,
+            expected: [Unresolved, Unresolved, Resolved],
+            uncertain: 3,
+            ..SEVERAL
+        },
+        Case {
+            name: "one project, not defined",
+            defined: false,
+            expected: [External, External, Resolved],
+            ..ONE
+        },
     ];
-    for (name, single, again, defined, beside, expected, uncertain) in cases {
+    for case in cases {
+        let Case {
+            name,
+            single,
+            again,
+            defined,
+            beside,
+            expected,
+            uncertain,
+        } = case;
         let mut own = made_up_definitions(again);
         if !defined {
             own.occurrences.retain(|occurrence| occurrence.roles == 0);
@@ -909,6 +917,7 @@ fn a_made_up_name_that_does_not_say_which_code_it_means_has_no_target() {
         // The order of the documents, so of the projects, changes nothing.
         for _ in 0..2 {
             docs.reverse();
+            let world = world_of(&MADE_UP_FILES, "javascript");
             let run = made_up_run(&world, &docs, single, None);
             let pin = world.import(&run).unwrap();
             let found = [
