@@ -1030,14 +1030,9 @@ fn other_gaps(world: &World, pin: IndexPin, path: &str) -> (CoverageState, u64) 
 
 /// The gaps of the file-level references of `path` at `pin`, by cause.
 fn file_reference_gaps(world: &World, pin: IndexPin, path: &str) -> Vec<(&'static str, u64)> {
-    let snapshot = world.store.semantic_at(pin).unwrap();
-    let row = snapshot
-        .coverage
-        .iter()
-        .find(|row| row.document_path == path)
-        .unwrap();
+    let (native, _) = world.store.retained_native_snapshot_at(pin).unwrap();
     let key = trellis::native_evidence::DocumentKey {
-        source_set_id: row.source_set_id.clone(),
+        source_set_id: native.revision.source_set_id,
         language: "javascript".into(),
         path: path.into(),
     };
@@ -1054,10 +1049,33 @@ fn file_reference_gaps(world: &World, pin: IndexPin, path: &str) -> Vec<(&'stati
     gaps.causes()
 }
 
+/// Publishes an edit without the semantic work that follows it, so the evidence at the returned
+/// head is still pending.
+fn edit_without_catch_up(world: &World, path: &str, text: &str) -> IndexPin {
+    write(&world.root, path, text);
+    world.publish_native();
+    let head = world.head();
+    let db =
+        Connection::open_with_flags(world.index_db(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let pending: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM semantic_projection_origins WHERE revision_id=?1)",
+            [format!(
+                "pin:v1:{}:{}",
+                head.index_generation, head.index_revision
+            )],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(pending);
+    head
+}
+
 /// Trellis measures no reference and no call at the string in `box["open"]()`. A use of a made-up
 /// name there, whose target nobody knows, is a gap of its file: after the run, after a native edit
 /// of another file, and when a delta inherits the file. A use of a certain name is none. The
-/// file-level references of the file have the same gap.
+/// file-level references of the file have the same gap, also while the evidence of an edit is
+/// pending. An edit of the file itself leaves the old use behind.
 #[test]
 fn an_uncertain_use_without_a_measured_place_is_a_gap_of_its_file() {
     let uses = "function use(box){ box[\"open\"](); }\n";
@@ -1086,7 +1104,12 @@ fn an_uncertain_use_without_a_measured_place_is_a_gap_of_its_file() {
         let report = report_languages(&world, pin, &run);
         assert_eq!(report[0]["uncertainUses"], expected.1, "{report}");
         let plain = format!("{}// edited\n", MADE_UP_FILES[1].1);
-        world.edit(&[("src/p.js", Some(&plain))]);
+        let pending = edit_without_catch_up(&world, "src/p.js", &plain);
+        assert_eq!(file_reference_gaps(&world, pending, "src/u.js"), file_gaps);
+        world
+            .store
+            .catch_up_semantic_for_tests(&world.cancel)
+            .unwrap();
         let head = world.head();
         assert_eq!(other_gaps(&world, head, "src/u.js"), expected, "{symbol}");
         assert_eq!(file_reference_gaps(&world, head, "src/u.js"), file_gaps);
@@ -1095,6 +1118,8 @@ fn an_uncertain_use_without_a_measured_place_is_a_gap_of_its_file() {
         let pin = world.import(&delta).unwrap();
         assert_eq!(other_gaps(&world, pin, "src/u.js"), expected, "{symbol}");
         assert_eq!(file_reference_gaps(&world, pin, "src/u.js"), file_gaps);
+        let pending = edit_without_catch_up(&world, "src/u.js", "function use(){ }\n");
+        assert_eq!(file_reference_gaps(&world, pending, "src/u.js"), []);
     }
 }
 

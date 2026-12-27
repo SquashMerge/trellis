@@ -3089,12 +3089,18 @@ fn a_made_up_name_stays_uncertain_when_a_definition_is_left_out() {
 }
 
 /// #1979: a made-up name with one definition, in another document, has a target only when the
-/// batch says that it is of one project. Both join stores agree, on the count too.
+/// batch says that it is of one project. Both join stores agree, on the count too. A file that
+/// was edited or deleted since the run counts no uses.
 #[test]
 fn both_joins_read_whether_a_batch_is_of_one_project() {
     let symbol = "scip-typescript npm p 1.0.0 src/`A.js`/x0:solo().";
     let run = "0123456789abcdef0123456789abcdef";
-    for single in [false, true] {
+    for (single, changed) in [
+        (false, None),
+        (true, None),
+        (false, Some("edited")),
+        (false, Some("deleted")),
+    ] {
         let world = world(|root| {
             write_files(
                 root,
@@ -3125,6 +3131,15 @@ fn both_joins_read_whether_a_batch_is_of_one_project() {
                 value["generation"]["singleProject"] = true.into();
             }
         });
+        if let Some(change) = changed {
+            let used = world.root.join("src/B.js");
+            if change == "edited" {
+                fs::write(used, "solo(); // edited\n").unwrap();
+            } else {
+                fs::remove_file(used).unwrap();
+            }
+            world.republish();
+        }
         let limits = BatchLimits::PRODUCTION;
         let mut counters = BatchCounters::default();
         let origin = trellis::batch_descriptor::GenerationOrigin::TrellisRun;
@@ -3157,11 +3172,12 @@ fn both_joins_read_whether_a_batch_is_of_one_project() {
         let rejoined = world
             .memory_rejoin(&descriptor, DestinationMutations::default())
             .unwrap();
-        let case = format!("one project: {single}");
+        let case = format!("one project: {single}, {changed:?}");
         assert_same_publication(&staged, &rejoined.publication, &case);
         let tallies = report_tallies(&rejoined.report);
         assert_eq!(report_tallies(joined.report()), tallies, "{case}");
-        assert_eq!(tallies["javascript"][5], u64::from(!single), "{case}");
+        let uncertain = !single && changed.is_none();
+        assert_eq!(tallies["javascript"][5], u64::from(uncertain), "{case}");
         let resolution = |path: &str| {
             let calls: Vec<_> = staged
                 .call_bindings
@@ -3169,14 +3185,14 @@ fn both_joins_read_whether_a_batch_is_of_one_project() {
                 .filter(|row| row.join.anchor.document.path == path)
                 .map(|row| row.resolution)
                 .collect();
-            assert_eq!(calls.len(), 1, "{case}: {path}");
-            calls[0]
+            assert!(calls.len() < 2, "{case}: {path}");
+            calls.first().copied()
         };
-        assert_eq!(resolution("src/A.js"), Resolution::Resolved, "{case}");
-        let other = if single {
-            Resolution::Resolved
-        } else {
-            Resolution::Unresolved
+        assert_eq!(resolution("src/A.js"), Some(Resolution::Resolved), "{case}");
+        let other = match (single, changed) {
+            (true, _) => Some(Resolution::Resolved),
+            (false, None) => Some(Resolution::Unresolved),
+            (false, Some(_)) => None,
         };
         assert_eq!(resolution("src/B.js"), other, "{case}");
     }
