@@ -482,6 +482,12 @@ fn the_record_notes_how_the_use_went() {
         expansions: None,
     };
     assert_eq!(note(&delta, &asked), "resident: delta");
+    // #2001: the scheduler tells these from the notes of a fallback.
+    assert!(served(&note(&delta, &asked)));
+    assert!(served("resident: full (escalated: global scope)"));
+    for fallback in [PROJECT_REFERENCES, JAVA_NOT_GRADLE, "resident: failed (x)"] {
+        assert!(!served(fallback), "{fallback}");
+    }
 }
 
 #[test]

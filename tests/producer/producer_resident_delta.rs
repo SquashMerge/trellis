@@ -8,7 +8,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf};
 
-use crate::producer_auto::{approve, auto_records};
+use crate::producer_auto::{approve, auto_records, restart};
 use crate::producer_run::{STUB, World};
 use crate::semantic_batch_support::{BatchFixture, DocSpec, edit_scip};
 use crate::support;
@@ -406,6 +406,44 @@ fn a_refused_start_falls_back_to_the_batch_command() {
         resident(&world)["consecutiveFailures"] == 1
     });
     assert!(requests(&world).is_empty());
+}
+
+/// #2001, with the production times: after a run the server couldn't serve, the next one waits
+/// 120 s from that run's start, before and after a restart.
+#[test]
+fn a_fallback_makes_the_next_run_wait_as_without_the_server() {
+    let world = World::with_env(&[], &[(trellis::testing::NATIVE_WATCHER_ENV, "on")]);
+    opted_in(&world);
+    // Neither the server nor the batch command works; only the recorded reason matters here.
+    mode(
+        &world,
+        None,
+        json!({"ready": {"v": 1, "type": "ready", "driverSha256": "0".repeat(64), "scipTypescript": "1", "typescript": "stub", "node": "stub"}}),
+    );
+    // The new owner reads the configuration when it starts, not at its 60 s backstop.
+    restart(&world);
+    edit(&world, "javascript/u00000.js", "function a() {}\n");
+    let records = ended(&world, 1);
+    assert_eq!(
+        records[0]["resident"],
+        "resident: start failed (start failed: handshake)"
+    );
+    let earliest = records[0]["createdAt"].as_u64().unwrap() + 120_000;
+    edit(&world, "javascript/u00000.js", "function b() {}\n");
+    assert_waits_until(&world.checkout, STUB, earliest);
+    restart(&world);
+    assert_waits_until(&world.checkout, STUB, earliest);
+}
+
+/// The next automatic run of `producer` is scheduled no earlier than `earliest`.
+pub(crate) fn assert_waits_until(checkout: &support::Checkout, producer: &str, earliest: u64) {
+    let mut seen = Value::Null;
+    trellis::testing::wait_until("the next run is scheduled", || {
+        seen = support::auto_run(checkout, producer);
+        seen["state"] == "scheduled"
+    });
+    let next = seen["nextEarliestStart"].as_u64().unwrap();
+    assert!(next >= earliest, "{next} before {earliest}: {seen}");
 }
 
 #[test]

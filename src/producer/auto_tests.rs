@@ -1678,6 +1678,8 @@ struct Src {
     configs: VecDeque<ConfigState>,
     approvals: BTreeMap<String, ApprovalRead>,
     seed: BTreeMap<String, Seed>,
+    /// The run records, newest first, or `None` when they can't be read.
+    runs: Option<Vec<RunRecord>>,
     head_error: bool,
     pin_calls: usize,
     head_calls: usize,
@@ -1714,6 +1716,7 @@ impl FakeSources {
                 .map(|name| ((*name).to_owned(), valid(name)))
                 .collect(),
             seed: BTreeMap::new(),
+            runs: Some(Vec::new()),
             head_error: false,
             pin_calls: 0,
             head_calls: 0,
@@ -1779,6 +1782,11 @@ impl AutoRunSources for FakeSources {
 
     fn seed(&self) -> BTreeMap<String, Seed> {
         self.0.lock().unwrap().seed.clone()
+    }
+
+    fn fallbacks(&self) -> Option<BTreeSet<String>> {
+        let src = self.0.lock().unwrap();
+        src.runs.as_deref().map(fallbacks_from)
     }
 
     /// Run `manual` was a manual one, under the approved trust profile and settings.
@@ -2817,4 +2825,205 @@ fn loop_reads_the_approval_when_a_manual_run_ends() {
     rt.wait_for("the follow-up", |state| state.launches.len() == 1);
     assert_eq!(harness.clock.elapsed(), Duration::ZERO);
     assert_eq!(rt.state.lock().unwrap().expired, 0);
+}
+
+// --- the times after a fallback (#2001) ---
+
+/// The note of an automatic scip-typescript run in a project with `references`.
+fn references_note() -> &'static str {
+    use crate::producer::{ProducerName, profiles, resident_use, settings};
+    let row = profiles::row(
+        Target::Real(ProducerName::ScipTypescript),
+        TrustProfile::Restricted,
+    )
+    .unwrap();
+    let references = settings::Setting {
+        name: "typescript.projectReferences",
+        value: serde_json::json!(["packages/a/tsconfig.json"]),
+        source: settings::Source::Project,
+        from: Vec::new(),
+        detail: String::new(),
+    };
+    resident_use::unserved(&row, &[references]).unwrap()
+}
+
+/// ALPHA's automatic run `run_id` with the `resident` note `note`, cancelled for a newer head.
+fn noted(run_id: &str, note: Option<&str>) -> RunRecord {
+    let mut record = record(
+        run_id,
+        ALPHA,
+        RunOrigin::Auto,
+        NOW_MS,
+        RunState::Cancelled,
+        Some("cancelled"),
+        Some("cancelled: superseded"),
+    );
+    record.resident = note.map(str::to_owned);
+    record
+}
+
+/// A harness whose ALPHA has a resident server and its short times (2 s and 5 s), with the
+/// first run in flight, started 2 s after the harness.
+fn resident_loop() -> (Arc<FakeRuntime>, Arc<FakeSources>, Harness) {
+    let rt = FakeRuntime::new();
+    let src = FakeSources::new(&[ALPHA], resident_config(ALPHA, 2, 5));
+    let harness = Harness::start(&rt, &src, Intervals::default());
+    rt.quiesce();
+    pass(&harness, 2, 1);
+    (rt, src, harness)
+}
+
+/// `after` more seconds pass, and the owner has then started `launches` runs in all: none a
+/// second earlier.
+fn pass(harness: &Harness, after: u64, launches: usize) {
+    harness.clock.advance(secs(after - 1));
+    harness.rt.expire();
+    harness.rt.quiesce();
+    assert_eq!(harness.rt.launches().len(), launches - 1, "a second early");
+    harness.clock.advance(secs(1));
+    harness.rt.expire();
+    harness
+        .rt
+        .wait_for("the run", |state| state.launches.len() == launches);
+}
+
+/// The `n`th run ends `outcome` with the records `runs`, and an edit has moved the head.
+fn end_run(
+    harness: &Harness,
+    src: &FakeSources,
+    n: u64,
+    outcome: AutoOutcome,
+    runs: Option<Vec<RunRecord>>,
+) {
+    src.edit(|src| {
+        src.pin_revision += 1;
+        src.native = format!("after-{n}");
+        src.runs = runs;
+    });
+    harness.rt.finish(finished(outcome));
+    harness.rt.outcome_applied(n);
+}
+
+/// In a project with `references` every run is a full batch run, also one an edit cancels: the
+/// next waits for 60 s without changes and 120 s since the last start. A run through the server
+/// brings the short times back.
+#[test]
+fn loop_a_project_with_references_waits_as_without_the_server() {
+    let (_rt, src, harness) = resident_loop();
+    let batch = |run_id| noted(run_id, Some(references_note()));
+    end_run(
+        &harness,
+        &src,
+        1,
+        AutoOutcome::Imported,
+        Some(vec![batch("r1")]),
+    );
+    let status = harness.status(ALPHA);
+    assert_eq!(status.state, AutoState::Scheduled);
+    assert_eq!(status.next_earliest_start, Some(NOW_MS + 122_000));
+    pass(&harness, 120, 2);
+
+    // Cancelled 100 s in, the edit's 60 s of quiet end after the 120 s.
+    harness.clock.advance(secs(100));
+    end_run(
+        &harness,
+        &src,
+        2,
+        AutoOutcome::Superseded,
+        Some(vec![batch("r2"), batch("r1")]),
+    );
+    pass(&harness, 60, 3);
+
+    end_run(
+        &harness,
+        &src,
+        3,
+        AutoOutcome::Imported,
+        Some(vec![noted("r3", Some("resident: delta")), batch("r2")]),
+    );
+    pass(&harness, 5, 4);
+}
+
+/// The server crashes once: one run waits, and the run after it, through the server, does not.
+#[test]
+fn loop_a_crashed_server_slows_one_run() {
+    let (_rt, src, harness) = resident_loop();
+    let crashed = noted("r1", Some("resident: failed (end of output)"));
+    let runs = vec![crashed.clone()];
+    end_run(&harness, &src, 1, AutoOutcome::Imported, Some(runs));
+    pass(&harness, 120, 2);
+    let runs = vec![noted("r2", Some("resident: full (first use)")), crashed];
+    end_run(&harness, &src, 2, AutoOutcome::Imported, Some(runs));
+    pass(&harness, 5, 3);
+}
+
+/// A run cancelled before it chose between the server and the batch command leaves the times as
+/// they were, short or long, and so do records that can't be read.
+#[test]
+fn loop_a_run_that_chose_nothing_changes_no_times() {
+    let (_rt, src, harness) = resident_loop();
+    let runs = vec![noted("r1", None)];
+    end_run(&harness, &src, 1, AutoOutcome::Superseded, Some(runs));
+    pass(&harness, 5, 2);
+    let batch = noted("r2", Some(references_note()));
+    let runs = vec![batch.clone(), noted("r1", None)];
+    end_run(&harness, &src, 2, AutoOutcome::Superseded, Some(runs));
+    pass(&harness, 120, 3);
+    let runs = vec![noted("r3", None), batch];
+    end_run(&harness, &src, 3, AutoOutcome::Superseded, Some(runs));
+    pass(&harness, 120, 4);
+    end_run(&harness, &src, 4, AutoOutcome::Superseded, None);
+    pass(&harness, 120, 5);
+}
+
+/// A restarted daemon takes both the last start and the times from the run records.
+#[test]
+fn loop_a_restart_keeps_the_times_after_a_fallback() {
+    let rt = FakeRuntime::new();
+    let src = FakeSources::new(&[ALPHA], resident_config(ALPHA, 2, 5));
+    src.edit(|src| {
+        let runs = vec![noted("r1", Some(references_note()))];
+        src.seed = seed_from(&runs);
+        src.runs = Some(runs);
+    });
+    let harness = Harness::start(&rt, &src, Intervals::default());
+    rt.quiesce();
+    pass(&harness, 120, 1);
+}
+
+#[test]
+fn longer_configured_times_still_apply_after_a_fallback() {
+    let times = |config: ConfigState| {
+        let mut s = ready(&[ALPHA], Instant::now());
+        s.config = config;
+        s.fallbacks = BTreeSet::from([ALPHA.to_owned()]);
+        let config = s.cfg(ALPHA).unwrap();
+        (config.quiet, config.min_interval)
+    };
+    let resident = |quiet, interval| times(resident_config(ALPHA, quiet, interval));
+    assert_eq!(resident(2, 5), (secs(60), secs(120)));
+    assert_eq!(resident(90, 5), (secs(90), secs(120)));
+    assert_eq!(resident(2, 300), (secs(60), secs(300)));
+    // A table without the server keeps its own times.
+    assert_eq!(times(config(&[ALPHA], 10, 60)), (secs(10), secs(60)));
+}
+
+/// Each producer's newest automatic run with a note decides; a manual run never does.
+#[test]
+fn fallbacks_come_from_the_newest_automatic_run_with_a_note() {
+    let named = |producer: &str, origin, note| {
+        let mut record = noted("r", note);
+        record.producer = producer.to_owned();
+        record.origin = origin;
+        record
+    };
+    let runs = [
+        named(ALPHA, RunOrigin::Manual, Some("resident: delta")),
+        named(ALPHA, RunOrigin::Auto, None),
+        named(ALPHA, RunOrigin::Auto, Some("resident: backoff")),
+        named(BETA, RunOrigin::Auto, Some("resident: delta")),
+        named(BETA, RunOrigin::Auto, Some("resident: backoff")),
+        named(ALPHA, RunOrigin::Auto, Some("resident: delta")),
+    ];
+    assert_eq!(fallbacks_from(&runs), BTreeSet::from([ALPHA.to_owned()]));
 }

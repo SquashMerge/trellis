@@ -233,16 +233,17 @@ fn automatic_runs_use_the_resident_driver_strict() {
 /// automatic run uses the batch command, says why, and covers every app and spec file.
 fn multi_project_runs(availability: Availability) -> Option<String> {
     let fixture = repo().join("tests/fixtures/typescript-angular");
-    let (name, value) = support::auto_intervals(50, 0, 200);
+    // The production times, so the wait after the batch run shows (#2001). The owner reads the
+    // configuration when it starts, not at its 60 s backstop.
     let checkout = support::start_checkout(
-        |root| real::copy_tree(&fixture, root),
-        &[
-            (
-                trellis::testing::NATIVE_WATCHER_ENV.to_owned(),
-                "on".to_owned(),
-            ),
-            (name, value),
-        ],
+        |root| {
+            real::copy_tree(&fixture, root);
+            support::enable_auto(root, PRODUCER, "resident = true");
+        },
+        &[(
+            trellis::testing::NATIVE_WATCHER_ENV.to_owned(),
+            "on".to_owned(),
+        )],
     );
     let plan =
         availability.resolve(PRODUCER, real::plan(&checkout, PRODUCER, "restricted", &[]))?;
@@ -257,7 +258,6 @@ fn multi_project_runs(availability: Availability) -> Option<String> {
     .unwrap();
     let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(reply["outcome"], "imported", "{reply}");
-    support::enable_auto(&checkout.root, PRODUCER, "resident = true");
 
     edit(
         &checkout,
@@ -278,6 +278,13 @@ fn multi_project_runs(availability: Availability) -> Option<String> {
         "{}",
         records[0]
     );
+    edit(
+        &checkout,
+        "src/app/hero.service.ts",
+        "export class HeroService {}\n",
+    );
+    let earliest = records[0]["createdAt"].as_u64().unwrap() + 120_000;
+    crate::producer_resident_delta::assert_waits_until(&checkout, PRODUCER, earliest);
     let line = "E2E-EVIDENCE producer=scip-typescript resident=projectReferences fallback=batch documents=6".to_owned();
     println!("{line}");
     Some(line)

@@ -126,7 +126,7 @@ residentIdleSecs = 600  # 60 to 86400 (default 600)
 
 - **Supported producers:** `rust-analyzer`, `pyrefly`, `scip-typescript`, and `scip-java`.
 - **Required drivers:** `rust-analyzer` and `pyrefly` require the matching `trellis-rust-analyzer-driver` and `trellis-pyrefly-driver` executables in the same directory as `trellis`. Check them with `trellis producer doctor --json` (`present` under `rust-analyzer resident driver` and `pyrefly resident driver`).
-- **Faster cadence:** with `resident = true`, the defaults become `quietSecs = 2` and `minIntervalSecs = 5` (minimum allowed `5`).
+- **Faster cadence:** with `resident = true`, the defaults become `quietSecs = 2` and `minIntervalSecs = 5` (minimum allowed `5`). After a run that couldn't use the server, the next one waits at least 60 s without changes and 120 s since the last start.
 - **Idle timeout:** the resident server holds memory while it waits. It stops after `residentIdleSecs` without use (default `600`, range `60`–`86400`). If a run cannot use the server, it falls back to the batch command and `trellis producer status` records why.
 - **TypeScript multi-project checkouts:** a root `tsconfig.json` with `references` always uses the batch command.
 - **Java resident mode:** requires a Gradle build and a manual run with `--trust trusted`. Maven builds and `restricted` runs use the batch command. The server keeps its own Gradle daemon beside any used by your own builds (observed at 4.5–5.8 GiB, and over 10 GiB after full recompiles, on a large project). You can exclude up to 16 Gradle tasks with `residentExcludeTasks = ["..."]` under `[auto.scip-java]`; see [Java provisioning](semantic-evidence/producer-provisioning.md#scip-java-jdk-and-build-tool).
