@@ -289,6 +289,7 @@ fn explore_native_closure_incoming_rebases_offset_rows_counts_proofs_and_own_sta
             },
         })
         .collect();
+    facts.bound_elsewhere_omitted = 7;
     let project = |range| {
         incoming_rows(
             &facts,
@@ -298,10 +299,6 @@ fn explore_native_closure_incoming_rebases_offset_rows_counts_proofs_and_own_sta
                 range,
                 producer_calls: 0,
                 section: None,
-            },
-            super::native::IncomingOmitted {
-                bound_elsewhere: 7,
-                points_elsewhere: 0,
             },
         )
         .unwrap()
@@ -361,8 +358,7 @@ fn explore_native_closure_incoming_rebases_offset_rows_counts_proofs_and_own_sta
                 range: 7..7,
                 producer_calls: 0,
                 section: None,
-            },
-            Default::default()
+            }
         )
         .is_err()
     );
@@ -383,7 +379,6 @@ fn explore_native_closure_incoming_keeps_root_coverage_outside_the_searched_scop
             producer_calls: 0,
             section: None,
         },
-        Default::default(),
     )
     .unwrap();
     // #1674: the root's own partial tuple stays in the closure, but no longer labels an

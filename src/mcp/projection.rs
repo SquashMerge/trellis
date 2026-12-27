@@ -1052,6 +1052,14 @@ pub(super) fn incoming_sites(
     (bound, unproven)
 }
 
+/// #1972: how many callers are proven here. They come first in the list.
+pub(super) fn proven_callers(
+    result: &crate::store::mcp_read::McpIncomingWithLines,
+    semantic: &crate::store::McpSemantic,
+) -> usize {
+    incoming_sites(result, semantic, 0..result.calls.len()).0 as usize
+}
+
 /// #1674: the calls in `range` whose fresh binding names their target (a dispatch call names
 /// its trait method), and the others. `semantic` is aligned with the calls.
 pub(super) fn outgoing_sites(

@@ -82,6 +82,54 @@ pub(super) enum Rows {
     },
 }
 
+/// The order of a call list: the native calls, with the producer calls after the first `proven`
+/// of them (#1972), and then the producer references (#1690).
+pub(super) struct Stream {
+    proven: usize,
+    native: usize,
+    calls: usize,
+    references: usize,
+}
+
+impl Stream {
+    pub fn new(proven: usize, native: usize, relation: &McpReferenceRelation) -> Self {
+        let first = |counts: &[usize]| counts.first().copied().unwrap_or(0);
+        let calls = first(&relation.call_totals);
+        Self {
+            proven,
+            native,
+            calls,
+            references: first(&relation.totals) - calls,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.native + self.calls + self.references
+    }
+
+    /// The native calls among the list's rows in `range`.
+    pub fn native(&self, range: &std::ops::Range<usize>) -> std::ops::Range<usize> {
+        let before = |row: usize| {
+            row.min(self.proven)
+                + row
+                    .saturating_sub(self.proven + self.calls)
+                    .min(self.native - self.proven)
+        };
+        before(range.start)..before(range.end)
+    }
+
+    /// The producer rows among them, counted from the first producer call.
+    fn producer(&self, range: &std::ops::Range<usize>) -> std::ops::Range<usize> {
+        let before = |row: usize| {
+            row.saturating_sub(self.proven).min(self.calls)
+                + row
+                    .saturating_sub(self.native + self.calls)
+                    .min(self.references)
+        };
+        before(range.start)..before(range.end)
+    }
+}
+
 /// The groups of an explained instance (#1903): `total` of them, read from `offset` on.
 pub(super) struct RuleGroups {
     pub offset: usize,
@@ -342,28 +390,19 @@ fn reference_total(relation: &McpReferenceRelation) -> usize {
     relation.totals.first().copied().unwrap_or(0)
 }
 
-fn native_window(range: &std::ops::Range<usize>, calls: usize) -> std::ops::Range<usize> {
-    range.start.min(calls)..range.end.min(calls)
-}
-
 fn append_references(
     rows: &mut Vec<Value>,
     meta: &mut Value,
     range: &std::ops::Range<usize>,
-    calls: usize,
+    stream: &Stream,
     references: &McpReferenceRelation,
     compact: bool,
 ) -> Result<()> {
     // #1690: the read holds only the page's window of the segment, from `offset`.
     let window = references.groups.first().map_or(&[][..], Vec::as_slice);
-    let requested = range
-        .start
-        .saturating_sub(calls)
-        .saturating_sub(references.offset)
-        ..range
-            .end
-            .saturating_sub(calls)
-            .saturating_sub(references.offset);
+    let requested = stream.producer(range);
+    let requested = requested.start.saturating_sub(references.offset)
+        ..requested.end.saturating_sub(references.offset);
     let listed = if requested.is_empty() {
         &[][..]
     } else {
@@ -375,8 +414,11 @@ fn append_references(
     for reference in listed {
         page.push(reference, None).map_err(anyhow::Error::msg)?;
     }
-    // #1690: the stream's order: native calls, producer calls, producer references.
-    rows.extend(
+    // The producer calls come after the proven native calls, the producer references last.
+    let at = stream.proven.saturating_sub(stream.native(range).start);
+    let at = at.min(rows.len());
+    rows.splice(
+        at..at,
         page.calls
             .items
             .into_iter()
@@ -607,8 +649,12 @@ impl Section {
                 references,
                 uses,
             } => {
-                let calls = facts.relation.calls.len();
-                let window = native_window(&range, calls);
+                let stream = Stream::new(
+                    projection::proven_callers(&facts.relation, semantic),
+                    facts.relation.calls.len(),
+                    references,
+                );
+                let window = stream.native(&range);
                 let projected = projection::native::incoming_rows(
                     &facts.relation,
                     semantic,
@@ -617,10 +663,6 @@ impl Section {
                         range: window.clone(),
                         producer_calls: references.call_totals.iter().sum::<usize>() as u64,
                         section: Some(self.place(&range)),
-                    },
-                    projection::native::IncomingOmitted {
-                        bound_elsewhere: facts.bound_elsewhere_omitted(window.start, self.limit),
-                        points_elsewhere: facts.points_elsewhere_omitted(window.start, self.limit),
                     },
                 )
                 .map_err(anyhow::Error::msg)?;
@@ -648,12 +690,12 @@ impl Section {
                         tagged("incoming_call", row)
                     })
                     .collect();
-                let before = calls + reference_total(references);
+                let before = stream.len();
                 append_references(
                     &mut rows,
                     &mut meta,
                     &(range.start.min(before)..range.end.min(before)),
-                    calls,
+                    &stream,
                     references,
                     self.compact,
                 )?;
@@ -675,7 +717,8 @@ impl Section {
                 references,
             } => {
                 let calls = facts.calls.len();
-                let window = native_window(&range, calls);
+                let stream = Stream::new(calls, calls, references);
+                let window = stream.native(&range);
                 let shown: Vec<_> = facts.calls[window.clone()]
                     .iter()
                     .map(|call| {
@@ -711,7 +754,7 @@ impl Section {
                     &mut rows,
                     &mut meta,
                     &range,
-                    calls,
+                    &stream,
                     references,
                     self.compact,
                 )?;
@@ -1295,7 +1338,8 @@ impl Frame<'_> {
                 continue;
             };
             let range = section.offset..section.offset + counts[index];
-            let maximum: usize = facts.calls[native_window(&range, facts.calls.len())]
+            let maximum: usize = facts.calls
+                [range.start.min(facts.calls.len())..range.end.min(facts.calls.len())]
                 .iter()
                 .map(|call| call.selected.candidates.len())
                 .sum();

@@ -51,10 +51,6 @@ fn section_page(
                 pinned: true,
             }),
         },
-        native::IncomingOmitted {
-            bound_elsewhere: facts.bound_elsewhere_omitted(offset, limit),
-            points_elsewhere: facts.points_elsewhere_omitted(offset, limit),
-        },
     )
     .unwrap();
     let mut answer = page.labels;
