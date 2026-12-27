@@ -1105,6 +1105,7 @@ pub(super) fn attempt(
                         pin,
                         declaration,
                         &sources,
+                        &facts.relation.calls,
                         window,
                         check,
                     )?))

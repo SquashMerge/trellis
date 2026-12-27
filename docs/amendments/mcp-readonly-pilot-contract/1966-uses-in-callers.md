@@ -21,7 +21,7 @@ and the producer rows.
 | Field | Meaning |
 |---|---|
 | `use` | `call`: a call that the calls above leave out, such as one by an import's other name, or one in another language. `import`: the name in an import statement, including a re-export with Rust's `pub use`. `reference`: any other place. It doesn't say the function is read there: an assignment to it, a JavaScript or TypeScript re-export with `export`, and TypeScript's `typeof f` are references too. |
-| `maybeCall: true` | On a `reference` only. The function itself may be what the code calls here, but no evidence says that it is. Only the forms [listed below](#where-maybecall-is-set) get the mark. A place without it can still be a call. |
+| `maybeCall: true` | On a `reference` only. A hint from the form of the code: the function itself may be what is called here, but no evidence says that it is. Only the forms [listed below](#where-maybecall-is-set) get the mark. A place without it can still be a call. |
 | `bindingMatch` | Both values say that the name means this function. `boundHere`: Trellis knows that the function has one fixed body. `pointsHere`: Trellis doesn't know that, for example because an override could run instead. Neither says that the function runs at this place. |
 | Place | A full row has `document`, `range` and `lines`. A compact row has `line`, and `path` unless `callerLookupKey` already names the file. |
 | `callerLookupKey`, `callerRole`, `inClosure` | As for a call. A use at the top level of a file has no `callerLookupKey` (null in a full row). |
@@ -36,22 +36,25 @@ and the producer rows.
 
 ### Where `maybeCall` is set
 
-The list is closed: a form that isn't on it gets no mark. A missing mark is only a weaker hint,
-and a wrong one would be a false statement.
+The mark is a hint from the form of the code, not a proof: the code can still do something else
+at that place. For example, `stringify!(f())` only makes text out of `f()`, and `f.call(x)` runs
+something else if the program has replaced `f.call`. The list is closed: a form that isn't on it
+gets no mark, even though the place can still be a call.
 
 | Language | The function `f` is |
 |---|---|
 | All | the name that is called: `f(1)`, `m.f(1)`, and `new f()` in Java, JavaScript and TypeScript |
 | JavaScript, TypeScript, Python, Rust | in parentheses that are called: `(f)(1)`. The forms below can stand inside them or be called directly, and can hold each other. |
-| JavaScript, TypeScript | either side of `\|\|` or `??`, the right side of `&&`, a branch of `a ? b : c`, or the last part of `(0, f)`; `f.call(x)` and `f.apply(x)`; a tagged template; a JSX element `<f />` |
+| JavaScript, TypeScript | either side of `\|\|` or `??`, the right side of `&&`, a branch of `a ? b : c`, or the last part of `(0, f)`; `f.call(x)` and `f.apply(x)`; a tagged template; a JSX element `<F />`, which passes `F` on to be rendered |
 | TypeScript | the value beside a type: `f as T`, `f satisfies T`, `<T>f`, `f!`, `f<T>` |
 | Python | either side of `or`, the right side of `and`, a branch of `a if b else c`; `f.__call__(x)` |
 | JavaScript, TypeScript, Python | the name of a decorator: `@f` |
-| Rust | `f as fn()`, `&f`, `f::<T>` |
+| Rust | `f as fn()`, `&f`, `&mut f`, `f::<T>` |
 | All | a name directly before a `(` inside a Rust macro or a syntax error |
 
-So these have no mark, for example: `(!f)()`, `(g as typeof f)()`, `f.name.trim()`, an argument,
-and Java's `((Runnable) A::f).run()`.
+Where the function clearly isn't the value that is called, there is no mark: `(!f)()`,
+`(g as typeof f)()`, `f.name.trim()`, or an argument. Java's `((Runnable) A::f).run()` has none
+either, because what the method does depends on the interface.
 
 ## The header
 
@@ -82,7 +85,8 @@ and Java's `((Runnable) A::f).run()`.
   `notListed: "tooMany"`. The native and producer rows still page as usual, so the number of
   uses never turns the answer into a `bounded_work` error. Fresh and older uses both count toward
   the limit; places that the native callers already list don't. Narrower `paths` can bring the
-  `use` rows back. The usual time limit of a read still applies.
+  `use` rows back. Trellis checks the limit first, before it
+  reads the details of the uses or sorts them. The usual time limit of a read still applies.
 - Reading a property that a type checker resolved to its getter can be listed as a `reference`
   without `maybeCall`. The code there has no call of its own, even though the getter runs.
 
@@ -92,10 +96,10 @@ is left out as for calls.
 ## The stored field
 
 A semantic `Reference` gains the optional field `syntax`: `import`, `maybeCall` or `other`. Trellis
-reads it from the source while it imports the evidence. It isn't the role `import`, which
-only a producer's own mark gives. None of the four pinned producers sets that mark. If the
-field is missing, a row labelled `reference` gets `maybeCall: true`; rows labelled `call` or
-`import` don't. The index schema is **65**; an older index is rebuilt.
+reads it from the source while it imports the evidence. It is separate from the producer's own
+role `import`, which none of the four pinned producers sets. Only `syntax: maybeCall` can mark a
+`reference`: without the field there is no mark. Rows labelled `call` or `import` never have it.
+The index schema is **65**; an older index is rebuilt.
 
 ## Checked with real producers
 
