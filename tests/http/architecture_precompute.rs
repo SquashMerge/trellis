@@ -672,6 +672,7 @@ async fn architecture_incremental_boundary_rules_observation_ends_episode() {
     let original = current_pin(&scheduler);
     let (start, start_gate) = mpsc::channel::<()>();
     let start_gate = Mutex::new(start_gate);
+    let (admitted, admission) = mpsc::channel();
     let (reached, waiting) = mpsc::channel();
     let (release, gate) = mpsc::channel();
     let gate = Mutex::new(gate);
@@ -684,10 +685,11 @@ async fn architecture_incremental_boundary_rules_observation_ends_episode() {
     scheduler.set_architecture_hook_for_tests(Arc::new(move |point| {
         // Before the turn that builds the edit admits its first read.
         if point == "architecture_step_started" && !started.swap(true, Ordering::AcqRel) {
-            let _ = start_gate
+            let opened = start_gate
                 .lock()
                 .unwrap()
                 .recv_timeout(trellis::testing::HANG_BACKSTOP);
+            admitted.send(opened.is_ok()).unwrap();
         }
         if point == "architecture_before_recheck" && !changed.swap(true, Ordering::AcqRel) {
             reached.send(()).unwrap();
@@ -721,6 +723,12 @@ async fn architecture_incremental_boundary_rules_observation_ends_episode() {
     // iteration that published, which has asked for the owner's turn.
     let _worker = scheduler.hold_worker_for_tests();
     start.send(()).unwrap();
+    assert!(
+        admission
+            .recv_timeout(trellis::testing::HANG_BACKSTOP)
+            .unwrap(),
+        "the owner's turn started before the worker was held"
+    );
     waiting
         .recv_timeout(trellis::testing::HANG_BACKSTOP)
         .unwrap();
