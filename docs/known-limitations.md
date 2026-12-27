@@ -68,7 +68,7 @@ In `const load = function inner() { … }`, the calls belong to `inner`, and not
 
 ### TypeScript without installed packages
 
-`scip-typescript` runs in a copy of the checkout without `node_modules`, so it doesn't know the types of values imported from npm packages. If such a value is passed to an overloaded function, TypeScript takes the first overload that fits, which can be the wrong one. Trellis can then show a wrong target as proven ([#2004](https://github.com/SquashMerge/trellis/issues/2004)):
+Trellis runs `scip-typescript` in a copy of the checkout without the installed packages from `node_modules`. When a missing package provides an argument's type, TypeScript can treat the argument as `any` and select a different overload. Trellis can then show a wrong target as proven ([#2004](https://github.com/SquashMerge/trellis/issues/2004)):
 
 ```ts
 import { limit } from "relay"; // a number in the installed package
@@ -76,15 +76,15 @@ class TextRange { open() {} }
 class NumberRange { open() {} }
 declare function range(from: string): TextRange;
 declare function range(from: number): NumberRange;
-range(limit).open(); // calls NumberRange.open, but the target is TextRange.open
+range(limit).open(); // points to NumberRange.open with the package, to TextRange.open without it
 ```
 
 Missing packages can also change what an import leads to:
 
-- **Fallback lists:** with `"imports": { "#t": ["some-package", "./src/local.ts"] }` in `package.json`, `#t` leads to `./src/local.ts` even if `some-package` is installed.
-- **`declare module` patterns:** if the repository and an installed package both declare `*.svg`, for example, a use points to the repository's declaration. With the package installed, the package's declaration wins.
+- **Fallback lists:** with `"imports": { "#t": ["some-package", "./src/local.ts"] }` in `package.json`, `#t` can lead to `./src/local.ts` in Trellis, although it leads to `some-package` when that package is installed.
+- **`declare module` patterns:** if the checkout and a package both declare a pattern such as `*.svg`, a use can point to the checkout's declaration in Trellis, and to the package's declaration when TypeScript also reads that package's types.
 
-In JavaScript, a call through `const f = require("./f")` points to the variable `f`, not to the function behind it. Installed packages don't change that.
+In JavaScript, `scip-typescript` can point a call through `const f = require("./f")` to the variable `f` instead of the function. This can happen with or without installed packages.
 
 ### Nested Cargo workspaces
 
