@@ -1404,6 +1404,10 @@ impl JoinSink for DocumentSink {
         )
     }
 
+    fn uncertain_use(&mut self) {
+        self.facts.uncertain_uses += 1;
+    }
+
     fn diagnostic(&mut self, document: &native::DocumentKey, code: &str) -> Result<()> {
         if self
             .facts
@@ -1472,6 +1476,7 @@ pub(super) fn native_document_side<'a>(
         rev: side.rev,
         side: side.side,
         filtered: side.filtered,
+        single_project: side.single_project,
         document: Some(document),
         local_claims: None,
         local_group: group,

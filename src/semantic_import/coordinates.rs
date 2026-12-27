@@ -236,6 +236,8 @@ pub(super) struct InventoryIndex<'a> {
     /// Proof IDs of the symbol information claims that define a key their artifact shares
     /// (#1602): see `JoinStore::shared_symbol_information`.
     pub(super) shared_information: BTreeSet<String>,
+    /// The `(language, path)` of each definition of a name scip-typescript made up (#1979).
+    pub(super) made_up: BTreeMap<String, Vec<(String, String)>>,
     /// Languages with a document admitted with no claims under
     /// `scip_raw::DOCUMENT_CAP_EXCEEDED` (#634).
     pub(super) excluded_languages: BTreeSet<String>,
@@ -315,6 +317,7 @@ impl<'a> InventoryIndex<'a> {
             by_proof: BTreeMap::new(),
             symbol_kinds: BTreeMap::new(),
             shared_information: shared_information(inventory.claims.iter()),
+            made_up: BTreeMap::new(),
             declared_symbols: BTreeSet::new(),
             information_symbols: BTreeSet::new(),
             excluded_languages: inventory
@@ -358,6 +361,13 @@ impl<'a> InventoryIndex<'a> {
                         .is_some_and(|roles| roles & 1 != 0)
                 {
                     index.declared_symbols.insert(symbol.to_owned());
+                    if super::keys::made_up_name(symbol) {
+                        index
+                            .made_up
+                            .entry(symbol.to_owned())
+                            .or_default()
+                            .push((claim.language.clone(), claim.envelope.relative_path.clone()));
+                    }
                 }
             }
         }

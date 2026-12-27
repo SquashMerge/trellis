@@ -289,8 +289,8 @@ impl ResidentFallback {
     }
 }
 
-/// The closed `generation` object. Every key but `residentFallback` is required; `trustProfile`
-/// may be null.
+/// The closed `generation` object. Every key but `residentFallback` and `singleProject` is
+/// required; `trustProfile` may be null.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Generation {
@@ -308,6 +308,10 @@ pub struct Generation {
         deserialize_with = "present"
     )]
     pub resident_fallback: Option<ResidentFallback>,
+    /// Set by a scip-typescript run whose project has no references (#1979): the names
+    /// scip-typescript made up agree between its documents. Left out by any other batch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub single_project: bool,
 }
 
 /// The value of an optional key that is present: `null` is refused, not read as absent.
@@ -330,6 +334,13 @@ impl Generation {
 }
 
 impl Descriptor {
+    /// Whether the batch says it comes from one TypeScript project (#1979).
+    pub fn single_project(&self) -> bool {
+        self.generation
+            .as_ref()
+            .is_some_and(|generation| generation.single_project)
+    }
+
     /// Serde-only parse of the closed grammar. No admission rule is applied.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         serde_json::from_slice(bytes).map_err(|_| admission("closed descriptor"))
@@ -387,6 +398,9 @@ impl Descriptor {
             }
             if generation.resident_fallback.is_some() {
                 return Err(admission("generation resident fallback"));
+            }
+            if generation.single_project {
+                return Err(admission("generation single project"));
             }
             return Ok(None);
         }

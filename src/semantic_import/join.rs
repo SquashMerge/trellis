@@ -13,7 +13,7 @@ use super::{
     },
     keys::{
         claim_target, defining_key, may_be_declared, scoped_declaration_targets, scoped_symbol_key,
-        using_key,
+        symbol_key, using_key,
     },
     measured::{MeasuredFacts, ReferenceGap, ScopedKey},
     memory::{MemoryJoinSink, MemoryJoinStore},
@@ -50,6 +50,8 @@ pub struct JoinedFacts {
 pub(super) struct SettledFacts {
     pub(super) native: JoinedFacts,
     pub(super) producer_uses: BTreeMap<String, ProducerUse>,
+    /// Uses whose name doesn't say which code it means (#1979).
+    pub(super) uncertain_uses: u64,
 }
 
 impl std::ops::Deref for SettledFacts {
@@ -547,6 +549,37 @@ struct Targets {
     candidates: Vec<semantic::Target>,
 }
 
+impl Targets {
+    const NONE: Self = Self {
+        resolution: semantic::Resolution::Unresolved,
+        resolved: None,
+        candidates: Vec::new(),
+    };
+}
+
+/// Whether some symbol at a place doesn't say which code it means (#1979). Every use there is
+/// then left without a target: the other symbols alone would look like the only target.
+fn uncertain_place<S: JoinStore, I: DocumentJoinState>(
+    store: &S,
+    index: &I,
+    doc: &native::DocumentKey,
+    range: &native::Range,
+    operation: &mut S::Operation,
+) -> Result<bool> {
+    if !matches!(doc.language.as_str(), "javascript" | "typescript") {
+        return Ok(false);
+    }
+    store.reserve_operation(operation, || {
+        index.type_uses_clone_bytes(doc, range.start, range.end)
+    })?;
+    for symbol in index.type_uses(doc, range.start, range.end)? {
+        if store.uncertain_name(doc, &symbol)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn join_occurrence<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
     admitted_encoding: u8,
     store: &S,
@@ -568,7 +601,13 @@ pub(super) fn join_occurrence<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
         call,
     } = measured;
     let claim = store.claim(&proof_id, "occurrence", &fact_digest)?;
-    let (key, targets) = resolve_targets(store, index, &claim, &symbol, &doc, operation)?;
+    let uncertain =
+        roles & 1 == 0 && uncertain_place(store, index, &doc, &reference.anchor.range, operation)?;
+    let (key, targets) = if uncertain {
+        (symbol_key(&symbol, &doc), Targets::NONE)
+    } else {
+        resolve_targets(store, index, &claim, &symbol, &doc, operation)?
+    };
     if roles & 1 != 0 {
         emit_declaration_binding(store, out, &claim, &binding, &key, operation)?;
     }
@@ -607,13 +646,19 @@ pub(super) fn join_occurrence<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
         false
     };
     if roles & 1 == 0 {
+        let mut site = [reference.status, call.status].contains(&semantic::JoinStatus::Exact);
         if !native_accepted {
             let gap = store.reference_gap(&reference.anchor)?;
             if gap != ReferenceGap::None {
+                site = true;
                 out.producer_reference(classify_producer_use(
                     store, index, occurrence, &targets, gap, role_sites, operation,
                 )?)?;
             }
+        }
+        // Not the name of a class written as a property's value, which the producer calls a use.
+        if uncertain && site {
+            out.uncertain_use();
         }
         join_call(store, index, out, occurrence, targets, operation)?;
     }

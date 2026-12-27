@@ -86,6 +86,10 @@ pub struct Failure {
 pub struct Coverage {
     pub documents: u64,
     pub sources: u64,
+    /// Uses without a target, because the name scip-typescript made up for it doesn't say which
+    /// code it means (#1979). Documents that Trellis settled again since their last run count 0.
+    #[serde(default)]
+    pub uncertain_uses: u64,
     pub warning: Option<String>,
 }
 
@@ -113,7 +117,7 @@ impl Coverage {
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0)
         };
-        let (mut documents, mut sources) = (0_u64, 0_u64);
+        let (mut documents, mut sources, mut uncertain_uses) = (0_u64, 0_u64, 0_u64);
         let mut seen = false;
         for row in rows {
             if !row
@@ -126,9 +130,13 @@ impl Coverage {
             seen = true;
             let evidence = count(row, "complete") + count(row, "partial");
             documents += evidence;
+            uncertain_uses += count(row, "uncertainUses");
             sources += evidence + count(row, "failed") + count(row, "omitted");
         }
-        seen.then(|| Self::of(documents, sources, config))
+        seen.then(|| Self {
+            uncertain_uses,
+            ..Self::of(documents, sources, config)
+        })
     }
 
     /// The coverage of `documents` among `sources`, warning when it is low. `config` names
@@ -143,6 +151,7 @@ impl Coverage {
         Self {
             documents,
             sources,
+            uncertain_uses: 0,
             warning,
         }
     }

@@ -83,6 +83,36 @@ fn key_names_package(symbol: &str, name: &str, version: Option<&str>) -> bool {
     }
 }
 
+/// Whether `symbol` is, or is inside, something scip-typescript made up a name for (#1979): a
+/// property of an object literal (`Box0:`) or an unnamed type (`typeLiteral2:`), which it writes
+/// as SCIP meta descriptors. The number comes from a counter of the file being emitted, so two
+/// projects can number one declaration differently, and two declarations of a file that is
+/// reached through several others can get one number.
+pub(super) fn made_up_name(symbol: &str) -> bool {
+    symbol.starts_with("scip-typescript ")
+        && symbol.contains(':')
+        && scip::symbol::parse_symbol(symbol).is_ok_and(|symbol| {
+            symbol
+                .descriptors
+                .iter()
+                .any(|part| part.suffix.enum_value() == Ok(scip::types::descriptor::Suffix::Meta))
+        })
+}
+
+/// Whether a made-up name used in `document` doesn't say which code it means, from the documents
+/// of its definitions, of which the first two are enough.
+pub(super) fn uncertain_definitions<D: PartialEq>(
+    definitions: &[D],
+    document: &D,
+    single_project: bool,
+) -> bool {
+    match definitions {
+        [] => !single_project,
+        [only] => !single_project && only != document,
+        _ => true,
+    }
+}
+
 /// The identity a use names (#394). A symbol present in the use's own Cargo target is that
 /// target's. Otherwise one present in exactly one library target is that library's: a library
 /// is the only kind of target another can depend on, and rust-analyzer's key names its

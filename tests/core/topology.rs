@@ -1132,16 +1132,16 @@ fn gc_classifies_current_schema_but_refuses_spoofed_shapes() {
     for version in [
         1, 7, 9, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33,
         34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56,
-        57, 58, 59, 60, 61, 62, 63, 64,
+        57, 58, 59, 60, 61, 62, 63, 64, 65,
     ] {
         db.pragma_update(None, "user_version", version).unwrap();
         assert_eq!(inspect(), ("eligible", "old_schema"), "v{version}");
     }
     db.pragma_update(None, "user_version", 0).unwrap();
     assert_eq!(inspect(), ("unknown", "unknown_index_schema"));
-    db.pragma_update(None, "user_version", 66).unwrap();
+    db.pragma_update(None, "user_version", 67).unwrap();
     assert_eq!(inspect(), ("unknown", "unknown_index_schema"));
-    db.pragma_update(None, "user_version", 65).unwrap();
+    db.pragma_update(None, "user_version", 66).unwrap();
     assert_eq!(inspect(), eligible);
     db.execute("UPDATE index_metadata SET root_inode='1'", [])
         .unwrap();

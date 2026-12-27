@@ -303,6 +303,8 @@ Trellis writes a batch itself in two flows: a producer run (`trellisRun`) and an
 
 *Amended by [#1840: the optional `residentFallback` key](../amendments/mcp-readonly-pilot-contract/1840-resident-fallback.md#the-batch-records-the-fallback).*
 
+*Amended by [#1979: the optional `singleProject` key, and names without a certain target](../amendments/producer-provisioning/1979-numbered-names.md).*
+
 | Origin and producer | observed | `runtime` |
 |---|---|---|
 | `trellisRun`: scip-typescript | source, config, dependencyManifests, producerVersion, runtime | `[node]` |

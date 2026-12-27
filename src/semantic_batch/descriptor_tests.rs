@@ -680,6 +680,31 @@ fn origin_rule_binds_job_to_generation() {
     }
 }
 
+/// #1979: `singleProject` is optional on a run, written only when it is `true`, and refused on a
+/// pickup, which doesn't know.
+#[test]
+fn a_run_may_say_that_it_is_of_one_project() {
+    use super::descriptor::ImportOrigin;
+    let with = |origin: &str| {
+        let mut generation = generation_json(origin);
+        generation["singleProject"] = json!(true);
+        with_generation(generation)
+    };
+    let value = with("trellisRun");
+    let run = Descriptor::parse(&descriptor_bytes(&value)).unwrap();
+    assert_eq!(serde_json::to_value(&run).unwrap(), value);
+    assert!(run.single_project());
+    run.check_origin(ImportOrigin::TrellisRun, None).unwrap();
+    let plain = with_generation(generation_json("trellisRun"));
+    let plain = Descriptor::parse(&descriptor_bytes(&plain)).unwrap();
+    assert!(!plain.single_project());
+    let pickup = Descriptor::parse(&descriptor_bytes(&with("ownerPickup"))).unwrap();
+    assert_eq!(
+        admission_detail(pickup.context_profile().unwrap_err()),
+        "generation single project"
+    );
+}
+
 /// #1840: `residentFallback` is optional on a run, one of a closed list, never `null`, and
 /// refused on a pickup.
 #[test]

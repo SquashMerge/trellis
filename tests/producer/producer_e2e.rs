@@ -330,6 +330,235 @@ fn scip_typescript_angular_references_restricted_end_to_end_strict() {
     assert!(typescript_angular(true, Availability::Required).is_some());
 }
 
+/// The referenced projects of each layout; none is one project.
+const NUMBERED_PROJECTS: [&[&str]; 3] = [&["text", "shapes"], &["shapes", "text"], &[]];
+
+/// #1979: scip-typescript numbers `Box` of `k1` and of `k2` apart in each of two projects, so the
+/// use of `k2`'s class in `shapes` carries the number that `k1`'s has in `text`. Whatever the
+/// order of the projects, neither class's callers say where that call goes, and neither list is
+/// `complete`. A name without a number stays bound. When both packages are one project, the
+/// numbers agree and the call has its target.
+fn typescript_numbered_names(projects: &[&str], availability: Availability) -> Option<()> {
+    let one_project = projects.is_empty();
+    let checkout = support::start_checkout(
+        |root| {
+            let write = |path: &str, text: &str| {
+                let path = root.join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            };
+            write(
+                "packages/text/src/index.ts",
+                "export const k1 = { Box: class Box { open() { return 1; } static make() { return 1; } } };\n\
+                 export const k2 = { Box: class Box { open() { return 2; } static make() { return 2; } } };\n\
+                 export function shout() { return new k1.Box().open(); }\n",
+            );
+            write(
+                "packages/shapes/src/index.ts",
+                "import { k2, shout } from \"../../text/src/index\";\n\
+                 export function area() { return new k2.Box().open() + shout(); }\n\
+                 export const maker = k2.Box.make;\n\
+                 export function late() { return new k2.Box()[\"open\"](); }\n",
+            );
+            // The names of scip-typescript start with the package, so both projects agree on it.
+            for package in ["text", "shapes"] {
+                write(
+                    &format!("packages/{package}/package.json"),
+                    &format!(r#"{{"name": "@acme/{package}", "version": "1.0.0"}}"#),
+                );
+            }
+            if one_project {
+                write("tsconfig.json", r#"{"include": ["packages"]}"#);
+            } else {
+                let references: Vec<_> = projects
+                    .iter()
+                    .map(|package| serde_json::json!({"path": format!("packages/{package}")}))
+                    .collect();
+                let config = serde_json::json!({"files": [], "references": references});
+                write("tsconfig.json", &config.to_string());
+                for package in projects {
+                    write(
+                        &format!("packages/{package}/tsconfig.json"),
+                        r#"{"include": ["src"]}"#,
+                    );
+                }
+            }
+        },
+        &[],
+    );
+    let plan = availability.resolve(
+        "scip-typescript",
+        real::plan(&checkout, "scip-typescript", "restricted", &[]),
+    )?;
+    let hash = plan["planSha256"].as_str().unwrap().to_owned();
+    let output = real::producer_command(
+        &checkout,
+        "run",
+        "scip-typescript",
+        &["--trust", "restricted", "--plan-sha256", &hash],
+    )
+    .output()
+    .unwrap();
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+        panic!(
+            "no JSON on stdout; stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    assert_eq!(reply["outcome"], "imported", "{reply}");
+    // `Box` three times, `open` twice and `make`.
+    let uncertain = if one_project { 0 } else { 6 };
+    assert_eq!(reply["coverage"]["uncertainUses"], uncertain, "{reply}");
+
+    let mut mcp = crate::producer_auto::Mcp::start_in(
+        &checkout,
+        &[],
+        checkout.temp.path().join("mcp.stderr"),
+    );
+    let mut callers = |name: &str| {
+        let target = serde_json::json!(format!("packages/text/src/index.ts::{name}"));
+        let answer = crate::producer_auto::explored(&mut mcp, &target, "callers");
+        let section = answer["data"]["sections"][0].clone();
+        println!("{name} projects={projects:?} {section}");
+        section
+    };
+    // The rows of the call or use in `shapes`, by type.
+    let foreign = |section: &serde_json::Value, kind: &str| -> Vec<serde_json::Value> {
+        section["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["type"] == kind && row.to_string().contains("packages/shapes"))
+            .map(|row| row["row"].clone())
+            .collect()
+    };
+    let shout = callers("shout");
+    assert_eq!(shout["meta"]["completeness"]["boundSites"], 1, "{shout}");
+    for (name, right) in [("k1::Box::open", false), ("k2::Box::open", true)] {
+        let section = callers(name);
+        let calls = foreign(&section, "incoming_call");
+        assert_eq!(calls.len(), 1, "{name}: {section}");
+        let expected = match (one_project, right) {
+            (true, true) => "pointsHere",
+            (true, false) => "pointsElsewhere",
+            (false, _) => "noTarget",
+        };
+        assert_eq!(calls[0]["bindingMatch"], expected, "{name}: {section}");
+        assert_ne!(
+            section["meta"]["completeness"]["status"], "complete",
+            "{name}: {section}"
+        );
+    }
+    for (name, right) in [("k1::Box::make", false), ("k2::Box::make", true)] {
+        let section = callers(name);
+        let uses = foreign(&section, "use").len();
+        assert_eq!(uses, usize::from(one_project && right), "{name}: {section}");
+    }
+    Some(())
+}
+
+#[test]
+fn scip_typescript_numbered_names_of_several_projects_are_unproven() {
+    for projects in NUMBERED_PROJECTS {
+        typescript_numbered_names(projects, Availability::SkipIfUnavailable);
+    }
+}
+
+#[test]
+#[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
+fn scip_typescript_numbered_names_of_several_projects_are_unproven_strict() {
+    for projects in NUMBERED_PROJECTS {
+        assert!(typescript_numbered_names(projects, Availability::Required).is_some());
+    }
+}
+
+/// #1979: within one project too, two declarations can get one name. scip-typescript reaches
+/// `data.ts` through the import cycle while it still emits another document, numbers `k1`'s
+/// `Box` there, and starts again for `k2`'s. So the callers of neither say where the calls go.
+fn typescript_repeated_numbered_name(availability: Availability) -> Option<()> {
+    let checkout = support::start_checkout(
+        |root| {
+            let src = root.join("src");
+            std::fs::create_dir_all(&src).unwrap();
+            for (path, text) in [
+                (
+                    "data.ts",
+                    "import \"./a\";\nimport \"./b\";\n\
+                     export const k1 = { Box: class Box { open() { return 1; } } };\n\
+                     export const k2 = { Box: class Box { open() { return 2; } } };\n",
+                ),
+                (
+                    "a.ts",
+                    "import { k1 } from \"./data\";\n\
+                     export function first() { return new k1.Box().open(); }\n",
+                ),
+                (
+                    "b.ts",
+                    "import { k2 } from \"./data\";\n\
+                     export function second() { return new k2.Box().open(); }\n",
+                ),
+            ] {
+                std::fs::write(src.join(path), text).unwrap();
+            }
+            std::fs::write(root.join("tsconfig.json"), r#"{"include": ["src"]}"#).unwrap();
+        },
+        &[],
+    );
+    let plan = availability.resolve(
+        "scip-typescript",
+        real::plan(&checkout, "scip-typescript", "restricted", &[]),
+    )?;
+    let hash = plan["planSha256"].as_str().unwrap().to_owned();
+    let output = real::producer_command(
+        &checkout,
+        "run",
+        "scip-typescript",
+        &["--trust", "restricted", "--plan-sha256", &hash],
+    )
+    .output()
+    .unwrap();
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["outcome"], "imported", "{reply}");
+    // `Box` and `open` in each of the two files.
+    assert_eq!(reply["coverage"]["uncertainUses"], 4, "{reply}");
+    let mut mcp = crate::producer_auto::Mcp::start_in(
+        &checkout,
+        &[],
+        checkout.temp.path().join("mcp.stderr"),
+    );
+    for name in ["k1::Box::open", "k2::Box::open"] {
+        let target = serde_json::json!(format!("src/data.ts::{name}"));
+        let answer = crate::producer_auto::explored(&mut mcp, &target, "callers");
+        let section = &answer["data"]["sections"][0];
+        let calls: Vec<_> = section["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["type"] == "incoming_call")
+            .collect();
+        assert_eq!(calls.len(), 2, "{name}: {section}");
+        for call in calls {
+            assert_eq!(call["row"]["bindingMatch"], "noTarget", "{name}: {section}");
+        }
+        assert_ne!(
+            section["meta"]["completeness"]["status"], "complete",
+            "{name}: {section}"
+        );
+    }
+    Some(())
+}
+
+#[test]
+fn scip_typescript_repeated_numbered_name_is_unproven() {
+    typescript_repeated_numbered_name(Availability::SkipIfUnavailable);
+}
+
+#[test]
+#[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
+fn scip_typescript_repeated_numbered_name_is_unproven_strict() {
+    assert!(typescript_repeated_numbered_name(Availability::Required).is_some());
+}
+
 /// #799: a root `tsconfig.json` that `extends` an npm package runs, whether the package is
 /// supplied from the checkout's `node_modules` or the generated tsconfig replaces the root.
 #[test]

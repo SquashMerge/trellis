@@ -1575,6 +1575,7 @@ impl Run<'_> {
             },
             source_set_id: prepared.basis.source_set_id.clone(),
             expansions: driver.writes_expansions(),
+            single_project: resident_use::single_project(&row, &prepared.settings),
         };
         let mut mode = resident_use::decide(&resident_use::ModeFacts {
             qualified: qualified.as_deref(),
@@ -1996,6 +1997,7 @@ impl Run<'_> {
         }
         let mut generation = batch::run_generation(&table, GenerationOrigin::TrellisRun, &run_id);
         generation.resident_fallback = self.resident_fallback;
+        generation.single_project = resident_use::single_project(&row, &prepared.settings);
         let written = store.with_native_reader(store.index_baseline()?, |reader| {
             // Test-support fault: a batch carrying nested documents is refused while it is
             // written (#1636).

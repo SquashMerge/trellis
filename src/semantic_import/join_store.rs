@@ -482,6 +482,8 @@ pub(super) trait JoinSink {
     ) -> Result<usize>;
     fn type_relationship(&mut self, row: semantic::TypeRelationship) -> Result<()>;
     fn diagnostic(&mut self, document: &native::DocumentKey, code: &str) -> Result<()>;
+    /// Counts a use whose name doesn't say which code it means (#1979).
+    fn uncertain_use(&mut self);
 }
 
 /// The final rows of a rejoin, emitted once every closure decision is made.
@@ -514,6 +516,13 @@ pub(super) trait JoinStore: JoinFacts + ProofIdentities {
     /// symbol both a global key and another key. Decided over every captured claim, on every
     /// side, so a key shared once stays suppressed in each rejoin.
     fn shared_symbol_information(&self, claim: &CapturedClaim) -> Result<bool>;
+    /// Whether `symbol`, used in `document`, is a name scip-typescript made up ([`made_up_name`])
+    /// that doesn't say which code it means (#1979): the batch defines it at several places, or
+    /// the batch may come from several projects and `document` doesn't define it. Decided over
+    /// every captured claim, on every side.
+    ///
+    /// [`made_up_name`]: super::keys::made_up_name
+    fn uncertain_name(&self, document: &native::DocumentKey, symbol: &str) -> Result<bool>;
     fn occurrence_range(
         &self,
         claim: &CapturedClaim,

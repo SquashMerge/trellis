@@ -332,6 +332,17 @@ impl<'a> JoinStore for MemoryJoinStore<'a> {
             .contains(&claim.captured_proof_id))
     }
 
+    /// The claims don't say how many projects they come from.
+    fn uncertain_name(&self, document: &native::DocumentKey, symbol: &str) -> Result<bool> {
+        let place = (document.language.clone(), document.path.clone());
+        Ok(super::keys::made_up_name(symbol)
+            && super::keys::uncertain_definitions(
+                self.raw.made_up.get(symbol).map_or(&[], Vec::as_slice),
+                &place,
+                false,
+            ))
+    }
+
     fn occurrence_range(
         &self,
         claim: &CapturedClaim,
@@ -821,6 +832,10 @@ impl JoinSink for MemoryJoinSink {
             .or_default()
             .insert(code.into());
         Ok(())
+    }
+
+    fn uncertain_use(&mut self) {
+        self.facts.uncertain_uses += 1;
     }
 }
 

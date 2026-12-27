@@ -715,6 +715,250 @@ fn keys(paths: &[&str]) -> BTreeSet<(String, String)> {
         .collect()
 }
 
+// ---------------------------------------------------------------------------------------------
+// Names scip-typescript makes up (#1979).
+// ---------------------------------------------------------------------------------------------
+
+const MADE_UP: &str = "scip-typescript npm p 1.0.0 src/`d.js`/x0:open().";
+const PLAIN: &str = "scip-typescript npm p 1.0.0 src/`p.js`/plain().";
+
+const MADE_UP_FILES: [(&str, &str); 3] = [
+    (
+        "src/d.js",
+        "function one(){ }\nfunction two(){ }\nfunction own(){ one(); }\n",
+    ),
+    ("src/p.js", "function plain(){ }\nclass Base { }\n"),
+    (
+        "src/u.js",
+        "function use(){ one(); plain(); }\nclass Sub extends Base { }\n",
+    ),
+];
+
+/// `src/d.js`, which defines [`MADE_UP`] at `one` and at each range of `again`, and uses it.
+fn made_up_definitions(again: &[[i32; 3]]) -> DocSpec {
+    let mut doc = DocSpec::new("src/d.js").occurrence(&[0, 9, 12], &[], MADE_UP, 1);
+    for range in again {
+        doc = doc.occurrence(range, &[], MADE_UP, 1);
+    }
+    doc.symbol(MADE_UP, 17, &[])
+        .occurrence(&[2, 16, 19], &[], MADE_UP, 0)
+}
+
+/// `src/p.js` and `src/u.js`; `base` is the symbol of the class `Base`, and `beside` one more
+/// use at the place of the call of `plain`.
+fn made_up_uses(base: &str, beside: Option<&str>) -> [DocSpec; 2] {
+    let sub = "scip-typescript npm p 1.0.0 src/`u.js`/Sub#";
+    let mut uses = DocSpec::new("src/u.js")
+        .occurrence(&[0, 16, 19], &[], MADE_UP, 0)
+        .occurrence(&[0, 23, 28], &[], PLAIN, 0)
+        .occurrence(&[1, 6, 9], &[], sub, 1)
+        .occurrence(&[1, 18, 22], &[], base, 0)
+        .symbol(sub, 7, &[base]);
+    if let Some(symbol) = beside {
+        uses = uses.occurrence(&[0, 23, 28], &[], symbol, 0);
+    }
+    let plain = DocSpec::new("src/p.js")
+        .occurrence(&[0, 9, 14], &[], PLAIN, 1)
+        .symbol(PLAIN, 17, &[])
+        .occurrence(&[1, 6, 10], &[], base, 1)
+        .symbol(base, 7, &[]);
+    [plain, uses]
+}
+
+/// A run of `docs`, which says that it is of one project when `single` is set.
+fn made_up_run(
+    world: &World,
+    docs: &[DocSpec],
+    single: bool,
+    delta: Option<BTreeSet<String>>,
+) -> Run {
+    let mut run = world.run_artifact(
+        TrustProfile::Restricted,
+        world.artifact_of(docs),
+        delta,
+        Some(SETTINGS),
+    );
+    if single {
+        (run.descriptor, run.sha) = edit_descriptor(&run.descriptor, |descriptor| {
+            descriptor["generation"]["singleProject"] = true.into();
+        });
+    }
+    run
+}
+
+/// The resolutions of the reference and the call `spelling` in `path`, which agree.
+fn use_resolution(world: &World, pin: IndexPin, path: &str, spelling: &str) -> SemanticResolution {
+    let snapshot = world.store.semantic_at(pin).unwrap();
+    let reference = snapshot
+        .references
+        .iter()
+        .find(|row| {
+            row.document.path == path
+                && row.spelling == spelling
+                && row.site == trellis::semantic_evidence::ReferenceSite::Use
+        })
+        .unwrap();
+    let calls: Vec<_> = snapshot
+        .call_bindings
+        .iter()
+        .filter(|row| {
+            row.join.anchor.document == reference.document
+                && row.join.anchor.range == reference.range
+        })
+        .collect();
+    assert!(!calls.is_empty());
+    for call in calls {
+        assert_eq!(call.resolution, reference.resolution, "{call:?}");
+        let named = call.declared_target.is_some() || !call.candidates.is_empty();
+        assert_eq!(
+            named,
+            reference.resolution != SemanticResolution::Unresolved,
+            "{call:?}"
+        );
+    }
+    reference.resolution
+}
+
+/// A use of a made-up name keeps its place and loses its target, proven or ruled out, when the
+/// name doesn't say which code it means: with several projects, unless its own document defines
+/// it, and with several definitions, always, even where Trellis measures only one of them as a
+/// declaration. A target from another claim at the place is lost with it, and so is a
+/// relationship. The run's report counts the uses.
+#[test]
+fn a_made_up_name_that_does_not_say_which_code_it_means_has_no_target() {
+    use SemanticResolution::{External, Resolved, Unresolved};
+    // `function two`: its name, and its keyword, which is no declaration's name.
+    let (measured, unmeasured) = ([1, 9, 12], [1, 0, 8]);
+    let base = "scip-typescript npm p 1.0.0 src/`p.js`/y0:Base#";
+    let world = world_of(&MADE_UP_FILES, "javascript");
+    let cases: [(&str, bool, &[[i32; 3]], bool, bool, [_; 3], u64); 7] = [
+        // name, one project, other definitions, defined, claim beside `plain`, resolutions of
+        // `one` in d.js, `one` in u.js and `plain`, uncertain uses.
+        (
+            "several",
+            false,
+            &[],
+            true,
+            false,
+            [Resolved, Unresolved, Resolved],
+            2,
+        ),
+        (
+            "one",
+            true,
+            &[],
+            true,
+            false,
+            [Resolved, Resolved, Resolved],
+            0,
+        ),
+        (
+            "repeated",
+            true,
+            &[measured],
+            true,
+            false,
+            [Unresolved, Unresolved, Resolved],
+            2,
+        ),
+        (
+            "half measured",
+            true,
+            &[unmeasured],
+            true,
+            false,
+            [Unresolved, Unresolved, Resolved],
+            2,
+        ),
+        (
+            "beside",
+            false,
+            &[],
+            true,
+            true,
+            [Resolved, Unresolved, Unresolved],
+            4,
+        ),
+        (
+            "undefined, several",
+            false,
+            &[],
+            false,
+            false,
+            [Unresolved, Unresolved, Resolved],
+            3,
+        ),
+        (
+            "undefined, one",
+            true,
+            &[],
+            false,
+            false,
+            [External, External, Resolved],
+            0,
+        ),
+    ];
+    for (name, single, again, defined, beside, expected, uncertain) in cases {
+        let mut own = made_up_definitions(again);
+        if !defined {
+            own.occurrences.retain(|occurrence| occurrence.roles == 0);
+            own.symbols.clear();
+        }
+        let mut docs = vec![own];
+        docs.extend(made_up_uses(base, beside.then_some(MADE_UP)));
+        // The order of the documents, so of the projects, changes nothing.
+        for _ in 0..2 {
+            docs.reverse();
+            let run = made_up_run(&world, &docs, single, None);
+            let pin = world.import(&run).unwrap();
+            let found = [
+                ("src/d.js", "one"),
+                ("src/u.js", "one"),
+                ("src/u.js", "plain"),
+            ]
+            .map(|(path, spelling)| use_resolution(&world, pin, path, spelling));
+            assert_eq!(found, expected, "{name}");
+            let report = report_languages(&world, pin, &run);
+            assert_eq!(report[0]["uncertainUses"], uncertain, "{name}: {report}");
+            let related = world
+                .store
+                .semantic_at(pin)
+                .unwrap()
+                .type_relationships
+                .len();
+            assert_eq!(related, usize::from(single), "{name}");
+        }
+    }
+}
+
+/// A delta sees the base's definitions: a second definition in the re-emitted document takes the
+/// target from a use in an inherited one, and gives it back when it goes, as a full run does.
+#[test]
+fn a_delta_that_repeats_a_made_up_name_equals_a_full_import() {
+    let world = world_of(&MADE_UP_FILES, "javascript");
+    let docs = |again: &[[i32; 3]]| {
+        let [plain, uses] = made_up_uses("scip-typescript npm p 1.0.0 src/`p.js`/Base#", None);
+        [made_up_definitions(again), plain, uses]
+    };
+    let full = |again: &[[i32; 3]]| made_up_run(&world, &docs(again), true, None);
+    world.import(&full(&[])).unwrap();
+    let [(_, text), ..] = MADE_UP_FILES;
+    for (step, again, expected) in [
+        (1, &[[1, 9, 12]][..], SemanticResolution::Unresolved),
+        (2, &[], SemanticResolution::Resolved),
+    ] {
+        let text = format!("{text}// {step}\n");
+        world.edit(&[("src/d.js", Some(&text))]);
+        let reemitted = BTreeSet::from(["src/d.js".to_owned()]);
+        let run = made_up_run(&world, &[made_up_definitions(again)], true, Some(reemitted));
+        let delta = world.import(&run).unwrap();
+        assert_eq!(use_resolution(&world, delta, "src/u.js", "one"), expected);
+        let full = world.import(&full(again)).unwrap();
+        testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB)
+            .unwrap_or_else(|error| panic!("step {step}: {error:#}"));
+    }
+}
+
 /// The `languages` tallies of the report `pin` holds for `run`.
 fn report_languages(world: &World, pin: IndexPin, run: &Run) -> serde_json::Value {
     world

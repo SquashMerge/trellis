@@ -928,6 +928,8 @@ pub(super) struct StagedSide<'a> {
     rev: u8,
     side: u8,
     filtered: bool,
+    /// The batch, and its base, say that they come from one TypeScript project (#1979).
+    single_project: bool,
     document: Option<native::DocumentKey>,
     local_claims: Option<Rc<DocumentClaims>>,
     local_group: Option<Rc<DocGroup>>,
@@ -1714,6 +1716,24 @@ impl<'a> JoinStore for StagedSide<'a> {
             .conn
             .prepare_cached(crate::store::staging::SHARED_AT_DESTINATION)?
             .query_row([&claim.captured_proof_id], |row| row.get(0))?)
+    }
+
+    fn uncertain_name(&self, document: &native::DocumentKey, symbol: &str) -> Result<bool> {
+        if !super::keys::made_up_name(symbol) {
+            return Ok(false);
+        }
+        self.ctx.charge(1)?;
+        let definitions = self
+            .ctx
+            .conn
+            .prepare_cached(crate::store::staging::FIRST_DEFINITIONS)?
+            .query_map([symbol], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+        Ok(super::keys::uncertain_definitions(
+            &definitions,
+            &(document.language.clone(), document.path.clone()),
+            self.single_project,
+        ))
     }
 
     fn symbol_kind(&self, language: &str, path: &str, symbol: &str) -> Result<Option<i64>> {
@@ -3176,6 +3196,7 @@ impl StagedJoin<'_> {
             ],
             counts,
             unsupported,
+            uncertain_uses: outcome.uncertain_uses,
             state: row.state,
             diagnostic: row.diagnostic.clone(),
             reasons: row.reasons.clone(),
@@ -3299,6 +3320,8 @@ pub(crate) struct SettlementRecord {
     w: [u64; 10],
     counts: [u64; 5],
     unsupported: bool,
+    /// [`settle::DocumentOutcome::uncertain_uses`].
+    uncertain_uses: u64,
     state: semantic::CoverageState,
     diagnostic: Option<String>,
     reasons: Option<semantic::CoverageReasons>,
@@ -3331,6 +3354,7 @@ fn add_tally(
         _ => {}
     }
     tally.unsupported_documents += u64::from(record.unsupported);
+    tally.uncertain_uses += record.uncertain_uses;
     tally
         .reasons
         .add_document(path, record.diagnostic.as_deref(), record.reasons.as_ref());
@@ -3346,6 +3370,7 @@ struct LanguageTally {
     failed: u64,
     omitted: u64,
     unsupported_documents: u64,
+    uncertain_uses: u64,
     reasons: super::LanguageReasons,
 }
 
@@ -3556,6 +3581,7 @@ impl StagedJoin<'_> {
                     "ambiguous": tally.counts[3], "unsupported": tally.counts[4],
                     "complete": tally.complete, "partial": tally.partial, "failed": tally.failed,
                     "omitted": tally.omitted, "unsupportedDocuments": tally.unsupported_documents,
+                    "uncertainUses": tally.uncertain_uses,
                     "partialReasons": tally.reasons.json(),
                 })
             })
@@ -3820,6 +3846,9 @@ fn build_join<'a>(
 ) -> StagedJoin<'a> {
     let descriptor = parts.descriptor;
     let destination_rev = if shared { 0 } else { 1 };
+    let single_project = std::iter::once(descriptor)
+        .chain(parts.delta.as_ref().map(|base| &base.descriptor))
+        .all(Descriptor::single_project);
     let side = |reader, header, rev, side, filtered| StagedSide {
         ctx,
         reader,
@@ -3827,6 +3856,7 @@ fn build_join<'a>(
         rev,
         side,
         filtered,
+        single_project,
         document: None,
         local_claims: None,
         local_group: None,
