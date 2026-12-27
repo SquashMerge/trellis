@@ -108,9 +108,8 @@ def report(executable):
     """cargo-about's JSON for `executable`, over all release targets."""
     manifest, features = EXECUTABLES[executable]
     manifest = ROOT / manifest
-    targets = tomllib.loads((CONFIG / "about.toml").read_text())["targets"]
-    fetch = ["cargo", "fetch", "--quiet", "--locked", "--manifest-path", str(manifest)]
-    if subprocess.run(fetch + [arg for target in targets for arg in ("--target", target)]).returncode:
+    # Every platform's packages: cargo-about reads the whole graph before it applies `targets`.
+    if subprocess.run(["cargo", "fetch", "--quiet", "--locked", "--manifest-path", str(manifest)]).returncode:
         raise Refused("cargo fetch failed for {}: a driver needs its build.py prepare first, and a package that"
                       " isn't downloaded yet needs a network connection".format(executable))
     with tempfile.TemporaryDirectory() as temp:

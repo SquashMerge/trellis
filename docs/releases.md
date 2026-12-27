@@ -89,7 +89,7 @@ python3 tools/notices.py generate --output /tmp/THIRD-PARTY-NOTICES trellis rust
 - **What finds the licenses:** a pinned [`cargo-about`](https://github.com/EmbarkStudios/cargo-about), plus `tools/notices/<executable>.toml` for what it can't find: missing texts, and C code and license files inside a package.
 - **What is accepted:** the list in `tools/notices/about.toml`. Adding a license is an owner decision.
 - **What checks it:** the `checks` lane runs `python3 tools/notices.py check trellis`, and the two driver workflows check the drivers. The message names the package and says what to do. A new version with the same licenses and the same license files passes.
-- **Network:** the first run downloads `cargo-about` into `~/.cache/trellis/`, and Cargo downloads the packages it doesn't have, including the Linux ones on a Mac. After that, the check works offline until `Cargo.lock` or the `cargo-about` version changes.
+- **Network:** the first run downloads `cargo-about` into `~/.cache/trellis/`, and Cargo downloads the packages it doesn't have, including those for other platforms. After that, the check works offline until `Cargo.lock` or the `cargo-about` version changes.
 - **Drivers:** a new driver release (`ra-driver-*`, `pyrefly-driver-*`) publishes its own `THIRD-PARTY-NOTICES`.
 
 ### Provenance and release assets
