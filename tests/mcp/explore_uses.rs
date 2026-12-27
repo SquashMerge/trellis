@@ -648,11 +648,11 @@ async fn a_page_cut_between_producer_and_unproven_calls_continues_in_either_deta
     };
     let next = |answer: &Value| section(answer, "callers")["page"]["nextOffset"].as_u64();
     let basis = page(&mut session, json!({"limit":1}))["basis"].clone();
-    let mut read = |detail: &str, offset: u64, limit: u64| {
-        page(
-            &mut session,
-            json!({"detail":detail,"offset":offset,"limit":limit,"expectedBasis":basis}),
-        )
+    // The answer repeats the request's ID, which is `id` long.
+    let mut read_with = |id: usize, detail: &str, offset: u64, limit: u64| {
+        let arguments =
+            json!({"detail":detail,"offset":offset,"limit":limit,"expectedBasis":basis});
+        session.explore_with_id(id, target_callers(arguments))
     };
     // A compact row names its caller, on whichever page the row is.
     let caller = |(tag, line): (&str, u64)| match (tag, line.checked_sub(unproven)) {
@@ -669,38 +669,43 @@ async fn a_page_cut_between_producer_and_unproven_calls_continues_in_either_deta
         }
     };
     let boundary = 1 + CALLS;
-    let mut cuts = 0;
-    for offset in 0..boundary {
-        // A full page that its size ends at the border, and a compact one that ends there.
-        let full = read("full", offset, 50);
-        let mut starts = vec![(read("compact", offset, boundary - offset), "full")];
-        if next(&full) == Some(boundary) {
-            assert_eq!(full["truncationReason"], "response_bytes", "{full}");
-            cuts += 1;
-            starts.push((full, "compact"));
-        } else if offset % 10 != 0 {
-            continue;
+    // Compact pages whose limit ends them at the border, and a full page whose size does. Where
+    // that is depends on every byte of the answer, also on its folder's path: some page of 50
+    // rows ends there with an ID of some length.
+    let mut starts: Vec<_> = (0..boundary)
+        .step_by(10)
+        .map(|offset| {
+            let first = read_with(1, "compact", offset, boundary - offset);
+            (offset, first, "full")
+        })
+        .collect();
+    let (offset, cut) = (1..=1280)
+        .step_by(64)
+        .flat_map(|id| (0..boundary).map(move |offset| (id, offset)))
+        .map(|(id, offset)| (offset, read_with(id, "full", offset, 50)))
+        .find(|(_, answer)| next(answer) == Some(boundary))
+        .expect("a page that its size ends at the border");
+    assert_eq!(cut["truncationReason"], "response_bytes", "{cut}");
+    starts.push((offset, cut, "compact"));
+    let mut read = |detail: &str, offset: u64, limit: u64| read_with(1, detail, offset, limit);
+    for (start, first, then) in starts {
+        let mut listed = rows(&first);
+        if then == "full" {
+            assert_callers(&first, start);
         }
-        for (first, then) in starts {
-            let mut listed = rows(&first);
-            if then == "full" {
-                assert_callers(&first, offset);
+        let mut cursor = next(&first);
+        assert_eq!(cursor, Some(boundary), "{first}");
+        while let Some(offset) = cursor {
+            let answer = read(then, offset, 50);
+            listed.extend(rows(&answer));
+            if then == "compact" {
+                assert_callers(&answer, offset);
             }
-            let mut cursor = next(&first);
-            assert_eq!(cursor, Some(boundary), "{first}");
-            while let Some(offset) = cursor {
-                let answer = read(then, offset, 50);
-                listed.extend(rows(&answer));
-                if then == "compact" {
-                    assert_callers(&answer, offset);
-                }
-                cursor = next(&answer);
-            }
-            let listed: Vec<_> = listed.iter().map(|(tag, at)| (tag.as_str(), *at)).collect();
-            assert_eq!(listed, expected[offset as usize..], "{offset} {then}");
+            cursor = next(&answer);
         }
+        let listed: Vec<_> = listed.iter().map(|(tag, at)| (tag.as_str(), *at)).collect();
+        assert_eq!(listed, expected[start as usize..], "{start} {then}");
     }
-    assert!(cuts > 0, "no page's size ended it at the border");
     // Pages of a few rows meet every border.
     for limit in [1, 3] {
         for detail in ["compact", "full"] {
