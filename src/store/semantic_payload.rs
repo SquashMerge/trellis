@@ -1787,6 +1787,8 @@ mod tests {
             ("src/http/normal_post_capture_cancellation_tests.rs", 1),
             // #1248's digest storage tests: the stored join_content_hash only, no dispatch.
             ("src/store/digest_blob_tests.rs", 4),
+            // A test of #1966 that points a stored call at another target; it reads no dispatch.
+            ("src/store/mcp_read.rs", 1),
         ]
         .into_iter()
         .collect();

@@ -413,14 +413,19 @@ async fn no_evidence_lists_no_use() {
     );
 }
 
-/// An answer about the callers in [`mixed`].
-fn page(session: &mut Session, arguments: Value) -> Value {
+/// The arguments that ask for the callers in [`mixed`], with `arguments` added.
+fn target_callers(arguments: Value) -> Value {
     let mut all = json!({"schemaVersion":1,"kind":"symbol","target":"src/endpoint.rs::target",
         "aspects":["callers"]});
     all.as_object_mut()
         .unwrap()
         .extend(arguments.as_object().unwrap().clone());
-    let answer = session.explore(all);
+    all
+}
+
+/// An answer about the callers in [`mixed`].
+fn page(session: &mut Session, arguments: Value) -> Value {
+    let answer = session.explore(target_callers(arguments));
     assert!(answer.get("error").is_none(), "{answer}");
     answer
 }
@@ -540,28 +545,53 @@ async fn too_many_uses_leave_every_page_its_calls() {
 }
 
 /// A page that its size ends exactly at the last row it asked for still says where to go on.
+///
+/// An answer cut by its size says so in more bytes than one that ends at its limit. So the last
+/// row may fit with a limit of exactly that many rows, but not with a higher limit. Which of the
+/// two happens depends on every byte of the answer, also on its folder's path. So the test makes
+/// the answer longer in small steps, with the request's ID, until it has seen both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_page_cut_by_size_at_its_last_row_gives_the_next_offset() {
     let checkout = mixed(60).await;
     let mut session = checkout.text_session();
-    let first = page(&mut session, json!({"limit":50}));
-    let next = section(&first, "callers")["page"]["nextOffset"]
-        .as_u64()
-        .unwrap();
-    assert_eq!(first["truncationReason"], "response_bytes", "{first}");
-    assert!((7..50).contains(&next), "{next}");
-    // The row that doesn't fit is the last one read.
-    let cut = page(&mut session, json!({"limit":next + 1}));
-    assert_eq!(section(&cut, "callers")["page"]["nextOffset"], next);
-    assert_eq!(cut["truncationReason"], "response_bytes", "{cut}");
-    let following = page(
-        &mut session,
-        json!({"limit":1,"offset":next,"expectedBasis":cut["basis"]}),
-    );
-    let row = |answer: &Value, index: usize| {
-        crate::explore_catalog::expanded_rows(section(answer, "callers"))[index]["row"]["line"]
+    let lines = |answer: &Value| -> Vec<u64> {
+        crate::explore_catalog::expanded_rows(section(answer, "callers"))
+            .iter()
+            .filter(|row| row["type"] == "use")
+            .map(|row| row["row"]["line"].as_u64().unwrap())
+            .collect()
+    };
+    let next = |answer: &Value| {
+        section(answer, "callers")["page"]["nextOffset"]
             .as_u64()
             .unwrap()
     };
-    assert_eq!(row(&following, 0), row(&cut, next as usize - 1) + 1);
+    let (mut cut, mut fitted) = (false, false);
+    // The steps are shorter than what a cut adds, and together longer than a row.
+    for length in (1..=640).step_by(16) {
+        let mut ask = |arguments| session.explore_with_id(length, target_callers(arguments));
+        let first = ask(json!({"limit":50}));
+        let fits = next(&first);
+        assert_eq!(first["truncationReason"], "response_bytes", "{first}");
+        assert!((7..50).contains(&fits), "{fits}");
+        // The row that didn't fit is the last one read.
+        let last = ask(json!({"limit":fits + 1}));
+        let shown = next(&last);
+        if shown == fits {
+            assert_eq!(last["truncationReason"], "response_bytes", "{last}");
+            cut = true;
+        } else {
+            assert_eq!(shown, fits + 1, "{last}");
+            assert_eq!(last["truncationReason"], "limit", "{last}");
+            fitted = true;
+        }
+        let rows = section(&last, "callers")["rows"].as_array().unwrap().len();
+        assert_eq!(rows as u64, shown);
+        let following = ask(json!({"limit":1,"offset":shown,"expectedBasis":last["basis"]}));
+        assert_eq!(lines(&following), [lines(&last).last().unwrap() + 1]);
+        if cut && fitted {
+            break;
+        }
+    }
+    assert!(cut && fitted, "cut {cut}, fitted {fitted}");
 }
