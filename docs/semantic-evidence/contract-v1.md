@@ -159,7 +159,7 @@ Reasons are present exactly on import-derived `partial` rows and name at least o
 
 *Amended by [#1753: scip-java's tab columns and Lombok's synthesized definitions](../amendments/contract-v1/1753-scip-java-columns-and-lombok-definitions.md).*
 
-*Amended by [#1979: a use with a made-up name that Trellis didn't measure counts as `other`](../amendments/producer-provisioning/1979-numbered-names.md).*
+*Amended by [#1979: a use that Trellis didn't measure, at a place where the rule for made-up names leaves out the target, counts as `other`](../amendments/producer-provisioning/1979-numbered-names.md).*
 
 ## #279 amendment: production measurement capabilities
 

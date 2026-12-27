@@ -41,8 +41,9 @@ answer. A link that is proved in another way still counts.
     ([#520](../../semantic-evidence/contract-v1.md#coverage-reasons-520));
   - the other uses in a list of callers count the file in `filesNotChecked`
     ([#1966](../mcp-readonly-pilot-contract/1966-uses-in-callers.md#the-header));
-  - the file-level references of the file aren't complete: it is a gap document with the cause
-    `other`, at line 1, even if Trellis read all its own references
+  - a file-level reference answer that searches the file counts it as a gap document, even if
+    Trellis measured all its own references. If this is the file's only gap, the cause is `other`,
+    with a sample at line 1. Otherwise the file keeps the cause it has, such as `syntaxError`
     ([#1688](../mcp-readonly-pilot-contract/1688-reference-completeness.md#searched-documents-and-gaps)).
 - **A key** such as the one in `{ open: 2 }` is a definition for scip-typescript, but a use for
   Trellis. The rule covers it like any other use.

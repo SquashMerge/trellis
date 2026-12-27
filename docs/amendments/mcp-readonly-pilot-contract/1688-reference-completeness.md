@@ -111,7 +111,7 @@ whole document is uncovered; a `partialFiles` row is not the probe. Every gap ha
 | `noReferenceInventory` | the document has no reference inventory to credit |
 | `other` | any other partial tuple |
 
-*Amended by [#1979: names that scip-typescript makes up](../producer-provisioning/1979-numbered-names.md): `other` also covers a JavaScript or TypeScript file with a use that Trellis didn't measure and whose target nobody knows.*
+*Amended by [#1979: names that scip-typescript makes up](../producer-provisioning/1979-numbered-names.md): a searched JavaScript or TypeScript file is also a gap document if it has a use that Trellis didn't measure, at a place where the rule for made-up names leaves out the target. If this is the file's only gap, the cause is `other`.*
 
 *Amended by [#1958: a path or import in a measured macro is a gap](1958-macro-paths.md): the grouped read below covers the documents and recorded gaps. Measured macros are read separately for each file, from the same snapshot, with a deadline check for each macro.*
 
