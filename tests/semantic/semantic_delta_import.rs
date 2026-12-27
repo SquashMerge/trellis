@@ -990,7 +990,8 @@ fn an_uncertain_use_without_a_measured_place_is_a_gap_of_its_file() {
         assert_eq!(other_gaps(&world, pin, "src/u.js"), expected, "{symbol}");
         assert_eq!(file_reference_gaps(&world, pin, "src/u.js"), file_gaps);
         let report = report_languages(&world, pin, &run);
-        assert_eq!(report[0]["uncertainUses"], expected.1, "{report}");
+        // `src/d.js` uses the made-up name too, at a measured place.
+        assert_eq!(report[0]["uncertainUses"], 1 + expected.1, "{report}");
         let plain = format!("{}// edited\n", MADE_UP_FILES[1].1);
         let pending = edit_without_catch_up(&world, "src/p.js", &plain);
         assert_eq!(file_reference_gaps(&world, pending, "src/u.js"), file_gaps);
