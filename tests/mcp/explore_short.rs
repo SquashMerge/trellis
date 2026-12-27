@@ -639,6 +639,38 @@ async fn explore_short_counts_what_the_rules_did_not_judge() {
     assert!(!codes(&answer).contains(&"unjudgedCalls"), "{answer}");
 }
 
+/// #1972: a file that includes a searched file with the name has its own reason and number, in
+/// both details, also when nothing else is open. No other field counts it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_counts_the_files_that_include_the_name() {
+    let mut spec = Spec::new(&[
+        ("a.rs", "fn run() { helper(); }\nfn helper() {}\n"),
+        ("b.rs", "fn b() { let _ = include!(\"c.rs\"); }\n"),
+        ("c.rs", "fn c() { helper(); }\n"),
+    ]);
+    for (bound, expected) in [
+        (vec![("run", 0)], vec!["unprovenSites", "included"]),
+        (vec![("run", 0), ("c", 0)], vec!["included"]),
+    ] {
+        spec.bindings = bound
+            .iter()
+            .map(|(caller, nth)| bind(caller, *nth, "helper"))
+            .collect();
+        let checkout = published(&spec).await;
+        let mut session = checkout.session();
+        for detail in ["compact", "full"] {
+            let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol",
+                "target":"a.rs::helper","aspects":["callers"],"detail":detail}));
+            let callers = section(&answer, "callers");
+            let summary = completeness(callers);
+            assert_eq!(summary["status"], "listed", "{answer}");
+            assert_eq!(reasons(callers), expected, "{answer}");
+            assert_eq!(summary["included"], 1, "{answer}");
+            assert!(summary.get("gapCandidateCount").is_none(), "{answer}");
+        }
+    }
+}
+
 /// Ten files spell the name only in a macro's strings: eight are listed, and the total is
 /// there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

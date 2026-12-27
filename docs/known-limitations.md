@@ -6,7 +6,7 @@ What Trellis cannot prove, measure, or do yet. Read this before relying on Trell
 
 ### What `complete` leaves out
 
-A `complete` answer about calls accounts for every call Trellis can see by name. Uses without such a name do **not** keep an answer from being `complete`. `completeness.limits` lists them on every answer:
+A `complete` answer about calls accounts for every call by name that Trellis can see in the files it searched. Uses without such a name do **not** keep an answer from being `complete`. `completeness.limits` lists them on every answer:
 
 - **For callers:** aliases, function values, re-exports, dynamic dispatch, implicit calls, and procedural macros.
 - **For callees:** function values, dynamic dispatch, implicit calls, and procedural macros.

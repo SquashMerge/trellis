@@ -807,7 +807,9 @@ fn expected_meta(short: &Value, whole: &Value) -> Value {
 fn summary(direction: &Value) -> Value {
     let mut summary = direction["completeness"].clone();
     remove(&mut summary, &["causes", "gaps", "note", "truncated"]);
+    // Only a `complete` list has none: `explore_catalog::reasons` checks both details.
     if summary["reasons"] == json!([]) {
+        assert_eq!(summary["status"], "complete", "{direction}");
         remove(&mut summary, &["reasons"]);
     }
     if summary["unverifiedIncludes"] == 0 {

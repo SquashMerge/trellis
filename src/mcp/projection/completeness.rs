@@ -47,13 +47,23 @@ pub struct SectionPage {
     pub no_file: bool,
 }
 
-/// An Explore section's page, and the bound and unproven sites of its whole relation (#1972).
+/// #1972: the native calls of a whole relation by whether they are proven. A section counts them
+/// once, after the read, however often it is projected to fit its page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    /// Sites whose fresh binding proves their target. In a list of callers they come first.
+    pub bound: u64,
+    /// Sites whose target is not proven.
+    pub unproven: u64,
+    /// #1946: `unproven` by binding, for callers; empty for callees.
+    pub unproven_bindings: UnprovenBindings,
+}
+
+/// An Explore section's page, and the tally of its whole relation (#1972).
 #[derive(Clone, Copy, Debug)]
 pub struct Section {
     pub page: SectionPage,
-    pub sites: (u64, u64),
-    /// #1946: the callers' unproven sites by their bindings; empty for callees.
-    pub unproven_bindings: UnprovenBindings,
+    pub tally: Tally,
     /// #1690: the relation's producer calls, which these sites leave out.
     pub producer_calls: u64,
 }
@@ -105,12 +115,7 @@ impl UnprovenBindings {
 #[derive(Clone, Debug)]
 pub struct Sites<'a> {
     pub relation: Relation,
-    /// Sites whose fresh binding proves their target.
-    pub bound: u64,
-    /// Sites whose target is not proven.
-    pub unproven: u64,
-    /// #1946: `unproven` by binding, for callers.
-    pub unproven_bindings: UnprovenBindings,
+    pub tally: Tally,
     pub unmeasured: &'a Unmeasured,
     pub more: More,
     pub page: SectionPage,
@@ -180,7 +185,7 @@ impl Sites<'_> {
     /// Every reason why the list isn't `complete`, each with its count: sites for
     /// `unprovenSites`, calls for `closureCallsLeftOut`, else documents.
     fn reasons(&self) -> Vec<(&'static str, u64)> {
-        let mut found = vec![("unprovenSites", self.unproven)];
+        let mut found = vec![("unprovenSites", self.tally.unproven)];
         if let Some(textual) = self.incoming_textual() {
             let count = |causes: &[Cause]| causes.iter().map(|cause| textual.count(*cause)).sum();
             found.extend([
@@ -255,21 +260,17 @@ impl Sites<'_> {
         let reasons = self.reasons();
         let status = word(&reasons);
         if status == "complete" {
-            let native = if self.producer_calls > 0 {
-                "native "
-            } else {
-                ""
-            };
+            let bound = self.tally.bound;
             clauses.push(match self.relation {
+                // The calls proven to go elsewhere aren't retained, so the count says of which.
                 Relation::Callers => format!(
-                    "All {} {native}name-matched call {} are bound, and no unmeasured source mentions the name",
-                    self.bound,
-                    sites(self.bound)
+                    "All {bound} retained native name {} bound here; no unmeasured source in scope was found to match the name",
+                    plural(bound, "match is", "matches are")
                 ),
                 Relation::Callees => format!(
-                    "All {} {native}{} are bound, and no unmeasured source could hold another call",
-                    self.bound,
-                    if self.bound == 1 { "call" } else { "calls" }
+                    "All {bound} {}{} bound, and no unmeasured source could hold another call",
+                    if self.producer_calls > 0 { "native " } else { "" },
+                    plural(bound, "call is", "calls are")
                 ),
             });
         } else {
@@ -282,16 +283,22 @@ impl Sites<'_> {
                     }
                 ));
             }
-            if self.unproven > 0 {
+            if self.tally.unproven > 0 {
                 clauses.push(format!(
                     "{} unproven {}",
-                    self.unproven,
-                    sites(self.unproven)
+                    self.tally.unproven,
+                    sites(self.tally.unproven)
                 ));
             }
             if let Some(textual) = &self.unmeasured.textual {
-                if !self.page.no_file || !textual.clear() {
+                // Nothing was searched for a closure, or without a file.
+                let searched = !self.page.no_file && self.more != More::Unnamed;
+                if searched || !textual.clear() {
                     textual_clauses(textual, &mut clauses);
+                }
+                // #1795: disclosed whatever else the status is about.
+                if textual.unverified_includes > 0 {
+                    clauses.push(unverified_clause(textual.unverified_includes));
                 }
             } else if self.unmeasured.documents > 0 {
                 clauses.push(format!(
@@ -313,7 +320,7 @@ impl Sites<'_> {
                     if calls == 1 { "is" } else { "are" }
                 )),
                 More::Unnamed => clauses.push(
-                    "no call names a closure: ask about the function that contains it"
+                    "no call names a closure: ask about the function around it"
                         .into(),
                 ),
             }
@@ -321,7 +328,7 @@ impl Sites<'_> {
                 clauses.push("that this function handles the endpoint was only observed".into());
             }
             if self.page.offset > 0 && !self.page.pinned {
-                clauses.push("pass expectedBasis to check it against earlier pages".into());
+                clauses.push("pass expectedBasis to match earlier pages".into());
             }
         }
         // The counts cover the whole list, whichever of its rows are here.
@@ -345,8 +352,8 @@ impl Sites<'_> {
             "reasons":reasons.iter().map(|(code, _)| code).collect::<Vec<_>>(),
             "truncated":!self.page.no_file
                 && (self.page.next.is_some() || self.more != More::None),
-            "boundSites":self.bound,
-            "unprovenSites":self.unproven,
+            "boundSites":self.tally.bound,
+            "unprovenSites":self.tally.unproven,
             "gapDocuments":self.unmeasured.documents,
             "gaps":self.unmeasured.samples.iter()
                 .map(|place| json!({"path":place.path,"line":place.line}))
@@ -354,8 +361,8 @@ impl Sites<'_> {
             "limits":limits,
             "note":format!("{note}."),
         });
-        if self.unproven_bindings != UnprovenBindings::default() {
-            value["unprovenBindings"] = self.unproven_bindings.value();
+        if self.tally.unproven_bindings != UnprovenBindings::default() {
+            value["unprovenBindings"] = self.tally.unproven_bindings.value();
         }
         if let Some(textual) = self.incoming_textual() {
             let textual = textual.as_ref();
@@ -388,7 +395,7 @@ impl Sites<'_> {
     }
 }
 
-/// #1795: the note's status, unverified and unseen clauses for an incoming-calls answer.
+/// #1795: the note's status and unseen clauses for an incoming-calls answer.
 /// They hold integers and fixed text only.
 fn textual_clauses(textual: &Textual, clauses: &mut Vec<String>) {
     let documents = |n: u64| plural(n, "document", "documents");
@@ -406,9 +413,6 @@ fn textual_clauses(textual: &Textual, clauses: &mut Vec<String>) {
                     documents(searched),
                     documents(literal)
                 ));
-        }
-        if textual.unverified_includes > 0 {
-            clauses.push(unverified_clause(textual.unverified_includes));
         }
         let unseen = textual.count(Cause::MacroText);
         if unseen > 0 {
@@ -451,7 +455,7 @@ fn textual_clauses(textual: &Textual, clauses: &mut Vec<String>) {
     let bounds = textual.count(Cause::Bounds);
     if bounds > 0 {
         clauses.push(format!(
-            "{bounds} more {} the name in strings than the summary lists",
+            "{bounds} unlisted {} the name in strings",
             plural(bounds, "document spells", "documents spell")
         ));
     }
@@ -463,8 +467,8 @@ fn plural(n: u64, one: &'static str, many: &'static str) -> &'static str {
 
 fn unverified_clause(n: u64) -> String {
     format!(
-        "{n} unverified OUT_DIR {} beyond this claim (see gaps)",
-        plural(n, "include is", "includes are")
+        "{n} `OUT_DIR` {} not verified (see gaps)",
+        plural(n, "include", "includes")
     )
 }
 

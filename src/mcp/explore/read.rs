@@ -1063,7 +1063,8 @@ pub(super) fn attempt(
                     .context("not_found")?;
                 let semantic = response.mcp_native_incoming_semantics(&mut facts, check)?;
                 let native = facts.relation.calls.len();
-                let proven = crate::mcp::projection::proven_callers(&facts.relation, &semantic);
+                let tally = crate::mcp::projection::tally_callers(&facts.relation, &semantic);
+                let proven = tally.bound as usize;
                 let candidates = crate::mcp::readers::gap_candidates(&facts.relation.unmeasured);
                 let references = response.mcp_producer_references(
                     pin,
@@ -1113,6 +1114,7 @@ pub(super) fn attempt(
                     None
                 };
                 Rows::Incoming {
+                    tally,
                     facts: Box::new(facts),
                     semantic,
                     keys,
@@ -1185,6 +1187,7 @@ pub(super) fn attempt(
                     check,
                 )?;
                 Rows::Outgoing {
+                    tally: crate::mcp::projection::tally_callees(facts.calls.len(), &semantic),
                     facts: Box::new(facts),
                     semantic,
                     references,

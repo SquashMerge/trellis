@@ -189,29 +189,35 @@ Keep going with `page.nextOffset` as `offset` until it is `null`, even if the an
 
 ### How a list of calls stands
 
-Every page of `callers` and `callees` says how the whole list of calls stands, even while more rows follow. A compact answer has it in `meta.completeness`, a full one in `meta.native.incoming.completeness` or `meta.native.outgoing.completeness`. `status` is one of three words:
+Every page of `callers` and `callees` says how the whole list of calls stands, even while more rows follow. A compact answer has it in `meta.completeness`, a full one in `meta.native.incoming.completeness` or `meta.native.outgoing.completeness`. `status` is one of three words. They speak for the source that was searched, at the answer's `basis`:
 
-- **`complete`**: Trellis found no gap, and every call in the list is proved. For `callees`, the proved target can be a declaration in a trait or an interface, which doesn't say which implementation runs.
-- **`listed`**: nothing that Trellis checked forces `gaps`, but something is still open. For `callers`, every measured call with this name is listed, or counted as proved to go elsewhere. A text check of the captured source that Trellis didn't measure for calls found nothing that forces `gaps`. It skips comments and some strings. For `callees`, every call measured in the function is listed.
-- **`gaps`**: calls may be missing, or this page can't speak for the whole list.
+- **`complete`**: Trellis found no gap in that source, and every call in the list is proved. For `callees`, the proved target can be a declaration in a trait or an interface, which doesn't say which implementation runs.
+- **`listed`**: nothing that Trellis checked forces `gaps`, but something is still open. For `callers`, every measured call with this name in the searched files is listed, or counted as proved to go elsewhere. A text check of the captured source that Trellis didn't measure for calls found nothing that forces `gaps`. It skips comments and some strings. For `callees`, every measured call in the function is listed; for an endpoint, every measured call in the observed part of its handler.
+- **`gaps`**: calls may be missing, no file was searched, or the request didn't check that this page matches the earlier ones.
 
-`reasons` says what is open or missing, and is empty when the status is `complete`. One reason marked `gaps` makes the whole status `gaps`:
+`reasons` says what is open or missing, and is empty when the status is `complete`; a compact answer then leaves it out. One reason marked `gaps` makes the whole status `gaps`:
 
 | Reason | Meaning, and what to do | Number |
 | --- | --- | --- |
-| `unprovenMentions` (gaps) | `callers`: code that Trellis didn't measure spells the name. Read the files in `gapCandidates`, and compare with `gapCandidateCount` to see whether files are missing there. | `unprovenMentions` |
-| `unreadSource` (gaps) | `callers`: a file couldn't be read, or an include may bring in source that the search didn't account for. Look at the affected files and includes; a text search doesn't cover a file that can't be read. | `unreadSource` |
+| `unprovenMentions` (gaps) | `callers`: source that Trellis didn't measure has the name, or another spelling of it, or a string that may spell it didn't fit in `gapCandidates`. Read the [candidate files](#files-to-check-yourself). | `unprovenMentions` |
+| `unreadSource` (gaps) | `callers`: a file couldn't be read, or an include may bring in source that the search didn't account for. Look at the [affected files and includes](#files-to-check-yourself); a text search doesn't cover a file that can't be read. | `unreadSource` |
 | `unmeasuredSource` (gaps) | `callees`: part of the declaration wasn't measured. Read its source. | `gapDocuments` |
 | `closureCallsLeftOut` (gaps) | `callees`: calls in closures that no named function links to the target aren't listed. Read the declaration and its closures. | `closureCallsLeftOut` |
 | `closureTarget` (gaps) | `callers`: the target is a closure, which has no name to search for. Ask about the function that contains it, if there is one. | |
 | `basisNotPinned` (gaps) | This later page was read without `expectedBasis`. Its numbers cover the whole list, but it didn't check that it matches the earlier pages. Ask again with the first page's `basis`, or start again at offset 0. | |
-| `noFileSelected` (gaps) | `paths` left no file to search. Change `paths`. | |
+| `noFileSelected` (gaps) | `paths` left no file to search for native calls. That says nothing about the code. Other rows can still be listed, such as uses from another language. Change `paths`. | |
 | `unprovenSites` (listed) | Some listed calls have no proved target. Check their bindings and their source. For `callers`, `unprovenBindings` splits them. | `unprovenSites` |
-| `gapCandidates` (listed) | `callers`: a string that a macro or an attribute receives may spell the name. Read the files in `gapCandidates`. | |
-| `included` (listed) | `callers`: a file includes another one that spells the name. Look at the include and at the included source. | `included` |
-| `macroText` (listed) | `callers`: a macro can hide the name, for example when it builds it from parts. Look at the macro, or at its expansion if you have it. | `macroText` |
-| `unverifiedInclude` (listed) | `callers`: Trellis couldn't check where an `include!` with `OUT_DIR` leads; it may bring in more calls. Find out where it leads, or say that this wasn't checked. | `unverifiedIncludes` |
-| `observedOnly` (listed) | `callees` of an endpoint: it was only observed that this function handles the endpoint. Check that link. | |
+| `gapCandidates` (listed) | `callers`: a string that a macro or an attribute receives may spell the name. Read the [candidate files](#files-to-check-yourself). | |
+| `included` (listed) | `callers`: a file includes another one that spells the name. Look at the [include](#files-to-check-yourself) and at the included source. | `included` |
+| `macroText` (listed) | `callers`: a macro can hide the name, for example when it builds it from parts. Look at the [macro](#files-to-check-yourself), or at its expansion if you have it. | `macroText` |
+| `unverifiedInclude` (listed) | `callers`: Trellis couldn't check where an `include!` with `OUT_DIR` leads; it may bring in more calls. [Find out](#files-to-check-yourself) where it leads, or say that this wasn't checked. | `unverifiedIncludes` |
+| `observedOnly` (listed) | `callees` of an endpoint: it was only observed that this handler belongs to the endpoint. Check that link. | |
+
+#### Files to check yourself
+
+- **For `unprovenMentions` and `gapCandidates`:** read the files in `gapCandidates` and compare their number with `gapCandidateCount`. If the list is empty or too short, search the text of the searched files for the name. Report the files that you couldn't account for.
+- **For `unreadSource` and `unverifiedInclude`:** a compact answer names no file. Ask again with `detail: "full"` and read `gaps`. It is only a sample: compare it with the reason's number.
+- **For `included` and `macroText`:** no answer names the files. Search the searched files for `include!` or for macros, or narrow `paths` until the number tells you where they are.
 
 The status and its numbers don't cover the `producerCalls`, `references` and `use` rows. No warning repeats a reason, and a compact list of calls doesn't set `partial`. A full one sets it when the status isn't `complete`, when rows follow, or when the text of a call was shortened.
 

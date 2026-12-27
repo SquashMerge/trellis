@@ -45,13 +45,16 @@ fn section_page(
         native::RetainedRows {
             range: offset..end,
             producer_calls: 0,
-            section: Some(completeness::SectionPage {
-                offset,
-                next: (end < calls).then_some(end),
-                pinned: true,
-                observed: false,
-                no_file: false,
-            }),
+            section: Some((
+                completeness::SectionPage {
+                    offset,
+                    next: (end < calls).then_some(end),
+                    pinned: true,
+                    observed: false,
+                    no_file: false,
+                },
+                tally_callers(&facts.relation, &semantic),
+            )),
         },
     )
     .unwrap();
@@ -184,7 +187,7 @@ fn bound_callers_are_complete_beside_unrelated_partial_documents() {
         completeness["note"]
             .as_str()
             .unwrap()
-            .starts_with("All 2 name-matched")
+            .starts_with("All 2 retained native name matches are bound here;")
     );
     assert_eq!(page["partial"], false, "{page}");
     assert!(!codes(&page).contains(&"coverageIncomplete"), "{page}");
@@ -2875,6 +2878,12 @@ fn a_followed_parent_include_accounts_for_its_text() {
         json!([{"cause":"included","count":1}]),
         "{page}"
     );
+    assert_eq!(
+        completeness["reasons"],
+        json!(["unprovenSites", "included"]),
+        "{page}"
+    );
+    assert_eq!(completeness["included"], 1, "{page}");
     assert!(
         page["data"]["callers"]
             .to_string()
@@ -2940,7 +2949,7 @@ fn an_unverified_out_dir_include_is_disclosed_whatever_wins() {
         completeness["note"]
             .as_str()
             .unwrap()
-            .contains("1 unverified OUT_DIR include is beyond this claim (see gaps)")
+            .contains("1 `OUT_DIR` include not verified (see gaps)")
     );
     assert!(!alone.to_string().contains("generated"), "{alone}");
     let mixed = page_of(format!("{shape}{literal}"));
@@ -2968,11 +2977,17 @@ fn an_unverified_out_dir_include_is_disclosed_whatever_wins() {
             {"path":"src/g.rs","line":2,"cause":"unverifiedInclude"}
         ])
     );
+    assert_eq!(
+        completeness["reasons"],
+        json!(["unreadSource", "unprovenSites", "unverifiedInclude"])
+    );
+    // The disclosure stays, whichever reason decides the status.
     assert!(
-        !completeness["note"]
+        completeness["note"]
             .as_str()
             .unwrap()
-            .contains("beyond this claim")
+            .contains("1 `OUT_DIR` include not verified (see gaps)"),
+        "{blocked}"
     );
     let blocker = page_of(computed.to_owned());
     let completeness = &blocker["data"]["completeness"];
@@ -3246,13 +3261,15 @@ fn the_textual_summary_is_bounded() {
     ] {
         let sites = completeness::Sites {
             relation: completeness::Relation::Callers,
-            bound: max,
-            unproven: max,
-            unproven_bindings: completeness::UnprovenBindings {
-                points_here: max,
-                points_elsewhere: max,
-                no_target: max,
-                stale: max,
+            tally: completeness::Tally {
+                bound: max,
+                unproven: max,
+                unproven_bindings: completeness::UnprovenBindings {
+                    points_here: max,
+                    points_elsewhere: max,
+                    no_target: max,
+                    stale: max,
+                },
             },
             unmeasured: &unmeasured,
             more,
@@ -3293,9 +3310,7 @@ fn a_list_without_a_file_keeps_its_other_reasons() {
         }
         completeness::Sites {
             relation,
-            bound: 0,
-            unproven: 0,
-            unproven_bindings: Default::default(),
+            tally: Default::default(),
             unmeasured: &Unmeasured {
                 documents: outside,
                 samples: Vec::new(),
@@ -3339,6 +3354,49 @@ fn a_list_without_a_file_keeps_its_other_reasons() {
     }
 }
 
+/// #1972: the files that spell the name are counted even when none of them fits in the list, and
+/// calls left out as proven elsewhere don't make an empty list's note claim more.
+#[test]
+fn a_candidate_that_does_not_fit_is_still_counted() {
+    use crate::store::unmeasured::{Cause, Textual, Unmeasured};
+    let summary = |bounds: u64| {
+        let mut textual = Textual::default();
+        if bounds > 0 {
+            textual.causes.insert(Cause::Bounds.code(), bounds);
+        }
+        completeness::Sites {
+            relation: completeness::Relation::Callers,
+            tally: Default::default(),
+            unmeasured: &Unmeasured {
+                documents: bounds,
+                samples: Vec::new(),
+                textual: Some(textual),
+            },
+            more: completeness::More::None,
+            page: completeness::SectionPage {
+                offset: 0,
+                next: None,
+                pinned: true,
+                observed: false,
+                no_file: false,
+            },
+            producer_calls: 0,
+        }
+        .value()
+    };
+    let value = summary(1);
+    assert_eq!(value["status"], "gaps", "{value}");
+    assert_eq!(value["reasons"], json!(["unprovenMentions"]), "{value}");
+    assert_eq!(value["gapCandidates"], json!([]), "{value}");
+    assert_eq!(value["gapCandidateCount"], 1, "{value}");
+    let value = summary(0);
+    assert_eq!(value["status"], "complete", "{value}");
+    assert_eq!(
+        value["note"],
+        "All 0 retained native name matches are bound here; no unmeasured source in scope was found to match the name."
+    );
+}
+
 /// #1690: the producer-call clause is in the note at any count, and its longest forms keep the
 /// note's bound. Nothing else in the summary depends on it.
 #[test]
@@ -3356,9 +3414,11 @@ fn the_producer_call_clause_fits_the_note_at_any_count() {
         }
         completeness::Sites {
             relation: completeness::Relation::Callers,
-            bound: n,
-            unproven: n,
-            unproven_bindings: Default::default(),
+            tally: completeness::Tally {
+                bound: n,
+                unproven: n,
+                ..Default::default()
+            },
             unmeasured: &crate::store::unmeasured::Unmeasured {
                 documents: n,
                 samples: Vec::new(),

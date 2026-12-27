@@ -514,9 +514,23 @@ pub(super) fn completeness(section: &Value) -> &Value {
         .unwrap_or(&Value::Null)
 }
 
-/// #1972: why a call list isn't `complete`, in either detail mode.
+/// #1972: why a call list isn't `complete`, in either detail mode. For a `complete` one, a full
+/// section has an empty list and a compact one leaves it out.
 pub(super) fn reasons(section: &Value) -> Vec<&str> {
-    completeness(section)["reasons"]
+    let summary = completeness(section);
+    let complete = summary["status"] == "complete";
+    let full = section["meta"]["native"].is_object();
+    assert_eq!(
+        summary.get("reasons").is_none(),
+        complete && !full,
+        "{section}"
+    );
+    assert_eq!(
+        summary["reasons"] == json!([]),
+        complete && full,
+        "{section}"
+    );
+    summary["reasons"]
         .as_array()
         .into_iter()
         .flatten()

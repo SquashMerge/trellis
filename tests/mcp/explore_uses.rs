@@ -367,6 +367,19 @@ async fn uses_page_in_one_order_and_leave_the_calls_status_alone() {
         lines(&one),
         ["ts/plain.js:12 call", "ts/plain.js:10 import"]
     );
+    // #1972: a search for native calls needs a file in the function's own language. That there
+    // was none says nothing of the uses, which are still listed.
+    let one_full = callers(
+        &mut session,
+        target,
+        json!({"paths":["ts/plain.js"],"detail":"full"}),
+    );
+    for section in [&one, &one_full] {
+        let status = crate::explore_catalog::completeness(section);
+        assert_eq!(status["status"], "gaps", "{section:#}");
+        assert_eq!(status["reasons"], json!(["noFileSelected"]), "{section:#}");
+        assert_eq!(section["rows"].as_array().unwrap().len(), 2, "{section:#}");
+    }
 }
 
 /// Uses by evidence older than the index are counted and not listed, and so are the files that
@@ -564,4 +577,115 @@ async fn a_page_cut_by_size_at_its_last_row_gives_the_next_offset() {
             .unwrap()
     };
     assert_eq!(row(&following, 0), row(&cut, next as usize - 1) + 1);
+}
+
+/// #1972: the groups of a list of callers come in one order, also where a page ends by its size
+/// between the producer calls and the unproven native calls, and `detail` can change there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_cut_between_producer_and_unproven_calls_continues_in_either_detail() {
+    const CALLS: u64 = 30;
+    const UNPROVEN: u64 = 12;
+    let world =
+        crate::graph_query_store::ReferenceCheckout::publish_mixed(CALLS as u16, UNPROVEN as usize);
+    let root = world.identity.root.clone();
+    let source = fs::read_to_string(root.join("src/lib.rs")).unwrap();
+    let checkout = Checkout::published(world.temp, world.identity, world.topology).await;
+    let mut session = checkout.text_session();
+    // The lines of the source, from its first macro use: calls, references, the proven call,
+    // two lines without a row, two uses and the unproven calls.
+    let macros = 4;
+    let proven = macros + CALLS + 2;
+    let uses = proven + 3;
+    let unproven = uses + 2;
+    let of = |tag: &'static str, from: u64, count: u64| (from..from + count).map(move |l| (tag, l));
+    let expected: Vec<(&str, u64)> = of("incoming_call", proven, 1)
+        .chain(of("producerCalls", macros, CALLS))
+        .chain(of("incoming_call", unproven, UNPROVEN))
+        .chain(of("references", macros + CALLS, 2))
+        .chain(of("use", uses, 2))
+        .collect();
+    let rows = |answer: &Value| -> Vec<(String, u64)> {
+        crate::explore_catalog::typed_rows(section(answer, "callers"))
+            .iter()
+            .map(|row| {
+                let line = row["row"]["line"].as_u64().unwrap_or_else(|| {
+                    let start = row["row"]["range"]["start"].as_u64().unwrap() as usize;
+                    source[..start].matches('\n').count() as u64 + 1
+                });
+                (row["type"].as_str().unwrap().to_owned(), line)
+            })
+            .collect()
+    };
+    let next = |answer: &Value| section(answer, "callers")["page"]["nextOffset"].as_u64();
+    let basis = page(&mut session, json!({"limit":1}))["basis"].clone();
+    let mut read = |detail: &str, offset: u64, limit: u64| {
+        page(
+            &mut session,
+            json!({"detail":detail,"offset":offset,"limit":limit,"expectedBasis":basis}),
+        )
+    };
+    // A compact row names its caller, on whichever page the row is.
+    let caller = |(tag, line): (&str, u64)| match (tag, line.checked_sub(unproven)) {
+        ("incoming_call", Some(index)) => Some(format!("src/lib.rs::unproven_{index:03}")),
+        ("incoming_call", None) => Some("src/lib.rs::caller".to_owned()),
+        _ => None,
+    };
+    let assert_callers = |answer: &Value, offset: u64| {
+        let listed = crate::explore_catalog::expanded_rows(section(answer, "callers"));
+        for (row, expected) in listed.iter().zip(&expected[offset as usize..]) {
+            if let Some(caller) = caller(*expected) {
+                assert_eq!(row["row"]["callerLookupKey"], caller, "{answer}");
+            }
+        }
+    };
+    let boundary = 1 + CALLS;
+    let mut cuts = 0;
+    for offset in 0..boundary {
+        // A full page that its size ends at the border, and a compact one that ends there.
+        let full = read("full", offset, 50);
+        let mut starts = vec![(read("compact", offset, boundary - offset), "full")];
+        if next(&full) == Some(boundary) {
+            assert_eq!(full["truncationReason"], "response_bytes", "{full}");
+            cuts += 1;
+            starts.push((full, "compact"));
+        } else if offset % 10 != 0 {
+            continue;
+        }
+        for (first, then) in starts {
+            let mut listed = rows(&first);
+            if then == "full" {
+                assert_callers(&first, offset);
+            }
+            let mut cursor = next(&first);
+            assert_eq!(cursor, Some(boundary), "{first}");
+            while let Some(offset) = cursor {
+                let answer = read(then, offset, 50);
+                listed.extend(rows(&answer));
+                if then == "compact" {
+                    assert_callers(&answer, offset);
+                }
+                cursor = next(&answer);
+            }
+            let listed: Vec<_> = listed.iter().map(|(tag, at)| (tag.as_str(), *at)).collect();
+            assert_eq!(listed, expected[offset as usize..], "{offset} {then}");
+        }
+    }
+    assert!(cuts > 0, "no page's size ended it at the border");
+    // Pages of a few rows meet every border.
+    for limit in [1, 3] {
+        for detail in ["compact", "full"] {
+            let mut listed = Vec::new();
+            let mut cursor = Some(0);
+            while let Some(offset) = cursor {
+                let answer = read(detail, offset, limit);
+                if detail == "compact" {
+                    assert_callers(&answer, offset);
+                }
+                listed.extend(rows(&answer));
+                cursor = next(&answer);
+            }
+            let listed: Vec<_> = listed.iter().map(|(tag, at)| (tag.as_str(), *at)).collect();
+            assert_eq!(listed, expected, "{detail} {limit}");
+        }
+    }
 }

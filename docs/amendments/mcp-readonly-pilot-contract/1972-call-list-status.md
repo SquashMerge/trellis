@@ -20,59 +20,67 @@ or an endpoint. It applies to compact and full answers.
 
 ## The three words
 
-`completeness.status` is about the whole list of native calls, even while more rows follow:
+`completeness.status` is about the whole list of native calls, even while more rows follow. It speaks
+for the source that was searched, at the answer's `basis`:
 
-- **`complete`:** Trellis found no gap, and every call in the list is proved.
+- **`complete`:** Trellis found no gap in that source, and every call in the list is proved. What
+  "proved" means differs for `callers` and `callees`, see below.
 - **`listed`:** nothing that Trellis checked forces `gaps`, but something is still open. `reasons`
   names it.
-- **`gaps`:** calls may be missing, or this page can't speak for the whole list. `reasons` says why.
+- **`gaps`:** calls may be missing, no file was searched, or the request didn't check that this page
+  matches the earlier ones. `reasons` says why.
 
 No word says that a function has no other caller or use. What Trellis never sees is in `limits`, as
 before.
 
 **In detail, for `callers`:**
 
-- `complete` means that every call in the list is proved to reach this function. Calls proved to
-  go elsewhere are only counted.
-- `listed` means that every measured call with this name is in the list, or counted as proved to go
-  elsewhere. In captured source that Trellis didn't measure for calls, it checked the text for the
-  name (#1795) and found nothing that forces `gaps`. That check skips comments and some strings. It
-  doesn't check text that Trellis didn't capture, and it can't show what a macro expands to.
+- The list has the calls with this name in the searched files. Calls proved to go elsewhere aren't
+  in it, only counted.
+- `complete` means that every call in the list is proved to reach this function.
+- `listed` means that every measured call with this name in the searched files is in the list, or
+  counted as proved to go elsewhere. In captured source that Trellis didn't measure for calls, it
+  checked the text for the name (#1795) and found nothing that forces `gaps`. That check skips
+  comments and some strings. It doesn't check text that Trellis didn't capture, and it can't show
+  what a macro expands to.
 - A list can be `listed` although every call in it is proved.
 
 **In detail, for `callees`:**
 
-- `complete` means that every measured call has a current binding that names its target, and that no
-  call in a closure was left out. The target can be a declaration in a trait or an interface. That
-  doesn't say which implementation runs.
-- `listed` means that every call measured in the function is in the list. Some have no such target,
-  or it was only observed that the function handles the endpoint.
+- `complete` means that every measured call in the function has a current binding that names its
+  target, and that no call in a closure was left out. The target can be a declaration in a trait or
+  an interface. That doesn't say which implementation runs.
+- `listed` means that every measured call in the function is in the list, but some have no such
+  target.
+- For an endpoint, only the measured calls in the observed part of its handler count. That the
+  handler belongs to the endpoint was only observed, so the status is `listed` at best.
 
 What counts as proof, the source checks and the calls left out as proved elsewhere don't change. The
 end of a page alone no longer decides the status.
 
 ## The reasons
 
-`completeness.reasons` is a list of codes, in the order of this table. It is always there, and is
-empty exactly when the status is `complete`. One reason of the first group makes the status `gaps`.
+`completeness.reasons` is a list of codes, in the order of this table. It is empty when the
+status is `complete` (a compact answer then leaves the field out), and has at least one code
+otherwise. One reason of the first group makes the status `gaps`.
 
 | Reason | Meaning | Its number |
 |---|---|---|
 | **These make it `gaps`** | | |
-| `unprovenMentions` | callers: a file spells the name in code that Trellis didn't measure, or holds a candidate that didn't fit in `gapCandidates` | `unprovenMentions`, files |
+| `unprovenMentions` | callers: source that Trellis didn't measure has the name, or another spelling of it, in its code; or a string that may spell the name didn't fit in `gapCandidates` | `unprovenMentions`, files |
 | `unreadSource` | callers: a file couldn't be read, or an include or a similar construct may bring in source that the search didn't account for. This holds even outside `paths` where #1802 says so | `unreadSource`, files |
 | `unmeasuredSource` | callees: part of the declaration wasn't measured and could hold a call | `gapDocuments`, files |
 | `closureCallsLeftOut` | callees: calls in closures that no named function links to this declaration aren't in the list | `closureCallsLeftOut`, calls |
 | `closureTarget` | callers: the target is a closure, which has no name to search for | none |
 | `basisNotPinned` | this is a later page, read without `expectedBasis`. The numbers cover the whole list at this answer's `basis`, but this request did not check that it matches earlier pages | none |
-| `noFileSelected` | `paths` left no file to search for these calls | none |
+| `noFileSelected` | `paths` left no file to search for native calls | none |
 | **These make it `listed`** | | |
 | `unprovenSites` | calls in the list without a proved target | `unprovenSites`, calls |
 | `gapCandidates` | callers: a string that a macro or an attribute receives may spell the name. That doesn't prove a call | none, see below |
 | `included` | callers: a file includes, with Rust's `include!`, another captured file that spells the name. The text of that file was searched, but not what it becomes where it is included | `included`, including files |
 | `macroText` | callers: unmeasured text of a macro or an include can hide the name, for example when a macro builds it from parts | `macroText`, files |
 | `unverifiedInclude` | callers: Trellis couldn't check where an `include!` with `OUT_DIR` leads; it may bring in more calls | `unverifiedIncludes`, files |
-| `observedOnly` | callees of an endpoint: it was only observed that this function handles the endpoint | none |
+| `observedOnly` | callees of an endpoint: it was only observed that this handler belongs to the endpoint | none |
 
 **Numbers.** `boundSites`, `unprovenSites` and `gapDocuments` are always there, also at 0. The other
 number fields are there only with their reason, except that a full answer always has
@@ -81,8 +89,8 @@ number fields are there only with their reason, except that a full answer always
 **One cause for each file.** For callers, a file counts for one cause, the first that applies, as in
 #1795. `unverifiedIncludes` is counted apart from that. So `unverifiedInclude` can stand beside a
 reason that makes the status `gaps`, and never turns that into `listed`. That it alone doesn't make
-the status `gaps` is the owner's ruling in #1795. If the include leads to a captured file that was
-searched, that file's text was checked there.
+the status `gaps` is the owner's ruling in #1795. If another `include!`, without `OUT_DIR`, leads to
+a captured file that was searched, that file's text was checked there.
 
 **Candidates.** `gapCandidates` lists each file once, at the first place that Trellis reports for it,
 in path order: at most eight files and 2,048 bytes, as in #1795. The name can also be at other places
@@ -91,17 +99,18 @@ in the file. `gapCandidateCount` counts all files whose cause is `name`, `alias`
 list. A candidate with `producerCall: true` still counts, because the producer proved that call and
 not the source around it.
 
-**No file to search.** With `noFileSelected`, the list is empty because nothing was searched, and
-that says nothing about the code. Neither `closureCallsLeftOut` nor `closureTarget` comes with it.
-`basisNotPinned`, `observedOnly` and an `unreadSource` from outside `paths` (#1802) are still
-reported beside it.
+**No file to search.** `noFileSelected` is only about the search for native calls. There are none in
+the list because no file was searched for them, and that says nothing about the code. Other rows can
+still be listed, such as uses from another language (#1966). Neither `closureCallsLeftOut` nor
+`closureTarget` comes with it. `basisNotPinned`, `observedOnly` and an `unreadSource` from outside
+`paths` (#1802) are still reported beside it.
 
 ## Every page counts the whole list
 
 - The numbers in `completeness` cover the whole list at the answer's `basis`, on every page. Neither
   the page nor its size changes them. This replaces the rule that only the first page and a pinned
-  last page count the whole list (#1700, #1744). It needs no more reading: Trellis already read and
-  classified the whole list for each page.
+  last page count the whole list (#1700, #1744). Trellis counts once for each request, from the
+  list that it reads anyway, and keeps the result while it fits rows on the page.
 - `basisNotPinned` is about the request. It changes the status and the reasons, not the numbers. It
   comes on every later page read without `expectedBasis`, and replaces `earlierSitesUncounted`.
 - `boundElsewhereOmitted` and `pointsElsewhereOmitted` count all calls that were left out because
@@ -160,7 +169,9 @@ the pages may end at different rows:
 - **Warnings** no longer repeat a reason, in compact and full answers. For these lists,
   `coverageIncomplete`, `noFileSelected`, `observedOnly` and `unprovenSites` are no warnings anymore,
   and `noFileSelected` is no longer in the compact `limits`. Other warnings, such as
-  `staleEvidence`, stay. Full answers keep `note`, `causes` and the places in `gaps`.
+  `staleEvidence`, stay. Full answers keep `note` and the places in `gaps`, and
+  for callers also `causes` and `unverifiedIncludes`. The `note` names `OUT_DIR` includes that Trellis
+  couldn't check, also when another reason makes the status `gaps`.
 - **`partial`:** a compact list of calls never sets it. A full one sets it when the status isn't
   `complete`, when rows follow, or when the text of a call was shortened. Other sections keep their
   rules, so the answer as a whole can still be `partial`.
@@ -170,7 +181,8 @@ the pages may end at different rows:
 The list has the calls in the observed part of the endpoint's handler, when Trellis can tell which
 declaration that is. Otherwise the section is left out, as before.
 
-- `listed` covers those calls. It doesn't prove that this is the right function.
+- `listed` covers only the measured calls in that part. It doesn't prove that this is the right
+  handler.
 - The status is never `complete`: without another reason it is `listed` with `observedOnly`. With a
   gap it is `gaps`, with both reasons.
 - If the handler is part of a larger declaration, `gapDocuments` and `closureCallsLeftOut` are about

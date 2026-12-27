@@ -767,6 +767,11 @@ async fn closures_give_their_calls_to_the_function_that_contains_them() {
             assert!(completeness.get("truncated").is_none(), "{answer}");
         } else {
             assert_eq!(completeness["truncated"], true, "{answer}");
+            // No name was searched for, so the note doesn't speak of a search.
+            assert_eq!(
+                completeness["note"],
+                "No call names a closure: ask about the function around it."
+            );
         }
         assert_eq!(completeness["reasons"], json!(["closureTarget"]));
         // With no file to search, nothing is cut: the answer says only that.

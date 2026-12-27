@@ -53,14 +53,17 @@ The list is a **name match, not proof**. Read each native caller's `bindingMatch
   `expectedBasis`, the status of a later page is `gaps` (`basisNotPinned`).
 - `meta.completeness.status` is about the whole list of calls found by name in the files searched,
   on every page. It isn't about the `producerCalls`, `references` and `use` rows:
-  - `complete`: Trellis found no gap, and every such call in the list is bound. Calls proved to go
-    elsewhere are only counted.
+  - `complete`: Trellis found no gap in those files, and every such call in the list is bound.
+    Calls proved to go elsewhere are only counted.
   - `listed`: every measured call with this name is listed or counted, and nothing that Trellis
     checked forces `gaps`, but something is still open.
-  - `gaps`: calls may be missing, or this page can't speak for the whole list.
+  - `gaps`: calls may be missing, no file was searched, or this page wasn't checked against the
+    earlier ones.
 - `reasons` says what is open. What to do for each:
   - `unprovenSites`: check the calls that aren't `boundHere` in their source.
-  - `unprovenMentions`, `gapCandidates`: read the files in `gapCandidates`.
+  - `unprovenMentions`, `gapCandidates`: read the files in `gapCandidates` and compare their number
+    with `gapCandidateCount`. If the list is empty or too short, search the text of the searched
+    files for the name. Report the files that you couldn't account for.
   - `unreadSource`: look at the files that couldn't be read and at the includes. A text search
     doesn't cover a file that can't be read.
   - `included`: look at the include and at the included source.
@@ -68,6 +71,10 @@ The list is a **name match, not proof**. Read each native caller's `bindingMatch
     parts.
   - `unverifiedInclude`: Trellis couldn't check where an `include!` with `OUT_DIR` leads; it may
     bring in more calls. Find out where it leads, or report that this wasn't checked.
+  - To find the files for `unreadSource` and `unverifiedInclude`, ask again with `detail:"full"` and
+    read `gaps`. It is only a sample: compare it with the reason's number.
+  - No answer names the files for `included` and `macroText`. Search the searched files for
+    `include!` or for macros, or narrow `paths` until the number tells you where they are.
   - `closureTarget`: ask about the function that contains the closure, if there is one.
   - `noFileSelected`: change `paths` so that they include a file in the function's language.
   - `basisNotPinned`: ask again with the first page's `basis` as `expectedBasis`, or start again
@@ -104,7 +111,9 @@ implementation runs. What to do for each reason:
 - `unprovenSites`: check the rows without a current binding that names a target.
 - `unmeasuredSource`, `closureCallsLeftOut`: read the function's source and its closures.
 - `noFileSelected`: change `paths` so that they include the function's own file.
-- `observedOnly`: check that this function really handles the endpoint.
+- `basisNotPinned`: as for `callers`.
+- `observedOnly`: check that this handler really belongs to the endpoint. The list has only the
+  calls in the observed part of it.
 
 ## 3. References: when a file moves
 

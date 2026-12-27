@@ -59,6 +59,8 @@ pub(super) enum Rows {
         scope: Option<[[u64; 5]; 5]>,
     },
     Incoming {
+        /// #1972: the whole relation's, counted once for every projection of the section.
+        tally: projection::completeness::Tally,
         facts: Box<McpNativeIncoming>,
         semantic: crate::store::McpSemantic,
         /// Compact rows only: the stable lookup keys of the requested window's callers, by
@@ -69,6 +71,8 @@ pub(super) enum Rows {
         uses: Option<Box<McpUses>>,
     },
     Outgoing {
+        /// As for `Incoming`, after an endpoint's handler has narrowed the calls.
+        tally: projection::completeness::Tally,
         facts: Box<McpOutgoingWithLines>,
         semantic: crate::store::McpSemantic,
         references: McpReferenceRelation,
@@ -711,17 +715,15 @@ impl Section {
                     .collect()
             }
             Rows::Incoming {
+                tally,
                 facts,
                 semantic,
                 keys,
                 references,
                 uses,
             } => {
-                let stream = Stream::new(
-                    projection::proven_callers(&facts.relation, semantic),
-                    facts.relation.calls.len(),
-                    references,
-                );
+                let stream =
+                    Stream::new(tally.bound as usize, facts.relation.calls.len(), references);
                 let window = stream.native(&range);
                 let projected = projection::native::incoming_rows(
                     &facts.relation,
@@ -730,7 +732,7 @@ impl Section {
                     projection::native::RetainedRows {
                         range: window.clone(),
                         producer_calls: references.call_totals.iter().sum::<usize>() as u64,
-                        section: Some(self.place(&range)),
+                        section: Some((self.place(&range), *tally)),
                     },
                 )
                 .map_err(anyhow::Error::msg)?;
@@ -780,6 +782,7 @@ impl Section {
                 rows
             }
             Rows::Outgoing {
+                tally,
                 facts,
                 semantic,
                 references,
@@ -802,7 +805,7 @@ impl Section {
                     projection::native::RetainedRows {
                         range: window,
                         producer_calls: references.call_totals.iter().sum::<usize>() as u64,
-                        section: Some(self.place(&range)),
+                        section: Some((self.place(&range), *tally)),
                     },
                     &shown,
                 )
@@ -1608,6 +1611,7 @@ mod tests {
             let mut section = Section {
                 aspect: "callees",
                 rows: Rows::Outgoing {
+                    tally: projection::tally_callees(facts.calls.len(), &semantic),
                     facts: Box::new(facts.clone()),
                     semantic,
                     references: relation.clone(),
@@ -1717,6 +1721,7 @@ mod tests {
         let mut section = Section {
             aspect: "callees",
             rows: Rows::Outgoing {
+                tally: projection::tally_callees(facts.calls.len(), &semantic),
                 facts: Box::new(facts.clone()),
                 semantic,
                 references: references.clone(),
@@ -1895,6 +1900,7 @@ mod tests {
         let section = Section {
             aspect: "callers",
             rows: Rows::Incoming {
+                tally: projection::tally_callers(&facts.relation, &semantic),
                 facts: Box::new(facts),
                 semantic,
                 keys: BTreeMap::new(),
@@ -1929,8 +1935,108 @@ mod tests {
         assert_eq!(page["meta"]["native"]["documents"], json!([]), "{page}");
     }
 
+    /// #1972: a page tries many row counts to fit its size, and none of them counts the whole
+    /// list again.
+    #[test]
+    fn a_page_counts_its_whole_call_list_once() {
+        const CALLS: usize = 40;
+        let source = format!(
+            "fn Target() {{}}\nfn Caller() {{ {}}}\n",
+            "Target(); ".repeat(CALLS)
+        );
+        let fixture = PublishedFixture::new(&[("src/a.rs", &source)], &[]);
+        let read = fixture.store.evidence_response().unwrap();
+        let references = || McpReferenceRelation {
+            groups: Vec::new(),
+            totals: Vec::new(),
+            call_totals: Vec::new(),
+            candidate_calls: Default::default(),
+            offset: 0,
+            unmeasured: Default::default(),
+        };
+        let target = &fixture.declaration("src/a.rs", "Target").syntax_id;
+        let mut facts = read
+            .mcp_native_incoming(target, Some(fixture.pin), None, None, &mut || Ok(()))
+            .unwrap()
+            .unwrap();
+        let semantic = read
+            .mcp_native_incoming_semantics(&mut facts, &mut || Ok(()))
+            .unwrap();
+        projection::take_tallied_for_tests();
+        let callers = Rows::Incoming {
+            tally: projection::tally_callers(&facts.relation, &semantic),
+            facts: Box::new(facts),
+            semantic,
+            keys: BTreeMap::new(),
+            references: references(),
+            uses: None,
+        };
+        let caller = fixture.declaration("src/a.rs", "Caller");
+        let facts = read
+            .mcp_native_outgoing(
+                &caller.syntax_id,
+                Some(fixture.pin),
+                None,
+                &std::time::Instant::now,
+                std::time::Instant::now() + crate::testing::HANG_BACKSTOP,
+                &mut || Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        let semantic = read
+            .mcp_native_call_semantics(
+                None,
+                &caller.document,
+                facts.calls.iter().map(|row| &row.selected.call),
+                std::iter::empty(),
+                &mut || Ok(()),
+            )
+            .unwrap();
+        let callees = Rows::Outgoing {
+            tally: projection::tally_callees(facts.calls.len(), &semantic),
+            facts: Box::new(facts),
+            semantic,
+            references: references(),
+        };
+        assert_eq!(projection::take_tallied_for_tests(), 2 * CALLS);
+        for (aspect, rows) in [("callers", callers), ("callees", callees)] {
+            let mut section = Section {
+                aspect,
+                rows,
+                meta: meta(),
+                compact: false,
+                offset: 0,
+                limit: CALLS,
+                architecture: false,
+                no_file: Vec::new(),
+                pinned: true,
+            };
+            let count = &mut || Ok(());
+            for (compact, limit) in [(false, 5), (false, CALLS), (true, CALLS)] {
+                (section.compact, section.limit) = (compact, limit);
+                let frame = Frame {
+                    id: &json!(1),
+                    root: std::path::Path::new("/workspace"),
+                    sampled: false,
+                    pin: fixture.pin,
+                    modern: true,
+                    tiers: &Default::default(),
+                    compact,
+                    text_results: false,
+                };
+                let resolved = json!({"kind":"symbol","path":"src/a.rs"});
+                let sections = std::slice::from_ref(&section);
+                let answer = frame.sections(&resolved, sections, &[], count).unwrap();
+                let rows = &answer["data"]["sections"][0]["rows"];
+                assert!(rows.as_array().unwrap().len() > 1, "{answer}");
+                assert_eq!(projection::take_tallied_for_tests(), 0, "{aspect} {limit}");
+            }
+        }
+    }
+
     /// #1972: pages of any size show each row of a call list once and in one order, with the
-    /// producer calls between the proven native calls and the others.
+    /// producer calls between the proven native calls and the others. Pages of one row show the
+    /// order; a longer page takes its native and producer rows apart, so those are compared as sets.
     #[test]
     fn a_call_list_pages_in_one_order_across_its_groups() {
         for (proven, native, calls) in [(2, 5, 3), (0, 3, 2), (3, 3, 2), (2, 4, 0)] {
@@ -2058,6 +2164,7 @@ mod tests {
             let section = Section {
                 aspect: "callers",
                 rows: Rows::Incoming {
+                    tally: projection::tally_callers(&facts.relation, &semantic),
                     facts: Box::new(facts),
                     semantic,
                     keys: BTreeMap::new(),
@@ -2193,6 +2300,7 @@ mod tests {
             let section = Section {
                 aspect: "callers",
                 rows: Rows::Incoming {
+                    tally: projection::tally_callers(&facts.relation, &semantic),
                     facts: Box::new(facts),
                     semantic,
                     keys: BTreeMap::new(),
@@ -2221,7 +2329,7 @@ mod tests {
             assert_eq!(completeness["truncated"], offset == 0, "{page}");
             let note = completeness["note"].as_str().unwrap();
             assert!(
-                note.starts_with("All 2 name-matched call sites are bound"),
+                note.starts_with("All 2 retained native name matches are bound here"),
                 "{page}"
             );
             assert!(note.ends_with(more), "{page}");
@@ -2279,6 +2387,7 @@ mod tests {
             let section = Section {
                 aspect: "callers",
                 rows: Rows::Incoming {
+                    tally: projection::tally_callers(&facts.relation, &semantic),
                     facts: Box::new(facts),
                     semantic,
                     keys,
@@ -2365,6 +2474,7 @@ mod tests {
             let section = Section {
                 aspect: "callers",
                 rows: Rows::Incoming {
+                    tally: projection::tally_callers(&facts.relation, &semantic),
                     facts: Box::new(facts),
                     semantic,
                     keys: BTreeMap::new(),
@@ -2466,6 +2576,7 @@ mod tests {
             let section = Section {
                 aspect: "callers",
                 rows: Rows::Incoming {
+                    tally: projection::tally_callers(&facts.relation, &semantic),
                     facts: Box::new(facts),
                     semantic,
                     keys: BTreeMap::new(),

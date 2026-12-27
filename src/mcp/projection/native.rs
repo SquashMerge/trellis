@@ -9,20 +9,33 @@ pub struct RetainedRows {
     pub range: Range<usize>,
     /// #1690: the relation's producer calls, which a section appends after its native rows.
     pub producer_calls: u64,
-    /// #1783: the page's place in its section's stream; `None` is an unpinned page of the
-    /// native calls alone.
-    pub section: Option<completeness::SectionPage>,
+    /// #1783: the page's place in its section's stream, with the section's tally (#1972); `None`
+    /// is an unpinned page of the native calls alone, tallied here.
+    pub section: Option<(completeness::SectionPage, completeness::Tally)>,
 }
 
 impl RetainedRows {
-    fn page(&self, calls: usize) -> completeness::SectionPage {
-        self.section.unwrap_or(completeness::SectionPage {
-            offset: self.range.start,
-            next: (self.range.end < calls).then_some(self.range.end),
-            pinned: false,
-            observed: false,
-            no_file: false,
-        })
+    /// The whole relation has `calls` native calls.
+    fn section(
+        &self,
+        calls: usize,
+        tally: impl FnOnce() -> completeness::Tally,
+    ) -> completeness::Section {
+        let (page, tally) = self.section.unwrap_or_else(|| {
+            let page = completeness::SectionPage {
+                offset: self.range.start,
+                next: (self.range.end < calls).then_some(self.range.end),
+                pinned: false,
+                observed: false,
+                no_file: false,
+            };
+            (page, tally())
+        });
+        completeness::Section {
+            page,
+            tally,
+            producer_calls: self.producer_calls,
+        }
     }
 }
 
@@ -169,20 +182,10 @@ pub fn outgoing_rows(
         unmeasured: facts.unmeasured.clone(),
         left_out: facts.left_out,
     };
-    let page = selection.page(facts.calls.len());
-    let sites = outgoing_sites(whole_semantic, 0..facts.calls.len());
-    project_outgoing(
-        &retained,
-        &semantic,
-        tiers,
-        shown,
-        completeness::Section {
-            page,
-            sites,
-            unproven_bindings: Default::default(),
-            producer_calls: selection.producer_calls,
-        },
-    )
+    let section = selection.section(facts.calls.len(), || {
+        tally_callees(facts.calls.len(), whole_semantic)
+    });
+    project_outgoing(&retained, &semantic, tiers, shown, section)
 }
 
 /// Incoming page counts describe emitted rows only, but the callers left out as proven
@@ -218,17 +221,6 @@ pub fn incoming_rows(
         points_elsewhere_omitted: facts.points_elsewhere_omitted,
         unmeasured: facts.unmeasured.clone(),
     };
-    let page = selection.page(facts.calls.len());
-    let (bound, unproven_bindings) = incoming_sites(facts, whole_semantic, 0..facts.calls.len());
-    project_incoming(
-        &retained,
-        &semantic,
-        tiers,
-        completeness::Section {
-            page,
-            sites: (bound, unproven_bindings.sum()),
-            unproven_bindings,
-            producer_calls: selection.producer_calls,
-        },
-    )
+    let section = selection.section(facts.calls.len(), || tally_callers(facts, whole_semantic));
+    project_incoming(&retained, &semantic, tiers, section)
 }
