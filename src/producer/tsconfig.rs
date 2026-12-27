@@ -7,7 +7,9 @@
 //!    generated under `worktree/node_modules/` at the path TypeScript knows it by: its real
 //!    path when a package name found it, the path as written when a relative `extends` did
 //!    (#1986). Package specifiers are rewritten to relative paths, so every relative option
-//!    keeps its meaning.
+//!    keeps its meaning. What the checkout's captured configs reach in those packages
+//!    themselves is supplied where TypeScript looks for it; when it would find something else
+//!    there, the generated tsconfig replaces the repo's as in 2.
 //! 2. When the checkout has no such package or file, the generated tsconfig (#652) replaces
 //!    the repo's, and the plan records the replacement under `omitted`.
 //! 3. Any other failure of an `extends` is the typed `producer_config_unresolved` refusal,
@@ -102,6 +104,13 @@ fn join(dir: &str, relative: &str) -> Option<String> {
 
 fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// The directories whose `node_modules` TypeScript looks into from `from`, a directory: it and
+/// its ancestors up to the checkout root, except those that are a `node_modules` themselves.
+fn lookup_dirs(from: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(from), |at| (!at.is_empty()).then(|| parent(at)))
+        .filter(|at| at.rsplit('/').next() != Some(NODE_MODULES))
 }
 
 /// `to` relative to the directory `from`, in the `./` or `../` form `extends` reads as a path.
@@ -224,30 +233,92 @@ enum Kind {
     Other,
 }
 
+/// A config under `node_modules`: its checkout-relative path, and whether TypeScript reads it
+/// at its real path (found by package name) where that is another one, because `node_modules`
+/// itself is a link. What it extends is then looked up from the real path. The worktree has
+/// one file for both.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Place {
+    path: String,
+    real: bool,
+}
+
 /// The configs one root `extends` reaches, read from a checkout.
 struct Chain<'a> {
     workspace: &'a Path,
     /// The checkout's `node_modules`, canonical: every file read must really be under it.
     node_modules: Option<PathBuf>,
-    /// Supplied files by checkout-relative path, with the bytes the worktree gets.
-    files: BTreeMap<String, Vec<u8>>,
+    /// `node_modules` is itself a link that leads out of the checkout: it counts as missing.
+    linked_out: bool,
+    /// The checkout-relative real path of `node_modules`: not its own when it is a link.
+    real_root: String,
+    /// Supplied files, with the bytes the worktree gets.
+    files: BTreeMap<Place, Vec<u8>>,
+    /// Every place a config was needed at, also where supplying it failed.
+    needed: std::collections::BTreeSet<Place>,
     /// Paths still being read, so a cycle is refused instead of followed.
     reading: Vec<String>,
-    /// Files read from `node_modules` (configs and manifests), against `MAX_CHAIN_FILES`.
-    reads: usize,
+    /// Files read from `node_modules` (configs and manifests) by real path, at most
+    /// `MAX_CHAIN_FILES`: one file supplied at two paths is read once.
+    read: BTreeMap<PathBuf, Vec<u8>>,
     /// Paths inspected, against `MAX_PROBES`.
     probes: usize,
 }
 
 impl<'a> Chain<'a> {
     fn new(workspace: &'a Path, root: &str) -> Self {
+        let checkout = fs::canonicalize(workspace).ok();
+        let node_modules = fs::canonicalize(workspace.join(NODE_MODULES)).ok();
+        let inside = |real: &PathBuf| {
+            checkout
+                .as_ref()
+                .is_some_and(|checkout| real != checkout && real.starts_with(checkout))
+        };
         Self {
             workspace,
-            node_modules: fs::canonicalize(workspace.join(NODE_MODULES)).ok(),
+            real_root: node_modules
+                .as_ref()
+                .zip(checkout.as_ref())
+                .and_then(|(real, checkout)| real.strip_prefix(checkout).ok())
+                .map_or_else(
+                    || NODE_MODULES.to_owned(),
+                    |real| real.to_string_lossy().into_owned(),
+                ),
+            linked_out: node_modules.as_ref().is_some_and(|real| !inside(real)),
+            node_modules: node_modules.filter(inside),
             files: BTreeMap::new(),
+            needed: std::collections::BTreeSet::new(),
             reading: vec![root.to_owned()],
-            reads: 0,
+            read: BTreeMap::new(),
             probes: 0,
+        }
+    }
+
+    /// Refuse to look into a `node_modules` that leads out of the checkout, as if it were not
+    /// there: a repository can hold such a link, and nothing outside is read for it.
+    fn installed(&self) -> Result<(), Failure> {
+        if self.linked_out {
+            return Err(Failure::Missing(
+                "node_modules is a link that leads out of the checkout, so it counts as missing"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The path under `node_modules` of a config found by package name, as a [`Place`].
+    fn found_by_name(&self, path: String) -> Place {
+        Place {
+            path,
+            real: self.real_root != NODE_MODULES,
+        }
+    }
+
+    /// The checkout-relative path TypeScript reads the config at.
+    fn read_at(&self, place: &Place) -> String {
+        match place.path.strip_prefix(NODE_MODULES) {
+            Some(inside) if place.real => format!("{}{inside}", self.real_root),
+            _ => place.path.clone(),
         }
     }
 
@@ -283,15 +354,17 @@ impl<'a> Chain<'a> {
     /// `node_modules`. The type is checked before the file is opened, so a FIFO or device is
     /// never opened.
     fn read(&mut self, relative: &str) -> Result<Vec<u8>, Failure> {
-        self.reads += 1;
-        if self.reads > MAX_CHAIN_FILES {
+        let path = self.path(relative);
+        let real = fs::canonicalize(&path)
+            .map_err(|error| Failure::Invalid(format!("{relative}: {error}")))?;
+        if let Some(bytes) = self.read.get(&real) {
+            return Ok(bytes.clone());
+        }
+        if self.read.len() == MAX_CHAIN_FILES {
             return Err(Failure::Invalid(format!(
                 "the extends chain reads more than {MAX_CHAIN_FILES} files"
             )));
         }
-        let path = self.path(relative);
-        let real = fs::canonicalize(&path)
-            .map_err(|error| Failure::Invalid(format!("{relative}: {error}")))?;
         if !self
             .node_modules
             .as_ref()
@@ -318,29 +391,34 @@ impl<'a> Chain<'a> {
         if bytes.len() as u64 > MAX_FILE_BYTES {
             return Err(too_large());
         }
+        self.read.insert(real, bytes.clone());
         Ok(bytes)
     }
 
-    /// The config file a package specifier names, at its real path. The `node_modules` of
-    /// `from_dir` and of each ancestor up to the checkout root are tried in turn, as TypeScript
-    /// does: a package directory with no config passes the lookup outward, unless its `exports`
-    /// decided it.
-    fn resolve_package(&mut self, specifier: &str, from_dir: &str) -> Result<String, Failure> {
+    /// The config file a package specifier names, at its real path.
+    fn resolve_package(&mut self, specifier: &str, from_dir: &str) -> Result<Place, Failure> {
+        let found = self.find_package(specifier, from_dir)?;
+        Ok(self.found_by_name(self.real(&found)?))
+    }
+
+    /// The config file a package specifier names, where the lookup finds it. The
+    /// `node_modules` of each of [`lookup_dirs`] is tried in turn: a package directory that
+    /// gives no config, also because its `exports` has none for the specifier, passes the
+    /// lookup outward.
+    fn find_package(&mut self, specifier: &str, from_dir: &str) -> Result<String, Failure> {
         let (name, subpath) = split_package(specifier)
             .ok_or_else(|| Failure::Invalid("is not a valid package name".into()))?;
-        let mut dir = Some(from_dir);
+        self.installed()?;
         let mut last = format!("package {name} is not in the checkout's node_modules");
-        while let Some(at) = dir {
-            dir = (!at.is_empty()).then(|| parent(at));
+        for at in lookup_dirs(from_dir) {
             let package = join(at, &format!("{NODE_MODULES}/{name}"))
                 .ok_or_else(|| Failure::Invalid("leaves the checkout".into()))?;
             if !matches!(self.kind(&package)?, Kind::Dir) {
                 continue;
             }
             match self.resolve_in(&package, subpath.as_deref(), specifier)? {
-                Lookup::Found(path) => return self.real(&path),
-                Lookup::Decided(reason) => return Err(Failure::Missing(reason)),
-                Lookup::Next(reason) => last = reason,
+                Ok(path) => return Ok(path),
+                Err(reason) => last = reason,
             }
         }
         Err(Failure::Missing(last))
@@ -363,13 +441,14 @@ impl<'a> Chain<'a> {
         Ok(format!("{NODE_MODULES}/{inside}"))
     }
 
-    /// The config `specifier` names inside one package directory.
+    /// The config `specifier` names inside one package directory, or why it has none. With
+    /// `exports`, only what they name is looked for.
     fn resolve_in(
         &mut self,
         package: &str,
         subpath: Option<&str>,
         specifier: &str,
-    ) -> Result<Lookup, Failure> {
+    ) -> Result<Result<String, String>, Failure> {
         let manifest_path = format!("{package}/package.json");
         let manifest: Option<Manifest> = match self.kind(&manifest_path)? {
             Kind::Absent => None,
@@ -416,7 +495,7 @@ impl<'a> Chain<'a> {
                 .filter(|path| path.starts_with(&format!("{package}/")))
                 .ok_or_else(|| Failure::Invalid(format!("{candidate} leaves {package}")))?;
             match self.kind(&path)? {
-                Kind::File => return Ok(Lookup::Found(path)),
+                Kind::File => return Ok(Ok(path)),
                 Kind::Absent => {}
                 Kind::Dir if directory_passes => {}
                 Kind::Dir | Kind::Other => {
@@ -424,27 +503,26 @@ impl<'a> Chain<'a> {
                 }
             }
         }
-        let reason = format!("{package} has no config file for {specifier}");
-        Ok(
-            if manifest.is_some_and(|manifest| manifest.exports.is_some()) {
-                Lookup::Decided(reason)
-            } else {
-                Lookup::Next(reason)
-            },
-        )
+        Ok(Err(format!("{package} has no config file for {specifier}")))
     }
 
     /// The file a relative `extends` names, from the config at `from`: the path itself, else
-    /// with `.json` added, as TypeScript tries them. It must stay under `node_modules`.
-    fn resolve_path(&mut self, specifier: &str, from: &str) -> Result<String, Failure> {
+    /// with `.json` added, as TypeScript tries them. It must stay under `node_modules`, also
+    /// from the path TypeScript reads `from` at.
+    fn resolve_path(&mut self, specifier: &str, from: &Place) -> Result<Place, Failure> {
+        let real = from.real;
+        let place = |path: String| Place { path, real };
         if specifier.starts_with('/') {
             return Err(Failure::Invalid("is an absolute path".into()));
         }
-        let path = join(parent(from), specifier)
+        let read = join(parent(&self.read_at(from)), specifier);
+        let path = join(parent(&from.path), specifier)
             .filter(|path| path.starts_with(&format!("{NODE_MODULES}/")))
+            .filter(|path| Some(self.read_at(&place(path.clone()))) == read)
             .ok_or_else(|| Failure::Invalid("leaves the checkout's node_modules".into()))?;
+        self.installed()?;
         match self.kind(&path)? {
-            Kind::File => return Ok(path),
+            Kind::File => return Ok(place(path)),
             Kind::Absent | Kind::Dir if !path.ends_with(".json") => {}
             Kind::Absent => return Err(Failure::Missing(format!("{path} is missing"))),
             Kind::Dir | Kind::Other => {
@@ -453,7 +531,7 @@ impl<'a> Chain<'a> {
         }
         let path = format!("{path}.json");
         match self.kind(&path)? {
-            Kind::File => Ok(path),
+            Kind::File => Ok(place(path)),
             Kind::Absent => Err(Failure::Missing(format!("{path} is missing"))),
             Kind::Dir | Kind::Other => {
                 Err(Failure::Invalid(format!("{path} is not a regular file")))
@@ -461,12 +539,14 @@ impl<'a> Chain<'a> {
         }
     }
 
-    /// Read the config at `path` and everything its `extends` reaches.
-    fn supply(&mut self, path: &str) -> Result<(), Failure> {
+    /// Read the config at `place` and everything its `extends` reaches.
+    fn supply(&mut self, place: &Place) -> Result<(), Failure> {
+        let path = place.path.as_str();
         if self.reading.iter().any(|reading| reading == path) {
             return Err(Failure::Invalid(format!("{path} extends itself")));
         }
-        if self.files.contains_key(path) {
+        self.needed.insert(place.clone());
+        if self.files.contains_key(place) {
             return Ok(());
         }
         let bytes = self.read(path)?;
@@ -479,16 +559,16 @@ impl<'a> Chain<'a> {
         let mut changed = false;
         for specifier in &extends {
             let target = if is_path(specifier) {
-                self.resolve_path(specifier, path)
+                self.resolve_path(specifier, place)
             } else {
-                self.resolve_package(specifier, parent(path))
+                self.resolve_package(specifier, parent(&self.read_at(place)))
             }
             .map_err(|failure| within(failure, &format!("{path} extends \"{specifier}\"")))?;
             self.supply(&target)?;
             if is_path(specifier) {
                 rewritten.push(specifier.clone());
             } else {
-                rewritten.push(relative(parent(path), &target));
+                rewritten.push(relative(parent(path), &target.path));
                 changed = true;
             }
         }
@@ -499,18 +579,150 @@ impl<'a> Chain<'a> {
         } else {
             bytes
         };
-        self.files.insert(path.to_owned(), bytes);
+        self.files.insert(place.clone(), bytes);
         Ok(())
+    }
+
+    /// Forward `found`, where the lookup finds a config by package name, to its real path: the
+    /// worktree has no links. Returns `false` where a config is needed at `found` itself, for a
+    /// written path. Only for when every chain is supplied: `supply` must not meet a forwarder.
+    fn forward(&mut self, found: &str, real: &str) -> bool {
+        if real != found {
+            if self.needed.iter().any(|place| place.path == found) {
+                return false;
+            }
+            let extends = relative(parent(found), real);
+            let forward = serde_json::json!({ "extends": extends }).to_string();
+            let place = Place {
+                path: found.to_owned(),
+                real: false,
+            };
+            self.files.insert(place, forward.into_bytes());
+        }
+        true
+    }
+
+    /// A path whose file would have to differ between a package name and a written path that
+    /// lead there.
+    fn contested(&self) -> Option<&str> {
+        let other = |place: &Place| Place {
+            path: place.path.clone(),
+            real: !place.real,
+        };
+        self.files
+            .iter()
+            .find(|(place, bytes)| {
+                let other = other(place);
+                self.needed.contains(&other) && self.files.get(&other) != Some(*bytes)
+            })
+            .map(|(place, _)| place.path.as_str())
+    }
+
+    /// The supplied file TypeScript finds in the worktree for a package specifier: the worktree
+    /// holds no `package.json` of a package, so only the default places count.
+    fn in_worktree(&self, specifier: &str, from: &str) -> Option<String> {
+        for at in lookup_dirs(parent(from)) {
+            let named = join(at, &format!("{NODE_MODULES}/{specifier}"))?;
+            let places = [
+                named.clone(),
+                format!("{named}.json"),
+                format!("{named}/{TSCONFIG}"),
+            ];
+            for place in places {
+                if place.ends_with(".json") && self.files.keys().any(|file| file.path == place) {
+                    return Some(place);
+                }
+            }
+        }
+        None
     }
 }
 
-/// One package directory's answer.
-enum Lookup {
-    Found(String),
-    /// Its `exports` names no config: TypeScript stops here.
-    Decided(String),
-    /// No config, and nothing stops the lookup going outward.
-    Next(String),
+/// An `extends` entry of a captured config that may reach into `node_modules`.
+struct CapturedExtends {
+    from: String,
+    specifier: String,
+    /// Reached from the root through relative `extends` alone, not through `references`.
+    own: bool,
+}
+
+/// The `extends` entries TypeScript follows itself: the root's relative ones, and those of
+/// every captured config the root reaches through relative `extends` and `references`, except
+/// a package name in a referenced project itself, which [`references`] refuses. A config that
+/// is not captured or not valid is left to TypeScript and to [`references`].
+fn captured_extends(inputs: &RetainedInputs, root: &str, config: &Value) -> Vec<CapturedExtends> {
+    let find = |path: &str| {
+        let file = inputs.config.iter().find(|file| file.path == path)?;
+        parse_jsonc(&file.bytes).filter(Value::is_object)
+    };
+    let mut entries = Vec::new();
+    // A config can be both a base and a project, whose own references count too.
+    let mut bases = std::collections::BTreeSet::from([root.to_owned()]);
+    let mut seen = bases.clone();
+    let mut projects = std::collections::VecDeque::from([(root.to_owned(), config.clone())]);
+    while let Some((project, config)) = projects.pop_front() {
+        let own = project == root;
+        // scip-typescript follows no references of a jsconfig.json project.
+        let referenced: Vec<String> = config
+            .get("references")
+            .filter(|_| root == TSCONFIG)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.get("path")?.as_str())
+            .filter(|path| !path.starts_with('/'))
+            .filter_map(|path| join(parent(&project), path))
+            .collect();
+        let mut chain = vec![(project.clone(), config)];
+        while let Some((from, config)) = chain.pop() {
+            for specifier in extends_of(&config).unwrap_or_default() {
+                let path = is_path(&specifier);
+                if path
+                    && !specifier.starts_with('/')
+                    && let Some(joined) = join(parent(&from), &specifier)
+                    && let Some((target, bytes)) = candidates(joined).into_iter().find_map(|path| {
+                        let file = inputs.config.iter().find(|file| file.path == path)?;
+                        Some((path, &file.bytes))
+                    })
+                    && let Some(config) = parse_jsonc(bytes).filter(Value::is_object)
+                    && bases.insert(target.clone())
+                {
+                    chain.push((target, config));
+                }
+                // The root's own package entries are rewritten to what they name.
+                if path || from != project {
+                    entries.push(CapturedExtends {
+                        from: from.clone(),
+                        specifier,
+                        own,
+                    });
+                }
+            }
+        }
+        for path in referenced {
+            let path = if path.ends_with(".json") {
+                path
+            } else {
+                join(&path, TSCONFIG).unwrap_or_default()
+            };
+            if let Some(config) = find(&path)
+                && seen.insert(path.clone())
+            {
+                projects.push_back((path, config));
+            }
+        }
+    }
+    entries
+}
+
+/// The files a relative `extends` can name, in TypeScript's order: the path itself, then with
+/// `.json` added. The first that exists is the one it reads.
+fn candidates(joined: String) -> Vec<String> {
+    if joined.ends_with(".json") {
+        vec![joined]
+    } else {
+        vec![joined.clone(), format!("{joined}.json")]
+    }
 }
 
 fn outside(relative: &str) -> Failure {
@@ -621,6 +833,7 @@ fn unresolved(root: &str, extends: &str, reason: &str) -> anyhow::Error {
 /// not in the checkout.
 fn resolve_root(
     rules: &mut Rules,
+    inputs: &RetainedInputs,
     root: &RootInput,
     root_path: &'static str,
     workspace: &Path,
@@ -648,6 +861,35 @@ fn resolve_root(
     }
     let mut chain = Chain::new(workspace, root_path);
     let mut rewritten = Vec::with_capacity(extends.len());
+    // `Some`: why the generated tsconfig replaces the root.
+    let replaced = |rules: &mut Rules, from: &str, specifier: &str, why: &str| {
+        let by = if from == root_path {
+            String::new()
+        } else {
+            format!("reaches {from}, which ")
+        };
+        let reason = format!(
+            "{by}extends \"{specifier}\", which {why}; the generated tsconfig.json replaces it"
+        );
+        rules.omit.push(Omission {
+            path: root_path.into(),
+            reason: reason.clone(),
+        });
+        Ok(Some(reason))
+    };
+    let failed = |rules: &mut Rules, from: &str, specifier: &str, failure: Failure| match failure {
+        Failure::Missing(reason) => replaced(
+            rules,
+            from,
+            specifier,
+            &format!("the checkout's node_modules does not hold ({reason})"),
+        ),
+        Failure::Invalid(reason) => Err(unresolved(
+            from,
+            &Value::from(specifier).to_string(),
+            &reason,
+        )),
+    };
     for specifier in &extends {
         if is_path(specifier) {
             rewritten.push(specifier.clone());
@@ -657,24 +899,89 @@ fn resolve_root(
             .resolve_package(specifier, "")
             .and_then(|target| chain.supply(&target).map(|()| target));
         match supplied {
-            Ok(target) => rewritten.push(relative("", &target)),
-            Err(Failure::Missing(reason)) => {
-                let reason = format!(
-                    "extends \"{specifier}\", which the checkout's node_modules does not hold ({reason}); the generated tsconfig.json replaces it"
-                );
-                rules.omit.push(Omission {
-                    path: root_path.into(),
-                    reason: reason.clone(),
-                });
-                return Ok(Some(reason));
-            }
-            Err(Failure::Invalid(reason)) => {
-                return Err(unresolved(
-                    root_path,
-                    &Value::from(specifier.as_str()).to_string(),
-                    &reason,
-                ));
-            }
+            Ok(target) => rewritten.push(relative("", &target.path)),
+            Err(failure) => return failed(rules, root_path, specifier, failure),
+        }
+    }
+    // Relative entries first, so that looking names up uses up none of their bounds.
+    let mut captured = captured_extends(inputs, root_path, &config);
+    captured.sort_by_key(|entry| !is_path(&entry.specifier));
+    let mut named = Vec::new();
+    for CapturedExtends {
+        from,
+        specifier,
+        own,
+    } in captured
+    {
+        let path = is_path(&specifier);
+        let written = join(parent(&from), &specifier)
+            .filter(|_| path && !specifier.starts_with('/'))
+            .filter(|written| written.split('/').any(|part| part == NODE_MODULES));
+        if path
+            && !written
+                .as_ref()
+                .is_some_and(|written| written.starts_with(&format!("{NODE_MODULES}/")))
+        {
+            // Not supplied, but a forwarding config in a nested `node_modules` must not stand
+            // for it.
+            let places = written.into_iter().flat_map(candidates);
+            chain
+                .needed
+                .extend(places.map(|path| Place { path, real: false }));
+            continue;
+        }
+        let before = chain.files.clone();
+        // A written path gets a copy whose own lookups start there: a copy at the real path has
+        // another `baseUrl`. No entry of a captured config is rewritten.
+        let supplied = if path {
+            let from = Place {
+                path: from.clone(),
+                real: false,
+            };
+            chain
+                .resolve_path(&specifier, &from)
+                .map(|at| (at.path.clone(), at))
+        } else {
+            chain
+                .find_package(&specifier, parent(&from))
+                .and_then(|found| {
+                    let real = chain.real(&found)?;
+                    Ok((found, chain.found_by_name(real)))
+                })
+        }
+        .and_then(|(found, at)| chain.supply(&at).map(|()| (found, at.path)));
+        if supplied.is_err() {
+            chain.files = before;
+            chain.reading.truncate(1);
+        }
+        match supplied {
+            // A referenced project's entry stays with TypeScript as before.
+            Err(failure) if path && own => return failed(rules, &from, &specifier, failure),
+            _ if path => {}
+            supplied => named.push((from, specifier, supplied.ok())),
+        }
+    }
+    if let Some(path) = chain.contested() {
+        let why = format!(
+            "leads to {path} by package name, where a relative path needs another copy, because node_modules is a link"
+        );
+        let name = extends.iter().find(|specifier| !is_path(specifier));
+        return replaced(rules, root_path, name.map_or("", String::as_str), &why);
+    }
+    // A name must lead TypeScript to the same config as in the checkout, or, as before, nowhere.
+    let forwarded: Vec<bool> = named
+        .iter()
+        .map(|(_, _, supplied)| {
+            supplied
+                .as_ref()
+                .is_none_or(|(found, real)| chain.forward(found, real))
+        })
+        .collect();
+    for ((from, specifier, supplied), forwarded) in named.into_iter().zip(forwarded) {
+        let found = supplied.map(|(found, _)| found);
+        if !forwarded || chain.in_worktree(&specifier, &from) != found {
+            let why = "TypeScript would not find in the run's worktree as it does in the checkout";
+            return replaced(rules, &from, &specifier, why);
         }
     }
     set_extends(&mut config, rewritten);
@@ -704,9 +1011,14 @@ fn resolve_root(
         default_only: false,
         executable: false,
     });
+    let files: BTreeMap<String, Vec<u8>> = chain
+        .files
+        .into_iter()
+        .map(|(place, bytes)| (place.path, bytes))
+        .collect();
     rules
         .generated
-        .extend(chain.files.into_iter().map(|(path, bytes)| Generated {
+        .extend(files.into_iter().map(|(path, bytes)| Generated {
             path: format!("worktree/{path}"),
             bytes,
             default_only: false,
@@ -776,7 +1088,7 @@ pub fn apply(
         }
         TsProject::Tsconfig => {
             let root = find(TSCONFIG).ok_or_else(|| missing(TSCONFIG))?;
-            let resolved = resolve_root(rules, root, TSCONFIG, workspace)?;
+            let resolved = resolve_root(rules, inputs, root, TSCONFIG, workspace)?;
             // An explicit choice leaves out the root jsconfig.json it does not use, unless the
             // tsconfig.json extends it (#822 review).
             if source == Source::Override
@@ -805,7 +1117,7 @@ pub fn apply(
                     reason: "--ts-project jsconfig.json: a generated tsconfig.json extending the root jsconfig.json replaces it".into(),
                 });
             }
-            if let Some(reason) = resolve_root(rules, root, JSCONFIG, workspace)? {
+            if let Some(reason) = resolve_root(rules, inputs, root, JSCONFIG, workspace)? {
                 return Ok(setting(
                     TsProject::Generated,
                     Some(root),
@@ -1157,12 +1469,7 @@ fn reaches(
             let Some(joined) = join(parent(&path), &specifier) else {
                 continue;
             };
-            let candidates = if joined.ends_with(".json") {
-                vec![joined]
-            } else {
-                vec![joined.clone(), format!("{joined}.json")]
-            };
-            let Some((base, bytes)) = candidates.into_iter().find_map(|candidate| {
+            let Some((base, bytes)) = candidates(joined).into_iter().find_map(|candidate| {
                 worktree_bytes(inputs, generated, &candidate).map(|bytes| (candidate, bytes))
             }) else {
                 continue;
@@ -1267,12 +1574,7 @@ impl IncludeWalk<'_> {
             let Some(joined) = join(parent(path), specifier) else {
                 continue;
             };
-            let candidates = if joined.ends_with(".json") {
-                vec![joined]
-            } else {
-                vec![joined.clone(), format!("{joined}.json")]
-            };
-            let Some((base, bytes)) = candidates.into_iter().find_map(|candidate| {
+            let Some((base, bytes)) = candidates(joined).into_iter().find_map(|candidate| {
                 worktree_bytes(self.inputs, self.generated, &candidate)
                     .map(|bytes| (candidate, bytes))
             }) else {
