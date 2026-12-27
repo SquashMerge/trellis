@@ -561,19 +561,25 @@ impl Targets {
 /// then left without a target: the other symbols alone would look like the only target.
 fn uncertain_place<S: JoinStore, I: DocumentJoinState>(
     store: &S,
-    index: &I,
+    index: &mut I,
     doc: &native::DocumentKey,
     range: &native::Range,
-    operation: &mut S::Operation,
 ) -> Result<bool> {
     if !matches!(doc.language.as_str(), "javascript" | "typescript") {
         return Ok(false);
     }
-    store.reserve_operation(operation, || {
-        index.type_uses_clone_bytes(doc, range.start, range.end)
-    })?;
-    for symbol in index.type_uses(doc, range.start, range.end)? {
-        if store.uncertain_name(doc, &symbol)? {
+    index.uncertain_place(doc, range.start, range.end, &mut |symbol| {
+        store.uncertain_name(doc, symbol)
+    })
+}
+
+/// Whether `uncertain` holds for one of the symbols used at a place.
+pub(super) fn any_symbol(
+    symbols: Option<&BTreeSet<String>>,
+    uncertain: &mut dyn FnMut(&str) -> Result<bool>,
+) -> Result<bool> {
+    for symbol in symbols.into_iter().flatten() {
+        if uncertain(symbol)? {
             return Ok(true);
         }
     }
@@ -601,8 +607,14 @@ pub(super) fn join_occurrence<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
         call,
     } = measured;
     let claim = store.claim(&proof_id, "occurrence", &fact_digest)?;
-    let uncertain =
-        roles & 1 == 0 && uncertain_place(store, index, &doc, &reference.anchor.range, operation)?;
+    // A definition that Trellis doesn't measure as a declaration (`{ open: 2 }`, `{ open }`) is
+    // stored as a use, so it is one here (#1979).
+    let declared = roles & 1 != 0
+        && matches!(
+            binding.status,
+            semantic::JoinStatus::Exact | semantic::JoinStatus::Ambiguous
+        );
+    let uncertain = !declared && uncertain_place(store, index, &doc, &reference.anchor.range)?;
     let (key, targets) = if uncertain {
         (symbol_key(&symbol, &doc), Targets::NONE)
     } else {
@@ -645,20 +657,21 @@ pub(super) fn join_occurrence<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
     } else {
         false
     };
+    // A definition at a place that Trellis doesn't measure is no use.
+    if uncertain && (roles & 1 == 0 || reference.status == semantic::JoinStatus::Exact) {
+        out.uncertain_use();
+    }
     if roles & 1 == 0 {
-        let mut site = [reference.status, call.status].contains(&semantic::JoinStatus::Exact);
+        let measured = [reference.status, call.status].contains(&semantic::JoinStatus::Exact);
         if !native_accepted {
             let gap = store.reference_gap(&reference.anchor)?;
-            if gap != ReferenceGap::None {
-                site = true;
+            // An uncertain use where Trellis measured nothing (`box["open"]()`) has no place in
+            // the index, so it is a gap of its document (#1979).
+            if gap != ReferenceGap::None || (uncertain && !measured) {
                 out.producer_reference(classify_producer_use(
                     store, index, occurrence, &targets, gap, role_sites, operation,
                 )?)?;
             }
-        }
-        // Elsewhere Trellis has no reference, call or gap that could have had the target.
-        if uncertain && site {
-            out.uncertain_use();
         }
         join_call(store, index, out, occurrence, targets, operation)?;
     }

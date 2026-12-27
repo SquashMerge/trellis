@@ -1469,6 +1469,19 @@ fn typescript_without_references_or_a_root_tsconfig_follows_none() {
     }
 }
 
+/// #1979: a root that references itself isn't free of references: scip-typescript indexes it once
+/// more. The list names it, so the run doesn't count as one of a single project.
+#[test]
+fn a_root_tsconfig_that_references_itself_is_listed() {
+    for path in [".", "./tsconfig.json"] {
+        let root = json!({"references": [{"path": path}, {"path": path}]}).to_string();
+        let plan = typescript(&[("tsconfig.json", &root)], None).unwrap();
+        let references = setting(&plan, "typescript.projectReferences");
+        assert_eq!(references["value"], json!(["tsconfig.json"]), "{path}");
+        assert_eq!(references["source"], "project");
+    }
+}
+
 /// `--ts-project generated` replaces the root config, and with it every reference: a broken
 /// reference no longer refuses.
 #[test]

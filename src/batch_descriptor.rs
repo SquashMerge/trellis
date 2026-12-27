@@ -309,8 +309,13 @@ pub struct Generation {
     )]
     pub resident_fallback: Option<ResidentFallback>,
     /// Set by a scip-typescript run whose project has no references (#1979): the names
-    /// scip-typescript made up agree between its documents. Left out by any other batch.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// scip-typescript made up agree between its documents. Left out by any other batch: a
+    /// written `false` is refused.
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        deserialize_with = "only_true"
+    )]
     pub single_project: bool,
 }
 
@@ -319,6 +324,18 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<T>, D::Error> {
     T::deserialize(deserializer).map(Some)
+}
+
+/// The value of a flag that is written only when it is set.
+fn only_true<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<bool, D::Error> {
+    if bool::deserialize(deserializer)? {
+        return Ok(true);
+    }
+    Err(serde::de::Error::custom(
+        "a flag that is not set is left out",
+    ))
 }
 
 impl Generation {

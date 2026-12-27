@@ -79,6 +79,8 @@ pub(crate) fn admit_base(
         || base_generation.origin != generation.origin
         || base_generation.trust_profile != generation.trust_profile
         || base_generation.runtime != generation.runtime
+        // The base's inherited uses were settled under its own answer (#1979).
+        || base_generation.single_project != generation.single_project
     {
         return Err(delta_base());
     }

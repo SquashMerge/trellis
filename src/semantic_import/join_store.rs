@@ -339,6 +339,15 @@ pub(super) trait DocumentJoinState: GlobalJoinReads {
         start: usize,
         end: usize,
     ) -> Result<BTreeSet<String>>;
+    /// Whether `uncertain` holds for a symbol used at the place (#1979), asked once per place:
+    /// all its occurrences get the first answer.
+    fn uncertain_place(
+        &mut self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
+        uncertain: &mut dyn FnMut(&str) -> Result<bool>,
+    ) -> Result<bool>;
     fn put_occurrence(&mut self, row: OccurrenceRow) -> Result<()>;
     fn occurrence_count(&self) -> usize;
     /// Logical clone bytes. Memory is unmetered; decoded staged rows override this.
@@ -517,8 +526,8 @@ pub(super) trait JoinStore: JoinFacts + ProofIdentities {
     /// side, so a key shared once stays suppressed in each rejoin.
     fn shared_symbol_information(&self, claim: &CapturedClaim) -> Result<bool>;
     /// Whether `symbol`, used in `document`, is a name scip-typescript made up ([`made_up_name`])
-    /// that doesn't say which code it means (#1979): the batch defines it at several places, or
-    /// the batch may come from several projects and `document` doesn't define it. Decided over
+    /// that doesn't say which code it means (#1979): the batch defines it nowhere or at several
+    /// places, or the batch may come from several projects and `document` doesn't define it. Decided over
     /// every captured claim, on every side.
     ///
     /// [`made_up_name`]: super::keys::made_up_name

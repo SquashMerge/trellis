@@ -1719,10 +1719,10 @@ impl<'a> JoinStore for StagedSide<'a> {
     }
 
     fn uncertain_name(&self, document: &native::DocumentKey, symbol: &str) -> Result<bool> {
+        self.ctx.charge(1)?;
         if !super::keys::made_up_name(symbol) {
             return Ok(false);
         }
-        self.ctx.charge(1)?;
         let definitions = self
             .ctx
             .conn
@@ -3846,9 +3846,8 @@ fn build_join<'a>(
 ) -> StagedJoin<'a> {
     let descriptor = parts.descriptor;
     let destination_rev = if shared { 0 } else { 1 };
-    let single_project = std::iter::once(descriptor)
-        .chain(parts.delta.as_ref().map(|base| &base.descriptor))
-        .all(Descriptor::single_project);
+    // A delta's base says the same (`semantic_batch::delta`).
+    let single_project = descriptor.single_project();
     let side = |reader, header, rev, side, filtered| StagedSide {
         ctx,
         reader,

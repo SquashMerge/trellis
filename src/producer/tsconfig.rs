@@ -903,6 +903,10 @@ pub fn references(inputs: &RetainedInputs, project: &Setting) -> Result<Setting>
             } else {
                 format!("{joined}/{TSCONFIG}")
             };
+            // scip-typescript indexes a root that names itself once more.
+            if target == TSCONFIG && path == TSCONFIG && !reached.contains(&target) {
+                reached.push(target.clone());
+            }
             if !seen.insert(target.clone()) {
                 continue;
             }

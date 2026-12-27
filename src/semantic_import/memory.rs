@@ -1,7 +1,7 @@
 //! In-memory `JoinStore` over fully materialized indexes.
 use super::{
     CoordinateMaps, InventoryIndex, MeasuredFacts, RoleSites, ScopedKey, TargetCallable,
-    join::SettledFacts,
+    join::{SettledFacts, any_symbol},
     join_store::{
         BasisFor, Bytes, DocumentJoinState, GlobalJoinReads, IndexedJoinStore, JoinFacts,
         JoinIndex, JoinSink, JoinStore, MethodSummary, NativeFacts, OccurrenceRow, ProofIdentities,
@@ -387,6 +387,8 @@ impl<'a> IndexedJoinStore for MemoryJoinStore<'a> {
         // counts.
         let mut raw = InventoryIndex::new(claims)?;
         raw.shared_information = shared;
+        // A definition in a document left out still makes its name uncertain (#1979).
+        raw.made_up = self.raw.made_up.clone();
         Ok(MemoryJoinStore {
             raw: RawIndex::Owned(raw),
             coordinates: self.coordinates,
@@ -409,6 +411,7 @@ pub(super) struct MemoryJoinIndex {
     declarations: BTreeMap<ScopedKey, BTreeSet<(native::DocumentKey, String)>>,
     callables: BTreeMap<(native::DocumentKey, String), TargetCallable>,
     type_uses: BTreeMap<(native::DocumentKey, usize, usize), BTreeSet<String>>,
+    uncertain_places: BTreeMap<(native::DocumentKey, usize, usize), bool>,
     occurrences: Vec<OccurrenceRow>,
     relationships: BTreeMap<(String, String), Vec<RelationshipRow>>,
     relationship_endpoints: BTreeMap<(String, String, String, String), Vec<RelationshipRow>>,
@@ -534,6 +537,22 @@ impl DocumentJoinState for MemoryJoinIndex {
             .get(&(document.clone(), start, end))
             .cloned()
             .unwrap_or_default())
+    }
+
+    fn uncertain_place(
+        &mut self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
+        uncertain: &mut dyn FnMut(&str) -> Result<bool>,
+    ) -> Result<bool> {
+        let key = (document.clone(), start, end);
+        if let Some(known) = self.uncertain_places.get(&key) {
+            return Ok(*known);
+        }
+        let found = any_symbol(self.type_uses.get(&key), uncertain)?;
+        self.uncertain_places.insert(key, found);
+        Ok(found)
     }
 
     fn put_occurrence(&mut self, row: OccurrenceRow) -> Result<()> {

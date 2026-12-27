@@ -2,8 +2,8 @@
 use super::super::join_store::{ClaimTarget, GlobalDiscoverySink, MethodSummary, RowReserve};
 use super::super::{
     discover_join_claim, emit_join_symbols, emit_type_relationships, join::SettledFacts,
-    join::join_generated_use, join_occurrence, method_target_owner_matches, scoped_key,
-    settle_join_references,
+    join::any_symbol, join::join_generated_use, join_occurrence, method_target_owner_matches,
+    scoped_key, settle_join_references,
 };
 use super::*;
 use crate::store::staging::codec;
@@ -754,6 +754,7 @@ struct DocumentIndex<'g, 'a> {
     document: native::DocumentKey,
     retained: Reservation,
     type_uses: BTreeMap<(usize, usize), BTreeSet<String>>,
+    uncertain_places: BTreeMap<(usize, usize), bool>,
     occurrences: Vec<OccurrenceRow>,
     relationships: Vec<RelationshipRow>,
     endpoints: BTreeMap<String, BTreeMap<String, Vec<usize>>>,
@@ -787,6 +788,7 @@ impl<'g, 'a> DocumentIndex<'g, 'a> {
             document: document.clone(),
             retained,
             type_uses: BTreeMap::new(),
+            uncertain_places: BTreeMap::new(),
             occurrences: Vec::new(),
             relationships: Vec::new(),
             endpoints: BTreeMap::new(),
@@ -994,6 +996,24 @@ impl DocumentJoinState for DocumentIndex<'_, '_> {
             .get(&(start, end))
             .cloned()
             .unwrap_or_default())
+    }
+    fn uncertain_place(
+        &mut self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
+        uncertain: &mut dyn FnMut(&str) -> Result<bool>,
+    ) -> Result<bool> {
+        self.check_document(&document.language, &document.path)?;
+        let key = (start, end);
+        if let Some(known) = self.uncertain_places.get(&key) {
+            return Ok(*known);
+        }
+        let found = any_symbol(self.type_uses.get(&key), uncertain)?;
+        self.retained
+            .grow(sizes::map_entries::<(usize, usize), bool>(1)?)?;
+        self.uncertain_places.insert(key, found);
+        Ok(found)
     }
     fn put_occurrence(&mut self, row: OccurrenceRow) -> Result<()> {
         self.check_document(&row.document.language, &row.document.path)?;

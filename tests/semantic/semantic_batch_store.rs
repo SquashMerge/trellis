@@ -3033,6 +3033,96 @@ fn lookup_staged_row_and_output_limits_are_typed() {
     assert_eq!(detail(&error), "lookup steps");
 }
 
+/// #1979: a definition in a document that the rejoin leaves out, because it was edited, still
+/// makes a made-up name uncertain in the others, in both join stores.
+#[test]
+fn a_made_up_name_stays_uncertain_when_a_definition_is_left_out() {
+    let symbol = "scip-typescript npm p 1.0.0 src/`A.js`/x0:open().";
+    let world = world(|root| {
+        write_files(
+            root,
+            &[
+                ("src/A.js", "function open(){ box[\"open\"](); open(); }\n"),
+                ("src/B.js", "function open(){ }\n"),
+            ],
+        )
+    });
+    let docs = vec![
+        DocSpec::new("src/A.js")
+            .occurrence(&[0, 9, 13], &[], symbol, 1)
+            .occurrence(&[0, 21, 27], &[], symbol, 0)
+            .occurrence(&[0, 32, 36], &[], symbol, 0),
+        DocSpec::new("src/B.js").occurrence(&[0, 9, 13], &[], symbol, 1),
+    ];
+    let descriptor = one_artifact_per_language(&world, vec![("javascript", docs)]);
+    write_files(
+        &world.root,
+        &[("src/B.js", "function open(){ return 1; }\n")],
+    );
+    world.republish();
+    let mutations = DestinationMutations::default();
+    let (mut admitted, sealed, _) = world
+        .join_with(&descriptor, &BatchLimits::PRODUCTION, mutations)
+        .unwrap();
+    let staged = testing::staged_publication(&mut admitted).unwrap();
+    let rejoined = world.memory_rejoin(&descriptor, mutations).unwrap();
+    assert_same_publication(&staged, &rejoined.publication, "a definition is left out");
+    assert_eq!(
+        report_tallies(sealed.report()),
+        report_tallies(&rejoined.report)
+    );
+    let own = staged
+        .coverage
+        .iter()
+        .find(|row| row.document_path == "src/A.js")
+        .unwrap();
+    assert_eq!(own.reasons.as_ref().unwrap().other, 1, "{own:?}");
+    let called: Vec<_> = staged
+        .references
+        .iter()
+        .filter(|row| row.document.path == "src/A.js" && row.range.start == 32)
+        .map(|row| row.resolution)
+        .collect();
+    assert_eq!(called, [Resolution::Unresolved]);
+}
+
+/// #1979: whether a place's names say which code they mean is decided once for the place and
+/// charged, so twice as many names at one place cost about twice as much, not four times.
+#[test]
+fn many_names_at_one_place_cost_linear_work() {
+    let used = |names: usize| {
+        let world = definitions_world();
+        let (mut uses, definitions) = definitions_docs();
+        for name in 0..names {
+            let symbol = format!("scip-typescript npm p 1.0.0 src/`C.js`/f{name}().");
+            uses = uses.occurrence(&[0, 16, 22], &[], &symbol, 0);
+        }
+        let descriptor =
+            one_artifact_per_language(&world, vec![("javascript", vec![uses, definitions])]);
+        let mut counters = BatchCounters::default();
+        let limits = BatchLimits::PRODUCTION;
+        let mut admitted = world.stage(&descriptor, &limits, &mut counters).unwrap();
+        let mut budget = LookupBudget::new(&limits);
+        join_staged(
+            &mut admitted,
+            &world.store,
+            world.store.index_baseline().unwrap(),
+            &limits,
+            &mut budget,
+            &mut counters,
+            DestinationMutations::default(),
+            &world.cancel,
+        )
+        .unwrap();
+        budget.used()
+    };
+    let [none, some, twice] = [0, 200, 400].map(used);
+    let [some, twice] = [some - none, twice - none];
+    // Each name is looked at.
+    assert!(some >= 200, "{some}");
+    assert!(twice < 3 * some, "{some} for 200 names, {twice} for 400");
+}
+
 #[test]
 fn a_new_destination_clears_the_destination_tables() {
     let world = definitions_world();

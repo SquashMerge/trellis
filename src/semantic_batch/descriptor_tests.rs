@@ -680,15 +680,23 @@ fn origin_rule_binds_job_to_generation() {
     }
 }
 
-/// #1979: `singleProject` is optional on a run, written only when it is `true`, and refused on a
+/// #1979: `singleProject` is optional on a run, never anything but `true`, and refused on a
 /// pickup, which doesn't know.
 #[test]
 fn a_run_may_say_that_it_is_of_one_project() {
-    let with = |origin: &str| {
+    let with_value = |origin: &str, single: Value| {
         let mut generation = generation_json(origin);
-        generation["singleProject"] = json!(true);
+        generation["singleProject"] = single;
         with_generation(generation)
     };
+    for origin in ["trellisRun", "ownerPickup"] {
+        for single in [json!(false), Value::Null, json!(1)] {
+            let value = with_value(origin, single);
+            let refused = Descriptor::parse(&descriptor_bytes(&value)).unwrap_err();
+            assert_eq!(admission_detail(refused), "closed descriptor", "{value}");
+        }
+    }
+    let with = |origin: &str| with_value(origin, json!(true));
     let value = with("trellisRun");
     let run = Descriptor::parse(&descriptor_bytes(&value)).unwrap();
     assert_eq!(serde_json::to_value(&run).unwrap(), value);

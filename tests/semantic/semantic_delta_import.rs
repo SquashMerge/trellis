@@ -821,12 +821,12 @@ fn use_resolution(world: &World, pin: IndexPin, path: &str, spelling: &str) -> S
 
 /// A use of a made-up name keeps its place and loses its target, proven or ruled out, when the
 /// name doesn't say which code it means: with several projects, unless its own document defines
-/// it, and with several definitions, always, even where Trellis measures only one of them as a
+/// it, and with no definition or several, always, even where Trellis measures only one of them as a
 /// declaration. A target from another claim at the place is lost with it, and so is a
 /// relationship. The run's report counts the uses.
 #[test]
 fn a_made_up_name_that_does_not_say_which_code_it_means_has_no_target() {
-    use SemanticResolution::{External, Resolved, Unresolved};
+    use SemanticResolution::{Resolved, Unresolved};
     /// An artifact, the resolutions of the call of `one` in `src/d.js` and in `src/u.js` and of
     /// `plain`, and how many uses lose their target (with several projects also that of `Base`).
     struct Case {
@@ -891,9 +891,11 @@ fn a_made_up_name_that_does_not_say_which_code_it_means_has_no_target() {
             ..SEVERAL
         },
         Case {
+            // The file with the definition may not be part of the project.
             name: "one project, not defined",
             defined: false,
-            expected: [External, External, Resolved],
+            expected: [Unresolved, Unresolved, Resolved],
+            uncertain: 2,
             ..ONE
         },
     ];
@@ -965,6 +967,136 @@ fn a_delta_that_repeats_a_made_up_name_equals_a_full_import() {
         let full = world.import(&full(again)).unwrap();
         testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB)
             .unwrap_or_else(|error| panic!("step {step}: {error:#}"));
+    }
+}
+
+/// A token that the producer calls a definition is stored as a use where Trellis has no
+/// declaration, as the key of `{ open: 2 }` and the shorthand `{ open }`. When its made-up name is
+/// also that of a declaration, it isn't a use of that one, nor of anything else named there.
+#[test]
+fn a_definition_stored_as_a_use_takes_no_target_from_an_uncertain_name() {
+    let beside = "scip-typescript npm p 1.0.0 src/`p.js`/open().";
+    for (second, shorthand) in [("open: 2", false), ("open", true)] {
+        let text = format!("const k1 = {{ open(){{ return 1; }} }};\nconst k2 = {{ {second} }};\n");
+        let files = [("src/d.js", &*text), ("src/p.js", "function open(){ }\n")];
+        let world = world_of(&files, "javascript");
+        let mut own = DocSpec::new("src/d.js")
+            .occurrence(&[0, 13, 17], &[], MADE_UP, 1)
+            .occurrence(&[1, 13, 17], &[], MADE_UP, 1);
+        if shorthand {
+            own = own.occurrence(&[1, 13, 17], &[], beside, 0);
+        }
+        let docs = [
+            own,
+            DocSpec::new("src/p.js")
+                .occurrence(&[0, 9, 13], &[], beside, 1)
+                .symbol(beside, 17, &[]),
+        ];
+        let run = made_up_run(&world, &docs, true, None);
+        let pin = world.import(&run).unwrap();
+        let snapshot = world.store.semantic_at(pin).unwrap();
+        let start = text.rfind("open").unwrap();
+        let found: Vec<_> = snapshot
+            .references
+            .iter()
+            .filter(|row| row.document.path == "src/d.js" && row.range.start == start)
+            .collect();
+        assert_eq!(found.len(), 1, "{second}: {:?}", snapshot.references);
+        assert_eq!(
+            found[0].resolution,
+            SemanticResolution::Unresolved,
+            "{second}"
+        );
+        assert!(found[0].declared_target.is_none() && found[0].candidates.is_empty());
+        let report = report_languages(&world, pin, &run);
+        assert_eq!(
+            report[0]["uncertainUses"],
+            1 + u64::from(shorthand),
+            "{second}: {report}"
+        );
+    }
+}
+
+/// The coverage state of `path` and its count of uses that Trellis has no place for.
+fn other_gaps(world: &World, pin: IndexPin, path: &str) -> (CoverageState, u64) {
+    let snapshot = world.store.semantic_at(pin).unwrap();
+    let row = snapshot
+        .coverage
+        .iter()
+        .find(|row| row.document_path == path)
+        .unwrap();
+    (row.state, row.reasons.as_ref().map_or(0, |r| r.other))
+}
+
+/// Trellis measures no reference and no call at the string in `box["open"]()`. A use of a made-up
+/// name there, whose target nobody knows, is a gap of its file: after the run, after a native edit
+/// of another file, and when a delta inherits the file. A use of a certain name is none.
+#[test]
+fn an_uncertain_use_without_a_measured_place_is_a_gap_of_its_file() {
+    let uses = "function use(box){ box[\"open\"](); }\n";
+    for (symbol, expected) in [
+        (MADE_UP, (CoverageState::Partial, 1)),
+        (PLAIN, (CoverageState::Complete, 0)),
+    ] {
+        let files = [MADE_UP_FILES[0], MADE_UP_FILES[1], ("src/u.js", uses)];
+        let world = world_of(&files, "javascript");
+        let docs = [
+            made_up_definitions(&[]),
+            DocSpec::new("src/p.js")
+                .occurrence(&[0, 9, 14], &[], PLAIN, 1)
+                .symbol(PLAIN, 17, &[]),
+            DocSpec::new("src/u.js").occurrence(&[0, 23, 29], &[], symbol, 0),
+        ];
+        let run = made_up_run(&world, &docs, false, None);
+        let pin = world.import(&run).unwrap();
+        assert_eq!(other_gaps(&world, pin, "src/u.js"), expected, "{symbol}");
+        let report = report_languages(&world, pin, &run);
+        assert_eq!(report[0]["uncertainUses"], expected.1, "{report}");
+        let plain = format!("{}// edited\n", MADE_UP_FILES[1].1);
+        world.edit(&[("src/p.js", Some(&plain))]);
+        let head = world.head();
+        assert_eq!(other_gaps(&world, head, "src/u.js"), expected, "{symbol}");
+        let reemitted = BTreeSet::from(["src/p.js".to_owned()]);
+        let delta = made_up_run(&world, &docs[1..2], false, Some(reemitted));
+        let pin = world.import(&delta).unwrap();
+        assert_eq!(other_gaps(&world, pin, "src/u.js"), expected, "{symbol}");
+    }
+}
+
+/// Rule 2: a delta whose generation says something else about the number of projects is refused,
+/// also when it re-emits only a file that has nothing to do with a made-up name: the inherited
+/// uses keep the targets that the base's own answer gave them.
+#[test]
+fn a_delta_says_the_same_as_its_base_about_the_number_of_projects() {
+    for single in [true, false] {
+        let world = world_of(&MADE_UP_FILES, "javascript");
+        let [plain, uses] = made_up_uses("scip-typescript npm p 1.0.0 src/`p.js`/Base#", None);
+        let docs = [made_up_definitions(&[]), plain.clone(), uses];
+        let base = world
+            .import(&made_up_run(&world, &docs, single, None))
+            .unwrap();
+        let expected = if single {
+            SemanticResolution::Resolved
+        } else {
+            SemanticResolution::Unresolved
+        };
+        assert_eq!(use_resolution(&world, base, "src/u.js", "one"), expected);
+        world.edit(&[(
+            "src/p.js",
+            Some(&format!("{}// edited\n", MADE_UP_FILES[1].1)),
+        )]);
+        let delta = |single: bool| {
+            let reemitted = BTreeSet::from(["src/p.js".to_owned()]);
+            made_up_run(
+                &world,
+                std::slice::from_ref(&plain),
+                single,
+                Some(reemitted),
+            )
+        };
+        assert_delta_base(world.import(&delta(!single)));
+        let same = world.import(&delta(single)).unwrap();
+        assert_eq!(use_resolution(&world, same, "src/u.js", "one"), expected);
     }
 }
 

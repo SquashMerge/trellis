@@ -349,6 +349,13 @@ fn assert_unproven_list(section: &serde_json::Value) {
     assert!(reasons.contains(&"unprovenSites".into()), "{section}");
 }
 
+/// How many files the uses of a list of callers leave out because no evidence covers them.
+fn files_not_checked(section: &serde_json::Value) -> u64 {
+    let uses = &section["meta"]["native"]["incoming"]["uses"];
+    assert!(uses.is_object(), "{section}");
+    uses["filesNotChecked"].as_u64().unwrap_or(0)
+}
+
 /// The referenced projects of each layout; none is one project.
 const NUMBERED_PROJECTS: [&[&str]; 3] = [&["text", "shapes"], &["shapes", "text"], &[]];
 
@@ -426,10 +433,9 @@ fn typescript_numbered_names(projects: &[&str], availability: Availability) -> O
         )
     });
     assert_eq!(reply["outcome"], "imported", "{reply}");
-    // In `shapes`, `Box` three times, `open` and `make`; Trellis measures no reference in
-    // `["open"]`. In `text`, the names of the two class expressions: scip-typescript calls them
-    // uses, of names that it defines nowhere.
-    let uncertain = if one_project { 0 } else { 7 };
+    // In `text`, the names of the two class expressions: scip-typescript calls them uses, of names
+    // that it defines nowhere. In `shapes`, `Box` three times, `open` twice and `make`.
+    let uncertain = if one_project { 2 } else { 8 };
     assert_eq!(reply["coverage"]["uncertainUses"], uncertain, "{reply}");
 
     let mut mcp = crate::producer_auto::Mcp::handshake(crate::producer_auto::Mcp::start_in(
@@ -472,7 +478,18 @@ fn typescript_numbered_names(projects: &[&str], availability: Availability) -> O
         let section = callers(name);
         let uses = foreign(&section, "use").len();
         assert_eq!(uses, usize::from(one_project && right), "{name}: {section}");
+        // Trellis measures no reference in `["open"]`, so an uncertain one is a gap of `shapes`.
+        assert_eq!(
+            files_not_checked(&section),
+            u64::from(!one_project),
+            "{name}: {section}"
+        );
     }
+    let late = "packages/shapes/src/index.ts::late".into();
+    let answer = crate::producer_auto::explored(&mut mcp, &late, "callees");
+    let calls = &answer["data"]["sections"][0]["rows"];
+    assert_eq!(calls.as_array().unwrap().len(), 1, "{answer}");
+    assert!(!calls.to_string().contains("packages/text"), "{answer}");
     Some(())
 }
 
@@ -572,6 +589,79 @@ fn scip_typescript_repeated_numbered_name_is_unproven() {
 #[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
 fn scip_typescript_repeated_numbered_name_is_unproven_strict() {
     assert!(typescript_repeated_numbered_name(Availability::Required).is_some());
+}
+
+/// #1979: the one project may leave out the file with the definition, as `include` does here with
+/// `data.ts`. The use of the numbered method then still doesn't point outside the checkout: its
+/// call stays in the callers without a target, and the file with `["open"]` isn't checked.
+fn typescript_numbered_name_not_included(availability: Availability) -> Option<()> {
+    let checkout = support::start_checkout(
+        |root| {
+            std::fs::create_dir(root.join(".git")).unwrap();
+            for (path, text) in [
+                (
+                    "data.ts",
+                    "export const box = { Box: class Box { open() { return 1; } } };\n",
+                ),
+                (
+                    "use.ts",
+                    "import { box } from \"./data\";\n\
+                     export function dot() { return new box.Box().open(); }\n\
+                     export function bracket() { return new box.Box()[\"open\"](); }\n",
+                ),
+                ("tsconfig.json", r#"{"include": ["use.ts"]}"#),
+            ] {
+                std::fs::write(root.join(path), text).unwrap();
+            }
+        },
+        &[],
+    );
+    let plan = availability.resolve(
+        "scip-typescript",
+        real::plan(&checkout, "scip-typescript", "restricted", &[]),
+    )?;
+    let hash = plan["planSha256"].as_str().unwrap().to_owned();
+    let output = real::producer_command(
+        &checkout,
+        "run",
+        "scip-typescript",
+        &["--trust", "restricted", "--plan-sha256", &hash],
+    )
+    .output()
+    .unwrap();
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["outcome"], "imported", "{reply}");
+    // `Box` and `open` in both functions.
+    assert_eq!(reply["coverage"]["uncertainUses"], 4, "{reply}");
+    let mut mcp = crate::producer_auto::Mcp::handshake(crate::producer_auto::Mcp::start_in(
+        &checkout,
+        &[],
+        checkout.temp.path().join("mcp.stderr"),
+    ));
+    let section = &callers_section(&mut mcp, "data.ts::box::Box::open");
+    let calls: Vec<_> = section["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["type"] == "incoming_call")
+        .collect();
+    assert_eq!(calls.len(), 1, "{section}");
+    assert_eq!(calls[0]["row"]["bindingMatch"], "noTarget", "{section}");
+    assert_unproven_list(section);
+    // `use.ts`, and `data.ts`, which the project leaves out.
+    assert_eq!(files_not_checked(section), 2, "{section}");
+    Some(())
+}
+
+#[test]
+fn scip_typescript_numbered_name_of_a_file_not_included_is_unproven() {
+    typescript_numbered_name_not_included(Availability::SkipIfUnavailable);
+}
+
+#[test]
+#[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
+fn scip_typescript_numbered_name_of_a_file_not_included_is_unproven_strict() {
+    assert!(typescript_numbered_name_not_included(Availability::Required).is_some());
 }
 
 /// #799: a root `tsconfig.json` that `extends` an npm package runs, whether the package is
