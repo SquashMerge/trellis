@@ -66,6 +66,26 @@ When a Rust file belongs to more than one module (for example via `#[path]`), `r
 
 In `const load = function inner() { … }`, the calls belong to `inner`, and nothing links it to `load`. Callees of `load` are empty and callers stop at `inner`, and both answers can still say `complete` ([#1886](https://github.com/SquashMerge/trellis/issues/1886)).
 
+### TypeScript without installed packages
+
+Trellis runs `scip-typescript` in a copy of the checkout without the installed packages from `node_modules`. When a missing package provides an argument's type, TypeScript can treat the argument as `any` and select a different overload. Trellis can then show a wrong target as proven ([#2004](https://github.com/SquashMerge/trellis/issues/2004)):
+
+```ts
+import { limit } from "relay"; // a number in the installed package
+class TextRange { open() {} }
+class NumberRange { open() {} }
+declare function range(from: string): TextRange;
+declare function range(from: number): NumberRange;
+range(limit).open(); // points to NumberRange.open with the package, to TextRange.open without it
+```
+
+Missing packages can also change what an import leads to:
+
+- **Fallback lists:** with `"imports": { "#t": ["some-package", "./src/local.ts"] }` in `package.json`, `#t` can lead to `./src/local.ts` in Trellis, although it leads to `some-package` when that package is installed.
+- **`declare module` patterns:** if the checkout and a package both declare a pattern such as `*.svg`, a use can point to the checkout's declaration in Trellis, and to the package's declaration when TypeScript also reads that package's types.
+
+In JavaScript, `scip-typescript` can point a call through `const f = require("./f")` to the variable `f` instead of the function. This can happen with or without installed packages.
+
 ### Nested Cargo workspaces
 
 A Cargo workspace inside the repository outside the root workspace is analyzed alone. `path` dependencies leading outside it are not resolved by `rust-analyzer`, so calls across them get no semantic target. At most 16 nested workspaces are covered per run; the rest stay syntax-only ([#1636](https://github.com/SquashMerge/trellis/issues/1636)).
