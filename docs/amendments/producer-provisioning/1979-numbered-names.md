@@ -1,9 +1,9 @@
 # Amendment (#1979): names that scip-typescript makes up
 
 - **Issue:** [#1979](https://github.com/SquashMerge/trellis/issues/1979)
-- **Owner ruling:** none yet; the supervisor scheduled the fix for 0.3 on 2026-12-27, recorded on [#1979](https://github.com/SquashMerge/trellis/issues/1979)
+- **Owner ruling:** "yes" to this text (owner, 2026-12-27)
 - **Date:** 2026-12-27
-- **Ratification:** proposed, pending the owner's approval
+- **Ratification:** ratified under the owner's ruling above, after both reviewers approved this text
 - **Amends:** [Project settings](../../semantic-evidence/producer-provisioning.md#project-settings), [Coverage reasons (#520)](../../semantic-evidence/contract-v1.md#coverage-reasons-520), [the header of the other uses (#1966)](../mcp-readonly-pilot-contract/1966-uses-in-callers.md#the-header), [Searched documents and gaps (#1688)](../mcp-readonly-pilot-contract/1688-reference-completeness.md#searched-documents-and-gaps)
 
 **The problem.** scip-typescript makes up a name for some code: a property of an object literal
