@@ -1,9 +1,9 @@
 # Amendment (#1972): the installed block says what `complete` doesn't cover
 
 - **Issue:** [#1972](https://github.com/SquashMerge/trellis/issues/1972)
-- **Owner ruling:** see Ratification.
+- **Owner ruling:** "yes, same terms for the new order and words" (owner, 2026-12-26), which means the terms of [#1966](1966-uses-in-callers.md): the text may be merged once the supervisor and both reviewers approve it.
 - **Date:** 2026-12-26
-- **Ratification:** proposed, pending the owner's approval
+- **Ratification:** ratified under the owner's ruling above, after the supervisor and both reviewers approved this text
 - **Amends:** [#1744 usage text](1744-usage-text.md#amendment-1744-usage-text-for-explore-search-and-show)
 
 `trellis install` writes a block that says "A list with status `complete` needs no grep." An agent

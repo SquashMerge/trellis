@@ -1,9 +1,9 @@
 # Amendment (#1972): a call list says on every page how the whole list stands, and why
 
 - **Issue:** [#1972](https://github.com/SquashMerge/trellis/issues/1972)
-- **Owner ruling:** the owner agreed on 2026-12-26 to the order below and to the words `complete`, `listed` and `gaps`, both for 0.3.
+- **Owner ruling:** "yes I agree with the new order and replacing partial" (owner, 2026-12-26). On the text below: "yes, same terms for the new order and words" (owner, 2026-12-26), which means the terms of [#1966](1966-uses-in-callers.md): it may be merged once the supervisor and both reviewers approve it.
 - **Date:** 2026-12-26
-- **Ratification:** proposed, pending the owner's approval
+- **Ratification:** ratified under the owner's ruling above, after the supervisor and both reviewers approved this text
 - **Amends:** [#1674 the summary](1674-answer-completeness.md#the-summary), [#1674 labels](1674-answer-completeness.md#labels), [#1700 completeness of a page](1700-call-list-paging.md#completeness-of-a-page), [#1744 callers and callees](1744-explore-parity.md#callers-and-callees), [#1795 the text](1795-textual-completeness.md#amendment-1795-a-textual-status-for-incoming-calls), [#1790 the marker](1790-list-status-on-first-row.md#the-marker), [#1852 warnings](1852-short-compact-answers.md#warnings-are-codes), [#1852 metadata](1852-short-compact-answers.md#metadata), [#1855 stopping at a closure](1855-graph-through-closures.md#stopping-at-a-closure), [#1856 Explore](1856-references-no-file.md#explore), [#1690 Explore and the graph](1690-producer-call-rows.md#explore-and-the-graph), [#1638 shared paths](1638-incoming-omits-points-elsewhere.md#amendment-1638-incoming-calls-leave-out-pointselsewhere-callers-by-default), [#1966 what stays the same](1966-uses-in-callers.md#what-stays-the-same), [Decision 0012, point 4](../../semantic-evidence/decisions/0012-incoming-calls-syntax-tier.md#decision)
 
 Until now, a page of calls with more calls after it could never say `complete`. It said `partial`,
