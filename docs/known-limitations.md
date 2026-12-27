@@ -62,6 +62,14 @@ Sequence still treats **every** Rust macro as a boundary (even macros measured f
 
 When a Rust file belongs to more than one module (for example via `#[path]`), `rust-analyzer` resolves calls in that file for one module only. Callers of a function reached through another module can therefore miss that call and still report `complete` ([#1819](https://github.com/SquashMerge/trellis/issues/1819)).
 
+### JavaScript calls that run another file than the type checker picks
+
+Trellis checks only for the indexed JavaScript file in the same directory, with the same base name and the matching suffix: `.js` for `.ts` or `.tsx`, `.mjs` for `.mts`, `.cjs` for `.cts`. If the type checker picks a TypeScript target and the program runs JavaScript elsewhere, Trellis can count the call as proved to go to the TypeScript target. Examples: `foo.js` beside `foo/index.ts`, or a package whose `types` name `src/index.ts` and whose `main` names `lib/index.js`. The call can then be missing from the callers of the JavaScript function, although the status is `complete`, and a rule about either function can give the wrong answer ([#2005](https://github.com/SquashMerge/trellis/issues/2005)).
+
+### Constructors with a quoted name
+
+Trellis doesn't recognize a JavaScript or TypeScript constructor whose name is in quotes, `"constructor"() {}`. A call that creates such an object can be missing from a `complete` list of callers, and a rule that forbids calls of the class can say `conforms` ([#2005](https://github.com/SquashMerge/trellis/issues/2005)).
+
 ### Named function expressions in JavaScript and TypeScript
 
 In `const load = function inner() { … }`, the calls belong to `inner`, and nothing links it to `load`. Callees of `load` are empty and callers stop at `inner`, and both answers can still say `complete` ([#1886](https://github.com/SquashMerge/trellis/issues/1886)).

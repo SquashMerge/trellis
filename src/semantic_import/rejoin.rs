@@ -135,7 +135,8 @@ impl RejoinResult {
         )?;
         let captured_store = MemoryJoinStore::new(&raw_index, &coordinates, &r1, captured_sources);
         let destination_store =
-            MemoryJoinStore::new(&raw_index, &coordinates, &r2, destination_sources);
+            MemoryJoinStore::new(&raw_index, &coordinates, &r2, destination_sources)
+                .with_captured(captured_sources);
         rejoin_with_stores(
             inventory,
             captured_native,

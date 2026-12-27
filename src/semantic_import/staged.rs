@@ -481,6 +481,8 @@ struct DocGroup {
     /// The declarations' ranges as a containment index, built on first use (only a producer
     /// reference's owner asks). Its bytes are prepaid in the group's retained charge.
     declaration_spans: std::cell::OnceCell<super::measured::ContainmentIndex>,
+    /// The TypeScript source's ambient parts, parsed on first use (#2005).
+    ambient: std::cell::OnceCell<std::rc::Rc<[std::ops::Range<usize>]>>,
     declaration_names: BTreeSet<(usize, usize, String)>,
     call_ids: BTreeMap<String, Vec<usize>>,
     reference_ids: BTreeMap<String, Vec<usize>>,
@@ -559,6 +561,7 @@ impl DocGroup {
             reference_gaps: std::cell::OnceCell::new(),
             callee_gaps: std::cell::OnceCell::new(),
             declaration_spans: std::cell::OnceCell::new(),
+            ambient: std::cell::OnceCell::new(),
             declaration_names,
             call_ids,
             reference_ids,
@@ -1249,6 +1252,35 @@ impl JoinFacts for StagedSide<'_> {
 
     fn source_set_id(&self) -> &str {
         &self.header.source_set.id
+    }
+
+    fn ambient_ranges(
+        &self,
+        document: &native::DocumentKey,
+    ) -> Result<std::rc::Rc<[std::ops::Range<usize>]>> {
+        let group = self.require_group(document)?;
+        if let Some(ranges) = group.ambient.get() {
+            return Ok(ranges.clone());
+        }
+        let ranges: std::rc::Rc<[_]> =
+            crate::indexer_ts::ambient_ranges(&document.path, group.text.as_bytes())?.into();
+        self.charge_reference_work(1 + ranges.len())?;
+        Ok(group.ambient.get_or_init(|| ranges).clone())
+    }
+
+    fn captured_with(&self, caller: &native::DocumentKey, path: &str) -> Result<bool> {
+        self.ctx.charge(1)?;
+        // A stage with inherited documents has its base's whole list: both admissions check it.
+        Ok(self
+            .ctx
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM sources WHERE language=?1 AND path=?2 UNION ALL \
+                 SELECT 1 FROM base_documents b WHERE b.language=?1 AND b.path=?2 \
+                 AND EXISTS(SELECT 1 FROM sources s JOIN coverage c ON c.source_ord=s.ord \
+                            WHERE s.language=?1 AND s.path=?3 AND c.inherited=1)",
+            )?
+            .exists(params![caller.language, path, caller.path])?)
     }
 
     fn join(
@@ -2464,6 +2496,22 @@ impl StagedJoin<'_> {
         if self.copies_disqualified()? {
             return Ok(false);
         }
+        // A JavaScript file added or removed beside a TypeScript one changes what a JavaScript
+        // call into that one proves (#2005), and no claim names it. So the inherited
+        // JavaScript documents are settled.
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO delta_affected SELECT c.source_ord FROM coverage c \
+             JOIN sources s ON s.ord=c.source_ord WHERE c.inherited=1 AND s.language='javascript' \
+             AND EXISTS(SELECT 1 FROM ( \
+                 SELECT n.path FROM sources n WHERE n.language='javascript' AND NOT EXISTS( \
+                     SELECT 1 FROM base_documents b WHERE b.language=n.language AND b.path=n.path) \
+                 UNION ALL \
+                 SELECT b.path FROM base_documents b WHERE b.language='javascript' AND NOT EXISTS( \
+                     SELECT 1 FROM sources n WHERE n.language=b.language AND n.path=b.path) \
+             ) x JOIN sources t ON t.language='typescript' \
+               AND t.path IN (substr(x.path,1,length(x.path)-2)||'ts',substr(x.path,1,length(x.path)-2)||'tsx')); \
+             DELETE FROM scratch.delta_copy_candidates WHERE source_ord IN (SELECT source_ord FROM delta_affected);",
+        )?;
         // The set is optional work: it is held against the scan's own allowance, never the
         // batch's live budget, and a set past that allowance copies nothing.
         let allowance = crate::store::staging::scan_allowance();

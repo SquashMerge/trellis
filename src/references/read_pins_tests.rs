@@ -57,6 +57,7 @@ fn bind_the_call(snapshot: &mut Snapshot, metadata: BTreeMap<String, Value>) {
             call_id: Some(call.id.clone()),
             type_role: false,
             direct: true,
+            constructor: false,
             outcome: SemanticOutcome::Internal(model, go),
             basis_site: true,
             provenance_id: "binding".into(),

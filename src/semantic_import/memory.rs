@@ -40,8 +40,12 @@ pub(super) struct MemoryJoinStore<'a> {
     coordinates: &'a CoordinateMaps,
     measured: &'a MeasuredFacts<'a>,
     sources: &'a BTreeMap<native::DocumentKey, Vec<u8>>,
+    /// The captured revision's sources, on both sides of a rejoin.
+    captured: &'a BTreeMap<native::DocumentKey, Vec<u8>>,
     /// [`JoinStore::has_unclaimed_source`] by language, once computed.
     unread: std::cell::RefCell<BTreeMap<String, bool>>,
+    /// [`JoinFacts::ambient_ranges`] by path, once parsed.
+    ambient: std::cell::RefCell<BTreeMap<String, std::rc::Rc<[std::ops::Range<usize>]>>>,
 }
 
 impl<'a> MemoryJoinStore<'a> {
@@ -56,8 +60,19 @@ impl<'a> MemoryJoinStore<'a> {
             coordinates,
             measured,
             sources,
+            captured: sources,
             unread: Default::default(),
+            ambient: Default::default(),
         }
+    }
+
+    /// The store of a rejoin's destination, whose batch was captured with the sources `captured`.
+    pub(super) fn with_captured(
+        mut self,
+        captured: &'a BTreeMap<native::DocumentKey, Vec<u8>>,
+    ) -> Self {
+        self.captured = captured;
+        self
     }
 }
 
@@ -123,6 +138,31 @@ impl JoinFacts for MemoryJoinStore<'_> {
 
     fn source_set_id(&self) -> &str {
         &self.measured.native.revision.source_set_id
+    }
+
+    fn ambient_ranges(
+        &self,
+        document: &native::DocumentKey,
+    ) -> Result<std::rc::Rc<[std::ops::Range<usize>]>> {
+        if let Some(ranges) = self.ambient.borrow().get(&document.path) {
+            return Ok(ranges.clone());
+        }
+        let source = self
+            .bytes_of(document)?
+            .context("missing TypeScript source")?;
+        let ranges: std::rc::Rc<[_]> =
+            crate::indexer_ts::ambient_ranges(&document.path, &source)?.into();
+        self.ambient
+            .borrow_mut()
+            .insert(document.path.clone(), ranges.clone());
+        Ok(ranges)
+    }
+
+    fn captured_with(&self, caller: &native::DocumentKey, path: &str) -> Result<bool> {
+        Ok(self.captured.contains_key(&native::DocumentKey {
+            path: path.to_owned(),
+            ..caller.clone()
+        }))
     }
 
     fn join(
@@ -381,7 +421,9 @@ impl<'a> IndexedJoinStore for MemoryJoinStore<'a> {
             coordinates: self.coordinates,
             measured: self.measured,
             sources: self.sources,
+            captured: self.captured,
             unread: Default::default(),
+            ambient: Default::default(),
         })
     }
 

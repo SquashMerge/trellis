@@ -3428,13 +3428,15 @@ impl EvidenceResponse {
             match direction {
                 GraphDirection::Callers => {
                     if let Some(name) = subject.lookup_key.as_deref() {
-                        names
-                            .entry((
-                                subject.document.source_set_id.as_str(),
-                                subject.document.language.as_str(),
-                            ))
-                            .or_default()
-                            .push(Probe::Reference(name));
+                        // #2005: a use can be in either of JavaScript and TypeScript.
+                        for language in
+                            crate::semantic_records::language_group(&subject.document.language)
+                        {
+                            names
+                                .entry((subject.document.source_set_id.as_str(), *language))
+                                .or_default()
+                                .push(Probe::Reference(name));
+                        }
                     }
                 }
                 GraphDirection::Callees => {

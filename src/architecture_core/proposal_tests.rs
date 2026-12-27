@@ -505,6 +505,7 @@ fn semantic_evidence_is_dropped_into_changed_documents_and_kept_bindings_are_pos
             call_id: None,
             type_role: false,
             direct: true,
+            constructor: false,
             outcome: SemanticOutcome::Internal(target, sid(input, target)),
             basis_site: true,
             provenance_id: id.into(),

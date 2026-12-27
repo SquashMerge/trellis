@@ -219,11 +219,11 @@ impl CallSemantic {
     }
 
     /// #724: a fresh binding the graph would traverse directly (`boundaryReason:"none"`)
-    /// whose located target is not `selected`. A dispatch boundary, a stale or possibly
+    /// whose located target is none of `selected`. A dispatch boundary, a stale or possibly
     /// stale binding and a binding without a located target never qualify.
-    pub fn bound_elsewhere(&self, selected: &str) -> bool {
+    pub fn bound_elsewhere(&self, selected: &[String]) -> bool {
         self.fresh_direct_target()
-            .is_some_and(|target| target != selected)
+            .is_some_and(|target| !selected.iter().any(|own| own == target))
     }
 
     /// #1674: a fresh binding whose target is certain, direct or external: the call is proven
@@ -277,15 +277,18 @@ impl BindingMatch {
         Self::NoTarget,
     ];
 
-    pub fn of(bound: Option<&CallSemantic>, selected: &str) -> Self {
+    pub fn of(bound: Option<&CallSemantic>, selected: &[String]) -> Self {
         let Some(bound) = bound else {
             return Self::NoTarget;
         };
-        if bound.fresh_direct_target() == Some(selected) {
+        if bound
+            .fresh_direct_target()
+            .is_some_and(|target| selected.iter().any(|own| own == target))
+        {
             return Self::BoundHere;
         }
         match &bound.binding.declared_target {
-            Some(sem::Target::Internal { syntax_id, .. }) if syntax_id == selected => {
+            Some(sem::Target::Internal { syntax_id, .. }) if selected.contains(syntax_id) => {
                 Self::PointsHere
             }
             Some(_) => Self::PointsElsewhere,
@@ -295,7 +298,7 @@ impl BindingMatch {
 
     /// #1674: how a listed caller counts in an answer's completeness: a bound site (`true`),
     /// an unproven one (`false`), or neither, when its fresh binding proves another target.
-    pub fn site(bound: Option<&CallSemantic>, selected: &str) -> Option<bool> {
+    pub fn site(bound: Option<&CallSemantic>, selected: &[String]) -> Option<bool> {
         match Self::of(bound, selected) {
             Self::BoundHere => Some(true),
             Self::PointsElsewhere if bound.is_some_and(CallSemantic::proves_target) => None,
@@ -306,7 +309,7 @@ impl BindingMatch {
     /// #1946: what is known of an unproven site's binding. One that isn't current is `Stale`
     /// whatever its tag. A tag that names a declaration holds only with a dispatch boundary
     /// and a located target: the checker sees that declaration, and another body may run.
-    pub fn unproven(bound: Option<&CallSemantic>, selected: &str) -> UnprovenBinding {
+    pub fn unproven(bound: Option<&CallSemantic>, selected: &[String]) -> UnprovenBinding {
         let Some(binding) = bound else {
             return UnprovenBinding::NoTarget;
         };
@@ -325,7 +328,7 @@ impl BindingMatch {
 
     /// #1972: a listed caller's group in the list: proven here, a fresh binding here that
     /// another body may answer, nothing current or no target, and a fresh binding elsewhere.
-    pub fn rank(bound: Option<&CallSemantic>, selected: &str) -> u8 {
+    pub fn rank(bound: Option<&CallSemantic>, selected: &[String]) -> u8 {
         match Self::site(bound, selected) {
             Some(true) => 0,
             Some(false) => match Self::unproven(bound, selected) {
@@ -3044,6 +3047,7 @@ pub(crate) fn architecture_semantic_for_sources(
                 "unknown"
             };
             let is_direct = direct(dispatch)?;
+            let is_constructor = dispatch == "constructor";
             // The raw proof's fact digest, decoded strictly (#1248 PR 2).
             let fact_digest = row
                 .get::<_, Option<Vec<u8>>>(18)?
@@ -3142,6 +3146,7 @@ pub(crate) fn architecture_semantic_for_sources(
                 call_id: Some(call_id.clone()),
                 type_role: false,
                 direct: is_direct,
+                constructor: is_constructor,
                 outcome: if eligible_endpoints {
                     outcome
                 } else {
@@ -3260,6 +3265,7 @@ pub(crate) fn architecture_semantic_for_sources(
                 call_id: None,
                 type_role: row.get(7)?,
                 direct: false,
+                constructor: false,
                 outcome: if eligible_endpoints {
                     outcome
                 } else {
@@ -3471,6 +3477,7 @@ mod reimport_tests {
             call_id: call.then(|| "call".to_owned()),
             type_role: false,
             direct: call,
+            constructor: false,
             outcome: SemanticOutcome::Unresolved,
             basis_site: false,
             provenance_id: proof.provenance_id(native),
@@ -3881,7 +3888,7 @@ mod site_tests {
     #[test]
     fn site_counts_sum_the_selected_tuples() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V65).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V66).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for (tuple, path, selected, state, bound, unresolved) in [
             (1, "a.rs", 1, "complete", 3, 1),
@@ -4019,7 +4026,7 @@ mod site_tests {
         const MAX: i64 = 9_007_199_254_740_991;
         const ROWS: i64 = 1_025;
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V65).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V66).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for row in 1..=ROWS {
             let path = format!("f{row}.rs");
@@ -4096,7 +4103,7 @@ mod site_tests {
     #[test]
     fn measured_calls_sum_each_language_at_the_revision() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V65).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V66).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for (ordinal, (revision, language, path, vid, calls)) in [
             ("r", "rust", "a.rs", 1, 2),

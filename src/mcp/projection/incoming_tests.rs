@@ -54,6 +54,7 @@ fn fixture(calls: usize, has_more: bool, diagnostic: usize) -> McpIncomingWithLi
         })
         .collect();
     McpIncomingWithLines {
+        own_targets: vec![selected.selected.declaration.syntax_id.clone()],
         selected,
         calls,
         same_name_declarations: 3,

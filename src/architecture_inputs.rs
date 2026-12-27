@@ -167,6 +167,8 @@ pub struct SemanticAnchor {
     pub type_role: bool,
     /// A call binding whose dispatch is direct or a constructor.
     pub direct: bool,
+    /// A call binding whose dispatch is a constructor.
+    pub constructor: bool,
     pub outcome: SemanticOutcome,
     /// The binding resolves to an internal declaration its own basis confirmed current: the
     /// binding a site of its own needs at that basis. A projected binding keeps it when its

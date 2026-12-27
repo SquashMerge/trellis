@@ -161,6 +161,7 @@ fn incoming(callers: usize) -> (McpIncomingWithLines, crate::store::McpSemantic)
     }
     (
         McpIncomingWithLines {
+            own_targets: vec![selected.selected.declaration.syntax_id.clone()],
             selected,
             calls,
             same_name_declarations: 1,
@@ -210,7 +211,8 @@ fn unproven_bindings_count_only_current_bindings_outside_stale() {
             bound.target_id = None;
         }
         // `selected`, then a declaration the binding doesn't name.
-        [selected.as_str(), "sid:v1:other"].map(|id| BindingMatch::unproven(Some(&bound), id))
+        [selected.as_str(), "sid:v1:other"]
+            .map(|id| BindingMatch::unproven(Some(&bound), &[id.to_owned()]))
     };
     let none = [UnprovenBinding::NoTarget; 2];
     let stale = [UnprovenBinding::Stale; 2];
@@ -246,7 +248,7 @@ fn unproven_bindings_count_only_current_bindings_outside_stale() {
         );
     }
     assert_eq!(
-        BindingMatch::unproven(None, selected),
+        BindingMatch::unproven(None, std::slice::from_ref(selected)),
         UnprovenBinding::NoTarget
     );
 }
@@ -445,7 +447,7 @@ fn only_a_fresh_direct_binding_elsewhere_excludes_a_caller() {
         bound.target_id = target;
         bound.boundary_reason = boundary;
         bound.effective_freshness = freshness;
-        bound.bound_elsewhere(&selected)
+        bound.bound_elsewhere(std::slice::from_ref(&selected))
     };
     assert!(case(
         elsewhere.clone(),
@@ -555,7 +557,7 @@ fn incoming_tags_each_caller_with_what_its_binding_says() {
                 .calls
                 .iter()
                 .flatten()
-                .all(|bound| !bound.bound_elsewhere(&selected))
+                .all(|bound| !bound.bound_elsewhere(std::slice::from_ref(&selected)))
         );
         section(&result, &semantic)
     };

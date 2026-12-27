@@ -979,7 +979,9 @@ binding is resolved, direct (or a constructor) and its internal target is a
 declaration of this snapshot that the target role selects; the binding is added as
 `semanticBinding` evidence. A type relationship counts when it is a fresh
 `extends`/`implements` relationship of the declaration whose internal target the
-role selects (`typeRelationship` evidence). Then:
+role selects (`typeRelationship` evidence).
+*Amended by [#2005: calls between JavaScript and TypeScript, and `new` of a class](amendments/mcp-readonly-pilot-contract/2005-callers-js-ts.md): in JavaScript and TypeScript, a call bound to a class's own constructor also counts for a role that selects the class.*
+Then:
 
 - `require` **conforms** with one counted binding, and otherwise stays `unknown`:
   absence of a required edge never establishes a violation (`required_call_absent`,
