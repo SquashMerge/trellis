@@ -888,6 +888,10 @@ function runC22Resources() {
     { id: 'C22-outside-identity-ENOMEM', kind: 'outside-identity', outside: true, buffered: true },
     { id: 'C22-authored-files-ordinary-then-ENOMEM', kind: 'authored-files' },
     { id: 'C22-package-files-ordinary-then-ENOMEM', kind: 'package-files', buffered: true },
+    {
+      id: 'C22-candidate-realpath-ENOMEM', kind: 'typescript-realpath',
+      target: 'packages/a/node_modules/realpath-probe/index.d.ts', buffered: true,
+    },
   ];
   const ids = [
     'C22-candidate-config-ENOMEM',
@@ -897,6 +901,7 @@ function runC22Resources() {
     'C22-outside-identity-ENOMEM',
     'C22-authored-files-ordinary-then-ENOMEM',
     'C22-package-files-ordinary-then-ENOMEM',
+    'C22-candidate-realpath-ENOMEM',
   ];
   assert.deepEqual(faults.map((fault) => fault.id), ids, 'closed resource-fault inventory');
   const start = completed.length;
@@ -916,6 +921,18 @@ function runC22Resources() {
         };
         tree['packages/a/first.ts'] = fn('first');
         tree['packages/a/second.ts'] = fn('second');
+      } else if (fault.kind === 'typescript-realpath') {
+        tree['packages/a/tsconfig.json'] = {
+          extends: 'preset/tsconfig.json',
+          references: [{ path: './tsconfig.lib.json' }],
+          include: ['one.ts'],
+          compilerOptions: { module: 'commonjs', moduleResolution: 'node10', preserveSymlinks: false },
+        };
+        tree['packages/a/one.ts'] = 'import { probe } from "realpath-probe";\nexport function one() { return probe(); }\n';
+        tree['packages/a/node_modules/realpath-probe/package.json'] = {
+          name: 'realpath-probe', version: '1.0.0', types: 'index.d.ts',
+        };
+        tree['packages/a/node_modules/realpath-probe/index.d.ts'] = 'export declare function probe(): number;\n';
       }
       const prepared = prepare({ id: fault.id, tree, table: { contractTable: 'table-valid.json' } });
       const preload = path.join(prepared.input, 'resource-fault.cjs');
@@ -941,6 +958,26 @@ function runC22Resources() {
         assert.equal((result.stderr.match(/unexpected error indexing project root/g) || []).length, 2,
           'upstream logs and swallows both file errors');
         firstFault = events.indexOf(errors[0]);
+      } else if (fault.kind === 'typescript-realpath') {
+        const paths = events.filter((event) => event.event === 'realpath-ENOMEM');
+        assert.ok(paths.length > 0, 'ENOMEM reached the realpath callback selected by TypeScript');
+        assert.ok(paths.every((event) => event.stack.includes('typescript.js')
+          && event.stack.includes('getOriginalAndResolvedFileName')
+          && event.stack.includes('createResolvedModuleWithFailedLookupLocationsHandlingSymlink')),
+          'fault originates in actual module-resolution sys.realpath, not a direct fixture call');
+        for (const event of paths) {
+          const native = typeof fs.realpathSync.native === 'function'
+            && (process.platform !== 'win32' || event.file.length < 260);
+          assert.equal(event.variant, native ? 'native' : 'normal', 'upstream realpath branch selection');
+        }
+        const installed = events.findIndex((event) => event.event === 'realpath-preload-installed');
+        const loaded = events.findIndex((event) => event.event === 'typescript-system-loaded');
+        firstFault = events.indexOf(paths[0]);
+        assert.ok(installed >= 0 && installed < loaded && loaded < firstFault,
+          'fault callback was installed before TypeScript captured its filesystem reader');
+        const swallowed = events.filter((event) => event.event === 'typescript-realpath-swallowed');
+        assert.ok(swallowed.length > 0 && swallowed.every((event) => event.fallback === true),
+          'upstream sys.realpath swallowed ENOMEM and returned the original path');
       } else {
         const reads = events.filter((event) => event.event === 'read-ENOMEM');
         assert.ok(reads.length > 0, 'ENOMEM was injected in the selected read');
@@ -992,6 +1029,25 @@ const record = (event, fields = {}) => fs.appendFileSync(log, JSON.stringify({ e
 const matches = (file) => typeof file === 'string' && targets.has(path.resolve(file));
 let pendingTypescript = false;
 let pendingPackages = false;
+let pendingRealpath = false;
+if (kind === 'typescript-realpath') {
+  const original = fs.realpathSync;
+  const inject = (read, variant) => function (file, ...args) {
+    if (matches(file)) {
+      const stack = new Error().stack;
+      if (stack.includes('typescript.js') && stack.includes('getOriginalAndResolvedFileName')) {
+        pendingRealpath = true;
+        record('realpath-ENOMEM', { file, variant, stack });
+        throw Object.assign(new Error('injected ENOMEM realpath'), { code: 'ENOMEM' });
+      }
+    }
+    return read.call(this, file, ...args);
+  };
+  const injected = inject(original, 'normal');
+  if (original.native) injected.native = inject(original.native, 'native');
+  fs.realpathSync = injected;
+  record('realpath-preload-installed');
+}
 const readFileSync = fs.readFileSync;
 fs.readFileSync = function (file, ...args) {
   if (matches(file)) {
@@ -1019,6 +1075,18 @@ Module._load = function (request, ...args) {
   const loaded = load.call(this, request, ...args);
   if (request === 'typescript' && loaded.sys && !systems.has(loaded.sys)) {
     systems.add(loaded.sys);
+    if (kind === 'typescript-realpath') {
+      record('typescript-system-loaded');
+      const realpath = loaded.sys.realpath;
+      loaded.sys.realpath = function (file, ...args) {
+        const result = realpath.call(this, file, ...args);
+        if (matches(file) && pendingRealpath) {
+          pendingRealpath = false;
+          record('typescript-realpath-swallowed', { fallback: result === file });
+        }
+        return result;
+      };
+    }
     const read = loaded.sys.readFile;
     loaded.sys.readFile = function (file, ...args) {
       const result = read.call(this, file, ...args);
@@ -1062,11 +1130,13 @@ Module._load = function (request, ...args) {
   }
   return loaded;
 };
-const reads = ['readFileSync', 'statSync', 'lstatSync', 'readdirSync', 'existsSync'];
+const reads = ['readFileSync', 'statSync', 'lstatSync', 'readdirSync', 'existsSync', 'realpathSync'];
 const observers = new Map(reads.map((name) => [name, fs[name]]));
+const nativeRealpath = fs.realpathSync.native;
 process.once('exit', () => {
   record('read-observers-restored', {
-    restored: [...observers].every(([name, original]) => fs[name] === original),
+    restored: [...observers].every(([name, original]) => fs[name] === original)
+      && fs.realpathSync.native === nativeRealpath,
   });
 });
 `;

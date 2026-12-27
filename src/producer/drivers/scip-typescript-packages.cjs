@@ -51,13 +51,40 @@ function readBounded(file, maximum) {
   return bytes;
 }
 
+// TypeScript selects and caches a realpath callback while loading: native on POSIX,
+// normal without native support, or a native/normal dispatch on Windows. Capture an
+// observer before that selection; enable its error sink only for a synchronous phase.
+// Also cover the dynamic dispatch without leaving either global entry point replaced.
+function withRealpathObserver(observer, action) {
+  const original = fs.realpathSync;
+  const wrap = (read) => function (...args) {
+    try {
+      return read.apply(this, args);
+    } catch (error) {
+      observer.onError?.(error);
+      throw error;
+    }
+  };
+  const observed = wrap(original);
+  if (original.native) observed.native = wrap(original.native);
+  fs.realpathSync = observed;
+  try {
+    return action();
+  } finally {
+    fs.realpathSync = original;
+  }
+}
+
 // Load only the verified launcher's modules, never dependencies from the captured checkout.
 function validateTable() {
   const load = createRequire(fs.realpathSync(launcher));
   const version = load('../package.json').version;
   if (version !== PRODUCER) throw new Error(`requires scip-typescript ${PRODUCER}, found ${version}`);
+  const realpathErrors = { onError: undefined };
+  const ts = withRealpathObserver(realpathErrors, () => load('typescript'));
   const modules = {
-    ts: load('typescript'),
+    ts,
+    realpathErrors,
     scip: load('./scip').scip,
     cli: load('./CommandLineOptions'),
     main: load('./main'),
@@ -192,6 +219,8 @@ class PackageProjects {
   withFatalReads(action) {
     const driver = this;
     const originals = new Map();
+    const previous = this.realpathErrors.onError;
+    this.realpathErrors.onError = (error) => this.rememberFatal(error);
     try {
       for (const name of ['readFileSync', 'statSync', 'lstatSync', 'readdirSync', 'existsSync']) {
         const original = fs[name];
@@ -205,9 +234,10 @@ class PackageProjects {
           }
         };
       }
-      return action();
+      return withRealpathObserver(this.realpathErrors, action);
     } finally {
       for (const [name, original] of originals) fs[name] = original;
+      this.realpathErrors.onError = previous;
       this.throwIfFatal();
     }
   }
