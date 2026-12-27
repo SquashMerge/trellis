@@ -330,6 +330,14 @@ fn scip_typescript_angular_references_restricted_end_to_end_strict() {
     assert!(typescript_angular(true, Availability::Required).is_some());
 }
 
+/// The `callers` section of `target`.
+fn callers_section(mcp: &mut crate::producer_auto::Mcp, target: &str) -> serde_json::Value {
+    let answer = crate::producer_auto::explored(mcp, &target.into(), "callers");
+    let section = answer["data"]["sections"][0].clone();
+    assert!(section.is_object(), "{target}: {answer}");
+    section
+}
+
 /// The list of calls isn't `complete`, because of a call without a proved target.
 fn assert_unproven_list(section: &serde_json::Value) {
     let completeness = &section["meta"]["completeness"];
@@ -424,18 +432,13 @@ fn typescript_numbered_names(projects: &[&str], availability: Availability) -> O
     let uncertain = if one_project { 0 } else { 7 };
     assert_eq!(reply["coverage"]["uncertainUses"], uncertain, "{reply}");
 
-    let mut mcp = crate::producer_auto::Mcp::start_in(
+    let mut mcp = crate::producer_auto::Mcp::handshake(crate::producer_auto::Mcp::start_in(
         &checkout,
         &[],
         checkout.temp.path().join("mcp.stderr"),
-    );
-    let mut callers = |name: &str| {
-        let target = serde_json::json!(format!("packages/text/src/index.ts::{name}"));
-        let answer = crate::producer_auto::explored(&mut mcp, &target, "callers");
-        let section = answer["data"]["sections"][0].clone();
-        println!("{name} projects={projects:?} {section}");
-        section
-    };
+    ));
+    let mut callers =
+        |name: &str| callers_section(&mut mcp, &format!("packages/text/src/index.ts::{name}"));
     // The rows of the call or use in `shapes`, by type.
     let foreign = |section: &serde_json::Value, kind: &str| -> Vec<serde_json::Value> {
         section["rows"]
@@ -535,15 +538,13 @@ fn typescript_repeated_numbered_name(availability: Availability) -> Option<()> {
     assert_eq!(reply["outcome"], "imported", "{reply}");
     // `Box` and `open` in each of the two files.
     assert_eq!(reply["coverage"]["uncertainUses"], 4, "{reply}");
-    let mut mcp = crate::producer_auto::Mcp::start_in(
+    let mut mcp = crate::producer_auto::Mcp::handshake(crate::producer_auto::Mcp::start_in(
         &checkout,
         &[],
         checkout.temp.path().join("mcp.stderr"),
-    );
+    ));
     for name in ["k1::Box::open", "k2::Box::open"] {
-        let target = serde_json::json!(format!("src/data.ts::{name}"));
-        let answer = crate::producer_auto::explored(&mut mcp, &target, "callers");
-        let section = &answer["data"]["sections"][0];
+        let section = &callers_section(&mut mcp, &format!("src/data.ts::{name}"));
         let calls: Vec<_> = section["rows"]
             .as_array()
             .unwrap()
