@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "producer": "0.4.0",
+  "members": [
+    "packages/a",
+    "packages/b"
+  ],
+  "candidates": [
+    "packages/c"
+  ],
+  "configs": [
+    "packages/a/tsconfig.json",
+    "packages/a/tsconfig.lib.json"
+  ],
+  "replaces": [],
+  "configsLeft": 256,
+  "overlay": [
+    {
+      "from": "preset.json",
+      "to": "packages/a/node_modules/preset/tsconfig.json",
+      "sha256": "671920f9e86e8620695b89c0328206cb79c2ae66dd7bf466a0644e20d1cfd9f1"
+    }
+  ]
+}

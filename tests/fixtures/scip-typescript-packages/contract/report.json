@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "authored": "documents",
+  "tried": 1,
+  "configs": 2,
+  "ran": [
+    [
+      "packages/a",
+      2
+    ]
+  ],
+  "nothingToAdd": 0,
+  "skipped": []
+}

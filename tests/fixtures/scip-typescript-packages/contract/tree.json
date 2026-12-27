@@ -1,0 +1,12 @@
+{
+  "package.json": "{\"workspaces\": [\"packages/*\"]}",
+  "tsconfig.json": "{\"files\": [\"root.ts\"]}",
+  "root.ts": "export function r() { return 1; }\n",
+  "packages/a/package.json": "{\"name\":\"a\"}",
+  "packages/a/tsconfig.json": "{\"extends\": \"preset/tsconfig.json\", \"references\": [{\"path\": \"./tsconfig.lib.json\"}], \"include\": [\"one.ts\"]}",
+  "packages/a/tsconfig.lib.json": "{\"include\": [\"lib.ts\"]}",
+  "packages/a/one.ts": "export function one() { return 1; }\n",
+  "packages/a/lib.ts": "export function lib() { return 1; }\n",
+  "packages/b/package.json": "{\"name\":\"b\"}",
+  "packages/b/two.ts": "export function two() { return 1; }\n"
+}
