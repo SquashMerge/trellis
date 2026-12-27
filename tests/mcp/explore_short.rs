@@ -799,7 +799,7 @@ async fn explore_short_a_later_page_says_that_its_basis_is_not_pinned() {
     let checkout = published(&spec).await;
     let mut session = checkout.session();
     for (target, aspect, other) in [
-        ("a.rs::helper", "callers", vec!["macroText"]),
+        ("a.rs::helper", "callers", vec!["gapCandidates"]),
         ("a.rs::run", "callees", vec![]),
     ] {
         let mut page = |offset: usize, basis: Option<&Value>| {
@@ -1018,7 +1018,7 @@ async fn explore_short_calls_in_macros_and_closures_are_marked() {
         json!({"kind":"symbol","target":late,"aspects":["callers"]}),
         &mut BTreeSet::new(),
     );
-    assert!(codes(&answer).contains(&"closureTarget"), "{answer}");
+    assert_eq!(reasons(section(&answer, "callers")), ["closureTarget"]);
     for detail in ["compact", "full"] {
         for (caller, expected) in [
             ("both", vec!["", "inMacro"]),
@@ -1035,8 +1035,8 @@ async fn explore_short_calls_in_macros_and_closures_are_marked() {
     }
 }
 
-/// A class's own calls are listed, unproven, and its closure's are left out: a compact answer
-/// says both, and on a last page read alone also that earlier sites aren't counted.
+/// A class's own calls are listed, unproven, and its closure's are left out: every page of a
+/// compact answer says both, and a later page read alone also that it isn't pinned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_short_says_that_closure_calls_are_left_out() {
     let mut spec = Spec::new(&[(
@@ -1047,26 +1047,23 @@ async fn explore_short_says_that_closure_calls_are_left_out() {
     spec.languages = vec![trellis::semantic_evidence::Language::Java];
     let checkout = published(&spec).await;
     let mut session = checkout.session();
-    for (offset, limit, unproven, left_out, uncounted) in [
-        (0, 20, 2, true, false),
-        // A first page counts the whole list.
-        (0, 1, 2, false, false),
-        (1, 20, 1, true, true),
-    ] {
+    for (offset, limit) in [(0, 20), (0, 1), (1, 20)] {
         let answer = compare(
             &mut session,
             json!({"kind":"symbol","target":"A.java::A","aspects":["callees"],
                 "offset":offset,"limit":limit}),
             &mut BTreeSet::new(),
         );
-        let warnings = answer["warnings"].as_array().unwrap();
-        for (warning, given) in [
-            (json!({"code":"unprovenSites","count":unproven}), true),
-            (json!({"code":"closureCallsLeftOut","count":1}), left_out),
-            (json!({"code":"earlierSitesUncounted"}), uncounted),
-        ] {
-            assert_eq!(warnings.contains(&warning), given, "{warning}: {answer}");
+        let callees = section(&answer, "callees");
+        let mut expected = vec!["closureCallsLeftOut", "unprovenSites"];
+        if offset > 0 {
+            expected.insert(1, "basisNotPinned");
         }
+        assert_eq!(reasons(callees), expected, "{answer}");
+        let summary = completeness(callees);
+        assert_eq!(summary["status"], "gaps", "{answer}");
+        assert_eq!(summary["unprovenSites"], 2, "{answer}");
+        assert_eq!(summary["closureCallsLeftOut"], 1, "{answer}");
     }
 }
 

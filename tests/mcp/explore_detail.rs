@@ -523,7 +523,9 @@ async fn explore_detail_default_keeps_navigation_and_unresolved_status() {
     let mut session = checkout.session();
     let mut args = json!({"schemaVersion":1,"target":"src/lib.rs::target"});
     let default = session.explore(args.clone());
-    assert_eq!(default["partial"], true, "{default}");
+    let callers = crate::explore_catalog::completeness(section(&default, "callers"));
+    assert_eq!(callers["status"], "listed", "{default}");
+    assert_eq!(callers["reasons"], json!(["unprovenSites"]), "{default}");
     assert_eq!(default["truncated"], false, "{default}");
     let declaration = &rows(section(&default, "declaration"), "declaration")[0];
     assert_eq!(declaration["path"], "src/lib.rs");
@@ -562,10 +564,7 @@ async fn explore_detail_default_keeps_navigation_and_unresolved_status() {
         assert!(row.get("doc").is_none() && row.get("document").is_none());
     }
     assert_eq!(completeness(callers)["unprovenSites"], 5);
-    assert_eq!(
-        default["warnings"],
-        json!([{"code":"unprovenSites","count":5},{"code":"syntaxOnly"}])
-    );
+    assert_eq!(default["warnings"], json!([{"code":"syntaxOnly"}]));
     assert_no_proofs(&default);
 
     args["detail"] = json!("compact");

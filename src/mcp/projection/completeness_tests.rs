@@ -655,7 +655,7 @@ fn an_external_call_is_proven_only_by_a_fresh_binding() {
         &[("src/o.rs", "fn O() { ext(); }\n")],
         &[("src/o.rs", "external:pkg ext")],
     );
-    for (stale, status) in [(false, "complete"), (true, "partial")] {
+    for (stale, status) in [(false, "complete"), (true, "listed")] {
         if stale {
             // An unrelated native publication: the external binding becomes possibly stale.
             fixture.advance_native();
@@ -747,7 +747,7 @@ fn names_in_literals_comments_and_format_strings_are_not_call_gaps() {
         assert_eq!(completeness["boundSites"], 1, "{page}");
         assert_eq!(
             completeness["status"],
-            if partial { "partial" } else { "complete" },
+            if partial { "gaps" } else { "complete" },
             "{page}"
         );
         assert_eq!(page["partial"], partial, "{page}");
@@ -3186,7 +3186,7 @@ fn candidates_that_do_not_fit_are_bounds() {
         assert_eq!(bounded, bounds, "{page}");
         assert_eq!(
             completeness["status"],
-            if bounds == 0 { "textual" } else { "partial" },
+            if bounds == 0 { "listed" } else { "gaps" },
             "{page}"
         );
     }
@@ -3260,7 +3260,7 @@ fn the_textual_summary_is_bounded() {
                 offset,
                 next,
                 pinned: false,
-                observed: true,
+                observed: false,
                 no_file: false,
             },
             producer_calls: max,

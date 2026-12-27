@@ -1867,12 +1867,12 @@ impl EvidenceResponse {
             "store_unavailable: the incoming bindings were read at another basis"
         );
         let producer = producer.as_deref();
-        let calls = &facts.relation.calls;
         // Every test that reads Explore's callers checks that the scan's bindings are the ones a
         // second read gives.
         #[cfg(feature = "test-support")]
         {
             let owner = &facts.relation.selected.selected.declaration.document;
+            let calls = &facts.relation.calls;
             let read = self.mcp_call_semantics_of(
                 producer,
                 owner,
@@ -6240,7 +6240,8 @@ pub(crate) mod explore_semantic_tests {
         }
         assert_eq!(
             paths,
-            ["src/a_here.rs", "src/c_unbound.rs", "src/d_here.rs"]
+            ["src/a_here.rs", "src/d_here.rs", "src/c_unbound.rs"],
+            "the proven callers come first (#1972)"
         );
         // The bindings go with one relation, once.
         assert!(

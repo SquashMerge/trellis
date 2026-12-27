@@ -313,7 +313,7 @@ impl Sites<'_> {
                     if calls == 1 { "is" } else { "are" }
                 )),
                 More::Unnamed => clauses.push(
-                    "a closure has no name to call: ask for the callers of the function that contains it"
+                    "no call names a closure: ask about the function that contains it"
                         .into(),
                 ),
             }
@@ -321,9 +321,7 @@ impl Sites<'_> {
                 clauses.push("that this function handles the endpoint was only observed".into());
             }
             if self.page.offset > 0 && !self.page.pinned {
-                clauses.push(
-                    "pass expectedBasis to check that earlier pages were read at this basis".into(),
-                );
+                clauses.push("pass expectedBasis to check it against earlier pages".into());
             }
         }
         // The counts cover the whole list, whichever of its rows are here.

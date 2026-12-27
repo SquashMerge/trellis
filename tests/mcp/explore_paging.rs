@@ -591,7 +591,9 @@ fn assert_over_budget_is_resumable(session: &mut Session, mut arguments: Value) 
         "response_bytes"
     );
     assert_eq!(answer["truncated"], true);
-    assert_eq!(answer["partial"], true);
+    // A compact call list doesn't set the flag for a cut (#1972).
+    let full = arguments["detail"] == "full";
+    assert_eq!(answer["partial"] == true, full, "{answer}");
     // The declaration section is whole.
     assert_eq!(
         section(&answer, "declaration")["page"]["nextOffset"],
@@ -774,7 +776,11 @@ async fn explore_call_page_continues_after_native_rows() {
         assert_eq!(typed_rows(next)[0]["type"], "references");
         let unpinned = completeness(next);
         assert_eq!(unpinned["status"], "gaps");
-        assert_eq!(unpinned["reasons"][0], "basisNotPinned", "{next_answer}");
+        assert_eq!(
+            unpinned["reasons"],
+            json!(["unmeasuredSource", "basisNotPinned"]),
+            "{next_answer}"
+        );
         assert_eq!(next_answer["truncated"], false);
         // Pinned or not, it counts the whole relation (#1972).
         assert_eq!(pinned["boundSites"], 1, "{pinned}");
