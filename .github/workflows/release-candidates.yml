@@ -7,6 +7,7 @@ on:
     paths:
       - '.github/workflows/release-candidates.yml'
       - 'tools/release/**'
+      - 'THIRD-PARTY-NOTICES'
       - 'tools/resident-ra/build.py'
       - 'tools/resident-pyrefly/build.py'
       - 'tools/release-smoke.py'
@@ -194,7 +195,7 @@ jobs:
       - name: Package candidate bytes
         shell: bash
         run: |
-          python3 tools/release/release.py package --binary 'target/${{ matrix.target }}/release/trellis' --license LICENSE --version "$RELEASE_VERSION" --target '${{ matrix.target }}' --source-date-epoch "$SOURCE_DATE_EPOCH" --output-dir dist $DRIVER_ARGS
+          python3 tools/release/release.py package --binary 'target/${{ matrix.target }}/release/trellis' --license LICENSE --notices THIRD-PARTY-NOTICES --version "$RELEASE_VERSION" --target '${{ matrix.target }}' --source-date-epoch "$SOURCE_DATE_EPOCH" --output-dir dist $DRIVER_ARGS
           mkdir extracted
           tar -xzf "dist/trellis-$RELEASE_VERSION-${{ matrix.target }}.tar.gz" -C extracted
       - name: Smoke archived binary on native host

@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tarfile
 import tempfile
@@ -15,6 +16,7 @@ spec = importlib.util.spec_from_file_location("release", Path(__file__).with_nam
 release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
 
+ROOT = Path(__file__).resolve().parents[2]
 LINUX = "x86_64-unknown-linux-gnu"
 HEADER = """ELF Header:
   Class:                             ELF64
@@ -102,6 +104,24 @@ class ElfTests(unittest.TestCase):
         self.assertTrue(all(c.kwargs["env"]["LC_ALL"] == "C" for c in command.call_args_list))
 
 
+class NoticesTests(unittest.TestCase):
+    def setUp(self):
+        self.notices = (ROOT / release.NOTICES).read_text(encoding="utf-8")
+        lock = (ROOT / "Cargo.lock").read_text(encoding="utf-8")
+        self.version = re.search(r'name = "libgit2-sys"\nversion = "([^"]+)"', lock).group(1)
+
+    def test_the_notices_are_for_the_locked_libgit2(self):
+        self.assertIn("libgit2-sys " + self.version + ".", self.notices,
+                      "libgit2-sys changed: compare the notices with the new source, then update the version there")
+
+    def test_the_reftable_notice_is_the_vendored_one(self):
+        cargo = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
+        found = list(cargo.glob("registry/src/*/libgit2-sys-{}/libgit2/deps/reftable/LICENSE".format(self.version)))
+        if not found:
+            self.skipTest("the libgit2-sys source is not in the Cargo registry")
+        self.assertIn(found[0].read_text(encoding="utf-8"), self.notices)
+
+
 class PackagingTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -111,9 +131,10 @@ class PackagingTests(unittest.TestCase):
         self.binary.write_bytes(b"release binary bytes\0\xff")
         self.license = self.root / "LICENSE"
         self.license.write_text("release license\n")
+        self.notices = ROOT / release.NOTICES
 
     def pack(self, output="out", target=LINUX):
-        return release.package(self.binary, self.license, "0.1.0", target, 1710000000, self.root / output)
+        return release.package(self.binary, self.license, self.notices, "0.1.0", target, 1710000000, self.root / output)
 
     def test_archive_bytes_ignore_input_and_output_metadata(self):
         with self.assertRaisesRegex(ValueError, "unsupported release target"):
@@ -126,9 +147,10 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(first.read_bytes()[4:8], (1710000000).to_bytes(4, "little"))
         with tarfile.open(first, "r:gz") as archive:
             members = archive.getmembers()
-            self.assertEqual([(m.name, m.mode) for m in members], [("trellis", 0o755), ("LICENSE", 0o644)])
+            self.assertEqual([(m.name, m.mode) for m in members], [("trellis", 0o755), ("LICENSE", 0o644), (release.NOTICES, 0o644)])
             self.assertTrue(all((m.uid, m.gid, m.uname, m.gname, m.mtime) == (0, 0, "", "", 1710000000) for m in members))
-        self.assertEqual(release.archived_files(first), {"trellis": self.binary.read_bytes(), "LICENSE": self.license.read_bytes()})
+        self.assertEqual(release.archived_files(first), {"trellis": self.binary.read_bytes(), "LICENSE": self.license.read_bytes(),
+                                                         release.NOTICES: self.notices.read_bytes()})
 
     def test_pinned_drivers_are_archived_beside_trellis(self):
         ra, py = self.root / "ra", self.root / "py"
@@ -137,31 +159,49 @@ class PackagingTests(unittest.TestCase):
         digest = lambda data: hashlib.sha256(data).hexdigest()
         ra_name, py_name = release.DRIVERS
         with self.assertRaisesRegex(ValueError, "not the pinned one"):
-            release.package(self.binary, self.license, "0.1.0", LINUX, 1710000000, self.root / "bad",
+            release.package(self.binary, self.license, self.notices, "0.1.0", LINUX, 1710000000, self.root / "bad",
                             [(py_name, py, "0" * 64)])
         with self.assertRaisesRegex(ValueError, "unknown or repeated"):
-            release.package(self.binary, self.license, "0.1.0", LINUX, 1710000000, self.root / "bad",
+            release.package(self.binary, self.license, self.notices, "0.1.0", LINUX, 1710000000, self.root / "bad",
                             [("other-driver", py, digest(b"pyrefly driver"))])
         # Given in any order, they are archived in DRIVERS order.
-        archive = release.package(self.binary, self.license, "0.1.0", LINUX, 1710000000, self.root / "out",
+        archive = release.package(self.binary, self.license, self.notices, "0.1.0", LINUX, 1710000000, self.root / "out",
                                   [(py_name, py, digest(b"pyrefly driver")), (ra_name, ra, digest(b"ra driver"))])
         with tarfile.open(archive, "r:gz") as tar:
             self.assertEqual([(m.name, m.mode) for m in tar.getmembers()],
-                             [("trellis", 0o755), ("LICENSE", 0o644), (ra_name, 0o755), (py_name, 0o755)])
+                             [("trellis", 0o755), ("LICENSE", 0o644), (release.NOTICES, 0o644), (ra_name, 0o755), (py_name, 0o755)])
         files = release.archived_files(archive)
         self.assertEqual((files[ra_name], files[py_name]), (b"ra driver", b"pyrefly driver"))
-        only = release.package(self.binary, self.license, "0.1.0", LINUX, 1710000000, self.root / "out-py",
+        only = release.package(self.binary, self.license, self.notices, "0.1.0", LINUX, 1710000000, self.root / "out-py",
                                [(py_name, py, digest(b"pyrefly driver"))])
         self.assertEqual(release.archived_files(only)[py_name], b"pyrefly driver")
+
+    def test_an_archive_without_the_notices_is_refused(self):
+        archive = self.root / "no-notices.tar.gz"
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(self.binary, "trellis")
+            tar.add(self.license, "LICENSE")
+        with self.assertRaisesRegex(ValueError, release.NOTICES):
+            release.archived_files(archive)
+
+    def test_provenance_rejects_notices_other_than_the_tagged_ones(self):
+        source, commit = self.tagged_repo()
+        self.notices = self.root / "other-notices"
+        self.notices.write_text("other notices")
+        report = self.root / "smoke.json"
+        report.write_text(json.dumps(self.report(source, commit)))
+        with self.assertRaisesRegex(ValueError, "archived " + release.NOTICES):
+            release.provenance(self.pack(), source, "0.1.0", LINUX, commit, report)
 
     def tagged_repo(self):
         source = self.root / "source"
         source.mkdir()
         for path in ("Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "build.rs", release.PELE_ASSET,
-                     "web/index.html", "tools/release-linux.Dockerfile", "LICENSE"):
+                     "web/index.html", "tools/release-linux.Dockerfile", "LICENSE", release.NOTICES):
             file = source / path
             file.parent.mkdir(parents=True, exist_ok=True)
-            data = self.license.read_bytes() if path == "LICENSE" else ("tagged " + path).encode()
+            data = {"LICENSE": self.license, release.NOTICES: self.notices}.get(path)
+            data = data.read_bytes() if data else ("tagged " + path).encode()
             if path == "Cargo.toml":
                 data = b'[package]\nname = "trellis"\nversion = "0.1.0"\n'
             file.write_bytes(data)
@@ -223,6 +263,7 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(set(result["inputHashes"]), {"Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "build.rs",
                                                     release.PELE_ASSET, "web/index.html", "tools/release-linux.Dockerfile"})
         self.assertEqual(set(result["webAssetsSha256"]), {release.PELE_ASSET, "web/index.html"})
+        self.assertEqual(result["noticesSha256"], hashlib.sha256(self.notices.read_bytes()).hexdigest())
         self.assertEqual(result["build"], data["build"])
         self.assertEqual(result["smokeReportSha256"], hashlib.sha256(report.read_bytes()).hexdigest())
 
