@@ -3654,7 +3654,8 @@ impl EvidenceResponse {
     /// document when that inventory cannot be credited (a failed or otherwise partial tuple,
     /// an unread source, no reference inventory). A JavaScript or TypeScript document whose
     /// selected evidence has an `other` gap is one too: a use that Trellis has no place for,
-    /// whose target nobody knows (#1979). In a document without such a region, a path
+    /// whose target nobody knows (#1979). While an edit's evidence is pending, that evidence is
+    /// read at its basis, for a document whose text is unchanged since. In a document without such a region, a path
     /// or import in a measured macro is one (#1958): measurement reads calls there, but no
     /// structural reference is taken from it. No name or call test narrows it: under
     /// re-exports and aliases a reference need not spell its destination. Rows of documents
@@ -3709,10 +3710,18 @@ impl EvidenceResponse {
                     SELECT 1 FROM semantic_coverage_freshness cf
                     WHERE cf.revision_id=c.revision_id AND cf.tuple_id=c.tuple_id AND cf.freshness<>'fresh'
                 )
-             LEFT JOIN semantic_coverage_reasons rp ON rp.payload_id=c.payload_id
-                AND m.language IN ('javascript','typescript')
-             LEFT JOIN semantic_coverage_reasons rt ON rt.tuple_id=c.tuple_id
-                AND m.language IN ('javascript','typescript')
+             LEFT JOIN semantic_projection_origins o ON o.revision_id=m.revision_id
+                AND o.producer_id=producer.value
+             LEFT JOIN semantic_coverage read ON m.language IN ('javascript','typescript')
+                AND read.revision_id=coalesce(o.basis_pin,m.revision_id)
+                AND read.producer_id=producer.value AND read.language=m.language
+                AND read.path=m.path AND read.requested=1 AND read.selected=1
+                AND read.state IN ('complete','partial')
+                AND (o.basis_pin IS NULL OR EXISTS(SELECT 1 FROM revision_documents old
+                    WHERE old.revision_id=o.basis_pin AND old.language=m.language
+                      AND old.path=m.path AND old.vid=m.vid))
+             LEFT JOIN semantic_coverage_reasons rp ON rp.payload_id=read.payload_id
+             LEFT JOIN semantic_coverage_reasons rt ON rt.tuple_id=read.tuple_id
              WHERE m.revision_id=?1 AND m.coverage_selected=1
                AND (m.coverage_state IN ('partial','failed') OR f.available IS NOT 1 OR g.vid IS NOT NULL
                     OR coalesce(rp.other,rt.other,0)>0
