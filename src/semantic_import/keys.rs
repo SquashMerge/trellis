@@ -352,8 +352,8 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod made_up_name_tests {
+    use super::made_up_name;
 
     /// #1979: the names scip-typescript 0.4.0 makes up, and what lies inside them, but no other
     /// name of its, whatever kind of declaration it is for and whatever characters it has.

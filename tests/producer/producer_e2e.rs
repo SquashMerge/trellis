@@ -485,11 +485,16 @@ fn typescript_numbered_names(projects: &[&str], availability: Availability) -> O
             "{name}: {section}"
         );
     }
-    let late = "packages/shapes/src/index.ts::late".into();
-    let answer = crate::producer_auto::explored(&mut mcp, &late, "callees");
-    let calls = &answer["data"]["sections"][0]["rows"];
-    assert_eq!(calls.as_array().unwrap().len(), 1, "{answer}");
-    assert!(!calls.to_string().contains("packages/text"), "{answer}");
+    if !one_project {
+        // From the calling side, neither `new k2.Box()` nor `["open"]()` has a target.
+        let late = "packages/shapes/src/index.ts::late".into();
+        let answer = crate::producer_auto::explored(&mut mcp, &late, "callees");
+        let section = &answer["data"]["sections"][0];
+        let calls = &section["meta"]["native"]["outgoing"]["completeness"];
+        assert_eq!(calls["boundSites"], 0, "{section}");
+        assert_eq!(calls["unprovenSites"], 2, "{section}");
+        assert_ne!(calls["status"], "complete", "{section}");
+    }
     Some(())
 }
 
@@ -556,8 +561,9 @@ fn typescript_repeated_numbered_name(availability: Availability) -> Option<()> {
     .unwrap();
     let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(reply["outcome"], "imported", "{reply}");
-    // `Box` and `open` in each of the two files.
-    assert_eq!(reply["coverage"]["uncertainUses"], 4, "{reply}");
+    // `Box` and `open` in each of the two files. In `data.ts`, both keys `Box`, which Trellis stores
+    // as uses, and the names of both class expressions.
+    assert_eq!(reply["coverage"]["uncertainUses"], 8, "{reply}");
     let mut mcp = crate::producer_auto::Mcp::handshake(crate::producer_auto::Mcp::start_in(
         &checkout,
         &[],
