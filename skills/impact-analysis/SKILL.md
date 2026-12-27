@@ -80,11 +80,12 @@ At the end come `use` rows: other places that the type checker resolved to this 
 
 - `use` is `call` (one that the calls above leave out, such as a call by an import's other name),
   `import`, or `reference`: passed on, stored, re-exported with `export`, assigned to or named in
-  a type. With `maybeCall`, a `reference` may be a call.
+  a type. With `maybeCall`, a `reference` may be a call. Without it, read
+  the place: it can still be one.
 - The imports are at the end of the list. Read that far: a re-export with Rust's `pub use` is an
   `import` too.
-- `meta.uses.notListed: "tooMany"` means that the uses were left out. Ask again with narrower
-  `paths`.
+- `meta.uses.notListed: "tooMany"` means that there are uses, but too many to list. Ask again with
+  narrower `paths`.
 - `meta.uses.notFresh` counts older uses that aren't listed. `meta.uses.filesNotChecked` counts
   files whose current text has no usable evidence, or whose evidence was cut short. A use that
   the type checker couldn't resolve isn't counted anywhere.

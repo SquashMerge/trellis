@@ -6,11 +6,12 @@
 - **Ratification:** proposed, pending the owner's approval
 - **Amends:** [#1690 Explore and the graph](1690-producer-call-rows.md#explore-and-the-graph), [#1852 written once](1852-short-compact-answers.md#written-once), [#1852 rows](1852-short-compact-answers.md#rows), [#1744 callers and callees](1744-explore-parity.md#callers-and-callees), [contract-v1 lookup and reference roles](../../semantic-evidence/contract-v1.md#lookup-and-reference-roles)
 
-`callers` finds calls by name. It misses a function that is passed on, kept in a table,
-imported, re-exported or called by another name (`import f as g`, then `g()`). `callers` now
-lists such a place too, when all of this holds: the evidence of the selected type checker is
-current, Trellis can match it to a place in the source, it resolves to exactly this function,
-and the place isn't already in the list.
+`callers` finds calls by name. So it can miss a function that is passed on as a value, imported,
+re-exported, or called by another name (`import f as g`, then `g()`). `callers` now lists such a
+place too, as a `use` row, when all of this holds: the evidence of the selected type checker is
+current, it says that the place means exactly this function, Trellis can match it to a place in
+the source, and the place isn't already in the list. When there are too many uses, none is
+listed (see [The header](#the-header)).
 
 ## Rows
 
@@ -20,17 +21,37 @@ and the producer rows.
 | Field | Meaning |
 |---|---|
 | `use` | `call`: a call that the calls above leave out, such as one by an import's other name, or one in another language. `import`: the name in an import statement, including a re-export with Rust's `pub use`. `reference`: any other place. It doesn't say the function is read there: an assignment to it, a JavaScript or TypeScript re-export with `export`, and TypeScript's `typeof f` are references too. |
-| `maybeCall: true` | On a `reference` only. The function itself may be what the code calls here, but no evidence says that it is: `(f)(1)`, `(g || f)(1)`, `f.call(x)`, a decorator, a JSX element, or a name inside a Rust macro or a syntax error. A type (`(g as typeof f)()`), an argument, or the object of another member (`f.name.trim()`) isn't marked. |
+| `maybeCall: true` | On a `reference` only. The function itself may be what the code calls here, but no evidence says that it is. Only the forms [listed below](#where-maybecall-is-set) get the mark. A place without it can still be a call. |
 | `bindingMatch` | Both values say that the name means this function. `boundHere`: Trellis knows that the function has one fixed body. `pointsHere`: Trellis doesn't know that, for example because an override could run instead. Neither says that the function runs at this place. |
 | Place | A full row has `document`, `range` and `lines`. A compact row has `line`, and `path` unless `callerLookupKey` already names the file. |
 | `callerLookupKey`, `callerRole`, `inClosure` | As for a call. A use at the top level of a file has no `callerLookupKey` (null in a full row). |
 
 - **Order:** calls and other references first, imports last. Within each group, production code
   comes before tests, then the order is path and position. It is the same on every page.
-- Only evidence that is `fresh` gives rows. No place is listed twice: a call listed above isn't
-  repeated, and a producer row gives way to an equal resolved reference, as before (#1684).
-- Producer references inside Rust macros keep their `references` rows. They are recovered
-  from places Trellis can't parse, so they carry other proof.
+- Only evidence that is `fresh` gives `use` rows. A native call listed above isn't repeated as a
+  use. Where the rules for producer rows (#1684) drop one because an equal resolved reference
+  exists, that place can be listed as a `use` instead.
+- Producer references in Rust macros that Trellis didn't measure keep their `references` rows,
+  as far as those rules still allow them.
+
+### Where `maybeCall` is set
+
+The list is closed: a form that isn't on it gets no mark. A missing mark is only a weaker hint,
+and a wrong one would be a false statement.
+
+| Language | The function `f` is |
+|---|---|
+| All | the name that is called: `f(1)`, `m.f(1)`, and `new f()` in Java, JavaScript and TypeScript |
+| JavaScript, TypeScript, Python, Rust | in parentheses that are called: `(f)(1)`. The forms below can stand inside them or be called directly, and can hold each other. |
+| JavaScript, TypeScript | either side of `\|\|` or `??`, the right side of `&&`, a branch of `a ? b : c`, or the last part of `(0, f)`; `f.call(x)` and `f.apply(x)`; a tagged template; a JSX element `<f />` |
+| TypeScript | the value beside a type: `f as T`, `f satisfies T`, `<T>f`, `f!`, `f<T>` |
+| Python | either side of `or`, the right side of `and`, a branch of `a if b else c`; `f.__call__(x)` |
+| JavaScript, TypeScript, Python | the name of a decorator: `@f` |
+| Rust | `f as fn()`, `&f`, `f::<T>` |
+| All | a name directly before a `(` inside a Rust macro or a syntax error |
+
+So these have no mark, for example: `(!f)()`, `(g as typeof f)()`, `f.name.trim()`, an argument,
+and Java's `((Runnable) A::f).run()`.
 
 ## The header
 
@@ -38,12 +59,12 @@ and the producer rows.
 
 | Field | Meaning |
 |---|---|
-| `total` | all `use` rows of the list, on every page. Left out with `notListed`. |
-| `notListed` | `"tooMany"` when there are too many uses to list or count. Left out otherwise. |
-| `notFresh` | matching uses whose evidence isn't `fresh`. They are counted, not listed. Left out at 0. |
+| `total` | the number of `use` rows in the whole list for the selected files, on every page. Left out with `notListed`. |
+| `notListed` | `"tooMany"`: there are too many uses, so no `use` rows and no counts of uses are given. It doesn't mean that there are none. Left out otherwise. |
+| `notFresh` | matching uses whose evidence isn't `fresh`. They are counted, not listed. Left out at 0 or with `notListed`. |
 | `filesNotChecked` | files searched, in a language that can use the function, that have no type checker evidence for their current text or whose evidence was cut short. Left out at 0. |
 | `limits` | always `["unresolvedUses"]`: a use that the type checker couldn't resolve isn't listed. So the list of uses is never said to be complete, even without `filesNotChecked`. |
-| `note` | the same in words, in a full answer only |
+| `note` | in a full answer only: what a `use` row and `maybeCall` mean, and with `notListed` that there are too many uses to list |
 
 ## What stays the same
 
@@ -56,10 +77,12 @@ and the producer rows.
   `complete`.
   *Amended by [#1972: every page says how the whole list stands, and why](1972-call-list-status.md#every-page-counts-the-whole-list).*
 - `paths` applies to the rows and the counts.
-- Uses never turn an answer about calls into a `bounded_work` error. If there are more uses in
-  the selected files than one answer may read (the reference site bound), every page lists the
-  calls and no `use` rows, and the header says `notListed: "tooMany"`. Calls that are already
-  listed don't count toward that bound. Narrower `paths` can bring the rows back.
+- **Too many uses:** if the selected files have more matching uses than one read may count (the
+  reference site limit), no page has `use` rows or counts of them, and the header says
+  `notListed: "tooMany"`. The native and producer rows still page as usual, so the number of
+  uses never turns the answer into a `bounded_work` error. Fresh and older uses both count toward
+  the limit; places that the native callers already list don't. Narrower `paths` can bring the
+  `use` rows back. The usual time limit of a read still applies.
 - Reading a property that a type checker resolved to its getter can be listed as a `reference`
   without `maybeCall`. The code there has no call of its own, even though the getter runs.
 
@@ -70,8 +93,9 @@ is left out as for calls.
 
 A semantic `Reference` gains the optional field `syntax`: `import`, `maybeCall` or `other`. Trellis
 reads it from the source while it imports the evidence. It isn't the role `import`, which
-only a producer's own mark gives. None of the four pinned producers sets that mark. A reference
-without the field counts as `maybeCall`. The index schema is **65**; an older index is rebuilt.
+only a producer's own mark gives. None of the four pinned producers sets that mark. If the
+field is missing, a row labelled `reference` gets `maybeCall: true`; rows labelled `call` or
+`import` don't. The index schema is **65**; an older index is rebuilt.
 
 ## Checked with real producers
 

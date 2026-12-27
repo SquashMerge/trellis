@@ -165,7 +165,7 @@ async fn rust_callers_list_the_other_uses() {
             "src/table.rs:9 reference",
             "src/table.rs:12 reference?",
             "src/table.rs:15 reference?",
-            "src/table.rs:18 reference?",
+            "src/table.rs:18 reference",
             "src/table.rs:22 call",
             // Tests come after production code, although this file's path comes first.
             "src/lib.rs:7 reference",
@@ -263,7 +263,8 @@ async fn java_callers_list_the_other_uses() {
             "java/shop/Table.java:12 native",
             "java/shop/Table.java:9 reference",
             "java/shop/Table.java:16 reference",
-            "java/shop/Table.java:20 reference?",
+            // Whether `applyAsInt` runs it is up to the interface, so it has no mark.
+            "java/shop/Table.java:20 reference",
             // scip-java reports no name in an `import static`, so the import isn't listed.
         ],
     )
@@ -487,6 +488,54 @@ async fn a_pinned_list_of_calls_producer_rows_and_uses_pages_without_a_gap() {
             }
             assert_eq!(paged, rows(&whole), "{detail} {limit}");
         }
+    }
+}
+
+/// With more uses than a read may count, every page lists the calls and the producer rows as
+/// usual and no use, and its header says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn too_many_uses_leave_every_page_its_calls() {
+    // SAFETY: nextest gives this test its own process, and nothing reads the environment yet:
+    // each thread takes its limit from it once, when it first needs one.
+    unsafe { std::env::set_var("TRELLIS_TEST_SITE_LIMIT", "6") };
+    let checkout = mixed(8).await;
+    let mut session = checkout.session();
+    for detail in ["compact", "full"] {
+        let mut types = Vec::new();
+        let mut offset = json!(0);
+        let mut basis = json!(null);
+        while !offset.is_null() {
+            let mut arguments = json!({"limit":2,"detail":detail,"offset":offset});
+            if !basis.is_null() {
+                arguments["expectedBasis"] = basis;
+            }
+            let answer = page(&mut session, arguments);
+            basis = answer["basis"].clone();
+            let callers = section(&answer, "callers");
+            types.extend(
+                crate::explore_catalog::typed_rows(callers)
+                    .iter()
+                    .map(|row| row["type"].as_str().unwrap().to_owned()),
+            );
+            assert_eq!(callers["page"]["total"], 6, "{answer:#}");
+            let uses = if detail == "full" {
+                let uses = &callers["meta"]["native"]["incoming"]["uses"];
+                let note = uses["note"].as_str().unwrap();
+                assert!(note.contains("too many"), "{note}");
+                uses
+            } else {
+                &callers["meta"]["uses"]
+            };
+            assert_eq!(uses["notListed"], "tooMany", "{answer:#}");
+            for count in ["total", "notFresh"] {
+                assert!(uses.get(count).is_none(), "{answer:#}");
+            }
+            offset = callers["page"]["nextOffset"].clone();
+        }
+        let mut expected = vec!["incoming_call"];
+        expected.extend(["producerCalls"; 3]);
+        expected.extend(["references"; 2]);
+        assert_eq!(types, expected, "{detail}");
     }
 }
 

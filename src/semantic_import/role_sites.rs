@@ -177,130 +177,143 @@ impl RoleSites {
     }
 }
 
-/// The field of a call of `kind` that holds what it calls, or `None` when it is no call.
-fn callee_field(kind: &str) -> Option<&'static str> {
-    Some(match kind {
-        "call_expression" | "call" => "function",
-        "new_expression" => "constructor",
-        "object_creation_expression" => "type",
-        "method_invocation" | "jsx_opening_element" | "jsx_self_closing_element" => "name",
+/// The callee of `node`, or `None` when it is no call.
+fn callee<'t>(language: &str, node: tree_sitter::Node<'t>) -> Option<tree_sitter::Node<'t>> {
+    let field = match (language, node.kind()) {
+        ("javascript" | "typescript" | "rust", "call_expression") | ("python", "call") => {
+            "function"
+        }
+        ("javascript" | "typescript", "new_expression") => "constructor",
+        ("javascript" | "typescript", "jsx_opening_element" | "jsx_self_closing_element")
+        | ("java", "method_invocation") => "name",
+        ("java", "object_creation_expression") => "type",
         _ => return None,
-    })
+    };
+    node.child_by_field_name(field)
 }
 
-/// Collects the names that `node` may call. A decorator calls what it names, or what the call
-/// in it returns. A Rust macro's tokens, and source with a syntax error, may hold any call.
+/// Collects the names that `node` may call. A decorator calls what it names. A Rust macro's
+/// tokens, and source with a syntax error, hold no calls, only a name before a `(`.
 fn collect_callee_spans(
+    language: &str,
     node: tree_sitter::Node<'_>,
     source: &[u8],
     spans: &mut BTreeSet<(usize, usize)>,
     reserve: &mut impl FnMut(LazyBytes<'_>) -> Result<()>,
 ) -> Result<()> {
-    if let Some(field) = callee_field(node.kind()) {
-        if let Some(callee) = node.child_by_field_name(field) {
-            collect_callee_names(callee, source, spans, reserve)?;
+    if let Some(callee) = callee(language, node) {
+        let calls = matches!(node.kind(), "call_expression" | "call");
+        if calls && let Some(function) = function_of_member(language, callee, source) {
+            collect_callee_names(language, function, spans, reserve)?;
         }
-        // `((Runnable) A::f).run()` runs `f`.
-        if node.kind() == "method_invocation"
-            && let Some(object) = node.child_by_field_name("object")
-            && let Some(object) = java_method_reference(object)
-            && let Some(name) = last_named_child(object)
-        {
-            collect_callee_names(name, source, spans, reserve)?;
+        collect_callee_names(language, callee, spans, reserve)?;
+    } else if node.kind() == "decorator" {
+        if let Some(named) = node.named_child(0) {
+            collect_callee_names(language, named, spans, reserve)?;
         }
-    } else if node.kind() == "decorator" || node.kind() == "token_tree" || node.is_error() {
+    } else if node.kind() == "token_tree" || node.is_error() {
         let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            collect_callee_names(child, source, spans, reserve)?;
+        let mut before: Option<tree_sitter::Node<'_>> = None;
+        for child in node.children(&mut cursor) {
+            if source.get(child.start_byte()) == Some(&b'(')
+                && let Some(name) = before
+            {
+                collect_callee_names(language, name, spans, reserve)?;
+            }
+            before = Some(child);
         }
     }
     Ok(())
+}
+
+/// The function that a call of its own member runs: `f` in `f.call(..)`, `f.apply(..)` and
+/// Python's `f.__call__(..)`.
+fn function_of_member<'t>(
+    language: &str,
+    callee: tree_sitter::Node<'t>,
+    source: &[u8],
+) -> Option<tree_sitter::Node<'t>> {
+    let (member, runs): (_, &[&[u8]]) = match (language, callee.kind()) {
+        ("javascript" | "typescript", "member_expression") => ("property", &[b"call", b"apply"]),
+        ("python", "attribute") => ("attribute", &[b"__call__"]),
+        _ => return None,
+    };
+    let member = source.get(callee.child_by_field_name(member)?.byte_range())?;
+    let object = callee.child_by_field_name("object")?;
+    // `f.call.call(g)` runs `g`.
+    (runs.contains(&member) && function_of_member(language, object, source).is_none())
+        .then_some(object)
 }
 
 fn last_named_child(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
     node.named_child(node.named_child_count().checked_sub(1)?.try_into().ok()?)
 }
 
-/// The method reference that `object` is, inside parentheses and casts.
-fn java_method_reference(mut object: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
-    loop {
-        object = match object.kind() {
-            "method_reference" => return Some(object),
-            "parenthesized_expression" => object.named_child(0)?,
-            "cast_expression" => object.child_by_field_name("value")?,
-            _ => return None,
-        };
-    }
-}
-
-/// The names in `callee` whose own value its call may run. It passes only through syntax that
-/// gives that value on: never into a type, the object of a member, an argument or a nested
-/// call. Any other syntax gives no name.
+/// The names in `callee` whose own value its call may run. This is the whole list of the syntax
+/// that gives the value on unchanged. Any other syntax gives no name: a missing mark is only a
+/// weaker hint, and a wrong one is false.
 fn collect_callee_names(
+    language: &str,
     callee: tree_sitter::Node<'_>,
-    source: &[u8],
     spans: &mut BTreeSet<(usize, usize)>,
     reserve: &mut impl FnMut(LazyBytes<'_>) -> Result<()>,
 ) -> Result<()> {
     let mut values = vec![callee];
     while let Some(node) = values.pop() {
         let field = |name| node.child_by_field_name(name);
-        match node.kind() {
-            kind if kind.ends_with("identifier") && node.named_child_count() == 0 => {
-                reserve_role_span(spans, (node.start_byte(), node.end_byte()), reserve)?;
-            }
-            // A member runs itself. `f.call(..)`, `f.apply(..)` and `f.__call__(..)` run `f`.
-            "member_expression" | "attribute" => {
-                let member = field("property").or_else(|| field("attribute"));
-                if let Some(member) = member {
-                    values.push(member);
-                    if matches!(
-                        source.get(member.byte_range()),
-                        Some(b"call" | b"apply" | b"__call__")
-                    ) {
-                        values.extend(field("object"));
-                    }
-                }
-            }
-            "field_expression" => values.extend(field("field")),
-            "scoped_identifier" => values.extend(field("name")),
-            "nested_identifier" | "scoped_type_identifier" | "sequence_expression" => {
-                values.extend(last_named_child(node));
-            }
-            "generic_function" => values.extend(field("function")),
-            "parenthesized_expression"
-            | "non_null_expression"
-            | "as_expression"
-            | "satisfies_expression"
-            | "instantiation_expression"
-            | "generic_type"
-            | "unary_expression" => values.extend(node.named_child(0)),
-            "type_assertion" => values.extend(last_named_child(node)),
-            "type_cast_expression" | "reference_expression" | "named_expression" => {
-                values.extend(field("value"));
-            }
-            "assignment_expression" => values.extend(field("right")),
-            "ternary_expression" => {
-                values.extend(field("consequence"));
-                values.extend(field("alternative"));
-            }
-            // Python's `f if test else g`.
-            "conditional_expression" => {
-                values.extend(node.named_child(0));
-                values.extend(last_named_child(node));
-            }
-            // The left of an `and` is given on only when it is false, which no function is.
-            "boolean_operator" | "binary_expression" => {
-                let operator = field("operator").map(|operator| operator.kind());
-                if matches!(operator, Some("or" | "||" | "??")) {
-                    values.extend(field("left"));
-                }
-                if matches!(operator, Some("or" | "||" | "??" | "and" | "&&")) {
-                    values.extend(field("right"));
-                }
-            }
-            _ => {}
+        let kind = node.kind();
+        if kind.ends_with("identifier") && node.named_child_count() == 0 {
+            reserve_role_span(spans, (node.start_byte(), node.end_byte()), reserve)?;
+            continue;
         }
+        let operator = || field("operator").map_or("", |operator| operator.kind());
+        let [first, second] = match (language, kind) {
+            // `a.f`, whose own name is its last part.
+            ("javascript" | "typescript", "member_expression") => [field("property"), None],
+            ("javascript" | "typescript", "nested_identifier") => [last_named_child(node), None],
+            ("python", "attribute") => [field("attribute"), None],
+            ("rust", "field_expression") => [field("field"), None],
+            ("rust", "scoped_identifier") => [field("name"), None],
+            ("java", "scoped_type_identifier") => [last_named_child(node), None],
+            // `(f)`.
+            ("javascript" | "typescript" | "python" | "rust", "parenthesized_expression") => {
+                [node.named_child(0), None]
+            }
+            // A type beside the value: `f as T`, `f satisfies T`, `f!`, `f<T>`, `<T>f`.
+            (
+                "typescript",
+                "as_expression"
+                | "satisfies_expression"
+                | "non_null_expression"
+                | "instantiation_expression",
+            )
+            | ("java", "generic_type") => [node.named_child(0), None],
+            ("typescript", "type_assertion") => [last_named_child(node), None],
+            ("rust", "generic_function") => [field("function"), None],
+            // `f as fn()` and `&f`.
+            ("rust", "type_cast_expression" | "reference_expression") => [field("value"), None],
+            // One of two values. An `and` gives its left on only when it is false, which no
+            // function is.
+            ("javascript" | "typescript", "ternary_expression") => {
+                [field("consequence"), field("alternative")]
+            }
+            ("python", "conditional_expression") => [node.named_child(0), last_named_child(node)],
+            ("javascript" | "typescript", "binary_expression") => match operator() {
+                "||" | "??" => [field("left"), field("right")],
+                "&&" => [field("right"), None],
+                _ => [None, None],
+            },
+            ("python", "boolean_operator") => match operator() {
+                "or" => [field("left"), field("right")],
+                "and" => [field("right"), None],
+                _ => [None, None],
+            },
+            // `(0, f)`.
+            ("javascript" | "typescript", "sequence_expression") => [last_named_child(node), None],
+            _ => [None, None],
+        };
+        values.extend(first);
+        values.extend(second);
     }
     Ok(())
 }
@@ -601,7 +614,7 @@ pub(super) fn source_role_sites_parsed(
         {
             js_direct_class_span(right, &mut sites.types, reserve)?;
         }
-        collect_callee_spans(node, source, &mut sites.calls, reserve)?;
+        collect_callee_spans(language, node, source, &mut sites.calls, reserve)?;
         if import_statement(language, kind) {
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
@@ -1154,6 +1167,17 @@ mod reference_syntax_tests {
             ("a.py", "«f».__call__(1)\n", MaybeCall),
             ("a.py", "«f».cache_clear()\n", Other),
             ("a.py", "table[«f»](1)\n", Other),
+            ("a.py", "(g and «f»)(1)\n", MaybeCall),
+            ("a.py", "(not «f»)(1)\n", Other),
+            ("a.py", "(await «f»)(1)\n", Other),
+            ("a.py", "(«f» == g)(1)\n", Other),
+            ("a.py", "(g := «f»)(1)\n", Other),
+            ("a.py", "(lambda: «f»)()\n", Other),
+            ("a.py", "(«f»,)[0](1)\n", Other),
+            ("a.py", "«f».__name__.upper()\n", Other),
+            ("a.py", "«f».call(1)\n", Other),
+            ("a.py", "(not «f»).__call__(1)\n", Other),
+            ("a.py", "@«f».register\ndef h(): pass\n", Other),
             ("a.ts", "import { «f» } from './m';", Import),
             ("a.ts", "export { «f» } from './m';", Other),
             ("a.ts", "type F = typeof «f»;", Other),
@@ -1182,7 +1206,27 @@ mod reference_syntax_tests {
             ("a.js", "on('x', «f»);", Other),
             ("a.js", "(0, m.«f»)(1);", MaybeCall),
             ("a.js", "(«f», g)(1);", Other),
-            ("a.js", "(g = «f»)(1);", MaybeCall),
+            ("a.js", "(g = «f»)(1);", Other),
+            ("a.js", "(!«f»)();", Other),
+            ("a.js", "(void «f»)();", Other),
+            ("a.js", "(typeof «f»)();", Other),
+            ("a.js", "(await «f»)();", Other),
+            ("a.js", "(«f» + g)();", Other),
+            ("a.js", "(«f» && g)();", Other),
+            ("a.js", "(g && «f»)();", MaybeCall),
+            ("a.js", "(«f» || g)();", MaybeCall),
+            ("a.js", "(() => «f»)();", Other),
+            ("a.js", "[«f»].at(0)();", Other),
+            ("a.js", "({ «f» }).g();", Other),
+            ("a.js", "m.«f».apply(null, []);", MaybeCall),
+            ("a.js", "(«f»).call(null);", MaybeCall),
+            ("a.js", "(!«f»).call(null);", Other),
+            ("a.js", "«f».call.call(g);", Other),
+            ("a.js", "«f».call.length.valueOf();", Other),
+            ("a.js", "new «f».call();", Other),
+            ("a.js", "«f»?.(1);", MaybeCall),
+            ("a.js", "«f».toString();", Other),
+            ("a.js", "const a = <m.«F» />;", MaybeCall),
             ("a.rs", "use crate::m::«f»;", Import),
             ("a.rs", "pub use crate::m::{g, f as «h»};", Import),
             ("a.rs", "fn h() { xs.iter().map(m::«f»); }", Other),
@@ -1191,7 +1235,18 @@ mod reference_syntax_tests {
             ("a.rs", "fn h() { (&m::«f»)(); }", MaybeCall),
             ("a.rs", "fn h() { («f»::<u8>)(); }", MaybeCall),
             ("a.rs", "fn h() { (if g { «f» } else { i })(); }", Other),
-            ("a.rs", "fn h() { vec![«f»]; }", MaybeCall),
+            ("a.rs", "fn h() { (!«f»)(); }", Other),
+            ("a.rs", "fn h() { (*«f»)(); }", Other),
+            ("a.rs", "fn h() { [«f»][0](); }", Other),
+            ("a.rs", "fn h() { (|| «f»)(); }", Other),
+            ("a.rs", "fn h() { «f».type_id(); }", Other),
+            ("a.rs", "fn h() { size_of_val(&«f»); }", Other),
+            ("a.rs", "fn h() { S { g: «f» }.g(); }", Other),
+            ("a.rs", "fn h() { x.«f»(); }", MaybeCall),
+            ("a.rs", "fn h() { vec![«f»]; }", Other),
+            ("a.rs", "fn h() { vec![g(«f»)]; }", Other),
+            ("a.rs", "fn h() { vec![m::«f»(1)]; }", MaybeCall),
+            ("a.rs", "fn h() { vec![!«f»(1)]; }", MaybeCall),
             ("A.java", "import static m.B.«f»;", Import),
             ("A.java", "class A { void h() { on(B::«f»); } }", Other),
             ("A.java", "class A { Runnable r = this::«f»; }", Other),
@@ -1201,10 +1256,23 @@ mod reference_syntax_tests {
                 Other,
             ),
             ("A.java", "class A { Object o = new B<«C»>(); }", Other),
+            ("A.java", "class A { void h() { B.«f»(1); } }", MaybeCall),
+            ("A.java", "class A { Object o = new «C»<B>(); }", MaybeCall),
+            ("A.java", "class A { Object o = new m.«C»(); }", MaybeCall),
+            ("A.java", "class A { Object o = new «C»[2]; }", Other),
+            ("A.java", "class A { Object o = («C») b; }", Other),
+            ("A.java", "class A { void h() { g(«f»()); } }", MaybeCall),
+            ("A.java", "class A { void h() { «f».run(); } }", Other),
+            // Whether a method of the interface runs `f` depends on the method.
             (
                 "A.java",
                 "class A { void h() { ((Runnable) B::«f»).run(); } }",
-                MaybeCall,
+                Other,
+            ),
+            (
+                "A.java",
+                "class A { void h() { ((Runnable) B::«f»).getClass(); } }",
+                Other,
             ),
         ] {
             assert_eq!(syntax(path, source), expected, "{source}");
