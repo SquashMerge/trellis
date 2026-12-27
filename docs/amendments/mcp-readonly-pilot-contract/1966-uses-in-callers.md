@@ -54,6 +54,7 @@ and the producer rows.
   `status` follows the rules for a last page. So it can be `complete` while `page.nextOffset`
   still leads to more uses. This changes #1744's rule that a page with a `nextOffset` is never
   `complete`.
+  *Amended by [#1972: every page says how the whole list stands, and why](1972-call-list-status.md#every-page-counts-the-whole-list).*
 - `paths` applies to the rows and the counts.
 - Uses never turn an answer about calls into a `bounded_work` error. If there are more uses in
   the selected files than one answer may read (the reference site bound), every page lists the

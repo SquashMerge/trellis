@@ -514,6 +514,16 @@ pub(super) fn completeness(section: &Value) -> &Value {
         .unwrap_or(&Value::Null)
 }
 
+/// #1972: why a call list isn't `complete`, in either detail mode.
+pub(super) fn reasons(section: &Value) -> Vec<&str> {
+    completeness(section)["reasons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|reason| reason.as_str().unwrap())
+        .collect()
+}
+
 /// The warning codes of an envelope or of a section's labels, in either detail mode.
 pub(super) fn codes(labels: &Value) -> Vec<&str> {
     labels["warnings"]

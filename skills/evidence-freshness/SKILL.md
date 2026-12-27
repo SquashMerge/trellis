@@ -1,6 +1,6 @@
 ---
 name: evidence-freshness
-description: Interpret the freshness fields in Trellis MCP answers (fresh, possiblyStale, stale, catchingUp, partial) and decide what they allow you to conclude. Use whenever a Trellis answer is behind your edits, incomplete, or mixes syntax and semantic evidence.
+description: Interpret the freshness fields in Trellis MCP answers (fresh, possiblyStale, stale, catchingUp, partial) and the status of a list of calls (complete, listed, gaps), and decide what they allow you to conclude. Use whenever a Trellis answer is behind your edits, incomplete, or mixes syntax and semantic evidence.
 ---
 
 # Evidence freshness in Trellis answers
@@ -32,10 +32,11 @@ By default `trellis_explore` leaves out what has nothing to report: a missing `f
 | `semanticStatus` state `catchingUp` | Semantic evidence for that language is being refreshed (retained input being finished, or an automatic re-run scheduled or running). | Retry later for fresh bindings. | That a missing binding means no target. |
 | `semanticStatus` state `needsReimport` | Nothing will refresh it until a producer runs again. | Evidence stays old until the user re-runs the producer. | That waiting will help. |
 | `semanticStatus` state `residentFallback` | rust-analyzer ran without its resident server, which alone records the calls and references that macros write. The `reason` names the cause. | The listed evidence is valid; `trellis producer status` has the details. | That a macro does not call or use something. |
-| `partial:true` | Some evidence is known to be missing (cut-off lists, incomplete coverage, boundary calls). Rules, endpoints and metrics sections nearly always say it, because their evidence is structural. | The returned items are valid. | That an item missing from the answer does not exist. |
-| `completeness.status:"complete"` | Callers and callees: every site found is bound, nothing was cut, and no unmeasured source in the searched scope could hold another site. | The relation is whole, apart from its `limits`. | Sites of the kinds in `limits` (aliases, function values, dynamic dispatch and so on). |
-| `completeness.status:"textual"` | Callers only: every site in measured source is listed or counted, but not every one is bound, and no unmeasured source spells the name outside `gapCandidates`. | Nothing in the text was missed. | That every listed site is a call to this declaration. |
-| `truncated:true` | A limit or the response size cut the list (`truncationReason`). | There are more items. | That the shown items are all of them; page on with `offset`. |
+| `partial:true` | Evidence is incomplete, or the answer was shortened. Rules, endpoints and metrics sections nearly always say it, because their evidence is structural. A full list of calls can say it even when its status is `complete`; a compact one uses its status and `page.nextOffset` instead. | The returned items are valid. | That an item missing from the answer does not exist. |
+| `completeness.status:"complete"` | Callers and callees: Trellis found no gap, and every call in the list is proved. It covers the whole list, even while more pages follow. | The list of native calls is whole across its pages, apart from its `limits`. | Calls of the kinds in `limits` (aliases, function values, dynamic dispatch and so on), or which implementation of a trait or interface method runs. |
+| `completeness.status:"listed"` | Callers and callees: nothing that Trellis checked forces `gaps`, but something is still open. `reasons` names it. | Callers: the measured calls with this name are listed, or were left out with proof. Callees: the measured calls in the function are listed. | That every listed call has a proved target, that a macro or an include hides no call, or, for an endpoint, that this is its handler. |
+| `completeness.status:"gaps"` | Callers and callees: calls may be missing, or this page can't speak for the whole list. `reasons` says why. | You have the returned calls, each with its own evidence. A name match alone doesn't prove its target. | That a call missing from the list does not exist. |
+| `truncated:true` | The answer left out rows or shortened a field (`truncationReason`). | `page.nextOffset` says whether there is more to page. | That the shown items are all of them. |
 
 The `language` rows of `trellis_explore` on `target:"."`, `kind:"workspace"` have a
 `semantic` field each. It reports `available` and the worst `freshness` among the language's

@@ -1,9 +1,8 @@
-//! #1674: one answer's completeness, scoped to the sites it covers. The status is `complete`
-//! only when the answer holds the whole relation, every site in it is proven, and no
-//! unmeasured source in the searched scope could hold another site; otherwise `partial`.
-//! #1795: an incoming-calls answer is `textual` in between: the whole relation, every site
-//! Trellis can bind listed, and every searched document whose unmeasured source spells the
-//! name named as a candidate, as far as the selected captured text shows.
+//! #1674, #1972: how a call list stands, for its whole native relation whichever page is read:
+//! `complete` when every site is proven and no unmeasured source could hold another; `gaps` when
+//! a site may be missing; `listed` in between, when something is unproven or unchecked. Every
+//! word but `complete` has its reasons.
+//! #1795: a text search of the captured source separates callers' `listed` from `gaps`.
 use crate::store::{
     UnprovenBinding,
     unmeasured::{Cause, Textual, Unmeasured},
@@ -23,13 +22,11 @@ pub enum Relation {
     Callees,
 }
 
-/// Why an answer holds less than the whole relation, and how to get the rest.
+/// Why the relation holds less than what was asked for, whatever the page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum More {
-    /// The whole relation is here.
+    /// Nothing is left out.
     None,
-    /// A page cut it: continue from this offset (#1700).
-    Offset(usize),
     /// #1855: this many calls are in closures that no named function links to the declaration
     /// they are written in.
     LeftOut(u64),
@@ -37,46 +34,20 @@ pub enum More {
     Unnamed,
 }
 
-impl More {
-    /// How a call list holds less than its relation: `next` is the offset that continues it.
-    pub fn of(next: Option<usize>) -> Self {
-        next.map_or(Self::None, Self::Offset)
-    }
-}
-
-/// Where an Explore section's page of a call list sits in its stream, native calls and then
-/// producer rows (#1690).
+/// Where an Explore section's page sits in its list of native calls and producer rows (#1690).
 #[derive(Clone, Copy, Debug)]
 pub struct SectionPage {
     pub offset: usize,
     pub next: Option<usize>,
     /// Whether the page was read at an `expectedBasis`.
     pub pinned: bool,
+    /// #1972: the relation is an endpoint's callees, whose handler was only observed.
+    pub observed: bool,
+    /// #1856: `paths` left no file to search for the relation.
+    pub no_file: bool,
 }
 
-impl SectionPage {
-    /// #1783: where the counted sites start, by #1700's rule: the whole relation (0) for a
-    /// first page, and for a last page read at an `expectedBasis`; else the page's offset.
-    pub fn counted_from(&self) -> usize {
-        if self.pinned && self.next.is_none() {
-            0
-        } else {
-            self.offset
-        }
-    }
-
-    /// Which of the relation's `calls` the page counts, listing those in `range`.
-    pub fn counted(&self, range: std::ops::Range<usize>, calls: usize) -> std::ops::Range<usize> {
-        if self.counted_from() == 0 {
-            0..calls
-        } else {
-            range
-        }
-    }
-}
-
-/// An Explore section's page, and the bound and unproven sites it counts: of its whole
-/// relation, or of the page's own calls (`counted_from`).
+/// An Explore section's page, and the bound and unproven sites of its whole relation (#1972).
 #[derive(Clone, Copy, Debug)]
 pub struct Section {
     pub page: SectionPage,
@@ -136,20 +107,53 @@ pub struct Sites<'a> {
     pub relation: Relation,
     /// Sites whose fresh binding proves their target.
     pub bound: u64,
-    /// Sites in the answer, or left out of it, whose target is not proven.
+    /// Sites whose target is not proven.
     pub unproven: u64,
     /// #1946: `unproven` by binding, for callers.
     pub unproven_bindings: UnprovenBindings,
     pub unmeasured: &'a Unmeasured,
     pub more: More,
-    /// #1700: where the counted sites start: a page's offset, whose earlier sites
-    /// are on earlier pages, so it is not the whole relation; 0 for a whole relation.
-    pub offset: usize,
+    pub page: SectionPage,
     /// #1690: producer calls the call list also holds. No count here includes them, so the
     /// note names them: an answer without native sites may still have callers.
     pub producer_calls: u64,
-    /// #1795: a pinned last page past offset 0, whose counts cover the whole relation (#1700).
-    pub pinned: bool,
+}
+
+/// #1972: every reason why a call list isn't `complete`, in the order it gives them, with the
+/// field of `completeness` that holds its count. The ones up to `noFileSelected` are gaps.
+const REASONS: [(&str, Option<&str>); 13] = [
+    ("unprovenMentions", Some("unprovenMentions")),
+    ("unreadSource", Some("unreadSource")),
+    ("unmeasuredSource", Some("gapDocuments")),
+    ("closureCallsLeftOut", Some("closureCallsLeftOut")),
+    ("closureTarget", None),
+    ("basisNotPinned", None),
+    (NO_FILE, None),
+    ("unprovenSites", Some("unprovenSites")),
+    ("gapCandidates", None),
+    ("included", Some("included")),
+    ("macroText", Some("macroText")),
+    ("unverifiedInclude", Some("unverifiedIncludes")),
+    (OBSERVED, None),
+];
+const NO_FILE: &str = "noFileSelected";
+const OBSERVED: &str = "observedOnly";
+
+/// How a call list stands by its reasons.
+fn word(reasons: &[(&'static str, u64)]) -> &'static str {
+    let gap = |code: &str| {
+        REASONS
+            .iter()
+            .take_while(|(known, _)| *known != "unprovenSites")
+            .any(|(known, _)| *known == code)
+    };
+    if reasons.is_empty() {
+        "complete"
+    } else if reasons.iter().any(|(code, _)| gap(code)) {
+        "gaps"
+    } else {
+        "listed"
+    }
 }
 
 const CALLER_LIMITS: [&str; 6] = [
@@ -170,19 +174,44 @@ const CALLEE_LIMITS: [&str; 4] = [
 
 impl Sites<'_> {
     pub fn complete(&self) -> bool {
-        self.more == More::None
-            && self.offset == 0
-            && self.unproven == 0
-            && self.unmeasured.documents == 0
+        self.reasons().is_empty()
     }
 
-    /// #1795: the answer covers the whole relation and no gap document keeps it `partial`, so
-    /// a text search of the searched documents' captured text finds nothing it does not name.
-    pub fn textual(&self) -> bool {
-        !self.complete()
-            && self.more == More::None
-            && self.offset == 0
-            && self.unmeasured.textual.as_ref().is_some_and(Textual::clear)
+    /// Every reason why the list isn't `complete`, each with its count: sites for
+    /// `unprovenSites`, calls for `closureCallsLeftOut`, else documents.
+    fn reasons(&self) -> Vec<(&'static str, u64)> {
+        let mut found = vec![("unprovenSites", self.unproven)];
+        if let Some(textual) = self.incoming_textual() {
+            let count = |causes: &[Cause]| causes.iter().map(|cause| textual.count(*cause)).sum();
+            found.extend([
+                (
+                    "unprovenMentions",
+                    count(&[Cause::Name, Cause::Alias, Cause::Bounds]),
+                ),
+                ("unreadSource", count(&[Cause::Unread, Cause::Include])),
+                // What #1795's text search allows, but doesn't see through.
+                ("gapCandidates", count(&[Cause::Literal])),
+                ("included", count(&[Cause::Included])),
+                ("macroText", count(&[Cause::MacroText])),
+                ("unverifiedInclude", textual.unverified_includes),
+            ]);
+        } else {
+            found.push(("unmeasuredSource", self.unmeasured.documents));
+        }
+        // Nothing was searched, so no closure is why a call is missing (#1852).
+        match self.more {
+            _ if self.page.no_file => found.push((NO_FILE, 1)),
+            More::None => {}
+            More::LeftOut(calls) => found.push(("closureCallsLeftOut", calls)),
+            More::Unnamed => found.push(("closureTarget", 1)),
+        }
+        // The request didn't check that the earlier pages were read at this basis.
+        let unpinned = self.page.offset > 0 && !self.page.pinned;
+        found.push(("basisNotPinned", unpinned.into()));
+        found.push((OBSERVED, self.page.observed.into()));
+        found.retain(|(_, count)| *count > 0);
+        found.sort_by_key(|(code, _)| REASONS.iter().position(|(known, _)| known == code));
+        found
     }
 
     /// #1795: an incoming-calls answer's textual summary. A page that read no gap causes (a
@@ -214,16 +243,6 @@ impl Sites<'_> {
         Some(std::borrow::Cow::Owned(textual))
     }
 
-    pub fn status(&self) -> &'static str {
-        if self.complete() {
-            "complete"
-        } else if self.textual() {
-            "textual"
-        } else {
-            "partial"
-        }
-    }
-
     /// The closed `completeness` object, a few hundred bytes whatever the answer's size.
     pub fn value(&self) -> Value {
         // #1790: `limits` names what a name match cannot see; the note no longer repeats it.
@@ -233,7 +252,9 @@ impl Sites<'_> {
         };
         let sites = |n: u64| if n == 1 { "site" } else { "sites" };
         let mut clauses = Vec::new();
-        if self.complete() {
+        let reasons = self.reasons();
+        let status = word(&reasons);
+        if status == "complete" {
             let native = if self.producer_calls > 0 {
                 "native "
             } else {
@@ -252,6 +273,15 @@ impl Sites<'_> {
                 ),
             });
         } else {
+            if self.page.no_file {
+                clauses.push(format!(
+                    "no indexed file to search for {} matches `paths`",
+                    match self.relation {
+                        Relation::Callers => "callers",
+                        Relation::Callees => "callees",
+                    }
+                ));
+            }
             if self.unproven > 0 {
                 clauses.push(format!(
                     "{} unproven {}",
@@ -260,7 +290,9 @@ impl Sites<'_> {
                 ));
             }
             if let Some(textual) = &self.unmeasured.textual {
-                self.textual_clauses(textual, &mut clauses);
+                if !self.page.no_file || !textual.clear() {
+                    textual_clauses(textual, &mut clauses);
+                }
             } else if self.unmeasured.documents > 0 {
                 clauses.push(format!(
                     "unmeasured source in {} {} could hold a site (see gaps)",
@@ -272,27 +304,9 @@ impl Sites<'_> {
                     }
                 ));
             }
-            if self.offset > 0 {
-                clauses.push(format!(
-                    "the sites before offset {} are on earlier pages",
-                    self.offset
-                ));
-                // The last page counts the whole relation only when every page was read at
-                // one basis.
-                match self.more {
-                    More::None => clauses.push("pass expectedBasis to prove the whole set".into()),
-                    // #1852: the set stays unproved, but its sites can all be counted.
-                    More::LeftOut(_) => {
-                        clauses.push("pass expectedBasis to count every listed site".into())
-                    }
-                    _ => {}
-                }
-            }
             match self.more {
+                _ if self.page.no_file => {}
                 More::None => {}
-                More::Offset(offset) => {
-                    clauses.push(format!("more sites: page with offset {offset}"))
-                }
                 More::LeftOut(calls) => clauses.push(format!(
                     "{calls} {} in closures that no named function links to their declaration {} left out",
                     if calls == 1 { "call" } else { "calls" },
@@ -303,6 +317,18 @@ impl Sites<'_> {
                         .into(),
                 ),
             }
+            if self.page.observed {
+                clauses.push("that this function handles the endpoint was only observed".into());
+            }
+            if self.page.offset > 0 && !self.page.pinned {
+                clauses.push(
+                    "pass expectedBasis to check that earlier pages were read at this basis".into(),
+                );
+            }
+        }
+        // The counts cover the whole list, whichever of its rows are here.
+        if let Some(next) = self.page.next {
+            clauses.push(format!("more rows: page with offset {next}"));
         }
         let mut note = clauses.join("; ");
         if self.producer_calls > 0 {
@@ -316,8 +342,11 @@ impl Sites<'_> {
             first.make_ascii_uppercase();
         }
         let mut value = json!({
-            "status":self.status(),
-            "truncated":self.more != More::None,
+            "scope":NATIVE_CALLS,
+            "status":status,
+            "reasons":reasons.iter().map(|(code, _)| code).collect::<Vec<_>>(),
+            "truncated":!self.page.no_file
+                && (self.page.next.is_some() || self.more != More::None),
             "boundSites":self.bound,
             "unprovenSites":self.unproven,
             "gapDocuments":self.unmeasured.documents,
@@ -342,134 +371,91 @@ impl Sites<'_> {
                 .collect();
             value["gapCandidates"] = textual.candidates.iter().map(|row| row.value()).collect();
             value["unverifiedIncludes"] = json!(textual.unverified_includes);
+            // Every document that has a candidate, or would without the list's bounds.
+            let spelled: u64 = [Cause::Name, Cause::Alias, Cause::Bounds, Cause::Literal]
+                .into_iter()
+                .map(|cause| textual.count(cause))
+                .sum();
+            if spelled > 0 {
+                value["gapCandidateCount"] = json!(spelled);
+            }
+        }
+        for (code, count) in reasons {
+            let field = REASONS.iter().find(|(known, _)| *known == code);
+            if let Some(field) = field.and_then(|(_, field)| *field) {
+                value[field] = json!(count);
+            }
         }
         value
     }
+}
 
-    /// The scoped `coverageIncomplete` warning (warnings-v1): present only when unmeasured
-    /// source could hold a site of this answer.
-    pub fn warning(&self) -> Option<Value> {
-        let Some(textual) = &self.unmeasured.textual else {
-            return unmeasured_warning(self.unmeasured, "a site of this answer");
-        };
-        let documents = self.unmeasured.documents;
-        if documents == 0 {
-            return None;
-        }
-        // #1795: fixed text, counts and cause codes: no path and no name.
-        let mut blocking: Vec<(&str, u64)> = textual
-            .causes
-            .iter()
-            .filter(|(code, _)| rank(code) <= rank(Cause::Bounds.code()))
-            .map(|(code, n)| (*code, *n))
-            .collect();
-        blocking.sort_by(|a, b| b.1.cmp(&a.1).then(rank(a.0).cmp(&rank(b.0))));
-        let message = if !blocking.is_empty() {
-            let named: Vec<String> = blocking
-                .iter()
-                .take(2)
-                .map(|(code, n)| format!("{code} {n}"))
-                .collect();
-            format!(
-                "Unmeasured source in {documents} {} could hold a site of this answer ({}); see completeness.gaps and gapCandidates.",
-                plural(documents, "document", "documents"),
-                named.join(", ")
-            )
-        } else if self.textual() {
-            let mut message = format!(
-                "Unmeasured source in {documents} {}; none spells the name in code",
-                plural(documents, "document", "documents")
-            );
-            if textual.unverified_includes > 0 {
-                message.push_str(&format!(
-                    "; {}",
-                    unverified_clause(textual.unverified_includes)
-                ));
-            }
-            message.push('.');
-            message
+/// #1795: the note's status, unverified and unseen clauses for an incoming-calls answer.
+/// They hold integers and fixed text only.
+fn textual_clauses(textual: &Textual, clauses: &mut Vec<String>) {
+    let documents = |n: u64| plural(n, "document", "documents");
+    let literal = textual.count(Cause::Literal);
+    if textual.clear() {
+        let searched = textual.searched;
+        if literal == 0 {
+            clauses.push(format!(
+                "in the {searched} searched {} at this basis, no unmeasured code spells the name",
+                documents(searched)
+            ));
         } else {
-            format!(
-                "Unmeasured source in {documents} {}; none spells the name in code; this page does not cover the whole relation (see note).",
-                plural(documents, "document", "documents")
-            )
-        };
-        Some(json!({"code":"coverageIncomplete","message":message,"provenanceId":null}))
-    }
-
-    /// #1795: the note's status, unverified and unseen clauses for an incoming-calls answer.
-    /// They hold integers and fixed text only.
-    fn textual_clauses(&self, textual: &Textual, clauses: &mut Vec<String>) {
-        if self.pinned {
-            clauses.push(
-                "counts cover the whole relation at the pinned basis; previous pages hold its other rows"
-                    .into(),
-            );
-        }
-        let documents = |n: u64| plural(n, "document", "documents");
-        let literal = textual.count(Cause::Literal);
-        if self.textual() {
-            let searched = textual.searched;
-            if literal == 0 {
-                clauses.push(format!(
-                    "in the {searched} searched {} at this basis, no unmeasured code spells the name",
-                    documents(searched)
-                ));
-            } else {
-                clauses.push(format!(
+            clauses.push(format!(
                     "in the {searched} searched {} at this basis, the name appears in unmeasured source only in the strings of {literal} {} (gapCandidates)",
                     documents(searched),
                     documents(literal)
                 ));
-            }
-            if textual.unverified_includes > 0 {
-                clauses.push(unverified_clause(textual.unverified_includes));
-            }
-            let unseen = textual.count(Cause::MacroText);
-            if unseen > 0 {
-                clauses.push(format!(
-                    "not seen: names that macros in {unseen} {} could build",
-                    documents(unseen)
-                ));
-            }
-            return;
         }
-        let spelled = textual.count(Cause::Name) + textual.count(Cause::Alias);
-        if spelled > 0 {
+        if textual.unverified_includes > 0 {
+            clauses.push(unverified_clause(textual.unverified_includes));
+        }
+        let unseen = textual.count(Cause::MacroText);
+        if unseen > 0 {
             clauses.push(format!(
-                "unmeasured code spells the name in {spelled} {} (gapCandidates)",
-                documents(spelled)
+                "not seen: names that macros in {unseen} {} could build",
+                documents(unseen)
             ));
         }
-        let include = textual.count(Cause::Include);
-        if include > 0 {
-            let outside = if textual.outside > 0 {
-                format!(
-                    ", {} of them outside the searched documents,",
-                    textual.outside
-                )
-            } else {
-                String::new()
-            };
-            clauses.push(format!(
-                "{include} {}{outside} can bring in text Trellis did not read (see gaps)",
-                documents(include)
-            ));
-        }
-        let unread = textual.count(Cause::Unread);
-        if unread > 0 {
-            clauses.push(format!(
-                "{unread} {} not read (see gaps)",
-                plural(unread, "document was", "documents were")
-            ));
-        }
-        let bounds = textual.count(Cause::Bounds);
-        if bounds > 0 {
-            clauses.push(format!(
-                "{bounds} more {} the name in strings than the summary lists",
-                plural(bounds, "document spells", "documents spell")
-            ));
-        }
+        return;
+    }
+    let spelled = textual.count(Cause::Name) + textual.count(Cause::Alias);
+    if spelled > 0 {
+        clauses.push(format!(
+            "unmeasured code spells the name in {spelled} {} (gapCandidates)",
+            documents(spelled)
+        ));
+    }
+    let include = textual.count(Cause::Include);
+    if include > 0 {
+        let outside = if textual.outside > 0 {
+            format!(
+                ", {} of them outside the searched documents,",
+                textual.outside
+            )
+        } else {
+            String::new()
+        };
+        clauses.push(format!(
+            "{include} {}{outside} can bring in text Trellis did not read (see gaps)",
+            documents(include)
+        ));
+    }
+    let unread = textual.count(Cause::Unread);
+    if unread > 0 {
+        clauses.push(format!(
+            "{unread} {} not read (see gaps)",
+            plural(unread, "document was", "documents were")
+        ));
+    }
+    let bounds = textual.count(Cause::Bounds);
+    if bounds > 0 {
+        clauses.push(format!(
+            "{bounds} more {} the name in strings than the summary lists",
+            plural(bounds, "document spells", "documents spell")
+        ));
     }
 }
 
@@ -497,7 +483,7 @@ fn rank(code: &str) -> usize {
 pub const NATIVE_CALLS: &str = "nativeCalls";
 
 /// #1790: the compact status a list carries on its first row, so a code-mode projection
-/// that keeps rows and drops the rest still tells a complete answer from a partial one: the
+/// that keeps rows and drops the rest still tells a complete list from the others: the
 /// summary's `status` and `gapDocuments`, and a call list's `scope`. It names no cursor:
 /// `page.nextOffset` alone continues the page's stream. `None` when there is no summary.
 pub fn list_marker(completeness: &Value, scope: Option<&str>) -> Option<Value> {

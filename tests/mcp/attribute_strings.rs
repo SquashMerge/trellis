@@ -138,7 +138,7 @@ async fn a_helper_attribute_string_that_spells_the_name_is_not_complete() {
             .explore(json!({"schemaVersion":1,"target":key,"aspects":["callers"],"detail":"full"}));
         let meta = &section(&full, "callers")["meta"];
         let full = &meta["native"]["incoming"]["completeness"];
-        let status = if holds { "textual" } else { "complete" };
+        let status = if holds { "listed" } else { "complete" };
         let candidates = if holds {
             json!([{"path":format!("src/m_{name}.rs"),"line":2,"cause":"literal",
                 "region":"attribute","unverified":true}])

@@ -299,11 +299,12 @@ trellis status | jq '.semanticLanguages[] | {language, semanticState, semanticPr
 
 `partial` means Trellis knows something may be missing — not that returned items are wrong. Never read a missing call or reference in a partial answer as proof that none exists.
 
-In `trellis_explore` call and reference sections, `completeness.status` is one of three values:
+In `trellis_explore`, `completeness.status` says how a whole list stands. A list of calls (`callers`, `callees`) is `complete`, `listed` or `gaps`, on every page. A list of references is `complete` or `partial`.
 
-- `complete`: every site Trellis can see by name is accounted for. `completeness.limits` names what is still excluded (aliases, function values, re-exports, dynamic dispatch, implicit calls, procedural macros). **Zero callers in a `complete` answer does not prove a function is unused** — see [What `complete` leaves out](known-limitations.md#what-complete-leaves-out).
-- `textual` (callers only): Trellis cannot prove completeness structurally, but a text search over unmeasured code found no mention outside `gapCandidates`. This cannot detect macro-constructed names or build-generated `OUT_DIR` includes (compact answers then carry the warning `unverifiedInclude`; with `detail: "full"`, `unverifiedIncludes` counts those files).
-- `partial`: something may be missing or the answer was cut off; `completeness` and `warnings` say why. For references, any file with a gap makes the answer `partial`, whatever you asked about ([#1789](https://github.com/SquashMerge/trellis/issues/1789)).
+- `complete`: Trellis found no gap, and every site in the list is proved. `completeness.limits` names what is still excluded (aliases, function values, re-exports, dynamic dispatch, implicit calls, procedural macros). **Zero callers in a `complete` answer does not prove a function is unused** — see [What `complete` leaves out](known-limitations.md#what-complete-leaves-out).
+- `listed` (calls): nothing that Trellis checked forces `gaps`, but something is still open. `completeness.reasons` names it. For example, `unprovenSites` means that some listed calls have no proved target, and `unverifiedInclude` that Trellis couldn't check where an `include!` leads; it may bring in more calls.
+- `gaps` (calls): calls may be missing, or the page can't speak for the whole list; `completeness.reasons` says why. See [How a list of calls stands](mcp-tools.md#how-a-list-of-calls-stands).
+- `partial` (references): something may be missing or the answer was cut off; `completeness` and `warnings` say why. Any file with a gap makes the answer `partial`, whatever you asked about ([#1789](https://github.com/SquashMerge/trellis/issues/1789)).
 
 In `trellis status`, `coverage` counts files per language as `complete`, `partial`, or `failed` (with `coverage.summary` giving reasons, such as `native macro/attribute gaps only` or `not in producer output`). `failed` usually means a file was not compiled by the producer or changed after import. The most common cause of `partial` in Rust is opaque macros; see [Rust macros](known-limitations.md#rust-macros).
 

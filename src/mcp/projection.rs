@@ -731,13 +731,10 @@ fn label_projected_proofs(
     Ok(())
 }
 
-/// Warnings-v1 for the emitted calls (#467): coverage, stale evidence and targets, ambiguous
+/// Warnings-v1 for the emitted calls (#467): stale evidence and targets, ambiguous
 /// bindings and, when no producer covers them, `syntaxOnly` carrying the producer note.
-/// `coverage` is the answer's scoped `coverageIncomplete` (#1674): document coverage states
-/// no longer raise it, since a partial semantic tuple only leaves its calls unbound and the
-/// answer's completeness counts those sites.
+/// None is about how the list stands: its completeness has the reasons (#1972).
 fn call_warnings<'a>(
-    coverage: Option<Value>,
     semantic: &crate::store::McpSemantic,
     emitted: impl IntoIterator<Item = &'a crate::store::CallSemantic>,
 ) -> Vec<Value> {
@@ -786,11 +783,10 @@ fn call_warnings<'a>(
     if let Some(note) = semantic.note.as_deref() {
         keys.insert((4, None), ("syntaxOnly", note));
     }
-    coverage
-        .into_iter()
-        .chain(keys.into_iter().map(|((_, provenance), (code, message))| {
+    keys.into_iter()
+        .map(|((_, provenance), (code, message))| {
             json!({"code":code,"message":message,"provenanceId":provenance})
-        }))
+        })
         .collect()
 }
 
@@ -953,18 +949,14 @@ fn project_outgoing(
         unproven,
         unproven_bindings: section.unproven_bindings,
         unmeasured: &result.unmeasured,
-        more: match completeness::More::of(section.page.next) {
-            completeness::More::None if result.left_out > 0 => {
-                completeness::More::LeftOut(result.left_out as u64)
-            }
-            more => more,
+        more: match result.left_out {
+            0 => completeness::More::None,
+            calls => completeness::More::LeftOut(calls as u64),
         },
-        offset: section.page.counted_from(),
+        page: section.page,
         producer_calls: section.producer_calls,
-        pinned: false,
     };
     let warnings = call_warnings(
-        sites.warning(),
         semantic,
         (0..result.calls.len()).filter_map(|index| semantic.call(index)),
     );
@@ -976,7 +968,7 @@ fn project_outgoing(
             "semanticDocuments":semantic.documents,"completeness":sites.value()});
     Ok(native::NativeProjection {
         data,
-        labels: json!({"warnings":warnings,"partial":!sites.complete() || clipped,
+        labels: json!({"warnings":warnings,"partial":!sites.complete() || truncated,
                 "truncated":truncated,"truncationReason":reason,"semanticStatus":semantic_status}),
     })
 }
@@ -1201,7 +1193,6 @@ fn project_incoming(
     });
     let reason = result.has_more.then_some("limit");
     let truncated = reason.is_some();
-    let from = section.page.counted_from();
     let (bound, unproven) = section.sites;
     let sites = completeness::Sites {
         relation: completeness::Relation::Callers,
@@ -1213,15 +1204,12 @@ fn project_incoming(
         more: if crate::closures::is_closure(&owner.declaration) {
             completeness::More::Unnamed
         } else {
-            completeness::More::of(section.page.next)
+            completeness::More::None
         },
-        offset: from,
+        page: section.page,
         producer_calls: section.producer_calls,
-        // #1795: a pinned last page past offset 0 counts the whole relation (#1700).
-        pinned: section.page.offset > 0 && from == 0,
     };
     let warnings = call_warnings(
-        sites.warning(),
         semantic,
         (0..result.calls.len()).filter_map(|index| semantic.call(index)),
     );

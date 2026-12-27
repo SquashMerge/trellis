@@ -727,7 +727,7 @@ async fn explore_paging_shared_layer_policy_rows_page_compactly() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_call_page_continues_after_native_rows() {
-    use crate::explore_catalog::{Checkout, codes, completeness, section, success, typed_rows};
+    use crate::explore_catalog::{Checkout, completeness, section, success, typed_rows};
     use crate::graph_query_store::ReferenceCheckout;
     use serde_json::json;
 
@@ -773,10 +773,10 @@ async fn explore_call_page_continues_after_native_rows() {
         let next = section(&next_answer, "callees");
         assert_eq!(typed_rows(next)[0]["type"], "references");
         let unpinned = completeness(next);
-        assert_eq!(unpinned["status"], "partial");
-        assert!(!codes(&next_answer).is_empty(), "{next_answer}");
+        assert_eq!(unpinned["status"], "gaps");
+        assert_eq!(unpinned["reasons"][0], "basisNotPinned", "{next_answer}");
         assert_eq!(next_answer["truncated"], false);
-        // The same last page, pinned, counts the whole relation.
+        // Pinned or not, it counts the whole relation (#1972).
         assert_eq!(pinned["boundSites"], 1, "{pinned}");
         if detail == "full" {
             assert_eq!(unpinned["truncated"], false);
@@ -792,8 +792,8 @@ async fn explore_call_page_continues_after_native_rows() {
             json!({"offset":1,"nextOffset":null,"total":2})
         );
         assert_eq!(
-            unpinned["boundSites"], 0,
-            "#1700: an unpinned later page counts its own native calls"
+            unpinned["boundSites"], 1,
+            "#1972: every page counts the whole relation"
         );
         // A compact row has no proof (#1852).
         assert_eq!(

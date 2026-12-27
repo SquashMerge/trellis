@@ -193,10 +193,7 @@ async fn an_answer_with_only_producer_callers_does_not_read_as_no_callers() {
     let world = published_with(false, CALLS).await;
     let mut session = world.checkout.session();
     let check = |completeness: &Value, relation: &str, short: bool| {
-        assert_eq!(
-            completeness["status"], "partial",
-            "{relation}: {completeness}"
-        );
+        assert_eq!(completeness["status"], "gaps", "{relation}: {completeness}");
         assert_eq!(completeness["boundSites"], 0, "{relation}: {completeness}");
         assert_eq!(
             completeness["unprovenSites"], 0,
@@ -377,7 +374,7 @@ async fn explore_counts_a_later_page_of_native_and_producer_rows() {
     assert_eq!(counts(&first), (1, 1), "{first}");
     let unpinned = page(1, None);
     assert_eq!(types(&unpinned), ["outgoing_call", "producerCalls"]);
-    assert_eq!(counts(&unpinned), (1, 0), "{unpinned}");
+    assert_eq!(counts(&unpinned), (1, 1), "{unpinned}");
     let pinned = page(1, Some(&first["basis"]));
     assert_eq!(types(&pinned), ["outgoing_call", "producerCalls"]);
     assert_eq!(counts(&pinned), (1, 1), "{pinned}");
@@ -557,7 +554,7 @@ async fn a_call_an_inactive_cfg_strips_is_listed_and_settles_nothing() {
         let section = explored(&mut session, TARGET, "callers", "full");
         assert_eq!(rows(&section, "producerCalls").len(), 1, "{section}");
         assert_eq!(rows(&section, "incoming_call").len(), 1, "{section}");
-        assert_eq!(completeness(&section)["status"], "partial", "{section}");
+        assert_eq!(completeness(&section)["status"], "gaps", "{section}");
         let candidates = gap_candidates(&section);
         assert_eq!(candidates.len(), 1, "{candidates:?}");
         assert_eq!(candidates[0]["unverified"], true, "{candidates:?}");

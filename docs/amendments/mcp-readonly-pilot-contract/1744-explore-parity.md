@@ -73,10 +73,12 @@ A page that has a `nextOffset` is never `complete`.
 
 `boundSites` and `unprovenSites` count the whole relation on a page at offset 0, as before, and
 on such a last page. Any other page counts only the native calls it lists, as #1700 does.
+*Amended by [#1972: every page says how the whole list stands, and why](1972-call-list-status.md#every-page-counts-the-whole-list).*
 
 **A page before producer rows.** When only producer rows follow, `completeness.truncated` and
 the section's `labels.truncated` are true, as in the call tools (#1690). This replaces #1684's
 rule that a reference-only continuation does not signal call truncation.
+*Amended by [#1972: every page says how the whole list stands, and why](1972-call-list-status.md#every-page-counts-the-whole-list).*
 
 **Callers that point elsewhere.** This replaces, for Explore, #1638's rule that the `callers`
 section leaves out what `trellis_incoming_calls` does. A `pointsElsewhere` caller is left out

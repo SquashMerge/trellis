@@ -123,7 +123,7 @@ async fn explore_reference_only_sections_keep_page_local_proof_in_full_detail() 
                 assert!(references[0].get("provenanceId").is_none(), "{page}");
                 assert_eq!(page["meta"]["referenceCoverage"]["gapDocuments"], 1);
                 assert!(page["meta"].get("referenceProvenance").is_none(), "{page}");
-                assert_eq!(completeness(page)["status"], "partial");
+                assert_eq!(completeness(page)["status"], "gaps");
                 let mut bare = answer.clone();
                 let meta = bare["data"]["sections"][0]["meta"].as_object_mut().unwrap();
                 meta.remove("completeness");
@@ -678,9 +678,10 @@ async fn explore_detail_keeps_effective_stale_status_without_a_target_claim() {
         let default = session.explore(args.clone());
         args["detail"] = json!("full");
         let full = session.explore(args);
+        assert_eq!(full["partial"], true, "{full}");
         for answer in [&default, &full] {
             success(answer);
-            assert_eq!(answer["partial"], true, "{answer}");
+            assert_eq!(completeness(section(answer, aspect))["status"], "listed");
             assert_eq!(answer["truncated"], false, "{answer}");
             assert!(crate::explore_catalog::codes(answer).contains(&"staleEvidence"));
             let calls_section = section(answer, aspect);

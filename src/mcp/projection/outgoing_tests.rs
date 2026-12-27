@@ -455,13 +455,9 @@ fn outgoing_empty_complete_vs_incomplete_coverage_and_unresolved_boundary() {
         incomplete["data"]["provenance"].as_array().unwrap().len(),
         1
     );
-    assert_eq!(incomplete["warnings"][0]["code"], "coverageIncomplete");
     assert_eq!(
-        incomplete["warnings"][0]["message"],
-        format!(
-            "Unmeasured source in 1 searched document could hold a site of this answer; first at {}:1",
-            owner().declaration.document.path
-        )
+        incomplete["data"]["completeness"]["reasons"],
+        json!(["unmeasuredSource"])
     );
     assert_eq!(incomplete["partial"], true);
     assert_eq!(incomplete["truncated"], false);

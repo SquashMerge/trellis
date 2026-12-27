@@ -103,6 +103,7 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
   `gapDocuments` is 0. It means the answer is the whole relation and every site in it is
   proven.
   *Amended by [#1856: an Explore relation that `paths` leave no file to search isn't `complete`](1856-references-no-file.md#explore).*
+  *Amended by [#1972: every page says how the whole list stands, and why](1972-call-list-status.md#the-three-words).*
 - **`truncated`**: the answer holds less than the relation. The `note` says how to get the
   rest: raise `limit`, ask with `compact:true` (response bytes), page an Explore section from
   its `nextOffset`, or see a graph's `frontier`.
@@ -162,6 +163,7 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
   they count as unproven). `coverageIncomplete` is present exactly when `gapDocuments > 0`,
   with null provenance, before the other warnings-v1 codes. Its message gives the count and
   the first `path:line`.
+  *Amended by [#1972: every page says how the whole list stands, and why](1972-call-list-status.md#where-it-is).*
 - **Call graph:** the MCP envelope's `partial` is `status == "partial"` or a historical
   semantic overlay (`semanticProjections`). Its `warnings` are the result's, with
   `coverageIncomplete` replaced by the scoped warning above. `data.result` keeps the

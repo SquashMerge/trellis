@@ -762,23 +762,20 @@ async fn closures_give_their_calls_to_the_function_that_contains_them() {
         let (answer, callers) = explore(&mut session, &closure, "callers", detail, json!({}));
         assert_eq!(callers["rows"], json!([]), "{answer}");
         let completeness = crate::explore_catalog::completeness(&callers);
-        assert_eq!(completeness["status"], "partial", "{answer}");
+        assert_eq!(completeness["status"], "gaps", "{answer}");
         if detail == "compact" {
-            // #1852: a code says it.
-            let codes = crate::explore_catalog::codes(&answer);
-            assert!(codes.contains(&"closureTarget"), "{answer}");
+            assert!(completeness.get("truncated").is_none(), "{answer}");
         } else {
             assert_eq!(completeness["truncated"], true, "{answer}");
         }
+        assert_eq!(completeness["reasons"], json!(["closureTarget"]));
         // With no file to search, nothing is cut: the answer says only that.
         let nowhere = json!({"paths":["nowhere/**"]});
         let (answer, callers) = explore(&mut session, &closure, "callers", detail, nowhere);
         let completeness = crate::explore_catalog::completeness(&callers);
-        assert_eq!(completeness["status"], "partial", "{answer}");
+        assert_eq!(completeness["status"], "gaps", "{answer}");
         assert_ne!(completeness["truncated"], true, "{answer}");
-        let codes = crate::explore_catalog::codes(&answer);
-        assert!(codes.contains(&"noFileSelected"), "{answer}");
-        assert!(!codes.contains(&"closureTarget"), "{answer}");
+        assert_eq!(completeness["reasons"], json!(["noFileSelected"]));
     }
 }
 
@@ -795,15 +792,11 @@ async fn callees_that_leave_out_closure_calls_are_never_complete() {
         let (answer, callees) =
             explore(&mut session, "src/a.rs::RUN", "callees", detail, json!({}));
         assert_eq!(callees["rows"], json!([]), "{answer}");
-        assert_eq!(answer["partial"], true, "{answer}");
         let completeness = crate::explore_catalog::completeness(&callees);
-        assert_eq!(completeness["status"], "partial", "{answer}");
-        if detail == "compact" {
-            // #1852: a code counts them, and full detail has the note.
-            let left_out = json!({"code":"closureCallsLeftOut","count":1});
-            let warnings = answer["warnings"].as_array().unwrap();
-            assert!(warnings.contains(&left_out), "{answer}");
-        } else {
+        assert_eq!(completeness["reasons"], json!(["closureCallsLeftOut"]));
+        assert_eq!(completeness["closureCallsLeftOut"], 1, "{answer}");
+        assert_eq!(completeness["status"], "gaps", "{answer}");
+        if detail == "full" {
             assert_eq!(completeness["truncated"], true, "{answer}");
             assert_eq!(
                 completeness["note"],
@@ -823,7 +816,7 @@ async fn a_failed_semantic_tuple_leaves_a_function_without_calls_complete() {
     spec.states.insert(path.into(), s::CoverageState::Failed);
     let checkout = checkout(&spec).await;
     let mut session = checkout.session();
-    for (target, status) in [("calls", "partial"), ("target", "complete")] {
+    for (target, status) in [("calls", "listed"), ("target", "complete")] {
         let (answer, callees) = explore(
             &mut session,
             &format!("{path}::{target}"),
@@ -846,21 +839,26 @@ async fn a_file_modules_callees_are_partial_with_a_closure() {
     spec.languages = vec![s::Language::Javascript];
     let (checkout, module) = checkout_and(&spec, module_id).await;
     let mut session = checkout.session();
-    // #1852: a compact answer has a code for it, beside the module's own unproven call.
+    // A compact answer has a reason for it, beside the module's own unproven call.
     let short = crate::explore_short::compare(
         &mut session,
         json!({"schemaVersion":1,"target":module,"kind":"symbol","aspects":["callees"]}),
         &mut std::collections::BTreeSet::new(),
     );
-    for code in ["unprovenSites", "closureCallsLeftOut"] {
-        let warning = json!({"code":code,"count":1});
-        let warnings = short["warnings"].as_array().unwrap();
-        assert!(warnings.contains(&warning), "{warning}: {short}");
+    let summary = crate::explore_catalog::completeness(&short["data"]["sections"][0]);
+    for code in ["closureCallsLeftOut", "unprovenSites"] {
+        assert!(
+            summary["reasons"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(code))
+        );
+        assert_eq!(summary[code], 1, "{short}");
     }
     let (answer, callees) = explore(&mut session, &module, "callees", "full", json!({}));
     assert_eq!(callees["rows"].as_array().unwrap().len(), 1, "{answer}");
     let completeness = crate::explore_catalog::completeness(&callees);
-    assert_eq!(completeness["status"], "partial", "{completeness}");
+    assert_eq!(completeness["status"], "gaps", "{completeness}");
     assert_eq!(completeness["truncated"], true, "{completeness}");
     let note = completeness["note"].as_str().unwrap();
     assert!(note.contains("1 call in closures"), "{note}");
@@ -878,13 +876,13 @@ async fn a_macro_in_a_left_out_closure_keeps_callees_partial() {
     let mut session = checkout.session();
     let (answer, callees) = explore(&mut session, "src/a.rs::RUN", "callees", "full", json!({}));
     let completeness = crate::explore_catalog::completeness(&callees);
-    assert_eq!(completeness["status"], "partial", "{answer}");
+    assert_eq!(completeness["status"], "gaps", "{answer}");
     assert_eq!(completeness["gapDocuments"], 1, "{answer}");
     assert_eq!(completeness["truncated"], false, "{answer}");
 }
 
 /// Pages follow the source order of a function's own calls and its closures' calls, with an
-/// own call after the closure's; the last pinned page completes the list.
+/// own call after the closure's; every pinned page says that the whole list is `complete`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pages_cross_from_own_calls_to_closure_calls_and_back() {
     let mut spec = Spec::new(&[(
@@ -917,10 +915,9 @@ async fn pages_cross_from_own_calls_to_closure_calls_and_back() {
         );
         more["expectedBasis"] = answer["basis"].clone();
         assert_eq!(marks(&page), [(json!(text), in_closure)], "{answer}");
-        let status = if offset == 2 { "complete" } else { "partial" };
         assert_eq!(
             crate::explore_catalog::completeness(&page)["status"],
-            status,
+            "complete",
             "{answer}"
         );
     }

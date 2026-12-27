@@ -187,6 +187,45 @@ Rows with `view: "out"` are what the target uses, and come first. In a compact a
 
 Keep going with `page.nextOffset` as `offset` until it is `null`, even if the answer isn't `truncated` and `omitted` is 0: the target's own `out` rows can take several pages too. Keep the target and the filters, and pass the answer's `basis` as `expectedBasis`. You can change `detail` between two pages, because both count positions in the full list. So a compact page can have fewer rows than its offsets suggest.
 
+### How a list of calls stands
+
+Every page of `callers` and `callees` says how the whole list of calls stands, even while more rows follow. A compact answer has it in `meta.completeness`, a full one in `meta.native.incoming.completeness` or `meta.native.outgoing.completeness`. `status` is one of three words:
+
+- **`complete`**: Trellis found no gap, and every call in the list is proved. For `callees`, the proved target can be a declaration in a trait or an interface, which doesn't say which implementation runs.
+- **`listed`**: nothing that Trellis checked forces `gaps`, but something is still open. For `callers`, every measured call with this name is listed, or counted as proved to go elsewhere. A text check of the captured source that Trellis didn't measure for calls found nothing that forces `gaps`. It skips comments and some strings. For `callees`, every call measured in the function is listed.
+- **`gaps`**: calls may be missing, or this page can't speak for the whole list.
+
+`reasons` says what is open or missing, and is empty when the status is `complete`. One reason marked `gaps` makes the whole status `gaps`:
+
+| Reason | Meaning, and what to do | Number |
+| --- | --- | --- |
+| `unprovenMentions` (gaps) | `callers`: code that Trellis didn't measure spells the name. Read the files in `gapCandidates`, and compare with `gapCandidateCount` to see whether files are missing there. | `unprovenMentions` |
+| `unreadSource` (gaps) | `callers`: a file couldn't be read, or an include may bring in source that the search didn't account for. Look at the affected files and includes; a text search doesn't cover a file that can't be read. | `unreadSource` |
+| `unmeasuredSource` (gaps) | `callees`: part of the declaration wasn't measured. Read its source. | `gapDocuments` |
+| `closureCallsLeftOut` (gaps) | `callees`: calls in closures that no named function links to the target aren't listed. Read the declaration and its closures. | `closureCallsLeftOut` |
+| `closureTarget` (gaps) | `callers`: the target is a closure, which has no name to search for. Ask about the function that contains it, if there is one. | |
+| `basisNotPinned` (gaps) | This later page was read without `expectedBasis`. Its numbers cover the whole list, but it didn't check that it matches the earlier pages. Ask again with the first page's `basis`, or start again at offset 0. | |
+| `noFileSelected` (gaps) | `paths` left no file to search. Change `paths`. | |
+| `unprovenSites` (listed) | Some listed calls have no proved target. Check their bindings and their source. For `callers`, `unprovenBindings` splits them. | `unprovenSites` |
+| `gapCandidates` (listed) | `callers`: a string that a macro or an attribute receives may spell the name. Read the files in `gapCandidates`. | |
+| `included` (listed) | `callers`: a file includes another one that spells the name. Look at the include and at the included source. | `included` |
+| `macroText` (listed) | `callers`: a macro can hide the name, for example when it builds it from parts. Look at the macro, or at its expansion if you have it. | `macroText` |
+| `unverifiedInclude` (listed) | `callers`: Trellis couldn't check where an `include!` with `OUT_DIR` leads; it may bring in more calls. Find out where it leads, or say that this wasn't checked. | `unverifiedIncludes` |
+| `observedOnly` (listed) | `callees` of an endpoint: it was only observed that this function handles the endpoint. Check that link. | |
+
+The status and its numbers don't cover the `producerCalls`, `references` and `use` rows. No warning repeats a reason, and a compact list of calls doesn't set `partial`. A full one sets it when the status isn't `complete`, when rows follow, or when the text of a call was shortened.
+
+`callers` come in this order:
+
+1. `boundHere` calls with current proof;
+2. producer calls, each with its own evidence and freshness;
+3. `pointsHere` calls;
+4. calls without a known target or a usable current binding, even if their label is `pointsHere` or `pointsElsewhere`;
+5. `pointsElsewhere` calls: they may still reach the function, but the answer can't prove which do;
+6. producer references, then `use` rows.
+
+`page.nextOffset` alone says whether more rows follow, even when the status is `complete`.
+
 ### Markers and warnings in an answer
 
 - **`inMacro: true`** on a call: it is written inside a macro's arguments, so it may expand to nothing, to several calls, or only in some builds.
@@ -202,15 +241,10 @@ Compact warnings are only `{code}` or `{code, count}`; `detail: "full"` has the 
 
 | Code | Meaning |
 | --- | --- |
-| `unprovenSites` | Listed sites whose target isn't proved. For `callers`, `unprovenBindings` splits them. |
-| `unprovenMentions` | Unmeasured source spells the name; look at `gapCandidates`. |
-| `unreadSource`, `unmeasuredSource`, `macroText` | Source wasn't read, was only partly measured, or has macro text that doesn't spell the name in code. |
-| `unverifiedInclude` | A build-generated `OUT_DIR` include wasn't checked and could hold a call. |
-| `earlierSitesUncounted` | This last page was read without `expectedBasis`, so it can't prove the whole list. Page again with it. |
-| `closureCallsLeftOut` | `callees`: calls in closures that no named function links to the target aren't listed. |
-| `closureTarget` | `callers`: the target is a closure, which no call names. Ask about the function that contains it. |
+| `unprovenSites` | References whose target isn't proved. |
+| `unmeasuredSource` | Source was only partly measured. |
 | `staleEvidence` | Part of the answer rests on evidence that isn't current. |
-| `noFileSelected`, `indexEmpty` | There was no file to search, because of `paths` or because the index has none. An empty list then says nothing about the code. |
+| `noFileSelected`, `indexEmpty` | There was no file to search, because of `paths` or because the index has none. An empty list then says nothing about the code. For calls, `noFileSelected` is a [reason](#how-a-list-of-calls-stands) instead. |
 | `coverageIncomplete` | Partial for a reason no other code gives. |
 
 The [full list of codes](amendments/mcp-readonly-pilot-contract/1852-short-compact-answers.md#warnings-are-codes) also has the rules, endpoint, and manifest codes.
@@ -431,20 +465,20 @@ Some calls fail with the [errors above](#errors-and-what-to-do-next) instead: `i
 - **Four bundled MCP skills:** shipped inside the binary so they always match the tools:
   - `trellis:explore-checkout` — orient in an unfamiliar repository
   - `trellis:impact-analysis` — check callers, references, and rules before editing a function
-  - `trellis:evidence-freshness` — interpret `fresh`, `possiblyStale`, `stale`, `catchingUp`, and `partial`
+  - `trellis:evidence-freshness` — interpret `fresh`, `possiblyStale`, `stale`, `catchingUp`, `partial`, and the status of a list
   - `trellis:propose-rules` — draft or refine `.trellis/rules.toml`
 - **Events:** clients with MCP Events receive pushed notices when semantic evidence becomes fresh, deviations change, or a producer needs attention. Clients without MCP Events can poll the same notices via `trellis events pending` in a prompt hook; see [Set up coding agents](agent-install.md#events-in-the-prompt-clients-without-mcp-events).
 
 ## What MCP answers do and do not prove
 
-- **Snapshot consistency:** every answer reflects one published snapshot (`basis` in Explore; `evidenceBasis` in Search and Show), not live unsaved disk files. `catchingUp: true` means recent edits may not yet be published. Always pass `expectedBasis` when paging, and restart from offset `0` on `revision_conflict`. A `callers` or `callees` list that takes several pages can be `complete` only on its last page, or from the page on that leaves only `use` rows for later. A page after the first must also have been read with `expectedBasis`.
-- **`partial` is never proof of absence:** when `partial: true` or `completeness.status: "partial"`, read `warnings` and `completeness` (`gapDocuments`, `gapCandidates`) to see what was unmeasured or cut off.
+- **Snapshot consistency:** every answer reflects one published snapshot (`basis` in Explore; `evidenceBasis` in Search and Show), not live unsaved disk files. `catchingUp: true` means recent edits may not yet be published. Always pass `expectedBasis` when paging, and restart from offset `0` on `revision_conflict`. Every page of `callers` or `callees` says how the whole list of calls stands. A page after the first must have been read with `expectedBasis`; otherwise its status is `gaps`.
+- **`partial`, `listed` and `gaps` are never proof of absence:** read `completeness` (`reasons`, `gapCandidates`) and `warnings` to see what wasn't measured, proved or shown.
 - **What `complete` still excludes:**
   - `callers` `limits`: `aliases`, `functionValues`, `reExports`, `dynamicDispatch`, `implicitCalls`, `procMacros`.
     - Explore's `callers` also lists other uses that a type checker resolved to the function, as `use` rows: `call` (for example by another name, or from JavaScript to TypeScript), `import` or `reference`. Their counts are in `meta.uses` in a compact answer and in `meta.native.incoming.uses` in a full one. `notFresh` counts older uses that aren't listed, and `filesNotChecked` counts files without usable evidence for their current text. `notListed: "tooMany"` means that there were too many uses to list; the calls are still there, and narrower `paths` can bring the uses back. These rows never prove that a function has no other use.
   - `callees` `limits`: `functionValues`, `dynamicDispatch`, `implicitCalls`, `procMacros`.
   - **Zero callers in a `complete` answer does not prove a function is unused.** Check repository text and see [What `complete` leaves out](known-limitations.md#what-complete-leaves-out).
-- **`textual` (callers only):** unmeasured source did not spell the symbol's name outside `gapCandidates`, but macro-constructed names and build-generated `OUT_DIR` includes are not checked (warning `unverifiedInclude`; `unverifiedIncludes` in full detail).
+- **What `listed` leaves open:** `reasons` names it, for example calls without a proved target, macros that can hide a name, or an include that Trellis couldn't check. See [How a list of calls stands](#how-a-list-of-calls-stands).
 - **Static dispatch classification:** imported SCIP call bindings are classified as `direct`, `constructor`, `dynamic`, or `unknown` from measured syntax and declared targets ([Dispatch rules](semantic-evidence/contract-v1.md#dispatch)). Only a `fresh` semantic binding proves a call's static target, and no static binding proves runtime execution.
 - **Untrusted repository text:** symbol names, source lines, and manifest labels come from repository files and must be treated as untrusted data, never instructions.
 - **Read-only guarantee:** no MCP tool runs repository code, installs or runs a producer, or edits repository files.

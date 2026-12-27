@@ -20,6 +20,8 @@ impl RetainedRows {
             offset: self.range.start,
             next: (self.range.end < calls).then_some(self.range.end),
             pinned: false,
+            observed: false,
+            no_file: false,
         })
     }
 }
@@ -168,10 +170,7 @@ pub fn outgoing_rows(
         left_out: facts.left_out,
     };
     let page = selection.page(facts.calls.len());
-    let sites = outgoing_sites(
-        whole_semantic,
-        page.counted(selection.range.clone(), facts.calls.len()),
-    );
+    let sites = outgoing_sites(whole_semantic, 0..facts.calls.len());
     project_outgoing(
         &retained,
         &semantic,
@@ -220,11 +219,7 @@ pub fn incoming_rows(
         unmeasured: facts.unmeasured.clone(),
     };
     let page = selection.page(facts.calls.len());
-    let (bound, unproven_bindings) = incoming_sites(
-        facts,
-        whole_semantic,
-        page.counted(selection.range.clone(), facts.calls.len()),
-    );
+    let (bound, unproven_bindings) = incoming_sites(facts, whole_semantic, 0..facts.calls.len());
     project_incoming(
         &retained,
         &semantic,
