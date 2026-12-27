@@ -66,6 +66,26 @@ When a Rust file belongs to more than one module (for example via `#[path]`), `r
 
 In `const load = function inner() { … }`, the calls belong to `inner`, and nothing links it to `load`. Callees of `load` are empty and callers stop at `inner`, and both answers can still say `complete` ([#1886](https://github.com/SquashMerge/trellis/issues/1886)).
 
+### TypeScript without installed packages
+
+`scip-typescript` runs in a copy of the checkout without `node_modules`, so it doesn't know the types of values imported from npm packages. If such a value is passed to an overloaded function, TypeScript takes the first overload that fits, which can be the wrong one. Trellis can then show a wrong target as proven ([#2004](https://github.com/SquashMerge/trellis/issues/2004)):
+
+```ts
+import { limit } from "relay"; // a number in the installed package
+class TextRange { open() {} }
+class NumberRange { open() {} }
+declare function range(from: string): TextRange;
+declare function range(from: number): NumberRange;
+range(limit).open(); // calls NumberRange.open, but the target is TextRange.open
+```
+
+Missing packages can also change what an import leads to:
+
+- **Fallback lists:** with `"imports": { "#t": ["some-package", "./src/local.ts"] }` in `package.json`, `#t` leads to `./src/local.ts` even if `some-package` is installed.
+- **`declare module` patterns:** if the repository and an installed package both declare `*.svg`, for example, a use points to the repository's declaration. With the package installed, the package's declaration wins.
+
+In JavaScript, a call through `const f = require("./f")` points to the variable `f`, not to the function behind it. Installed packages don't change that.
+
 ### Nested Cargo workspaces
 
 A Cargo workspace inside the repository outside the root workspace is analyzed alone. `path` dependencies leading outside it are not resolved by `rust-analyzer`, so calls across them get no semantic target. At most 16 nested workspaces are covered per run; the rest stay syntax-only ([#1636](https://github.com/SquashMerge/trellis/issues/1636)).
