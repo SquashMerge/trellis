@@ -158,10 +158,11 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: driver-*
+          # The binaries, `driver-<target>`; `driver-notices` comes below.
+          pattern: driver-*-*
           path: dist
           merge-multiple: true
-      # By its exact name: the pattern above doesn't fail when one artifact is missing.
+      # By its exact name: a pattern doesn't fail when an artifact is missing.
       - uses: actions/download-artifact@v8
         with:
           name: driver-notices

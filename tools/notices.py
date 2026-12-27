@@ -207,6 +207,10 @@ def needs_text(package, reviewed):
     return sorted({license for license, _, _ in package.texts} - covered)
 
 
+def is_blank(file):
+    return file.is_file() and not file.read_text(encoding="utf-8", errors="replace").strip()
+
+
 def covers(folder, path):
     """Whether the `c` entry `folder` covers a file in the folder `path`."""
     if folder.endswith("/**"):
@@ -227,7 +231,8 @@ def problems(executable, linked, config, accepted, root=ROOT):
             if license not in accepted and not exception:
                 found.append("{} in {} has the license {}, which tools/notices/about.toml doesn't accept. Remove the"
                              " code, or ask the owner to accept the license.".format(owner, where, license))
-            elif not any(names_license(content, license) for content in contents):
+            elif any(content.strip() for content in contents) and not any(
+                    names_license(content, license) for content in contents):
                 found.append("{} says that {} contains the license {}, but its text isn't there. Correct the"
                              " text or the entry.".format(where, owner, license))
 
@@ -240,6 +245,8 @@ def problems(executable, linked, config, accepted, root=ROOT):
         if not (root / text["file"]).is_file():
             found.append("{} names {}, which doesn't exist. Name the new file, or remove the entry.".format(
                 where, text["file"]))
+        elif is_blank(root / text["file"]):
+            found.append("{} names {}, which is empty. Restore its text.".format(where, text["file"]))
         for name in sorted(set(text.get("packages", [])) - names):
             found.append("{} has the text {} for the package {}, which {} no longer contains. Remove the package"
                          " there, and the text if nothing else needs it.".format(where, text["file"], name, executable))
@@ -263,6 +270,10 @@ def problems(executable, linked, config, accepted, root=ROOT):
             if not (package.root / file).is_file():
                 found.append("{} names {} in {}, which isn't there. Find the text's new place, or remove it.".format(
                     where, file, label))
+        for file in include:
+            if is_blank(package.root / file):
+                found.append("{} includes {} of {}, which is empty. Add the text of its license to"
+                             " tools/notices/texts/, and name that file in a [[text]] instead.".format(where, file, label))
         for path in code:
             if not any(covers(folder, path) for folder in folders):
                 found.append("{} contains C code in {}, which {} doesn't list. Check its license, then add the folder"
@@ -372,9 +383,9 @@ def pinned(driver, read=None):
     if channel(read("rust-toolchain.toml")) != channel((ROOT / "rust-toolchain.toml").read_bytes()):
         differ.append("the Rust toolchain")
     return ["the {} driver that Trellis ships is {}, and {} changed since then. So its notices could describe"
-            " another program. Publish a new driver release and update the pin. If the sources are the same, raise"
-            " the version in drivers/{}/Cargo.toml first, which gives the release a new tag.".format(
-                driver, pin, " and ".join(differ), driver)] if differ else []
+            " another program. If the driver source hash still gives the old tag, bump the version in"
+            " `drivers/{}/Cargo.toml` and refresh that driver's `Cargo.lock`, then publish the new driver release and"
+            " update the pin.".format(driver, pin, " and ".join(differ), driver)] if differ else []
 
 
 def main():

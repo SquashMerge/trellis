@@ -80,7 +80,7 @@ class NoticesTests(unittest.TestCase):
         self.one(text % '["a", "libgit2-sys"]', "has the license LGPL-2.1")
         self.assertEqual(self.problems(text % '["libgit2-sys"]'), [])
         (self.root / "a.txt").write_text(" ")
-        self.one(text % '["libgit2-sys"]', "its text isn't there")
+        self.one(text % '["libgit2-sys"]', "a.txt, which is empty")
 
     def test_every_accepted_license_can_be_recognized(self):
         accepted = tomllib.loads((ROOT / "tools/notices/about.toml").read_text())["accepted"]
@@ -100,20 +100,31 @@ class NoticesTests(unittest.TestCase):
 
     def test_a_text_that_is_not_the_license(self):
         self.package("a", text=None)
-        found = self.problems(MIT_TEXT)
-        self.assertEqual(len(found), 3, found)
-        self.assertIn("names a.txt, which doesn't exist", found[1])
-        for text in ("", "Copyright (c) A"):
-            (self.root / "a.txt").write_text(text)
+        for text, problem in ((None, "names a.txt, which doesn't exist"), ("", "names a.txt, which is empty"),
+                              ("Copyright (c) A", "a.txt contains the license MIT, but its text isn't there")):
+            if text is not None:
+                (self.root / "a.txt").write_text(text)
             found = self.problems(MIT_TEXT)
             self.assertEqual(len(found), 2, found)
-            self.assertIn("a.txt contains the license MIT, but its text isn't there", found[0])
+            self.assertIn(problem, found[0])
             self.assertIn("a 1.0.0 has no text for its license MIT", found[1])
 
     def test_a_package_that_changes_its_license_needs_the_new_text(self):
         self.package("a", "2.0.0", license="MPL-2.0", text=None)
         (self.root / "a.txt").write_text(MIT)
         self.one(MIT_TEXT, "a 2.0.0 has no text for its license MPL-2.0")
+
+    def test_every_file_that_is_printed_has_text(self):
+        self.package("a", files=["one/LICENSE", "two/LICENSE"])
+        config = '[crate.a]\nlicenses = ["MIT"]\ninclude = ["one/LICENSE", "two/LICENSE"]\n'
+        self.assertEqual(self.problems(config), [])
+        (self.root / "a-1.0.0/two/LICENSE").write_text("\n")
+        self.one(config, "includes two/LICENSE of a 1.0.0, which is empty")
+        self.assertEqual(self.problems('[crate.a]\nlicenses = ["MIT"]\ninclude = ["one/LICENSE"]\n'
+                                       '[crate.a.ignore]\n"two/LICENSE" = "not built"\n'), [])
+        (self.root / "notice.txt").write_text("")
+        self.one(config.replace(', "two/LICENSE"', "") + '[crate.a.ignore]\n"two/LICENSE" = "not built"\n'
+                 '[[text]]\ntitle = "a notice"\nfile = "notice.txt"\n', "names notice.txt, which is empty")
 
     def test_a_package_file_without_text(self):
         self.package("a", text=" ")
@@ -209,7 +220,7 @@ class PinnedTests(unittest.TestCase):
             self.assertEqual(self.differs(driver), [])
             [found] = self.differs(driver, build=b"", rust_toolchain=toolchain)
             self.assertIn(script + " and the Rust toolchain changed since then", found)
-            self.assertIn("Publish a new driver release and update the pin", found)
+            self.assertIn("`drivers/{}/Cargo.toml` and refresh that driver's `Cargo.lock`".format(driver), found)
 
     def test_a_comment_in_the_toolchain_file_changes_nothing(self):
         same = b"# another comment\n" + (ROOT / "rust-toolchain.toml").read_bytes()
