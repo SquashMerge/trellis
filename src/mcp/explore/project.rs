@@ -485,6 +485,9 @@ fn append_references(
 
 /// #1966: what a function's uses by the type checker never include, and what a label means.
 const USES_NOTE: &str = "Places the type checker resolved to this function that the calls above leave out. One it did not resolve is not listed. maybeCall: the place may be a call that no evidence marks as one";
+/// #1966: what [`USES_NOTE`] adds when no use is listed because there are too many.
+const TOO_MANY_USES_NOTE: &str =
+    "There are too many to list or count here: ask with narrower paths";
 
 /// #1966: the page's uses that the calls by name leave out, after the native calls and the producer
 /// rows (`before`), and their header beside the calls' completeness, which never counts them.
@@ -514,6 +517,7 @@ fn append_uses(
     let mut header = json!({"limits":["unresolvedUses"],"note":USES_NOTE});
     if uses.too_many {
         header["notListed"] = json!("tooMany");
+        header["note"] = json!(format!("{USES_NOTE}. {TOO_MANY_USES_NOTE}"));
     } else {
         header["total"] = json!(uses.total);
     }
@@ -2186,25 +2190,84 @@ mod tests {
         }
     }
 
-    /// #1966: uses past their bound leave the calls' rows as they are, and the header says why.
+    /// #1966: with too many uses, the calls still page as they do without any, and each page's
+    /// header says why no use is listed.
     #[test]
-    fn explore_callers_say_that_too_many_uses_are_left_out() {
-        let fixture = PublishedFixture::new(&[("src/lib.rs", "pub fn target() {}\n")], &[]);
-        let target = fixture.declaration("src/lib.rs", "target");
-        let uses = McpUses {
-            too_many: true,
-            unchecked_files: 1,
-            ..Default::default()
-        };
-        let mut rows = vec![json!("call")];
-        let mut meta = json!({"native":{"incoming":{}}});
-        append_uses(&mut rows, &mut meta, &(0..1), 1, target, &uses).unwrap();
-        assert_eq!(rows, [json!("call")]);
-        assert_eq!(
-            meta["native"]["incoming"]["uses"],
-            json!({"notListed":"tooMany","filesNotChecked":1,"limits":["unresolvedUses"],
-                "note":USES_NOTE})
+    fn explore_callers_page_the_calls_when_there_are_too_many_uses() {
+        let fixture = PublishedFixture::new(
+            &[
+                ("defs/target.rs", "fn Target() {}\n"),
+                ("src/a.rs", "fn A() { Target(); }\n"),
+                ("src/b.rs", "fn B() { Target(); }\n"),
+            ],
+            &[
+                ("src/a.rs", "defs/target.rs"),
+                ("src/b.rs", "defs/target.rs"),
+            ],
         );
+        let read = fixture.store.evidence_response().unwrap();
+        let root = fixture.declaration("defs/target.rs", "Target");
+        let producer = Some(crate::store::mcp_read::explore_semantic_tests::PRODUCER);
+        for (compact, offset) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+            let mut facts = read
+                .mcp_native_incoming(
+                    &root.syntax_id,
+                    Some(fixture.pin),
+                    producer,
+                    None,
+                    &mut || Ok(()),
+                )
+                .unwrap()
+                .unwrap();
+            let semantic = read
+                .mcp_native_incoming_semantics(&mut facts, &mut || Ok(()))
+                .unwrap();
+            let callers = facts.relation.calls.iter().map(|call| &call.caller);
+            let keys = read.mcp_stable_lookup_keys(callers, fixture.pin).unwrap();
+            let section = Section {
+                aspect: "callers",
+                rows: Rows::Incoming {
+                    facts: Box::new(facts),
+                    semantic,
+                    keys,
+                    references: McpReferenceRelation {
+                        groups: Vec::new(),
+                        totals: Vec::new(),
+                        call_totals: Vec::new(),
+                        candidate_calls: Default::default(),
+                        offset: 0,
+                        unmeasured: Default::default(),
+                    },
+                    uses: Some(Box::new(McpUses {
+                        too_many: true,
+                        unchecked_files: 1,
+                        ..Default::default()
+                    })),
+                },
+                meta: meta(),
+                compact,
+                offset,
+                limit: 1,
+                architecture: false,
+                no_file: Vec::new(),
+                pinned: true,
+            };
+            let page = section.project(1, &Default::default(), 0).unwrap();
+            assert_eq!(page["rows"].as_array().unwrap().len(), 1, "{page}");
+            assert_eq!(
+                page["page"],
+                json!({"offset":offset,"nextOffset":(offset == 0).then_some(1),"total":2}),
+                "{page}"
+            );
+            let mut header =
+                json!({"notListed":"tooMany","filesNotChecked":1,"limits":["unresolvedUses"]});
+            if compact {
+                assert_eq!(page["meta"]["uses"], header, "{page}");
+            } else {
+                header["note"] = json!(format!("{USES_NOTE}. {TOO_MANY_USES_NOTE}"));
+                assert_eq!(page["meta"]["native"]["incoming"]["uses"], header, "{page}");
+            }
+        }
     }
 
     /// #1795 P1: an Explore `callers` section carries the incoming answer's `textual` status

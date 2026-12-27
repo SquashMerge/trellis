@@ -4666,9 +4666,9 @@ pub(crate) mod producer_reference_tests {
                 .unwrap();
         }
 
-        /// #1966: gives one function `places` uses of the target and as many calls of another
+        /// #1966: gives one function `places` uses of the target and `calls` calls of another
         /// name. Returns how many resolved uses there were, each an ordinary call.
-        fn add_uses(&self, places: usize) -> i64 {
+        fn add_uses(&self, places: usize, calls: usize) -> i64 {
             let before = self
                 .store
                 .with_index_read_for_tests(|db| {
@@ -4690,7 +4690,7 @@ pub(crate) mod producer_reference_tests {
                      100000+2*i,100001+2*i,'target','target','use','resolved','internal',
                      target_id,target_language,target_path,provenance_ordinal
                    FROM semantic_producer_references,n;
-                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{places})
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{calls})
                  INSERT INTO native_version_calls(
                      vid,id,owner_syntax_id,ordinal,start_byte,end_byte,callee_start,callee_end,
                      spelling,language,callee_lookup_key)
@@ -5303,7 +5303,7 @@ pub(crate) mod producer_reference_tests {
     /// #1966: the uses are looked up among a function's calls in work that grows with their
     /// number, not with its square, and SQLite itself stops at the deadline.
     #[test]
-    fn reading_uses_grows_with_their_number_and_stops_inside_sqlite() {
+    fn reading_uses_grows_with_their_number_and_stops_at_the_deadline() {
         let documents =
             |fixture: &ReferenceFixture| BTreeSet::from([(*fixture.target.document).clone()]);
         // One check for every 1,000 steps of SQLite, and one for each row.
@@ -5328,7 +5328,7 @@ pub(crate) mod producer_reference_tests {
         };
         let steps = |places: usize| {
             let fixture = ReferenceFixture::new();
-            fixture.add_uses(places);
+            fixture.add_uses(places, places);
             let (checks, uses) = checks(&fixture, usize::MAX);
             let total = uses.unwrap().total;
             assert_eq!(total, places);
@@ -5342,12 +5342,43 @@ pub(crate) mod producer_reference_tests {
         assert_eq!(stopped, large / 2, "nothing runs on after the deadline");
     }
 
+    /// #1966: far more uses than the site bound cost no more to refuse than a few more.
+    #[test]
+    fn uses_past_the_site_bound_are_not_read() {
+        let checks = |places: usize| {
+            let fixture = ReferenceFixture::new();
+            fixture.add_uses(places, 10);
+            let _sites = crate::references::set_site_limit_for_tests(100);
+            let mut checks = 0;
+            let uses = fixture
+                .store
+                .evidence_response()
+                .unwrap()
+                .mcp_uses(
+                    fixture.pin,
+                    &fixture.target,
+                    &BTreeSet::from([(*fixture.target.document).clone()]),
+                    ReferenceWindow::ALL,
+                    &mut || {
+                        checks += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(uses.too_many && uses.rows.is_empty());
+            checks
+        };
+        // One check for every 1,000 steps of SQLite, and one for each row.
+        let (few, many) = (checks(200), checks(20_000));
+        assert!(many <= few + 5, "{few} to {many}");
+    }
+
     /// #1966: more uses than the site bound leave the uses out, and never fail the callers. Only
     /// uses in the selected files count toward it, and never an ordinary call.
     #[test]
     fn uses_past_the_site_bound_are_left_out() {
         let fixture = ReferenceFixture::new();
-        let ordinary = fixture.add_uses(3);
+        let ordinary = fixture.add_uses(3, 3);
         assert!(ordinary > 0, "the fixture has a resolved call by name");
         let read = fixture.store.evidence_response().unwrap();
         let here = BTreeSet::from([(*fixture.target.document).clone()]);
