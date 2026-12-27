@@ -670,15 +670,27 @@ async fn architecture_incremental_boundary_rules_observation_ends_episode() {
     let (base, runtime, _, _) = super::architecture_http::fixture_exact_sources(&sources).await;
     let scheduler = runtime.browser_scheduler().unwrap();
     let original = current_pin(&scheduler);
+    let (start, start_gate) = mpsc::channel::<()>();
+    let start_gate = Mutex::new(start_gate);
+    let (admitted, admission) = mpsc::channel();
     let (reached, waiting) = mpsc::channel();
     let (release, gate) = mpsc::channel();
     let gate = Mutex::new(gate);
     let (finished, cancelled) = mpsc::channel();
     let (release_finish, finish_gate) = mpsc::channel();
     let finish_gate = Mutex::new(finish_gate);
+    let started = AtomicBool::new(false);
     let changed = AtomicBool::new(false);
     let restored = AtomicBool::new(false);
     scheduler.set_architecture_hook_for_tests(Arc::new(move |point| {
+        // Before the turn that builds the edit admits its first read.
+        if point == "architecture_step_started" && !started.swap(true, Ordering::AcqRel) {
+            let opened = start_gate
+                .lock()
+                .unwrap()
+                .recv_timeout(trellis::testing::HANG_BACKSTOP);
+            admitted.send(opened.is_ok()).unwrap();
+        }
         if point == "architecture_before_recheck" && !changed.swap(true, Ordering::AcqRel) {
             reached.send(()).unwrap();
             gate.lock()
@@ -705,21 +717,31 @@ async fn architecture_incremental_boundary_rules_observation_ends_episode() {
         &[("src/main.rs", Some("fn main() { let _value = 2; }\n"))],
     )
     .await;
+    // Only the worker can publish the edit. Hold it from here to the end, before the owner's
+    // first read of the new head: it can then neither record rules of its own nor make a read
+    // busy, and both builds are of what this test wrote (#1970). The hold waits out the
+    // iteration that published, which has asked for the owner's turn.
+    let _worker = scheduler.hold_worker_for_tests();
+    start.send(()).unwrap();
+    assert!(
+        admission
+            .recv_timeout(trellis::testing::HANG_BACKSTOP)
+            .unwrap(),
+        "the owner's turn started before the worker was held"
+    );
     waiting
         .recv_timeout(trellis::testing::HANG_BACKSTOP)
         .unwrap();
-    runtime.hold_worker_step_for_tests(|| {
-        // Isolate the owner's boundary observation from watcher-step observations.
-        let rules_path = base.path().join("checkout/.trellis/rules.toml");
-        std::fs::write(&rules_path, OTHER_RULES).unwrap();
-        release.send(()).unwrap();
-        cancelled
-            .recv_timeout(trellis::testing::HANG_BACKSTOP)
-            .unwrap();
-        std::fs::write(&rules_path, RULES).unwrap();
-        release_finish.send(()).unwrap();
-    });
-    runtime.settled_for_tests(Some(pin)).await.unwrap();
+    let rules_path = base.path().join("checkout/.trellis/rules.toml");
+    std::fs::write(&rules_path, OTHER_RULES).unwrap();
+    release.send(()).unwrap();
+    cancelled
+        .recv_timeout(trellis::testing::HANG_BACKSTOP)
+        .unwrap();
+    std::fs::write(&rules_path, RULES).unwrap();
+    release_finish.send(()).unwrap();
+    // The turn that builds again is due before the cancelled one ends.
+    scheduler.await_architecture_idle_for_tests();
     let attempts: Vec<_> = scheduler
         .architecture_attempts_for_tests()
         .into_iter()
@@ -2114,6 +2136,46 @@ impl Drop for Hold {
     }
 }
 
+/// Keeps the checkout worker between iterations until dropped, on a thread of its own because
+/// the tests await while it is held.
+struct HeldWorker {
+    release: Option<mpsc::Sender<()>>,
+    holder: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for HeldWorker {
+    fn drop(&mut self) {
+        self.release.take();
+        let _ = self.holder.take().unwrap().join();
+    }
+}
+
+/// For a test that counts builds while it writes the rules file (#1970). A worker step reads
+/// the head and rules, and records them later: one that read before the write and records
+/// during the build makes the owner drop that build and start another. The worker's own index
+/// writes can also make a build's read busy, and the owner then tries again. Taking the hold
+/// waits out the iteration in flight. While it is held only the test asks the owner for a
+/// turn, and every counted build is of what the test wrote.
+async fn hold_worker(scheduler: &Arc<DaemonState>) -> HeldWorker {
+    let state = scheduler.clone();
+    let (held, holding) = tokio::sync::oneshot::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _worker = state.hold_worker_for_tests();
+        // A turn that iteration asked for ends before the test counts.
+        state.await_architecture_idle_for_tests();
+        let _ = held.send(());
+        let _ = released.recv();
+    });
+    tokio::time::timeout(trellis::testing::HANG_BACKSTOP, holding)
+        .await
+        .expect("the worker's iteration ended")
+        .unwrap();
+    HeldWorker {
+        release: Some(release),
+        holder: Some(holder),
+    }
+}
+
 fn head(payload: &Value) -> String {
     format!(
         "?indexGeneration={}&indexRevision={}",
@@ -2126,6 +2188,7 @@ fn head(payload: &Value) -> String {
 async fn the_first_read_after_publication_is_served_from_one_build() {
     let (base, runtime, browser, key) = fixture().await;
     let scheduler = runtime.browser_scheduler().unwrap();
+    let _worker = hold_worker(&scheduler).await;
     // Baseline and hold before the rules, so any build they make eligible is counted and held.
     let before = scheduler.architecture_builds_for_tests();
     let hold = Hold::at(&scheduler, "architecture_build_finished");
@@ -2154,6 +2217,7 @@ async fn the_first_read_after_publication_is_served_from_one_build() {
 async fn a_read_during_the_build_answers_building_with_progress_then_the_result() {
     let (base, runtime, browser, key) = fixture().await;
     let scheduler = runtime.browser_scheduler().unwrap();
+    let _worker = hold_worker(&scheduler).await;
     let before = scheduler.architecture_builds_for_tests();
     let hold = Hold::at(&scheduler, "evaluating");
     write_rules(&base, RULES);
@@ -2256,6 +2320,7 @@ async fn a_summary_read_whose_head_moves_while_it_waits_answers_building_and_is_
 async fn concurrent_readers_wait_for_one_build() {
     let (base, runtime, browser, key) = fixture().await;
     let scheduler = runtime.browser_scheduler().unwrap();
+    let _worker = hold_worker(&scheduler).await;
     let before = scheduler.architecture_builds_for_tests();
     let app = browser.clone().router();
     // The build starts only once every reader is waiting on the owner.
@@ -2320,6 +2385,7 @@ async fn concurrent_readers_wait_for_one_build() {
 async fn a_rules_change_is_never_served_from_the_older_core() {
     let (base, runtime, browser, key) = fixture().await;
     let scheduler = runtime.browser_scheduler().unwrap();
+    let _worker = hold_worker(&scheduler).await;
     let before = scheduler.architecture_builds_for_tests();
     write_rules(&base, RULES);
     let app = browser.clone().router();
@@ -2491,6 +2557,7 @@ async fn a_page_on_an_older_revision_gets_it_from_the_owner() {
         .await
         .unwrap_or_else(|error| panic!("{error}"));
     let scheduler = runtime.browser_scheduler().unwrap();
+    let worker = hold_worker(&scheduler).await;
     let before = scheduler.architecture_builds_for_tests();
     write_rules(&base, RULES);
     let (status, read) = request(app.clone(), &key, &older).await;
@@ -2501,6 +2568,8 @@ async fn a_page_on_an_older_revision_gets_it_from_the_owner() {
         missing["payload"]["indexRevision"]
     );
     assert_eq!(scheduler.architecture_builds_for_tests() - before, 2);
+    // Only the worker can index; a step from here on reads the rules already built for.
+    drop(worker);
     // An unchanged inventory must retain the head that the owner already built.
     let indexing = runtime.clone();
     let unchanged =
@@ -2556,6 +2625,7 @@ async fn verify_mode_compares_each_build_with_a_full_build_and_reports_its_path(
     use trellis::http::{ArchitectureBuildPath, FullReason};
     let (base, runtime, browser, key) = fixture().await;
     let scheduler = runtime.browser_scheduler().unwrap();
+    let _worker = hold_worker(&scheduler).await;
     let builds = scheduler.architecture_builds_for_tests();
     let verified = scheduler.architecture_verified_for_tests();
     write_rules(&base, RULES);
@@ -2759,6 +2829,7 @@ async fn a_rules_edit_during_a_build_is_built_next() {
     let initial_pin = initial.status().unwrap().revision;
     initial.finish(()).unwrap();
     let scheduler = runtime.browser_scheduler().unwrap();
+    let _worker = hold_worker(&scheduler).await;
     let before = scheduler.architecture_builds_for_tests();
     let hold = Hold::at(&scheduler, "evaluating");
     write_rules(&base, RULES);
@@ -2804,6 +2875,7 @@ async fn a_rules_edit_during_a_build_is_built_next() {
 async fn a_panicked_build_is_reported_once_and_the_next_read_builds_again() {
     let (base, runtime, browser, key) = fixture().await;
     let scheduler = runtime.browser_scheduler().unwrap();
+    let _worker = hold_worker(&scheduler).await;
     let before = scheduler.architecture_builds_for_tests();
     let panics = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let injected = panics.clone();
@@ -2827,6 +2899,7 @@ async fn a_panicked_build_is_reported_once_and_the_next_read_builds_again() {
 async fn a_failure_of_the_revision_is_kept_and_answered_typed() {
     let (base, runtime, browser, key) = fixture().await;
     let scheduler = runtime.browser_scheduler().unwrap();
+    let _worker = hold_worker(&scheduler).await;
     let before = scheduler.architecture_builds_for_tests();
     // Valid rules that only evaluation finds ambiguous.
     write_rules(
@@ -2849,6 +2922,7 @@ async fn a_failure_of_the_revision_is_kept_and_answered_typed() {
 async fn a_tool_read_during_the_build_answers_building_without_computing() {
     let (base, runtime, _browser, _key) = fixture().await;
     let scheduler = runtime.browser_scheduler().unwrap();
+    let _worker = hold_worker(&scheduler).await;
     let before = scheduler.architecture_builds_for_tests();
     let hold = Hold::at(&scheduler, "evaluating");
     write_rules(&base, RULES);
@@ -3016,6 +3090,7 @@ async fn an_over_budget_revision_still_answers_a_narrow_read() {
     .await;
     let _limit = trellis::references::set_site_limit_for_tests(5);
     let scheduler = runtime.browser_scheduler().unwrap();
+    let _worker = hold_worker(&scheduler).await;
     scheduler.capture_architecture_work_limit_for_tests();
     let before = scheduler.architecture_builds_for_tests();
     write_rules(&base, RULES);
