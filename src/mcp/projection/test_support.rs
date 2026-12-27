@@ -281,13 +281,7 @@ pub(super) fn incoming(
     semantic: &crate::store::McpSemantic,
     tiers: &Tiers,
 ) -> Value {
-    let omitted = native::IncomingOmitted {
-        bound_elsewhere: result.bound_elsewhere_omitted,
-        points_elsewhere: result.points_elsewhere_omitted,
-    };
-    section(
-        native::incoming_rows(result, semantic, tiers, whole(result.calls.len()), omitted).unwrap(),
-    )
+    section(native::incoming_rows(result, semantic, tiers, whole(result.calls.len())).unwrap())
 }
 
 /// As [`incoming`], with every hint shown.

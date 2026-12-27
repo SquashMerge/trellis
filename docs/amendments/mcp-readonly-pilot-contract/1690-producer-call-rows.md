@@ -76,6 +76,7 @@ response cap.
   full or compact form. `total` counts all three. `meta.referenceProvenance` also holds the
   proofs of full producer-call rows.
   *Amended by [#1966: `callers` also lists a function's other uses](1966-uses-in-callers.md#rows).*
+  *Amended by [#1972: every page says how the whole list stands, and why](1972-call-list-status.md#the-order-of-callers).*
 - **The call graph** adds `data.producerCalls: {total, omitted, items, provenance}`, a
   bounded sample in the full form, each item with its `subjectSyntaxId`. Each subject's calls
   are sampled before its references. The handoff's `offset` and `total` count both. Nodes,

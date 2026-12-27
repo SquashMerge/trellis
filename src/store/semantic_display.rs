@@ -323,6 +323,20 @@ impl BindingMatch {
         }
     }
 
+    /// #1972: a listed caller's group in the list: proven here, a fresh binding here that
+    /// another body may answer, nothing current or no target, and a fresh binding elsewhere.
+    pub fn rank(bound: Option<&CallSemantic>, selected: &str) -> u8 {
+        match Self::site(bound, selected) {
+            Some(true) => 0,
+            Some(false) => match Self::unproven(bound, selected) {
+                UnprovenBinding::PointsHere => 1,
+                UnprovenBinding::NoTarget | UnprovenBinding::Stale => 2,
+                UnprovenBinding::PointsElsewhere => 3,
+            },
+            None => 3,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::BoundHere => "boundHere",

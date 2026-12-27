@@ -40,6 +40,7 @@ reference and observed-user rows:  list:{status:"complete"|"partial", gapDocumen
 - **No cursor.** The marker claims nothing about rows past the page. `page.nextOffset` is
   the only continuation, and it continues the page's whole stream, not any one array, view
   or relation.
+  *Amended by [#1972: every page says how the whole list stands, and why](1972-call-list-status.md#where-it-is).*
 - **Scope.**
   - A call marker's `scope:"nativeCalls"` says its status is the native call relation's
     (#1674). It does not cover producer-reference rows, which can share the array (#1684,
@@ -80,6 +81,7 @@ reference and observed-user rows:  list:{status:"complete"|"partial", gapDocumen
   - The lone-row rules are unchanged.
 
 *Amended by [#1795: a `textual` status for incoming calls](1795-textual-completeness.md).*
+*Amended by [#1972: every page says how the whole list stands, and why](1972-call-list-status.md#where-it-is).*
 
 ## Page
 

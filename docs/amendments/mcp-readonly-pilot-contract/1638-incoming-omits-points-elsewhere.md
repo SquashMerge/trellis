@@ -52,6 +52,7 @@ In the 2026-12-10 hard benchmark (#1377), one lookup of the free function `path`
     an empty callers page, terminal or over budget, still counts the `pointsElsewhere`
     callers its virtual scan left out. Explore has no opt-in input.
     *Amended by [#1744: Explore leaves out only proven callers](1744-explore-parity.md#callers-and-callees).*
+    *Amended by [#1972: every page says how the whole list stands, and why](1972-call-list-status.md#every-page-counts-the-whole-list).*
   - `trellis_call_graph` with `direction:"callers"` ([#1598](1598-call-graph-callers.md))
     does not share this path: it expands only `boundHere` callers, so it never listed a
     `pointsElsewhere` caller and is unchanged.

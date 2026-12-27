@@ -731,13 +731,10 @@ fn label_projected_proofs(
     Ok(())
 }
 
-/// Warnings-v1 for the emitted calls (#467): coverage, stale evidence and targets, ambiguous
+/// Warnings-v1 for the emitted calls (#467): stale evidence and targets, ambiguous
 /// bindings and, when no producer covers them, `syntaxOnly` carrying the producer note.
-/// `coverage` is the answer's scoped `coverageIncomplete` (#1674): document coverage states
-/// no longer raise it, since a partial semantic tuple only leaves its calls unbound and the
-/// answer's completeness counts those sites.
+/// None is about how the list stands: its completeness has the reasons (#1972).
 fn call_warnings<'a>(
-    coverage: Option<Value>,
     semantic: &crate::store::McpSemantic,
     emitted: impl IntoIterator<Item = &'a crate::store::CallSemantic>,
 ) -> Vec<Value> {
@@ -786,11 +783,10 @@ fn call_warnings<'a>(
     if let Some(note) = semantic.note.as_deref() {
         keys.insert((4, None), ("syntaxOnly", note));
     }
-    coverage
-        .into_iter()
-        .chain(keys.into_iter().map(|((_, provenance), (code, message))| {
+    keys.into_iter()
+        .map(|((_, provenance), (code, message))| {
             json!({"code":code,"message":message,"provenanceId":provenance})
-        }))
+        })
         .collect()
 }
 
@@ -946,25 +942,18 @@ fn project_outgoing(
     let truncated = cut.is_some() || clipped;
     let reason = cut.or(clipped.then_some("callee_text"));
     // The callee-text clip shortens a shown spelling, not the list of calls.
-    let (bound, unproven) = section.sites;
     let sites = completeness::Sites {
         relation: completeness::Relation::Callees,
-        bound,
-        unproven,
-        unproven_bindings: section.unproven_bindings,
+        tally: section.tally,
         unmeasured: &result.unmeasured,
-        more: match completeness::More::of(section.page.next) {
-            completeness::More::None if result.left_out > 0 => {
-                completeness::More::LeftOut(result.left_out as u64)
-            }
-            more => more,
+        more: match result.left_out {
+            0 => completeness::More::None,
+            calls => completeness::More::LeftOut(calls as u64),
         },
-        offset: section.page.counted_from(),
+        page: section.page,
         producer_calls: section.producer_calls,
-        pinned: false,
     };
     let warnings = call_warnings(
-        sites.warning(),
         semantic,
         (0..result.calls.len()).filter_map(|index| semantic.call(index)),
     );
@@ -976,7 +965,7 @@ fn project_outgoing(
             "semanticDocuments":semantic.documents,"completeness":sites.value()});
     Ok(native::NativeProjection {
         data,
-        labels: json!({"warnings":warnings,"partial":!sites.complete() || clipped,
+        labels: json!({"warnings":warnings,"partial":!sites.complete() || truncated,
                 "truncated":truncated,"truncationReason":reason,"semanticStatus":semantic_status}),
     })
 }
@@ -1030,43 +1019,63 @@ pub(super) fn hoist_defaults(
     }
 }
 
-/// #1674: the callers in `range` proven here, and those that could still call the selected
-/// declaration, by what their bindings say (#1946). `semantic` is aligned with `result.calls`.
-pub(super) fn incoming_sites(
+#[cfg(test)]
+thread_local! {
+    /// The native calls tallied on this thread (#1972 tests).
+    static TALLIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The native calls tallied on this thread since the last call.
+#[cfg(test)]
+pub(super) fn take_tallied_for_tests() -> usize {
+    TALLIED.with(|calls| calls.replace(0))
+}
+
+/// #1674: the callers proven here, and those that could still call the selected declaration, by
+/// what their bindings say (#1946). `semantic` is aligned with `result.calls`.
+pub(super) fn tally_callers(
     result: &crate::store::mcp_read::McpIncomingWithLines,
     semantic: &crate::store::McpSemantic,
-    range: std::ops::Range<usize>,
-) -> (u64, completeness::UnprovenBindings) {
+) -> completeness::Tally {
     use crate::store::BindingMatch;
+    #[cfg(test)]
+    TALLIED.with(|calls| calls.set(calls.get() + result.calls.len()));
     let selected = &result.selected.selected.declaration.syntax_id;
-    let mut bound = 0_u64;
-    let mut unproven = completeness::UnprovenBindings::default();
-    for index in range {
+    let mut tally = completeness::Tally::default();
+    for index in 0..result.calls.len() {
         let binding = semantic.call(index);
         match BindingMatch::site(binding, selected) {
-            Some(true) => bound += 1,
-            Some(false) => unproven.add(BindingMatch::unproven(binding, selected)),
+            Some(true) => tally.bound += 1,
+            Some(false) => tally
+                .unproven_bindings
+                .add(BindingMatch::unproven(binding, selected)),
             None => {}
         }
     }
-    (bound, unproven)
+    tally.unproven = tally.unproven_bindings.sum();
+    tally
 }
 
-/// #1674: the calls in `range` whose fresh binding names their target (a dispatch call names
-/// its trait method), and the others. `semantic` is aligned with the calls.
-pub(super) fn outgoing_sites(
+/// #1674: the `calls` whose fresh binding names their target (a dispatch call names its trait
+/// method), and the others. `semantic` is aligned with them.
+pub(super) fn tally_callees(
+    calls: usize,
     semantic: &crate::store::McpSemantic,
-    range: std::ops::Range<usize>,
-) -> (u64, u64) {
-    let bound = range
-        .clone()
+) -> completeness::Tally {
+    #[cfg(test)]
+    TALLIED.with(|tallied| tallied.set(tallied.get() + calls));
+    let bound = (0..calls)
         .filter(|index| {
             semantic
                 .call(*index)
                 .is_some_and(crate::store::CallSemantic::names_target)
         })
-        .count() as u64;
-    (bound, range.len() as u64 - bound)
+        .count();
+    completeness::Tally {
+        bound: bound as u64,
+        unproven: (calls - bound) as u64,
+        ..Default::default()
+    }
 }
 
 fn project_incoming(
@@ -1193,27 +1202,20 @@ fn project_incoming(
     });
     let reason = result.has_more.then_some("limit");
     let truncated = reason.is_some();
-    let from = section.page.counted_from();
-    let (bound, unproven) = section.sites;
     let sites = completeness::Sites {
         relation: completeness::Relation::Callers,
-        bound,
-        unproven,
-        unproven_bindings: section.unproven_bindings,
+        tally: section.tally,
         unmeasured: &result.unmeasured,
         // #1855: no call names a closure, so an empty list says nothing of who runs it.
         more: if crate::closures::is_closure(&owner.declaration) {
             completeness::More::Unnamed
         } else {
-            completeness::More::of(section.page.next)
+            completeness::More::None
         },
-        offset: from,
+        page: section.page,
         producer_calls: section.producer_calls,
-        // #1795: a pinned last page past offset 0 counts the whole relation (#1700).
-        pinned: section.page.offset > 0 && from == 0,
     };
     let warnings = call_warnings(
-        sites.warning(),
         semantic,
         (0..result.calls.len()).filter_map(|index| semantic.call(index)),
     );

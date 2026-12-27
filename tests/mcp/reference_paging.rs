@@ -2,7 +2,7 @@
 //! #1690 slice 1: an Explore callers or callees section pages one ordered stream, its native
 //! calls and then its producer references.
 use crate::explore_catalog::{
-    Checkout, Session, codes, completeness, rows, section, success, typed_rows,
+    Checkout, Session, completeness, reasons, rows, section, success, typed_rows,
 };
 use crate::graph_query_store::ReferenceCheckout;
 use serde_json::{Value, json};
@@ -163,22 +163,15 @@ async fn reference_paging_counts_the_native_call_and_ends_with_the_stream() {
             summary["boundSites"].as_u64().unwrap() + summary["unprovenSites"].as_u64().unwrap()
         };
         let mut basis = read(0, 1, "compact", None)["basis"].clone();
-        // A compact answer says it by a warning's code, a full one in its note.
-        let uncounted = |answer: &Value| {
-            let note = &completeness(section(answer, aspect))["note"];
-            codes(answer).contains(&"earlierSitesUncounted")
-                || note
-                    .as_str()
-                    .is_some_and(|note| note.contains("pass expectedBasis to prove the whole set"))
-        };
+        let unchecked =
+            |answer: &Value| reasons(section(answer, aspect)).contains(&"basisNotPinned");
         for detail in ["compact", "full"] {
             let unpinned = read(end - 1, 50, detail, None);
             assert!(section(&unpinned, aspect)["page"]["nextOffset"].is_null());
-            assert_eq!(unpinned["partial"], true, "{unpinned}");
-            assert!(uncounted(&unpinned), "{unpinned}");
-            assert_eq!(calls(&unpinned), 0, "{unpinned}");
+            assert!(unchecked(&unpinned), "{unpinned}");
+            assert_eq!(calls(&unpinned), 1, "{unpinned}");
             let pinned = read(end - 1, 50, detail, Some(&basis));
-            assert!(!uncounted(&pinned), "{pinned}");
+            assert!(!unchecked(&pinned), "{pinned}");
             assert_eq!(calls(&pinned), 1, "{pinned}");
 
             let empty = read(end, 50, detail, Some(&basis));

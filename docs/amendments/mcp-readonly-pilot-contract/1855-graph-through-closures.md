@@ -111,6 +111,7 @@ rows are still in `frontier`.
 them. They count every call in such a closure of the declaration, also one that a graph reads
 through another node. On the page that ends the list, `completeness.truncated` is true and the
 note counts them, so the answer is never `complete`.
+*Amended by [#1972: every page says how the whole list stands, and why](1972-call-list-status.md#the-reasons).*
 
 ## Call lists and Explore
 

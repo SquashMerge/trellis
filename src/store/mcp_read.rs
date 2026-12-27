@@ -80,6 +80,9 @@ pub struct McpReferenceScope<'a> {
     pub owners: Option<&'a BTreeSet<String>>,
     /// #1690: the rows to read; every row of the scoped segment is still counted.
     pub window: ReferenceWindow,
+    /// #1972: how many rows the reader's list has between the producer calls and the producer
+    /// references. The window's positions count them.
+    pub between: usize,
     /// #1690: the gap candidates of a callers answer that spell its name, by path, line and the
     /// written name's bytes; the read says which of them are producer calls it counts.
     pub candidates: &'a [(String, u64, std::ops::Range<usize>)],
@@ -94,6 +97,7 @@ impl Default for McpReferenceScope<'_> {
             range: None,
             owners: None,
             window: ReferenceWindow::ALL,
+            between: 0,
             candidates: &[],
         }
     }
@@ -134,7 +138,7 @@ pub struct McpReferenceRelation {
     pub call_totals: Vec<usize>,
     /// #1690: the scope's `candidates` that are one of the counted producer calls.
     pub candidate_calls: BTreeSet<(String, u64)>,
-    /// #1690: the segment position of each group's first row: the window's offset.
+    /// #1690: the segment position of each group's first row.
     pub offset: usize,
     pub unmeasured: super::unmeasured::Unmeasured,
 }
@@ -214,6 +218,8 @@ impl EvidenceResponse {
              WHERE r.rowid=?1",
         )?;
         let mut window = BTreeSet::new();
+        let mut first = scope.window.offset;
+        let end = scope.window.offset.saturating_add(scope.window.limit);
         let owners = scope
             .owners
             .map(|owners| {
@@ -269,7 +275,12 @@ impl EvidenceResponse {
                             .extend(written.map(|(path, line, _)| (path.clone(), *line)));
                     }
                 }
-                if position >= scope.window.offset && window.len() < scope.window.limit {
+                let listed = position + if key.call { 0 } else { scope.between };
+                if (scope.window.offset..end).contains(&listed) && window.len() < scope.window.limit
+                {
+                    if window.is_empty() {
+                        first = position;
+                    }
                     window.insert((key.subject, key.fact_row));
                 }
             }
@@ -304,7 +315,7 @@ impl EvidenceResponse {
             totals,
             call_totals,
             candidate_calls,
-            offset: scope.window.offset,
+            offset: first,
             unmeasured,
         })
     }
@@ -1856,12 +1867,12 @@ impl EvidenceResponse {
             "store_unavailable: the incoming bindings were read at another basis"
         );
         let producer = producer.as_deref();
-        let calls = &facts.relation.calls;
         // Every test that reads Explore's callers checks that the scan's bindings are the ones a
         // second read gives.
         #[cfg(feature = "test-support")]
         {
             let owner = &facts.relation.selected.selected.declaration.document;
+            let calls = &facts.relation.calls;
             let read = self.mcp_call_semantics_of(
                 producer,
                 owner,
@@ -1873,6 +1884,19 @@ impl EvidenceResponse {
                 "store_unavailable: the incoming scan's bindings disagree with the call reader"
             );
         }
+        // #1972: from the callers proven here to those whose binding names another declaration.
+        // The sort is stable, so inside a group the ranked order stays.
+        let selected = &facts.relation.selected.selected.declaration.syntax_id;
+        let mut rows: Vec<_> = std::mem::take(&mut facts.relation.calls)
+            .into_iter()
+            .zip(bound)
+            .collect();
+        rows.sort_by_key(|(_, bound)| {
+            super::semantic_display::BindingMatch::rank(bound.as_ref(), selected)
+        });
+        let bound;
+        (facts.relation.calls, bound) = rows.into_iter().unzip();
+        let calls = &facts.relation.calls;
         self.mcp_native_call_semantics_of(
             producer,
             &facts.relation.selected.selected.declaration.document,
@@ -3610,15 +3634,9 @@ pub struct McpIncomingWithLines {
     pub unmeasured: super::unmeasured::Unmeasured,
 }
 
-/// Complete kept relation and the exclusion counts at every ranked kept position.
-/// The final entries record the exhausted stream, including trailing excluded callers.
+/// The whole kept relation, with what its scan already read of the bindings.
 pub struct McpNativeIncoming {
     pub relation: McpIncomingWithLines,
-    /// #724: callers proven bound elsewhere, ranked before each kept position.
-    pub excluded_before: Vec<u64>,
-    /// #1638: `pointsElsewhere` callers left out, each proven to call its other target
-    /// (#1783), ranked before each kept position.
-    pub elsewhere_before: Vec<u64>,
     /// #1966: the names of all callers left out, each proven to call another target.
     pub proven_elsewhere: Vec<ProvenElsewhere>,
     /// #1822: for [`EvidenceResponse::mcp_native_incoming_semantics`], which takes them.
@@ -3643,44 +3661,11 @@ fn callee_place(call: &crate::native_records::Call) -> Option<ProvenElsewhere> {
     Some((call.document.clone(), call.callee_range.clone()?))
 }
 
-/// What a scan records beside each kept caller, for [`McpNativeIncoming`].
+/// What a scan records beside the kept callers, for [`McpNativeIncoming`].
 #[derive(Default)]
 struct KeptIncoming {
-    excluded_before: Vec<u64>,
-    elsewhere_before: Vec<u64>,
     proven_elsewhere: Vec<ProvenElsewhere>,
     bindings: Vec<Option<super::CallSemantic>>,
-}
-
-impl McpNativeIncoming {
-    /// #724's virtual scan includes the first kept caller beyond the requested page.
-    /// Frame fitting must not change the effective requested limit supplied here.
-    pub fn bound_elsewhere_omitted(&self, offset: usize, limit: usize) -> u64 {
-        Self::before(
-            &self.excluded_before,
-            offset,
-            limit,
-            self.relation.calls.len(),
-        )
-    }
-
-    /// #1638: the `pointsElsewhere` callers the same virtual scan left out, each proven to
-    /// call its other target (#1783).
-    pub fn points_elsewhere_omitted(&self, offset: usize, limit: usize) -> u64 {
-        Self::before(
-            &self.elsewhere_before,
-            offset,
-            limit,
-            self.relation.calls.len(),
-        )
-    }
-
-    fn before(counts: &[u64], offset: usize, limit: usize, kept: usize) -> u64 {
-        counts
-            .get(offset.saturating_add(limit).min(kept))
-            .copied()
-            .unwrap_or(0)
-    }
 }
 
 #[cfg(test)]
@@ -3781,8 +3766,6 @@ impl EvidenceResponse {
             .mcp_incoming_scan(symbol_id, expected, producer, sources, &mut kept, check)?
             .map(|relation| McpNativeIncoming {
                 relation,
-                excluded_before: kept.excluded_before,
-                elsewhere_before: kept.elsewhere_before,
                 proven_elsewhere: kept.proven_elsewhere,
                 bindings: Some(KeptBindings {
                     producer: producer.map(str::to_owned),
@@ -4146,8 +4129,6 @@ impl EvidenceResponse {
                         self.corrupt_evidence("store_unavailable: incoming callee outside source")
                     })?
                     .to_owned();
-                kept.excluded_before.push(bound_elsewhere_omitted);
-                kept.elsewhere_before.push(points_elsewhere_omitted);
                 kept.bindings.push(kept_binding);
                 calls.push(McpIncomingCallWithLines {
                     call: call.clone(),
@@ -4160,8 +4141,6 @@ impl EvidenceResponse {
                 });
             }
         }
-        kept.excluded_before.push(bound_elsewhere_omitted);
-        kept.elsewhere_before.push(points_elsewhere_omitted);
         Ok(Some(McpIncomingWithLines {
             selected: McpDeclarationWithLines {
                 body: None,
@@ -6265,10 +6244,6 @@ pub(crate) mod explore_semantic_tests {
         assert_eq!(scoped.relation.scope[1], [6, 6, 0, 0, 0]);
         assert!(!scoped.relation.has_more);
         assert_eq!(scoped.relation.bound_elsewhere_omitted, 3);
-        assert_eq!(scoped.excluded_before, [0, 1, 2, 3]);
-        for (offset, limit, excluded) in [(0, 1, 1), (1, 1, 2), (2, 1, 3), (3, 1, 3), (0, 3, 3)] {
-            assert_eq!(scoped.bound_elsewhere_omitted(offset, limit), excluded);
-        }
         let all = read
             .mcp_native_incoming(
                 &root.syntax_id,
@@ -6279,9 +6254,7 @@ pub(crate) mod explore_semantic_tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(all.excluded_before, [1, 2, 3, 4]);
         assert_eq!(all.relation.bound_elsewhere_omitted, 4);
-        assert_eq!(all.bound_elsewhere_omitted(3, 1), 4);
     }
 
     /// #1822: one read remembers the targets it has located. With a caller bound to each of two
@@ -6389,7 +6362,8 @@ pub(crate) mod explore_semantic_tests {
         }
         assert_eq!(
             paths,
-            ["src/a_here.rs", "src/c_unbound.rs", "src/d_here.rs"]
+            ["src/a_here.rs", "src/d_here.rs", "src/c_unbound.rs"],
+            "the proven callers come first (#1972)"
         );
         // The bindings go with one relation, once.
         assert!(

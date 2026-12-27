@@ -123,7 +123,7 @@ async fn explore_reference_only_sections_keep_page_local_proof_in_full_detail() 
                 assert!(references[0].get("provenanceId").is_none(), "{page}");
                 assert_eq!(page["meta"]["referenceCoverage"]["gapDocuments"], 1);
                 assert!(page["meta"].get("referenceProvenance").is_none(), "{page}");
-                assert_eq!(completeness(page)["status"], "partial");
+                assert_eq!(completeness(page)["status"], "gaps");
                 let mut bare = answer.clone();
                 let meta = bare["data"]["sections"][0]["meta"].as_object_mut().unwrap();
                 meta.remove("completeness");
@@ -523,7 +523,9 @@ async fn explore_detail_default_keeps_navigation_and_unresolved_status() {
     let mut session = checkout.session();
     let mut args = json!({"schemaVersion":1,"target":"src/lib.rs::target"});
     let default = session.explore(args.clone());
-    assert_eq!(default["partial"], true, "{default}");
+    let callers = crate::explore_catalog::completeness(section(&default, "callers"));
+    assert_eq!(callers["status"], "listed", "{default}");
+    assert_eq!(callers["reasons"], json!(["unprovenSites"]), "{default}");
     assert_eq!(default["truncated"], false, "{default}");
     let declaration = &rows(section(&default, "declaration"), "declaration")[0];
     assert_eq!(declaration["path"], "src/lib.rs");
@@ -562,10 +564,7 @@ async fn explore_detail_default_keeps_navigation_and_unresolved_status() {
         assert!(row.get("doc").is_none() && row.get("document").is_none());
     }
     assert_eq!(completeness(callers)["unprovenSites"], 5);
-    assert_eq!(
-        default["warnings"],
-        json!([{"code":"unprovenSites","count":5},{"code":"syntaxOnly"}])
-    );
+    assert_eq!(default["warnings"], json!([{"code":"syntaxOnly"}]));
     assert_no_proofs(&default);
 
     args["detail"] = json!("compact");
@@ -678,9 +677,10 @@ async fn explore_detail_keeps_effective_stale_status_without_a_target_claim() {
         let default = session.explore(args.clone());
         args["detail"] = json!("full");
         let full = session.explore(args);
+        assert_eq!(full["partial"], true, "{full}");
         for answer in [&default, &full] {
             success(answer);
-            assert_eq!(answer["partial"], true, "{answer}");
+            assert_eq!(completeness(section(answer, aspect))["status"], "listed");
             assert_eq!(answer["truncated"], false, "{answer}");
             assert!(crate::explore_catalog::codes(answer).contains(&"staleEvidence"));
             let calls_section = section(answer, aspect);

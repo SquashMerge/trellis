@@ -21,10 +21,11 @@ section confirms the signature and line range.
 ## 2. Callers
 
 `trellis_explore` with the target, `aspects:["callers"]`, `limit:50` and `expectedBasis`.
-Production callers come first, apart from the `producerCalls`, `references` and `use` rows at
-the end. If the question is only about some folders, limit the list with `paths`, such as
-`["src/**"]`. It picks files, not callers: tests inside `src/` stay, and production code
-outside it is missing.
+The rows come in this order: `boundHere` calls, `producerCalls`, `pointsHere`, calls without a
+known target or a usable current binding (whatever their label), `pointsElsewhere`, `references`
+and `use` rows. Within each group of native calls, production callers come before tests. If the
+question is only about some folders, limit the list with `paths`, such as `["src/**"]`. It picks
+files, not callers: tests inside `src/` stay, and production code outside it is missing.
 
 The list is a **name match, not proof**. Read each native caller's `bindingMatch` (in
 `meta.defaults` when the row leaves it out):
@@ -41,31 +42,52 @@ The list is a **name match, not proof**. Read each native caller's `bindingMatch
   `pointsElsewhere` alone. Check them at their paths and lines with your own file-reading
   tool.
 - `meta.completeness.unprovenBindings` counts the unproven callers the same way, with those
-  whose binding isn't current in `stale` instead. The first page counts the whole list,
-  without the `producerCalls`, `references` and `use` rows.
-- `producerCalls` and `references` rows, after the native callers, come from the semantic
-  producer. They have no `bindingMatch`; check them too.
+  whose binding isn't current, or has no target that Trellis can locate, in `stale` instead. Every page counts the whole list, without the
+  `producerCalls`, `references` and `use` rows.
+- `producerCalls` and `references` rows come from the semantic producer. They have no
+  `bindingMatch`; check them too.
 - `boundElsewhereOmitted` and `pointsElsewhereOmitted` count calls of the same name that were
-  left out because a current binding proves they go elsewhere. Before the last page, the real
-  number can be higher.
+  left out because a current binding proves they go elsewhere, on every page for the whole list.
 - While `page.nextOffset` is not null there are more rows. Send it as `offset` and change
   nothing else: the same target, `aspects`, `paths` and `expectedBasis`. Without
-  `expectedBasis`, the last page can't speak for the whole list.
-- `meta.completeness.status` is about the calls found by name in the files searched, not about
-  the `producerCalls`, `references` and `use` rows:
-  - `complete`: every such call in the list is bound, and no unread source was found that could
-    hide another. Calls proved to go elsewhere are only counted.
-  - `textual`: every such call is listed or counted, but some may be unproved. In captured source
-    Trellis didn't measure for calls, a text search that skips comments and some strings found
-    the name only in the files in `gapCandidates`, if at all. The warning `unverifiedInclude`
-    means Trellis couldn't verify where an `OUT_DIR` include leads.
-  - `partial`: read the remaining pages, then check the unproven sites, the files in
-    `gapCandidates` if there are any, and the warnings about unread source.
+  `expectedBasis`, the status of a later page is `gaps` (`basisNotPinned`).
+- `meta.completeness.status` is about the whole list of calls found by name in the files searched,
+  on every page. It isn't about the `producerCalls`, `references` and `use` rows:
+  - `complete`: Trellis found no gap in those files, and every such call in the list is bound.
+    Calls proved to go elsewhere are only counted.
+  - `listed`: every measured call with this name is listed or counted, and nothing that Trellis
+    checked forces `gaps`, but something is still open.
+  - `gaps`: calls may be missing, no file was searched, or this page wasn't checked against the
+    earlier ones.
+- `reasons` says what is open. What to do for each:
+  - `unprovenSites`: check the calls that aren't `boundHere` in their source.
+  - `unprovenMentions`, `gapCandidates`: read the files in `gapCandidates` and compare their number
+    with `gapCandidateCount`. If the list is empty or too short, search the text of the searched
+    files for the name. Report the files that you couldn't account for.
+  - `unreadSource`: look at the files that couldn't be read and at the includes. A text search
+    doesn't cover a file that can't be read.
+  - `included`: look at the include and at the included source.
+  - `macroText`: look at the macro, or at its expansion if you have it. It can build the name from
+    parts.
+  - `unverifiedInclude`: Trellis couldn't check where an `include!` with `OUT_DIR` leads; it may
+    bring in more calls. Find out where it leads, or report that this wasn't checked.
+  - To find the files for `unreadSource` and `unverifiedInclude`, ask again with `detail:"full"`
+    at the same `basis` and read `gaps`. It is only a sample and can be empty. If it names fewer
+    files than the reason counts, look at the other includes that matter and at what they include.
+    For `unreadSource`, the file can be outside `paths`. For `unverifiedInclude`, look for includes
+    with `OUT_DIR`. Report what you couldn't check.
+  - No answer names the files for `included` and `macroText`. Search the searched files for
+    `include!` or for macros. You can narrow `paths` to find an `included` file, but keep the file
+    that it includes in `paths`: without it, the reason can change to `unreadSource`.
+  - `closureTarget`: ask about the function that contains the closure, if there is one.
+  - `noFileSelected`: change `paths` so that they include a file in the function's language.
+  - `basisNotPinned`: ask again with the first page's `basis` as `expectedBasis`, or start again
+    at offset 0.
 - `gapCandidates` names each file once, at its first place (`path` and `line`): search the rest
-  of that file for the name too. It lists at most eight files; `gapCandidateCount` gives the
-  number when there are more.
+  of that file for the name too. It lists at most eight files;
+  `gapCandidateCount` counts them all, so compare the two.
 
-After these rows come `use` rows: other places that the type checker resolved to this function.
+At the end come `use` rows: other places that the type checker resolved to this function.
 
 - `use` is `call` (one that the calls above leave out, such as a call by an import's other name),
   `import`, or `reference`: passed on, stored, re-exported with `export`, assigned to or named in
@@ -85,6 +107,17 @@ Search the text for the name to find uses that the list may have missed. Follow 
 places that use it: a new name (`export { decode as load }`) to its calls, and a callback
 (`register(decode)`) or a variable to the code that calls it, which may never spell the name.
 For dynamic dispatch, also look at the trait or interface methods and their implementations.
+
+**`callees`**, what the function itself calls, has the same three words, but no `bindingMatch` and no
+`gapCandidates`. A proved target can be a trait or interface method; that doesn't say which
+implementation runs. What to do for each reason:
+
+- `unprovenSites`: check the rows without a current binding that names a target.
+- `unmeasuredSource`, `closureCallsLeftOut`: read the function's source and its closures.
+- `noFileSelected`: change `paths` so that they include the function's own file.
+- `basisNotPinned`: as for `callers`.
+- `observedOnly`: check that this handler really belongs to the endpoint. The list has only the
+  calls in the observed part of it.
 
 ## 3. References: when a file moves
 
@@ -124,8 +157,10 @@ To see one instance's evidence, make the row's `nextCall`. Don't write an `insta
 
 ## Partial answers and boundaries
 
-- `partial:true` means that evidence is missing or unproved, or that more pages follow. A
-  caller absent from a partial answer is not proven absent. Rules sections nearly always say
+- `partial:true` means that evidence is missing or unproved, or that more pages follow. An item absent from such
+  an answer is not proven absent. By default, `callers` and `callees` don't say it: `status` says how
+  the list stands, and `page.nextOffset` whether rows follow. With `detail:"full"` they can say it
+  only because rows follow, even when the status is `complete`. Rules sections nearly always say
   it, because their evidence is structural.
 - `catchingUp:true` on the envelope means the index is behind the disk (startup, watcher
   work or queued requests). The answer is coherent for its `basis` but may miss recent edits,
@@ -134,8 +169,8 @@ To see one instance's evidence, make the row's `nextCall`. Don't write an `insta
   or `needsReimport` (a producer must re-run). Bindings in those languages may be missing or
   `possiblyStale`. `residentFallback` means callers that macros write may be missing, so
   search the text for the name too.
-- `warnings` name what is missing, with counts: `unprovenSites`, `unprovenMentions` and
-  `unreadSource` are the ones to follow up.
+- `warnings` name what else is missing or old, with counts. For calls, the `reasons` of
+  `meta.completeness` come first.
 
 See the evidence-freshness skill for what each freshness state allows you to conclude.
 
@@ -143,5 +178,5 @@ See the evidence-freshness skill for what each freshness state allows you to con
 
 List the proven callers, the unproven ones you checked by reading source, the imports,
 re-exports and other uses you found by searching, the files that depend on a moved file, any
-rule deviations the change would add, and every gap (`partial`, truncation, languages without
-fresh semantic evidence) that limits the conclusion.
+rule deviations the change would add, and every gap (`listed` or `gaps` with their reasons,
+`partial`, truncation, languages without fresh semantic evidence) that limits the conclusion.
