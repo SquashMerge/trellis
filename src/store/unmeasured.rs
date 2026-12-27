@@ -3655,9 +3655,9 @@ impl EvidenceResponse {
     /// an unread source, no reference inventory). A JavaScript or TypeScript document whose
     /// selected evidence has an `other` gap is one too: a use that Trellis has no place for,
     /// whose target nobody knows (#1979). While an edit's evidence is pending, that evidence is
-    /// read at its basis, for a document whose text is unchanged since. In a document without such a region, a path
-    /// or import in a measured macro is one (#1958): measurement reads calls there, but no
-    /// structural reference is taken from it. No name or call test narrows it: under
+    /// read at its basis, for a document whose text is unchanged since. In a document without such
+    /// a region, a path or import in a measured macro is one (#1958): measurement reads calls
+    /// there, but no structural reference is taken from it. No name or call test narrows it: under
     /// re-exports and aliases a reference need not spell its destination. Rows of documents
     /// outside `documents` are read and skipped, never probed; only a sampled document's
     /// leading bytes are read, for its line.
