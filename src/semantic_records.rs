@@ -419,6 +419,21 @@ pub struct Reference {
     pub declared_target: Option<Target>,
     pub candidates: Vec<Target>,
     pub provenance_id: String,
+    /// Trellis's own reading of the source (#1966), never a producer's role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syntax: Option<ReferenceSyntax>,
+}
+
+/// What the syntax around a use of a name says, whatever the name resolves to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReferenceSyntax {
+    /// In an import statement.
+    Import,
+    /// Where a call may call it: a call's callee, or tokens that have no syntax of their own.
+    MaybeCall,
+    /// Anywhere else.
+    Other,
 }
 
 /// A source association established by a producer, not a native occurrence.

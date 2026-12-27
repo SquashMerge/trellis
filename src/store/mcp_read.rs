@@ -1,6 +1,9 @@
 //! Narrow MCP projections over the already admitted selected SQLite snapshot.
 use super::*;
 
+mod uses;
+pub use uses::{McpUse, McpUses};
+
 use crate::{
     batch_descriptor::GenerationOrigin,
     call_selection::GraphDirection,
@@ -3616,9 +3619,17 @@ pub struct McpNativeIncoming {
     /// #1638: `pointsElsewhere` callers left out, each proven to call its other target
     /// (#1783), ranked before each kept position.
     pub elsewhere_before: Vec<u64>,
+    /// #1966: the names of all callers left out, each proven to call another target.
+    pub proven_elsewhere: Vec<ProvenElsewhere>,
     /// #1822: for [`EvidenceResponse::mcp_native_incoming_semantics`], which takes them.
     bindings: Option<KeptBindings>,
 }
+
+/// The file and range of a callee's name whose fresh binding proves another target.
+type ProvenElsewhere = (
+    std::sync::Arc<crate::native_records::DocumentKey>,
+    crate::native_records::Range,
+);
 
 /// Each kept caller's selected binding, as the scan read it to keep the caller (#1822), with
 /// the producer and the pin it was read with.
@@ -3628,11 +3639,16 @@ struct KeptBindings {
     calls: Vec<Option<super::CallSemantic>>,
 }
 
+fn callee_place(call: &crate::native_records::Call) -> Option<ProvenElsewhere> {
+    Some((call.document.clone(), call.callee_range.clone()?))
+}
+
 /// What a scan records beside each kept caller, for [`McpNativeIncoming`].
 #[derive(Default)]
 struct KeptIncoming {
     excluded_before: Vec<u64>,
     elsewhere_before: Vec<u64>,
+    proven_elsewhere: Vec<ProvenElsewhere>,
     bindings: Vec<Option<super::CallSemantic>>,
 }
 
@@ -3767,6 +3783,7 @@ impl EvidenceResponse {
                 relation,
                 excluded_before: kept.excluded_before,
                 elsewhere_before: kept.elsewhere_before,
+                proven_elsewhere: kept.proven_elsewhere,
                 bindings: Some(KeptBindings {
                     producer: producer.map(str::to_owned),
                     pin,
@@ -4074,6 +4091,7 @@ impl EvidenceResponse {
                     #[cfg(feature = "test-support")]
                     external_agrees_for_tests(bindings, call, &owner.declaration.syntax_id)?;
                     points_elsewhere_omitted += 1;
+                    kept.proven_elsewhere.extend(callee_place(call));
                     continue;
                 }
                 let mut kept_binding = None;
@@ -4083,6 +4101,7 @@ impl EvidenceResponse {
                     let selected_id = &owner.declaration.syntax_id;
                     if bound.bound_elsewhere(selected_id) {
                         bound_elsewhere_omitted += 1;
+                        kept.proven_elsewhere.extend(callee_place(call));
                         continue;
                     }
                     // #1638: the binding proves another target. The projection labels a
@@ -4092,6 +4111,7 @@ impl EvidenceResponse {
                             == super::semantic_display::BindingMatch::PointsElsewhere
                     {
                         points_elsewhere_omitted += 1;
+                        kept.proven_elsewhere.extend(callee_place(call));
                         continue;
                     }
                     kept_binding = Some(bound);
@@ -4663,6 +4683,56 @@ pub(crate) mod producer_reference_tests {
                 .unwrap();
         }
 
+        /// The callers by name, as an answer reads them before the uses.
+        fn native(&self) -> McpNativeIncoming {
+            let read = self.store.evidence_response().unwrap();
+            read.mcp_native_incoming(
+                &self.target.syntax_id,
+                Some(self.pin),
+                None,
+                None,
+                &mut || Ok(()),
+            )
+            .unwrap()
+            .unwrap()
+        }
+
+        /// #1966: gives one function `places` uses of the target and `calls` calls of another
+        /// name. Returns how many resolved uses there were, each an ordinary call.
+        fn add_uses(&self, places: usize, calls: usize) -> i64 {
+            let before = self
+                .store
+                .with_index_read_for_tests(|db| {
+                    Ok(db.query_row(
+                        "SELECT count(*) FROM semantic_references WHERE site='use'
+                           AND resolution='resolved' AND declared_internal_syntax_id=?1",
+                        [id_codec::encode_sid(&self.target.syntax_id).unwrap()],
+                        |row| row.get(0),
+                    )?)
+                })
+                .unwrap();
+            self.edit(&format!(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{places})
+                 INSERT INTO semantic_references(
+                     payload_id,reference_id,ordinal,owner_id,start_byte,end_byte,spelling,
+                     lookup_key,site,resolution,declared_kind,declared_internal_syntax_id,
+                     declared_internal_language,declared_internal_path,provenance_ordinal)
+                   SELECT payload_id,CAST(printf('%016d',i) AS BLOB),10000+i,owner_id,
+                     100000+2*i,100001+2*i,'target','target','use','resolved','internal',
+                     target_id,target_language,target_path,provenance_ordinal
+                   FROM semantic_producer_references,n;
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{calls})
+                 INSERT INTO native_version_calls(
+                     vid,id,owner_syntax_id,ordinal,start_byte,end_byte,callee_start,callee_end,
+                     spelling,language,callee_lookup_key)
+                   SELECT d.vid,CAST(printf('%016d',i) AS BLOB),f.owner_id,10000+i,
+                     900000+2*i,900002+2*i,900000+2*i,900001+2*i,'other','rust','other'
+                   FROM semantic_producer_references f JOIN semantic_payloads p USING(payload_id)
+                   JOIN document_versions d ON d.id=p.version_id,n;"
+            ));
+            before
+        }
+
         pub(crate) fn relation(
             &self,
             pin: IndexPin,
@@ -5190,6 +5260,7 @@ pub(crate) mod producer_reference_tests {
     #[test]
     fn only_equivalent_resolved_native_reference_suppresses_a_producer_row() {
         let fixture = ReferenceFixture::new();
+        let native = fixture.native();
         let count = || {
             fixture
                 .relation(
@@ -5237,6 +5308,221 @@ pub(crate) mod producer_reference_tests {
                  (SELECT target_id FROM semantic_producer_references) WHERE reference_id=zeroblob(16);",
         );
         assert_eq!(count(), 0, "an equivalent resolved native reference wins");
+        // #1966: the place isn't lost with the producer's row: it is a use of the target.
+        let documents = BTreeSet::from([(*fixture.target.document).clone()]);
+        let uses = || {
+            fixture.store.evidence_response().unwrap().mcp_uses(
+                fixture.pin,
+                &fixture.target,
+                &documents,
+                &native,
+                ReferenceWindow::ALL,
+                &mut || Ok(()),
+            )
+        };
+        let found = uses().unwrap();
+        assert_eq!((found.total, found.rows.len()), (1, 1));
+        let labels = |found: &McpUses| {
+            let found = &found.rows[0];
+            (found.call, found.maybe_call, found.import)
+        };
+        assert_eq!(
+            labels(&found),
+            (false, false, false),
+            "no stored syntax, no mark"
+        );
+        fixture.edit("UPDATE semantic_references SET syntax=1 WHERE reference_id=zeroblob(16);");
+        assert_eq!(labels(&uses().unwrap()), (false, true, false));
+        // A producer call at the place makes it a call.
+        fixture.edit("UPDATE semantic_producer_references SET is_call=1;");
+        assert_eq!(labels(&uses().unwrap()), (true, false, false));
+        // Evidence for the current text always has its freshness: without it the index is broken,
+        // and the use isn't merely older.
+        fixture.edit("PRAGMA foreign_keys=OFF; DELETE FROM semantic_coverage_freshness;");
+        let error = uses().unwrap_err();
+        assert!(error.is::<SelectedIntegrity>(), "{error:#}");
+    }
+
+    /// #1966: a call by name that the native list omits, since its fresh binding proves another
+    /// target, isn't a use either, even with a resolved reference at its place.
+    #[test]
+    fn a_call_proven_elsewhere_is_not_a_use() {
+        let fixture = ReferenceFixture::new();
+        let documents = BTreeSet::from([(*fixture.target.document).clone()]);
+        // The places the list has, those it proves elsewhere, and how many uses it leaves.
+        let read = || {
+            let native = fixture.native();
+            let response = fixture.store.evidence_response().unwrap();
+            let uses = response
+                .mcp_uses(
+                    fixture.pin,
+                    &fixture.target,
+                    &documents,
+                    &native,
+                    ReferenceWindow::ALL,
+                    &mut || Ok(()),
+                )
+                .unwrap();
+            let listed: BTreeSet<_> = native
+                .relation
+                .calls
+                .iter()
+                .filter_map(|call| call.call.callee_range.as_ref())
+                .map(|range| (range.start, range.end))
+                .collect();
+            let elsewhere: BTreeSet<_> = native
+                .proven_elsewhere
+                .iter()
+                .map(|(_, range)| (range.start, range.end))
+                .collect();
+            (listed, elsewhere, uses.total)
+        };
+        let (listed, elsewhere, uses) = read();
+        assert!(!listed.is_empty() && elsewhere.is_empty());
+        assert_eq!(uses, 0, "the native list has every place");
+        // An import gives a call the target of its reference, so only an edit parts the two.
+        fixture.edit(
+            "UPDATE semantic_call_bindings SET declared_internal_syntax_id=
+                 (SELECT owner_id FROM semantic_producer_references)
+             WHERE declared_internal_syntax_id=
+                 (SELECT target_id FROM semantic_producer_references);",
+        );
+        let (kept, elsewhere, uses) = read();
+        assert!(!elsewhere.is_empty(), "the native list omits a call");
+        assert_eq!(&kept | &elsewhere, listed);
+        for (start, end) in &elsewhere {
+            let resolved: i64 = fixture
+                .store
+                .with_index_read_for_tests(|db| {
+                    Ok(db.query_row(
+                        "SELECT count(*) FROM semantic_references
+                         WHERE site='use' AND resolution='resolved' AND start_byte=?1
+                           AND end_byte=?2 AND declared_internal_syntax_id=
+                               (SELECT target_id FROM semantic_producer_references)",
+                        [i64::try_from(*start)?, i64::try_from(*end)?],
+                        |row| row.get(0),
+                    )?)
+                })
+                .unwrap();
+            assert_eq!(resolved, 1, "the reference still names the target");
+        }
+        assert_eq!(uses, 0, "a call proven elsewhere is no use");
+    }
+
+    /// #1966: the uses are looked up among a function's calls in work that grows with their
+    /// number, not with its square, and SQLite itself stops at the deadline.
+    #[test]
+    fn reading_uses_grows_with_their_number_and_stops_at_the_deadline() {
+        let documents =
+            |fixture: &ReferenceFixture| BTreeSet::from([(*fixture.target.document).clone()]);
+        // One check for every 1,000 steps of SQLite, and one for each row.
+        let checks = |fixture: &ReferenceFixture, native: &McpNativeIncoming, most: usize| {
+            let mut checks = 0;
+            let read = fixture.store.evidence_response().unwrap();
+            let uses = read.mcp_uses(
+                fixture.pin,
+                &fixture.target,
+                &documents(fixture),
+                native,
+                ReferenceWindow {
+                    offset: 0,
+                    limit: 0,
+                },
+                &mut || {
+                    checks += 1;
+                    ensure!(checks < most, "deadline_exceeded");
+                    Ok(())
+                },
+            );
+            (checks, uses)
+        };
+        let steps = |places: usize| {
+            let fixture = ReferenceFixture::new();
+            let native = fixture.native();
+            fixture.add_uses(places, places);
+            let (checks, uses) = checks(&fixture, &native, usize::MAX);
+            let total = uses.unwrap().total;
+            assert_eq!(total, places);
+            (fixture, native, checks - total)
+        };
+        let (_, _, small) = steps(1_000);
+        let (fixture, native, large) = steps(4_000);
+        assert!(small > 0 && large < 8 * small, "{small} to {large}");
+        let (stopped, uses) = checks(&fixture, &native, large / 2);
+        assert_eq!(uses.unwrap_err().to_string(), "deadline_exceeded");
+        assert_eq!(stopped, large / 2, "nothing runs on after the deadline");
+    }
+
+    /// #1966: far more uses than the site bound cost no more to refuse than a few more, however
+    /// many other calls their function has.
+    #[test]
+    fn uses_past_the_site_bound_are_not_read() {
+        let checks = |places: usize, calls: usize| {
+            let fixture = ReferenceFixture::new();
+            let native = fixture.native();
+            fixture.add_uses(places, calls);
+            let _sites = crate::references::set_site_limit_for_tests(100);
+            let mut checks = 0;
+            let uses = fixture
+                .store
+                .evidence_response()
+                .unwrap()
+                .mcp_uses(
+                    fixture.pin,
+                    &fixture.target,
+                    &BTreeSet::from([(*fixture.target.document).clone()]),
+                    &native,
+                    ReferenceWindow::ALL,
+                    &mut || {
+                        checks += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(uses.too_many && uses.rows.is_empty());
+            checks
+        };
+        // One check for every 1,000 steps of SQLite, and one for each row.
+        let (few, many) = (checks(200, 10), checks(20_000, 30_000));
+        assert!(many <= few + 5, "{few} to {many}");
+    }
+
+    /// #1966: more uses than the site bound leave the uses out, and never fail the callers. Only
+    /// uses in the selected files count toward it, and never an ordinary call.
+    #[test]
+    fn uses_past_the_site_bound_are_left_out() {
+        let fixture = ReferenceFixture::new();
+        let native = fixture.native();
+        let ordinary = fixture.add_uses(3, 3);
+        assert!(ordinary > 0, "the fixture has a resolved call by name");
+        let read = fixture.store.evidence_response().unwrap();
+        let here = BTreeSet::from([(*fixture.target.document).clone()]);
+        let elsewhere = BTreeSet::from([DocumentKey {
+            path: "src/elsewhere.rs".into(),
+            ..(*fixture.target.document).clone()
+        }]);
+        for (limit, documents, total, too_many) in [
+            (3, &here, 3, false),
+            (2, &here, 0, true),
+            (0, &elsewhere, 0, false),
+        ] {
+            let _sites = crate::references::set_site_limit_for_tests(limit);
+            let uses = read
+                .mcp_uses(
+                    fixture.pin,
+                    &fixture.target,
+                    documents,
+                    &native,
+                    ReferenceWindow {
+                        offset: 0,
+                        limit: 0,
+                    },
+                    &mut || Ok(()),
+                )
+                .unwrap();
+            assert_eq!(uses.total, total, "limit {limit}");
+            assert_eq!(uses.too_many, too_many, "limit {limit}");
+        }
     }
 
     #[test]

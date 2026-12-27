@@ -63,6 +63,9 @@ pub(super) fn page(rows: &mut [Value], meta: &mut Value) -> Result<()> {
     );
     if let Some(incoming) = meta["native"].get_mut("incoming") {
         omit(incoming, &["scopeCoverage"]);
+        if let Some(uses) = incoming.get_mut("uses") {
+            omit(uses, &["note"]);
+        }
     }
     omit(&mut meta["rules"], &["semanticBases"]);
     if let Some(check) = meta["rules"].get_mut("check") {
@@ -147,6 +150,7 @@ fn project_row(
         "incoming_call" | "outgoing_call" => call(row, documents, root)?,
         "references" => {}
         "producerCalls" => *row = projection::compact_producer_call(row),
+        "use" => *row = projection::compact_use(row),
         // #1672: a member names its app and layer; their identities are full-only.
         "membership" => {
             flatten_document(row, documents)?;

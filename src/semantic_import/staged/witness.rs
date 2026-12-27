@@ -391,7 +391,8 @@ pub(super) fn prepare(join: &StagedJoin<'_>, doc: &native::DocumentKey) -> Resul
                                 resolution: row.resolution,
                                 declared_target: row.declared_target,
                                 candidates: Vec::new(),
-                                provenance_id: row.provenance_id
+                                provenance_id: row.provenance_id,
+                                syntax: row.syntax,
                             }
                         )
                         .is_none(),

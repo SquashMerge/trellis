@@ -2,7 +2,7 @@
 use super::{ASPECTS, NAME};
 use crate::mcp::{architecture, projection, tools, wire};
 use crate::store::mcp_read::{
-    McpDeclarationWithLines, McpNativeIncoming, McpOutgoingWithLines, McpReferenceRelation,
+    McpDeclarationWithLines, McpNativeIncoming, McpOutgoingWithLines, McpReferenceRelation, McpUses,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -62,6 +62,8 @@ pub(super) enum Rows {
         /// syntax ID (#1671).
         keys: BTreeMap<String, String>,
         references: McpReferenceRelation,
+        /// #1966: the function's uses that its callers by name leave out; `None` for another target.
+        uses: Option<Box<McpUses>>,
     },
     Outgoing {
         facts: Box<McpOutgoingWithLines>,
@@ -256,8 +258,15 @@ impl Rows {
             Self::Structure(structure) => structure.len(),
             Self::Source(source) => source.as_ref().map_or(0, |source| source.total_lines()),
             Self::Incoming {
-                facts, references, ..
-            } => facts.relation.calls.len() + reference_total(references),
+                facts,
+                references,
+                uses,
+                ..
+            } => {
+                facts.relation.calls.len()
+                    + reference_total(references)
+                    + uses.as_ref().map_or(0, |uses| uses.total)
+            }
             Self::Outgoing {
                 facts, references, ..
             } => facts.calls.len() + reference_total(references),
@@ -474,7 +483,65 @@ fn append_references(
     Ok(())
 }
 
+/// #1966: what a function's uses by the type checker never include, and what a label means.
+const USES_NOTE: &str = "Places the type checker resolved to this function that the calls above leave out. One it did not resolve is not listed. maybeCall: the place may be a call that no evidence marks as one";
+/// #1966: what [`USES_NOTE`] adds when no use is listed because there are too many.
+const TOO_MANY_USES_NOTE: &str =
+    "There are too many to list or count here: ask with narrower paths";
+
+/// #1966: the page's uses that the calls by name leave out, after the native calls and the producer
+/// rows (`before`), and their header beside the calls' completeness, which never counts them.
+fn append_uses(
+    rows: &mut Vec<Value>,
+    meta: &mut Value,
+    range: &std::ops::Range<usize>,
+    before: usize,
+    target: &crate::native_records::Declaration,
+    uses: &McpUses,
+) -> Result<()> {
+    let start = range.start.max(before) - before;
+    let end = range.end.max(before) - before;
+    if start < end {
+        let listed = start
+            .checked_sub(uses.offset)
+            .zip(end.checked_sub(uses.offset))
+            .and_then(|(start, end)| uses.rows.get(start..end))
+            .context("store_unavailable: uses outside the read window")?;
+        let one_body = crate::semantic_import::runs_one_body(target, uses.container.as_ref());
+        rows.extend(
+            listed
+                .iter()
+                .map(|found| tagged("use", projection::use_row(found, one_body))),
+        );
+    }
+    let mut header = json!({"limits":["unresolvedUses"],"note":USES_NOTE});
+    if uses.too_many {
+        header["notListed"] = json!("tooMany");
+        header["note"] = json!(format!("{USES_NOTE}. {TOO_MANY_USES_NOTE}"));
+    } else {
+        header["total"] = json!(uses.total);
+    }
+    if uses.older > 0 {
+        header["notFresh"] = json!(uses.older);
+    }
+    if uses.unchecked_files > 0 {
+        header["filesNotChecked"] = json!(uses.unchecked_files);
+    }
+    meta["native"]["incoming"]["uses"] = header;
+    Ok(())
+}
+
 impl Section {
+    /// #1966: how many of the section's rows, its last ones, the calls by name leave out.
+    fn uses(&self) -> usize {
+        match &self.rows {
+            Rows::Incoming {
+                uses: Some(uses), ..
+            } => uses.total,
+            _ => 0,
+        }
+    }
+
     pub fn total(&self) -> usize {
         self.rows.len()
     }
@@ -488,7 +555,10 @@ impl Section {
     fn place(&self, range: &std::ops::Range<usize>) -> projection::completeness::SectionPage {
         projection::completeness::SectionPage {
             offset: range.start,
-            next: self.next(range),
+            // #1966: the calls by name end where the other uses start.
+            next: self
+                .next(range)
+                .filter(|next| *next < self.total() - self.uses()),
             pinned: self.pinned,
         }
     }
@@ -500,7 +570,7 @@ impl Section {
         if !self.no_file.is_empty() {
             return found;
         }
-        let last = self.next(range).is_none();
+        let last = self.place(range).next.is_none();
         match &self.rows {
             // #1855: no call names a closure, so its callers have no sites to count.
             Rows::Incoming { facts, .. }
@@ -624,6 +694,7 @@ impl Section {
                 semantic,
                 keys,
                 references,
+                uses,
             } => {
                 let calls = facts.relation.calls.len();
                 let window = native_window(&range, calls);
@@ -666,14 +737,25 @@ impl Section {
                         tagged("incoming_call", row)
                     })
                     .collect();
+                let before = calls + reference_total(references);
                 append_references(
                     &mut rows,
                     &mut meta,
-                    &range,
+                    &(range.start.min(before)..range.end.min(before)),
                     calls,
                     references,
                     self.compact,
                 )?;
+                if let Some(uses) = uses {
+                    append_uses(
+                        &mut rows,
+                        &mut meta,
+                        &range,
+                        before,
+                        &facts.relation.selected.selected.declaration,
+                        uses,
+                    )?;
+                }
                 rows
             }
             Rows::Outgoing {
@@ -896,7 +978,11 @@ impl Section {
         count: usize,
         tiers: &projection::Tiers,
     ) -> Result<bool> {
-        if !self.allows_from(start, count) {
+        // Only these sections have a size of their own. The rows of another were read for the
+        // requested window alone, so a trial could ask for one that wasn't (#1966).
+        if !self.allows_from(start, count)
+            || (self.aspect != "source" && (!self.architecture || count == 0))
+        {
             return Ok(false);
         }
         let trial = self.project_range(start..start + count + 1, tiers, 0)?;
@@ -909,9 +995,7 @@ impl Section {
                 .sum();
             return Ok(bytes > 16384);
         }
-        Ok(self.architecture
-            && count > 0
-            && serde_json::to_vec(&trial)?.len() > architecture::PAGE_BYTES)
+        Ok(serde_json::to_vec(&trial)?.len() > architecture::PAGE_BYTES)
     }
 
     fn budget_omission(&self, page: &mut Value, next: usize) -> Value {
@@ -1790,6 +1874,7 @@ mod tests {
                     offset: 0,
                     unmeasured: Default::default(),
                 },
+                uses: None,
             },
             meta: meta(),
             compact: false,
@@ -1920,6 +2005,7 @@ mod tests {
                         offset: 0,
                         unmeasured: Default::default(),
                     },
+                    uses: None,
                 },
                 meta: meta(),
                 compact: false,
@@ -2069,6 +2155,7 @@ mod tests {
                         offset: 0,
                         unmeasured: Default::default(),
                     },
+                    uses: None,
                 },
                 meta: meta(),
                 compact: false,
@@ -2100,6 +2187,86 @@ mod tests {
                 json!({"offset":offset,"nextOffset":(offset == 0).then_some(1),"total":2}),
                 "{page}"
             );
+        }
+    }
+
+    /// #1966: with too many uses, the calls still page as they do without any, and each page's
+    /// header says why no use is listed.
+    #[test]
+    fn explore_callers_page_the_calls_when_there_are_too_many_uses() {
+        let fixture = PublishedFixture::new(
+            &[
+                ("defs/target.rs", "fn Target() {}\n"),
+                ("src/a.rs", "fn A() { Target(); }\n"),
+                ("src/b.rs", "fn B() { Target(); }\n"),
+            ],
+            &[
+                ("src/a.rs", "defs/target.rs"),
+                ("src/b.rs", "defs/target.rs"),
+            ],
+        );
+        let read = fixture.store.evidence_response().unwrap();
+        let root = fixture.declaration("defs/target.rs", "Target");
+        let producer = Some(crate::store::mcp_read::explore_semantic_tests::PRODUCER);
+        for (compact, offset) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+            let mut facts = read
+                .mcp_native_incoming(
+                    &root.syntax_id,
+                    Some(fixture.pin),
+                    producer,
+                    None,
+                    &mut || Ok(()),
+                )
+                .unwrap()
+                .unwrap();
+            let semantic = read
+                .mcp_native_incoming_semantics(&mut facts, &mut || Ok(()))
+                .unwrap();
+            let callers = facts.relation.calls.iter().map(|call| &call.caller);
+            let keys = read.mcp_stable_lookup_keys(callers, fixture.pin).unwrap();
+            let section = Section {
+                aspect: "callers",
+                rows: Rows::Incoming {
+                    facts: Box::new(facts),
+                    semantic,
+                    keys,
+                    references: McpReferenceRelation {
+                        groups: Vec::new(),
+                        totals: Vec::new(),
+                        call_totals: Vec::new(),
+                        candidate_calls: Default::default(),
+                        offset: 0,
+                        unmeasured: Default::default(),
+                    },
+                    uses: Some(Box::new(McpUses {
+                        too_many: true,
+                        unchecked_files: 1,
+                        ..Default::default()
+                    })),
+                },
+                meta: meta(),
+                compact,
+                offset,
+                limit: 1,
+                architecture: false,
+                no_file: Vec::new(),
+                pinned: true,
+            };
+            let page = section.project(1, &Default::default(), 0).unwrap();
+            assert_eq!(page["rows"].as_array().unwrap().len(), 1, "{page}");
+            assert_eq!(
+                page["page"],
+                json!({"offset":offset,"nextOffset":(offset == 0).then_some(1),"total":2}),
+                "{page}"
+            );
+            let mut header =
+                json!({"notListed":"tooMany","filesNotChecked":1,"limits":["unresolvedUses"]});
+            if compact {
+                assert_eq!(page["meta"]["uses"], header, "{page}");
+            } else {
+                header["note"] = json!(format!("{USES_NOTE}. {TOO_MANY_USES_NOTE}"));
+                assert_eq!(page["meta"]["native"]["incoming"]["uses"], header, "{page}");
+            }
         }
     }
 
@@ -2157,6 +2324,7 @@ mod tests {
                         offset: 0,
                         unmeasured: Default::default(),
                     },
+                    uses: None,
                 },
                 meta: meta(),
                 compact,
@@ -2251,6 +2419,7 @@ mod tests {
                         offset: 0,
                         unmeasured: Default::default(),
                     },
+                    uses: None,
                 },
                 meta: meta(),
                 compact: true,

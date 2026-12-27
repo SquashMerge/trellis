@@ -857,6 +857,7 @@ fn a_package_path_binding_proves_no_imported_name_and_stays_labelled_when_older(
             lookup_key: path.lookup_key.clone(),
             site: s::ReferenceSite::Use,
             roles: vec![s::Role::Read],
+            syntax: None,
             resolution: Resolution::Resolved,
             declared_target: Some(s::Target::Internal {
                 syntax_id: module.syntax_id.clone(),
@@ -2609,6 +2610,7 @@ fn shapes(reference: bool, relationship: bool) -> Published {
                 declared_target: Some(shape),
                 candidates: vec![],
                 provenance_id: "ref-shape".into(),
+                syntax: None,
             });
             semantic.provenance.push(proof);
             roles.push(s::Role::Read);

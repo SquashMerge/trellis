@@ -21,8 +21,8 @@ section confirms the signature and line range.
 ## 2. Callers
 
 `trellis_explore` with the target, `aspects:["callers"]`, `limit:50` and `expectedBasis`.
-Production callers come first, apart from the `producerCalls` and `references` rows at the
-end. If the question is only about some folders, limit the list with `paths`, such as
+Production callers come first, apart from the `producerCalls`, `references` and `use` rows at
+the end. If the question is only about some folders, limit the list with `paths`, such as
 `["src/**"]`. It picks files, not callers: tests inside `src/` stay, and production code
 outside it is missing.
 
@@ -42,7 +42,7 @@ The list is a **name match, not proof**. Read each native caller's `bindingMatch
   tool.
 - `meta.completeness.unprovenBindings` counts the unproven callers the same way, with those
   whose binding isn't current in `stale` instead. The first page counts the whole list,
-  without the `producerCalls` and `references` rows.
+  without the `producerCalls`, `references` and `use` rows.
 - `producerCalls` and `references` rows, after the native callers, come from the semantic
   producer. They have no `bindingMatch`; check them too.
 - `boundElsewhereOmitted` and `pointsElsewhereOmitted` count calls of the same name that were
@@ -52,7 +52,7 @@ The list is a **name match, not proof**. Read each native caller's `bindingMatch
   nothing else: the same target, `aspects`, `paths` and `expectedBasis`. Without
   `expectedBasis`, the last page can't speak for the whole list.
 - `meta.completeness.status` is about the calls found by name in the files searched, not about
-  the `producerCalls` and `references` rows:
+  the `producerCalls`, `references` and `use` rows:
   - `complete`: every such call in the list is bound, and no unread source was found that could
     hide another. Calls proved to go elsewhere are only counted.
   - `textual`: every such call is listed or counted, but some may be unproved. In captured source
@@ -65,11 +65,26 @@ The list is a **name match, not proof**. Read each native caller's `bindingMatch
   of that file for the name too. It lists at most eight files; `gapCandidateCount` gives the
   number when there are more.
 
-**Even `complete` is only about calls found by this name.** Search the text for the name to
-find imports, re-exports and uses as a value, and follow each to the places that use it: a new
-name (`export { decode as load }`) to its calls, and a callback (`register(decode)`) or a
-variable to the code that calls it, which may never spell the name. For dynamic dispatch, also
-look at the trait or interface methods and their implementations.
+After these rows come `use` rows: other places that the type checker resolved to this function.
+
+- `use` is `call` (one that the calls above leave out, such as a call by an import's other name),
+  `import`, or `reference`: passed on, stored, re-exported with `export`, assigned to or named in
+  a type. With `maybeCall`, a `reference` may be a call. Without it, read
+  the place: it can still be one.
+- The imports are at the end of the list. Read that far: a re-export with Rust's `pub use` is an
+  `import` too.
+- `meta.uses.notListed: "tooMany"` means that there are uses, but too many to list. Ask again with
+  narrower `paths`.
+- `meta.uses.notFresh` counts older uses that aren't listed. `meta.uses.filesNotChecked` counts
+  files whose current text has no usable evidence, or whose evidence was cut short. A use that
+  the type checker couldn't resolve isn't counted anywhere.
+
+**Even `complete` is only about calls found by this name.** More `use` rows can follow on later
+pages. They list the imports, re-exports and uses as a value that the type checker resolved.
+Search the text for the name to find uses that the list may have missed. Follow each to the
+places that use it: a new name (`export { decode as load }`) to its calls, and a callback
+(`register(decode)`) or a variable to the code that calls it, which may never spell the name.
+For dynamic dispatch, also look at the trait or interface methods and their implementations.
 
 ## 3. References: when a file moves
 

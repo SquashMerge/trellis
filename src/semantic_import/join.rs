@@ -1040,6 +1040,10 @@ fn join_reference<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
             &r,
             declaration_site,
             &assigned,
+            role_sites
+                .as_ref()
+                .filter(|_| !declaration_site)
+                .map(|(_, sites, _)| sites.syntax(&(r.range.start, r.range.end))),
             targets,
             operation,
         )?;
@@ -1201,12 +1205,14 @@ fn assign_roles<S: JoinStore, I: DocumentJoinState>(
 }
 
 /// The reference row this occurrence claims for the measured reference `r`.
+#[allow(clippy::too_many_arguments)]
 fn measured_reference<S: JoinStore>(
     store: &S,
     occurrence: Occurrence<'_>,
     r: &native::Reference,
     declaration_site: bool,
     assigned: &BTreeSet<semantic::Role>,
+    syntax: Option<semantic::ReferenceSyntax>,
     targets: &Targets,
     operation: &mut S::Operation,
 ) -> Result<semantic::Reference> {
@@ -1257,6 +1263,7 @@ fn measured_reference<S: JoinStore>(
         declared_target: resolved.clone(),
         candidates: candidates.clone(),
         provenance_id: claim.captured_proof_id.clone(),
+        syntax,
     };
     Ok(reference)
 }
