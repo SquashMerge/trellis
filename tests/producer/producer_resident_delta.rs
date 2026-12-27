@@ -422,17 +422,25 @@ fn a_fallback_makes_the_next_run_wait_as_without_the_server() {
     );
     // The new owner reads the configuration when it starts, not at its 60 s backstop.
     restart(&world);
+    let earliest = earliest_after_fallback();
     edit(&world, "javascript/u00000.js", "function a() {}\n");
     let records = ended(&world, 1);
     assert_eq!(
         records[0]["resident"],
         "resident: start failed (start failed: handshake)"
     );
-    let earliest = records[0]["createdAt"].as_u64().unwrap() + 120_000;
     edit(&world, "javascript/u00000.js", "function b() {}\n");
     assert_waits_until(&world.checkout, STUB, earliest);
     restart(&world);
     assert_waits_until(&world.checkout, STUB, earliest);
+}
+
+/// The earliest second start when an edit made now starts a run that falls back (#2001): that
+/// run starts after 2 s of quiet, and the next one 120 s later. The run's `createdAt` is no such
+/// bound: the record is written after the start is decided.
+pub(crate) fn earliest_after_fallback() -> u64 {
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap();
+    now.as_millis() as u64 + 122_000
 }
 
 /// The next automatic run of `producer` is scheduled no earlier than `earliest`.

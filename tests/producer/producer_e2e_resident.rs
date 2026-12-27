@@ -5,6 +5,7 @@
 //! strict `#[ignore]` variant that fails instead. Nothing is installed.
 #![cfg(feature = "test-support")]
 
+use crate::producer_resident_delta::{assert_waits_until, earliest_after_fallback};
 use crate::real::{self, Availability};
 use crate::support;
 use serde_json::Value;
@@ -259,6 +260,7 @@ fn multi_project_runs(availability: Availability) -> Option<String> {
     let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(reply["outcome"], "imported", "{reply}");
 
+    let earliest = earliest_after_fallback();
     edit(
         &checkout,
         "src/app/hero.service.ts",
@@ -283,8 +285,7 @@ fn multi_project_runs(availability: Availability) -> Option<String> {
         "src/app/hero.service.ts",
         "export class HeroService {}\n",
     );
-    let earliest = records[0]["createdAt"].as_u64().unwrap() + 120_000;
-    crate::producer_resident_delta::assert_waits_until(&checkout, PRODUCER, earliest);
+    assert_waits_until(&checkout, PRODUCER, earliest);
     let line = "E2E-EVIDENCE producer=scip-typescript resident=projectReferences fallback=batch documents=6".to_owned();
     println!("{line}");
     Some(line)
