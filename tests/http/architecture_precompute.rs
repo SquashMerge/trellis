@@ -670,15 +670,25 @@ async fn architecture_incremental_boundary_rules_observation_ends_episode() {
     let (base, runtime, _, _) = super::architecture_http::fixture_exact_sources(&sources).await;
     let scheduler = runtime.browser_scheduler().unwrap();
     let original = current_pin(&scheduler);
+    let (start, start_gate) = mpsc::channel::<()>();
+    let start_gate = Mutex::new(start_gate);
     let (reached, waiting) = mpsc::channel();
     let (release, gate) = mpsc::channel();
     let gate = Mutex::new(gate);
     let (finished, cancelled) = mpsc::channel();
     let (release_finish, finish_gate) = mpsc::channel();
     let finish_gate = Mutex::new(finish_gate);
+    let started = AtomicBool::new(false);
     let changed = AtomicBool::new(false);
     let restored = AtomicBool::new(false);
     scheduler.set_architecture_hook_for_tests(Arc::new(move |point| {
+        // Before the turn that builds the edit admits its first read.
+        if point == "architecture_step_started" && !started.swap(true, Ordering::AcqRel) {
+            let _ = start_gate
+                .lock()
+                .unwrap()
+                .recv_timeout(trellis::testing::HANG_BACKSTOP);
+        }
         if point == "architecture_before_recheck" && !changed.swap(true, Ordering::AcqRel) {
             reached.send(()).unwrap();
             gate.lock()
@@ -705,24 +715,25 @@ async fn architecture_incremental_boundary_rules_observation_ends_episode() {
         &[("src/main.rs", Some("fn main() { let _value = 2; }\n"))],
     )
     .await;
+    // Only the worker can publish the edit. Hold it from here to the end, before the owner's
+    // first read of the new head: it can then neither record rules of its own nor make a read
+    // busy, and both builds are of what this test wrote (#1970). The hold waits out the
+    // iteration that published, which has asked for the owner's turn.
+    let _worker = scheduler.hold_worker_for_tests();
+    start.send(()).unwrap();
     waiting
         .recv_timeout(trellis::testing::HANG_BACKSTOP)
         .unwrap();
-    {
-        // Isolate the owner's boundary observation from the worker's. The hold covers the
-        // comparison that ends each worker step, so none can read B here and record it during
-        // the next build (#1970).
-        let _worker = scheduler.hold_worker_for_tests();
-        let rules_path = base.path().join("checkout/.trellis/rules.toml");
-        std::fs::write(&rules_path, OTHER_RULES).unwrap();
-        release.send(()).unwrap();
-        cancelled
-            .recv_timeout(trellis::testing::HANG_BACKSTOP)
-            .unwrap();
-        std::fs::write(&rules_path, RULES).unwrap();
-        release_finish.send(()).unwrap();
-    }
-    runtime.settled_for_tests(Some(pin)).await.unwrap();
+    let rules_path = base.path().join("checkout/.trellis/rules.toml");
+    std::fs::write(&rules_path, OTHER_RULES).unwrap();
+    release.send(()).unwrap();
+    cancelled
+        .recv_timeout(trellis::testing::HANG_BACKSTOP)
+        .unwrap();
+    std::fs::write(&rules_path, RULES).unwrap();
+    release_finish.send(()).unwrap();
+    // The turn that builds again is due before the cancelled one ends.
+    scheduler.await_architecture_idle_for_tests();
     let attempts: Vec<_> = scheduler
         .architecture_attempts_for_tests()
         .into_iter()
