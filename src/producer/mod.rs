@@ -24,6 +24,7 @@ pub mod import;
 pub mod install;
 pub mod java_driver;
 pub mod nested;
+pub(crate) mod package_projects;
 pub mod pickup;
 pub mod pickup_watch;
 pub mod plan;
@@ -55,6 +56,8 @@ mod exec_tests;
 mod install_tests;
 #[cfg(test)]
 mod nested_tests;
+#[cfg(test)]
+mod package_projects_tests;
 #[cfg(test)]
 mod pickup_tests;
 #[cfg(test)]
