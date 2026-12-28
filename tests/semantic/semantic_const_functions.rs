@@ -12,7 +12,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use trellis::semantic_evidence::{Dispatch, Resolution};
+use trellis::semantic_evidence::{Dispatch, Resolution, Target};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/callers_const");
 const LANGUAGES: [&str; 2] = ["javascript", "typescript"];
@@ -179,6 +179,56 @@ fn an_edited_file_has_no_proved_function_constants_for_other_files() {
     fs::write(world.root.join("app/lib.ts"), &captured).unwrap();
     world.republish_with_rejoin();
     assert_answers(false);
+}
+
+/// The callers are settled again, from the witnesses of the capture, when the edit that makes
+/// `arrow` a `let` also takes another function they call. The calls to `arrow` keep their target
+/// and lose the proof, as in a full rejoin.
+#[test]
+fn a_witnessed_settlement_has_no_proof_of_a_former_constant() {
+    let (world, descriptor) = imported();
+    let counts = world._state.path().join("work-counts.json");
+    issue_826_env(&world, &counts, None);
+    let callers = ["app/from_ts.ts", "app/from_js.js"];
+    // The callers' calls whose target is `arrow`.
+    let answers = || {
+        let head = world.store.index_baseline().unwrap();
+        let (native, _) = world.store.retained_native_snapshot_at(head).unwrap();
+        let arrow = native
+            .declarations
+            .iter()
+            .find(|d| d.document.path == "app/lib.ts" && d.name.as_deref() == Some("arrow"))
+            .unwrap();
+        let semantic = world.store.semantic_at(head).unwrap();
+        callers.map(|caller| {
+            let into_arrow = semantic.call_bindings.iter().filter(|call| {
+                call.join.anchor.document.path == caller
+                    && matches!(&call.declared_target, Some(Target::Internal { syntax_id, .. })
+                        if *syntax_id == arrow.syntax_id)
+            });
+            into_arrow
+                .map(|call| (call.resolution, call.dispatch))
+                .collect::<Vec<_>>()
+        })
+    };
+    let before = answers();
+    for calls in &before {
+        assert!(calls.contains(&(Resolution::Resolved, Dispatch::Direct)));
+    }
+    let captured = lib(&world);
+    let edited = captured
+        .replace("export const arrow = ", "export let arrow = ")
+        .replace("export var old = ", "export var older = ");
+    assert_eq!(edited.len(), captured.len());
+    let work = local_edit(&world, "app/lib.ts", &edited, &counts);
+    assert_eq!(work["witnessedRejoins"], 1, "{work}");
+    assert_eq!(work["fullFallbacks"], 0, "{work}");
+    for caller in callers {
+        assert!(!copied(&work, caller), "{caller} is settled again: {work}");
+    }
+    let unknown = before.map(|calls| vec![(Resolution::Resolved, Dispatch::Unknown); calls.len()]);
+    assert_eq!(answers(), unknown);
+    assert_head_matches_full(&world, &descriptor);
 }
 
 /// Between a source update and its catch-up, no proof into the edited file is read.

@@ -48,7 +48,7 @@ pub(super) struct MemoryJoinStore<'a> {
     /// [`JoinFacts::ambient_ranges`] by path, once parsed.
     ambient: std::cell::RefCell<BTreeMap<String, std::rc::Rc<[std::ops::Range<usize>]>>>,
     /// [`JoinFacts::function_constants`] by document, once read.
-    constants: std::cell::RefCell<BTreeMap<native::DocumentKey, std::rc::Rc<FunctionConstants>>>,
+    constants: std::cell::RefCell<BTreeMap<native::DocumentKey, FunctionConstants>>,
 }
 
 impl<'a> MemoryJoinStore<'a> {
@@ -162,10 +162,7 @@ impl JoinFacts for MemoryJoinStore<'_> {
         Ok(ranges)
     }
 
-    fn function_constants(
-        &self,
-        document: &native::DocumentKey,
-    ) -> Result<std::rc::Rc<FunctionConstants>> {
+    fn function_constants(&self, document: &native::DocumentKey) -> Result<FunctionConstants> {
         if let Some(constants) = self.constants.borrow().get(document) {
             return Ok(constants.clone());
         }
@@ -174,12 +171,18 @@ impl JoinFacts for MemoryJoinStore<'_> {
             .context("missing constant source")?;
         let declarations = self.measured.by_document.get(document);
         let references = self.measured.native.references.iter();
-        let constants = std::rc::Rc::new(super::function_constants(
+        let parsed = self.measured.native.coverage.iter().any(|coverage| {
+            coverage.language == document.language
+                && coverage.document_path == document.path
+                && coverage.state == "complete"
+        });
+        let constants = super::function_constants(
             document,
             declarations.cloned().unwrap_or_default(),
             references.filter(|reference| *reference.document == *document),
             &source,
-        )?);
+            parsed,
+        )?;
         self.constants
             .borrow_mut()
             .insert(document.clone(), constants.clone());

@@ -680,6 +680,8 @@ mod retained {
             candidates,
             support,
             reference_gaps,
+            // The prepaid lazy function `const`s.
+            crate::semantic_import::constants::retained_bytes(&group.native.declarations),
         ])
     }
 }
@@ -956,6 +958,102 @@ mod tests {
                 "{calls}: build peak {peak} > admitted {build}"
             );
         }
+    }
+
+    /// #2016: a document's function `const`s are read within a reservation for the lists that
+    /// needs, and what the group then keeps was in its charge from the start.
+    #[test]
+    fn function_constants_stay_within_the_reserved_bytes() {
+        let count = 200;
+        let source: String = (0..count)
+            .map(|n| format!("export const f{n:03} = () => 1;\n"))
+            .collect();
+        let line = source.len() / count;
+        let (header, mut document, mut rows) = empty_group_input();
+        document.key.language = "typescript".into();
+        document.key.path = "a.ts".into();
+        let identity =
+            native::RowIdentity::new(document.key.clone(), &document.revision_id, "provenance");
+        let declaration = |kind: &str, name: Option<String>, start: usize, end: usize| {
+            let modifiers = name.iter().map(|_| "const".to_owned()).collect();
+            native::Declaration {
+                role: native::DeclarationRole::Production,
+                syntax_id: format!("syntax:v1:{kind}-{start}"),
+                document: identity.document.clone(),
+                revision_id: identity.revision_id.clone(),
+                kind: kind.into(),
+                name: name.clone(),
+                lookup_key: name.clone(),
+                ancestors: vec![],
+                key: native::Key {
+                    kind: kind.into(),
+                    name: name.clone(),
+                    signature: None,
+                    ordinal: 0,
+                },
+                range: native::Range { start, end },
+                name_range: name.as_ref().map(|name| native::Range {
+                    start,
+                    end: start + name.len(),
+                }),
+                header: native::Header {
+                    kind: kind.into(),
+                    name,
+                    modifiers,
+                    type_parameters: vec![],
+                    parameters: vec![],
+                    result_type: None,
+                    bases: vec![],
+                },
+                provenance_id: identity.provenance_id.clone(),
+            }
+        };
+        for n in 0..count {
+            let start = n * line + "export const ".len();
+            let end = (n + 1) * line - ";\n".len();
+            let value = start + "f000 = ".len();
+            let name = Some(format!("f{n:03}"));
+            let constant = declaration("variable", name, start, end);
+            let mut function = declaration("anonymousFunction", None, value, end);
+            function.ancestors = vec![constant.key.clone()];
+            rows.declarations.extend([constant, function]);
+        }
+        document.content_hash = crate::native_ids::digest(b"", source.as_bytes());
+        document.byte_length = source.len();
+        rows.source = source.into_bytes();
+        rows.coverage.language = "typescript".into();
+        rows.coverage.document_path = "a.ts".into();
+        rows.capability_report.document = document.key.clone();
+
+        let prepaid = crate::semantic_import::constants::retained_bytes(&rows.declarations);
+        let scratch = crate::semantic_import::constants::scratch_bytes(rows.declarations.len());
+        let live = LiveBudget::new(BatchLimits::PRODUCTION.unit_expansion_bytes);
+        let group =
+            DocGroup::build(&header, document, rows, live.reserve(0).unwrap(), &live).unwrap();
+        let denied = group
+            .function_constants(&LiveBudget::new(scratch - 1))
+            .unwrap_err();
+        assert!(
+            matches!(denied.downcast_ref::<ScipCaptureError>(), Some(ScipCaptureError::LimitExceeded(name)) if name == "unit expansion")
+        );
+        assert!(group.constants.get().is_none());
+        let admitted = LiveBudget::new(scratch);
+        let (constants, kept, peak) =
+            crate::test_alloc::measure_peak(|| group.function_constants(&admitted).unwrap());
+        assert_eq!(constants.len(), count);
+        assert!(
+            constants
+                .iter()
+                .all(|(_, _, callable)| *callable == TargetCallable::FunctionConstant)
+        );
+        assert!(kept <= prepaid, "kept {kept} > prepaid {prepaid}");
+        assert!(
+            peak <= prepaid + scratch,
+            "peak {peak} > reserved {}",
+            prepaid + scratch
+        );
+        drop(admitted.reserve(scratch).unwrap());
+        assert_eq!(group.bytes, retained_group(&group).unwrap());
     }
 
     /// The heap storage of rows built by `call_group_input`, which the build moves.

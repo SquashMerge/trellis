@@ -12,7 +12,9 @@ macro_rules! workspace {
     };
 }
 const FILES: &[(&str, &str)] = workspace![
+    "app/broken.ts",
     "app/common.js",
+    "app/from_broken.ts",
     "app/from_common.js",
     "app/from_js.js",
     "app/from_replaced.ts",
@@ -23,10 +25,12 @@ const FILES: &[(&str, &str)] = workspace![
     "app/replaced.ts",
     "app/same_name.ts",
     "app/script_one_js.js",
+    "app/script_one_name.js",
     "app/script_one_ts.ts",
     "app/script_only.ts",
     "app/script_reader.ts",
     "app/script_two_js.js",
+    "app/script_two_name.js",
     "app/script_two_ts.ts",
     "package.json",
     "tsconfig.json",

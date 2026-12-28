@@ -106,7 +106,7 @@ fn leave(around: &mut Vec<&Declaration>, next: &Declaration) {
 
 /// #2016: the file-level `const`s of a JavaScript or TypeScript document whose whole value is an
 /// arrow function or an unnamed `function` expression. TypeScript can make a property of a
-/// `const` in a namespace, so none of those counts.
+/// `const` in a namespace, so none of those counts. In source order.
 pub(crate) fn function_constants<'a>(
     declarations: Vec<&'a Declaration>,
     source: &[u8],
@@ -127,6 +127,7 @@ pub(crate) fn function_constants<'a>(
         }
         around.push(declaration);
     }
+    found.sort_unstable_by_key(|constant| constant.range.start);
     found
 }
 

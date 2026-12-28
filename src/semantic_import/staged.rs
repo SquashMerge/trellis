@@ -483,8 +483,9 @@ struct DocGroup {
     declaration_spans: std::cell::OnceCell<super::measured::ContainmentIndex>,
     /// The TypeScript source's ambient parts, parsed on first use (#2005).
     ambient: std::cell::OnceCell<std::rc::Rc<[std::ops::Range<usize>]>>,
-    /// The source's function `const`s, read on first use (#2016).
-    constants: std::cell::OnceCell<std::rc::Rc<FunctionConstants>>,
+    /// The source's function `const`s, read on first use (#2016). Their bytes are prepaid in the
+    /// group's retained charge.
+    constants: std::cell::OnceCell<FunctionConstants>,
     declaration_names: BTreeSet<(usize, usize, String)>,
     call_ids: BTreeMap<String, Vec<usize>>,
     reference_ids: BTreeMap<String, Vec<usize>>,
@@ -585,6 +586,22 @@ impl DocGroup {
         // A cached group keeps its whole live reservation, so the cache counts exactly that.
         group.bytes = group.native_reservation.bytes();
         Ok(group)
+    }
+
+    fn function_constants(&self, live: &Rc<LiveBudget>) -> Result<FunctionConstants> {
+        if let Some(constants) = self.constants.get() {
+            return Ok(constants.clone());
+        }
+        let native = &self.native;
+        let _scratch = live.reserve(super::constants::scratch_bytes(native.declarations.len()))?;
+        let constants = super::function_constants(
+            &self.document.key,
+            native.declarations.iter().collect(),
+            native.references.iter(),
+            self.text.as_bytes(),
+            native.coverage.iter().all(|c| c.state == "complete"),
+        )?;
+        Ok(self.constants.get_or_init(|| constants).clone())
     }
 
     fn declaration_keys(&self) -> Result<&BTreeMap<Vec<u8>, Vec<usize>>> {
@@ -1271,23 +1288,12 @@ impl JoinFacts for StagedSide<'_> {
         Ok(group.ambient.get_or_init(|| ranges).clone())
     }
 
-    fn function_constants(
-        &self,
-        document: &native::DocumentKey,
-    ) -> Result<std::rc::Rc<FunctionConstants>> {
+    fn function_constants(&self, document: &native::DocumentKey) -> Result<FunctionConstants> {
         let group = self.require_group(document)?;
-        if let Some(constants) = group.constants.get() {
-            return Ok(constants.clone());
+        if group.constants.get().is_none() {
+            self.charge_reference_work(1 + group.native.declarations.len())?;
         }
-        let native = &group.native;
-        self.charge_reference_work(1 + native.declarations.len())?;
-        let constants = std::rc::Rc::new(super::function_constants(
-            document,
-            native.declarations.iter().collect(),
-            native.references.iter(),
-            group.text.as_bytes(),
-        )?);
-        Ok(group.constants.get_or_init(|| constants).clone())
+        group.function_constants(&self.ctx.live)
     }
 
     fn captured_with(&self, caller: &native::DocumentKey, path: &str) -> Result<bool> {

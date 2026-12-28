@@ -21,7 +21,7 @@ mod report;
 mod role_sites;
 mod staged;
 mod work;
-use constants::{FunctionConstants, function_constants};
+use constants::{FunctionConstants, callable_of, function_constants};
 pub use coordinates::occurrence_range;
 use coordinates::{
     CoordinateMap, CoordinateMaps, InventoryIndex, document_coordinates, mapped_range,

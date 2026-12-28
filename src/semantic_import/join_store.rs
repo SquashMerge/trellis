@@ -129,10 +129,7 @@ pub(super) trait JoinFacts {
     ) -> Result<std::rc::Rc<[std::ops::Range<usize>]>>;
     /// The `const`s of a JavaScript or TypeScript document that hold a function, and which calls
     /// to each can be `direct` (#2016), read once.
-    fn function_constants(
-        &self,
-        document: &native::DocumentKey,
-    ) -> Result<std::rc::Rc<FunctionConstants>>;
+    fn function_constants(&self, document: &native::DocumentKey) -> Result<FunctionConstants>;
     /// Whether the captured revision has a document of `caller`'s language at `path`, on
     /// whichever side of a rejoin this store is. For a document that a delta inherits, its
     /// base's capture counts too (#2005).

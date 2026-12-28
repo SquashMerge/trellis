@@ -266,11 +266,7 @@ fn measure_occurrence<S: JoinStore>(
             .context("missing exact native declaration")?;
         let parent = TargetCallable::parent(store, &candidate)?;
         callable = if candidate.is_js_const() {
-            let constants = store.function_constants(doc)?;
-            constants
-                .get(&candidate.syntax_id)
-                .copied()
-                .unwrap_or_default()
+            callable_of(&store.function_constants(doc)?, &candidate)
         } else {
             TargetCallable::of(&candidate, parent.as_deref())
         };

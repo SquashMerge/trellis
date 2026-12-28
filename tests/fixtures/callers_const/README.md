@@ -10,6 +10,8 @@ it as `proved` or `unproven`:
   `from_common.js` call their functions.
 - The `script_*` files have no `export`, so TypeScript puts them in one global scope. It takes the
   calls in both `script_one_*` and `script_two_*` for calls of the function in `script_one_*`.
+  `script_one_name.js` has `export` as the name of a property, before a `const`.
+- `broken.ts` has an `export` and a syntax error, and `from_broken.ts` calls its function.
 - `same_name.ts` has another `arrow`.
 
 `typescript.scip` is real output of scip-typescript 0.4.0 over `workspace`, without installed
