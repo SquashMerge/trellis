@@ -423,70 +423,177 @@ type Walked = (
 /// or Git-info rules): the nearest `.ignore` match, else the nearest `.gitignore` match. A
 /// whitelist match overrides hiding.
 struct IgnoreRules {
-    root: PathBuf,
+    admission: AdmissionRules,
     cap: u64,
     cancel: CancelFlag,
+    unread: BTreeMap<PathBuf, Stamp>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CapturePathKind {
+    File,
+    Folder,
+}
+
+#[derive(Clone, Copy)]
+enum PathAdmission {
+    Ignored,
+    Hidden,
+    Excluded,
+    Folder,
+    Source,
+    OtherFile,
+}
+
+impl PathAdmission {
+    fn walked(self) -> bool {
+        matches!(self, Self::Folder | Self::Source | Self::OtherFile)
+    }
+}
+
+struct AdmissionRules {
+    root: PathBuf,
     /// Per directory, its `.ignore` then its `.gitignore` matcher.
     dirs: HashMap<PathBuf, [ignore::gitignore::Gitignore; 2]>,
-    unread: BTreeMap<PathBuf, Stamp>,
+}
+
+fn ignore_matcher(dir: &Path, path: &Path, bytes: &[u8]) -> ignore::gitignore::Gitignore {
+    use std::io::BufRead;
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(dir);
+    for (index, line) in std::io::Cursor::new(bytes).lines().enumerate() {
+        let Ok(line) = line else { break };
+        // Git ignores a leading byte order mark.
+        let line = if index == 0 {
+            line.trim_start_matches('\u{feff}')
+        } else {
+            &line
+        };
+        let _ = builder.add_line(Some(path.to_owned()), line);
+    }
+    builder
+        .build()
+        .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty())
 }
 
 impl IgnoreRules {
     fn load(&mut self, dir: &Path) {
-        if self.dirs.contains_key(dir) {
+        if self.admission.dirs.contains_key(dir) {
             return;
         }
         let matchers = [".ignore", ".gitignore"].map(|name| {
             let path = dir.join(name);
-            let mut builder = ignore::gitignore::GitignoreBuilder::new(dir);
             match metadata(&path) {
                 Ok(Some(item)) if item.kind != 2 || item.len > self.cap => {
                     self.unread.insert(path, item);
                 }
                 Ok(Some(item)) => {
                     if let Ok(bytes) = regular_read(&path, self.cap, &item, &self.cancel, None) {
-                        use std::io::BufRead;
-                        for (index, line) in std::io::Cursor::new(bytes).lines().enumerate() {
-                            let Ok(line) = line else { break };
-                            // Git ignores a leading byte order mark.
-                            let line = if index == 0 {
-                                line.trim_start_matches('\u{feff}')
-                            } else {
-                                &line
-                            };
-                            let _ = builder.add_line(Some(path.clone()), line);
-                        }
+                        return ignore_matcher(dir, &path, &bytes);
                     }
                 }
                 _ => {}
             }
-            builder
-                .build()
-                .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty())
+            ignore::gitignore::Gitignore::empty()
         });
-        self.dirs.insert(dir.to_owned(), matchers);
+        self.admission.dirs.insert(dir.to_owned(), matchers);
     }
 
-    /// Whether `path` is ignored, and whether a whitelist rule names it.
-    fn matched(&mut self, path: &Path, is_dir: bool) -> (bool, bool) {
+    fn load_parents(&mut self, path: &Path) {
         let parents: Vec<_> = path
             .ancestors()
             .skip(1)
-            .take_while(|dir| dir.starts_with(&self.root))
+            .take_while(|dir| dir.starts_with(&self.admission.root))
             .map(Path::to_path_buf)
             .collect();
         for dir in &parents {
             self.load(dir);
         }
+    }
+}
+
+impl AdmissionRules {
+    /// Whether `path` is ignored, and whether a whitelist rule names it.
+    fn matched(&self, path: &Path, is_dir: bool) -> (bool, bool) {
         let nearest = |kind: usize| {
-            parents
-                .iter()
-                .map(|dir| self.dirs[dir][kind].matched(path, is_dir))
+            path.ancestors()
+                .skip(1)
+                .take_while(|dir| dir.starts_with(&self.root))
+                .filter_map(|dir| self.dirs.get(dir))
+                .map(|matchers| matchers[kind].matched(path, is_dir))
                 .find(|found| !found.is_none())
                 .unwrap_or(ignore::Match::None)
         };
         let found = nearest(0).or(nearest(1));
         (found.is_ignore(), found.is_whitelist())
+    }
+
+    fn decision(&self, path: &Path, kind: CapturePathKind) -> PathAdmission {
+        if path == self.root {
+            return PathAdmission::Folder;
+        }
+        let is_dir = matches!(kind, CapturePathKind::Folder);
+        let (ignored, whitelisted) = self.matched(path, is_dir);
+        if ignored {
+            return PathAdmission::Ignored;
+        }
+        if path
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+            && !whitelisted
+        {
+            return PathAdmission::Hidden;
+        }
+        if path.strip_prefix(&self.root).is_ok_and(excluded_directory) {
+            return PathAdmission::Excluded;
+        }
+        if is_dir {
+            PathAdmission::Folder
+        } else if source(path) {
+            PathAdmission::Source
+        } else {
+            PathAdmission::OtherFile
+        }
+    }
+}
+
+/// Capture-owned admission for typed absence probes, using only immutable captured rules.
+pub(crate) struct PathQualification {
+    admission: AdmissionRules,
+    skipped: BTreeSet<PathBuf>,
+}
+
+impl PathQualification {
+    /// `relative` is normalized and checkout-local. Admission permits a check;
+    /// only no-follow checkout metadata can prove the typed path absent.
+    pub(crate) fn allows_missing(&self, relative: &str, kind: CapturePathKind) -> bool {
+        let path = self.admission.root.join(relative);
+        if self.skipped.contains(&path) {
+            return false;
+        }
+        for parent in path
+            .ancestors()
+            .skip(1)
+            .take_while(|parent| *parent != self.admission.root.as_path())
+        {
+            if self.skipped.contains(parent)
+                || !self
+                    .admission
+                    .decision(parent, CapturePathKind::Folder)
+                    .walked()
+            {
+                return false;
+            }
+        }
+        match self.admission.decision(&path, kind) {
+            PathAdmission::Folder | PathAdmission::Source | PathAdmission::OtherFile => true,
+            // Trailing-slash resolution probes these as files, despite capture hiding them.
+            // Only guarded checkout absence, never their omission from capture, is proof.
+            PathAdmission::Hidden if matches!(kind, CapturePathKind::File) => matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some(".ts" | ".tsx" | ".d.ts" | ".js" | ".jsx")
+            ),
+            _ => false,
+        }
     }
 }
 
@@ -517,15 +624,16 @@ pub(crate) fn excluded_directory(relative: &Path) -> bool {
 /// Walk the workspace, applying in-root ignore rules through [`IgnoreRules`].
 fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
     let rules = Arc::new(std::sync::Mutex::new(IgnoreRules {
-        root: root.to_owned(),
+        admission: AdmissionRules {
+            root: root.to_owned(),
+            dirs: HashMap::new(),
+        },
         cap: ignore_cap,
         cancel: cancel.clone(),
-        dirs: HashMap::new(),
         unread: BTreeMap::new(),
     }));
     let filter_rules = rules.clone();
     let mut builder = ignore::WalkBuilder::new(root);
-    let filter_root = root.to_owned();
     builder
         .require_git(false)
         .follow_links(false)
@@ -539,15 +647,14 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
             if e.depth() == 0 {
                 return true;
             }
-            let is_dir = e.file_type().is_some_and(|kind| kind.is_dir());
-            let (ignored, whitelisted) = filter_rules.lock().unwrap().matched(e.path(), is_dir);
-            let hidden = e.file_name().as_encoded_bytes().starts_with(b".");
-            if ignored || (hidden && !whitelisted) {
-                return false;
-            }
-            !e.path()
-                .strip_prefix(&filter_root)
-                .is_ok_and(excluded_directory)
+            let kind = if e.file_type().is_some_and(|kind| kind.is_dir()) {
+                CapturePathKind::Folder
+            } else {
+                CapturePathKind::File
+            };
+            let mut rules = filter_rules.lock().unwrap();
+            rules.load_parents(e.path());
+            rules.admission.decision(e.path(), kind).walked()
         });
     let mut inventory = BTreeMap::new();
     let mut sources = Vec::new();
@@ -563,7 +670,15 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
         if kind.is_symlink() {
             continue;
         }
-        if kind.is_dir() || source(path) {
+        let admission = rules.lock().unwrap().admission.decision(
+            path,
+            if kind.is_dir() {
+                CapturePathKind::Folder
+            } else {
+                CapturePathKind::File
+            },
+        );
+        if matches!(admission, PathAdmission::Folder | PathAdmission::Source) {
             #[cfg(test)]
             if !kind.is_dir() {
                 source_read_hook(path, "walk");
@@ -1189,6 +1304,38 @@ impl Capture {
     }
     pub(crate) fn physical_root(&self) -> &Path {
         &self.root
+    }
+    pub(crate) fn path_qualification(&self) -> PathQualification {
+        let dirs = self
+            .inventory
+            .iter()
+            .filter(|(_, item)| item.kind == 1)
+            .map(|(dir, _)| {
+                let matchers = [".ignore", ".gitignore"].map(|name| {
+                    let path = dir.join(name);
+                    if self.skipped_inputs.contains(&path) {
+                        ignore::gitignore::Gitignore::empty()
+                    } else {
+                        ignore_matcher(dir, &path, self.bytes(&path).unwrap_or_default())
+                    }
+                });
+                (dir.clone(), matchers)
+            })
+            .collect();
+        let mut skipped = self.skipped_inputs.clone();
+        skipped.extend(
+            self.files
+                .iter()
+                .filter(|file| skipped_source::skipped(&file.language, &file.text).is_some())
+                .map(|file| self.root.join(&file.path)),
+        );
+        PathQualification {
+            admission: AdmissionRules {
+                root: self.root.clone(),
+                dirs,
+            },
+            skipped,
+        }
     }
     pub fn bytes(&self, path: &Path) -> Option<&[u8]> {
         self.input_bytes.get(path).and_then(|b| b.as_deref())
