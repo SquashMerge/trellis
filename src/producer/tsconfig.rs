@@ -235,8 +235,8 @@ enum Kind {
 
 /// A config under `node_modules`: its checkout-relative path, and whether TypeScript reads it
 /// at its real path (found by package name) where that is another one, because `node_modules`
-/// itself is a link. What it extends is then looked up from the real path. The worktree has
-/// one file for both.
+/// itself is a link. What it extends is then looked up from the real path, and the worktree
+/// has it there.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Place {
     path: String,
@@ -314,7 +314,7 @@ impl<'a> Chain<'a> {
         }
     }
 
-    /// The checkout-relative path TypeScript reads the config at.
+    /// The checkout-relative path TypeScript reads the config at, and the worktree has it at.
     fn read_at(&self, place: &Place) -> String {
         match place.path.strip_prefix(NODE_MODULES) {
             Some(inside) if place.real => format!("{}{inside}", self.real_root),
@@ -568,7 +568,8 @@ impl<'a> Chain<'a> {
             if is_path(specifier) {
                 rewritten.push(specifier.clone());
             } else {
-                rewritten.push(relative(parent(path), &target.path));
+                let from = self.read_at(place);
+                rewritten.push(relative(parent(&from), &self.read_at(&target)));
                 changed = true;
             }
         }
@@ -588,7 +589,7 @@ impl<'a> Chain<'a> {
     /// written path. Only for when every chain is supplied: `supply` must not meet a forwarder.
     fn forward(&mut self, found: &str, real: &str) -> bool {
         if real != found {
-            if self.needed.iter().any(|place| place.path == found) {
+            if self.needed.iter().any(|place| self.read_at(place) == found) {
                 return false;
             }
             let extends = relative(parent(found), real);
@@ -602,8 +603,8 @@ impl<'a> Chain<'a> {
         true
     }
 
-    /// A path whose file would have to differ between a package name and a written path that
-    /// lead there.
+    /// A path that a package name and a written path both lead to, but which would need other
+    /// content for each.
     fn contested(&self) -> Option<&str> {
         let other = |place: &Place| Place {
             path: place.path.clone(),
@@ -629,7 +630,8 @@ impl<'a> Chain<'a> {
                 format!("{named}/{TSCONFIG}"),
             ];
             for place in places {
-                if place.ends_with(".json") && self.files.keys().any(|file| file.path == place) {
+                let supplied = || self.files.keys().any(|file| self.read_at(file) == place);
+                if place.ends_with(".json") && supplied() {
                     return Some(place);
                 }
             }
@@ -899,7 +901,7 @@ fn resolve_root(
             .resolve_package(specifier, "")
             .and_then(|target| chain.supply(&target).map(|()| target));
         match supplied {
-            Ok(target) => rewritten.push(relative("", &target.path)),
+            Ok(target) => rewritten.push(relative("", &chain.read_at(&target))),
             Err(failure) => return failed(rules, root_path, specifier, failure),
         }
     }
@@ -949,7 +951,7 @@ fn resolve_root(
                     Ok((found, chain.found_by_name(real)))
                 })
         }
-        .and_then(|(found, at)| chain.supply(&at).map(|()| (found, at.path)));
+        .and_then(|(found, at)| chain.supply(&at).map(|()| (found, chain.read_at(&at))));
         if supplied.is_err() {
             chain.files = before;
             chain.reading.truncate(1);
@@ -984,6 +986,24 @@ fn resolve_root(
             return replaced(rules, &from, &specifier, why);
         }
     }
+    // A linked `node_modules` leads to folders that can hold captured files.
+    let mut files: BTreeMap<String, Vec<u8>> = std::mem::take(&mut chain.files)
+        .into_iter()
+        .map(|(place, bytes)| (chain.read_at(&place), bytes))
+        .collect();
+    for captured in inputs.config.iter().chain(&inputs.dependencies) {
+        let same = files
+            .remove(&captured.path)
+            .map(|bytes| bytes == captured.bytes);
+        if same == Some(false) {
+            let why = format!(
+                "needs other content at {} than the checkout's captured file has",
+                captured.path
+            );
+            let name = extends.iter().find(|specifier| !is_path(specifier));
+            return replaced(rules, root_path, name.map_or("", String::as_str), &why);
+        }
+    }
     set_extends(&mut config, rewritten);
     let packages: Vec<&str> = extends
         .iter()
@@ -1011,11 +1031,6 @@ fn resolve_root(
         default_only: false,
         executable: false,
     });
-    let files: BTreeMap<String, Vec<u8>> = chain
-        .files
-        .into_iter()
-        .map(|(place, bytes)| (place.path, bytes))
-        .collect();
     rules
         .generated
         .extend(files.into_iter().map(|(path, bytes)| Generated {

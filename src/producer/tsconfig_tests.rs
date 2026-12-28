@@ -959,23 +959,27 @@ fn a_node_modules_link_out_of_the_checkout_counts_as_missing() {
         fs::remove_file(link).unwrap();
     }
 
-    let supplied = |checkout: &Path| {
+    let supplied = |checkout: &Path, folder: &str| {
         let rules = apply(by_name, checkout).unwrap();
-        generated(&rules, "worktree/node_modules/preset/tsconfig.json")
+        generated(&rules, &format!("worktree/{folder}/preset/tsconfig.json"))
             .bytes
             .clone()
     };
     write(&checkout, "deps/preset/tsconfig.json", package);
     std::os::unix::fs::symlink("deps", checkout.join("node_modules")).unwrap();
-    assert_eq!(supplied(&checkout), package, "a link inside");
+    assert_eq!(supplied(&checkout, "deps"), package, "a link inside");
     fs::remove_file(checkout.join("node_modules")).unwrap();
     fs::rename(checkout.join("deps"), checkout.join("node_modules")).unwrap();
-    assert_eq!(supplied(&checkout), package, "a real folder");
+    assert_eq!(
+        supplied(&checkout, "node_modules"),
+        package,
+        "a real folder"
+    );
 }
 
 /// #1998 review: when `node_modules` is a link to `vendor/deps`, a config found by package name
 /// lies in `vendor/deps` for TypeScript, so `vendor/deps/node_modules` is looked into. From a
-/// written path it is not, and the one file in the worktree can't stand for both.
+/// written path it is not, and copies that differ are not both supplied.
 #[test]
 fn a_linked_node_modules_is_looked_up_from_where_it_leads() {
     let dir = tempfile::tempdir().unwrap();
@@ -989,9 +993,9 @@ fn a_linked_node_modules_is_looked_up_from_where_it_leads() {
     std::os::unix::fs::symlink("vendor/deps", dir.path().join("node_modules")).unwrap();
 
     let rules = apply(r#"{"extends":"preset"}"#, dir.path()).unwrap();
-    let near = generated(&rules, &format!("worktree/node_modules/{near}"));
+    let near = generated(&rules, &format!("worktree/vendor/deps/{near}"));
     assert_eq!(near.bytes, near_bytes);
-    let preset = generated(&rules, "worktree/node_modules/preset/tsconfig.json");
+    let preset = generated(&rules, "worktree/vendor/deps/preset/tsconfig.json");
     assert_eq!(
         preset.bytes,
         br#"{"extends":"../node_modules/base/tsconfig.json"}"#
@@ -1002,10 +1006,12 @@ fn a_linked_node_modules_is_looked_up_from_where_it_leads() {
     assert_eq!(rules.generated, ts_rules().generated);
     let reason = &rules.omit.last().unwrap().reason;
     assert!(reason.contains("node_modules is a link"), "{reason}");
-    // Where both read the same, one file is enough.
+    // Where both read the same, each is supplied at its own path.
     let both = r#"{"extends":["base","./node_modules/base/tsconfig.json"]}"#;
     let rules = apply(both, dir.path()).unwrap();
     let base = generated(&rules, "worktree/node_modules/base/tsconfig.json");
+    assert_eq!(base.bytes, far);
+    let base = generated(&rules, "worktree/vendor/deps/base/tsconfig.json");
     assert_eq!(base.bytes, far);
 
     // From `vendor/deps/preset`, this leads to `vendor/node_modules`, not to the root's.
@@ -1016,6 +1022,70 @@ fn a_linked_node_modules_is_looked_up_from_where_it_leads() {
         error.contains("leaves the checkout's node_modules"),
         "{error}"
     );
+}
+
+/// #1998 review: a relative option of a preset found by name counts from where `node_modules`
+/// leads, so the worktree has the preset there: here `../../shared` is `vendor/shared`, not
+/// `shared`. A captured config that names the preset is forwarded there.
+#[test]
+fn a_linked_node_modules_keeps_a_presets_relative_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = "vendor/deps/preset/tsconfig.json";
+    let preset: &[u8] = br#"{"compilerOptions":{"baseUrl":"../../shared"}}"#;
+    write(dir.path(), at, preset);
+    std::os::unix::fs::symlink("vendor/deps", dir.path().join("node_modules")).unwrap();
+    // The folder `baseUrl` means, from the config that the `extends` of `from` leads to.
+    let base_url = |run: &Path, from: &str| {
+        let mut path = run.join("worktree").join(from);
+        loop {
+            let config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let folder = path.parent().unwrap().to_owned();
+            if let Some(base) = config["compilerOptions"]["baseUrl"].as_str() {
+                return fs::canonicalize(folder.join(base)).unwrap();
+            }
+            path = folder.join(config["extends"].as_str().unwrap());
+        }
+    };
+    let root: &[u8] = br#"{"extends":"preset/tsconfig.json"}"#;
+    let with_lib: &[u8] = br#"{"extends":"preset/tsconfig.json","references":[{"path":"./lib"}]}"#;
+    let lib: &[u8] = br#"{"extends":"../tsconfig.base.json"}"#;
+    let shared: [(&str, &[u8]); 2] = [
+        ("shared/tsconfig.json", b"{}"),
+        ("vendor/shared/tsconfig.json", b"{}"),
+    ];
+    let plain = [&[("tsconfig.json", root)][..], &shared].concat();
+    let captured = [
+        &[
+            ("tsconfig.json", with_lib),
+            ("lib/tsconfig.json", lib),
+            ("tsconfig.base.json", root),
+        ][..],
+        &shared,
+    ]
+    .concat();
+    // A captured preset is used as it is.
+    let preset_too = [&plain[..], &[(at, preset)]].concat();
+    for (files, from) in [
+        (&plain, "tsconfig.json"),
+        (&captured, "tsconfig.json"),
+        // The forwarding config, where TypeScript finds the name.
+        (&captured, "node_modules/preset/tsconfig.json"),
+        (&preset_too, "tsconfig.json"),
+    ] {
+        let (_, run) = worktree_of(files, dir.path());
+        assert_eq!(
+            base_url(run.path(), from),
+            fs::canonicalize(run.path().join("worktree/vendor/shared")).unwrap(),
+            "{from}"
+        );
+    }
+
+    // A captured config there that is not what the preset needs is kept, and the generated
+    // tsconfig replaces the root.
+    let (rules, _) = worktree_of(&[&plain[..], &[(at, b"{}")]].concat(), dir.path());
+    assert_eq!(rules.generated, ts_rules().generated);
+    let reason = &rules.omit.last().unwrap().reason;
+    assert!(reason.contains(at), "{reason}");
 }
 
 /// #808 review: a symlink whose real target is outside the checkout's `node_modules` is
