@@ -85,10 +85,9 @@ async fn callers_of_a_const_that_became_a_let_are_unproven() {
     assert_ne!(edited, lib);
     let checkout = imported_with(&[], Some(("app/lib.ts", &edited))).await;
     for target in ["app/lib.ts::typed", "app/lib.ts::listed"] {
-        let [status, bound, _] = &counted(&checkout, target).as_array().unwrap()[..] else {
-            unreachable!()
-        };
-        assert_eq!((status, bound), (&json!("listed"), &json!(0)), "{target}");
+        let counts = counted(&checkout, target);
+        assert_eq!(counts[0], "listed", "{target}");
+        assert_eq!(counts[1], 0, "{target}");
     }
 }
 
