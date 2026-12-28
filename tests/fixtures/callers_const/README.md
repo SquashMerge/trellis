@@ -11,7 +11,7 @@ it as `proved` or `unproven`:
 - The `script_*` files have no `export`, so TypeScript puts them in one global scope. It takes the
   calls in both `script_one_*` and `script_two_*` for calls of the function in `script_one_*`.
   `script_one_name.js` has `export` as the name of a property, before a `const`,
-  and `script_one_jsx.jsx` has it in the name of a JSX attribute.
+  and `script_one_jsx.js` has it in the name of a JSX attribute.
 - `broken.ts` has an `export` and a syntax error, and `from_broken.ts` calls its function.
 - `same_name.ts` has another `arrow`.
 
