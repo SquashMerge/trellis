@@ -4165,7 +4165,7 @@ impl EvidenceResponse {
                         kept.proven_elsewhere.extend(callee_place(call));
                         continue;
                     }
-                    if site != CallSite::Property
+                    if site != CalledAs::Property
                         && let Some(name) = bound.external_name()
                         && own_names.may_be_own(name, &called)?
                     {

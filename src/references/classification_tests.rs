@@ -65,7 +65,10 @@ fn target_reason_vocabulary() {
         "structural_only"
     );
     assert_eq!(target_reason(true, true, Some(&External(None))), "external");
-    assert_eq!(target_reason(false, true, Some(&External(None))), "external");
+    assert_eq!(
+        target_reason(false, true, Some(&External(None))),
+        "external"
+    );
     assert_eq!(target_reason(true, true, Some(&Ambiguous)), "ambiguous");
     assert_eq!(target_reason(true, true, None), "unresolved");
     assert_eq!(target_reason(true, true, Some(&Unresolved)), "unresolved");
