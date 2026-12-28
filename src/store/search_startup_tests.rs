@@ -12,7 +12,7 @@ struct Fixture {
 impl Fixture {
     fn published(state: &Path, age: u64) -> Self {
         let root = tempfile::tempdir().unwrap();
-        git2::Repository::init(root.path()).unwrap();
+        crate::testing::git(root.path(), &["init", "-q"]);
         fs::write(
             root.path().join("orchard.rs"),
             "fn orchard() { apple(); }\n",

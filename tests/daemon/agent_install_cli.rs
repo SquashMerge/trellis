@@ -27,10 +27,10 @@ impl World {
         let home = root.join("home");
         let checkout = root.join("repo");
         let bin = root.join("bin");
-        for dir in [&home, &bin] {
+        for dir in [&home, &bin, &checkout] {
             fs::create_dir_all(dir).unwrap();
         }
-        git2::Repository::init(&checkout).unwrap();
+        trellis::testing::git(&checkout, &["init", "-q"]);
         std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_trellis"), bin.join("trellis")).unwrap();
         World {
             _temp: temp,
