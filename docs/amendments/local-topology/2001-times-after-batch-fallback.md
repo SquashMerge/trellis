@@ -1,9 +1,9 @@
 # Amendment (#2001): after a batch fallback, the times of a run without the server
 
 - **Issue:** [#2001](https://github.com/SquashMerge/trellis/issues/2001)
-- **Owner ruling:** none yet; this changes the times the owner ruled on 2026-12-01 for [#1417](1417-delta-cadence.md)
+- **Owner ruling:** "yes, approve both" to this text (owner, 2026-12-27); it changes the times the owner ruled on 2026-12-01 for [#1417](1417-delta-cadence.md)
 - **Date:** 2026-12-27
-- **Ratification:** proposed, pending the owner's approval
+- **Ratification:** ratified under the owner's ruling above, after both reviewers approved this text
 - **Amends:** [Automatic producer re-runs (#660)](../../local-topology.md#automatic-producer-re-runs-660), [#1417: delta runs get a lower cadence floor](1417-delta-cadence.md#amendment-1417-delta-runs-get-a-lower-cadence-floor)
 
 With `resident = true`, if the last recorded choice of a producer P was to fall back to its batch
