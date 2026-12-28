@@ -324,7 +324,7 @@ const NON_OUTPUT_STORE_ITEMS: &[(&str, &str)] = &[
         "the test oracle's re-authenticated producer descriptor",
     ),
     (
-        "CACHE_SCHEMA_V66",
+        "CACHE_SCHEMA_V67",
         "the schema text; a change bumps the schema version",
     ),
     (
