@@ -226,6 +226,25 @@ impl CallSemantic {
             .is_some_and(|target| !selected.iter().any(|own| own == target))
     }
 
+    /// The name that the evidence uses for an external target.
+    pub(super) fn external_name(&self) -> Option<&str> {
+        match &self.binding.declared_target {
+            Some(sem::Target::External { symbol }) => Some(&symbol.symbol),
+            _ => None,
+        }
+    }
+
+    /// #1982: this binding when its external name may mean a declaration of the checkout: it
+    /// has no target. Whether it is current doesn't change.
+    pub(crate) fn without_external(mut self) -> Self {
+        self.binding.resolution = sem::Resolution::Unresolved;
+        self.binding.declared_target = None;
+        if self.boundary_reason == BoundaryReason::External {
+            self.boundary_reason = BoundaryReason::Unresolved;
+        }
+        self
+    }
+
     /// #1674: a fresh binding whose target is certain, direct or external: the call is proven
     /// to call that target. Dispatch, ambiguity and stale or possibly stale evidence are not.
     pub fn proves_target(&self) -> bool {
@@ -566,14 +585,14 @@ impl<'a> SemanticCalls<'a> {
     /// [`Self::call`] too, so no basis is trusted before the reader accepts it. Corruption fails typed
     /// (`SelectedIntegrity`) and is never read as an omission.
     ///
-    /// #1674: `Some(fresh)` when the call certainly names an external target, with `fresh`
+    /// #1674: `Some((fresh, name))` when the call certainly names an external target, with `fresh`
     /// true only when every proof the decision used is fresh at the reading revision and the
     /// document is read at its own basis; such a caller is proven not to call the selected
     /// declaration. `None` otherwise.
     pub(super) fn certainly_external(
         &mut self,
         call: &crate::native_records::Call,
-    ) -> Result<Option<bool>> {
+    ) -> Result<Option<(bool, String)>> {
         let (language, path) = (&call.document.language, &call.document.path);
         let Some(tuple) = self.tuple(language, path)? else {
             return Ok(None);
@@ -703,7 +722,10 @@ impl<'a> SemanticCalls<'a> {
             self.validated_bases
                 .insert((language.to_owned(), path.to_owned(), basis));
         }
-        Ok((external && target.is_some()).then_some(fresh))
+        Ok(match target {
+            Some(sem::Target::External { symbol }) if external => Some((fresh, symbol.symbol)),
+            _ => None,
+        })
     }
 
     /// A document's selected tuple, read as [`Self::call`] reads it, when that tuple can select
@@ -2922,7 +2944,7 @@ pub(crate) fn architecture_semantic_for_sources(
         "SELECT b.call_id,b.join_start,b.join_end,b.resolution,b.declared_kind,
                 b.declared_internal_syntax_id,b.declared_internal_language,b.declared_internal_path,
                 b.dispatch,b.stale_target,b.provenance_ordinal,b.binding_id,b.join_status,b.join_kind,b.join_document_language,b.join_document_path,COALESCE(b.join_native_revision_id,?6),p.basis_id,r.fact_digest,b.capture_bound,
-                p.capture_id IS NOT NULL AND r.capture_id IS NULL
+                p.capture_id IS NOT NULL AND r.capture_id IS NULL,b.declared_external_symbol
          FROM semantic_call_bindings b
          JOIN semantic_provenance p ON p.payload_id=b.payload_id AND p.ordinal=b.provenance_ordinal
          LEFT JOIN semantic_raw_proofs r ON r.capture_id=p.capture_id AND r.proof_id=p.derived_from_provenance_id
@@ -3175,7 +3197,10 @@ pub(crate) fn architecture_semantic_for_sources(
                         }
                     }
                 }
-                ("external", ..) => SemanticOutcome::External,
+                ("external", ..) => {
+                    let name = row.get_ref(21)?.as_str_or_null()?;
+                    SemanticOutcome::External(name.map(Arc::from))
+                }
                 ("ambiguous", ..) => SemanticOutcome::Ambiguous,
                 ("unresolved", ..) => SemanticOutcome::Unresolved,
                 _ => {
@@ -3259,7 +3284,7 @@ pub(crate) fn architecture_semantic_for_sources(
                 },
                 ("ambiguous", _) if historical => SemanticOutcome::Ambiguous,
                 ("unresolved", _) if historical => SemanticOutcome::Unresolved,
-                ("external", _) => SemanticOutcome::External,
+                ("external", _) => SemanticOutcome::External(None),
                 _ => return Err(SelectedIntegrity("corrupt semantic reference".into()).into()),
             };
             let reference_ordinal: i64 = row.get(6)?;

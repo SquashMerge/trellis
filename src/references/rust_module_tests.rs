@@ -237,7 +237,7 @@ fn evidence_never_replaces_a_module_import() {
         for outcome in [
             declared(&snapshot, MODULE, "module"),
             declared(&snapshot, DECLARING, "module"),
-            SemanticOutcome::External,
+            SemanticOutcome::External(None),
             SemanticOutcome::Ambiguous,
             SemanticOutcome::Unresolved,
         ] {

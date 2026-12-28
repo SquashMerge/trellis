@@ -77,6 +77,7 @@ mod native_spool_reader;
 mod native_typescript_tests;
 pub mod navigation;
 mod navigation_read;
+mod own_names;
 mod parallel;
 pub mod process_info;
 pub mod producer;

@@ -13,7 +13,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 fn selection(selector: &Selector, d: &Declaration, bases: Option<&Bases>) -> Option<bool> {
@@ -109,7 +109,7 @@ impl DocumentEvaluation<'_> {
                     }
                     evaluate_document(
                         self.config,
-                        self.targets,
+                        (self.targets, self.uncertain),
                         doc,
                         self.inheritance,
                         self.source_set,
@@ -182,7 +182,7 @@ impl<'a> ClosureCalls<'a> {
 
 pub(super) fn evaluate_document(
     config: &Config,
-    targets: &Targets<'_>,
+    (targets, uncertain): (&Targets<'_>, &HashSet<&str>),
     doc: &crate::references::DocumentInput,
     inheritance: bool,
     source_set: Option<&str>,
@@ -205,7 +205,11 @@ pub(super) fn evaluate_document(
     if !config.rules.is_empty() {
         for anchor in &doc.semantic.anchors {
             ensure!(work.charge(1), "bounded_work: rule constraint budget");
-            if let Some(call) = &anchor.call_id {
+            // #1982: such a call counts as one without a binding. An older binding proves no
+            // absence anyway, and stays among the evidence.
+            if let Some(call) = &anchor.call_id
+                && (doc.semantic.projection.is_some() || !uncertain.contains(call.as_str()))
+            {
                 anchors.insert(call.as_str(), anchor);
             }
         }
@@ -433,7 +437,7 @@ fn constraint(
                         None => uncertain += 1,
                     }
                 }
-                SemanticOutcome::External => {}
+                SemanticOutcome::External(_) => {}
                 _ => uncertain += 1,
             }
         }

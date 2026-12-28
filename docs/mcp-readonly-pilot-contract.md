@@ -1735,6 +1735,7 @@ When a caller's binding is stale, possibly stale or absent, the [#724](#amendmen
   - `pointsHere`: otherwise, the binding's declared target is the internal selected `symbolId`, but it is not proven: stale or possibly stale, a `dispatch` or pending boundary, or a target not located in the admitted snapshot.
   - `pointsElsewhere`: otherwise, the binding declares another internal declaration or an external symbol. A caller proven bound elsewhere is still left out and counted in `boundElsewhereOmitted`.
   - `noTarget`: no selected binding (including every caller of a language without a selected producer), or a binding that declares no single target (`ambiguous` or `unresolved`, whatever its candidates).
+  *Amended by [#1982: an external name that may be the checkout's own](amendments/mcp-readonly-pilot-contract/1982-external-may-be-ours.md).*
 
   The tests apply in that order, and depend only on the call's selected binding (the shared #466 reader) and the selected `symbolId`. Neither `pointsHere` nor `pointsElsewhere` is proof: the binding may be out of date.
 - **Counts.** Data adds required `bindingMatches:{boundHere:UInt,pointsHere:UInt,pointsElsewhere:UInt,noTarget:UInt}`, the emitted callers per tag. The four sum to `callers.length`. Callers past `limit` or the byte fit are not counted, as they are not listed. An empty page counts zero of each.

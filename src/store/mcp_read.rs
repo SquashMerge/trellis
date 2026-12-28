@@ -4,6 +4,7 @@ use super::*;
 mod call_targets;
 pub use call_targets::CallTargets;
 use call_targets::{NewCall, new_call};
+mod own_declarations;
 mod uses;
 pub use uses::{McpUse, McpUses};
 
@@ -4025,6 +4026,10 @@ impl EvidenceResponse {
                 other_language,
                 class,
             ])?;
+            let mut own_names = crate::own_names::OwnNames::new(own_declarations::Captured {
+                db: &self.db,
+                selected: &selected,
+            });
             let mut loaded = BTreeMap::new();
             // #724 review: rows are fetched one at a time, after the deadline check. SQLite's
             // own ranking work before the first row is not interrupted by this check.
@@ -4111,6 +4116,7 @@ impl EvidenceResponse {
                 // #2006: whether a call that may be of the selected constructor is a `new` call.
                 let mut site = CallSite::Plain;
                 let mut new_property = false;
+                let mut called = lookup.clone();
                 if targets.constructor {
                     let source = self.mcp_checked_source(
                         &mut source_cache,
@@ -4123,6 +4129,9 @@ impl EvidenceResponse {
                         self.corrupt_evidence("store_unavailable: incoming callee outside source")
                     })?;
                     new_property = named == lookup.as_bytes() && new != NewCall::No;
+                    if let Some(class) = class.filter(|_| named != lookup.as_bytes()) {
+                        called.clone_from(class);
+                    }
                     match new {
                         NewCall::No if named != lookup.as_bytes() => continue,
                         NewCall::Unclear => site = CallSite::MaybeNew,
@@ -4133,9 +4142,11 @@ impl EvidenceResponse {
                 // call's binding rows proves that without the whole per-call reader. Such a
                 // caller points elsewhere and is never proven bound elsewhere (no internal
                 // target), so it counts only in `points_elsewhere_omitted`.
+                // #1982: unless its name may mean a declaration of the checkout.
                 if !new_property
                     && let Some(bindings) = bindings.as_mut()
-                    && bindings.certainly_external(call)? == Some(true)
+                    && let Some((true, name)) = bindings.certainly_external(call)?
+                    && !own_names.may_be_own(&name, &called)?
                 {
                     #[cfg(feature = "test-support")]
                     external_agrees_for_tests(bindings, call, &targets)?;
@@ -4145,7 +4156,7 @@ impl EvidenceResponse {
                 }
                 let mut kept_binding = None;
                 if let Some(bindings) = bindings.as_mut()
-                    && let Some(bound) = bindings.call(call)?
+                    && let Some(mut bound) = bindings.call(call)?
                 {
                     if new_property && self.names_a_property(&bound, &selected)? {
                         site = CallSite::Property;
@@ -4153,6 +4164,12 @@ impl EvidenceResponse {
                         bound_elsewhere_omitted += 1;
                         kept.proven_elsewhere.extend(callee_place(call));
                         continue;
+                    }
+                    if site != CallSite::Property
+                        && let Some(name) = bound.external_name()
+                        && own_names.may_be_own(name, &called)?
+                    {
+                        bound = bound.without_external();
                     }
                     // #1638: the binding proves another target. The projection labels a
                     // listed caller with this same test (#994).

@@ -94,10 +94,11 @@ pub(crate) struct ProposalInputs<'a> {
 }
 
 /// The file names of the build manifests the Architecture core reads at the root.
-const ROOT_MANIFESTS: [&str; 11] = [
+const ROOT_MANIFESTS: [&str; 12] = [
     "Cargo.toml",
     "package.json",
     "pyproject.toml",
+    "setup.cfg",
     "pnpm-workspace.yaml",
     "pom.xml",
     "build.gradle",

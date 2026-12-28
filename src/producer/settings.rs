@@ -869,6 +869,30 @@ fn setup_cfg_value(
     }
 }
 
+/// The project name that Pyrefly's evidence uses by default, from the bytes of the root's
+/// `pyproject.toml` and `setup.cfg`. An error when the file that decides it can't be read.
+pub(crate) fn python_project_name(
+    pyproject: Option<&[u8]>,
+    setup_cfg: Option<&[u8]>,
+) -> Result<Option<String>> {
+    let (key, what) = ("name", "a Python project name");
+    let input = |path: &str, bytes: &[u8]| RootInput {
+        path: path.to_owned(),
+        bytes: bytes.to_vec(),
+    };
+    if let Some(bytes) = pyproject {
+        let manifest = parse_toml(&input(PYPROJECT, bytes))?;
+        if let Some((name, _)) = pyproject_value(&manifest, key, valid_python_name, what)? {
+            return Ok(Some(name));
+        }
+    }
+    let Some(bytes) = setup_cfg else {
+        return Ok(None);
+    };
+    let metadata = setup_cfg_metadata(&input(SETUP_CFG, bytes))?;
+    setup_cfg_value(&metadata, key, valid_python_name, what)
+}
+
 /// One Pyrefly SCIP setting read from `pyproject.toml`, else `setup.cfg`.
 struct PythonKey<'a> {
     key: &'static str,

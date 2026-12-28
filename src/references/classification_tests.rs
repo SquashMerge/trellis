@@ -123,7 +123,7 @@ fn underscore_imports_are_bound_where_their_path_ends() {
     semantic.producer_id = Some("rust-analyzer".into());
     semantic.complete = true;
     semantic.anchors = vec![
-        anchor(write, 5, SemanticOutcome::External),
+        anchor(write, 5, SemanticOutcome::External(None)),
         anchor(
             local,
             5,
