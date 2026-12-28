@@ -1,0 +1,99 @@
+{
+  "tables": {
+    "v1": {
+      "version": 1,
+      "producer": "0.4.0",
+      "members": ["packages/a", "packages/b"],
+      "candidates": ["packages/a"],
+      "configs": ["packages/a/tsconfig.json"],
+      "replaces": [],
+      "overlay": [],
+      "configsLeft": 256
+    },
+    "v2-null": {
+      "version": 2,
+      "producer": "0.4.0",
+      "members": ["packages/a", "packages/b"],
+      "candidates": ["packages/a"],
+      "configs": ["packages/a/tsconfig.json"],
+      "replaces": [],
+      "overlay": [],
+      "configsLeft": 256,
+      "links": null
+    },
+    "v2-null-no-candidates": {
+      "version": 2,
+      "producer": "0.4.0",
+      "members": ["packages/a", "packages/b"],
+      "candidates": [],
+      "configs": [],
+      "replaces": [],
+      "overlay": [],
+      "configsLeft": 256,
+      "links": null
+    },
+    "v2-active": {
+      "version": 2,
+      "producer": "0.4.0",
+      "members": ["packages/a", "packages/b"],
+      "candidates": ["packages/a"],
+      "configs": ["packages/a/tsconfig.json"],
+      "replaces": [],
+      "overlay": [],
+      "configsLeft": 256,
+      "links": {
+        "typescript": "5.9.3",
+        "declared": {
+          "": {"@acme/b": "packages/b"},
+          "packages/a": {"@acme/b": "packages/b"}
+        },
+        "single": {"@acme/a": "packages/a", "@acme/b": "packages/b"},
+        "rootDeclared": {"@acme/b": "packages/b"},
+        "mentions": {"": ["@acme/b"], "packages/a": ["@acme/b"]},
+        "boundaries": ["packages/a/nested"],
+        "ignore": [["", ["dist/", "!src/", "dist/"]], ["packages/b", ["generated/"]]],
+        "symlinks": ["packages/b/linked"],
+        "notCaptured": ["packages/b/dist/index.js"]
+      }
+    },
+    "v2-active-no-candidates": {
+      "version": 2,
+      "producer": "0.4.0",
+      "members": ["packages/a", "packages/b"],
+      "candidates": [],
+      "configs": [],
+      "replaces": [],
+      "overlay": [],
+      "configsLeft": 256,
+      "links": {
+        "typescript": "5.9.3",
+        "declared": {
+          "": {"@acme/b": "packages/b"},
+          "packages/a": {"@acme/b": "packages/b"}
+        },
+        "single": {"@acme/a": "packages/a", "@acme/b": "packages/b"},
+        "rootDeclared": {"@acme/b": "packages/b"},
+        "mentions": {"": ["@acme/b"], "packages/a": ["@acme/b"]},
+        "boundaries": ["packages/a/nested"],
+        "ignore": [["", ["dist/", "!src/", "dist/"]], ["packages/b", ["generated/"]]],
+        "symlinks": ["packages/b/linked"],
+        "notCaptured": ["packages/b/dist/index.js"]
+      }
+    }
+  },
+  "logicalEntries": 16,
+  "files": {
+    ".yarnrc.yml": "nodeLinker: node-modules\n",
+    "package.json": "{\"name\":\"workspace-links-contract\",\"private\":true,\"workspaces\":[\"packages/*\"],\"dependencies\":{\"@acme/b\":\"workspace:*\"}}\n",
+    "tsconfig.json": "{\"files\":[\"root.ts\"],\"references\":[{\"path\":\"scripts/tsconfig.json\"}]}\n",
+    "root.ts": "import { b } from '@acme/b'; b();\n",
+    "scripts/tsconfig.json": "{\"files\":[\"check.ts\"]}\n",
+    "scripts/check.ts": "export const check = true;\n",
+    "packages/a/package.json": "{\"name\":\"@acme/a\",\"version\":\"1.0.0\",\"dependencies\":{\"@acme/b\":\"workspace:*\"}}\n",
+    "packages/a/tsconfig.json": "{\"files\":[\"src/index.ts\"]}\n",
+    "packages/a/src/index.ts": "import { b } from '@acme/b'; export const a = b();\n",
+    "packages/b/package.json": "{\"name\":\"@acme/b\",\"version\":\"1.0.0\",\"types\":\"src/index.ts\"}\n",
+    "packages/b/src/index.ts": "export function b() { return 1; }\n",
+    "yarn.lock": "__metadata:\n  version: 9\n  cacheKey: 10c0\n\n\"workspace-links-contract@workspace:.\":\n  version: 0.0.0-use.local\n  resolution: \"workspace-links-contract@workspace:.\"\n  dependencies:\n    \"@acme/b\": \"workspace:*\"\n  languageName: unknown\n  linkType: soft\n\n\"@acme/a@workspace:packages/a\":\n  version: 0.0.0-use.local\n  resolution: \"@acme/a@workspace:packages/a\"\n  dependencies:\n    \"@acme/b\": \"workspace:*\"\n  languageName: unknown\n  linkType: soft\n\n\"@acme/b@workspace:*, @acme/b@workspace:packages/b\":\n  version: 0.0.0-use.local\n  resolution: \"@acme/b@workspace:packages/b\"\n  languageName: unknown\n  linkType: soft\n"
+  }
+}

@@ -24,6 +24,10 @@ pub mod import;
 pub mod install;
 pub mod java_driver;
 pub mod nested;
+#[expect(
+    dead_code,
+    reason = "package contracts are staged before production wiring"
+)]
 pub(crate) mod package_projects;
 pub mod pickup;
 pub mod pickup_watch;
@@ -39,6 +43,7 @@ pub mod settings;
 pub mod state;
 pub mod tsconfig;
 pub mod worktree;
+pub(crate) mod yarn_links;
 
 #[cfg(test)]
 mod approval_tests;

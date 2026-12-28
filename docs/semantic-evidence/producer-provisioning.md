@@ -128,6 +128,7 @@ An explicit override on `producer plan` and `producer run` replaces the derived 
 A `jsconfig.json` project follows no references, because TypeScript does not inherit `references` through the generated config's `extends`, and the generated tsconfig has none. `--ts-project` replaces the project and so its references; `--ts-project generated` follows none. A nested `tsconfig.json` that no reference reaches is still in the worktree, unused. scip-typescript's `--yarn-workspaces` and `--pnpm-workspaces` are not derived (owner ruling 2026-11-10); see [known limitations](../known-limitations.md#project-settings-a-producer-plan-does-not-read).
 
 *Amended by [#1873: evidence for workspace packages](../amendments/producer-provisioning/1873-package-projects.md).*
+*Amended by [#1978: workspace links](../amendments/producer-provisioning/1978-workspace-links.md).*
 
 **Pyrefly.** Pyrefly infers its own project name and version from `pyproject.toml` when they are not passed; Trellis always passes them, so it derives them the same way and lists them:
 

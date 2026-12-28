@@ -1,5 +1,6 @@
 //! The plan/driver contract for TypeScript workspace package projects (#1873).
-//! Table and report validation belongs to their consumers; these are the frozen v1 shapes.
+//! Table and report validation belongs to their consumers. V1 stays frozen;
+//! workspace links (#1978) have separate v2 wire shapes.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,6 +60,99 @@ pub(crate) struct Report {
     pub nothing_to_add: u64,
     pub ran: Vec<(String, u64)>,
     pub skipped: Vec<(String, SkipReason, String)>,
+}
+
+pub(crate) mod v2 {
+    use super::{AuthoredOutcome, Overlay, SkipReason};
+    use serde::{Deserialize, Serialize};
+    use std::collections::BTreeMap;
+
+    #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub(crate) struct Table {
+        pub version: u32,
+        pub producer: String,
+        pub members: Vec<String>,
+        pub candidates: Vec<String>,
+        pub configs: Vec<String>,
+        pub replaces: Vec<String>,
+        pub overlay: Vec<Overlay>,
+        pub configs_left: u32,
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub links: Option<Links>,
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub(crate) struct Links {
+        pub typescript: String,
+        pub declared: BTreeMap<String, BTreeMap<String, String>>,
+        pub single: BTreeMap<String, String>,
+        pub root_declared: BTreeMap<String, String>,
+        pub mentions: BTreeMap<String, Vec<String>>,
+        pub boundaries: Vec<String>,
+        pub ignore: Vec<(String, Vec<String>)>,
+        pub symlinks: Vec<String>,
+        pub not_captured: Vec<String>,
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub(crate) struct Report {
+        pub version: u32,
+        pub authored: AuthoredOutcome,
+        pub tried: u64,
+        pub configs: u64,
+        pub nothing_to_add: u64,
+        pub ran: Vec<(String, u64)>,
+        pub skipped: Vec<(String, SkipReason, String)>,
+        pub links: LinkReport,
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub(crate) struct LinkReport {
+        pub bound: u64,
+        pub refused: Vec<(RefusalReason, String, String, u64)>,
+        pub projects_without: u64,
+        pub relied_on: Vec<(String, PathKind)>,
+        pub without_links: Vec<String>,
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub rejected: Option<Rejection>,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub(crate) enum RefusalReason {
+        BaseUrl,
+        Boundary,
+        Ignored,
+        ImportText,
+        Imports,
+        NotSingle,
+        NotThroughMember,
+        OtherPackageMiss,
+        OutsideMember,
+        Paths,
+        PreserveSymlinks,
+        Symlink,
+        Uncaptured,
+        Undeclared,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub(crate) enum PathKind {
+        File,
+        Folder,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub(crate) enum Rejection {
+        Identity,
+        Limit,
+    }
 }
 
 /// A package excluded during planning, or a bounded detail in the merged summary.
