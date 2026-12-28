@@ -151,6 +151,9 @@ pub(crate) struct Seed {
     pub run_id: String,
     pub created_at: u64,
     pub failure: Option<Failure>,
+    /// The newest automatic run with a `resident` note fell back to the batch command (#2001).
+    /// `None` without such a run.
+    pub fell_back: Option<bool>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -395,6 +398,9 @@ pub(crate) struct OwnerState {
     last_start: BTreeMap<String, u64>,
     last_failure: BTreeMap<String, Failure>,
     last_run_id: BTreeMap<String, String>,
+    /// Producers whose last recorded choice was the batch command because the resident server
+    /// couldn't be used: the next run waits as one without the server does (#2001).
+    fallbacks: BTreeSet<String>,
     active: Option<Active>,
     hold: Option<Hold>,
     /// A producer a gate held back, and until when (`now` plus the gate backstop).
@@ -421,6 +427,7 @@ impl OwnerState {
             last_start: BTreeMap::new(),
             last_failure: BTreeMap::new(),
             last_run_id: BTreeMap::new(),
+            fallbacks: BTreeSet::new(),
             active: None,
             hold: None,
             deferred: BTreeMap::new(),
@@ -431,6 +438,9 @@ impl OwnerState {
                 .last_start
                 .insert(producer.clone(), seed.created_at.min(now_ms));
             state.last_run_id.insert(producer.clone(), seed.run_id);
+            if seed.fell_back == Some(true) {
+                state.fallbacks.insert(producer.clone());
+            }
             if let Some(failure) = seed.failure {
                 state.last_failure.insert(producer, failure);
             }
@@ -438,12 +448,16 @@ impl OwnerState {
         state
     }
 
-    /// `producer`'s table, with the test-support intervals applied.
+    /// `producer`'s table, with the longer times after a fallback (#2001) and the test-support
+    /// intervals applied.
     fn cfg(&self, producer: &str) -> Option<AutoConfig> {
         let ConfigState::Valid(tables) = &self.config else {
             return None;
         };
         let mut config = *tables.get(producer)?;
+        if config.resident && self.fallbacks.contains(producer) {
+            config = config.without_server();
+        }
         if let Some(quiet) = self.intervals.quiet {
             config.quiet = quiet;
         }
@@ -657,6 +671,16 @@ impl OwnerState {
             return false;
         };
         let producer = active.producer;
+        // Only a run that recorded its choice changes the times, and only its producer's.
+        match active.token.fell_back() {
+            Some(true) => {
+                self.fallbacks.insert(producer.clone());
+            }
+            Some(false) => {
+                self.fallbacks.remove(&producer);
+            }
+            None => {}
+        }
         let restore = |state: &mut Self| match active.prev_start {
             Some(previous) => {
                 state.last_start.insert(producer.clone(), previous);
@@ -1111,11 +1135,21 @@ pub(crate) fn run_ended(reply: &serde_json::Value, expected: &str) -> LaunchOutc
     }
 }
 
-/// The seed of each producer: its newest automatic run record (§6.6). `runs` is newest first.
+/// The seed of each producer: its newest automatic run record (§6.6), and the choice between
+/// the server and the batch command from the newest one that has it (#2001). `runs` is newest
+/// first.
 pub(crate) fn seed_from(runs: &[RunRecord]) -> BTreeMap<String, Seed> {
-    let mut seeds = BTreeMap::new();
+    let mut seeds: BTreeMap<String, Seed> = BTreeMap::new();
     for record in runs {
-        if record.origin != RunOrigin::Auto || seeds.contains_key(&record.producer) {
+        if record.origin != RunOrigin::Auto {
+            continue;
+        }
+        let fell_back = record
+            .resident
+            .as_deref()
+            .map(|note| !super::resident_use::served(note));
+        if let Some(seed) = seeds.get_mut(&record.producer) {
+            seed.fell_back = seed.fell_back.or(fell_back);
             continue;
         }
         let failure = (record.state.is_terminal()
@@ -1136,6 +1170,7 @@ pub(crate) fn seed_from(runs: &[RunRecord]) -> BTreeMap<String, Seed> {
                 run_id: record.run_id.clone(),
                 created_at: record.created_at,
                 failure,
+                fell_back,
             },
         );
     }
