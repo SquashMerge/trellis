@@ -226,6 +226,16 @@ fn a_manifest_that_cant_be_read_hides_the_name_above_it() {
         // Where and what it is called still decide.
         run.fits(true, "scip-typescript npm p 1.0.0 pkg/`lib.ts`/run().");
     }
+    // Also when manifests without a name are nearer.
+    let inner = npm(P, "pkg/inner/lib.ts", "run", "function")
+        .with("pkg/inner/package.json", r#"{"type":"module"}"#)
+        .with("pkg/package.json", "{");
+    inner.fits(false, build);
+    inner.fits(false, &build.replace("publicRun", "run"));
+    inner.fits(
+        true,
+        "scip-typescript npm p 1.0.0 pkg/inner/`lib.d.ts`/run().",
+    );
 }
 
 #[test]
@@ -326,11 +336,12 @@ fn a_java_name_fits_by_its_package_and_outermost_type() {
     declared.fits(false, "scip-java maven . . demo/Data#Box#open().");
     declared.fits(false, "scip-java maven . . demo/inner/Other#open().");
     declared.fits(false, "scip-java maven . . demo/inner/");
-    // A name with too many parts can't be read either.
+    // A name with too many parts isn't read to its end, so only the type can rule one out.
     let long = format!("package a{};\nclass Data {{}}\n", ".a".repeat(20_000));
     let long = open.clone().source(long.leak());
     long.fits(true, "scip-java maven . . src/demo/Data#open().");
-    long.fits(false, "scip-java maven . . a/a/Data#open().");
+    long.fits(true, "scip-java maven . . a/a/Data#open().");
+    long.fits(false, "scip-java maven . . a/a/Other#open().");
     let class = at("src/App.java", "App", "type").source("class App {}\n");
     class.fits(true, "scip-java maven . . _empty_/App#`<init>`().");
     class.fits(false, "scip-java maven . . app/App#`<init>`().");
