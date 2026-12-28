@@ -18,6 +18,7 @@ In the 2026-12-10 hard benchmark (#1377), one lookup of the free function `path`
   left out of `callers`. A caller proven bound elsewhere is still left out by #724 and
   counted in `boundElsewhereOmitted` as before; the two counts never count the same caller.
   `boundHere`, `pointsHere` and `noTarget` callers stay listed, labelled as before.
+  *Amended by [#2005: calls between JavaScript and TypeScript, and `new` of a class](2005-callers-js-ts.md).*
 - **Where it applies.** The exclusion runs in the #724 ranked scan, before `limit` and
   `has_more` are decided, and uses the same selected binding (the shared #466 reader) that
   labels a listed caller. So paging, `limit`, `truncated` and the 65,536-byte response fit

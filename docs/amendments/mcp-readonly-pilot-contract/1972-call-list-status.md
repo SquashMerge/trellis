@@ -37,6 +37,7 @@ before.
 
 - The list has the calls with this name in the searched files. Calls proved to go elsewhere aren't
   in it, only counted.
+  *Amended by [#2005: calls between JavaScript and TypeScript, and `new` of a class](2005-callers-js-ts.md).*
 - `complete` means that every call in the list is proved to reach this function.
 - `listed` means that every measured call with this name in the searched files is in the list, or
   counted as proved to go elsewhere. In captured source that Trellis didn't measure for calls, it
@@ -105,6 +106,8 @@ the list because no file was searched for them, and that says nothing about the 
 still be listed, such as uses from another language (#1966). Neither `closureCallsLeftOut` nor
 `closureTarget` comes with it. `basisNotPinned`, `observedOnly` and an `unreadSource` from outside
 `paths` (#1802) are still reported beside it.
+
+*Amended by [#2005: calls between JavaScript and TypeScript, and `new` of a class](2005-callers-js-ts.md).*
 
 ## Every page counts the whole list
 

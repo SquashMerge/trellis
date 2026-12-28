@@ -113,6 +113,34 @@ impl RetainedBatchRows<'_> {
         self.captured_pin
     }
 
+    /// Up to `limit` documents of `language` at the captured pin, after `path` in path order,
+    /// each as its path, content hash and length. The snapshot can lack that revision; the
+    /// caller checks what it read against the batch's manifest hash.
+    pub(crate) fn captured_documents_after(
+        &self,
+        language: &str,
+        path: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, String, i64)>> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT d.path,v.content_hash,v.byte_length \
+                 FROM revision_documents d JOIN document_versions v ON v.vid=d.vid \
+                 WHERE d.revision_id=?1 AND d.language=?2 AND d.path>?3 ORDER BY d.path LIMIT ?4",
+            )?
+            .query_map(
+                params![
+                    semantic_pin_key(self.captured_pin),
+                    language,
+                    path,
+                    i64::try_from(limit)?
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Whether this delta batch inherits `(language, path)` from its base (#1416).
     pub(crate) fn inherited(&self, language: &str, path: &str) -> Result<bool> {
         Ok(self

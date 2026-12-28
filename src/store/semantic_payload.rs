@@ -1404,7 +1404,7 @@ mod tests {
     #[test]
     fn writer_rejects_dependency_endpoint_missing_from_revision() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V66).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V67).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         db.execute("INSERT INTO native_revisions VALUES('key','set',?1,?1,?1,'native','[]','[]','{}','[]','[]',NULL,'[]',0,'{}','[]',1)", ["a".repeat(64)]).unwrap();
         let (_, mut publication) = every_endpoint();
@@ -1439,7 +1439,7 @@ mod tests {
     #[test]
     fn unbatched_payload_records_null_terms_and_no_targets() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V66).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V67).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         db.execute("INSERT INTO native_revisions VALUES('key','set',?1,?1,?1,'native','[]','[]','{}','[]','[]',NULL,'[]',0,'{}','[]',1)", ["a".repeat(64)]).unwrap();
         let (_, mut publication) = every_endpoint();
@@ -1484,7 +1484,7 @@ mod tests {
     }
 
     fn payload_with_children(db: &Connection, key: Option<&str>, symbols: usize) {
-        db.execute_batch(CACHE_SCHEMA_V66).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V67).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         db.execute(
             "INSERT INTO semantic_payloads(payload_id,payload_key,producer_id,producer_version,language,path,version_id,batch_id) VALUES(1,?1,'p','1','javascript','a.js','v',1)",
@@ -1626,7 +1626,7 @@ mod tests {
     /// hash `1…` at `same` and `2…` at `edited`.
     fn bound_call(bound: bool, captured: Option<&str>) -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V66).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V67).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for (tuple, revision) in [(1, "same"), (2, "edited")] {
             db.execute("INSERT INTO native_revisions VALUES(?1,'set',?2,?2,?2,?1,'[]','[]','{}','[]','[]',NULL,'[]',0,'{}','[]',?3)", params![revision, "a".repeat(64), tuple]).unwrap();
@@ -1783,6 +1783,10 @@ mod tests {
             ("src/store/semantic_payload.rs", 7),
             // The original import's rows, read at the captured revision.
             ("src/store/native_first/witness.rs", 4),
+            // #2005: which JavaScript files to join again when a file is beside a TypeScript one.
+            // It reads the stored dispatch: the projection only takes proof away, so at most
+            // more files are joined again.
+            ("src/store/native_first.rs", 1),
             // A table list in a cancellation test.
             ("src/http/normal_post_capture_cancellation_tests.rs", 1),
             // #1248's digest storage tests: the stored join_content_hash only, no dispatch.

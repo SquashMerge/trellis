@@ -6,6 +6,7 @@ use super::work::count_publication_work;
 use super::{
     TargetCallable,
     coordinates::{CoordinateMaps, InventoryIndex},
+    declares_only,
     dispatch::{CallShape, MeasuredOccurrence, call_dispatch, call_shape},
     join_store::{
         DocumentJoinState, GlobalDiscoverySink, GlobalJoinReads, IndexedJoinStore, JoinSink,
@@ -216,6 +217,25 @@ fn join_inventory_indexed<S: IndexedJoinStore, K: JoinSink>(
     join_type_relationships(store, &mut index, out)
 }
 
+/// Whether the evidence of `caller` was captured with the JavaScript file that the TypeScript
+/// file at `path` compiles to (#2005). A JavaScript call that TypeScript resolves to `path` then
+/// probably runs that file.
+fn has_javascript_twin<S: JoinStore>(
+    store: &S,
+    caller: &native::DocumentKey,
+    path: &str,
+) -> Result<bool> {
+    let twin = [
+        (".mts", ".mjs"),
+        (".cts", ".cjs"),
+        (".tsx", ".js"),
+        (".ts", ".js"),
+    ]
+    .into_iter()
+    .find_map(|(from, to)| Some(format!("{}{to}", path.strip_suffix(from)?)));
+    twin.map_or(Ok(false), |twin| store.captured_with(caller, &twin))
+}
+
 fn measure_occurrence<S: JoinStore>(
     store: &S,
     claim: &CapturedClaim,
@@ -246,6 +266,18 @@ fn measure_occurrence<S: JoinStore>(
             .context("missing exact native declaration")?;
         let parent = TargetCallable::parent(store, &candidate)?;
         callable = TargetCallable::of(&candidate, parent.as_deref());
+        if matches!(
+            callable,
+            TargetCallable::FreeFunction | TargetCallable::Constructor
+        ) && doc.language == "typescript"
+            && declares_only(
+                &candidate,
+                &store.bytes_of(doc)?.context("missing declaration source")?,
+                &store.ambient_ranges(doc)?,
+            )
+        {
+            callable = TargetCallable::Other;
+        }
         // A stated SCIP kind must agree with the measured native kind. An unspecified kind
         // (`0`, as scip-typescript 0.4.0 emits for every symbol) states nothing to conflict,
         // so it defers to the measured native kind of this exact, authenticated target (#473).
@@ -265,7 +297,7 @@ fn measure_occurrence<S: JoinStore>(
                     if matches!(
                         candidate.document.language.as_str(),
                         "javascript" | "typescript"
-                    ) && candidate.name.as_deref() == Some("constructor") =>
+                    ) && candidate.lookup_key.as_deref() == Some("constructor") =>
                 {
                     matches!(kind, 9 | 26)
                 }
@@ -1383,7 +1415,8 @@ fn join_call<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
                         && r.range == *primary
                 })
         }) {
-            let dispatch = classify_dispatch(index, doc, actual, &source, &resolved, resolution)?;
+            let dispatch =
+                classify_dispatch(store, index, doc, actual, &source, &resolved, resolution)?;
             index.put_call_reference(&claim.captured_proof_id, &reference.candidate_ids[0])?;
             store.reserve_operation(operation, || {
                 staged::sizes::sum(&[
@@ -1416,7 +1449,8 @@ fn join_call<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
 }
 
 /// How the measured call `actual` dispatches to its resolved target.
-fn classify_dispatch<I: DocumentJoinState>(
+fn classify_dispatch<S: JoinStore, I: DocumentJoinState>(
+    store: &S,
     index: &I,
     doc: &native::DocumentKey,
     actual: &native::Call,
@@ -1424,13 +1458,20 @@ fn classify_dispatch<I: DocumentJoinState>(
     resolved: &Option<semantic::Target>,
     resolution: semantic::Resolution,
 ) -> Result<semantic::Dispatch> {
-    // #470: only an exact, resolved internal target of this language is classified.
+    // #470: only an exact, resolved internal target of this language is classified. JavaScript
+    // and TypeScript are one language (#2005), unless a JavaScript file stands beside the target's.
     let dispatch = match resolved {
         Some(semantic::Target::Internal {
             syntax_id,
             document,
             ..
-        }) if resolution == semantic::Resolution::Resolved && document.language == doc.language => {
+        }) if resolution == semantic::Resolution::Resolved
+            && crate::semantic_records::language_group(&doc.language)
+                .contains(&document.language.as_str())
+            && !(doc.language == "javascript"
+                && document.language == "typescript"
+                && has_javascript_twin(store, doc, &document.path)?) =>
+        {
             match call_shape(&doc.language, actual, source) {
                 CallShape::Other => semantic::Dispatch::Unknown,
                 shape => call_dispatch(

@@ -81,6 +81,7 @@ The list is a **name match, not proof**. Read each native caller's `bindingMatch
     that it includes in `paths`: without it, the reason can change to `unreadSource`.
   - `closureTarget`: ask about the function that contains the closure, if there is one.
   - `noFileSelected`: change `paths` so that they include a file in the function's language.
+    JavaScript and TypeScript count as one language here.
   - `basisNotPinned`: ask again with the first page's `basis` as `expectedBasis`, or start again
     at offset 0.
 - `gapCandidates` names each file once, at its first place (`path` and `line`): search the rest

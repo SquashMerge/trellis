@@ -6,6 +6,7 @@ fn anchor(outcome: SemanticOutcome) -> SemanticAnchor {
         call_id: None,
         type_role: true,
         direct: false,
+        constructor: false,
         outcome,
         basis_site: false,
         provenance_id: "proof".into(),

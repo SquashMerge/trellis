@@ -122,6 +122,15 @@ pub(super) trait JoinFacts {
     fn charge_reference_work(&self, _units: usize) -> Result<()> {
         Ok(())
     }
+    /// [`crate::indexer_ts::ambient_ranges`] of a TypeScript document, parsed once.
+    fn ambient_ranges(
+        &self,
+        document: &native::DocumentKey,
+    ) -> Result<std::rc::Rc<[std::ops::Range<usize>]>>;
+    /// Whether the captured revision has a document of `caller`'s language at `path`, on
+    /// whichever side of a rejoin this store is. For a document that a delta inherits, its
+    /// base's capture counts too (#2005).
+    fn captured_with(&self, caller: &native::DocumentKey, path: &str) -> Result<bool>;
     /// Source bytes of one document.
     fn bytes_of(&self, document: &native::DocumentKey) -> Result<Option<Bytes<'_>>>;
     /// Documents of the revision that have source bytes, in key order.

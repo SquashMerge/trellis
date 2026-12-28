@@ -71,6 +71,15 @@ impl JoinFacts for Metered<'_, '_> {
     fn source_set_id(&self) -> &str {
         self.inner.source_set_id()
     }
+    fn ambient_ranges(
+        &self,
+        document: &native::DocumentKey,
+    ) -> Result<std::rc::Rc<[std::ops::Range<usize>]>> {
+        self.inner.ambient_ranges(document)
+    }
+    fn captured_with(&self, caller: &native::DocumentKey, path: &str) -> Result<bool> {
+        self.inner.captured_with(caller, path)
+    }
     fn join(
         &self,
         document: &native::DocumentKey,

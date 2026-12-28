@@ -372,6 +372,7 @@ mod tests {
                 call_id: Some(call.id.clone()),
                 type_role: false,
                 direct: true,
+                constructor: false,
                 outcome: SemanticOutcome::Boundary,
                 basis_site: true,
                 provenance_id: "boundary".into(),

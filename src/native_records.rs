@@ -283,6 +283,21 @@ pub struct Call {
     pub provenance_id: Arc<str>,
 }
 impl Declaration {
+    /// Whether this is what `new` runs in JavaScript or TypeScript: a method named
+    /// `constructor`, unless it is static. The name can be written with escapes.
+    pub(crate) fn is_js_constructor(&self) -> bool {
+        self.kind == "method"
+            && self.lookup_key.as_deref() == Some("constructor")
+            && !self.header.modifiers.iter().any(|word| word == "static")
+            && matches!(&*self.document.language, "javascript" | "typescript")
+    }
+
+    /// Whether this is a constructor written directly in `class`, of the same file.
+    pub(crate) fn is_constructor_of(&self, class: &Declaration) -> bool {
+        self.is_js_constructor()
+            && self.ancestors.split_last() == Some((&class.key, class.ancestors.as_slice()))
+    }
+
     /// Gives each of the row's lists its length as capacity (#1406). A decoded list grows
     /// from four slots, and most hold one or two.
     pub(crate) fn shrink_to_fit(&mut self) {

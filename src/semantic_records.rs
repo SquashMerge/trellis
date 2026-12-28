@@ -684,6 +684,18 @@ pub fn language_order(language: &str) -> Option<usize> {
     LANGUAGE_ORDER.iter().position(|name| *name == language)
 }
 
+/// The languages whose code can use a declaration written in `language` by name. JavaScript and
+/// TypeScript are one language here (#2005).
+pub(crate) fn language_group(language: &str) -> &'static [&'static str] {
+    match language {
+        "javascript" | "typescript" => &["javascript", "typescript"],
+        "java" => &["java"],
+        "python" => &["python"],
+        "rust" => &["rust"],
+        _ => &[],
+    }
+}
+
 /// The stable identity of a provenance row (#1310, owner ruling 2026-11-24): a rejoined row's
 /// raw proof and evidence kind, else its literal ID. Unlike a rejoined row's provenance ID, which
 /// also hashes the reading native revision (Decision 0021 D2), it does not change with the

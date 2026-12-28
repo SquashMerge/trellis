@@ -26,6 +26,8 @@ and the producer rows.
 | Place | A full row has `document`, `range` and `lines`. A compact row has `line`, and `path` unless `callerLookupKey` already names the file. |
 | `callerLookupKey`, `callerRole`, `inClosure` | As for a call. A use at the top level of a file has no `callerLookupKey` (null in a full row). |
 
+*Amended by [#2005: calls between JavaScript and TypeScript, and `new` of a class](2005-callers-js-ts.md).*
+
 - **Order:** calls and other references first, imports last. Within each group, production code
   comes before tests, then the order is path and position. It is the same on every page.
 - Only evidence that is `fresh` gives `use` rows. A native call listed above isn't repeated as a

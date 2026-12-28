@@ -65,6 +65,7 @@ fn bound(outcome: impl Fn(&Snapshot) -> SemanticOutcome, freshness: &str) -> Sna
             call_id: None,
             type_role: false,
             direct: false,
+            constructor: false,
             outcome: outcome.clone(),
             basis_site: false,
             provenance_id: "proof".into(),

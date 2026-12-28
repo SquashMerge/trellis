@@ -465,6 +465,9 @@ impl EvidenceResponse {
                     &subject.document.path,
                     hex::encode(id),
                     index,
+                    crate::semantic_records::language_group(&subject.document.language)
+                        .iter()
+                        .find(|&&language| language != subject.document.language),
                 ));
             }
         }
@@ -475,7 +478,7 @@ impl EvidenceResponse {
                   AND r.target_language=s.value->>1 AND r.target_path=s.value->>2
                 CROSS JOIN semantic_payloads rp ON rp.payload_id=r.payload_id
                 CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.path=rp.path
-                  AND p.language=rp.language AND p.source_set=s.value->>0 AND p.language=s.value->>1",
+                  AND p.language=rp.language AND p.source_set=s.value->>0 AND p.language IN (s.value->>1,s.value->>5)",
             GraphDirection::Callees => "SELECT s.value->>4 AS subject, r.rowid AS fact_row, p.* FROM json_each(?3) s
                 JOIN payloads p ON p.source_set=s.value->>0 AND p.language=s.value->>1 AND p.path=s.value->>2
                 JOIN semantic_producer_references r ON r.payload_id=p.payload_id AND r.owner_id=unhex(s.value->>3)",
@@ -1886,7 +1889,7 @@ impl EvidenceResponse {
         }
         // #1972: from the callers proven here to those whose binding names another declaration.
         // The sort is stable, so inside a group the ranked order stays.
-        let selected = &facts.relation.selected.selected.declaration.syntax_id;
+        let selected = &facts.relation.own_targets;
         let mut rows: Vec<_> = std::mem::take(&mut facts.relation.calls)
             .into_iter()
             .zip(bound)
@@ -3617,6 +3620,9 @@ pub struct McpIncomingCallWithLines {
 #[derive(Clone)]
 pub struct McpIncomingWithLines {
     pub selected: McpDeclarationWithLines,
+    /// The declarations a call of the selected one can be bound to: itself and, for a JavaScript
+    /// or TypeScript class, the constructors written in it, which `new` is resolved to (#2005).
+    pub own_targets: Vec<String>,
     pub calls: Vec<McpIncomingCallWithLines>,
     pub same_name_declarations: u64,
     /// Per language (java, rust, python, javascript): selected, complete,
@@ -3694,7 +3700,7 @@ thread_local! {
 fn external_agrees_for_tests(
     bindings: &mut super::semantic_display::SemanticCalls<'_>,
     call: &crate::native_records::Call,
-    selected: &str,
+    selected: &[String],
 ) -> Result<()> {
     use super::semantic_display::BindingMatch;
     INCOMING_EXTERNAL_FAST.with(|count| count.set(count.get() + 1));
@@ -3775,6 +3781,23 @@ impl EvidenceResponse {
             }))
     }
 
+    /// See [`McpIncomingWithLines::own_targets`].
+    fn own_targets(&self, chosen: &Declaration, selected: &ReadRevision) -> Result<Vec<String>> {
+        let mut own = vec![chosen.syntax_id.clone()];
+        if chosen.kind == "type"
+            && matches!(&*chosen.document.language, "javascript" | "typescript")
+            && let Some(scope) = v8_native_scope_for(&self.db, &chosen.document, selected)?
+        {
+            own.extend(
+                read_native_declarations_v8(&self.db, &scope, None, true)?
+                    .into_iter()
+                    .filter(|d| d.is_constructor_of(chosen))
+                    .map(|d| d.syntax_id),
+            );
+        }
+        Ok(own)
+    }
+
     /// The selected bindings of `producer`, or of the default one, decide which callers are
     /// left out.
     fn mcp_incoming_scan(
@@ -3797,34 +3820,40 @@ impl EvidenceResponse {
             return Ok(None);
         };
         let selected_key = &owner.declaration.document;
+        // #2005: JavaScript and TypeScript are searched as one language.
+        let languages = crate::semantic_records::language_group(&selected_key.language);
+        let searched = |key: &DocumentKey| {
+            key.source_set_id == selected_key.source_set_id
+                && languages.contains(&key.language.as_str())
+        };
+        // The other of the two, for the statements below; null matches nothing.
+        let other_language = languages
+            .iter()
+            .find(|&&language| language != selected_key.language);
         let source_paths = sources
             .map(|sources| {
                 sources
                     .iter()
-                    .filter(|key| {
-                        key.source_set_id == selected_key.source_set_id
-                            && key.language == selected_key.language
-                    })
+                    .filter(|key| searched(key))
                     .map(|key| &key.path)
                     .collect::<Vec<_>>()
             })
             .map(|paths| serde_json::to_string(&paths))
             .transpose()?;
         let mut scope_counts = [[0_u64; 5]; 5];
-        let Some(language_index) = crate::semantic_records::language_order(&selected_key.language)
-        else {
-            return Err(self.corrupt_evidence("store_unavailable: invalid selected language"));
-        };
         let keys = self.db.prepare(
-            "SELECT path FROM revision_documents m JOIN native_source_sets s ON s.id=?2 WHERE m.revision_id=?1 AND m.language=?3 ORDER BY path"
-        )?.query_map(params![selected.key, selected_key.source_set_id, selected_key.language], |r| r.get::<_, String>(0))?
+            "SELECT language,path FROM revision_documents m JOIN native_source_sets s ON s.id=?2 WHERE m.revision_id=?1 AND m.language IN (?3,?4) ORDER BY path"
+        )?.query_map(params![selected.key, selected_key.source_set_id, selected_key.language, other_language], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut scopes = BTreeMap::new();
         let mut coverages = BTreeMap::new();
-        for path in keys {
+        for (language, path) in keys {
+            let Some(language_index) = crate::semantic_records::language_order(&language) else {
+                return Err(self.corrupt_evidence("store_unavailable: invalid selected language"));
+            };
             let key = DocumentKey {
                 source_set_id: selected_key.source_set_id.clone(),
-                language: selected_key.language.clone(),
+                language,
                 path,
             };
             let scope = v8_native_scope_for(&self.db, &key, &selected)?
@@ -3899,6 +3928,7 @@ impl EvidenceResponse {
         let mut owner_lines = selected_source.item(&owner.declaration.range)?;
         owner_lines.stable_lookup_key =
             self.mcp_checked_lookup_key(&selected, &owner.declaration, selected_source)?;
+        let own_targets = self.own_targets(&owner.declaration, &selected)?;
         let mut calls = Vec::new();
         let mut same_name_declarations = 0;
         let mut bound_elsewhere_omitted = 0_u64;
@@ -3912,9 +3942,7 @@ impl EvidenceResponse {
         };
         if let Some(lookup) = owner.declaration.lookup_key.as_deref() {
             let keep = |key: &DocumentKey| {
-                key.source_set_id == selected_key.source_set_id
-                    && key.language == selected_key.language
-                    && sources.is_none_or(|sources| sources.contains(key))
+                searched(key) && sources.is_none_or(|sources| sources.contains(key))
             };
             let rust = selected_key.language == "rust";
             // #1795: each gap document's cause, and the documents searched, for `textual`.
@@ -3933,7 +3961,11 @@ impl EvidenceResponse {
         let mut bindings = Some(super::semantic_display::SemanticCalls::new(
             &self.db, &selected, producer,
         )?)
-        .filter(|reader| reader.selection.producer(&selected_key.language).is_some());
+        .filter(|reader| {
+            languages
+                .iter()
+                .any(|language| reader.selection.producer(language).is_some())
+        });
         if let Some(lookup) = owner.declaration.lookup_key.as_deref() {
             // Count declarations across every eligible selected version, not calls.
             for (version, scope) in &scopes {
@@ -3957,7 +3989,7 @@ impl EvidenceResponse {
                 "SELECT EXISTS(SELECT 1 FROM revision_documents m
                  JOIN native_version_calls c ON c.vid=m.vid
                  JOIN native_source_sets s ON s.id=?2
-                  WHERE m.revision_id=?1 AND m.language=?3
+                  WHERE m.revision_id=?1 AND m.language IN (?3,?6)
                     AND c.callee_lookup_key=?4
                     AND (?5 IS NULL OR m.path IN (SELECT value FROM json_each(?5)))
                     AND c.language<>m.language)",
@@ -3966,7 +3998,8 @@ impl EvidenceResponse {
                     selected_key.source_set_id,
                     selected_key.language,
                     lookup,
-                    source_paths
+                    source_paths,
+                    other_language
                 ],
                 |r| r.get(0),
             )?;
@@ -3991,6 +4024,7 @@ impl EvidenceResponse {
                 selected_key.path,
                 directory,
                 source_paths,
+                other_language,
             ])?;
             let mut loaded = BTreeMap::new();
             // #724 review: rows are fetched one at a time, after the deadline check. SQLite's
@@ -4072,7 +4106,7 @@ impl EvidenceResponse {
                     && bindings.certainly_external(call)? == Some(true)
                 {
                     #[cfg(feature = "test-support")]
-                    external_agrees_for_tests(bindings, call, &owner.declaration.syntax_id)?;
+                    external_agrees_for_tests(bindings, call, &own_targets)?;
                     points_elsewhere_omitted += 1;
                     kept.proven_elsewhere.extend(callee_place(call));
                     continue;
@@ -4081,8 +4115,7 @@ impl EvidenceResponse {
                 if let Some(bindings) = bindings.as_mut()
                     && let Some(bound) = bindings.call(call)?
                 {
-                    let selected_id = &owner.declaration.syntax_id;
-                    if bound.bound_elsewhere(selected_id) {
+                    if bound.bound_elsewhere(&own_targets) {
                         bound_elsewhere_omitted += 1;
                         kept.proven_elsewhere.extend(callee_place(call));
                         continue;
@@ -4090,7 +4123,7 @@ impl EvidenceResponse {
                     // #1638: the binding proves another target. The projection labels a
                     // listed caller with this same test (#994).
                     if bound.proves_target()
-                        && super::semantic_display::BindingMatch::of(Some(&bound), selected_id)
+                        && super::semantic_display::BindingMatch::of(Some(&bound), &own_targets)
                             == super::semantic_display::BindingMatch::PointsElsewhere
                     {
                         points_elsewhere_omitted += 1;
@@ -4147,6 +4180,7 @@ impl EvidenceResponse {
                 selected: owner,
                 source: owner_lines,
             },
+            own_targets,
             calls,
             same_name_declarations,
             scope: scope_counts,
@@ -4159,7 +4193,9 @@ impl EvidenceResponse {
 }
 
 /// The selected same-name candidate relation of incoming calls, ranked.
-/// `?7` is a JSON array of caller document paths to keep, or null for all of them.
+/// `?7` is a JSON array of caller document paths to keep, or null for all of them. `?3` and `?8`
+/// are the languages searched as one (#2005), the second null when there is only one. They are
+/// plain values: with a subquery for them SQLite starts from the documents, not from the name.
 pub(crate) const RANKED_INCOMING_CALLS: &str = "
     SELECT v.id,c.id,c.owner_syntax_id,m.path,d.role,c.ordinal
     FROM native_version_calls c
@@ -4167,7 +4203,7 @@ pub(crate) const RANKED_INCOMING_CALLS: &str = "
     JOIN document_versions v ON v.vid=c.vid
     JOIN native_source_sets s ON s.id=?2
     JOIN native_version_declarations d ON d.vid=c.vid AND d.syntax_id=c.owner_syntax_id
-    WHERE c.language=?3 AND c.callee_lookup_key=?4
+    WHERE c.language IN (?3,?8) AND c.callee_lookup_key=?4
       AND m.language=c.language
       AND (?7 IS NULL OR m.path IN (SELECT value FROM json_each(?7)))
       AND m.coverage_selected=1 AND m.coverage_state IN ('complete','partial')
@@ -6542,12 +6578,14 @@ pub(crate) mod explore_semantic_tests {
                 .unwrap();
             let bound = semantic.call(1);
             assert_eq!(
-                BindingMatch::of(bound, &root.syntax_id),
+                BindingMatch::of(bound, std::slice::from_ref(&root.syntax_id)),
                 BindingMatch::PointsElsewhere,
                 "{freshness}"
             );
             assert!(
-                bound.is_some_and(|bound| !bound.bound_elsewhere(&root.syntax_id)),
+                bound.is_some_and(
+                    |bound| !bound.bound_elsewhere(std::slice::from_ref(&root.syntax_id))
+                ),
                 "{freshness}"
             );
         }

@@ -1,4 +1,5 @@
 //! TypeScript grammar choice and syntax-category policy for the native extractor.
+use std::ops::Range;
 use tree_sitter::{Language, Node};
 
 /// The TSX grammar for a `.tsx` path, otherwise the TypeScript grammar. The language is
@@ -15,6 +16,37 @@ pub(crate) fn grammar(path: &str) -> Language {
 /// match is case-sensitive, like the extension match that admits the document.
 pub(crate) fn declaration_only(path: &str) -> bool {
     path.ends_with(".d.ts") || path.ends_with(".d.mts") || path.ends_with(".d.cts")
+}
+
+/// The parts of a TypeScript source that only declare what other code implements: each
+/// `declare …`, also `declare global { … }`, and what the parser couldn't read.
+pub(crate) fn ambient_ranges(path: &str, text: &[u8]) -> anyhow::Result<Vec<Range<usize>>> {
+    // Most files have none, and need no parse.
+    if !text.windows(7).any(|word| word == b"declare") {
+        return Ok(Vec::new());
+    }
+    let mut parser = crate::measured_parse::parser();
+    parser.set_language(&grammar(path))?;
+    let Some(tree) = parser.parse(text, None) else {
+        return Ok(std::iter::once(0..text.len()).collect());
+    };
+    let mut ranges = Vec::new();
+    let mut cursor = tree.walk();
+    loop {
+        let node = cursor.node();
+        let ambient = node.is_error() || node.kind() == "ambient_declaration";
+        if ambient {
+            ranges.push(node.byte_range());
+        }
+        if !ambient && cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return Ok(ranges);
+            }
+        }
+    }
 }
 
 /// The body of a function, method, arrow or generator, or a class static block. A
@@ -146,4 +178,25 @@ pub(crate) fn in_type_context(n: Node<'_>) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod ambient_tests {
+    #[test]
+    fn declarations_and_unreadable_parts_are_ambient() {
+        let text = "declare const a: string;\nfunction cut(){ const b = @@; }\n";
+        let ranges = super::ambient_ranges("cut.ts", text.as_bytes()).unwrap();
+        let body = text.find('{').unwrap()..text.rfind('}').unwrap();
+        let [declared, unreadable @ ..] = &ranges[..] else {
+            panic!("no range");
+        };
+        assert_eq!(declared.start, 0);
+        assert!(!unreadable.is_empty());
+        for range in unreadable {
+            assert!(
+                body.start < range.start && range.end <= body.end,
+                "{ranges:?}"
+            );
+        }
+    }
 }
