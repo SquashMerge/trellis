@@ -275,6 +275,11 @@ fn scalar(text: &str) -> Option<&str> {
         (!text.is_empty()
             && !text.starts_with(['&', '*', '!', '|', '>', '{', '[', '"', '\''])
             && !text.contains(['\\', '"', '\''])
+            && !text.ends_with(':')
+            && !text
+                .as_bytes()
+                .windows(2)
+                .any(|pair| pair[0] == b':' && pair[1].is_ascii_whitespace())
             && !text.chars().any(char::is_control))
         .then_some(text)
     }
@@ -311,7 +316,8 @@ struct Lock {
     entries: Vec<LockEntry>,
     descriptors: BTreeMap<String, usize>,
     importers: BTreeMap<String, usize>,
-    names: BTreeMap<String, BTreeSet<String>>,
+    // Entry IDs share resolutions across grouped descriptors, without duplicating strings.
+    names: BTreeMap<String, BTreeSet<usize>>,
 }
 
 fn parse_lock(bytes: &[u8]) -> Result<Lock, ReasonCode> {
@@ -364,7 +370,7 @@ fn parse_lock(bytes: &[u8]) -> Result<Lock, ReasonCode> {
                         if lock.descriptors.insert(key.to_owned(), id).is_some() {
                             return Err(LockfileSyntax);
                         }
-                        lock.names.entry(name.to_owned()).or_default();
+                        lock.names.entry(name.to_owned()).or_default().insert(id);
                     }
                 }
             }
@@ -440,14 +446,8 @@ fn parse_lock(bytes: &[u8]) -> Result<Lock, ReasonCode> {
     if !matches!(lock.schema, 6 | 8 | 9 | 10) {
         return Err(LockfileSchema);
     }
-    for (key, &index) in &lock.descriptors {
-        let (name, _) = descriptor(key).ok_or(LockfileSyntax)?;
-        let entry = &lock.entries[index];
+    for entry in &lock.entries {
         descriptor(&entry.resolution).ok_or(LockfileSyntax)?;
-        lock.names
-            .entry(name.to_owned())
-            .or_default()
-            .insert(entry.resolution.clone());
     }
     for (index, entry) in lock.entries.iter().enumerate() {
         if let Some((_, path)) = workspace(&entry.resolution)
@@ -620,22 +620,131 @@ fn parse_settings(bytes: &[u8]) -> Result<ReadSettings, ReasonCode> {
 
 #[derive(Default)]
 struct Resolutions {
-    global: BTreeSet<String>,
-    parents: BTreeSet<(String, String)>,
+    global: BTreeMap<String, BTreeSet<Option<String>>>,
+    parents: BTreeMap<String, BTreeSet<(Selector, Selector)>>,
 }
 
 impl Resolutions {
-    fn blocks(&self, parent: &str, name: &str) -> bool {
-        self.global.contains(name) || self.parents.contains(&(parent.to_owned(), name.to_owned()))
+    fn blocks(
+        &self,
+        parent: &Map<String, Value>,
+        entry: Option<&LockEntry>,
+        name: &str,
+        range: Option<&str>,
+    ) -> bool {
+        // Unparented entries exclude the name checkout-wide under L5/L6.
+        self.global.contains_key(name) || self.parent_blocks(parent, entry, name, range)
+    }
+
+    fn parent_blocks(
+        &self,
+        parent: &Map<String, Value>,
+        entry: Option<&LockEntry>,
+        name: &str,
+        range: Option<&str>,
+    ) -> bool {
+        self.parents.get(name).is_some_and(|selectors| {
+            selectors.iter().any(|(from, dependency)| {
+                from.covers_locator(parent, entry) && dependency.covers_descriptor(range)
+            })
+        })
     }
 }
 
-fn resolution_part(text: &str) -> Option<&str> {
-    if package_name(text) {
-        Some(text)
-    } else {
-        descriptor(text).map(|(name, _)| name)
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct Selector {
+    name: String,
+    qualifier: Option<String>,
+}
+
+impl Selector {
+    fn new((name, qualifier): (&str, Option<&str>)) -> Self {
+        Self {
+            name: name.to_owned(),
+            qualifier: qualifier.map(str::to_owned),
+        }
     }
+
+    fn covers_locator(&self, manifest: &Map<String, Value>, entry: Option<&LockEntry>) -> bool {
+        let locator = entry.and_then(|entry| descriptor(&entry.resolution));
+        let manifest_name = text(manifest, "name");
+        let locator_name = locator.map(|(name, _)| name);
+        if manifest_name
+            .zip(locator_name)
+            .is_some_and(|(manifest, locator)| manifest != locator)
+        {
+            return manifest_name == Some(self.name.as_str())
+                || locator_name == Some(self.name.as_str());
+        }
+        let name = manifest_name.or(locator_name);
+        if name.is_some_and(|name| name != self.name) {
+            return false;
+        }
+        let Some(qualifier) = self.qualifier.as_deref() else {
+            return true;
+        };
+        let Some((_, reference)) = locator else {
+            return true;
+        };
+        if let Some(path) = qualifier.strip_prefix("workspace:")
+            && !matches!(path, "*" | "^" | "~")
+            && (path == "." || relative_path(path, false))
+        {
+            return qualifier == reference;
+        }
+        if qualifier.strip_prefix("npm:").is_some_and(exact_version) {
+            return qualifier == reference;
+        }
+        if exact_version(qualifier) {
+            return reference.strip_prefix("npm:") == Some(qualifier);
+        }
+        // Ranges, plugin protocols and missing locator evidence cannot prove noncoverage.
+        true
+    }
+
+    fn covers_descriptor(&self, range: Option<&str>) -> bool {
+        let (Some(qualifier), Some(range)) = (self.qualifier.as_deref(), range) else {
+            return true;
+        };
+        if qualifier == range {
+            return true;
+        }
+        if qualifier.starts_with("workspace:") || qualifier.starts_with("npm:") {
+            return false;
+        }
+        if let Some(range) = range.strip_prefix("npm:")
+            && !qualifier.contains(':')
+        {
+            return qualifier == range;
+        }
+        true
+    }
+}
+
+fn selector_parts(value: &str) -> Option<(&str, Option<&str>)> {
+    if package_name(value) {
+        Some((value, None))
+    } else {
+        descriptor(value).map(|(name, qualifier)| (name, Some(qualifier)))
+    }
+}
+
+fn exact_version(value: &str) -> bool {
+    let (version, suffix) = value
+        .split_once(['-', '+'])
+        .map_or((value, None), |(version, suffix)| (version, Some(suffix)));
+    let mut parts = version.split('.');
+    (0..3).all(|_| {
+        parts
+            .next()
+            .is_some_and(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    }) && parts.next().is_none()
+        && suffix.is_none_or(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+        })
 }
 
 fn resolutions(root: &Map<String, Value>) -> Result<Resolutions, ReasonCode> {
@@ -647,31 +756,33 @@ fn resolutions(root: &Map<String, Value>) -> Result<Resolutions, ReasonCode> {
     for key in entries.keys() {
         // Yarn's selector is either a descriptor, or parent/descriptor. A scoped
         // identifier's slash is not a separator, nor is a slash in the range.
-        let mut candidates = Vec::new();
-        if let Some(name) = resolution_part(key) {
-            candidates.push((None, name));
-        }
+        let mut candidate = selector_parts(key).map(|selector| (None, selector));
         for (index, _) in key.match_indices('/') {
             let (left, right) = (&key[..index], &key[index + 1..]);
-            if let (Some(parent), Some(name)) = (resolution_part(left), resolution_part(right)) {
-                candidates.push((Some(parent), name));
+            if let (Some(parent), Some(selector)) = (selector_parts(left), selector_parts(right)) {
+                candidate = Some((Some(parent), selector));
+                break;
             }
         }
         // Prefer a parent selector to a descriptor whose range contains the separator.
-        let (parent, name) = candidates
-            .iter()
-            .find(|(parent, _)| parent.is_some())
-            .or_else(|| candidates.first())
-            .copied()
-            .ok_or(ReasonCode::ResolutionsUnreadable)?;
+        let (parent, selector) = candidate.ok_or(ReasonCode::ResolutionsUnreadable)?;
         if key.contains(['\\', '\0']) || key.chars().any(char::is_whitespace) || key.contains("//")
         {
             return Err(ReasonCode::ResolutionsUnreadable);
         }
+        let selector = Selector::new(selector);
         if let Some(parent) = parent {
-            result.parents.insert((parent.to_owned(), name.to_owned()));
+            result
+                .parents
+                .entry(selector.name.clone())
+                .or_default()
+                .insert((Selector::new(parent), selector));
         } else {
-            result.global.insert(name.to_owned());
+            result
+                .global
+                .entry(selector.name)
+                .or_default()
+                .insert(selector.qualifier);
         }
     }
     Ok(result)
@@ -754,6 +865,11 @@ fn entry_count(links: &Links) -> usize {
     links.declared.values().map(BTreeMap::len).sum::<usize>()
         + links.single.len()
         + links.root_declared.len()
+        + links
+            .root_fallback_denied
+            .values()
+            .map(Vec::len)
+            .sum::<usize>()
         + links.mentions.values().map(Vec::len).sum::<usize>()
         + links.boundaries.len()
         + links.symlinks.len()
@@ -790,6 +906,7 @@ fn build(inputs: &Inputs<'_>, settings: &mut WorkspaceLinkSettings) -> Result<Li
     let mut hoisting =
         settings.yarn.nm_hoisting_limits.is_some() || settings.yarn.nm_self_references.is_some();
     let mut budget = MAX_MEMBER_BYTES;
+    let mut settings_names = BTreeSet::new();
     for member in &members {
         if !relative_path(member, false) {
             return Err(MemberManifestUnreadable);
@@ -800,6 +917,9 @@ fn build(inputs: &Inputs<'_>, settings: &mut WorkspaceLinkSettings) -> Result<Li
                 .as_deref()
                 .and_then(manifest)
                 .ok_or(MemberManifestUnreadable)?;
+            if let Some(name) = text(&value, "name") {
+                settings_names.insert(name.to_ascii_lowercase());
+            }
             manifests.insert((*member).to_owned(), value);
         } else {
             let value = checkout_file(inputs.checkout, &path, MAX_MANIFEST_BYTES.min(budget));
@@ -808,7 +928,12 @@ fn build(inputs: &Inputs<'_>, settings: &mut WorkspaceLinkSettings) -> Result<Li
             }
             // A plan-only member contributes settings, never a target or an importer.
             match value.as_deref().and_then(manifest) {
-                Some(value) => hoisting |= has_hoisting(&value),
+                Some(value) => {
+                    hoisting |= has_hoisting(&value);
+                    if let Some(name) = text(&value, "name") {
+                        settings_names.insert(name.to_ascii_lowercase());
+                    }
+                }
                 None => hoisting = true,
             }
         }
@@ -882,7 +1007,7 @@ fn build(inputs: &Inputs<'_>, settings: &mut WorkspaceLinkSettings) -> Result<Li
     if read
         .extension_names
         .iter()
-        .any(|name| names.contains_key(name))
+        .any(|name| settings_names.contains(name))
     {
         return Err(PackageExtensionsMember);
     }
@@ -891,6 +1016,7 @@ fn build(inputs: &Inputs<'_>, settings: &mut WorkspaceLinkSettings) -> Result<Li
         declared: BTreeMap::new(),
         single: BTreeMap::new(),
         root_declared: BTreeMap::new(),
+        root_fallback_denied: BTreeMap::new(),
         mentions: BTreeMap::new(),
         boundaries: boundaries.iter().cloned().collect(),
         ignore: inputs.ignore.to_vec(),
@@ -925,16 +1051,16 @@ fn build(inputs: &Inputs<'_>, settings: &mut WorkspaceLinkSettings) -> Result<Li
                         && res
                             .iter()
                             .next()
-                            .and_then(|r| workspace(r))
+                            .and_then(|i| workspace(&lock.entries[*i].resolution))
                             .is_some_and(|(n, path)| n != current || path != dir.as_str())
                 })
             {
                 Some(MemberName)
             } else if resolutions.is_none_or(|res| {
                 res.is_empty()
-                    || res
-                        .iter()
-                        .any(|r| workspace(r) != Some((current, dir.as_str())))
+                    || res.iter().any(|i| {
+                        workspace(&lock.entries[*i].resolution) != Some((current, dir.as_str()))
+                    })
             }) {
                 Some(OtherPackage)
             } else if lock.names.contains_key(&types_name(current)) {
@@ -1001,7 +1127,12 @@ fn build(inputs: &Inputs<'_>, settings: &mut WorkspaceLinkSettings) -> Result<Li
                         || settings.yarn.enable_transparent_workspaces == Some(false))
                 {
                     Some(Range)
-                } else if overrides.blocks(text(value, "name").unwrap_or(""), name) {
+                } else if overrides.blocks(
+                    value,
+                    entry,
+                    name,
+                    entry.and_then(|entry| entry.deps.get(name).map(String::as_str)),
+                ) {
                     Some(Resolution)
                 } else if links.single[name] == *importer {
                     Some(RootDeclaration)
@@ -1049,8 +1180,40 @@ fn build(inputs: &Inputs<'_>, settings: &mut WorkspaceLinkSettings) -> Result<Li
             settings.reasons.insert(Reason::name(RootDeclaration, name));
         }
     }
-    if entry_count(&links) > MAX_LINK_ENTRIES {
+    let mut count = entry_count(&links);
+    if count > MAX_LINK_ENTRIES {
         return Err(Limit);
+    }
+    for name in overrides
+        .parents
+        .keys()
+        .filter(|name| links.root_declared.contains_key(*name))
+    {
+        let range = lock
+            .importers
+            .get("")
+            .and_then(|i| lock.entries[*i].deps.get(name))
+            .map(String::as_str);
+        for (importer, manifest) in &manifests {
+            if importer.is_empty() || links.mentions[importer].contains(name) {
+                continue;
+            }
+            let entry = lock.importers.get(importer).map(|i| &lock.entries[*i]);
+            if overrides.parent_blocks(manifest, entry, name, range) {
+                if count == MAX_LINK_ENTRIES {
+                    return Err(Limit);
+                }
+                links
+                    .root_fallback_denied
+                    .entry(importer.clone())
+                    .or_default()
+                    .push(name.clone());
+                count += 1;
+                settings
+                    .reasons
+                    .insert(Reason::pair(Resolution, importer, name));
+            }
+        }
     }
     Ok(links)
 }
@@ -1202,6 +1365,23 @@ mod tests {
         assert_eq!(built.links.as_ref().unwrap().declared["app"][NAME], MEMBER);
     }
 
+    fn name_is_not_authorized(links: &Links, name: &str) {
+        assert!(!links.single.contains_key(name));
+        assert!(!links.root_declared.contains_key(name));
+        assert!(
+            links
+                .declared
+                .values()
+                .all(|pairs| !pairs.contains_key(name))
+        );
+        assert!(
+            links
+                .root_fallback_denied
+                .values()
+                .all(|names| !names.iter().any(|denied| denied == name))
+        );
+    }
+
     fn ported_table_case(id: &str) {
         let fixture = fixture();
         assert_eq!(fixture["cases"].as_array().unwrap().len(), 27);
@@ -1254,12 +1434,48 @@ mod tests {
             case["declared"].as_u64().unwrap() as usize,
             "{id}"
         );
+        match case["scope"].as_str() {
+            Some("checkout") => assert!(built.links.is_none(), "{id}"),
+            Some("name") if case["declared"] == 0 => {
+                let links = built.links.as_ref().unwrap();
+                name_is_not_authorized(links, NAME);
+                assert_eq!(links.single["app"], "app", "{id}");
+            }
+            _ => {}
+        }
+        if case["declared"] == 1 {
+            let links = built.links.as_ref().unwrap();
+            let importer = if case["rootDeclaration"] == true {
+                ""
+            } else {
+                "app"
+            };
+            assert_eq!(
+                links.declared,
+                BTreeMap::from([(
+                    importer.to_owned(),
+                    BTreeMap::from([(NAME.to_owned(), MEMBER.to_owned())]),
+                )]),
+                "{id}"
+            );
+            assert_eq!(links.single[NAME], MEMBER, "{id}");
+            if importer == "app" {
+                assert_eq!(links.single["app"], "app", "{id}");
+            }
+        }
         if let Some(expected) = case["rootDeclared"].as_u64() {
             assert_eq!(
                 built.links.as_ref().unwrap().root_declared.len(),
                 expected as usize,
                 "{id}"
             );
+            if expected == 1 {
+                assert_eq!(
+                    built.links.as_ref().unwrap().root_declared,
+                    BTreeMap::from([(NAME.to_owned(), MEMBER.to_owned())]),
+                    "{id}"
+                );
+            }
         }
         if let Some(expected) = case["reason"].as_str() {
             let reasons = serde_json::to_value(&built.settings.reasons).unwrap();
@@ -1354,6 +1570,65 @@ mod tests {
         ported_table_case("T25");
     }
 
+    fn source_free_extension_refusal(extension: &str) {
+        let mut workspace = Workspace::new();
+        workspace.uncaptured_member("packages/doc", r#"{"name":"guide"}"#);
+        let links = workspace.build().links.unwrap();
+        assert!(!links.single.contains_key("guide"));
+        assert!(!links.mentions.contains_key("packages/doc"));
+        assert!(!links.declared.contains_key("packages/doc"));
+        workspace.settings(extension);
+        checkout_refusal(&workspace, ReasonCode::PackageExtensionsMember);
+    }
+
+    #[test]
+    fn package_extensions_source_free_member_target_disables_table() {
+        source_free_extension_refusal("packageExtensions:\n  \"guide@*\":\n");
+    }
+
+    #[test]
+    fn package_extensions_added_source_free_dependency_disables_table() {
+        source_free_extension_refusal(
+            "packageExtensions:\n  \"outside@*\":\n    dependencies:\n      guide: \"*\"\n",
+        );
+    }
+
+    #[test]
+    fn package_extensions_added_source_free_peer_disables_table() {
+        source_free_extension_refusal(
+            "packageExtensions:\n  \"outside@*\":\n    peerDependencies:\n      guide: \"*\"\n",
+        );
+    }
+
+    #[test]
+    fn source_free_names_do_not_disable_unrelated_extensions_or_create_links() {
+        let mut workspace = Workspace::new();
+        workspace.root_declaration();
+        workspace.uncaptured_member("packages/doc", r#"{"name":"guide"}"#);
+        workspace.settings(
+            "packageExtensions:\n  \"outside@*\":\n    dependencies:\n      unrelated: \"*\"\n",
+        );
+        let links = workspace.build().links.unwrap();
+        assert_eq!(links.declared[""][NAME], MEMBER);
+        assert_eq!(links.root_declared[NAME], MEMBER);
+        assert!(!links.single.contains_key("guide"));
+        assert!(!links.mentions.contains_key("packages/doc"));
+    }
+
+    #[test]
+    fn unreadable_source_free_name_keeps_table_and_conservatively_blocks_fallback() {
+        let mut workspace = Workspace::new();
+        workspace.root_declaration();
+        workspace.uncaptured_member("packages/doc", "{");
+        workspace.settings("packageExtensions:\n  \"guide@*\":\n");
+        let built = workspace.build();
+        let links = built.links.as_ref().unwrap();
+        assert_eq!(links.declared[""][NAME], MEMBER);
+        assert!(links.root_declared.is_empty());
+        assert!(!links.mentions.contains_key("packages/doc"));
+        reason(&built, ReasonCode::Hoisting, None, Some(NAME));
+    }
+
     #[test]
     fn unsupported_lockfile_schema_disables_links() {
         ported_table_case("T15");
@@ -1373,6 +1648,34 @@ mod tests {
             workspace.put("yarn.lock", &format!("{lock}{suffix}"));
             checkout_refusal(&workspace, ReasonCode::LockfileSyntax);
         }
+    }
+
+    #[test]
+    fn unquoted_colon_whitespace_lock_value_disables_links() {
+        let mut workspace = Workspace::new();
+        let lock = workspace
+            .lock()
+            .replace("languageName: unknown", "languageName: node: invalid");
+        workspace.put("yarn.lock", &lock);
+        checkout_refusal(&workspace, ReasonCode::LockfileSyntax);
+    }
+
+    #[test]
+    fn unquoted_colon_whitespace_yarn_path_disables_links() {
+        let mut workspace = Workspace::new();
+        workspace.settings("yarnPath: .yarn/releases/custom.cjs: invalid\n");
+        checkout_refusal(&workspace, ReasonCode::YarnSettingsUnreadable);
+    }
+
+    #[test]
+    fn quoted_colon_whitespace_scalars_remain_readable() {
+        let mut workspace = Workspace::new();
+        let lock = workspace
+            .lock()
+            .replace("languageName: unknown", "languageName: \"node: literal\"");
+        workspace.put("yarn.lock", &lock);
+        workspace.settings("yarnPath: \".yarn/releases/custom.cjs: literal\"\n");
+        app_is_linked(&workspace);
     }
 
     #[test]
@@ -1609,7 +1912,10 @@ mod tests {
             member["name"] = Value::String("@acme/renamed".to_owned());
         });
         let built = workspace.build();
-        assert!(built.links.as_ref().unwrap().single.is_empty());
+        let links = built.links.as_ref().unwrap();
+        name_is_not_authorized(links, NAME);
+        name_is_not_authorized(links, "@acme/renamed");
+        assert_eq!(links.single["app"], "app");
         reason(&built, ReasonCode::MemberName, None, Some("@acme/renamed"));
     }
 
@@ -1730,6 +2036,311 @@ mod tests {
         });
         app_is_linked(&workspace);
         assert_eq!(workspace.build().links.unwrap().single[NAME], MEMBER);
+    }
+
+    fn fallback_workspace() -> Workspace {
+        let mut workspace = Workspace::new();
+        workspace.root_declaration();
+        workspace.change_manifest("package.json", |root| {
+            root["workspaces"] = serde_json::json!(["app", "other", "packages/*"]);
+        });
+        workspace.put("app/package.json", r#"{"name":"app","version":"1.0.0"}"#);
+        workspace.put(
+            "other/package.json",
+            r#"{"name":"other","version":"2.0.0"}"#,
+        );
+        workspace.put("other/index.ts", "export {};\n");
+        workspace.packages.members.push("other".to_owned());
+        let lock = format!(
+            "{}\n\"app@workspace:app\":\n  resolution: \"app@workspace:app\"\n\n\"other@workspace:other\":\n  resolution: \"other@workspace:other\"\n",
+            workspace.lock()
+        );
+        workspace.put("yarn.lock", &lock);
+        workspace
+    }
+
+    fn set_resolution(workspace: &mut Workspace, selector: &str) {
+        workspace.change_manifest("package.json", |root| {
+            root["resolutions"] = serde_json::json!({(selector): "workspace:^"});
+        });
+    }
+
+    #[test]
+    fn parent_specific_resolution_denies_only_the_covered_root_fallback() {
+        let mut workspace = fallback_workspace();
+        let before = workspace.build();
+        assert!(
+            before
+                .links
+                .as_ref()
+                .unwrap()
+                .root_fallback_denied
+                .is_empty()
+        );
+        set_resolution(&mut workspace, "app/@acme/foo");
+        let built = workspace.build();
+        let links = built.links.as_ref().unwrap();
+        assert_eq!(links.declared[""][NAME], MEMBER);
+        assert_eq!(links.root_declared[NAME], MEMBER);
+        assert_eq!(links.single["app"], "app");
+        assert_eq!(
+            links.root_fallback_denied,
+            BTreeMap::from([("app".to_owned(), vec![NAME.to_owned()])])
+        );
+        assert!(!links.root_fallback_denied.contains_key("other"));
+        assert!(links.mentions["app"].is_empty());
+        assert!(links.mentions["other"].is_empty());
+        assert_ne!(before.settings.table_sha256, built.settings.table_sha256);
+        reason(&built, ReasonCode::Resolution, Some("app"), Some(NAME));
+        assert!(!built.settings.reasons.contains(&Reason::pair(
+            ReasonCode::Resolution,
+            "other",
+            NAME,
+        )));
+    }
+
+    #[test]
+    fn qualified_parent_locator_denies_only_the_matching_importer_of_the_same_name() {
+        let mut workspace = fallback_workspace();
+        workspace.put("other/package.json", r#"{"name":"app","version":"2.0.0"}"#);
+        let lock = workspace
+            .lock()
+            .replace("other@workspace:other", "app@workspace:other");
+        workspace.put("yarn.lock", &lock);
+        set_resolution(&mut workspace, "app@workspace:app/@acme/foo");
+        let built = workspace.build();
+        let links = built.links.as_ref().unwrap();
+        assert_eq!(links.root_declared[NAME], MEMBER);
+        assert_eq!(
+            links.root_fallback_denied,
+            BTreeMap::from([("app".to_owned(), vec![NAME.to_owned()])])
+        );
+        assert!(links.mentions["app"].is_empty());
+        assert!(links.mentions["other"].is_empty());
+        reason(&built, ReasonCode::Resolution, Some("app"), Some(NAME));
+    }
+
+    #[test]
+    fn mismatching_qualified_parent_locators_keep_root_fallback() {
+        for selector in [
+            "app@workspace:elsewhere/@acme/foo",
+            "app@npm:1.0.0/@acme/foo",
+            "app@1.0.0/@acme/foo",
+        ] {
+            let mut workspace = fallback_workspace();
+            set_resolution(&mut workspace, selector);
+            let built = workspace.build();
+            let links = built.links.as_ref().unwrap();
+            assert_eq!(links.root_declared[NAME], MEMBER, "{selector}");
+            assert_eq!(links.single["app"], "app", "{selector}");
+            assert!(links.root_fallback_denied.is_empty(), "{selector}");
+            assert!(!built.settings.reasons.contains(&Reason::pair(
+                ReasonCode::Resolution,
+                "app",
+                NAME,
+            )));
+        }
+    }
+
+    #[test]
+    fn undecidable_parent_qualifier_coverage_denies_root_fallback() {
+        for selector in [
+            "app@npm:^1.0.0/@acme/foo",
+            "app@workspace:*/@acme/foo",
+            "app@plugin:unknown/@acme/foo",
+        ] {
+            let mut workspace = fallback_workspace();
+            set_resolution(&mut workspace, selector);
+            let built = workspace.build();
+            let links = built.links.as_ref().unwrap();
+            assert_eq!(links.root_declared[NAME], MEMBER, "{selector}");
+            assert_eq!(links.root_fallback_denied["app"], [NAME], "{selector}");
+            assert!(!links.root_fallback_denied.contains_key("other"));
+            reason(&built, ReasonCode::Resolution, Some("app"), Some(NAME));
+        }
+    }
+
+    #[test]
+    fn missing_parent_locator_evidence_denies_qualified_root_fallback() {
+        let mut workspace = fallback_workspace();
+        let lock = workspace.lock().replace(
+            "\n\"app@workspace:app\":\n  resolution: \"app@workspace:app\"\n",
+            "",
+        );
+        workspace.put("yarn.lock", &lock);
+        set_resolution(&mut workspace, "app@workspace:elsewhere/@acme/foo");
+        let built = workspace.build();
+        let links = built.links.as_ref().unwrap();
+        assert_eq!(links.root_declared[NAME], MEMBER);
+        assert_eq!(links.root_fallback_denied["app"], [NAME]);
+        assert!(!links.root_fallback_denied.contains_key("other"));
+        reason(&built, ReasonCode::Resolution, Some("app"), Some(NAME));
+    }
+
+    #[test]
+    fn disagreeing_parent_identity_evidence_cannot_authorize_root_fallback() {
+        let mut workspace = fallback_workspace();
+        workspace.change_manifest("app/package.json", |app| {
+            app["name"] = Value::String("renamed".to_owned());
+        });
+        set_resolution(&mut workspace, "app@workspace:elsewhere/@acme/foo");
+        let built = workspace.build();
+        let links = built.links.as_ref().unwrap();
+        assert_eq!(links.root_declared[NAME], MEMBER);
+        assert_eq!(links.root_fallback_denied["app"], [NAME]);
+        assert!(!links.root_fallback_denied.contains_key("other"));
+        reason(&built, ReasonCode::Resolution, Some("app"), Some(NAME));
+    }
+
+    #[test]
+    fn dependency_selector_qualifiers_use_the_root_declaration_range_for_fallback() {
+        for (selector, denied) in [
+            ("app/@acme/foo@workspace:^", true),
+            ("app/@acme/foo@workspace:*", false),
+            ("app/@acme/foo@npm:^1.0.0", false),
+            ("app/@acme/foo@plugin:unknown", true),
+        ] {
+            let mut workspace = fallback_workspace();
+            set_resolution(&mut workspace, selector);
+            let links = workspace.build().links.unwrap();
+            assert_eq!(links.root_declared[NAME], MEMBER, "{selector}");
+            assert_eq!(
+                links.root_fallback_denied.contains_key("app"),
+                denied,
+                "{selector}"
+            );
+            assert!(!links.root_fallback_denied.contains_key("other"));
+        }
+    }
+
+    #[test]
+    fn unparented_resolution_blocks_all_root_fallback_without_denials() {
+        let mut workspace = fallback_workspace();
+        set_resolution(&mut workspace, NAME);
+        let built = workspace.build();
+        let links = built.links.as_ref().unwrap();
+        assert_eq!(links.single[NAME], MEMBER);
+        assert_eq!(links.single["app"], "app");
+        assert!(links.root_declared.is_empty());
+        assert!(links.root_fallback_denied.is_empty());
+        assert!(links.declared.is_empty());
+        reason(&built, ReasonCode::Resolution, Some(""), Some(NAME));
+    }
+
+    fn declaring_fallback_importer() -> Workspace {
+        let mut workspace = fallback_workspace();
+        workspace.change_manifest("app/package.json", |app| {
+            app["dependencies"] = serde_json::json!({(NAME): "workspace:^"});
+        });
+        let lock = workspace.lock().replace(
+            "  resolution: \"app@workspace:app\"\n",
+            "  resolution: \"app@workspace:app\"\n  dependencies:\n    \"@acme/foo\": \"workspace:^\"\n",
+        );
+        workspace.put("yarn.lock", &lock);
+        workspace
+    }
+
+    #[test]
+    fn covered_declaring_importer_loses_only_its_pair_not_a_fallback_denial() {
+        let mut workspace = declaring_fallback_importer();
+        app_is_linked(&workspace);
+        set_resolution(&mut workspace, "app@workspace:app/@acme/foo@workspace:^");
+        let built = workspace.build();
+        let links = built.links.as_ref().unwrap();
+        assert_eq!(links.declared[""][NAME], MEMBER);
+        assert!(!links.declared.contains_key("app"));
+        assert!(links.root_fallback_denied.is_empty());
+        assert_eq!(links.mentions["app"], [NAME]);
+        assert_eq!(links.root_declared[NAME], MEMBER);
+        assert_eq!(links.single["app"], "app");
+        reason(&built, ReasonCode::Resolution, Some("app"), Some(NAME));
+    }
+
+    #[test]
+    fn mismatching_qualified_resolution_keeps_a_declaring_importers_pair() {
+        for selector in [
+            "app@workspace:elsewhere/@acme/foo@workspace:^",
+            "app@workspace:app/@acme/foo@workspace:*",
+        ] {
+            let mut workspace = declaring_fallback_importer();
+            set_resolution(&mut workspace, selector);
+            app_is_linked(&workspace);
+            assert!(
+                workspace
+                    .build()
+                    .links
+                    .unwrap()
+                    .root_fallback_denied
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn mentioned_names_never_gain_root_fallback_denials() {
+        for field in ["peerDependencies", "optionalDependencies"] {
+            let mut workspace = fallback_workspace();
+            workspace.change_manifest("app/package.json", |app| {
+                app[field] = serde_json::json!({(NAME): "unsupported"});
+            });
+            set_resolution(&mut workspace, "app/@acme/foo");
+            let links = workspace.build().links.unwrap();
+            assert_eq!(links.root_declared[NAME], MEMBER);
+            assert_eq!(links.mentions["app"], [NAME]);
+            assert!(!links.declared.contains_key("app"));
+            assert!(links.root_fallback_denied.is_empty());
+        }
+    }
+
+    #[test]
+    fn fallback_denials_are_sorted_distinct_and_counted_at_the_exact_table_limit() {
+        let mut workspace = fallback_workspace();
+        workspace.packages.members.push("packages/bar".to_owned());
+        workspace.put("packages/bar/package.json", r#"{"name":"@acme/bar"}"#);
+        workspace.put("packages/bar/index.ts", "export {};\n");
+        workspace.change_manifest("package.json", |root| {
+            root["devDependencies"]["@acme/bar"] = Value::String("workspace:^".to_owned());
+            root["resolutions"] = serde_json::json!({
+                "app/@acme/foo": "workspace:^",
+                "app@workspace:app/@acme/foo": "workspace:^",
+                "app/@acme/bar": "workspace:^",
+            });
+        });
+        let lock = workspace.lock().replace(
+            "    \"@acme/foo\": \"workspace:^\"\n",
+            "    \"@acme/foo\": \"workspace:^\"\n    \"@acme/bar\": \"workspace:^\"\n",
+        );
+        workspace.put(
+            "yarn.lock",
+            &format!(
+                "{lock}\n\"@acme/bar@workspace:^, @acme/bar@workspace:packages/bar\":\n  resolution: \"@acme/bar@workspace:packages/bar\"\n"
+            ),
+        );
+        let built = workspace.build();
+        let links = built.links.as_ref().unwrap();
+        assert_eq!(links.root_fallback_denied["app"], ["@acme/bar", NAME]);
+        assert_eq!(links.root_fallback_denied.len(), 1);
+        for (importer, names) in &links.root_fallback_denied {
+            assert!(workspace.packages.members.contains(importer));
+            assert!(
+                names
+                    .iter()
+                    .all(|name| links.root_declared.contains_key(name))
+            );
+        }
+        let count = entry_count(links);
+        let mut without_denials = links.clone();
+        without_denials.root_fallback_denied.clear();
+        assert_eq!(count, entry_count(&without_denials) + 2);
+        workspace.ignore = vec![(
+            String::new(),
+            vec!["out/".to_owned(); MAX_LINK_ENTRIES - count - 1],
+        )];
+        let links = workspace.build().links.unwrap();
+        assert_eq!(entry_count(&links), MAX_LINK_ENTRIES);
+        assert_eq!(links.root_fallback_denied["app"], ["@acme/bar", NAME]);
+        workspace.ignore[0].1.push("out/".to_owned());
+        checkout_refusal(&workspace, ReasonCode::Limit);
     }
 
     #[test]
@@ -1962,11 +2573,16 @@ mod tests {
             r#"{"name":"@acme/foo","version":""}"#,
         );
         app_is_linked(&workspace);
+        let links = workspace.build().links.unwrap();
+        assert_eq!(links.single[NAME], MEMBER);
+        assert_eq!(links.single["app"], "app");
         workspace.change_manifest("packages/foo/package.json", |member| {
             member["version"] = Value::String(String::new());
         });
         let built = workspace.build();
-        assert!(built.links.as_ref().unwrap().single.is_empty());
+        let links = built.links.as_ref().unwrap();
+        name_is_not_authorized(links, NAME);
+        assert_eq!(links.single["app"], "app");
         reason(&built, ReasonCode::Nonunique, None, Some(NAME));
     }
 
@@ -1989,6 +2605,41 @@ mod tests {
             parse_lock(duplicate.as_bytes()).err(),
             Some(ReasonCode::LockfileSyntax)
         );
+    }
+
+    #[test]
+    fn grouped_descriptors_share_one_long_resolution_without_allocation_amplification() {
+        let mut workspace = Workspace::new();
+        let keys: Vec<_> = (0..64)
+            .map(|index| format!("external-{index}@npm:^1"))
+            .collect();
+        let resolution = format!("external@npm:{}", "x".repeat(4096));
+        let lock = format!(
+            "{}\n\"{}\":\n  resolution: \"{resolution}\"\n",
+            workspace.lock(),
+            keys.join(", "),
+        );
+        let parsed = parse_lock(lock.as_bytes()).unwrap();
+        assert_eq!(parsed.entries.len(), 3);
+        let shared = &parsed.entries[2].resolution;
+        assert_eq!(shared, &resolution);
+        for index in 0..64 {
+            let entries = &parsed.names[&format!("external-{index}")];
+            assert_eq!(entries, &BTreeSet::from([2]));
+            assert!(std::ptr::eq(
+                &parsed.entries[*entries.first().unwrap()].resolution,
+                shared
+            ));
+        }
+        let owned_resolution_bytes: usize = parsed
+            .entries
+            .iter()
+            .map(|entry| entry.resolution.len())
+            .sum();
+        assert!(owned_resolution_bytes < lock.len());
+        workspace.put("yarn.lock", &lock);
+        app_is_linked(&workspace);
+        assert_eq!(workspace.build().links.unwrap().single["app"], "app");
     }
 
     #[test]
