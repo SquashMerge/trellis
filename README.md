@@ -86,8 +86,8 @@ is not part of the Licensed Work: bundled fonts keep their own SIL OFL licenses 
 the Feature Factory fixtures (`tests/fixtures/extraction/inputs/feature-factory/` and
 `tests/fixtures/extraction/feature-factory.*`) carry their original project's terms, the
 Candle/Voyage embedding adaptation retains its [upstream terms](src/search_embed/licenses/README.md),
-and the libgit2 parts in the `trellis` executable have the notices in
-[THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES).
+and the software inside the released executables has its notices in the `THIRD-PARTY-NOTICES` file of
+each release package ([how it is made](docs/releases.md#license-notices)).
 
 ## Documentation
 
