@@ -850,6 +850,10 @@ impl ResidentOwner {
         let mut st = core.lock();
         loop {
             if st.unmonitored {
+                // A cancelled run ends here too: it uses no batch command (#2001).
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(Refusal::Cancelled);
+                }
                 return Err(Refusal::StartFailed("monitor".to_owned()));
             }
             if st.closed {
