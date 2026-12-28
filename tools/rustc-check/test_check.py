@@ -228,7 +228,7 @@ WRONG = {
         ("two proven calls in another order", on(0, lambda d: d.rows.reverse()), "out of order"),
         ("two references in another order", lambda o, a: Page(a).rows.__setitem__(*{2: (1, {"type": "references", "row": REFERENCES[1]}),
                                                                                   4: (0, {"type": "references", "row": REFERENCES[0]})}.get(o, (0, Page(a).rows[0]))), "out of order"),
-        ("no word of what the unproven calls say", lambda o, a: Page(a).completeness.pop("unprovenBindings"), "it says None"),
+        ("no word of what the unproven calls say", lambda o, a: Page(a).completeness.pop("unprovenBindings"), "it says nothing"),
         ("another word of it", count(unprovenBindings={"pointsHere": 42}), "its unproven calls are"),
         ("a count of zero", count(unprovenBindings={"noTarget": 1, "stale": 0}), "its unproven calls are"),
         ("a call before one that is proven", lambda o, a: o == 0 and Page(a).rows.reverse() or o == 2 and Page(a).rows.reverse(), "out of order"),
@@ -792,8 +792,9 @@ class Pages(unittest.TestCase):
         with self.assertRaisesRegex(Broken, "says there are more calls"):
             complete(on(0, lambda d: d.completeness.update(truncated=True)))
         # Without an unproven call, nothing is said of them, not even as an empty count.
-        with self.assertRaisesRegex(Broken, "its unproven calls are {}"):
-            complete(count(unprovenBindings={}))
+        for empty in ({}, None):
+            with self.subTest(empty=empty), self.assertRaisesRegex(Broken, "its unproven calls are {}"):
+                complete(count(unprovenBindings=empty))
 
     def test_a_caller_of_another_function(self):
         """#1783: it is listed while its binding proves nothing, and left out once that is proven."""
@@ -821,6 +822,21 @@ class Pages(unittest.TestCase):
         for tag, reason, group in (("boundHere", "none", "boundHere"), ("pointsHere", "dispatch", "pointsHere"), ("pointsElsewhere", "dispatch", "pointsElsewhere"),
                                    ("noTarget", "missingEvidence", "noTarget"), ("pointsHere", "ambiguous", "noTarget"), ("pointsElsewhere", "ambiguous", "noTarget")):
             self.assertEqual(check.Asker.group("incoming_call", {"bindingMatch": tag, "boundaryReason": reason}), group)
+
+    def test_a_count_is_a_number(self):
+        """Every count of a page, with the value it has here: `true` is no 1, and a count that isn't there has no key."""
+        causes = [{"cause": "name", "count": True}, {"cause": "unverifiedInclude", "count": 1}]
+        ways = {
+            "unprovenSites": count(unprovenSites=True), "unverifiedIncludes": count(unverifiedIncludes=True), "a cause": count(causes=causes),
+            "unprovenMentions": count(unprovenMentions=True), "gapCandidateCount": count(gapCandidateCount=True), "noTarget": count(unprovenBindings={"noTarget": True}),
+            "a float": count(boundSites=2.0), "gapDocuments": count(gapDocuments=2.0), "macroText": count(macroText=None), "unreadSource": count(unreadSource=None),
+            "included": count(included=None), "a row's label": on(2, lambda d: d.counts["bindingMatches"].update(noTarget=True)),
+            "pointsElsewhereOmitted": lambda o, a: Page(a).counts.update(pointsElsewhereOmitted=True), "boundElsewhereOmitted": lambda o, a: Page(a).counts.update(boundElsewhereOmitted=None),
+            "the other uses": header(total=False), "filesNotChecked": header(filesNotChecked=True), "offset": on(0, lambda d: d.page.update(offset=False)),
+            "total": lambda o, a: Page(a).page.update(total=5.0), "nextOffset": on(0, lambda d: d.page.update(nextOffset=2.0))}
+        for what, change in ways.items():
+            with self.subTest(what), self.assertRaisesRegex(Broken, "not a count"):
+                asker(change).callers("s")
 
     def test_the_order_in_a_group(self):
         """#1972 for the calls, #1690 for the producer's rows and #1966 for the other uses: each list here is in order, and no two of its rows can change places."""

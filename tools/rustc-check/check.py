@@ -261,6 +261,14 @@ NUMBERED = ("unprovenMentions", "unreadSource", "included", "macroText")
 SPELLED = ("name", "alias", "literal", "bounds")
 
 
+def counts(said, *needed, optional=()):
+    """The numbers in `said`: all the needed ones, and the optional ones whose key is there. Python takes `True` for 1, and JSON doesn't."""
+    found = {field: said[field] for field in (*needed, *(field for field in optional if field in said))}
+    if odd := {field: n for field, n in found.items() if type(n) is not int or n < 0}:
+        raise Broken(f"not a count: {odd}")
+    return found
+
+
 class Asker:
     """Reads an answer, every page at one pin, and checks each page's own numbers.
 
@@ -603,6 +611,19 @@ class Asker:
             references[key] = reference(item)
 
     @staticmethod
+    def numbers(meta):
+        """Every count that a page gives is one. `following` does the same for those of its rows."""
+        completeness = meta["completeness"]
+        counts(completeness, "boundSites", "unprovenSites", "gapDocuments", "unverifiedIncludes", optional=(*NUMBERED, "gapCandidateCount"))
+        for cause in completeness["causes"]:
+            counts(cause, "count")
+        if isinstance(kinds := completeness.get("unprovenBindings"), dict):
+            counts(kinds, *kinds)
+        counts(meta["bindingMatches"], *compare.BINDINGS)
+        counts(meta, optional=("boundElsewhereOmitted", "pointsElsewhereOmitted"))
+        counts(meta["uses"], "total", optional=("filesNotChecked",))
+
+    @staticmethod
     def steady(before, meta, total):
         """What each page says of the whole list: all of its summary, but the prose and whether more calls follow."""
         now = {k: v for k, v in meta["completeness"].items() if k not in ("note", "truncated")}
@@ -615,6 +636,7 @@ class Asker:
     def following(offset, page, size):
         """The next page's offset. Pages must follow each other without a gap."""
         after = page["nextOffset"]
+        counts(page, "offset", "total", *(["nextOffset"] if after is not None else []))
         if page["offset"] != offset or after is not None and (after != offset + size or not size):
             raise Broken(f"a page of {size} rows from {page['offset']} to {after}, asked for {offset}")
         if after is not None and after >= page["total"]:
@@ -636,6 +658,7 @@ class Asker:
             calls, producer_calls, others, elsewhere = ([t["row"] for t in tagged if t["type"] == kind] for kind in KINDS)
             meta, completeness = native["incoming"], native["incoming"]["completeness"]
             cited = section["meta"]["referenceProvenance"] or []
+            self.numbers(meta)
             self.counted(symbol, self.rows(symbol, native, calls, rows), meta)
             self.produced_calls(symbol, producer_calls, cited, made)
             self.references(symbol, others, cited, references)
@@ -668,8 +691,9 @@ class Asker:
                          f"ones, but its pages hold {bound} and {len(rows) - bound}")
         # The calls that prove nothing, by why (#1946). One that names a function, and isn't in that group for a dispatch, is `stale`.
         kinds = collections.Counter(row["group"] if row["group"] == row["binding"] else "stale" for row in rows.values() if row["binding"] != "boundHere")
-        if completeness.get("unprovenBindings") != (dict(kinds) or None):
-            raise Broken(f"{symbol}: its unproven calls are {dict(kinds)}, and it says {completeness.get('unprovenBindings')}")
+        # Without one, the field isn't there at all.
+        if completeness.get("unprovenBindings", ABSENT) != (dict(kinds) or ABSENT):
+            raise Broken(f"{symbol}: its unproven calls are {dict(kinds)}, and it says {completeness.get('unprovenBindings', 'nothing')}")
         if causes.keys() - CAUSES or len(causes) != len(completeness["causes"]) or sum(causes.values()) != completeness["gapDocuments"]:
             raise Broken(f"{symbol}: {completeness['gapDocuments']} documents with gaps, and causes {causes}")
         includes = completeness["unverifiedIncludes"]

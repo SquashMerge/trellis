@@ -178,7 +178,7 @@ and from the causes that the answer gives for its files, so no page can say it o
 `gaps` wins over `listed`, and without a reason the status is `complete`. The reasons come in this order, and their numbers
 are there only with them. A list can have other reasons too, but not here: the check asks about named functions, at one
 pin and without `paths`. `unprovenBindings` must count the unproven calls by what their rows say (#1946), and is left out when
-there are none. A cause that the table doesn't have stops the run.
+there are none. Every count must be a whole number: `true` isn't 1, and `null` isn't a field left out. A cause that the table doesn't have stops the run.
 
 The rows come in seven groups: proven calls, producer calls, calls that point here, calls without a target, calls that point
 elsewhere, producer references, and other uses with imports last. Within a group, the calls that Trellis measured go by role,
