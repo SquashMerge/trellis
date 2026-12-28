@@ -1525,7 +1525,7 @@ fn cross_member_fixtures() -> Vec<CrossMemberFixture> {
             "packages/a/nested",
             "../tsconfig.json",
             "nested/types/**/*.d.ts",
-            "types/**/*.d.ts",
+            "../nested/types/**/*.d.ts",
         ),
         (
             "child-first",
