@@ -1,6 +1,10 @@
 //! Plan-time Yarn workspace links. No package manager or installed tree is consulted.
 
-use super::package_projects::{Plan, v2::Links};
+use super::package_projects::{
+    Plan,
+    v2::{Links, PathKind},
+};
+use crate::capture::{Capture, CapturePathKind};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -14,6 +18,7 @@ const MAX_SETTINGS_BYTES: usize = 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_MEMBER_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LINK_ENTRIES: usize = 65_536;
+const MAX_RELIED_ON: usize = 262_144;
 const DEPENDENCIES: [&str; 3] = ["dependencies", "devDependencies", "optionalDependencies"];
 const MENTIONS: [&str; 4] = [
     "dependencies",
@@ -221,6 +226,72 @@ fn relative_path(path: &str, root: bool) -> bool {
             && path
                 .split('/')
                 .all(|part| !part.is_empty() && part != "." && part != ".."))
+}
+
+/// L8 checks only checkout-local misses. L7a's installed-package slots are never
+/// proved by checkout absence, even when no node_modules directory exists.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "relied-on verification is wired in slice 4")
+)]
+pub(crate) fn check_relied_on(capture: &Capture, relied_on: &[(String, PathKind)]) -> bool {
+    check_relied_on_with_limit(capture, relied_on, MAX_RELIED_ON)
+}
+
+fn check_relied_on_with_limit(
+    capture: &Capture,
+    relied_on: &[(String, PathKind)],
+    maximum: usize,
+) -> bool {
+    if relied_on.len() > maximum {
+        return false;
+    }
+    let qualification = capture.path_qualification();
+    relied_on.iter().all(|(path, kind)| {
+        relative_path(path, false)
+            && !path.split('/').any(|part| part == "node_modules")
+            && qualification.allows_missing(
+                path,
+                match kind {
+                    PathKind::File => CapturePathKind::File,
+                    PathKind::Folder => CapturePathKind::Folder,
+                },
+            )
+            && checkout_missing(capture.physical_root(), path, *kind)
+    })
+}
+
+fn checkout_missing(root: &Path, relative: &str, kind: PathKind) -> bool {
+    let mut path = root.to_owned();
+    if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+        return false;
+    }
+    let mut parts = relative.split('/').peekable();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
+        };
+        let folder = parts.peek().is_some() || kind == PathKind::Folder;
+        if meta.is_dir() {
+            if parts.peek().is_none() {
+                return false;
+            }
+        } else if meta.is_file() && folder {
+            // A real, readable file proves this directory (and anything below it)
+            // absent. A symlink, special file or failed open proves nothing.
+            return std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&path)
+                .and_then(|file| file.metadata())
+                .is_ok_and(|meta| meta.is_file());
+        } else {
+            return false;
+        }
+    }
+    false
 }
 
 fn confined_yarn_path(path: &str) -> bool {
@@ -1223,6 +1294,293 @@ fn types_name(name: &str) -> String {
         "@types/{}",
         name.strip_prefix('@').unwrap_or(name).replace('/', "__")
     )
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+    use crate::{indexer::IndexOptions, model::CancelFlag};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use tempfile::TempDir;
+
+    struct Checkout(TempDir);
+
+    impl Checkout {
+        fn new() -> Self {
+            let checkout = Self(tempfile::tempdir().unwrap());
+            checkout.put("anchor.ts", b"export {};\n");
+            checkout
+        }
+
+        fn put(&self, relative: &str, bytes: &[u8]) {
+            let path = self.0.path().join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+
+        fn capture(&self) -> Capture {
+            self.capture_with_options(|_| {})
+        }
+
+        fn capture_with_options(&self, change: impl FnOnce(&mut IndexOptions)) -> Capture {
+            let mut options = IndexOptions::new(self.0.path().to_owned());
+            change(&mut options);
+            Capture::admit(&options, &CancelFlag::default(), &|_| {}).unwrap()
+        }
+    }
+
+    fn check(capture: &Capture, path: &str, kind: PathKind) -> bool {
+        check_relied_on(capture, &[(path.to_owned(), kind)])
+    }
+
+    fn has_source(capture: &Capture, path: &str) -> bool {
+        capture.files.iter().any(|file| file.path == path)
+    }
+
+    #[test]
+    fn capture_and_relied_on_use_same_decision() {
+        let checkout = Checkout::new();
+        checkout.put(".ignore", b"omitted*/\n");
+        checkout.put("omitted-present/index.ts", b"export {};\n");
+        checkout.put("included/index.ts", b"export {};\n");
+        let capture = checkout.capture();
+        assert!(!has_source(&capture, "omitted-present/index.ts"));
+        assert!(has_source(&capture, "included/index.ts"));
+
+        // Both probes are physically absent. Only capture's rule can distinguish
+        // them; a metadata-only checker would incorrectly accept the second.
+        assert!(check(&capture, "included-missing", PathKind::Folder));
+        assert!(!check(&capture, "omitted-missing", PathKind::Folder));
+        assert!(!check(&capture, "omitted-present/index.ts", PathKind::File));
+        assert!(!check(&capture, "included/index.ts", PathKind::File));
+
+        // An ordinary file's suffix cannot turn its parent into a folder probe.
+        assert!(check(&capture, "included/absent.ts", PathKind::File));
+        assert!(!check(&capture, "dist/absent.ts", PathKind::File));
+        assert!(!check(&capture, ".hidden/absent.ts", PathKind::File));
+    }
+
+    #[test]
+    fn ignore_whitelist_precedence_is_shared() {
+        let checkout = Checkout::new();
+        checkout.put(".ignore", b"!parent/visible.ts\n!.hidden.ts\nprobe*/\n");
+        checkout.put(".gitignore", b"parent/visible.ts\n.hidden.ts\n");
+        checkout.put("parent/.ignore", b"!probe-allowed/\n");
+        checkout.put("parent/.gitignore", b"visible.ts\nprobe-allowed/\n");
+        checkout.put("parent/visible.ts", b"export {};\n");
+        checkout.put(".hidden.ts", b"export {};\n");
+        checkout.put("parent/probe-allowed/index.ts", b"export {};\n");
+        checkout.put("parent/probe-blocked/index.ts", b"export {};\n");
+        let capture = checkout.capture();
+        assert!(has_source(&capture, "parent/visible.ts"));
+        assert!(has_source(&capture, ".hidden.ts"));
+        assert!(has_source(&capture, "parent/probe-allowed/index.ts"));
+        assert!(!has_source(&capture, "parent/probe-blocked/index.ts"));
+        assert!(check(
+            &capture,
+            "parent/probe-allowed/absent.ts",
+            PathKind::File
+        ));
+        assert!(!check(
+            &capture,
+            "parent/probe-blocked/absent.ts",
+            PathKind::File
+        ));
+        assert!(!check(&capture, ".hidden.ts", PathKind::File));
+
+        // Verification must use the captured bytes, not reload live ignore files.
+        checkout.put("parent/.ignore", b"probe-allowed/\n!probe-blocked/\n");
+        assert!(check(
+            &capture,
+            "parent/probe-allowed/absent.ts",
+            PathKind::File
+        ));
+        assert!(!check(
+            &capture,
+            "parent/probe-blocked/absent.ts",
+            PathKind::File
+        ));
+    }
+
+    #[test]
+    fn dotfile_probe_is_checked_as_file() {
+        let checkout = Checkout::new();
+        checkout.put("member/index.ts", b"export {};\n");
+        checkout.put("member/.ignore", b".ts/\n");
+        let capture = checkout.capture();
+        for path in ["member/.ts", "member/.d.ts", "member/.tsx"] {
+            assert!(check(&capture, path, PathKind::File), "{path}");
+            assert!(!check(&capture, path, PathKind::Folder), "{path}");
+        }
+        checkout.put("member/.ts", b"export {};\n");
+        let capture = checkout.capture();
+        assert!(!has_source(&capture, "member/.ts"));
+        assert!(!check(&capture, "member/.ts", PathKind::File));
+    }
+
+    #[test]
+    fn dotted_directory_is_checked_as_folder() {
+        let checkout = Checkout::new();
+        checkout.put(".ignore", b"x_types.gen/\n");
+        checkout.put("x_types.gen.ts", b"export {};\n");
+        checkout.put("index.web.tsx", b"export {};\n");
+        let capture = checkout.capture();
+        assert!(has_source(&capture, "x_types.gen.ts"));
+        assert!(has_source(&capture, "index.web.tsx"));
+        assert!(!check(&capture, "x_types.gen", PathKind::Folder));
+        assert!(check(&capture, "x_types.gen", PathKind::File));
+        assert!(check(&capture, "index.web", PathKind::Folder));
+    }
+
+    #[test]
+    fn existing_file_proves_folder_missing() {
+        let checkout = Checkout::new();
+        checkout.put("candidate", b"not a directory\n");
+        let capture = checkout.capture();
+        assert!(check(&capture, "candidate", PathKind::Folder));
+        assert!(check(&capture, "candidate/absent.ts", PathKind::File));
+        assert!(!check(&capture, "candidate", PathKind::File));
+    }
+
+    #[test]
+    fn existing_folder_does_not_prove_file_missing() {
+        let checkout = Checkout::new();
+        checkout.put("candidate/index.ts", b"export {};\n");
+        let capture = checkout.capture();
+        assert!(!check(&capture, "candidate", PathKind::File));
+        assert!(!check(&capture, "candidate", PathKind::Folder));
+        assert!(check(&capture, "candidate/absent.ts", PathKind::File));
+    }
+
+    #[test]
+    fn symlink_or_skipped_path_repeats() {
+        let checkout = Checkout::new();
+        checkout.put("real/index.ts", b"export {};\n");
+        symlink("real", checkout.0.path().join("linked")).unwrap();
+        symlink("absent", checkout.0.path().join("dangling")).unwrap();
+        symlink("real/index.ts", checkout.0.path().join("linked.ts")).unwrap();
+        checkout.put("oversized.ts", &[b'x'; 64]);
+        checkout.put("invalid.ts", &[0xff]);
+        checkout.put("package.json", &[b'x'; 64]);
+        let capture = checkout.capture_with_options(|options| {
+            options.max_file_bytes = 32;
+            options.max_config_bytes = 32;
+        });
+        assert_eq!(
+            capture.bytes(&capture.physical_root().join("package.json")),
+            Some(crate::skipped_config::PLACEHOLDER)
+        );
+        assert!(!check(&capture, "package.json", PathKind::File));
+        assert!(!check(&capture, "package.json", PathKind::Folder));
+        for path in ["linked", "dangling", "linked.ts"] {
+            assert!(!check(&capture, path, PathKind::File), "{path}");
+            assert!(!check(&capture, path, PathKind::Folder), "{path}");
+            assert!(!check(
+                &capture,
+                &format!("{path}/absent.ts"),
+                PathKind::File
+            ));
+        }
+        for path in ["oversized.ts", "invalid.ts"] {
+            assert!(capture.files.iter().any(|file| {
+                file.path == path
+                    && crate::skipped_source::skipped(&file.language, &file.text).is_some()
+            }));
+            assert!(!check(&capture, path, PathKind::File));
+            assert!(!check(&capture, path, PathKind::Folder));
+            assert!(!check(
+                &capture,
+                &format!("{path}/absent.ts"),
+                PathKind::File
+            ));
+        }
+
+        checkout.put("unreadable", b"not a directory\n");
+        std::fs::set_permissions(
+            checkout.0.path().join("unreadable"),
+            std::fs::Permissions::from_mode(0o0),
+        )
+        .unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(!check(&capture, "unreadable", PathKind::Folder));
+            assert!(!check(&capture, "unreadable/absent.ts", PathKind::File));
+        }
+    }
+
+    #[test]
+    fn nonregular_path_is_not_missing_proof() {
+        let checkout = Checkout::new();
+        let fifo = std::ffi::CString::new(
+            checkout
+                .0
+                .path()
+                .join("candidate")
+                .as_os_str()
+                .as_encoded_bytes(),
+        )
+        .unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let _socket =
+            std::os::unix::net::UnixListener::bind(checkout.0.path().join("socket")).unwrap();
+        let capture = checkout.capture();
+        for path in ["candidate", "socket"] {
+            assert!(!check(&capture, path, PathKind::File), "{path}");
+            assert!(!check(&capture, path, PathKind::Folder), "{path}");
+            assert!(!check(
+                &capture,
+                &format!("{path}/absent.ts"),
+                PathKind::File
+            ));
+        }
+    }
+
+    #[test]
+    fn relied_on_node_modules_path_fails() {
+        let checkout = Checkout::new();
+        let capture = checkout.capture();
+        for path in [
+            "node_modules",
+            "node_modules/pkg/index.ts",
+            "member/node_modules/@scope/pkg",
+            "member/node_modules/@types/scope__pkg/index.d.ts",
+        ] {
+            assert!(!check(&capture, path, PathKind::File), "{path}");
+            assert!(!check(&capture, path, PathKind::Folder), "{path}");
+        }
+        assert!(check(
+            &capture,
+            "not_node_modules/absent.ts",
+            PathKind::File
+        ));
+        for path in [
+            "",
+            "/outside.ts",
+            "../outside.ts",
+            "a/../b",
+            "a//b",
+            "./a",
+            "a/",
+            "a\\b",
+            "a\0b",
+        ] {
+            assert!(!check(&capture, path, PathKind::File), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn relied_on_limit_repeats() {
+        assert_eq!(MAX_RELIED_ON, 262_144);
+        let checkout = Checkout::new();
+        let capture = checkout.capture();
+        let paths = [
+            ("a.ts".to_owned(), PathKind::File),
+            ("b.gen".to_owned(), PathKind::Folder),
+            ("c/.ts".to_owned(), PathKind::File),
+        ];
+        assert!(check_relied_on(&capture, &paths));
+        assert!(check_relied_on_with_limit(&capture, &paths[..2], 2));
+        assert!(!check_relied_on_with_limit(&capture, &paths, 2));
+    }
 }
 
 #[cfg(test)]
@@ -2493,7 +2851,7 @@ mod tests {
             &" ".repeat(crate::skipped_config::CONFIG_INPUT_MAX_BYTES as usize + 1),
         );
         checkout_refusal(&workspace, ReasonCode::MemberManifestUnreadable);
-        assert!(manifest(&[b'[', b'[', b'[']).is_none());
+        assert!(manifest(b"[[[").is_none());
         assert!(manifest(&[0xff]).is_none());
     }
 
