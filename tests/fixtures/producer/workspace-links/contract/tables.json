@@ -49,6 +49,7 @@
         },
         "single": {"@acme/a": "packages/a", "@acme/b": "packages/b"},
         "rootDeclared": {"@acme/b": "packages/b"},
+        "rootFallbackDenied": {},
         "mentions": {"": ["@acme/b"], "packages/a": ["@acme/b"]},
         "boundaries": ["packages/a/nested"],
         "ignore": [["", ["dist/", "!src/", "dist/"]], ["packages/b", ["generated/"]]],
@@ -73,6 +74,7 @@
         },
         "single": {"@acme/a": "packages/a", "@acme/b": "packages/b"},
         "rootDeclared": {"@acme/b": "packages/b"},
+        "rootFallbackDenied": {},
         "mentions": {"": ["@acme/b"], "packages/a": ["@acme/b"]},
         "boundaries": ["packages/a/nested"],
         "ignore": [["", ["dist/", "!src/", "dist/"]], ["packages/b", ["generated/"]]],
@@ -82,6 +84,35 @@
     }
   },
   "logicalEntries": 16,
+  "rootFallbackCases": [
+    {
+      "id": "covered-and-uncovered",
+      "resolution": "@acme/a/@acme/b",
+      "rootDeclared": {"@acme/b": "packages/b"},
+      "rootFallbackDenied": {"packages/a": ["@acme/b"]},
+      "mentions": {},
+      "requested": ["packages/a", "packages/c"],
+      "allowed": ["packages/c"]
+    },
+    {
+      "id": "unparented",
+      "resolution": "@acme/b",
+      "rootDeclared": {},
+      "rootFallbackDenied": {},
+      "mentions": {},
+      "requested": ["packages/a", "packages/c"],
+      "allowed": []
+    },
+    {
+      "id": "declaring-importer",
+      "resolution": "@acme/a/@acme/b",
+      "rootDeclared": {"@acme/b": "packages/b"},
+      "rootFallbackDenied": {},
+      "mentions": {"packages/a": ["@acme/b"]},
+      "requested": ["packages/a", "packages/c"],
+      "allowed": ["packages/c"]
+    }
+  ],
   "files": {
     ".yarnrc.yml": "nodeLinker: node-modules\n",
     "package.json": "{\"name\":\"workspace-links-contract\",\"private\":true,\"workspaces\":[\"packages/*\"],\"dependencies\":{\"@acme/b\":\"workspace:*\"}}\n",

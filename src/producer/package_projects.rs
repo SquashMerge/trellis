@@ -89,6 +89,7 @@ pub(crate) mod v2 {
         pub declared: BTreeMap<String, BTreeMap<String, String>>,
         pub single: BTreeMap<String, String>,
         pub root_declared: BTreeMap<String, String>,
+        pub root_fallback_denied: BTreeMap<String, Vec<String>>,
         pub mentions: BTreeMap<String, Vec<String>>,
         pub boundaries: Vec<String>,
         pub ignore: Vec<(String, Vec<String>)>,

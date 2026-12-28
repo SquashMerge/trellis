@@ -62,7 +62,7 @@ Plugins don't stop the table.
 
 **Documented limit:** links can still cost a package. If a linked project that is kept reads an outside file through a link, such as TypeScript's own library, a later package with the same name and version is skipped by R8, even if it uses no links itself. There is no second run for that case.
 
-**L6. Names not declared.** Only if the **root** declares the name, the importer's manifest doesn't mention it, and there is no `nmHoistingLimits`, `nmSelfReferences` or `installConfig.hoistingLimits` anywhere. A member that imports itself falls under the same rule.
+**L6. Names not declared.** Only if the **root** declares the name, the importer's manifest doesn't mention it, and there is no `nmHoistingLimits`, `nmSelfReferences` or `installConfig.hoistingLimits` anywhere. A `resolutions` entry for the name blocks the link for every importer it covers. The planner omits blocked pairs from declaring importers' `declared` lists. For an undeclared name in `rootDeclared`, a parent-specific entry goes in `rootFallbackDenied` for each covered importer, including any importer whose coverage cannot be decided. An entry without a parent blocks the name for everyone. A member that imports itself falls under the same rule.
 
 **L7. The import.** Only an import whose text names the member is linked. An entry of `imports` in `package.json` isn't: with `"#target": ["@acme/bar", "@acme/foo"]`, TypeScript takes the first package it finds, and in the run's copy a missing one would silently pass the choice on. TypeScript's resolver decides. The result counts only if the chosen file was reached through the member and lies in it, and every path it missed before is proven missing. The lockfile must have no `@types` package for the name, an alias included. This applies to every linked name: TypeScript looks for `packages/app/node_modules/@types/acme__foo` before it reaches the member's link in the root, even if the member is written in TypeScript.
 
@@ -130,7 +130,7 @@ Plugins don't stop the table.
 
 The driver and its command are those of #1873. Table version 2 has all fields of version 1 and one more, `links`, which is `null` if there are no links. With links and no candidates, the driver still runs. All faults in `links` count as a bad table: exit code 2 before any output. Paths follow version 1's rules, lists are sorted and hold each entry once.
 
-`links` holds at most 65,536 entries. Nested ones count: each importer–name pair, each name, each path and each line of an ignore file is one. With more, the plan has no links, and the reason is `limit`.
+`links` holds at most 65,536 entries. Nested ones count: each importer–name pair (including each fallback denial), each name, each path and each line of an ignore file is one. With more, the plan has no links, and the reason is `limit`. The sorted fallback denials are part of plan identity along with the other fields.
 
 | `links` | Type | Meaning |
 |---|---|---|
@@ -138,6 +138,7 @@ The driver and its command are those of #1873. Table version 2 has all fields of
 | `declared` | importer → name → member | L5; the importer `""` is the root |
 | `single` | name → member | names with one package in the lockfile and no `@types` package (L4, L7), also names that no pair declares |
 | `rootDeclared` | name → member | names that L6 allows |
+| `rootFallbackDenied` | importer → sorted unique names | parent-specific exclusions from L6, computed by the planner; the driver checks the map before root fallback. An importer outside `members` or a name absent from `rootDeclared` is a bad table, refused before output with a diagnostic |
 | `mentions` | importer → names | all names in the importer's manifest, for L6 |
 | `boundaries` | paths | folders that are projects of their own (L3) |
 | `ignore` | list of folder and lines | captured ignore files, as hints (L8) |
