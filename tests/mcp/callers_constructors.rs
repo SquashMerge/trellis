@@ -301,7 +301,10 @@ async fn an_overloaded_constructor_has_the_calls_of_its_class() {
     let overloads = overloads["data"]["candidates"].as_array().unwrap();
     assert_eq!(overloads.len(), 3, "{overloads:#?}");
     for overload in overloads {
-        let full = all_calls(&mut session, overload["target"].as_str().unwrap());
+        let full = all_calls(
+            &mut session,
+            overload["identity"]["syntaxId"].as_str().unwrap(),
+        );
         let many: Vec<_> = matches(&full)
             .into_iter()
             .filter(|row| row.starts_with("app/box_ts.ts:28 "))
