@@ -1154,6 +1154,54 @@ fn a_preset_is_not_generated_over_a_source_or_a_reserved_path() {
     assert_eq!(generated(&rules, &format!("worktree/{near}")).bytes, b"{}");
 }
 
+/// #1998 review: behind a linked `node_modules`, two generated configs whose paths differ only
+/// in case, in either order, and a path that a volume can spell in another way.
+#[test]
+fn a_moved_preset_that_a_volume_can_take_for_another_file_is_not_generated() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let preset = "vendor/deps/preset";
+    let at = format!("{preset}/tsconfig.json");
+    write(dir.path(), &format!("{preset}/actual/tsconfig.json"), b"{}");
+    symlink("vendor/deps", dir.path().join("node_modules")).unwrap();
+    let nested = dir.path().join(preset).join("node_modules");
+    fs::create_dir(&nested).unwrap();
+    symlink("../actual", nested.join("base")).unwrap();
+    // On a volume that ignores case, the link is there already.
+    let _ = symlink("../actual", nested.join("BASE"));
+    let base = br#"{"extends":"./node_modules/base/tsconfig.json"}"#;
+    write(dir.path(), &at, base);
+    let local = format!("{preset}/tsconfig.local.json");
+    let root = format!(r#"{{"extends":["preset","./{local}"]}}"#);
+    let files: [(&str, &[u8]); 2] = [
+        ("tsconfig.json", root.as_bytes()),
+        // Forwarded from `BASE`, which sorts after the preset's own `base`.
+        (local.as_str(), br#"{"extends":"BASE"}"#),
+    ];
+    let (rules, _) = worktree_of(&files, dir.path());
+    assert_eq!(rules.generated, ts_rules().generated);
+    let reason = &rules.omit.last().unwrap().reason;
+    assert!(
+        reason.contains("node_modules/base/tsconfig.json"),
+        "{reason}"
+    );
+
+    // The preset names the decomposed spelling, and the captured config has the composed one.
+    let decomposed = "tsconfig.cafe\u{301}.json";
+    write(dir.path(), &format!("{preset}/{decomposed}"), b"{}");
+    let extends = format!(r#"{{"extends":"./{decomposed}"}}"#);
+    write(dir.path(), &at, extends.as_bytes());
+    let composed = format!("{preset}/tsconfig.caf\u{e9}.json");
+    let files: [(&str, &[u8]); 2] = [
+        ("tsconfig.json", br#"{"extends":"preset"}"#),
+        (composed.as_str(), b"{}"),
+    ];
+    let (rules, _) = worktree_of(&files, dir.path());
+    assert_eq!(rules.generated, ts_rules().generated);
+    let reason = &rules.omit.last().unwrap().reason;
+    assert!(reason.contains(decomposed), "{reason}");
+}
+
 /// #808 review: a symlink whose real target is outside the checkout's `node_modules` is
 /// refused; one inside it (as pnpm lays packages out) is followed.
 #[test]

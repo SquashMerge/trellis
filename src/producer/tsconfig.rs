@@ -989,29 +989,35 @@ fn resolve_root(
         }
     }
     // Behind a linked `node_modules`, other files can claim the path a config is moved to.
+    // Also where only the case differs, on every platform: a volume can ignore it.
+    let supplied = std::mem::take(&mut chain.files);
+    let keys: Vec<String> = supplied
+        .keys()
+        .map(|place| chain.read_at(place).to_lowercase())
+        .collect();
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    for (place, bytes) in std::mem::take(&mut chain.files) {
+    for ((place, bytes), key) in supplied.into_iter().zip(&keys) {
         let path = chain.read_at(&place);
-        // Also where only the case differs, on every platform: a volume can ignore it.
-        let key = path.to_lowercase();
-        let same = |other: &str| other.to_lowercase() == key;
+        let same = |other: &str| other.to_lowercase() == *key;
         let captured = inputs.config.iter().chain(&inputs.dependencies);
         let mut captured = captured.filter(|file| same(&file.path)).peekable();
         let conflict = if path == place.path {
             None
+        } else if !path.is_ascii() {
+            Some("the name has characters that a volume can spell in more than one way")
+        } else if keys.iter().filter(|other| *other == key).count() > 1 {
+            Some("another one of them belongs")
         } else if captured.peek().is_some() {
             if captured.all(|file| file.path == path && file.bytes == bytes) {
                 continue; // The worktree has it already.
             }
             Some("the checkout has another config")
-        } else if language_of_path(Path::new(&key)).is_some() {
+        } else if language_of_path(Path::new(key)).is_some() {
             // The worktree gets every captured source, and this is how capture knows one. The
             // list of them isn't here: every automatic check would read the whole inventory.
             Some("the checkout has a source file")
         } else if chain.needed.iter().any(|at| !at.real && same(&at.path)) {
             Some("a relative path leads, which is left to TypeScript")
-        } else if files.keys().any(|other| same(other)) {
-            Some("another one of them belongs")
         } else {
             None
         };
