@@ -1113,10 +1113,16 @@ fn a_preset_is_not_generated_over_a_source_or_a_reserved_path() {
     write(dir.path(), "local-presets/first/tsconfig.json", b"{}");
     write(dir.path(), &near, b"{}");
     write(dir.path(), &source, b"{}");
+    // Another spelling of the source. A volume that ignores case has one file for both.
+    let alias = format!("{preset}/base.TS");
+    write(dir.path(), &alias, b"{}");
     std::os::unix::fs::symlink("local-presets", dir.path().join("node_modules")).unwrap();
 
     let by_path = format!(r#"{{"extends":["first","preset","./{near}"]}}"#);
+    let by_alias = by_path.replace("base/tsconfig.json", "base/TSCONFIG.json");
     for (extends, root, at) in [
+        ("./base.TS", r#"{"extends":"preset"}"#, &alias),
+        ("base", by_alias.as_str(), &near),
         ("./base.ts", r#"{"extends":"preset"}"#, &source),
         ("./base.ts", r#"{"extends":["first","preset"]}"#, &source),
         ("base", by_path.as_str(), &near),

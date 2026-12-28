@@ -992,29 +992,31 @@ fn resolve_root(
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for (place, bytes) in std::mem::take(&mut chain.files) {
         let path = chain.read_at(&place);
-        let mut captured = inputs.config.iter().chain(&inputs.dependencies);
+        // Also where only the case differs, on every platform: a volume can ignore it.
+        let key = path.to_lowercase();
+        let same = |other: &str| other.to_lowercase() == key;
+        let captured = inputs.config.iter().chain(&inputs.dependencies);
+        let mut captured = captured.filter(|file| same(&file.path)).peekable();
         let conflict = if path == place.path {
             None
-        } else if let Some(file) = captured.find(|file| file.path == path) {
-            if file.bytes == bytes {
+        } else if captured.peek().is_some() {
+            if captured.all(|file| file.path == path && file.bytes == bytes) {
                 continue; // The worktree has it already.
             }
-            Some("the checkout has a config with other content")
-        } else if language_of_path(Path::new(&path)).is_some() {
+            Some("the checkout has another config")
+        } else if language_of_path(Path::new(&key)).is_some() {
             // The worktree gets every captured source, and this is how capture knows one. The
             // list of them isn't here: every automatic check would read the whole inventory.
             Some("the checkout has a source file")
-        } else if chain.needed.contains(&Place {
-            path: path.clone(),
-            real: false,
-        }) {
+        } else if chain.needed.iter().any(|at| !at.real && same(&at.path)) {
             Some("a relative path leads, which is left to TypeScript")
+        } else if files.keys().any(|other| same(other)) {
+            Some("another one of them belongs")
         } else {
             None
         };
-        let other = files.insert(path.clone(), bytes.clone());
-        let twice = other.is_some_and(|other| other != bytes);
-        if let Some(why) = conflict.or(twice.then_some("two of them differ")) {
+        files.insert(path.clone(), bytes);
+        if let Some(why) = conflict {
             let reason = format!(
                 "can't be used: the configs that the root extends need a file at {path}, where {why}; the generated tsconfig.json replaces it"
             );
