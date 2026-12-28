@@ -102,7 +102,7 @@ test("hidden resolved calls leave no lane; nested and collapsed calls preserve e
  const collapsed=await render(view);assert.equal(collapsed.status,"rendered",collapsed.reason);
  const preview=page.locator('.pele-edge-label[data-trellis-step-id="resolved:group"]');
  assert.equal(await preview.getAttribute("data-trellis-preview-call-id"),leaf.callId);
- assert.match(await preview.textContent(),/entry preview/);
+ assert.match(await preview.textContent(),/ · 1 more call collapsed/);
  await page.locator("button.sequence-group-control").click();
  assert.equal(await page.locator(`.pele-edge-label[data-trellis-step-id="${leaf.id}"]`).getAttribute("data-trellis-call-id"),leaf.callId);
  assert.equal(await page.locator(`.pele-note[data-trellis-step-id="${second.id}"]`).getAttribute("data-trellis-call-id"),second.callId);

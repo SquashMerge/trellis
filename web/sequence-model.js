@@ -212,11 +212,14 @@ function compactAnalysis(step) {
 }
 // Compact rows stay near one screen wide; the full label is in the inspector (#558).
 const SEQUENCE_LABEL_LIMIT = 72;
+function sequenceCollapsedSuffix(count) {
+  return ` · ${count} more ${count === 1 ? "call" : "calls"} collapsed`;
+}
 // The row of an arrow (#558): its number and the exact target's name. The
 // lane names the type. The call's source text and evidence are in the inspector and Show all.
 function sequenceArrowLabel(ordinal, target, collapsed, early, limit = SEQUENCE_LABEL_LIMIT, hop = null) {
   const marker = `[${String(ordinal).padStart(3, "0")}]`, name = target.declaration.name || target.label;
-  const suffix = `${collapsed ? ` +${collapsed} calls collapsed (entry preview)` : ""}${early}`;
+  const suffix = `${collapsed ? sequenceCollapsedSuffix(collapsed) : ""}${early}`;
   if (hop && target.kind === "interfaceHandler") {
     // The confidence and the caveat always show; a long path template is cut instead (#853).
     const tail = ` · ${SEQUENCE_HOP_CONFIDENCE[hop.confidence]} · structural match, not proof${suffix}`, method = `${hop.method} `;
@@ -432,4 +435,4 @@ function beginSequenceRender(container) {
   return () => sequenceRenders.get(container) === owner;
 }
 
-window.TrellisSequence = {target:sequenceTarget, hop:sequenceHop, hopLabel:sequenceHopLabel, hopGroups:sequenceHopGroups, interfaceText:sequenceInterfaceText, interfaceSummary:sequenceInterfaceSummary, evidenceLabel:sequenceEvidenceLabel, evidenceSummary:sequenceEvidenceSummary, basisLabel:sequenceBasisLabel, entry:sequenceEntry, earlyReturn:sequenceEarlyReturn, display:sequenceDisplay, beginRender:beginSequenceRender, targetActionLabel:sequenceTargetActionLabel, column:sequenceColumn, laneHeader:sequenceLaneHeader, compactLabel:sequenceCompactLabel, arrowLabel:sequenceArrowLabel, labelLimit:SEQUENCE_LABEL_LIMIT, emptySummary:sequenceEmptySummary, stepColumn:sequenceStepColumn};
+window.TrellisSequence = {target:sequenceTarget, hop:sequenceHop, hopLabel:sequenceHopLabel, hopGroups:sequenceHopGroups, interfaceText:sequenceInterfaceText, interfaceSummary:sequenceInterfaceSummary, evidenceLabel:sequenceEvidenceLabel, evidenceSummary:sequenceEvidenceSummary, basisLabel:sequenceBasisLabel, entry:sequenceEntry, earlyReturn:sequenceEarlyReturn, display:sequenceDisplay, beginRender:beginSequenceRender, targetActionLabel:sequenceTargetActionLabel, column:sequenceColumn, laneHeader:sequenceLaneHeader, compactLabel:sequenceCompactLabel, arrowLabel:sequenceArrowLabel, collapsedSuffix:sequenceCollapsedSuffix, labelLimit:SEQUENCE_LABEL_LIMIT, emptySummary:sequenceEmptySummary, stepColumn:sequenceStepColumn};
