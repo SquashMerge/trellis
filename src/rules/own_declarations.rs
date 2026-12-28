@@ -18,21 +18,36 @@ struct Declared<'a> {
 }
 
 impl Checkout for Declared<'_> {
-    fn declarations(&mut self, family: Family, name: &str) -> Result<Vec<Own>> {
+    fn declarations(
+        &mut self,
+        family: Family,
+        name: &str,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Vec<Own>> {
         let mut found = Vec::new();
         for (document, at) in self.by_name.get(name).into_iter().flatten() {
+            check()?;
             let document = &self.snapshot.documents[*document];
             if !family.languages().contains(&document.key.language.as_str()) {
                 continue;
             }
             let d = &document.declarations[*at];
-            let blocks = document.declarations.iter().filter(|block| {
-                block.kind == "implementation"
-                    && block.range.start <= d.range.start
-                    && block.range.end >= d.range.end
-            });
-            let inside = d.ancestors.iter().any(|key| key.kind == "implementation");
-            let block = inside.then(|| blocks.max_by_key(|block| block.range.start));
+            // The innermost `impl` block around it.
+            let mut implementation: Option<std::ops::Range<usize>> = None;
+            if d.ancestors.iter().any(|key| key.kind == "implementation") {
+                for block in &document.declarations {
+                    check()?;
+                    if block.kind == "implementation"
+                        && block.range.start <= d.range.start
+                        && block.range.end >= d.range.end
+                        && implementation
+                            .as_ref()
+                            .is_none_or(|found| found.start <= block.range.start)
+                    {
+                        implementation = Some(block.range.start..block.range.end);
+                    }
+                }
+            }
             found.push(Own {
                 path: document.key.path.clone(),
                 language: document.key.language.clone(),
@@ -44,7 +59,7 @@ impl Checkout for Declared<'_> {
                     .iter()
                     .map(|key| (key.kind.clone(), key.name.clone()))
                     .collect(),
-                implementation: block.flatten().map(|d| d.range.start..d.range.end),
+                implementation,
             });
         }
         Ok(found)
@@ -112,14 +127,18 @@ pub(super) fn uncertain_calls<'a>(
             let Some(name) = external.get(call.id.as_str()) else {
                 continue;
             };
-            check()?;
-            ensure!(work.charge(1), "bounded_work: rule constraint budget");
+            let mut step = || -> Result<()> {
+                check()?;
+                ensure!(work.charge(1), "bounded_work: rule constraint budget");
+                Ok(())
+            };
+            step()?;
             let text = &document.file.text;
             let called = verified_callee_lookup(&document.key.language, call, text);
             // A call without a measured name can't rule out any.
             if match called {
-                Some(called) => names.may_be_own(name, &called)?,
-                None => names.may_be_own(name, "")?,
+                Some(called) => names.may_be_own(name, &called, &mut step)?,
+                None => names.may_be_own(name, "", &mut step)?,
             } {
                 uncertain.insert(call.id.as_str());
             }

@@ -1878,17 +1878,31 @@ impl EvidenceResponse {
         );
         let producer = producer.as_deref();
         // Every test that reads Explore's callers checks that the scan's bindings are the ones a
-        // second read gives.
+        // second read gives, as `callers` uses them (#1982).
         #[cfg(feature = "test-support")]
         {
             let owner = &facts.relation.selected.selected.declaration.document;
             let calls = &facts.relation.calls;
-            let read = self.mcp_call_semantics_of(
+            let mut read = self.mcp_call_semantics_of(
                 producer,
                 owner,
                 calls.iter().map(|call| &call.call),
                 None,
             )?;
+            let selected = self.selected(None)?;
+            let mut own_names = crate::own_names::OwnNames::new(own_declarations::Captured {
+                db: &self.db,
+                selected: &selected,
+            });
+            for (call, bound) in calls.iter().zip(&mut read.calls) {
+                let language = &call.call.document.language;
+                let called = crate::native_records::lookup(language, &call.callee_text)?;
+                if let Some(raw) = bound.take() {
+                    let own = &mut own_names;
+                    let used = own_declarations::as_caller(raw, call.site, &called, own, check)?;
+                    *bound = Some(used);
+                }
+            }
             ensure!(
                 format!("{:?}", read.calls) == format!("{bound:?}"),
                 "store_unavailable: the incoming scan's bindings disagree with the call reader"
@@ -4144,7 +4158,7 @@ impl EvidenceResponse {
                 if !new_property
                     && let Some(bindings) = bindings.as_mut()
                     && let Some((true, name)) = bindings.certainly_external(call)?
-                    && !own_names.may_be_own(&name, &called)?
+                    && !own_names.may_be_own(&name, &called, check)?
                 {
                     #[cfg(feature = "test-support")]
                     external_agrees_for_tests(bindings, call, &targets)?;
@@ -4154,7 +4168,7 @@ impl EvidenceResponse {
                 }
                 let mut kept_binding = None;
                 if let Some(bindings) = bindings.as_mut()
-                    && let Some(mut bound) = bindings.call(call)?
+                    && let Some(bound) = bindings.call(call)?
                 {
                     if new_property && self.names_a_property(&bound, &selected)? {
                         site = CalledAs::Property;
@@ -4163,12 +4177,8 @@ impl EvidenceResponse {
                         kept.proven_elsewhere.extend(callee_place(call));
                         continue;
                     }
-                    if site != CalledAs::Property
-                        && let Some(name) = bound.external_name()
-                        && own_names.may_be_own(name, &called)?
-                    {
-                        bound = bound.without_external();
-                    }
+                    let bound =
+                        own_declarations::as_caller(bound, site, &called, &mut own_names, check)?;
                     // #1638: the binding proves another target. The projection labels a
                     // listed caller with this same test (#994).
                     if bound.proves_target()
