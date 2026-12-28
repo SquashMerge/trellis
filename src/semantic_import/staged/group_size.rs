@@ -1041,6 +1041,7 @@ mod tests {
         let (constants, kept, peak) = crate::test_alloc::measure_peak(|| {
             let constants = group.function_constants(&admitted).unwrap();
             // The test's own list of parsed files isn't part of what is kept.
+            #[cfg(feature = "test-support")]
             crate::semantic_import::take_export_parses_for_tests();
             constants
         });
