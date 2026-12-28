@@ -186,6 +186,19 @@ fn fallback_layout_lists_the_omission_and_the_generated_default() {
     assert_eq!(layout.generated[0].path, "worktree/tsconfig.json");
 }
 
+/// These configs, and a source `{}` at this path.
+struct WithSource(RetainedInputs, String);
+
+impl RetainedSource for WithSource {
+    fn each_document(&self, visit: &mut dyn FnMut(&str, Vec<u8>) -> Result<()>) -> Result<()> {
+        visit(&self.1, b"{}".to_vec())
+    }
+
+    fn components(&self) -> Result<(Vec<Value>, Vec<Value>)> {
+        Retained(self.0.clone()).components()
+    }
+}
+
 /// A retained revision holding one source and these configs.
 struct Retained(RetainedInputs);
 
@@ -1086,6 +1099,53 @@ fn a_linked_node_modules_keeps_a_presets_relative_options() {
     assert_eq!(rules.generated, ts_rules().generated);
     let reason = &rules.omit.last().unwrap().reason;
     assert!(reason.contains(at), "{reason}");
+}
+
+/// #1998 review: behind a linked `node_modules`, a preset found by name is not generated where
+/// the worktree gets a source file, nor in a nested `node_modules` that a relative path names.
+/// The reason blames no entry of the root's `extends`.
+#[test]
+fn a_preset_is_not_generated_over_a_source_or_a_reserved_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let preset = "local-presets/preset";
+    let near = format!("{preset}/node_modules/base/tsconfig.json");
+    let source = format!("{preset}/base.ts");
+    write(dir.path(), "local-presets/first/tsconfig.json", b"{}");
+    write(dir.path(), &near, b"{}");
+    write(dir.path(), &source, b"{}");
+    std::os::unix::fs::symlink("local-presets", dir.path().join("node_modules")).unwrap();
+
+    let by_path = format!(r#"{{"extends":["first","preset","./{near}"]}}"#);
+    for (extends, root, at) in [
+        ("./base.ts", r#"{"extends":"preset"}"#, &source),
+        ("./base.ts", r#"{"extends":["first","preset"]}"#, &source),
+        ("base", by_path.as_str(), &near),
+    ] {
+        let config = format!(r#"{{"extends":"{extends}"}}"#);
+        write(
+            dir.path(),
+            &format!("{preset}/tsconfig.json"),
+            config.as_bytes(),
+        );
+        let rules = apply(root, dir.path()).unwrap();
+        assert_eq!(rules.generated, ts_rules().generated, "{root}");
+        let reason = &rules.omit.last().unwrap().reason;
+        assert!(
+            reason.contains(at.as_str()) && !reason.contains("\"first\""),
+            "{reason}"
+        );
+        // The run's worktree can be written, and holds the source as it was captured.
+        let captured = WithSource(inputs(root), source.clone());
+        let run = tempfile::tempdir().unwrap();
+        worktree::materialize(&captured, &rules, run.path(), &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            fs::read(run.path().join("worktree").join(&source)).unwrap(),
+            b"{}"
+        );
+    }
+    // Without the written path, the nested base is supplied where the name leads.
+    let rules = apply(r#"{"extends":["first","preset"]}"#, dir.path()).unwrap();
+    assert_eq!(generated(&rules, &format!("worktree/{near}")).bytes, b"{}");
 }
 
 /// #808 review: a symlink whose real target is outside the checkout's `node_modules` is

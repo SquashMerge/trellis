@@ -23,7 +23,7 @@
 use super::profiles::{Generated, Omission, Rules};
 use super::settings::{Origin, Setting, Source, TsProject};
 use super::worktree::{RetainedInputs, RootInput};
-use crate::capture_records::{MAX_PROJECT_CONFIG_INPUTS, is_project_config_name};
+use crate::capture_records::{MAX_PROJECT_CONFIG_INPUTS, is_project_config_name, language_of_path};
 use crate::jsonc::parse_jsonc;
 use anyhow::Result;
 use serde_json::Value;
@@ -864,6 +864,13 @@ fn resolve_root(
     let mut chain = Chain::new(workspace, root_path);
     let mut rewritten = Vec::with_capacity(extends.len());
     // `Some`: why the generated tsconfig replaces the root.
+    let omitted = |rules: &mut Rules, reason: String| {
+        rules.omit.push(Omission {
+            path: root_path.into(),
+            reason: reason.clone(),
+        });
+        Ok(Some(reason))
+    };
     let replaced = |rules: &mut Rules, from: &str, specifier: &str, why: &str| {
         let by = if from == root_path {
             String::new()
@@ -873,11 +880,7 @@ fn resolve_root(
         let reason = format!(
             "{by}extends \"{specifier}\", which {why}; the generated tsconfig.json replaces it"
         );
-        rules.omit.push(Omission {
-            path: root_path.into(),
-            reason: reason.clone(),
-        });
-        Ok(Some(reason))
+        omitted(rules, reason)
     };
     let failed = |rules: &mut Rules, from: &str, specifier: &str, failure: Failure| match failure {
         Failure::Missing(reason) => replaced(
@@ -964,11 +967,10 @@ fn resolve_root(
         }
     }
     if let Some(path) = chain.contested() {
-        let why = format!(
-            "leads to {path} by package name, where a relative path needs another copy, because node_modules is a link"
+        let reason = format!(
+            "can't be used: the configs that the root extends lead to {path} by package name and by a relative path, which need different copies, because node_modules is a link; the generated tsconfig.json replaces it"
         );
-        let name = extends.iter().find(|specifier| !is_path(specifier));
-        return replaced(rules, root_path, name.map_or("", String::as_str), &why);
+        return omitted(rules, reason);
     }
     // A name must lead TypeScript to the same config as in the checkout, or, as before, nowhere.
     let forwarded: Vec<bool> = named
@@ -986,22 +988,37 @@ fn resolve_root(
             return replaced(rules, &from, &specifier, why);
         }
     }
-    // A linked `node_modules` leads to folders that can hold captured files.
-    let mut files: BTreeMap<String, Vec<u8>> = std::mem::take(&mut chain.files)
-        .into_iter()
-        .map(|(place, bytes)| (chain.read_at(&place), bytes))
-        .collect();
-    for captured in inputs.config.iter().chain(&inputs.dependencies) {
-        let same = files
-            .remove(&captured.path)
-            .map(|bytes| bytes == captured.bytes);
-        if same == Some(false) {
-            let why = format!(
-                "needs other content at {} than the checkout's captured file has",
-                captured.path
+    // Behind a linked `node_modules`, other files can claim the path a config is moved to.
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for (place, bytes) in std::mem::take(&mut chain.files) {
+        let path = chain.read_at(&place);
+        let mut captured = inputs.config.iter().chain(&inputs.dependencies);
+        let conflict = if path == place.path {
+            None
+        } else if let Some(file) = captured.find(|file| file.path == path) {
+            if file.bytes == bytes {
+                continue; // The worktree has it already.
+            }
+            Some("the checkout has a config with other content")
+        } else if language_of_path(Path::new(&path)).is_some() {
+            // The worktree gets every captured source, and this is how capture knows one. The
+            // list of them isn't here: every automatic check would read the whole inventory.
+            Some("the checkout has a source file")
+        } else if chain.needed.contains(&Place {
+            path: path.clone(),
+            real: false,
+        }) {
+            Some("a relative path leads, which is left to TypeScript")
+        } else {
+            None
+        };
+        let other = files.insert(path.clone(), bytes.clone());
+        let twice = other.is_some_and(|other| other != bytes);
+        if let Some(why) = conflict.or(twice.then_some("two of them differ")) {
+            let reason = format!(
+                "can't be used: the configs that the root extends need a file at {path}, where {why}; the generated tsconfig.json replaces it"
             );
-            let name = extends.iter().find(|specifier| !is_path(specifier));
-            return replaced(rules, root_path, name.map_or("", String::as_str), &why);
+            return omitted(rules, reason);
         }
     }
     set_extends(&mut config, rewritten);
