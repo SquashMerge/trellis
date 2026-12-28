@@ -42,6 +42,15 @@ fn definitions_sql(filtered: bool) -> String {
 const TARGET_CALLABLE_SQL: &str = "SELECT g.callable FROM g_definitions g JOIN sources s \
     ON s.ord=g.owner_doc WHERE g.side=?1 AND s.language=?2 AND s.path=?3 AND g.syntax_id=?4 LIMIT 1";
 
+/// The callable kind that captured discovery recorded for a declaration of a file whose bytes are
+/// the same at the destination (#2016).
+pub(super) const CAPTURED_CONSTANT_SQL: &str = "SELECT g.callable FROM g_definitions g \
+    JOIN sources s ON s.ord=g.owner_doc \
+    JOIN nat_docs c ON c.rev=0 AND c.language=s.language AND c.path=s.path \
+    JOIN nat_docs d ON d.rev=1 AND d.language=s.language AND d.path=s.path \
+    WHERE g.side=0 AND s.language=?1 AND s.path=?2 AND g.syntax_id=?3 \
+    AND c.content_hash=d.content_hash LIMIT 1";
+
 fn methods_sql(target: bool, filtered: bool) -> String {
     let key = if target {
         format!("local_doc={LOCAL_DOC}")
@@ -434,7 +443,7 @@ fn write_target_status(
                 i64::try_from(n)?,
                 semantic::retargetable(declaration),
                 name_ok,
-                declaration.kind == "method"
+                crate::semantic_records::text_bound(&declaration.kind)
             ])?;
     }
     Ok(())
@@ -1487,6 +1496,7 @@ impl JoinSink for DocumentSink {
 
 struct DiscardDiscovery;
 impl GlobalDiscoverySink for DiscardDiscovery {
+    const RECORDS_CALLABLES: bool = false;
     fn symbol_presence(
         &mut self,
         _symbol: &str,

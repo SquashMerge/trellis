@@ -84,6 +84,7 @@ it adds is read from the same selected snapshot.
   the shown-step, work or depth bound in the whole view (#536, below) is not expanded
   (all or nothing), the view is truncated and a warning names it. Other dispatch, ambiguous (#466, one edge), unresolved, external and
   stale calls stay boundaries.
+  *Amended by [#2016: a call to a `const` that holds a function](amendments/contract-v1/2016-const-functions.md): such a `const` is a participant, but its function isn't expanded.*
 - A syntax heuristic never hides a call with a fresh exact internal target (for example a
   repository-defined JavaScript `console.log`); it and its expanded body stay visible.
 - A standalone call step whose boundary reason is `external` (the standard library or any

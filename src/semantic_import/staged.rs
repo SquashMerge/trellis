@@ -14,8 +14,8 @@
 //! Each pass runs in one stage transaction. No per-occurrence or per-fact corpus is persisted
 //! between documents.
 use super::{
-    CoordinateMap, DestinationMutations, MeasuredFacts, Position, RoleSites, ScopedKey,
-    TargetCallable, compose_join, document_coordinates,
+    CoordinateMap, DestinationMutations, FunctionConstants, MeasuredFacts, Position, RoleSites,
+    ScopedKey, TargetCallable, compose_join, document_coordinates,
     join_store::{
         BasisFor, Bytes, DocumentJoinState, GlobalJoinReads, JoinFacts, JoinSink, JoinStore,
         MethodSummary, OccurrenceRow, ProofIdentities, ProofRef, RelationshipRow,
@@ -488,6 +488,9 @@ struct DocGroup {
     declaration_spans: std::cell::OnceCell<super::measured::ContainmentIndex>,
     /// The TypeScript source's ambient parts, parsed on first use (#2005).
     ambient: std::cell::OnceCell<std::rc::Rc<[std::ops::Range<usize>]>>,
+    /// The source's function `const`s, read on first use (#2016). Their bytes are prepaid in the
+    /// group's retained charge.
+    constants: std::cell::OnceCell<FunctionConstants>,
     declaration_names: BTreeSet<(usize, usize, String)>,
     call_ids: BTreeMap<String, Vec<usize>>,
     reference_ids: BTreeMap<String, Vec<usize>>,
@@ -567,6 +570,7 @@ impl DocGroup {
             callee_gaps: std::cell::OnceCell::new(),
             declaration_spans: std::cell::OnceCell::new(),
             ambient: std::cell::OnceCell::new(),
+            constants: std::cell::OnceCell::new(),
             declaration_names,
             call_ids,
             reference_ids,
@@ -587,6 +591,20 @@ impl DocGroup {
         // A cached group keeps its whole live reservation, so the cache counts exactly that.
         group.bytes = group.native_reservation.bytes();
         Ok(group)
+    }
+
+    fn function_constants(&self, live: &Rc<LiveBudget>) -> Result<FunctionConstants> {
+        if let Some(constants) = self.constants.get() {
+            return Ok(constants.clone());
+        }
+        let native = &self.native;
+        let _scratch = live.reserve(super::constants::scratch_bytes(native.declarations.len()))?;
+        let constants = super::function_constants(
+            &self.document.key,
+            native.declarations.iter().collect(),
+            self.text.as_bytes(),
+        )?;
+        Ok(self.constants.get_or_init(|| constants).clone())
     }
 
     fn declaration_keys(&self) -> Result<&BTreeMap<Vec<u8>, Vec<usize>>> {
@@ -1271,6 +1289,35 @@ impl JoinFacts for StagedSide<'_> {
             crate::indexer_ts::ambient_ranges(&document.path, group.text.as_bytes())?.into();
         self.charge_reference_work(1 + ranges.len())?;
         Ok(group.ambient.get_or_init(|| ranges).clone())
+    }
+
+    fn function_constants(&self, document: &native::DocumentKey) -> Result<FunctionConstants> {
+        let group = self.require_group(document)?;
+        if group.constants.get().is_none() {
+            self.charge_reference_work(1 + group.native.declarations.len())?;
+        }
+        group.function_constants(&self.ctx.live)
+    }
+
+    fn captured_constant(
+        &self,
+        document: &native::DocumentKey,
+        syntax_id: &str,
+    ) -> Result<Option<TargetCallable>> {
+        if self.rev == 0 {
+            return Ok(None);
+        }
+        self.ctx.charge(1)?;
+        let code: Option<i64> = self
+            .ctx
+            .conn
+            .prepare_cached(streaming::CAPTURED_CONSTANT_SQL)?
+            .query_row(
+                params![document.language, document.path, codec::sid(syntax_id)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        code.map(TargetCallable::from_code).transpose()
     }
 
     fn captured_with(&self, caller: &native::DocumentKey, path: &str) -> Result<bool> {
@@ -2309,7 +2356,7 @@ impl StagedJoin<'_> {
     ) -> Result<Vec<(bool, bool, bool)>> {
         self.ctx.charge(1)?;
         let mut statement = self.conn().prepare_cached(
-            "SELECT n.named, n.name_ok, n.method FROM nat_declarations n JOIN nat_docs d \
+            "SELECT n.named, n.name_ok, n.text_bound FROM nat_declarations n JOIN nat_docs d \
              ON d.rev=n.rev AND d.ord=n.doc_ord WHERE n.rev=?1 AND d.language=?2 AND d.path=?3 AND n.syntax_id=?4",
         )?;
         Ok(statement

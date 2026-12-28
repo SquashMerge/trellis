@@ -88,16 +88,17 @@ fn member_prefix(prefix: &[u8]) -> bool {
 /// `constructor`; a Rust trait method, a JavaScript member call to a method and any other Java
 /// method call is `dynamic`; everything else stays `unknown`. For Python (owner ruling
 /// 2026-11-13, #977), a plain or module-attribute call to a free function is `direct`, calling
-/// a class is `constructor` and a member call to a method is `dynamic`.
+/// a class is `constructor` and a member call to a method is `dynamic`. A plain JavaScript or
+/// TypeScript call to a `const` that holds a function is `direct` too (#2016).
 pub(super) fn call_dispatch(
     language: &str,
     shape: CallShape,
     callable: TargetCallable,
 ) -> semantic::Dispatch {
     use CallShape::{Member, New, Path, Plain};
-    use TargetCallable::{Constructor, DynamicMethod, FixedMethod, FreeFunction};
+    use TargetCallable::{Constructor, DynamicMethod, FixedMethod, FreeFunction, FunctionConstant};
     match (language, shape, callable) {
-        ("javascript" | "typescript", Plain, FreeFunction)
+        ("javascript" | "typescript", Plain, FreeFunction | FunctionConstant)
         | ("rust", Plain | Path, FreeFunction)
         | ("rust", Member | Path, FixedMethod)
         | ("java", Plain | Member, FixedMethod)

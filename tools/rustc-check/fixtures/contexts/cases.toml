@@ -24,7 +24,7 @@
 #   loaded (`broken`, below) compiles too, once it can.
 # - `dropped`: places that spell the name and never call it, and that no build keeps.
 # - `literals`: string literals that spell the name, in unmeasured code of the `region` Trellis would
-#   give (`macro`, `attribute`). A `textual` answer tells of a call at one of them by naming its
+#   give (`macro`, `attribute`). A `listed` answer tells of a call at one of them by naming its
 #   document as a `literal` candidate at the line of one. It can't tell of a name in code that way.
 # - `callers`: what a row for the call at `at` must give as its caller: the innermost declaration
 #   around it that can run code (contract #801), by its `kind` and whole `text`. A constant's

@@ -1260,9 +1260,9 @@ impl StagedJoin<'_> {
                         .iter()
                         .any(|status| status.2))
                 },
-                // The payload keeps a method's `direct` lost only to its document's change
-                // since the capture; reads demote it (#1279). Witnessed, the change is what
-                // cleared the destination row's target (`reused_source`).
+                // The payload keeps a method's or variable's `direct` lost only to its document's
+                // change since the capture; reads demote it (#1279, #2016). Witnessed, the change
+                // is what cleared the destination row's target (`reused_source`).
                 |document| {
                     Ok(if self.witnessed {
                         !super::witness::reused_source(self, document)?

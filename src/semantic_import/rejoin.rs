@@ -870,11 +870,11 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
     }
     let references_by_id: BTreeMap<_, _> =
         references.iter().map(|row| (row.id.clone(), row)).collect();
-    let target_is_method = |syntax_id: &str, document: &native::DocumentKey| {
+    let target_is_text_bound = |syntax_id: &str, document: &native::DocumentKey| {
         Ok(r2
             .declarations_by_id(syntax_id)
             .iter()
-            .any(|d| *d.document == *document && d.kind == "method"))
+            .any(|d| *d.document == *document && crate::semantic_records::text_bound(&d.kind)))
     };
     let mut rejoin_failure = None;
     calls.retain_mut(|call| {
@@ -895,7 +895,9 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
             .map(|(dispatch, target)| (*dispatch, target.as_ref()));
         let original = captured_dispatch.get(call.provenance_id.as_str()).copied();
         // The reference for reader-visible evidence applies the #557 demotion itself (#1279).
-        match rejoined_dispatch(destination, original, call, target_is_method, |_| Ok(false)) {
+        match rejoined_dispatch(destination, original, call, target_is_text_bound, |_| {
+            Ok(false)
+        }) {
             Ok(dispatch) => call.dispatch = dispatch,
             Err(error) => rejoin_failure = Some(error),
         }

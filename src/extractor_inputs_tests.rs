@@ -147,6 +147,10 @@ const NON_NATIVE_SOURCE_PARSERS: &[(&str, &str)] = &[
         "post-native semantic relationships from authenticated source",
     ),
     (
+        "src/semantic_import/constants.rs",
+        "post-native semantic join: the `export` statements of a file with a function `const` (#2016)",
+    ),
+    (
         "src/semantic_import/relationships.rs",
         "post-native semantic relationships from authenticated source: the type-relationship passes, moved out of `semantic_import`",
     ),

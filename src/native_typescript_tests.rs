@@ -987,3 +987,61 @@ fn unnamed_function_expressions_are_declarations() {
         assert!(inner.header.modifiers.is_empty(), "{text}");
     }
 }
+
+/// #2016: `const` is a modifier of each variable that its declaration declares directly, and
+/// nothing else about the variable changes.
+#[test]
+fn a_variable_has_its_const_as_modifier() {
+    for (text, expected) in [
+        ("const f = () => 1;\n", &["const"][..]),
+        ("export const f = function () {};\n", &["const"]),
+        ("const other = 1, f = 2;\n", &["const"]),
+        ("const /* why */ f = 1;\n", &["const"]),
+        ("let f = () => 1;\n", &[]),
+        ("var f = () => 1;\n", &[]),
+        // The `const` around it is another declaration's.
+        ("const other = () => { let f = 1; };\n", &[]),
+    ] {
+        for path in ["a.js", "a.ts", "a.tsx"] {
+            let artifact = index(&[(path, text)]);
+            let f = artifact
+                .declarations
+                .iter()
+                .find(|d| d.name.as_deref() == Some("f"))
+                .unwrap();
+            assert_eq!(f.kind, "variable", "{path}: {text}");
+            assert_eq!(f.header.modifiers, expected, "{path}: {text}");
+            assert!(text[f.range.start..].starts_with("f ="), "{path}: {text}");
+        }
+    }
+    let artifact = index(&[("a.ts", "declare const f: () => void;\n")]);
+    assert!(artifact.declarations[1].is_js_const());
+}
+
+/// #2016: native capture still refuses every other word outside a declaration's range.
+#[cfg(feature = "test-support")]
+#[test]
+fn only_a_const_may_be_outside_its_declaration() {
+    use crate::native_evidence::Range;
+    let text = "const f = 1;\n";
+    let artifact = index(&[("a.ts", text)]);
+    let f = &artifact.declarations[1];
+    let ranges = |field: &str, start, end| {
+        let keyword = (field.to_owned(), Range { start, end });
+        [
+            keyword,
+            ("header.name".to_owned(), f.name_range.clone().unwrap()),
+        ]
+    };
+    let witnesses = |declaration: &_, text: &str| {
+        let ranges = ranges("header.modifiers[0]", 0, 5);
+        crate::native_capture::declaration_witnesses(declaration, text, &ranges)
+    };
+    witnesses(f, text).unwrap();
+    let mut other = f.clone();
+    other.header.modifiers = vec!["async".into()];
+    assert!(witnesses(&other, "async f = 1;\n").is_err());
+    let mut other = f.clone();
+    other.kind = "function".into();
+    assert!(witnesses(&other, text).is_err());
+}

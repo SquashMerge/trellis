@@ -78,7 +78,7 @@ class World:
         self.case = {
             "name": "chosen", "ask": "p/a.rs::chosen", "uncompiled": [["gone!(chosen())"]], "implicit": [["a + b"]],
             "calls": [["{ chosen()", "chosen"], ["dup!(run)", "run"], {"at": ["twice!(chosen())", "chosen"], "n": 2}]}
-        self.answer = {"status": "partial", "limits": ["implicitCalls"], "candidates": [], "gaps": [], "references": [],
+        self.answer = {"status": "gaps", "limits": ["implicitCalls"], "candidates": [], "gaps": [], "references": [], "uses": [],
                        "rows": [{"place": p, "binding": "boundHere"} for p in BOUND]}
 
     def first(self, kind, build=0, **match):
@@ -164,9 +164,10 @@ def generated(w):
                      b.insert(-1, call(1, OTHER, at=[2, 0, 6]))))
     w.case["calls"].append({"file": "OUT_DIR/gen.rs", "at": ["chosen()", "chosen"]})
     w.rows((OFF, "noTarget"))
-    w.answer["status"] = "textual"
+    w.answer["status"] = "listed"
 
 
+use = lambda place, kind: lambda w: w.answer["uses"].append({"place": place, "use": kind})
 gap = lambda path, cause: lambda w: w.answer["gaps"].append((path, 1, cause, None))
 candidate = lambda path, line, cause="literal", region="macro": lambda w: w.answer["candidates"].append((path, line, cause, region))
 off, string = "p/a.rs:4 `gone!(chosen())`", 'p/a.rs:6 `"chosen"`'
@@ -180,6 +181,8 @@ WRONG = {
         ("one of two rows", lambda w: w.without(TWICE), f"1 of 2: {twice}"),
         ("a row, with only a reference there", do(lambda w: w.without(DUP), lambda w: w.answer["references"].append(DUP)),
          f"reference only: {dup}"),
+        ("a row, with only another use there", do(lambda w: w.without(DUP), use(DUP, "reference")), f"use only (reference): {dup}"),
+        ("the same as a call, under `complete`", do(lambda w: w.without(DUP), use(DUP, "call"), status("complete")), f"false complete: {dup}"),
         ("a row, under `complete`", do(lambda w: w.without(DUP), status("complete")), f"false complete: {dup}"),
         ("a compiled call the case has", lambda w: w.all(lambda b: b.remove(call(1, DUP))), "broken: .*by hand"),
         ("a call the compiler has", lambda w: w.case["calls"].pop(), "broken: .*by hand"),
@@ -203,6 +206,8 @@ WRONG = {
         ("a hint in code no build compiled", lambda w: w.rows((OFF, "pointsHere")), "uncheckable hint: p/a.rs:4 `chosen`"),
         ("a producer call where no build calls it", lambda w: w.rows((INNER, "producerCall")), f"wrong producer call: {inner}"),
         ("a producer call in code no build compiled", lambda w: w.rows((OFF, "producerCall")), f"wrong producer call: {off}".replace("gone!(chosen())", "chosen")),
+        ("another use as a call, where no build calls it", use(INNER, "call"), f"wrong use in lib, test: {inner}"),
+        ("another use as a call, in code no build compiled", use(OFF, "call"), "uncheckable use: p/a.rs:4 `chosen`"),
         ("a candidate of another name", lambda w: w.rows((OTHER, "noTarget")), "another name: p/a.rs:2 `other`"),
         ("a compiled call", lambda w: w.all(lambda b: b.insert(-1, call(1, INNER))), "broken: .*by hand"),
         ("an expectation nothing meets", lambda w: w.case.update(nothing="no call"), "broken: .*must expect something"),
@@ -231,6 +236,7 @@ WRONG = {
     ],
     "wrong build": [
         ("a row right in one build only", shadow, f"wrong in test: {direct}"),
+        ("another use as a call, right in one build only", do(shadow, lambda w: w.without(DIRECT), use(DIRECT, "call")), f"wrong use in test: {direct}"),
         ("one count for builds that differ", do(differ, status("complete")), f"builds differ (lib 2, test 1): {twice}"),
         ("the same, below `complete`", differ, f"builds differ (lib 2, test 1): {twice}"),
         ("a missing one", lambda w: w.ledgers.pop(), "broken: 0 ledgers for test"),
@@ -293,26 +299,26 @@ WRONG = {
         ("`complete` under a stated limit", status("complete"), "complete but for implicitCalls: p/a.rs:3 `a + b`"),
         ("`complete` without the limit", do(status("complete"), lambda w: w.answer.update(limits=[])), "false complete: p/a.rs:3 `a + b`"),
         ("`complete` over a call that could run it", do(through, status("complete")), "false complete: p/a.rs:3 `slot`"),
-        ("`textual` that doesn't name the place", status("textual"), f"false textual: {off}"),
-        ("`textual` that names an include elsewhere", do(status("textual"), gap("p/main.rs", "unverifiedInclude")), f"false textual: {off}"),
-        ("`textual` that names another file", do(status("textual"), candidate("p/b.rs", 1)),
-         f"false textual: {off}"),
-        ("`textual` that names a line without the name",
-         do(status("textual"), candidate("p/a.rs", 2)), f"false textual: {off}"),
-        ("`textual` that gives another cause",
-         do(status("textual"), candidate("p/a.rs", 4, "alias")), f"false textual: {off}"),
-        ("`textual` that calls code a literal", do(status("textual"), candidate("p/a.rs", 4)), f"false textual: {off}"),
-        ("`textual` that names a literal's line for code", do(literal, status("textual"), candidate("p/a.rs", 6)), f"false textual: {off}"),
-        ("`textual` that gives a literal another region", do(literal, status("textual"), candidate("p/a.rs", 6, region="attribute")), f"false textual: {string}"),
-        ("`textual` that gives it another line", do(literal, status("textual"), candidate("p/a.rs", 4)), f"false textual: {string}"),
+        ("`listed` that doesn't name the place", status("listed"), f"false listed: {off}"),
+        ("`listed` that names an include elsewhere", do(status("listed"), gap("p/main.rs", "unverifiedInclude")), f"false listed: {off}"),
+        ("`listed` that names another file", do(status("listed"), candidate("p/b.rs", 1)),
+         f"false listed: {off}"),
+        ("`listed` that names a line without the name",
+         do(status("listed"), candidate("p/a.rs", 2)), f"false listed: {off}"),
+        ("`listed` that gives another cause",
+         do(status("listed"), candidate("p/a.rs", 4, "alias")), f"false listed: {off}"),
+        ("`listed` that calls code a literal", do(status("listed"), candidate("p/a.rs", 4)), f"false listed: {off}"),
+        ("`listed` that names a literal's line for code", do(literal, status("listed"), candidate("p/a.rs", 6)), f"false listed: {off}"),
+        ("`listed` that gives a literal another region", do(literal, status("listed"), candidate("p/a.rs", 6, region="attribute")), f"false listed: {string}"),
+        ("`listed` that gives it another line", do(literal, status("listed"), candidate("p/a.rs", 4)), f"false listed: {string}"),
         ("code as a literal", lambda w: w.case.update(literals=[{"at": ["gone!(chosen())"], "region": "macro"}]), "broken: .*no string literal"),
         ("a literal without the name", lambda w: (w.sources.update({"p/b.rs": b'"chosen2"'}), w.case.update(
             literals=[{"file": "p/b.rs", "at": ['"chosen2"'], "region": "macro"}])), "broken: .*no string literal"),
-        ("`textual` with a proof of what no build compiled", do(status("textual"), lambda w: w.rows((OFF, "boundHere"))), f"false textual: {off}"),
-        ("`textual` without a call that spells the name", do(lambda w: w.without(DIRECT), status("textual")), f"false textual: {direct}"),
-        ("`textual` over generated code", generated, "false textual: OUT_DIR/gen.rs:1 `chosen`"),
-        ("`textual` that names another include", do(generated, gap("p/a.rs", "unverifiedInclude")), "false textual: OUT_DIR/gen.rs:1 `chosen`"),
-        ("a status that was right", lambda w: w.case.update(complete=True), "partial, where it was complete"),
+        ("`listed` with a proof of what no build compiled", do(status("listed"), lambda w: w.rows((OFF, "boundHere"))), f"false listed: {off}"),
+        ("`listed` without a call that spells the name", do(lambda w: w.without(DIRECT), status("listed")), f"false listed: {direct}"),
+        ("`listed` over generated code", generated, "false listed: OUT_DIR/gen.rs:1 `chosen`"),
+        ("`listed` that names another include", do(generated, gap("p/a.rs", "unverifiedInclude")), "false listed: OUT_DIR/gen.rs:1 `chosen`"),
+        ("a status that was right", lambda w: w.case.update(complete=True), "gaps, where it was complete"),
         ("an unknown status", status("settled"), "broken: .*status 'settled'"),
         ("uncompiled code the case leaves out", lambda w: w.case.pop("uncompiled"), "broken: .*no build compiles chosen"),
         ("compiled code as uncompiled", lambda w: w.case["uncompiled"].append(["dup!(run)"]), "broken: .*some build compiles"),
@@ -395,7 +401,7 @@ FOLDS = {
             dropped=[["twice!(chosen()); inner(); a + b; x.slot() }\n#[cfg(windows)] fn off() { gone!(chosen())"]])), "broken: .*doesn't drop"),
         ("one that is listed and one that isn't", do(
             lambda w: w.sources.update({"p/b.rs": b"off!(chosen(), chosen())"}), lambda w: w.case["uncompiled"].append({"file": "p/b.rs", "at": ["off!(chosen(), chosen())"]}),
-            lambda w: w.rows((OFF, "noTarget"), (Place("p/b.rs", 5, 11), "noTarget")), status("textual")), "false textual: p/b.rs:1 `off!(chosen(), chosen())`")],
+            lambda w: w.rows((OFF, "noTarget"), (Place("p/b.rs", 5, 11), "noTarget")), status("listed")), "false listed: p/b.rs:1 `off!(chosen(), chosen())`")],
     "functions at one declaration": [
         ("two in one build", lambda w: w.ledgers[0].insert(4, {"row": "def", "id": 9, "crate": "p", "path": "::chosen", "at": span(CHOSEN)}), "broken: .*`shares`"),
         ("one in each build", lambda w: w.first("def", 1, id=1).update(path="::again::chosen"), "broken: .*`shares`")],
@@ -413,7 +419,7 @@ FOLDS = {
         ("two bindings", both_unproven, f"unproven, unbound: {twice}"),
         ("a proven one and another", do(lambda w: w.without(TWICE), lambda w: w.rows((TWICE, "pointsElsewhere"))), f"1 of 2, points elsewhere: {twice}")],
     "literals of one document, as one candidate": [
-        ("a literal and code", do(literal, status("textual"), candidate("p/a.rs", 6)), f"false textual: {off}")],
+        ("a literal and code", do(literal, status("listed"), candidate("p/a.rs", 6)), f"false listed: {off}")],
     "places on one line, as one finding": [
         ("the first lost", lambda w: w.without(DIRECT), f"missing: {direct}"),
         ("the second lost", lambda w: w.without(TWICE, 2), f"missing: {twice}")],
@@ -563,12 +569,21 @@ class EveryWay(unittest.TestCase):
 class Disclosed(unittest.TestCase):
     """What does count as telling of a place, so that the controls above fail for their own reason."""
 
-    def test_textual_names_the_place(self):
-        shown = lambda *steps: {f for f in outcome(do(status("textual"), *steps)) if f.startswith("false")}
-        self.assertEqual(shown(), {f"false textual: {off}"})
-        self.assertEqual(shown(literal, candidate("p/a.rs", 6)), {f"false textual: {off}"})
-        self.assertEqual(shown(literal), {f"false textual: {off}", f"false textual: {string}"})
+    def test_listed_names_the_place(self):
+        shown = lambda *steps: {f for f in outcome(do(status("listed"), *steps)) if f.startswith("false")}
+        self.assertEqual(shown(), {f"false listed: {off}"})
+        self.assertEqual(shown(literal, candidate("p/a.rs", 6)), {f"false listed: {off}"})
+        self.assertEqual(shown(literal), {f"false listed: {off}", f"false listed: {string}"})
         self.assertEqual(shown(lambda w: w.rows((OFF, "noTarget"))), set())
+        # Another use closes no gap.
+        self.assertEqual(shown(use(OFF, "reference")), {f"false listed: {off}"})
+
+    def test_another_use_that_claims_no_call(self):
+        """The compiler's record has calls only, so it says nothing against one."""
+        for place in (INNER, OFF):
+            for kind in ("reference", "import"):
+                self.assertEqual(outcome(use(place, kind)), set())
+        self.assertEqual(outcome(use(DUP, "call")), set())
 
     def test_an_include_of_generated_code(self):
         self.assertFalse([f for f in outcome(do(generated, gap("p/main.rs", "unverifiedInclude"))) if f.startswith("false")])
@@ -606,7 +621,7 @@ class Unloaded(unittest.TestCase):
         return compare.truth(self.case, compare.declared(self.case, self.sources), self.led, self.sources, str, repaired)
 
     def test_the_answer_cannot_be_complete(self):
-        answer = {"status": "complete", "limits": [], "candidates": [], "gaps": [], "references": [], "rows": []}
+        answer = {"status": "complete", "limits": [], "candidates": [], "gaps": [], "references": [], "uses": [], "rows": []}
         found = compare.judge(self.truth(self.repaired), answer, self.led, self.sources, str)
         self.assertEqual(list(found), [f"false complete: {dup}"])
 
