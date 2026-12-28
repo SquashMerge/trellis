@@ -34,6 +34,7 @@ mod daemon_socket;
 mod daemon_stop;
 mod daemon_stop_clients;
 mod gc_record_report;
+#[cfg(feature = "test-support")]
 mod git_status;
 mod hook_grade;
 mod index_coordinator;

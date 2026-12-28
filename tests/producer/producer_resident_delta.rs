@@ -8,7 +8,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf};
 
-use crate::producer_auto::{approve, auto_records};
+use crate::producer_auto::{approve, auto_records, restart};
 use crate::producer_run::{STUB, World};
 use crate::semantic_batch_support::{BatchFixture, DocSpec, edit_scip};
 use crate::support;
@@ -21,6 +21,8 @@ pub(crate) const USED: &str = "used.sock";
 const PRESUPERSEDE: &str = "presupersede.sock";
 /// A cold start's prepare, before it reads the run's revision: no server is started yet.
 const PREPARE: &str = "prepare.sock";
+/// The stopping daemon, once its stop command has reached every checkout runtime.
+const STOP: &str = "stop.sock";
 /// Quiet, minimum interval and backstop, in milliseconds.
 pub(crate) const FAST: (u64, u64, u64) = (50, 0, 200);
 
@@ -43,6 +45,7 @@ fn world_env(hooks: &[&'static str], extra: &[(&str, &str)]) -> World {
             USED => ("TRELLIS_TEST_PRODUCER_RESIDENT_USED_SOCKET", USED),
             PRESUPERSEDE => ("TRELLIS_TEST_AUTORUN_PRESUPERSEDE_SOCKET", PRESUPERSEDE),
             PREPARE => ("TRELLIS_TEST_PRODUCER_RESIDENT_PREPARE_SOCKET", PREPARE),
+            STOP => ("TRELLIS_TEST_DAEMON_STOP_SOCKET", STOP),
             _ => ("TRELLIS_TEST_PRODUCER_PRESLOT_SOCKET", PRESLOT),
         })
         .collect();
@@ -406,6 +409,77 @@ fn a_refused_start_falls_back_to_the_batch_command() {
         resident(&world)["consecutiveFailures"] == 1
     });
     assert!(requests(&world).is_empty());
+}
+
+/// #2001, with the production times: after a run the server couldn't serve, the next one waits
+/// 120 s from that run's start, before and after a restart.
+#[test]
+fn a_fallback_makes_the_next_run_wait_as_without_the_server() {
+    let world = World::with_env(&[], &[(trellis::testing::NATIVE_WATCHER_ENV, "on")]);
+    opted_in(&world);
+    // Neither the server nor the batch command works; only the recorded reason matters here.
+    mode(
+        &world,
+        None,
+        json!({"ready": {"v": 1, "type": "ready", "driverSha256": "0".repeat(64), "scipTypescript": "1", "typescript": "stub", "node": "stub"}}),
+    );
+    // The new owner reads the configuration when it starts, not at its 60 s backstop.
+    restart(&world);
+    let earliest = earliest_after_fallback();
+    edit(&world, "javascript/u00000.js", "function a() {}\n");
+    let records = ended(&world, 1);
+    assert_eq!(
+        records[0]["resident"],
+        "resident: start failed (start failed: handshake)"
+    );
+    edit(&world, "javascript/u00000.js", "function b() {}\n");
+    assert_waits_until(&world.checkout, STUB, earliest);
+    restart(&world);
+    assert_waits_until(&world.checkout, STUB, earliest);
+}
+
+/// #2001: Trellis stops while a run waits for a server that isn't ready yet. No batch command
+/// ran in its place, so the run records no fallback.
+#[test]
+fn a_stop_while_a_run_waits_for_its_server_records_no_fallback() {
+    let world = world(&[STOP]);
+    let stop_hook = std::os::unix::net::UnixListener::bind(world.hook(STOP)).unwrap();
+    opted_in(&world);
+    mode(&world, None, json!({"ready": "skip"}));
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function first() { g(); }\n",
+    );
+    trellis::testing::wait_until("the server is starting", || {
+        resident(&world)["processId"].is_u64()
+    });
+    let stop = support::stop_reaching_runtimes(&world.checkout.home, &stop_hook);
+    let stopped = support::output_within_backstop(stop, "daemon stop");
+    crate::child::assert_cli_success(&stopped, "daemon stop");
+    let records = auto_records(&world);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["outcome"], "root_changed", "{}", records[0]);
+    assert_eq!(records[0]["resident"], Value::Null, "{}", records[0]);
+}
+
+/// The earliest second start when an edit made now starts a run that falls back (#2001): that
+/// run starts after 2 s of quiet, and the next one 120 s later. The run's `createdAt` is no such
+/// bound: the record is written after the start is decided.
+pub(crate) fn earliest_after_fallback() -> u64 {
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap();
+    now.as_millis() as u64 + 122_000
+}
+
+/// The next automatic run of `producer` is scheduled no earlier than `earliest`.
+pub(crate) fn assert_waits_until(checkout: &support::Checkout, producer: &str, earliest: u64) {
+    let mut seen = Value::Null;
+    trellis::testing::wait_until("the next run is scheduled", || {
+        seen = support::auto_run(checkout, producer);
+        seen["state"] == "scheduled"
+    });
+    let next = seen["nextEarliestStart"].as_u64().unwrap();
+    assert!(next >= earliest, "{next} before {earliest}: {seen}");
 }
 
 #[test]

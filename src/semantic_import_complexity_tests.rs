@@ -78,6 +78,7 @@ fn case(
         completion: crate::scip_raw::Completion::Complete,
         exclusions: vec![],
         capped_documents: Default::default(),
+        lost_definitions: Default::default(),
         claims,
     };
     (root, native, sources, inventory)
@@ -453,6 +454,7 @@ fn java_local_method_in_other_document_does_not_make_override_endpoint_ambiguous
         completion: crate::scip_raw::Completion::Complete,
         exclusions: vec![],
         capped_documents: Default::default(),
+        lost_definitions: Default::default(),
         claims,
     };
     let facts = join_inventory(&inventory, &native, &sources, 1).unwrap();
@@ -605,6 +607,7 @@ fn java_relationship_indexes_visit_each_snapshot_once_and_preserve_method_multip
             completion: crate::scip_raw::Completion::Complete,
             exclusions: vec![],
             capped_documents: Default::default(),
+            lost_definitions: Default::default(),
             claims,
         };
         reset_work();
@@ -770,6 +773,7 @@ fn java_override_uses_global_method_owner_from_another_language() {
         completion: crate::scip_raw::Completion::Complete,
         exclusions: vec![],
         capped_documents: Default::default(),
+        lost_definitions: Default::default(),
         claims,
     };
     let estimates = staged::sizes::estimates();

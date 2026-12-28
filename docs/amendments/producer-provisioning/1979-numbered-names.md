@@ -27,6 +27,8 @@ unnamed type (`Partial:typeLiteral2:x.`). A name inside one of these counts too,
 `Box0:Box#open().`. The names of ordinary classes, functions, methods and types don't have this
 part, so the rule doesn't touch them, whatever digits they contain.
 
+*Amended by [#1995: names in several files](1995-names-in-several-files.md): an ordinary name follows this rule too if Trellis dropped a definition of it, or if several files define it and only some have a measured declaration that fits.*
+
 **What happens to the use.** What Trellis measured there is kept. If scip-typescript uses another
 name at the same place, Trellis doesn't use that one either, because it would look like the only
 answer. A target that is proved in another way still counts.

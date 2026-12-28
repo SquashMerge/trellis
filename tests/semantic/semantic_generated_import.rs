@@ -1238,10 +1238,7 @@ fn pickup_batch_with_trailing_slash_survives_full_reuse() {
         world.head().index_revision > imported.index_revision
     });
     // The watcher generation completes at native N; its semantic S follows.
-    trellis::testing::wait_until("semantic catch-up", || {
-        !world.store.semantic_catch_up_pending_for_tests().unwrap()
-    });
-    let head = world.head();
+    let head = trellis::testing::wait_until_caught_up(&world.store);
     assert_eq!(
         world.store.selected_raw_inputs_at(head).unwrap().len(),
         1,
@@ -1297,10 +1294,7 @@ fn rust_pickup_batch_survives_store_reuse() {
         world.head().index_revision > imported.index_revision
     });
     // The watcher generation completes at native N; its semantic S follows.
-    trellis::testing::wait_until("semantic catch-up", || {
-        !world.store.semantic_catch_up_pending_for_tests().unwrap()
-    });
-    let head = world.head();
+    let head = trellis::testing::wait_until_caught_up(&world.store);
     let retained = world.store.selected_raw_inputs_at(head).unwrap();
     assert_eq!(retained.len(), 1, "the Rust batch was dropped on reuse");
     assert_eq!(

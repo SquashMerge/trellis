@@ -7,7 +7,8 @@ on:
     paths:
       - '.github/workflows/release-candidates.yml'
       - 'tools/release/**'
-      - 'THIRD-PARTY-NOTICES'
+      - 'tools/notices.py'
+      - 'tools/notices/**'
       - 'tools/resident-ra/build.py'
       - 'tools/resident-pyrefly/build.py'
       - 'tools/release-smoke.py'
@@ -76,6 +77,7 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -117,8 +119,37 @@ jobs:
           node tools/verify-env.mjs
           cargo clippy --locked --all-targets --no-default-features --features metal -- -D warnings
           cargo nextest run --locked --all-targets --no-fail-fast --no-default-features --features test-support,metal
-  candidate:
+  # The license notices of all three executables, the same file for every package (#1991).
+  notices:
     needs: validate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install repository-pinned Rust toolchain
+        run: rustup show active-toolchain
+      # The packages carry the driver binaries of the pinned releases, so the notices need the same
+      # sources, preparation and toolchain.
+      - name: Check that these drivers are the pinned ones
+        run: |
+          git fetch --quiet --depth 1 origin 'refs/tags/ra-driver-*:refs/tags/ra-driver-*' 'refs/tags/pyrefly-driver-*:refs/tags/pyrefly-driver-*'
+          python3 tools/notices.py pinned rust-analyzer pyrefly
+          python3 tools/resident-ra/build.py prepare
+          python3 tools/resident-pyrefly/build.py prepare
+      - name: Generate the notices
+        run: python3 tools/notices.py generate --output THIRD-PARTY-NOTICES trellis rust-analyzer pyrefly
+      - uses: actions/upload-artifact@v7
+        with:
+          name: notices
+          path: THIRD-PARTY-NOTICES
+          if-no-files-found: error
+  candidate:
+    needs: [validate, notices]
     strategy:
       fail-fast: false
       matrix:
@@ -138,6 +169,7 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -192,10 +224,14 @@ jobs:
             fi
           done
           echo "DRIVER_ARGS=$args" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v8
+        with:
+          name: notices
+          path: notices
       - name: Package candidate bytes
         shell: bash
         run: |
-          python3 tools/release/release.py package --binary 'target/${{ matrix.target }}/release/trellis' --license LICENSE --notices THIRD-PARTY-NOTICES --version "$RELEASE_VERSION" --target '${{ matrix.target }}' --source-date-epoch "$SOURCE_DATE_EPOCH" --output-dir dist $DRIVER_ARGS
+          python3 tools/release/release.py package --binary 'target/${{ matrix.target }}/release/trellis' --license LICENSE --notices notices/THIRD-PARTY-NOTICES --version "$RELEASE_VERSION" --target '${{ matrix.target }}' --source-date-epoch "$SOURCE_DATE_EPOCH" --output-dir dist $DRIVER_ARGS
           mkdir extracted
           tar -xzf "dist/trellis-$RELEASE_VERSION-${{ matrix.target }}.tar.gz" -C extracted
       - name: Smoke archived binary on native host
@@ -209,7 +245,7 @@ jobs:
       - name: Record checked candidate provenance
         shell: bash
         run: |
-          python3 tools/release/release.py provenance --archive "dist/trellis-$RELEASE_VERSION-${{ matrix.target }}.tar.gz" --source-root . --version "$RELEASE_VERSION" --target '${{ matrix.target }}' --commit "$TRELLIS_BUILD_COMMIT" --smoke-report 'dist/smoke-${{ matrix.target }}.json'
+          python3 tools/release/release.py provenance --archive "dist/trellis-$RELEASE_VERSION-${{ matrix.target }}.tar.gz" --source-root . --notices notices/THIRD-PARTY-NOTICES --version "$RELEASE_VERSION" --target '${{ matrix.target }}' --commit "$TRELLIS_BUILD_COMMIT" --smoke-report 'dist/smoke-${{ matrix.target }}.json'
       - uses: actions/upload-artifact@v7
         with:
           name: candidate-${{ matrix.target }}
@@ -220,7 +256,7 @@ jobs:
     # Without a status function in `if`, a needed job that failed, was cancelled or was skipped
     # skips this one.
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: [validate, suite, candidate]
+    needs: [validate, suite, notices, candidate]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

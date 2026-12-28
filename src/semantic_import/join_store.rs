@@ -562,17 +562,21 @@ pub(super) trait JoinStore: JoinFacts + ProofIdentities {
     /// symbol both a global key and another key. Decided over every captured claim, on every
     /// side, so a key shared once stays suppressed in each rejoin.
     fn shared_symbol_information(&self, claim: &CapturedClaim) -> Result<bool>;
-    /// Whether `symbol`, at a place in `document`, doesn't say which code it means (#1979): it is
-    /// a name scip-typescript made up ([`made_up_name`]). Such a name proves no target and rules
-    /// none out.
+    /// Whether `symbol`, at a place in `document`, doesn't say which code it means: it is a name
+    /// scip-typescript made up ([`made_up_name`], #1979), or one [`Self::incomplete_name`] is about.
+    /// Such a name proves no target and rules none out.
     ///
     /// [`made_up_name`]: super::keys::made_up_name
     fn uncertain_name(&self, document: &native::DocumentKey, symbol: &str) -> Result<bool> {
         Ok(
             matches!(document.language.as_str(), "javascript" | "typescript")
-                && super::keys::made_up_name(symbol),
+                && (super::keys::made_up_name(symbol) || self.incomplete_name(symbol)?),
         )
     }
+    /// Whether the targets of scip-typescript's `symbol` may lack one (#1995): the import dropped
+    /// a definition of it, or several documents define it and only some have a measured declaration
+    /// that fits. The captured side decides for both sides.
+    fn incomplete_name(&self, symbol: &str) -> Result<bool>;
     fn occurrence_range(
         &self,
         claim: &CapturedClaim,
@@ -608,6 +612,9 @@ pub(super) trait JoinStore: JoinFacts + ProofIdentities {
 
 /// Whole-corpus aggregation retained only by the independent in-memory driver.
 pub(super) trait IndexedJoinStore: JoinStore {
+    /// Records the names that several documents define and only some supply (#1995), from the first
+    /// join's complete discovery. A later join keeps them.
+    fn record_split_names(&self, index: &Self::Index);
     /// The same coordinates and measured facts, served for a different claim set. `shared` is
     /// the proof IDs of the symbol informations whose key that set's destination shares
     /// (#1602, #1611).

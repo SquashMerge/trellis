@@ -57,6 +57,7 @@ pub(super) mod heap;
 mod live;
 mod settle;
 pub(super) mod sizes;
+mod split;
 mod streaming;
 
 mod witness;
@@ -141,6 +142,9 @@ pub(super) struct JoinCtx<'a> {
     unread: RefCell<BTreeMap<(u8, String), bool>>,
     /// This unit's proof identities by proof ID ([`JoinCtx::proof_row`]).
     proofs: RefCell<ProofMemo>,
+    /// Whether any name is in `lost_definitions` or `split_names` (#1995). Read at the first use,
+    /// which every join meets only after it has filled `split_names`.
+    incomplete_names: std::cell::OnceCell<bool>,
 }
 
 /// Proof identities one join unit has read, and the live reservation that owns their storage.
@@ -226,6 +230,7 @@ impl<'a> JoinCtx<'a> {
             cancel: cancel.clone(),
             unread: RefCell::default(),
             proofs: RefCell::default(),
+            incomplete_names: Default::default(),
         }
     }
 }
@@ -1795,6 +1800,29 @@ impl<'a> JoinStore for StagedSide<'a> {
             .query_row([&claim.captured_proof_id], |row| row.get(0))?)
     }
 
+    fn incomplete_name(&self, symbol: &str) -> Result<bool> {
+        let any = match self.ctx.incomplete_names.get() {
+            Some(any) => *any,
+            None => {
+                let any = exists(
+                    self.ctx.conn,
+                    "SELECT 1 FROM lost_definitions UNION ALL SELECT 1 FROM split_names LIMIT 1",
+                    &[],
+                )?;
+                *self.ctx.incomplete_names.get_or_init(|| any)
+            }
+        };
+        if !any || !symbol.starts_with("scip-typescript ") {
+            return Ok(false);
+        }
+        self.ctx.charge(1)?;
+        exists(
+            self.ctx.conn,
+            "SELECT 1 FROM lost_definitions WHERE symbol=?1 UNION ALL SELECT 1 FROM split_names WHERE symbol=?1",
+            &[&symbol],
+        )
+    }
+
     fn symbol_kind(&self, language: &str, path: &str, symbol: &str) -> Result<Option<i64>> {
         let document = self
             .document
@@ -2595,6 +2623,10 @@ impl StagedJoin<'_> {
     /// Whether the documents the delta does not inherit change a language-wide fact the
     /// settlement reads (`has_unclaimed_source`): a capped document, or a source read as a
     /// placeholder at either capture. A base copy whose claims were not read is unknown.
+    ///
+    /// These also cover the names that become or stop being uncertain (#1995). A definition is
+    /// lost only in such a document. A name is split by its documents' definitions, and those of a
+    /// document the delta doesn't inherit are among the scan's symbols.
     fn copies_disqualified(&self) -> Result<bool> {
         let conn = self.conn();
         if !exists(conn, "SELECT 1 FROM scratch.delta_scan_ready", &[])?
@@ -3334,6 +3366,12 @@ impl StagedJoin<'_> {
             )
         })?;
         self.ctx.pass("captured discovery");
+        let mut split = split::SplitNames::default();
+        in_transaction(self.conn(), || {
+            while !split.advance(self.ctx)? {}
+            Ok(())
+        })?;
+        self.ctx.pass("split names");
         if copying {
             in_transaction(self.conn(), || self.finish_copies())?;
         }

@@ -71,6 +71,20 @@ impl Default for AutoConfig {
     }
 }
 
+impl AutoConfig {
+    /// The times of a run without the resident server (#2001): its defaults, or a longer time
+    /// from the table.
+    pub(crate) fn without_server(self) -> Self {
+        Self {
+            quiet: self.quiet.max(Duration::from_secs(DEFAULT_QUIET_SECS)),
+            min_interval: self
+                .min_interval
+                .max(Duration::from_secs(DEFAULT_MIN_INTERVAL_SECS)),
+            ..self
+        }
+    }
+}
+
 /// What reading the file found.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ConfigState {

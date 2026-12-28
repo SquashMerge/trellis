@@ -14,6 +14,7 @@ enum Phase {
     CapturedInventory,
     DestinationInventory,
     CapturedDiscovery,
+    SplitNames,
     ClaimInventory,
     Eligibility,
     DestinationDiscovery,
@@ -56,6 +57,7 @@ pub(crate) struct JoinContinuation {
     producer_documents_unchanged: Option<bool>,
     captured_pin: Option<IndexPin>,
     descriptor_sha256: Option<String>,
+    split: split::SplitNames,
 }
 
 impl JoinContinuation {
@@ -86,6 +88,7 @@ impl JoinContinuation {
             producer_documents_unchanged: None,
             captured_pin: None,
             descriptor_sha256: None,
+            split: Default::default(),
         }
     }
 
@@ -225,6 +228,11 @@ impl JoinContinuation {
             }
             Phase::CapturedDiscovery | Phase::DestinationDiscovery => {
                 self.step_discovery(join, shared)?
+            }
+            Phase::SplitNames => {
+                if self.split.advance(join.ctx)? {
+                    self.transition(Phase::ClaimInventory);
+                }
             }
             Phase::ClaimInventory => self.step_claim_inventory(join)?,
             Phase::Eligibility => self.step_eligibility(join, shared)?,
@@ -418,7 +426,7 @@ impl JoinContinuation {
             self.last = ord;
         } else if captured {
             self.identical_joins = shared;
-            self.transition(Phase::ClaimInventory);
+            self.transition(Phase::SplitNames);
         } else {
             self.transition(Phase::DestinationTargets);
         }

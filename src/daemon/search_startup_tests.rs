@@ -57,7 +57,7 @@ impl SearchEmbedder for CountingEmbedder {
 
 fn startup_checkout(state: &std::path::Path, opened_at: u64) -> (tempfile::TempDir, String) {
     let checkout = tempfile::tempdir().unwrap();
-    git2::Repository::init(checkout.path()).unwrap();
+    crate::testing::git(checkout.path(), &["init", "-q"]);
     fs::write(checkout.path().join("orchard.rs"), "fn orchard() {}\n").unwrap();
     let store = crate::testing::retry_admission(|| Store::open_for_tests(state, checkout.path()));
     let cancel = Arc::new(AtomicBool::new(false));
@@ -155,7 +155,7 @@ fn actual_startup_discovery_selects_four_most_recent_opened_within_seven_days() 
 fn startup_owner_prewarms_cached_head_without_activation_or_document_inference() {
     let state = tempfile::tempdir().unwrap();
     let checkout_root = tempfile::tempdir().unwrap();
-    git2::Repository::init(checkout_root.path()).unwrap();
+    crate::testing::git(checkout_root.path(), &["init", "-q"]);
     fs::write(checkout_root.path().join("orchard.rs"), "fn orchard() {}\n").unwrap();
     let roots =
         TopologyRoots::isolated_for_tests(state.path().join("cache"), state.path().join("data"));

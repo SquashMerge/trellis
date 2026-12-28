@@ -8,7 +8,8 @@ async fn slow_checkout_count_preserves_tracking_and_does_not_starve_later_rows()
     let mut rows = Vec::new();
     for name in ["slow", "later", "last"] {
         let root = temp.path().join(name);
-        git2::Repository::init(&root).unwrap();
+        fs::create_dir(&root).unwrap();
+        crate::testing::git(&root, &["init", "-q"]);
         let identity = WorkspaceIdentity::discover(Some(&root), &root).unwrap();
         rows.push(serde_json::json!({
             "rootKey": identity.root_key,

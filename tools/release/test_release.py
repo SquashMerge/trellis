@@ -5,7 +5,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import tarfile
 import tempfile
@@ -104,24 +103,6 @@ class ElfTests(unittest.TestCase):
         self.assertTrue(all(c.kwargs["env"]["LC_ALL"] == "C" for c in command.call_args_list))
 
 
-class NoticesTests(unittest.TestCase):
-    def setUp(self):
-        self.notices = (ROOT / release.NOTICES).read_text(encoding="utf-8")
-        lock = (ROOT / "Cargo.lock").read_text(encoding="utf-8")
-        self.version = re.search(r'name = "libgit2-sys"\nversion = "([^"]+)"', lock).group(1)
-
-    def test_the_notices_are_for_the_locked_libgit2(self):
-        self.assertIn("libgit2-sys " + self.version + ".", self.notices,
-                      "libgit2-sys changed: compare the notices with the new source, then update the version there")
-
-    def test_the_reftable_notice_is_the_vendored_one(self):
-        cargo = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
-        found = list(cargo.glob("registry/src/*/libgit2-sys-{}/libgit2/deps/reftable/LICENSE".format(self.version)))
-        if not found:
-            self.skipTest("the libgit2-sys source is not in the Cargo registry")
-        self.assertIn(found[0].read_text(encoding="utf-8"), self.notices)
-
-
 class PackagingTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -131,7 +112,8 @@ class PackagingTests(unittest.TestCase):
         self.binary.write_bytes(b"release binary bytes\0\xff")
         self.license = self.root / "LICENSE"
         self.license.write_text("release license\n")
-        self.notices = ROOT / release.NOTICES
+        self.notices = self.root / "generated-notices"
+        self.notices.write_text("generated notices")
 
     def pack(self, output="out", target=LINUX):
         return release.package(self.binary, self.license, self.notices, "0.1.0", target, 1710000000, self.root / output)
@@ -184,24 +166,23 @@ class PackagingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, release.NOTICES):
             release.archived_files(archive)
 
-    def test_provenance_rejects_notices_other_than_the_tagged_ones(self):
+    def test_provenance_rejects_notices_other_than_the_generated_ones(self):
         source, commit = self.tagged_repo()
-        self.notices = self.root / "other-notices"
+        archive = self.pack()
         self.notices.write_text("other notices")
         report = self.root / "smoke.json"
         report.write_text(json.dumps(self.report(source, commit)))
         with self.assertRaisesRegex(ValueError, "archived " + release.NOTICES):
-            release.provenance(self.pack(), source, "0.1.0", LINUX, commit, report)
+            release.provenance(archive, source, self.notices, "0.1.0", LINUX, commit, report)
 
     def tagged_repo(self):
         source = self.root / "source"
         source.mkdir()
         for path in ("Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "build.rs", release.PELE_ASSET,
-                     "web/index.html", "tools/release-linux.Dockerfile", "LICENSE", release.NOTICES):
+                     "web/index.html", "tools/release-linux.Dockerfile", "LICENSE"):
             file = source / path
             file.parent.mkdir(parents=True, exist_ok=True)
-            data = {"LICENSE": self.license, release.NOTICES: self.notices}.get(path)
-            data = data.read_bytes() if data else ("tagged " + path).encode()
+            data = self.license.read_bytes() if path == "LICENSE" else ("tagged " + path).encode()
             if path == "Cargo.toml":
                 data = b'[package]\nname = "trellis"\nversion = "0.1.0"\n'
             file.write_bytes(data)
@@ -254,7 +235,7 @@ class PackagingTests(unittest.TestCase):
         archive = self.pack()
         # A later working-tree edit must not be misreported as the tagged input.
         (source / "Cargo.lock").write_text("later dirty lockfile")
-        result = release.provenance(archive, source, "0.1.0", LINUX, commit, report)
+        result = release.provenance(archive, source, self.notices, "0.1.0", LINUX, commit, report)
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         self.assertEqual(result["archiveSha256"], digest)
         self.assertEqual(Path(str(archive) + ".sha256").read_text(), digest + "  " + archive.name + "\n")
@@ -278,13 +259,13 @@ class PackagingTests(unittest.TestCase):
             data["build"][key] = value
             report.write_text(json.dumps(data))
             with self.subTest(key=key), self.assertRaises(ValueError):
-                release.provenance(archive, source, "0.1.0", LINUX, commit, report)
+                release.provenance(archive, source, self.notices, "0.1.0", LINUX, commit, report)
         for key in ("binarySha256", "embeddedPeleSha256"):
             data = self.report(source, commit)
             data[key] = "different bytes"
             report.write_text(json.dumps(data))
             with self.subTest(key=key), self.assertRaises(ValueError):
-                release.provenance(archive, source, "0.1.0", LINUX, commit, report)
+                release.provenance(archive, source, self.notices, "0.1.0", LINUX, commit, report)
         self.assertFalse(Path(str(archive) + ".provenance.json").exists())
 
     def test_macos_requires_metal_and_records_actual_descriptor(self):
@@ -294,12 +275,12 @@ class PackagingTests(unittest.TestCase):
         report = self.root / "smoke.json"
         data = self.report(source, commit, target)
         report.write_text(json.dumps(data))
-        result = release.provenance(archive, source, "0.1.0", target, commit, report)
+        result = release.provenance(archive, source, self.notices, "0.1.0", target, commit, report)
         self.assertEqual(result["build"]["features"], ["metal"])
         data["build"]["features"] = []
         report.write_text(json.dumps(data))
         with self.assertRaisesRegex(ValueError, "shipping features"):
-            release.provenance(archive, source, "0.1.0", target, commit, report)
+            release.provenance(archive, source, self.notices, "0.1.0", target, commit, report)
 
 
 class ReleaseAssetsTests(unittest.TestCase):

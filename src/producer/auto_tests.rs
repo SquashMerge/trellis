@@ -365,6 +365,7 @@ fn a_failed_follow_up_is_shown_and_not_retried_at_its_head() {
                 run_id: "run".into(),
                 created_at: NOW_MS,
                 failure: Some(failure.clone()),
+                fell_back: None,
             },
         )]),
         NOW_MS,
@@ -1297,6 +1298,7 @@ fn seed_restores_last_start_failure_and_run_id() {
                 code: "producer_failed".into(),
                 basis: "rev-a2".into()
             }),
+            fell_back: None,
         }
     );
     assert_eq!(seeds[BETA].failure, None);
@@ -1418,6 +1420,7 @@ fn a_seeded_start_in_the_future_is_clamped_to_now() {
             run_id: "a".into(),
             created_at: NOW_MS + 1_000_000,
             failure: None,
+            fell_back: None,
         },
     );
     let state = OwnerState::seeded(seeds, NOW_MS, Intervals::default());
@@ -1489,6 +1492,8 @@ struct Rt {
     supersedes: usize,
     launches: Vec<(String, String)>,
     outcomes: VecDeque<LaunchOutcome>,
+    /// The `resident` note the next run to end recorded.
+    note: Option<&'static str>,
     bump_on_launch: bool,
     /// Bump the version once the launch has its outcome, and return only once the owner has
     /// handled that signal: a publication that lands between the refusal and the owner
@@ -1641,6 +1646,9 @@ impl AutoRunRuntime for FakeRuntime {
         self.changed.notify_all();
         loop {
             if let Some(outcome) = state.outcomes.pop_front() {
+                if let Some(note) = state.note.take() {
+                    request.token.note_resident(note);
+                }
                 if std::mem::take(&mut state.bump_before_return) {
                     state.version += 1;
                     self.changed.notify_all();
@@ -2195,6 +2203,7 @@ fn reactivation_seed_keeps_failure_and_interval() {
                     code: "producer_failed".into(),
                     basis: "rev-a".into(),
                 }),
+                fell_back: None,
             },
         );
     });
@@ -2751,6 +2760,7 @@ fn loop_asks_only_about_a_producer_a_follow_up_could_start() {
                     code: "timed_out".into(),
                     basis: "h1".into(),
                 }),
+                fell_back: None,
             },
         )]);
     });
@@ -2817,4 +2827,285 @@ fn loop_reads_the_approval_when_a_manual_run_ends() {
     rt.wait_for("the follow-up", |state| state.launches.len() == 1);
     assert_eq!(harness.clock.elapsed(), Duration::ZERO);
     assert_eq!(rt.state.lock().unwrap().expired, 0);
+}
+
+// --- the times after a fallback (#2001) ---
+
+/// The note of an automatic scip-typescript run in a project with `references`.
+fn references_note() -> &'static str {
+    use crate::producer::{ProducerName, profiles, resident_use, settings};
+    let row = profiles::row(
+        Target::Real(ProducerName::ScipTypescript),
+        TrustProfile::Restricted,
+    )
+    .unwrap();
+    let references = settings::Setting {
+        name: "typescript.projectReferences",
+        value: serde_json::json!(["packages/a/tsconfig.json"]),
+        source: settings::Source::Project,
+        from: Vec::new(),
+        detail: String::new(),
+    };
+    resident_use::unserved(&row, &[references]).unwrap()
+}
+
+/// ALPHA's automatic run `run_id` with the `resident` note `note`, cancelled for a newer head.
+fn noted(run_id: &str, note: Option<&str>) -> RunRecord {
+    let mut record = record(
+        run_id,
+        ALPHA,
+        RunOrigin::Auto,
+        NOW_MS,
+        RunState::Cancelled,
+        Some("cancelled"),
+        Some("cancelled: superseded"),
+    );
+    record.resident = note.map(str::to_owned);
+    record
+}
+
+/// A harness whose ALPHA has a resident server and its short times (2 s and 5 s), with the
+/// first run in flight, started 2 s after the harness.
+fn resident_loop() -> (Arc<FakeRuntime>, Arc<FakeSources>, Harness) {
+    let rt = FakeRuntime::new();
+    let src = FakeSources::new(&[ALPHA], resident_config(ALPHA, 2, 5));
+    let harness = Harness::start(&rt, &src, Intervals::default());
+    rt.quiesce();
+    pass(&harness, 2, 1);
+    (rt, src, harness)
+}
+
+/// `after` more seconds pass, and the owner has then started `launches` runs in all: none a
+/// second earlier.
+fn pass(harness: &Harness, after: u64, launches: usize) {
+    harness.clock.advance(secs(after - 1));
+    harness.rt.expire();
+    harness.rt.quiesce();
+    assert_eq!(harness.rt.launches().len(), launches - 1, "a second early");
+    harness.clock.advance(secs(1));
+    harness.rt.expire();
+    harness
+        .rt
+        .wait_for("the run", |state| state.launches.len() == launches);
+}
+
+/// The `n`th run ends `outcome` with the `resident` note `note`, and an edit has moved the head.
+fn end_run(
+    harness: &Harness,
+    src: &FakeSources,
+    n: u64,
+    outcome: AutoOutcome,
+    note: Option<&'static str>,
+) {
+    src.edit(|src| {
+        src.pin_revision += 1;
+        src.native = format!("after-{n}");
+    });
+    harness.rt.with(|state| state.note = note);
+    harness.rt.finish(finished(outcome));
+    harness.rt.outcome_applied(n);
+}
+
+/// In a project with `references` every run is a full batch run, also one an edit cancels: the
+/// next waits for 60 s without changes and 120 s since the last start. A run through the server
+/// brings the short times back.
+#[test]
+fn loop_a_project_with_references_waits_as_without_the_server() {
+    let (_rt, src, harness) = resident_loop();
+    let batch = Some(references_note());
+    end_run(&harness, &src, 1, AutoOutcome::Imported, batch);
+    let status = harness.status(ALPHA);
+    assert_eq!(status.state, AutoState::Scheduled);
+    assert_eq!(status.next_earliest_start, Some(NOW_MS + 122_000));
+    pass(&harness, 120, 2);
+
+    // Cancelled 100 s in, the edit's 60 s of quiet end after the 120 s.
+    harness.clock.advance(secs(100));
+    end_run(&harness, &src, 2, AutoOutcome::Superseded, batch);
+    pass(&harness, 60, 3);
+
+    let served = Some("resident: delta");
+    end_run(&harness, &src, 3, AutoOutcome::Imported, served);
+    pass(&harness, 5, 4);
+}
+
+/// The server crashes once: one run waits, and the run after it, through the server, does not.
+#[test]
+fn loop_a_crashed_server_slows_one_run() {
+    let (_rt, src, harness) = resident_loop();
+    let crashed = Some("resident: failed (end of output)");
+    end_run(&harness, &src, 1, AutoOutcome::Imported, crashed);
+    pass(&harness, 120, 2);
+    let served = Some("resident: full (first use)");
+    end_run(&harness, &src, 2, AutoOutcome::Imported, served);
+    pass(&harness, 5, 3);
+}
+
+/// A run that recorded no choice, such as one cancelled before it, leaves the times as they
+/// were, short or long.
+#[test]
+fn loop_a_run_that_chose_nothing_changes_no_times() {
+    let (_rt, src, harness) = resident_loop();
+    end_run(&harness, &src, 1, AutoOutcome::Superseded, None);
+    pass(&harness, 5, 2);
+    let batch = Some(references_note());
+    end_run(&harness, &src, 2, AutoOutcome::Superseded, batch);
+    pass(&harness, 120, 3);
+    end_run(&harness, &src, 3, AutoOutcome::Superseded, None);
+    pass(&harness, 120, 4);
+}
+
+/// The end of another producer's run, whatever it recorded, leaves ALPHA's times alone.
+#[test]
+fn another_producers_run_changes_no_times() {
+    let base = Instant::now();
+    let mut s = ready(&[ALPHA, BETA], base);
+    let mut end = |producer: &str, note: Option<&str>| {
+        let token = activate(&mut s, producer, NOW_MS);
+        if let Some(note) = note {
+            token.note_resident(note);
+        }
+        let done = tagged(producer, &token, finished(AutoOutcome::Imported));
+        assert!(s.apply(done, 1, base));
+        s.fallbacks.iter().cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(end(ALPHA, Some("resident: backoff")), [ALPHA]);
+    assert_eq!(end(BETA, None), [ALPHA]);
+    assert_eq!(end(BETA, Some("resident: backoff")), [ALPHA, BETA]);
+    assert_eq!(end(BETA, Some("resident: delta")), [ALPHA]);
+    assert_eq!(end(ALPHA, Some("resident: delta")), [""; 0]);
+}
+
+/// A restarted daemon takes both the last start and the times from the run records.
+#[test]
+fn loop_a_restart_keeps_the_times_after_a_fallback() {
+    let rt = FakeRuntime::new();
+    let src = FakeSources::new(&[ALPHA], resident_config(ALPHA, 2, 5));
+    src.edit(|src| src.seed = seed_from(&[noted("r1", Some(references_note()))]));
+    let harness = Harness::start(&rt, &src, Intervals::default());
+    rt.quiesce();
+    pass(&harness, 120, 1);
+}
+
+/// A producer state directory on disk.
+struct Disk {
+    state: StateDir,
+    _temp: tempfile::TempDir,
+}
+
+impl Disk {
+    fn new() -> Self {
+        use crate::store::topology::{TopologyRoots, WorkspaceIdentity};
+        let temp = tempfile::tempdir().unwrap();
+        let work = temp.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let roots =
+            TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
+        let identity = WorkspaceIdentity::discover(Some(&work), &work).unwrap();
+        Self {
+            state: StateDir::open(&roots, &identity).unwrap(),
+            _temp: temp,
+        }
+    }
+
+    /// The fallbacks a restarted owner takes from the records.
+    fn restarted(&self) -> BTreeSet<String> {
+        let seeds = seed_from(&self.state.runs().unwrap());
+        OwnerState::seeded(seeds, NOW_MS, Intervals::default()).fallbacks
+    }
+}
+
+/// What a restart finds on disk: the newest readable note counts, also beside a newer record
+/// that can't be read; without a readable one there is no choice.
+#[test]
+fn a_restart_takes_the_choice_only_from_a_readable_record() {
+    let disk = Disk::new();
+    assert_eq!(disk.restarted(), BTreeSet::new());
+    let (old, new) = ("1".repeat(32), "2".repeat(32));
+    let path = disk.state.create_run_dir(&old).unwrap().join("run.json");
+    disk.state
+        .write_run_record(&noted(&old, Some(references_note())))
+        .unwrap();
+    assert_eq!(disk.restarted(), BTreeSet::from([ALPHA.to_owned()]));
+    let newer = disk.state.create_run_dir(&new).unwrap();
+    std::fs::write(newer.join("run.json"), "{").unwrap();
+    assert_eq!(disk.restarted(), BTreeSet::from([ALPHA.to_owned()]));
+    std::fs::write(path, "{").unwrap();
+    assert_eq!(disk.restarted(), BTreeSet::new());
+}
+
+/// The write of a run's note fails, and its last write then puts the note on disk: the live
+/// owner and a restarted one decide the same, for a fallback and for a run the server served.
+#[test]
+fn a_note_first_written_with_the_outcome_counts_live_and_after_a_restart() {
+    let base = Instant::now();
+    let fallback = BTreeSet::from([ALPHA.to_owned()]);
+    for (note, before, after) in [
+        (references_note(), BTreeSet::new(), fallback.clone()),
+        ("resident: delta", fallback, BTreeSet::new()),
+    ] {
+        let disk = Disk::new();
+        let run_id = "1".repeat(32);
+        let dir = disk.state.create_run_dir(&run_id).unwrap();
+        let mut s = ready(&[ALPHA], base);
+        s.fallbacks = before;
+        let token = activate(&mut s, ALPHA, NOW_MS);
+        let mut recorder = crate::producer::run::Recorder {
+            state: &disk.state,
+            record: noted(&run_id, None),
+            token: Some(token.clone()),
+        };
+        // A directory where the write stages its file fails it before the rename.
+        let stage = dir.join(format!(".run.json.tmp-{}", std::process::id()));
+        std::fs::create_dir(&stage).unwrap();
+        let written = recorder.update(|record| record.resident = Some(note.to_owned()));
+        assert!(written.is_err(), "{note}");
+        assert_eq!(token.fell_back(), None, "{note}: not on disk yet");
+        std::fs::remove_dir(&stage).unwrap();
+        recorder
+            .update(|record| record.state = RunState::Failed)
+            .unwrap();
+        let done = tagged(ALPHA, &token, finished(failed("internal_error", "h1")));
+        assert!(s.apply(done, 1, base));
+        assert_eq!(s.fallbacks, after, "{note}: live");
+        assert_eq!(disk.restarted(), after, "{note}: restarted");
+    }
+}
+
+#[test]
+fn longer_configured_times_still_apply_after_a_fallback() {
+    let times = |config: ConfigState| {
+        let mut s = ready(&[ALPHA], Instant::now());
+        s.config = config;
+        s.fallbacks = BTreeSet::from([ALPHA.to_owned()]);
+        let config = s.cfg(ALPHA).unwrap();
+        (config.quiet, config.min_interval)
+    };
+    let resident = |quiet, interval| times(resident_config(ALPHA, quiet, interval));
+    assert_eq!(resident(2, 5), (secs(60), secs(120)));
+    assert_eq!(resident(90, 5), (secs(90), secs(120)));
+    assert_eq!(resident(2, 300), (secs(60), secs(300)));
+    // A table without the server keeps its own times.
+    assert_eq!(times(config(&[ALPHA], 10, 60)), (secs(10), secs(60)));
+}
+
+/// Each producer's newest automatic run with a note decides; a manual run never does.
+#[test]
+fn the_seeded_choice_is_the_newest_automatic_runs_with_a_note() {
+    let named = |producer: &str, origin, note| {
+        let mut record = noted("r", note);
+        record.producer = producer.to_owned();
+        record.origin = origin;
+        record
+    };
+    let seeds = seed_from(&[
+        named(ALPHA, RunOrigin::Manual, Some("resident: delta")),
+        named(ALPHA, RunOrigin::Auto, None),
+        named(ALPHA, RunOrigin::Auto, Some("resident: backoff")),
+        named(BETA, RunOrigin::Auto, Some("resident: delta")),
+        named(BETA, RunOrigin::Auto, Some("resident: backoff")),
+        named(ALPHA, RunOrigin::Auto, Some("resident: delta")),
+    ]);
+    assert_eq!(seeds[ALPHA].fell_back, Some(true));
+    assert_eq!(seeds[BETA].fell_back, Some(false));
 }

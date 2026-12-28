@@ -50,8 +50,8 @@ paths = [
   "src/main.rs", "src/cli/**", "src/daemon_main/**", "src/auth.rs", "src/http.rs", "src/http/**",
   "src/daemon/**", "src/mcp/**",
   # `trellis install`, `uninstall` and `doctor` (#1378): the planner and writers behind
-  # src/cli/agents.rs. Entry code by its users (main.rs, the CLI, an MCP prompt test); it
-  # reads no lower layer, and its plan tests read the MCP catalog.
+  # src/cli/agents.rs. Entry code by its users (main.rs, the CLI, an MCP prompt test); of
+  # the lower layers it reads only git_status, and its plan tests read the MCP catalog.
   "src/agent_install/**",
 ]
 
@@ -64,7 +64,7 @@ paths = [
   "src/behavior_js.rs", "src/behavior_python.rs", "src/behavior_rust.rs",
   "src/dependencies.rs", "src/dependency_links.rs", "src/dependency_rust.rs",
   "src/dependency_rust_symbols.rs", "src/file_tree.rs", 
-  "src/git_status.rs", "src/metrics.rs", "src/references.rs", "src/references/**",
+  "src/git_status.rs", "src/git_status/**", "src/metrics.rs", "src/references.rs", "src/references/**",
   "src/rules.rs", "src/rust_sources.rs", "src/search_embed/**",
   "src/search_model.rs", "src/search_rank.rs",
   "src/architecture_details.rs", "src/behavior_incidental.rs",

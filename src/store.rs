@@ -6134,6 +6134,7 @@ fn authenticate_stored_batch(
     let limits = &store.batch_limits().map_err(anyhow::Error::msg)?;
     let mut claims = Vec::new();
     let mut capped = scip_raw::CappedDocuments::new();
+    let mut lost = BTreeSet::new();
     for capture in &raw.captures {
         // The artifact covers every retained document of its language that the batch did not
         // exclude, unless a stored document row assigns it to another artifact.
@@ -6233,6 +6234,7 @@ fn authenticate_stored_batch(
         .map_err(anyhow::Error::from)
         .context("raw original binary admission")?;
         capped.extend(sink.capped_documents().clone());
+        lost.extend(sink.lost_definitions().iter().cloned());
         claims.extend(sink.finish().context("raw original binary admission")?);
     }
     // The decoded claims must name exactly the stored proofs: a proof ID commits to its fact
@@ -6288,6 +6290,7 @@ fn authenticate_stored_batch(
             ))
     });
     inventory.claims = claims;
+    inventory.lost_definitions = lost;
     let attested = pinned.producer();
     Ok(AttestedProfileProducer {
         id: raw.producer_id.clone(),
@@ -8946,6 +8949,8 @@ fn decoded_selected_inventory(raw: &SelectedRawBatch) -> crate::scip_raw::Captur
         completion: raw.descriptor.completion,
         exclusions: raw.exclusions.clone(),
         capped_documents: raw.capped_documents.clone(),
+        // The decoder finds them again with the claims.
+        lost_definitions: Default::default(),
         claims: Vec::new(),
     }
 }

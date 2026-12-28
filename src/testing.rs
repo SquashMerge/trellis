@@ -75,6 +75,33 @@ pub fn retry_admission<T>(mut open: impl FnMut() -> anyhow::Result<T>) -> T {
     result.unwrap()
 }
 
+/// Wait until the daemon has finished the semantic catch-up after a native
+/// publication, and return the head read next. The daemon publishes at the same
+/// time, so typed contention in either read is another poll, as in
+/// [`retry_admission`]; any other error panics at once.
+#[cfg(feature = "test-support")]
+pub fn wait_until_caught_up(store: &crate::store::Store) -> crate::model::IndexPin {
+    let mut head = None;
+    wait_until("semantic catch-up", || {
+        let read = store
+            .semantic_catch_up_pending_for_tests()
+            .and_then(|pending| {
+                if pending {
+                    Ok(None)
+                } else {
+                    store.index_baseline().map(Some)
+                }
+            });
+        match read {
+            Ok(caught_up) => head = caught_up,
+            Err(error) if crate::store::cli_read_retryable_contention(&error) => {}
+            Err(error) => panic!("reading the semantic catch-up failed: {error:#}"),
+        }
+        head.is_some()
+    });
+    head.unwrap()
+}
+
 /// Accept one connection on a blocking test listener, such as a hook socket,
 /// panicking at [`HANG_BACKSTOP`] if none arrives instead of blocking until the
 /// test runner kills the test (#742). Reads on the accepted stream are bounded
@@ -287,6 +314,47 @@ impl Drop for ScopeGuard {
         #[cfg(feature = "test-support")]
         SCOPE.with(|current| *current.borrow_mut() = self.0.take());
     }
+}
+
+/// Run `git` in `root` for a fixture, without the user's configuration, and give its output.
+#[cfg(any(test, feature = "test-support"))]
+pub fn git(root: &std::path::Path, args: &[&str]) -> String {
+    git_input(root, args, "")
+}
+
+/// [`git`] with this standard input.
+#[cfg(any(test, feature = "test-support"))]
+pub fn git_input(root: &std::path::Path, args: &[&str], input: &str) -> String {
+    use std::{io::Write, process::Stdio};
+    let mut child = std::process::Command::new("git")
+        .current_dir(root)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["-c", "init.defaultBranch=main", "-c", "user.name=Fixture"])
+        .args(["-c", "user.email=fixture@example.invalid"])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if !input.is_empty() {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "git {args:?}: {error}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// Give a tracked file the two sides of a conflict in the index.
+#[cfg(any(test, feature = "test-support"))]
+pub fn git_conflict(root: &std::path::Path, path: &str) {
+    let entry = git(root, &["ls-files", "-s", path]);
+    let id = entry.split_whitespace().nth(1).unwrap();
+    let sides = format!("0 {id}\t{path}\n100644 {id} 1\t{path}\n100644 {id} 2\t{path}\n");
+    git_input(root, &["update-index", "--index-info"], &sides);
 }
 
 /// The `git` a common-directory lookup runs: the fixture scope's, or the one

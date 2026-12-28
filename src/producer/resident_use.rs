@@ -1448,6 +1448,12 @@ pub fn note(reply: &Reply, asked: &Mode) -> String {
     }
 }
 
+/// Whether the run record's `resident` note says the server served the run ([`note`], and a
+/// step for nested roots only): any other note is why the batch command ran instead.
+pub fn served(note: &str) -> bool {
+    note.starts_with("resident: delta") || note.starts_with("resident: full")
+}
+
 #[cfg(test)]
 #[path = "resident_use_tests.rs"]
 mod tests;
