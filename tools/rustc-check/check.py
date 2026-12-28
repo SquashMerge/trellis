@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import select
 import shutil
@@ -31,8 +32,10 @@ UNSTABLE = "app"
 DRIVER = "trellis-rust-analyzer-driver"
 PRODUCER = "rust-analyzer"
 PAGE = 2
-# The rows of a callers section, in their order.
-KINDS = ("incoming_call", "producerCalls", "references")
+# The rows of a callers section, by type.
+KINDS = ("incoming_call", "producerCalls", "references", "use")
+# The groups that they come in, in their order (#1972). A use is any other place that means the function (#1966), an import last.
+ORDER = ("boundHere", "producerCalls", "pointsHere", "noTarget", "pointsElsewhere", "references", "use", "import")
 # The reasons a binding gives when its target is certain: a direct call, or one of another package.
 PROVED = {"none", "external"}
 # What `autoRun` says while a run is on its way. The daemon looks again every 60 seconds at least, so any other state
@@ -164,6 +167,8 @@ BINDING = {"callId", "candidates", "declaredTarget", "dispatch", "join", "possib
 DISPLAY = {"list"}
 # What a row of either kind says of where its call is written (#1852, #1855): `true`, or the field isn't there.
 MARKS = {"inMacro", "inClosure"}
+# A place that means the function and isn't one of the calls (#1966). It is listed and never counted.
+USE = {"bindingMatch", "callerLookupKey", "callerRole", "document", "evidenceTier", "freshness", "lines", "ownerSyntaxId", "range", "use"}
 # Stands for a mark that a row doesn't have. No value of an answer is equal to it.
 ABSENT = object()
 # A call that rust-analyzer found in a macro, and Trellis has no call of its own for (#1690). It is listed and never counted.
@@ -242,9 +247,26 @@ def in_macro(source, span):
     return False
 
 
-# The causes that keep an answer below `textual` (#1795); any cause keeps it below `complete`.
-BLOCKING = {"unread", "include", "alias", "name", "bounds"}
-CAUSES = BLOCKING | {"literal", "unverifiedInclude", "included", "macroText"}
+# Why an answer isn't `complete`, in the order it says so (#1972), each with the causes of its documents (#1795).
+# `unprovenSites` counts calls, and `unverifiedInclude` has a count of its own, whatever a document's cause.
+REASONS = {"unprovenMentions": {"name", "alias", "bounds"}, "unreadSource": {"unread", "include"}, "unprovenSites": set(),
+           "gapCandidates": {"literal"}, "included": {"included"}, "macroText": {"macroText"}, "unverifiedInclude": set()}
+CAUSES = {"unverifiedInclude"}.union(*REASONS.values())
+# Those that make it `gaps`; the others leave it `listed`. A list can have more of them, but not one of a named Rust function,
+# read at one pin and without `paths`.
+GAPS = {"unprovenMentions", "unreadSource"}
+# The reasons whose number is there only with them, under the same name.
+NUMBERED = ("unprovenMentions", "unreadSource", "included", "macroText")
+# The causes of the documents that `gapCandidateCount` counts.
+SPELLED = ("name", "alias", "literal", "bounds")
+
+
+def counts(said, *needed, optional=()):
+    """The numbers in `said`: all the needed ones, and the optional ones whose key is there. Python takes `True` for 1, and JSON doesn't."""
+    found = {field: said[field] for field in (*needed, *(field for field in optional if field in said))}
+    if odd := {field: n for field, n in found.items() if type(n) is not int or n < 0}:
+        raise Broken(f"not a count: {odd}")
+    return found
 
 
 class Asker:
@@ -388,7 +410,7 @@ class Asker:
                 if tagged["type"] != "declaration" or tagged["row"]["document"]["path"] != path:
                     raise Broken(f"{path}: not a declaration of it: {tagged}")
                 listed.append(self.said(path, tagged["row"]["value"]))
-            after = self.following(offset, section["page"], len(section["rows"]), False)
+            after = self.following(offset, section["page"], len(section["rows"]))
             if after is None:
                 break
             offset, section = pages.send(after)
@@ -473,6 +495,7 @@ class Asker:
             self.marked(row["callId"], row, in_macro(self.sources[path], row["range"]), caller)
             rows[row["callId"]] = {"place": token(path, row["calleeRange"], row["calleeText"], self.sources),
                                    "binding": row["bindingMatch"], "reason": row["boundaryReason"], "call": row["callId"],
+                                   "group": self.group("incoming_call", row),
                                    "caller": caller}
         return tags
 
@@ -525,6 +548,47 @@ class Asker:
             calls[key] |= {"place": place, "made": {
                 "at": at, "for": Place(path, caller["start"], caller["end"]) if kind == "derive" else None}}
 
+    def used(self, items, uses):
+        """Adds one page's other uses of the function. The page has no evidence for one, so it is held to its bytes and its caller."""
+        for row in items:
+            path, said = row["document"]["path"], f"a use {row['range']}"
+            if row.keys() - {"maybeCall", "inClosure"} != USE or path not in self.sources:
+                raise Broken(f"{said}: other fields than this check knows, or no file of the checkout: {row}")
+            source, mark = self.sources[path], row.get("maybeCall", ABSENT)
+            if (row["use"] not in ("call", "import", "reference") or row["bindingMatch"] not in ("boundHere", "pointsHere")
+                    or mark is not ABSENT and (mark is not True or row["use"] != "reference")):
+                raise Broken(f"{said}: not as such a row is: {row}")
+            self.agree(said, row, {"evidenceTier": "semantic", "freshness": "fresh",
+                                   "lines": {k: source.count(b"\n", 0, row["range"][k]) + 1 for k in ("start", "end")}})
+            named = self.scope(path, row["ownerSyntaxId"])
+            caller = self.owner({**row, "callId": said, "callerDisplayKey": named["displayKey"]}, path)
+            self.marked(said, row, False, caller)
+            if row["callerLookupKey"] != (called := self.lookup_key(named)):
+                raise Broken(f"{said}: the caller {row['callerLookupKey']} isn't {called}")
+            place = reference(row)
+            if place in uses:
+                raise Broken(f"one use twice: {row}")
+            uses[place] = {"place": place, "use": row["use"], "binding": row["bindingMatch"]}
+
+    @staticmethod
+    def group(kind, row):
+        """The group of a row. A native call that names a function is among those without a target, unless a dispatch is why it proves nothing."""
+        if kind != "incoming_call":
+            return "import" if kind == "use" and row["use"] == "import" else kind
+        return row["bindingMatch"] if row["bindingMatch"] == "boundHere" or row["boundaryReason"] == "dispatch" else "noTarget"
+
+    def position(self, symbol, kind, row, documents):
+        """Where a row belongs in the list: its group, and its place in the group. A later row's is never lower."""
+        path = (row if kind != "incoming_call" else documents[row["doc"]])["document"]["path"]
+        group, at = self.group(kind, row), (path, row["range"]["start"], row["range"]["end"])
+        if kind in ("incoming_call", "use"):
+            at = (row["callerRole"] == "test", *at)
+        if kind == "incoming_call":
+            # The function's own file comes first, then the others of its directory.
+            own, there = self.asked[symbol], posixpath.dirname
+            at = (at[0], 0 if path == own else 1 if there(path) == there(own) else 2, *at[1:], row["callId"])
+        return ORDER.index(group), at
+
     @staticmethod
     def counted(symbol, tags, meta):
         said = {tag: meta["bindingMatches"][tag] for tag in compare.BINDINGS}
@@ -547,71 +611,115 @@ class Asker:
             references[key] = reference(item)
 
     @staticmethod
-    def steady(before, completeness, total):
-        """What each page says of the whole relation. The answer takes it from the last page."""
-        now = {k: completeness[k] for k in ("gapDocuments", "causes", "gaps", "gapCandidates", "unverifiedIncludes", "limits")}
-        now["total"] = total
+    def numbers(meta):
+        """Every count that a page gives is one. `following` does the same for those of its rows."""
+        completeness = meta["completeness"]
+        counts(completeness, "boundSites", "unprovenSites", "gapDocuments", "unverifiedIncludes", optional=(*NUMBERED, "gapCandidateCount"))
+        for cause in completeness["causes"]:
+            counts(cause, "count")
+        if isinstance(kinds := completeness.get("unprovenBindings"), dict):
+            counts(kinds, *kinds)
+        counts(meta["bindingMatches"], *compare.BINDINGS)
+        counts(meta, optional=("boundElsewhereOmitted", "pointsElsewhereOmitted"))
+        counts(meta["uses"], "total", optional=("filesNotChecked",))
+
+    @staticmethod
+    def steady(before, meta, total):
+        """What each page says of the whole list: all of its summary, but the prose and whether more calls follow."""
+        now = {k: v for k, v in meta["completeness"].items() if k not in ("note", "truncated")}
+        now |= {k: meta.get(k) for k in ("boundElsewhereOmitted", "pointsElsewhereOmitted", "uses")} | {"total": total}
         if before not in (None, now):
             raise Broken(f"two pages of one answer say {before} and {now}")
         return now
 
     @staticmethod
-    def following(offset, page, size, more):
-        """The next page's offset. Pages must follow each other without a gap. `more`: what the page says."""
+    def following(offset, page, size):
+        """The next page's offset. Pages must follow each other without a gap."""
         after = page["nextOffset"]
+        counts(page, "offset", "total", *(["nextOffset"] if after is not None else []))
         if page["offset"] != offset or after is not None and (after != offset + size or not size):
             raise Broken(f"a page of {size} rows from {page['offset']} to {after}, asked for {offset}")
-        if more and after is None:
-            raise Broken("a last page that says there are more calls")
+        if after is not None and after >= page["total"]:
+            raise Broken(f"a page that goes on at {after}, after the last of {page['total']} rows")
         return after
 
     def callers(self, symbol):
         """Who calls one function, from every page of its section."""
-        rows, made, references, whole, pages = {}, {}, {}, None, self.explored(symbol, "callers", limit=PAGE)
+        rows, made, references, uses, pages = {}, {}, {}, {}, self.explored(symbol, "callers", limit=PAGE)
+        whole, last, more = None, (0, ()), None
         offset, section = next(pages)
         while True:
             native, tagged = section["meta"]["native"], section["rows"]
             if native["root"]["symbolId"] != symbol:
                 raise Broken(f"asked for {symbol}, and Explore answered for {native['root']['symbolId']}")
-            kinds = [KINDS.index(t["type"]) if t["type"] in KINDS else None for t in tagged]
-            if None in kinds or kinds != sorted(kinds):
-                raise Broken(f"{symbol}: rows of an unknown type, or out of order: {[t['type'] for t in tagged]}")
+            if odd := {t["type"] for t in tagged} - set(KINDS):
+                raise Broken(f"{symbol}: rows of an unknown type: {sorted(odd)}")
             self.produced(native)
-            calls, producer_calls, others = ([t["row"] for t in tagged if t["type"] == kind] for kind in KINDS)
+            calls, producer_calls, others, elsewhere = ([t["row"] for t in tagged if t["type"] == kind] for kind in KINDS)
             meta, completeness = native["incoming"], native["incoming"]["completeness"]
             cited = section["meta"]["referenceProvenance"] or []
+            self.numbers(meta)
             self.counted(symbol, self.rows(symbol, native, calls, rows), meta)
             self.produced_calls(symbol, producer_calls, cited, made)
             self.references(symbol, others, cited, references)
-            whole = self.steady(whole, completeness, section["page"]["total"])
-            after = self.following(offset, section["page"], len(tagged), completeness["truncated"])
+            self.used(elsewhere, uses)
+            order = [last, *(self.position(symbol, t["type"], t["row"], native["documents"]) for t in tagged)]
+            if order != sorted(order):
+                raise Broken(f"{symbol}: rows out of order: {[(ORDER[group], *at) for group, at in order]}")
+            # `truncated` is about the calls and the producer's rows, and no use comes before one of those.
+            if more is not None and more != (len(order) > 1 and order[1][0] < ORDER.index("use")):
+                raise Broken(f"the page before {offset} says {'there are more calls' if more else 'nothing follows'}, and it has {tagged[:1]}")
+            last, more = order[-1], completeness["truncated"]
+            whole = self.steady(whole, meta, section["page"]["total"])
+            after = self.following(offset, section["page"], len(tagged))
             if after is None:
-                return self.answer(symbol, rows, made, references, completeness, section["page"]["total"])
-            if not completeness["truncated"]:
-                raise Broken(f"a page that says nothing follows, and goes on at {after}")
+                if more:
+                    raise Broken("a last page that says there are more calls")
+                return self.answer(symbol, rows, made, references, uses, meta, section["page"]["total"])
             offset, section = pages.send(after)
 
     @staticmethod
-    def answer(symbol, rows, calls, references, completeness, total):
-        """One answer from all its pages. The last page's own counts and status must agree with them."""
-        bound, listed = sum(row["binding"] == "boundHere" for row in rows.values()), len(rows) + len(calls) + len(references)
+    def answer(symbol, rows, calls, references, uses, meta, total):
+        """One answer from all its pages. The counts and the status that each page gives must agree with them."""
+        completeness, header = meta["completeness"], meta["uses"]
+        bound, listed = sum(row["binding"] == "boundHere" for row in rows.values()), sum(map(len, (rows, calls, references, uses)))
         causes = {c["cause"]: c["count"] for c in completeness["causes"]}
         if total != listed:
             raise Broken(f"{symbol}: the answer counts {total} rows, but its pages hold {listed}")
         if (completeness["boundSites"], completeness["unprovenSites"]) != (bound, len(rows) - bound):
             raise Broken(f"{symbol}: the answer counts {completeness['boundSites']} bound calls and {completeness['unprovenSites']} unproven "
                          f"ones, but its pages hold {bound} and {len(rows) - bound}")
+        # The calls that prove nothing, by why (#1946). One that names a function, and isn't in that group for a dispatch, is `stale`.
+        kinds = collections.Counter(row["group"] if row["group"] == row["binding"] else "stale" for row in rows.values() if row["binding"] != "boundHere")
+        # Without one, the field isn't there at all.
+        if completeness.get("unprovenBindings", ABSENT) != (dict(kinds) or ABSENT):
+            raise Broken(f"{symbol}: its unproven calls are {dict(kinds)}, and it says {completeness.get('unprovenBindings', 'nothing')}")
         if causes.keys() - CAUSES or len(causes) != len(completeness["causes"]) or sum(causes.values()) != completeness["gapDocuments"]:
             raise Broken(f"{symbol}: {completeness['gapDocuments']} documents with gaps, and causes {causes}")
-        status = ("complete" if not completeness["unprovenSites"] and not completeness["gapDocuments"] else
-                  "partial" if BLOCKING & causes.keys() else "textual")
-        if completeness["status"] != status:
-            raise Broken(f"{symbol}: its own counts make it {status}, and it says {completeness['status']}")
-        # The sample names each document with such an include while it has room, which is three places.
         includes = completeness["unverifiedIncludes"]
+        # The sample names each document with such an include while it has room, which is three places.
         shown = sum(gap["cause"] == "unverifiedInclude" for gap in completeness["gaps"])
         if includes < causes.get("unverifiedInclude", 0) or shown != includes and (shown > includes or len(completeness["gaps"]) < 3):
             raise Broken(f"{symbol}: {includes} unverified includes, {shown} shown, and causes {causes}")
+        number = {reason: sum(causes.get(cause, 0) for cause in of) for reason, of in REASONS.items()}
+        number |= {"unprovenSites": completeness["unprovenSites"], "unverifiedInclude": includes}
+        reasons = [reason for reason in REASONS if number[reason]]
+        status = "complete" if not reasons else "gaps" if GAPS & set(reasons) else "listed"
+        if (completeness["scope"], completeness["status"], completeness["reasons"]) != ("nativeCalls", status, reasons):
+            raise Broken(f"{symbol}: its own counts make it {status} for {reasons}, and it says {completeness['status']} for "
+                         f"{completeness['reasons']}, of {completeness['scope']}")
+        want = {field: number[field] for field in NUMBERED} | {"gapCandidateCount": sum(causes.get(cause, 0) for cause in SPELLED)}
+        if (said := {field: completeness[field] for field in want if field in completeness}) != {k: n for k, n in want.items() if n}:
+            raise Broken(f"{symbol}: the causes {causes} give the numbers {want}, and it says {said}")
+        # Every use is there and none has older evidence, and the header says how many there are.
+        if (header.keys() - {"filesNotChecked"} != {"total", "limits", "note"} or header["limits"] != ["unresolvedUses"]
+                or header["total"] != len(uses) or header.get("filesNotChecked", 1) < 1):
+            raise Broken(f"{symbol}: {len(uses)} other uses, and it says {header}")
+        if len({use["binding"] for use in uses.values()}) > 1:
+            raise Broken(f"{symbol}: some of its uses are of a function with one body, and some aren't: {uses}")
+        there = {row["place"] for row in (*rows.values(), *calls.values())} | set(references.values())
+        if again := sorted(there & uses.keys()):
+            raise Broken(f"{symbol}: listed above, and again as another use: {again}")
         lines = {(row["place"].file, row.pop("line")) for row in calls.values()}
         if odd := [g for g in completeness["gapCandidates"] if g.get("producerCall") and (g["path"], g["line"]) not in lines]:
             raise Broken(f"{symbol}: marked as a producer call, and none is listed there: {odd}")
@@ -619,7 +727,7 @@ class Asker:
         return {"status": status, "limits": sorted(completeness["limits"]), "gaps": places("gaps"),
                 "candidates": places("gapCandidates"),
                 "rows": sorted([*rows.values(), *calls.values()], key=str),
-                "references": sorted(references.values())}
+                "references": sorted(references.values()), "uses": [uses[place] for place in sorted(uses)]}
 
 
 def materialize(fixture, into):

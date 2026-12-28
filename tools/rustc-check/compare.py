@@ -466,11 +466,12 @@ def judge(want, answer, led_by_build, sources, name):
     """The findings for one answer: `(kind, place)` strings, each stable from run to run.
 
     `answer` holds `status`, its `limits`, `candidates` and `gaps` (both `(path, line, cause, region)`),
-    `rows` and `references`. A row is `{"place", "binding"}`; a reference is a `Place`.
+    `rows`, `references` and `uses`. A row is `{"place", "binding"}`; a reference is a `Place`; a use is
+    `{"place", "use"}`, and counts for nothing: it only says what is there instead of a call.
     """
     found = collections.Counter()
     status, word = answer["status"], want["word"]
-    if status not in ("complete", "textual", "partial"):
+    if status not in ("complete", "listed", "gaps"):
         raise Broken(f"{want['case']}: status {status!r}")
     rows = collections.defaultdict(collections.Counter)
     for row in answer["rows"]:
@@ -480,6 +481,7 @@ def judge(want, answer, led_by_build, sources, name):
             rows[place][row["binding"]] += 1
     at_place = lambda place: rows.get(place, collections.Counter())
     references = collections.Counter(answer["references"])
+    uses = {use["place"]: use["use"] for use in answer["uses"]}
 
     def at(place):
         text = sources[place.file][place.start:place.end].decode(errors="replace").split("\n")[0]
@@ -495,10 +497,10 @@ def judge(want, answer, led_by_build, sources, name):
         return [(p, r) for p, r in want["literals"] if p.file == path]
 
     def told(place):
-        """Does a `textual` answer say that a call could be at this place, which no row proves?"""
+        """Does a `listed` answer say that a call could be at this place, which no row proves?"""
         text = sources[place.file][place.start:place.end]
         spelled = [Place(place.file, place.start + i, place.start + i + len(word.encode())) for i in words(text, word)]
-        # `textual` promises only the places that spell the name.
+        # `listed` promises only the places that spell the name.
         if not spelled:
             return True
         # The place is a string literal, and its document is named for one of the literals that spell
@@ -525,14 +527,15 @@ def judge(want, answer, led_by_build, sources, name):
             kinds = ["extra" if bound > n else f"{bound} of {n}"] if bound else []
             # Each way a call is listed without proof, also when two calls at one place differ in it.
             kinds += [kind for tag, kind in UNPROVEN.items() if here[tag]]
-            found[f"{', '.join(kinds) or ('reference only' if references[place] else 'missing')}: {at(place)}"] += 1
+            instead = "reference only" if references[place] else f"use only ({uses[place]})" if place in uses else "missing"
+            found[f"{', '.join(kinds) or instead}: {at(place)}"] += 1
         if len(counts) > 1 and (bound or status == "complete"):
             # A row names no build, so no number of rows is right for all of them.
             found[f"builds differ ({', '.join(f'{b} {c}' for b, c in sorted(spot.counts.items()))}): {at(place)}"] += 1
         # `complete` rules out all but proven calls. A row in code no build compiled proves nothing.
-        if status == "partial" or (n and bound == n):
+        if status == "gaps" or (n and bound == n):
             continue
-        if status == "textual" and (n and here.total() or told(place)):
+        if status == "listed" and (n and here.total() or told(place)):
             continue
         if spot.limit in answer["limits"]:
             # Allowed today, and still recorded: a promoted answer shows as a new finding.
@@ -548,6 +551,7 @@ def judge(want, answer, led_by_build, sources, name):
     # resolves to one implementation bears the row out in that build, and the row isn't required.
     calls = {s.place: s.counts for s in want["spots"] if s.counts}
     unread = {b: {path: {at for _, at in gone} for path, gone in unread_in(led, name).items()} for b, led in led_by_build.items()}
+    compiling = lambda place: {b for b in led_by_build if place.file in unread[b] and place.start not in unread[b][place.file]}
     for place in sorted(rows):
         bound, hinted = rows[place]["boundHere"], rows[place]["pointsHere"]
         optional = want["resolved"].get(place, {})
@@ -565,13 +569,20 @@ def judge(want, answer, led_by_build, sources, name):
             found[f"extra: {at(place)}"] += 1
         if optional and bound and len(set(borne.values())) > 1:
             found[f"builds differ ({', '.join(f'{b} {c}' for b, c in sorted(borne.items()))}): {at(place)}"] += 1
-        compiled = {b for b in led_by_build if place.file in unread[b] and place.start not in unread[b][place.file]}
+        compiled = compiling(place)
         others = sorted(compiled - borne.keys())
         claim = "wrong" if bound else "wrong hint"
         if others:
             found[f"{claim} in {', '.join(others)}: {at(place)}"] += 1
         elif not compiled:
             found[f"{'uncheckable' if bound else 'uncheckable hint'}: {at(place)}"] += 1
+    # Of the uses, only a `call` claims one. The compiler's record has no other use, so it can't bear those out.
+    for place in sorted(place for place, use in uses.items() if use == "call"):
+        compiled = compiling(place)
+        if others := sorted(compiled - calls.get(place, {}).keys() - want["resolved"].get(place, {}).keys()):
+            found[f"wrong use in {', '.join(others)}: {at(place)}"] += 1
+        elif not compiled:
+            found[f"uncheckable use: {at(place)}"] += 1
     return found
 
 

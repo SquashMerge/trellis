@@ -9,6 +9,7 @@ import {
   nativeOccurrenceContext,
 } from "./identity.mjs";
 import {
+  isPrecedingConst,
   toByteRange,
   verifyWitness,
   verifyCallSpelling,
@@ -107,7 +108,10 @@ function checkWitnesses(row, source, within, expectedEncoding) {
       fail("NORMALIZE.WITNESS", entry.field, "unknown or duplicate witness");
     seen.add(entry.field);
     encoding(entry.witness.range, expectedEncoding, `witnesses.${entry.field}`);
-    const actual = verifyWitness(source, entry.witness, { within });
+    const range = toByteRange(source, entry.witness.range);
+    const actual = verifyWitness(source, entry.witness, {
+      within: isPrecedingConst(row, entry, range, within) ? range : within,
+    });
     if (
       entry.witness.text !== leaf.value ||
       (leaf.range !== null &&

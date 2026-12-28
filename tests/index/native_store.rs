@@ -689,6 +689,8 @@ fn index_from_another_native_producer_version_is_rebuilt_not_served() {
         "native-v8.1",
         "native-v9",
         "native-v21",
+        // Before #2016, a `const` was not in its variable's modifiers.
+        "native-v22",
     ] {
         let (state, root, store, cancel) = fixture();
         fs::write(
@@ -765,7 +767,7 @@ fn index_from_another_native_producer_version_is_rebuilt_not_served() {
         let version: String = db
             .query_row("SELECT version FROM native_producers", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, "native-v22");
+        assert_eq!(version, "native-v23");
         // The refusals above and the new generation prove the rebuild. This only shows that the
         // rebuilt index has the declaration, which a v21 index lacks (#1886).
         let unnamed: u32 = db
@@ -883,7 +885,7 @@ fn physical_v8_native_v4_index_recreates_before_role_column_read() {
     let version: String = rebuilt
         .query_row("SELECT version FROM native_producers", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, "native-v22");
+    assert_eq!(version, "native-v23");
     let roles = store
         .native_declarations_at(pin, "javascript", "hello")
         .unwrap();

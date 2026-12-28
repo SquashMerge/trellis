@@ -1,4 +1,4 @@
-# TypeScript conformance corpus — native-v22 DRAFT
+# TypeScript conformance corpus — native-v23 DRAFT
 
 Seven TypeScript sources for #683 cover interfaces, type aliases, enums, generics,
 abstract classes, parameter properties, decorators, overloads, namespaces and
@@ -28,7 +28,7 @@ used to meet a floor.
   candidates and no calls or controls, and its coverage intent requests only
   `definition`, like the call-free JavaScript `public.js` barrel.
 
-The raw capture comes from Trellis's `trellis.native.syntax@native-v22` extractor
+The raw capture comes from Trellis's `trellis.native.syntax@native-v23` extractor
 through the #95 `native-capture` command, with UTF-8 byte coordinates. Native
 identifier-site candidates carry no inferred semantic role or target. `.tsx`
 uses the tree-sitter-typescript `tsx` grammar; other paths use `typescript`.
@@ -36,18 +36,24 @@ Native measurement does no type checking, so `tsconfig.json` (`allowJs:false`,
 `include` of `src/**/*.ts` and `src/**/*.tsx`) and the dependency-free
 `package.json` describe the future semantic project, not native inputs.
 `captures/native.json` has SHA-256
-`e5a9fd59a4292504168ab8f4a96d67a018d3b4fb6b390df3e003a262a681e5ff`. The compiled
+`fe67484005084a4b3b8baf7aa9aa4efbf0a7d573546728260d977ba32ceb9bc6`. The compiled
 native extractor hash is
-`4ce5a7cf43cb3762b92cf74a0b62e5eeb4f31c9a3c0b5504fe0619264c1816f3`, pinned as
-`trellis-native-v22-typescript-test-support` in
-`docs/semantic-evidence/hardware/mac-mini-m5-pro-v1.json`. native-v22 (#1886) measures an
+`39a68423001f05922d1f50c106b602c9634cb5c799de305b913feb1b1928adcb`, pinned as
+`trellis-native-v23-typescript-test-support` in
+`docs/semantic-evidence/hardware/mac-mini-m5-pro-v1.json`. native-v23 (#2016) gives a JavaScript
+or TypeScript variable declared with `const` that word as a modifier. Its witness is the keyword
+before the declarators. In this corpus that is 12 variables. Two recaptures are byte-identical;
+everything else that differs from the native-v22 capture is occurrence IDs, which depend on the
+producer version.
+
+native-v22 (#1886), pinned as `trellis-native-v22-typescript-test-support`, measures an
 unnamed JavaScript or TypeScript `function` expression as an `anonymousFunction` declaration
 that owns the calls in its body. In this corpus that adds one declaration, the `function`
 assigned to `descriptor.value` in `src/geometry.ts`, which owns the 2 calls and 8 identifier
 candidates that the arrow function around it owned before. Two recaptures are byte-identical;
 everything else that differs from the native-v21 capture is the producer version and occurrence
 IDs, which include it and the owner. The occurrence refs below had not followed the captures
-since native-v19; they are this capture's again.
+since native-v19; they follow them again since native-v22.
 
 native-v21 (#1493), pinned as `trellis-native-v21-typescript-test-support`, admits the `self`
 leaf of a Rust use list as a reference candidate; no TypeScript construct changed. Two
@@ -116,11 +122,11 @@ C22 to C26 are covered by `src/native_typescript_tests.rs`, not by this corpus.
 |---|---|---|---|---|
 | C3 | abstract class | `src/geometry.ts:23` | `2:r1:sid:v1:2269896ca380b25af31e4033a1a79716` | `type` named `Shape`, `Header.modifiers` contains `abstract` |
 | C3/C11 | abstract method | `src/geometry.ts:24` | `2:r1:sid:v1:41af0be0ab8632e26fd249868b5f7f3f` | `method` `area` with `abstract` modifier |
-| C12 | decorator before `export` (call) | `src/geometry.ts:76` | `2:r1:occ:v2:4d174e125c3f089e5ed88ba5a5a8da5e` | `@sealed()` written before `export` is a child of `export_statement`, so its call is owned by the file module |
-| C12 | decorator before `export` (reference) | `src/geometry.ts:32` | `2:r1:occ:v2:c9e22ab3ddb16ff80225456cbbdc2e34` | bare `@sealed` is a reference candidate, no call |
-| C12 | member decorator (call) | `src/geometry.ts:50` | `2:r1:occ:v2:31658825a6fcf145bb407c53329962ba` | `@logged("scale")` is a call owned by the class `Rectangle` |
-| #801 | static field initializer (call) | `src/geometry.ts:57` | `2:r1:occ:v2:7b5d181b20d923f55a4fd697a2fb9279` | `new Square(1)` is a call owned by the class `Square`, not the field `unit` |
-| C12 | parameter decorator (reference) | `src/geometry.ts:51` | `2:r1:occ:v2:767f256b0010223ad0fb64fec329a426` | bare `@tagged` is a reference candidate, no call |
+| C12 | decorator before `export` (call) | `src/geometry.ts:76` | `2:r1:occ:v2:f6beaff086e233093af4b04774c7ea6f` | `@sealed()` written before `export` is a child of `export_statement`, so its call is owned by the file module |
+| C12 | decorator before `export` (reference) | `src/geometry.ts:32` | `2:r1:occ:v2:dfb07e5f2d3799ba16a2c465dc55b5a9` | bare `@sealed` is a reference candidate, no call |
+| C12 | member decorator (call) | `src/geometry.ts:50` | `2:r1:occ:v2:37fd308db0ce8cc505239cb8f038abb9` | `@logged("scale")` is a call owned by the class `Rectangle` |
+| #801 | static field initializer (call) | `src/geometry.ts:57` | `2:r1:occ:v2:0c7812354fedf874e54570a12a3b544a` | `new Square(1)` is a call owned by the class `Square`, not the field `unit` |
+| C12 | parameter decorator (reference) | `src/geometry.ts:51` | `2:r1:occ:v2:5de61c1d5ee952d67a693c9501d4f2f7` | bare `@tagged` is a reference candidate, no call |
 | C13 | parameter property | `src/geometry.ts:35` | `2:r1:sid:v1:5840aeb8c8bb52e7a5d015bea5fc9407` | `field` `width`, parent the constructor, modifiers `public`, `readonly` |
 | C13 | parameter property (private optional) | `src/geometry.ts:37` | `2:r1:sid:v1:793470ca398b9f80fb048d9bad59e317` | `field` `label`, modifier `private` |
 | C14 | override and accessors | `src/geometry.ts:63` | `2:r1:sid:v1:4a84e0f6e56c232002106f902bf12e6c` | `method` `area` with `override` modifier |
@@ -130,7 +136,7 @@ C22 to C26 are covered by `src/native_typescript_tests.rs`, not by this corpus.
 | C5 | enum | `src/shapes.ts:17` | `2:r1:sid:v1:c0e09faf25691bdeead2151f289b42f0` | `type` named `Direction`; members are not declarations |
 | C5 | const enum | `src/shapes.ts:24` | `2:r1:sid:v1:0c33acaa0e1d0b4a53022e0552f906b3` | `type` named `Flag`, modifier `const` |
 | C6 | type alias | `src/shapes.ts:13` | `2:r1:sid:v1:17bbc52183f99f1e448cb17a041e7ff9` | `alias` named `Pair`, `Header.typeParameters` `A`, `B = A` |
-| C9 | generic call | `src/shapes.ts:30` | `2:r1:occ:v2:5b9552c6af35ae6baf2e3590a7061513` | `boxOf<T>(…)` is a call with callee `boxOf` |
+| C9 | generic call | `src/shapes.ts:30` | `2:r1:occ:v2:1e06e2d2e38c51ccc47d2f874eeb4df4` | `boxOf<T>(…)` is a call with callee `boxOf` |
 | C9 | generic function | `src/shapes.ts:29` | `2:r1:sid:v1:851503928ed62cd3cdbdb87815ac9f8d` | `function` `boxOf`, `Header.typeParameters` `T` |
 | C7 | `namespace A.B.C` | `src/space.ts:1` | `2:r1:sid:v1:4fab45489e3bebb004600944213ce456` | `namespace` named `Metric` (rightmost identifier; no `Geo` or `Planar`) |
 | C7 | `namespace N` | `src/space.ts:17` | `2:r1:sid:v1:5efc0da060c2c783396bec51de699b7f` | `namespace` named `Tools` |
@@ -148,12 +154,12 @@ C22 to C26 are covered by `src/native_typescript_tests.rs`, not by this corpus.
 | C19 | declaration-only document | `src/ambient.d.ts:29` | `2:r1:sid:v1:55b2767b6211def0a5cdc505c7383830` | declarations and references only; no calls or control regions |
 | C15 | `import type {a as b}` | `src/imports.ts:1` | `2:r1:sid:v1:414bc678d64187edf39e18f892ced96e` | `alias` named `ShapeBox` |
 | C15 | `import {type a as b}` neighbour | `src/imports.ts:2` | `2:r1:sid:v1:7e90ded9cfdc50ac14f8e0bff8dc4657` | `alias` named `Heading`; `type Pair` declares nothing |
-| C16 | type-only export | `src/imports.ts:7` | `2:r1:occ:v2:9bad905b3474d41d88399144be01d231` | no declaration; the specifier is a reference candidate |
-| C16 | type-only local export | `src/imports.ts:8` | `2:r1:occ:v2:906e5544fb79b159202e038f6db2c17b` | no declaration or alias; the specifier is a reference candidate |
-| C17 | `import x = require()` | `src/imports.ts:3` | `2:r1:occ:v2:ecc6570e582599519f2708d13b0c2992` | no declaration (documented limit); `fs` is a reference candidate |
-| C17 | `import A = N.B` | `src/imports.ts:4` | `2:r1:occ:v2:36500bc4a08c3c1ae1edb888c0de82d9` | no declaration (documented limit); `Planar` is a reference candidate |
-| C21 | JSX attribute call | `src/view.tsx:12` | `2:r1:occ:v2:fd7e20cb172a10b55cdbfeeb45f403a5` | call inside a JSX expression is measured under `Label` |
-| C21/C9 | JSX generic call | `src/view.tsx:22` | `2:r1:occ:v2:585a23566326c34a9481e1b067dc3e9a` | generic call inside a JSX child, owned by `Panel` |
+| C16 | type-only export | `src/imports.ts:7` | `2:r1:occ:v2:7442d0f4a45b0dce4cf53db209371f1b` | no declaration; the specifier is a reference candidate |
+| C16 | type-only local export | `src/imports.ts:8` | `2:r1:occ:v2:55cbc42f7278fd07139678a5607cd9e2` | no declaration or alias; the specifier is a reference candidate |
+| C17 | `import x = require()` | `src/imports.ts:3` | `2:r1:occ:v2:f2a5e3985d22bda566640d4c847ba091` | no declaration (documented limit); `fs` is a reference candidate |
+| C17 | `import A = N.B` | `src/imports.ts:4` | `2:r1:occ:v2:a070db6f83d7dbf08b5197771009770c` | no declaration (documented limit); `Planar` is a reference candidate |
+| C21 | JSX attribute call | `src/view.tsx:12` | `2:r1:occ:v2:e4818aa073ecbacebe63cd2231c5f043` | call inside a JSX expression is measured under `Label` |
+| C21/C9 | JSX generic call | `src/view.tsx:22` | `2:r1:occ:v2:3cbbcb276293a0ba898c081d19547ba3` | generic call inside a JSX child, owned by `Panel` |
 | C9 | `<T,>` generic arrow | `src/view.tsx:8` | `2:r1:sid:v1:ecd3ed48e4c3ac903afd8fa50731e181` | `variable` `identity` holding the arrow; the arrow is an `anonymousFunction` |
 
 ## Amendment-table notes (TypeScript grammar limits)

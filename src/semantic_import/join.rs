@@ -236,6 +236,7 @@ fn has_javascript_twin<S: JoinStore>(
     twin.map_or(Ok(false), |twin| store.captured_with(caller, &twin))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn measure_occurrence<S: JoinStore>(
     store: &S,
     claim: &CapturedClaim,
@@ -243,6 +244,7 @@ fn measure_occurrence<S: JoinStore>(
     symbol: &str,
     roles: u64,
     range: native::Range,
+    records_callable: bool,
     operation: &mut S::Operation,
 ) -> Result<Option<MeasuredOccurrence>> {
     // Valid empty module markers retain their raw proof and declared symbol,
@@ -265,10 +267,21 @@ fn measure_occurrence<S: JoinStore>(
             .declaration_of(doc, &binding.candidate_ids[0])?
             .context("missing exact native declaration")?;
         let parent = TargetCallable::parent(store, &candidate)?;
-        callable = TargetCallable::of(&candidate, parent.as_deref());
+        callable = if !candidate.is_js_const() {
+            TargetCallable::of(&candidate, parent.as_deref())
+        } else if !records_callable {
+            TargetCallable::Other
+        } else if let Some(captured) = store.captured_constant(doc, &candidate.syntax_id)? {
+            captured
+        } else {
+            super::constants::callable_of(&store.function_constants(doc)?, &candidate)
+        };
         if matches!(
             callable,
-            TargetCallable::FreeFunction | TargetCallable::Constructor
+            TargetCallable::FreeFunction
+                | TargetCallable::Constructor
+                | TargetCallable::FunctionConstant
+                | TargetCallable::OwnFileConstant
         ) && doc.language == "typescript"
             && declares_only(
                 &candidate,
@@ -402,8 +415,16 @@ pub(super) fn discover_join_claim<S: JoinStore, G: GlobalDiscoverySink>(
         if declaration {
             global.symbol_presence(symbol, target.as_ref(), true, false)?;
         }
-        let Some(measured) =
-            measure_occurrence(store, claim, &doc, symbol, roles, range.clone(), operation)?
+        let Some(measured) = measure_occurrence(
+            store,
+            claim,
+            &doc,
+            symbol,
+            roles,
+            range.clone(),
+            G::RECORDS_CALLABLES,
+            operation,
+        )?
         else {
             return Ok(None);
         };
@@ -1485,7 +1506,9 @@ fn classify_dispatch<S: JoinStore, I: DocumentJoinState>(
                 shape => call_dispatch(
                     &doc.language,
                     shape,
-                    index.target_callable(document, syntax_id)?,
+                    index
+                        .target_callable(document, syntax_id)?
+                        .called_from(document == doc),
                 ),
             }
         }

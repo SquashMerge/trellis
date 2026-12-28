@@ -91,7 +91,7 @@ fn real_native_capture_normalizes_and_preserves_a_fresh_output() {
 }
 
 fn manifest(root: &Path, documents: Value) -> Value {
-    let manifest = json!({"sourceSets":[{"id":"main", "rootId":"root", "languages":["java","rust","python","javascript"], "dependencies":[]}],
+    let manifest = json!({"sourceSets":[{"id":"main", "rootId":"root", "languages":["java","rust","python","javascript","typescript"], "dependencies":[]}],
         "revisions":[{"id":"r0", "sourceSetId":"main", "documents":documents,
         "toolchainHash":"1".repeat(64), "configHash":"2".repeat(64), "dependencyHash":"3".repeat(64)}]});
     fs::write(
@@ -369,6 +369,43 @@ fn repeated_header_types_names_and_utf8_have_distinct_exact_ranges() {
         base,
         base + "extends Base".len(),
     );
+}
+
+/// #2016: the `const` of a variable is the keyword of its declaration, before its own range.
+#[test]
+fn a_const_is_a_modifier_of_each_variable_it_declares() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = "let c = 0;\nexport const a = () => 1, b = 2;\n";
+    fs::write(temp.path().join("source"), source).unwrap();
+    manifest(
+        temp.path(),
+        json!([{"key":{"sourceSetId":"main","language":"typescript","path":"a.ts"},"revisionId":"r0","sourceFile":"source"}]),
+    );
+    let output = temp.path().join("native.json");
+    success(cli(&[
+        "native-capture",
+        "--fixture",
+        temp.path().to_str().unwrap(),
+        "--output",
+        output.to_str().unwrap(),
+    ]));
+    let capture: Value = serde_json::from_slice(&fs::read(output).unwrap()).unwrap();
+    let rows = capture["declarations"].as_array().unwrap();
+    let row = |name: &str| rows.iter().find(|row| row["name"] == name).unwrap();
+    let keyword = source.find("const").unwrap();
+    for name in ["a", "b"] {
+        assert_eq!(row(name)["header"]["modifiers"], json!(["const"]));
+        assert_witness(
+            row(name),
+            "header.modifiers[0]",
+            source,
+            keyword,
+            keyword + "const".len(),
+        );
+        let start = source.find(&format!("{name} =")).unwrap();
+        assert_eq!(row(name)["range"]["start"], start);
+    }
+    assert_eq!(row("c")["header"]["modifiers"], json!([]));
 }
 
 #[test]

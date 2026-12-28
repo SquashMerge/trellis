@@ -4,7 +4,7 @@
 //! these traits. A backend decides where claims, coordinate maps, measured native facts,
 //! role sites, global indexes and output rows live; the algorithm never touches those
 //! structures directly.
-use super::{RoleSites, ScopedKey, TargetCallable, measured::ReferenceGap};
+use super::{FunctionConstants, RoleSites, ScopedKey, TargetCallable, measured::ReferenceGap};
 use crate::{
     native_evidence as native,
     scip_raw::{CapturedClaim, CapturedScipInventory},
@@ -127,6 +127,18 @@ pub(super) trait JoinFacts {
         &self,
         document: &native::DocumentKey,
     ) -> Result<std::rc::Rc<[std::ops::Range<usize>]>>;
+    /// The `const`s of a JavaScript or TypeScript document that hold a function, and which calls
+    /// to each can be `direct` (#2016), read once.
+    fn function_constants(&self, document: &native::DocumentKey) -> Result<FunctionConstants>;
+    /// What the captured side found for a `const` of a file that has the same bytes here, so
+    /// that the file isn't parsed for it again (#2016).
+    fn captured_constant(
+        &self,
+        _document: &native::DocumentKey,
+        _syntax_id: &str,
+    ) -> Result<Option<TargetCallable>> {
+        Ok(None)
+    }
     /// Whether the captured revision has a document of `caller`'s language at `path`, on
     /// whichever side of a rejoin this store is. For a document that a delta inherits, its
     /// base's capture counts too (#2005).
@@ -442,6 +454,8 @@ pub(super) type LibraryPackage = (String, Option<String>);
 
 /// Global information learned from authenticated claims, independent of occurrence storage.
 pub(super) trait GlobalDiscoverySink {
+    /// Whether [`Self::exact_definition`] uses the callable kind, which is then measured.
+    const RECORDS_CALLABLES: bool = true;
     fn symbol_presence(
         &mut self,
         symbol: &str,

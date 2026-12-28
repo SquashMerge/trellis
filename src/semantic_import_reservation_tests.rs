@@ -77,6 +77,9 @@ impl JoinFacts for Metered<'_, '_> {
     ) -> Result<std::rc::Rc<[std::ops::Range<usize>]>> {
         self.inner.ambient_ranges(document)
     }
+    fn function_constants(&self, document: &native::DocumentKey) -> Result<FunctionConstants> {
+        self.inner.function_constants(document)
+    }
     fn captured_with(&self, caller: &native::DocumentKey, path: &str) -> Result<bool> {
         self.inner.captured_with(caller, path)
     }

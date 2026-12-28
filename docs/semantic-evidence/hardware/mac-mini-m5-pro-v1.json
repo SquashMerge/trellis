@@ -57,6 +57,17 @@
       "runtime": "trellis.native.syntax@native-v10 test-support capture build; nativeExtractor hash includes capture adapter and test-support feature flag; tree-sitter 0.27.1; UTF-8; source-only extractionInputs []."
     },
     {
+      "name": "trellis-native-v23-javascript-test-support",
+      "status": "recorded",
+      "version": "native-v23",
+      "installedAtCapture": true,
+      "capturedOn": "2026-12-28",
+      "installMethod": "cargo build --locked --features test-support --bin trellis; #2016 extractor (a JavaScript or TypeScript variable declared with const has it as a modifier) on #2016's branch; JavaScript draft corpus captured twice byte-identical; descriptor and both captures reproducible from the README commands",
+      "artifactDigest": "sha256:39a68423001f05922d1f50c106b602c9634cb5c799de305b913feb1b1928adcb",
+      "executableHash": "39a68423001f05922d1f50c106b602c9634cb5c799de305b913feb1b1928adcb",
+      "runtime": "trellis.native.syntax@native-v23 test-support capture build; nativeExtractor hash includes capture adapter and test-support feature flag; tree-sitter 0.27.2; tree-sitter-typescript 0.23.2; UTF-8; source-only extractionInputs []."
+    },
+    {
       "name": "trellis-native-v22-javascript-test-support",
       "status": "recorded",
       "version": "native-v22",
@@ -132,6 +143,17 @@
       "artifactDigest": "sha256:52146f9e02702038ec4ebf7a5958da378ea9b718e2f270e618ed5bfebe89e78c",
       "executableHash": "52146f9e02702038ec4ebf7a5958da378ea9b718e2f270e618ed5bfebe89e78c",
       "runtime": "trellis.native.syntax@native-v16 test-support capture build; nativeExtractor hash includes capture adapter and test-support feature flag; tree-sitter 0.27.1; tree-sitter-typescript 0.23.2; UTF-8; source-only extractionInputs []."
+    },
+    {
+      "name": "trellis-native-v23-typescript-test-support",
+      "status": "recorded",
+      "version": "native-v23",
+      "installedAtCapture": true,
+      "capturedOn": "2026-12-28",
+      "installMethod": "cargo build --locked --features test-support --bin trellis; #2016 extractor (a JavaScript or TypeScript variable declared with const has it as a modifier) on #2016's branch; TypeScript draft corpus captured twice byte-identical; descriptor and both captures reproducible from the README commands",
+      "artifactDigest": "sha256:39a68423001f05922d1f50c106b602c9634cb5c799de305b913feb1b1928adcb",
+      "executableHash": "39a68423001f05922d1f50c106b602c9634cb5c799de305b913feb1b1928adcb",
+      "runtime": "trellis.native.syntax@native-v23 test-support capture build; nativeExtractor hash includes capture adapter and test-support feature flag; tree-sitter 0.27.2; tree-sitter-typescript 0.23.2; UTF-8; source-only extractionInputs []."
     },
     {
       "name": "trellis-native-v22-typescript-test-support",

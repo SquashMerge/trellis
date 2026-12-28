@@ -1,0 +1,10 @@
+{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "commonjs",
+    "types": [],
+    "allowJs": true,
+    "noEmit": true
+  },
+  "include": ["app"]
+}
