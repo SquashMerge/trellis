@@ -48,8 +48,6 @@ its text. No edge or row names the place that calls it: that call goes through a
 is the `functionValues` limit. So a caller above the step may never run the closure, and a
 `complete` answer doesn't claim that it does.
 
-*Amended by [#2016: a call to a `const` that holds a function](../contract-v1/2016-const-functions.md): eligible plain calls can name the `const` as their proved target; the containment step from that variable to the closure is still not a call.*
-
 - **Callers.** When the walk reaches a closure, or starts at one, it also admits the closure's
   nearest named function, at the closure's depth, and goes on to that function's callers.
 - **Callees.** A function's calls are its own and those of the closures it is the nearest named
@@ -123,6 +121,8 @@ note counts them, so the answer is never `complete`.
   closure, its own calls don't, and those of closures nested in it do. This replaces W4's rule
   that a nested callable's call is excluded. A **named** nested function's calls stay its own: a
   call of it is an edge to it.
+
+  *Amended by [#2016: a call to a `const` that holds a function](../contract-v1/2016-const-functions.md): a plain call can have such a `const` as its proved target, and `callees` for the variable lists the calls in its closure.*
 - The producer references of a declaration's outgoing relation include those its closures own.
   When a graph's root closure leads back to its function, the references of that closure count
   for the closure only, and the function's `producerHandoff` entry has offset 0: rows may

@@ -4,8 +4,9 @@
 use crate::callees::{callees, declared};
 use crate::explore_catalog::{Checkout, completeness};
 use crate::explore_uses::{callers, imported_files, imported_store};
+use crate::graph_fixtures::{PRODUCER, Publisher, Spec, bind, syntax_id};
 use serde_json::{Value, json};
-use trellis::{behavior::SequenceStep, model::ViewQuery};
+use trellis::{behavior::SequenceStep, model::ViewQuery, semantic_evidence::Language};
 
 macro_rules! workspace {
     ($($path:literal),* $(,)?; as_text: $($text:literal),* $(,)?) => {
@@ -98,10 +99,10 @@ async fn callers_of_a_const_that_became_a_let_are_unproven() {
     }
 }
 
-/// The call view shows the `const`, whose callees are the calls of its closure. Sequence shows the
-/// `const` in its file's column and doesn't expand it.
+/// `trellis query` shows the `const` and doesn't go on into its closure, whose calls are the
+/// callees of the `const`. Sequence shows the `const` in its file's column and doesn't expand it.
 #[test]
-fn the_graph_goes_through_a_const_and_sequence_shows_it() {
+fn query_stops_at_a_const_whose_callees_are_its_closures_calls() {
     let (_temp, _, _, store) = imported_store(FILES, "scip-typescript", CAPTURED, None);
     let graph = store.graph().unwrap();
     let id = |path: &str, name: &str| {
@@ -118,6 +119,8 @@ fn the_graph_goes_through_a_const_and_sequence_shows_it() {
     let shown = |id: &str| view.nodes.iter().any(|node| node.id == id);
     assert!(shown(&id("app/lib.ts", "arrow")));
     assert!(!shown(&id("app/lib.ts", "loose")));
+    // Only closures call it.
+    assert!(!shown(&id("app/leaf.ts", "leaf")));
 
     let pin = store.index_baseline().unwrap();
     let callees = callees(&store, pin, None, &id("app/lib.ts", "arrow")).unwrap();
@@ -143,6 +146,37 @@ fn the_graph_goes_through_a_const_and_sequence_shows_it() {
         .collect();
     assert!(!to_arrow.is_empty());
     assert!(to_arrow.iter().all(|step| step.children.is_empty()));
+}
+
+/// The same for a closure inside an ordinary function.
+#[test]
+fn query_stops_at_a_function_whose_callees_include_its_closures_calls() {
+    let mut spec = Spec::new(&[(
+        "a.ts",
+        "function leaf() {}\nfunction each(run: () => void) {}\n\
+         function holder() { each(() => leaf()); }\nfunction start() { holder(); }\n",
+    )]);
+    spec.languages = vec![Language::Typescript];
+    spec.bindings = vec![
+        bind("holder", 0, "each"),
+        bind("anonymous#0", 0, "leaf"),
+        bind("start", 0, "holder"),
+    ];
+    let (state, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut publisher = Publisher::open(state.path(), root.path());
+    let pin = publisher.publish(&spec);
+    let id = |name: &str| syntax_id(publisher.native(), name);
+    let query: ViewQuery =
+        serde_json::from_value(json!({"seed":id("start"),"depth":5,"maxNodes":60})).unwrap();
+    let view = publisher.store.query_view(&query).unwrap().unwrap();
+    let shown: Vec<_> = view.nodes.iter().map(|node| node.id.clone()).collect();
+    assert_eq!(shown, [id("start"), id("holder"), id("each")]);
+    let callees = callees(&publisher.store, pin, Some(PRODUCER), &id("holder")).unwrap();
+    let to_leaf = callees.named("leaf");
+    let [(_, Some(bound))] = &to_leaf[..] else {
+        panic!("one bound call of leaf");
+    };
+    assert_eq!(declared(bound), Some((id("leaf").as_str(), "a.ts")));
 }
 
 /// `rules check` finds a proved call to a `const`, and can't say for one that isn't proved.
