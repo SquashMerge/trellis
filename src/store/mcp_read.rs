@@ -3621,7 +3621,7 @@ pub struct McpIncomingCallWithLines {
     pub callee_text: String,
     pub coverage: crate::native_records::Coverage,
     pub provenance: crate::native_records::Provenance,
-    pub site: super::semantic_display::CallSite,
+    pub site: super::semantic_display::CalledAs,
 }
 
 #[derive(Clone)]
@@ -3707,11 +3707,11 @@ fn external_agrees_for_tests(
     call: &crate::native_records::Call,
     targets: &CallTargets,
 ) -> Result<()> {
-    use super::semantic_display::{BindingMatch, CallSite};
+    use super::semantic_display::{BindingMatch, CalledAs};
     INCOMING_EXTERNAL_FAST.with(|count| count.set(count.get() + 1));
     let bound = bindings.call(call)?;
     ensure!(
-        BindingMatch::of(bound.as_ref(), targets.of(CallSite::Plain))
+        BindingMatch::of(bound.as_ref(), targets.of(CalledAs::Plain))
             == BindingMatch::PointsElsewhere
             && bound.as_ref().is_some_and(|bound| {
                 !bound.bound_elsewhere(targets.ids())
@@ -3798,7 +3798,7 @@ impl EvidenceResponse {
         kept: &mut KeptIncoming,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<McpIncomingWithLines>> {
-        use super::semantic_display::CallSite;
+        use super::semantic_display::CalledAs;
         use crate::native_records::{DeclarationRole, DocumentKey, Provenance};
         self.note_native_call_read();
         let selected = self.selected(None)?;
@@ -4109,7 +4109,7 @@ impl EvidenceResponse {
                     derived_from: None,
                 };
                 // #2006: whether a call that may be of the selected constructor is a `new` call.
-                let mut site = CallSite::Plain;
+                let mut site = CalledAs::Plain;
                 let mut new_property = false;
                 if targets.constructor {
                     let source = self.mcp_checked_source(
@@ -4125,7 +4125,7 @@ impl EvidenceResponse {
                     new_property = named == lookup.as_bytes() && new != NewCall::No;
                     match new {
                         NewCall::No if named != lookup.as_bytes() => continue,
-                        NewCall::Unclear => site = CallSite::MaybeNew,
+                        NewCall::Unclear => site = CalledAs::MaybeNew,
                         NewCall::No | NewCall::Yes => {}
                     }
                 }
@@ -4148,7 +4148,7 @@ impl EvidenceResponse {
                     && let Some(bound) = bindings.call(call)?
                 {
                     if new_property && self.names_a_property(&bound, &selected)? {
-                        site = CallSite::Property;
+                        site = CalledAs::Property;
                     } else if bound.bound_elsewhere(targets.ids()) {
                         bound_elsewhere_omitted += 1;
                         kept.proven_elsewhere.extend(callee_place(call));

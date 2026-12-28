@@ -1,6 +1,6 @@
 //! #2005, #2006: what the callers of a declaration are searched by, and what their bindings can
 //! name.
-use super::super::semantic_display::{CallOf, CallSemantic, CallSite};
+use super::super::semantic_display::{CallOf, CallSemantic, CalledAs};
 use super::*;
 use crate::indexer_ts::ClassAround;
 
@@ -40,7 +40,7 @@ impl CallTargets {
         &self.ids
     }
 
-    pub fn of(&self, site: CallSite) -> CallOf<'_> {
+    pub fn of(&self, site: CalledAs) -> CallOf<'_> {
         let (own, siblings) = self.ids.split_at(self.own);
         CallOf {
             own,
