@@ -38,6 +38,7 @@ before.
 - The list has the calls with this name in the searched files. Calls proved to go elsewhere aren't
   in it, only counted.
   *Amended by [#2005: calls between JavaScript and TypeScript, and `new` of a class](2005-callers-js-ts.md).*
+  *Amended by [#2006: `callers` of a constructor](2006-callers-of-a-constructor.md).*
 - `complete` means that every call in the list is proved to reach this function.
 - `listed` means that every measured call with this name in the searched files is in the list, or
   counted as proved to go elsewhere. In captured source that Trellis didn't measure for calls, it
@@ -83,6 +84,8 @@ otherwise. One reason of the first group makes the status `gaps`.
 | `unverifiedInclude` | callers: Trellis couldn't check where an `include!` with `OUT_DIR` leads; it may bring in more calls | `unverifiedIncludes`, files |
 | `observedOnly` | callees of an endpoint: it was only observed that this handler belongs to the endpoint | none |
 
+*Amended by [#2006: `callers` of a constructor](2006-callers-of-a-constructor.md).*
+
 **Numbers.** `boundSites`, `unprovenSites` and `gapDocuments` are always there, also at 0. The other
 number fields are there only with their reason, except that a full answer always has
 `unverifiedIncludes` for callers.
@@ -108,6 +111,8 @@ still be listed, such as uses from another language (#1966). Neither `closureCal
 `paths` (#1802) are still reported beside it.
 
 *Amended by [#2005: calls between JavaScript and TypeScript, and `new` of a class](2005-callers-js-ts.md).*
+
+*Amended by [#2006: `callers` of a constructor](2006-callers-of-a-constructor.md).*
 
 ## Every page counts the whole list
 
@@ -148,6 +153,8 @@ the pages may end at different rows:
 5. native calls that point elsewhere without proof (`pointsElsewhere`);
 6. producer references;
 7. `use` rows (#1966).
+
+*Amended by [#2006: `callers` of a constructor](2006-callers-of-a-constructor.md).*
 
 - The calls of group 5 may reach this function, for example through a base class. The answer can't
   prove which do.

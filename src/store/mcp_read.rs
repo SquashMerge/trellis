@@ -1,6 +1,9 @@
 //! Narrow MCP projections over the already admitted selected SQLite snapshot.
 use super::*;
 
+mod call_targets;
+pub use call_targets::CallTargets;
+use call_targets::{NewCall, new_call};
 mod uses;
 pub use uses::{McpUse, McpUses};
 
@@ -86,6 +89,8 @@ pub struct McpReferenceScope<'a> {
     /// #1690: the gap candidates of a callers answer that spell its name, by path, line and the
     /// written name's bytes; the read says which of them are producer calls it counts.
     pub candidates: &'a [(String, u64, std::ops::Range<usize>)],
+    /// #2006: another name that a use of the callers' subject can be written with.
+    pub other_name: Option<&'a str>,
 }
 
 impl Default for McpReferenceScope<'_> {
@@ -99,6 +104,7 @@ impl Default for McpReferenceScope<'_> {
             window: ReferenceWindow::ALL,
             between: 0,
             candidates: &[],
+            other_name: None,
         }
     }
 }
@@ -1889,13 +1895,13 @@ impl EvidenceResponse {
         }
         // #1972: from the callers proven here to those whose binding names another declaration.
         // The sort is stable, so inside a group the ranked order stays.
-        let selected = &facts.relation.own_targets;
+        let targets = &facts.relation.targets;
         let mut rows: Vec<_> = std::mem::take(&mut facts.relation.calls)
             .into_iter()
             .zip(bound)
             .collect();
-        rows.sort_by_key(|(_, bound)| {
-            super::semantic_display::BindingMatch::rank(bound.as_ref(), selected)
+        rows.sort_by_key(|(call, bound)| {
+            super::semantic_display::BindingMatch::rank(bound.as_ref(), targets.of(call.site))
         });
         let bound;
         (facts.relation.calls, bound) = rows.into_iter().unzip();
@@ -3615,14 +3621,13 @@ pub struct McpIncomingCallWithLines {
     pub callee_text: String,
     pub coverage: crate::native_records::Coverage,
     pub provenance: crate::native_records::Provenance,
+    pub site: super::semantic_display::CallSite,
 }
 
 #[derive(Clone)]
 pub struct McpIncomingWithLines {
     pub selected: McpDeclarationWithLines,
-    /// The declarations a call of the selected one can be bound to: itself and, for a JavaScript
-    /// or TypeScript class, the constructors written in it, which `new` is resolved to (#2005).
-    pub own_targets: Vec<String>,
+    pub targets: CallTargets,
     pub calls: Vec<McpIncomingCallWithLines>,
     pub same_name_declarations: u64,
     /// Per language (java, rust, python, javascript): selected, complete,
@@ -3700,15 +3705,16 @@ thread_local! {
 fn external_agrees_for_tests(
     bindings: &mut super::semantic_display::SemanticCalls<'_>,
     call: &crate::native_records::Call,
-    selected: &[String],
+    targets: &CallTargets,
 ) -> Result<()> {
-    use super::semantic_display::BindingMatch;
+    use super::semantic_display::{BindingMatch, CallSite};
     INCOMING_EXTERNAL_FAST.with(|count| count.set(count.get() + 1));
     let bound = bindings.call(call)?;
     ensure!(
-        BindingMatch::of(bound.as_ref(), selected) == BindingMatch::PointsElsewhere
+        BindingMatch::of(bound.as_ref(), targets.of(CallSite::Plain))
+            == BindingMatch::PointsElsewhere
             && bound.as_ref().is_some_and(|bound| {
-                !bound.bound_elsewhere(selected)
+                !bound.bound_elsewhere(targets.ids())
                     && matches!(
                         bound.binding.declared_target,
                         Some(crate::semantic_records::Target::External { .. })
@@ -3781,23 +3787,6 @@ impl EvidenceResponse {
             }))
     }
 
-    /// See [`McpIncomingWithLines::own_targets`].
-    fn own_targets(&self, chosen: &Declaration, selected: &ReadRevision) -> Result<Vec<String>> {
-        let mut own = vec![chosen.syntax_id.clone()];
-        if chosen.kind == "type"
-            && matches!(&*chosen.document.language, "javascript" | "typescript")
-            && let Some(scope) = v8_native_scope_for(&self.db, &chosen.document, selected)?
-        {
-            own.extend(
-                read_native_declarations_v8(&self.db, &scope, None, true)?
-                    .into_iter()
-                    .filter(|d| d.is_constructor_of(chosen))
-                    .map(|d| d.syntax_id),
-            );
-        }
-        Ok(own)
-    }
-
     /// The selected bindings of `producer`, or of the default one, decide which callers are
     /// left out.
     fn mcp_incoming_scan(
@@ -3809,6 +3798,7 @@ impl EvidenceResponse {
         kept: &mut KeptIncoming,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<McpIncomingWithLines>> {
+        use super::semantic_display::CallSite;
         use crate::native_records::{DeclarationRole, DocumentKey, Provenance};
         self.note_native_call_read();
         let selected = self.selected(None)?;
@@ -3928,7 +3918,12 @@ impl EvidenceResponse {
         let mut owner_lines = selected_source.item(&owner.declaration.range)?;
         owner_lines.stable_lookup_key =
             self.mcp_checked_lookup_key(&selected, &owner.declaration, selected_source)?;
-        let own_targets = self.own_targets(&owner.declaration, &selected)?;
+        let targets = self.call_targets(
+            &owner.declaration,
+            &selected_source.lines.bytes,
+            &selected,
+            check,
+        )?;
         let mut calls = Vec::new();
         let mut same_name_declarations = 0;
         let mut bound_elsewhere_omitted = 0_u64;
@@ -3940,7 +3935,7 @@ impl EvidenceResponse {
             textual: Some(Default::default()),
             ..Default::default()
         };
-        if let Some(lookup) = owner.declaration.lookup_key.as_deref() {
+        if !targets.names.is_empty() {
             let keep = |key: &DocumentKey| {
                 searched(key) && sources.is_none_or(|sources| sources.contains(key))
             };
@@ -3951,7 +3946,7 @@ impl EvidenceResponse {
                 ..Default::default()
             });
             self.mcp_scope_each(&selected, &keep, true, rust, check, &mut |_, document| {
-                self.mcp_classify_unmeasured(document, lookup, &mut unmeasured)
+                self.mcp_classify_unmeasured(document, &targets.names, &mut unmeasured)
             })?;
         }
         // The same binding reader the emitted callers' annotations use (#466), built only
@@ -3966,16 +3961,18 @@ impl EvidenceResponse {
                 .iter()
                 .any(|language| reader.selection.producer(language).is_some())
         });
-        if let Some(lookup) = owner.declaration.lookup_key.as_deref() {
+        if let Some(lookup) = targets.names.first() {
+            // A second name is a value of its own, null when there is none, as `?8` below.
+            let class = targets.names.get(1);
             // Count declarations across every eligible selected version, not calls.
             for (version, scope) in &scopes {
                 if !matches!(coverages[version].state.as_str(), "complete" | "partial") {
                     continue;
                 }
                 let count: i64 = self.db.prepare_cached(
-                    "SELECT count(*) FROM native_version_declarations n JOIN document_versions d ON d.vid=n.vid WHERE d.id=?1 AND n.lookup_key=?2 AND n.name IS NOT NULL",
+                    "SELECT count(*) FROM native_version_declarations n JOIN document_versions d ON d.vid=n.vid WHERE d.id=?1 AND n.lookup_key IN (?2,?3) AND n.name IS NOT NULL",
                 )?.query_row(
-                    params![version, lookup], |r| r.get(0)
+                    params![version, lookup, class], |r| r.get(0)
                 )?;
                 same_name_declarations += u64::try_from(count)?;
                 if !(scope.key.source_set_id == selected_key.source_set_id) {
@@ -3990,7 +3987,7 @@ impl EvidenceResponse {
                  JOIN native_version_calls c ON c.vid=m.vid
                  JOIN native_source_sets s ON s.id=?2
                   WHERE m.revision_id=?1 AND m.language IN (?3,?6)
-                    AND c.callee_lookup_key=?4
+                    AND c.callee_lookup_key IN (?4,?7)
                     AND (?5 IS NULL OR m.path IN (SELECT value FROM json_each(?5)))
                     AND c.language<>m.language)",
                 params![
@@ -3999,7 +3996,8 @@ impl EvidenceResponse {
                     selected_key.language,
                     lookup,
                     source_paths,
-                    other_language
+                    other_language,
+                    class
                 ],
                 |r| r.get(0),
             )?;
@@ -4025,6 +4023,7 @@ impl EvidenceResponse {
                 directory,
                 source_paths,
                 other_language,
+                class,
             ])?;
             let mut loaded = BTreeMap::new();
             // #724 review: rows are fetched one at a time, after the deadline check. SQLite's
@@ -4098,41 +4097,7 @@ impl EvidenceResponse {
                         "store_unavailable: incoming call or caller proof mismatch",
                     ));
                 }
-                // #1638: most left-out callers name an external target; a keyed read of the
-                // call's binding rows proves that without the whole per-call reader. Such a
-                // caller points elsewhere and is never proven bound elsewhere (no internal
-                // target), so it counts only in `points_elsewhere_omitted`.
-                if let Some(bindings) = bindings.as_mut()
-                    && bindings.certainly_external(call)? == Some(true)
-                {
-                    #[cfg(feature = "test-support")]
-                    external_agrees_for_tests(bindings, call, &own_targets)?;
-                    points_elsewhere_omitted += 1;
-                    kept.proven_elsewhere.extend(callee_place(call));
-                    continue;
-                }
-                let mut kept_binding = None;
-                if let Some(bindings) = bindings.as_mut()
-                    && let Some(bound) = bindings.call(call)?
-                {
-                    if bound.bound_elsewhere(&own_targets) {
-                        bound_elsewhere_omitted += 1;
-                        kept.proven_elsewhere.extend(callee_place(call));
-                        continue;
-                    }
-                    // #1638: the binding proves another target. The projection labels a
-                    // listed caller with this same test (#994).
-                    if bound.proves_target()
-                        && super::semantic_display::BindingMatch::of(Some(&bound), &own_targets)
-                            == super::semantic_display::BindingMatch::PointsElsewhere
-                    {
-                        points_elsewhere_omitted += 1;
-                        kept.proven_elsewhere.extend(callee_place(call));
-                        continue;
-                    }
-                    kept_binding = Some(bound);
-                }
-                let provenance = Provenance {
+                let proof = || Provenance {
                     id: proof_id.clone(),
                     producer_id: scope.producer_id.clone(),
                     document: scope.key.clone(),
@@ -4143,6 +4108,65 @@ impl EvidenceResponse {
                     freshness: "fresh".into(),
                     derived_from: None,
                 };
+                // #2006: whether a call that may be of the selected constructor is a `new` call.
+                let mut site = CallSite::Plain;
+                let mut new_property = false;
+                if targets.constructor {
+                    let source = self.mcp_checked_source(
+                        &mut source_cache,
+                        &selected,
+                        caller,
+                        hash,
+                        &proof(),
+                    )?;
+                    let (named, new) = new_call(call, &source.lines.bytes).ok_or_else(|| {
+                        self.corrupt_evidence("store_unavailable: incoming callee outside source")
+                    })?;
+                    new_property = named == lookup.as_bytes() && new != NewCall::No;
+                    match new {
+                        NewCall::No if named != lookup.as_bytes() => continue,
+                        NewCall::Unclear => site = CallSite::MaybeNew,
+                        NewCall::No | NewCall::Yes => {}
+                    }
+                }
+                // #1638: most left-out callers name an external target; a keyed read of the
+                // call's binding rows proves that without the whole per-call reader. Such a
+                // caller points elsewhere and is never proven bound elsewhere (no internal
+                // target), so it counts only in `points_elsewhere_omitted`.
+                if !new_property
+                    && let Some(bindings) = bindings.as_mut()
+                    && bindings.certainly_external(call)? == Some(true)
+                {
+                    #[cfg(feature = "test-support")]
+                    external_agrees_for_tests(bindings, call, &targets)?;
+                    points_elsewhere_omitted += 1;
+                    kept.proven_elsewhere.extend(callee_place(call));
+                    continue;
+                }
+                let mut kept_binding = None;
+                if let Some(bindings) = bindings.as_mut()
+                    && let Some(bound) = bindings.call(call)?
+                {
+                    if new_property && self.names_a_property(&bound, &selected)? {
+                        site = CallSite::Property;
+                    } else if bound.bound_elsewhere(targets.ids()) {
+                        bound_elsewhere_omitted += 1;
+                        kept.proven_elsewhere.extend(callee_place(call));
+                        continue;
+                    }
+                    // #1638: the binding proves another target. The projection labels a
+                    // listed caller with this same test (#994).
+                    if bound.proves_target()
+                        && super::semantic_display::BindingMatch::of(Some(&bound), targets.of(site))
+                            == super::semantic_display::BindingMatch::PointsElsewhere
+                    {
+                        points_elsewhere_omitted += 1;
+                        kept.proven_elsewhere.extend(callee_place(call));
+                        continue;
+                    }
+                    kept_binding = Some(bound);
+                }
+                let provenance = proof();
                 let checked = self.mcp_checked_source(
                     &mut source_cache,
                     &selected,
@@ -4171,6 +4195,7 @@ impl EvidenceResponse {
                     callee_text,
                     coverage: coverages[&version].clone(),
                     provenance,
+                    site,
                 });
             }
         }
@@ -4180,7 +4205,7 @@ impl EvidenceResponse {
                 selected: owner,
                 source: owner_lines,
             },
-            own_targets,
+            targets,
             calls,
             same_name_declarations,
             scope: scope_counts,
@@ -4194,8 +4219,9 @@ impl EvidenceResponse {
 
 /// The selected same-name candidate relation of incoming calls, ranked.
 /// `?7` is a JSON array of caller document paths to keep, or null for all of them. `?3` and `?8`
-/// are the languages searched as one (#2005), the second null when there is only one. They are
-/// plain values: with a subquery for them SQLite starts from the documents, not from the name.
+/// are the languages searched as one (#2005), and `?4` and `?9` the names (#2006), each second one
+/// null when there is only one. They are plain values: with a subquery for them SQLite starts
+/// from the documents, not from the name.
 pub(crate) const RANKED_INCOMING_CALLS: &str = "
     SELECT v.id,c.id,c.owner_syntax_id,m.path,d.role,c.ordinal
     FROM native_version_calls c
@@ -4203,7 +4229,7 @@ pub(crate) const RANKED_INCOMING_CALLS: &str = "
     JOIN document_versions v ON v.vid=c.vid
     JOIN native_source_sets s ON s.id=?2
     JOIN native_version_declarations d ON d.vid=c.vid AND d.syntax_id=c.owner_syntax_id
-    WHERE c.language IN (?3,?8) AND c.callee_lookup_key=?4
+    WHERE c.language IN (?3,?8) AND c.callee_lookup_key IN (?4,?9)
       AND m.language=c.language
       AND (?7 IS NULL OR m.path IN (SELECT value FROM json_each(?7)))
       AND m.coverage_selected=1 AND m.coverage_state IN ('complete','partial')
@@ -6517,7 +6543,7 @@ pub(crate) mod explore_semantic_tests {
     #[cfg(feature = "test-support")]
     #[test]
     fn incoming_external_shortcut_leaves_stale_bindings_to_the_reader() {
-        use super::super::semantic_display::BindingMatch;
+        use super::super::semantic_display::{BindingMatch, CallOf};
         for freshness in ["stale", "possiblyStale"] {
             let fixture = PublishedFixture::new(
                 &[
@@ -6578,7 +6604,7 @@ pub(crate) mod explore_semantic_tests {
                 .unwrap();
             let bound = semantic.call(1);
             assert_eq!(
-                BindingMatch::of(bound, std::slice::from_ref(&root.syntax_id)),
+                BindingMatch::of(bound, CallOf::only(&root.syntax_id)),
                 BindingMatch::PointsElsewhere,
                 "{freshness}"
             );

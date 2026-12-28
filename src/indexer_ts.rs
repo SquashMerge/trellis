@@ -49,6 +49,62 @@ pub(crate) fn ambient_ranges(path: &str, text: &[u8]) -> anyhow::Result<Vec<Rang
     }
 }
 
+/// Where a method that is written `constructor` stands (#2006).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ClassAround {
+    /// Directly in the class at `start`, with its own name if it has one.
+    Class {
+        start: usize,
+        name: Option<Range<usize>>,
+    },
+    /// In an object or an interface.
+    NoClass,
+}
+
+/// [`ClassAround`] for the methods of a JavaScript or TypeScript file whose names start at
+/// `names`. One whose place the parse doesn't show has no entry. The parse stops when `check`
+/// fails.
+pub(crate) fn classes_around(
+    document: &crate::native_records::DocumentKey,
+    text: &[u8],
+    names: impl Iterator<Item = usize>,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<std::collections::BTreeMap<usize, ClassAround>> {
+    let grammar = if document.language == "typescript" {
+        grammar(&document.path)
+    } else {
+        tree_sitter_javascript::LANGUAGE.into()
+    };
+    let Some(tree) = crate::measured_parse::parse_checked(&grammar, text, check)? else {
+        return Ok(Default::default());
+    };
+    Ok(names
+        .filter_map(|name| {
+            let mut node = tree.root_node().descendant_for_byte_range(name, name + 1)?;
+            while !matches!(
+                node.kind(),
+                "method_definition" | "method_signature" | "abstract_method_signature"
+            ) {
+                node = node.parent()?;
+            }
+            let own = node.child_by_field_name("name")?.start_byte() == name;
+            let body = node.parent().filter(|_| own)?;
+            let around = match body.kind() {
+                "class_body" => {
+                    let class = body.parent()?;
+                    ClassAround::Class {
+                        start: class.start_byte(),
+                        name: class.child_by_field_name("name").map(|n| n.byte_range()),
+                    }
+                }
+                "object" | "interface_body" | "object_type" => ClassAround::NoClass,
+                _ => return None,
+            };
+            Some((name, around))
+        })
+        .collect())
+}
+
 /// The body of a function, method, arrow or generator, or a class static block. A
 /// declaration-only document measures nothing inside one, and the skip is not a gap.
 pub(crate) fn is_executable_body(n: Node<'_>) -> bool {
@@ -197,6 +253,62 @@ mod ambient_tests {
                 body.start < range.start && range.end <= body.end,
                 "{ranges:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod class_tests {
+    use super::{ClassAround, classes_around};
+
+    /// Each constructor's own class, whatever is around it.
+    #[test]
+    fn a_constructor_belongs_to_the_class_it_is_written_in() {
+        for (path, text, expected) in [
+            ("a.js", "class A { constructor() {} }", Some(Some("A"))),
+            ("a.js", "const A = class { constructor() {} };", Some(None)),
+            (
+                "a.js",
+                "const A = class B { constructor() {} };",
+                Some(Some("B")),
+            ),
+            (
+                "a.js",
+                "class X extends mix(class { constructor() {} }) {}",
+                Some(None),
+            ),
+            ("a.js", "const o = { constructor() {} };", None),
+            (
+                "a.ts",
+                "abstract class A<T> { constructor(x: T); }",
+                Some(Some("A")),
+            ),
+            ("a.ts", "interface I { constructor(): void; }", None),
+            (
+                "a.tsx",
+                "export default class { constructor() {} }",
+                Some(None),
+            ),
+        ] {
+            let document = crate::native_records::DocumentKey {
+                source_set_id: String::new(),
+                language: if path == "a.js" {
+                    "javascript"
+                } else {
+                    "typescript"
+                }
+                .into(),
+                path: path.into(),
+            };
+            let at = text.find("constructor").unwrap();
+            let found =
+                classes_around(&document, text.as_bytes(), [at].into_iter(), &mut || Ok(()))
+                    .unwrap();
+            let found = match &found[&at] {
+                ClassAround::Class { name, .. } => Some(name.clone().map(|name| &text[name])),
+                ClassAround::NoClass => None,
+            };
+            assert_eq!(found, expected, "{text}");
         }
     }
 }

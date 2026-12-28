@@ -118,6 +118,8 @@ pub struct Sites<'a> {
     pub tally: Tally,
     pub unmeasured: &'a Unmeasured,
     pub more: More,
+    /// #2006: calls that create an object can't be searched for.
+    pub constructor_calls: bool,
     pub page: SectionPage,
     /// #1690: producer calls the call list also holds. No count here includes them, so the
     /// note names them: an answer without native sites may still have callers.
@@ -126,12 +128,13 @@ pub struct Sites<'a> {
 
 /// #1972: every reason why a call list isn't `complete`, in the order it gives them, with the
 /// field of `completeness` that holds its count. The ones up to `noFileSelected` are gaps.
-const REASONS: [(&str, Option<&str>); 13] = [
+const REASONS: [(&str, Option<&str>); 14] = [
     ("unprovenMentions", Some("unprovenMentions")),
     ("unreadSource", Some("unreadSource")),
     ("unmeasuredSource", Some("gapDocuments")),
     ("closureCallsLeftOut", Some("closureCallsLeftOut")),
     ("closureTarget", None),
+    (CONSTRUCTOR, None),
     ("basisNotPinned", None),
     (NO_FILE, None),
     ("unprovenSites", Some("unprovenSites")),
@@ -141,6 +144,7 @@ const REASONS: [(&str, Option<&str>); 13] = [
     ("unverifiedInclude", Some("unverifiedIncludes")),
     (OBSERVED, None),
 ];
+const CONSTRUCTOR: &str = "constructorCalls";
 const NO_FILE: &str = "noFileSelected";
 const OBSERVED: &str = "observedOnly";
 
@@ -210,6 +214,8 @@ impl Sites<'_> {
             More::LeftOut(calls) => found.push(("closureCallsLeftOut", calls)),
             More::Unnamed => found.push(("closureTarget", 1)),
         }
+        let unsearched = self.constructor_calls && !self.page.no_file;
+        found.push((CONSTRUCTOR, unsearched.into()));
         // The request didn't check that the earlier pages were read at this basis.
         let unpinned = self.page.offset > 0 && !self.page.pinned;
         found.push(("basisNotPinned", unpinned.into()));
@@ -323,6 +329,12 @@ impl Sites<'_> {
                     "no call names a closure: ask about the function around it"
                         .into(),
                 ),
+            }
+            if self.constructor_calls && !self.page.no_file {
+                clauses.push(
+                    "constructor calls aren't searched: look for `new X(` or `X(` in the text"
+                        .into(),
+                );
             }
             if self.page.observed {
                 clauses.push("that this function handles the endpoint was only observed".into());

@@ -28,6 +28,8 @@ and the producer rows.
 
 *Amended by [#2005: calls between JavaScript and TypeScript, and `new` of a class](2005-callers-js-ts.md).*
 
+*Amended by [#2006: `callers` of a constructor](2006-callers-of-a-constructor.md).*
+
 - **Order:** calls and other references first, imports last. Within each group, production code
   comes before tests, then the order is path and position. It is the same on every page.
 - Only evidence that is `fresh` gives `use` rows. A native call listed above isn't repeated as a
@@ -93,6 +95,7 @@ Trellis doesn't follow what a member, a macro or a framework does when the progr
   proves another target, don't count. Narrower `paths` can bring the `use` rows back. Trellis
   checks the limit first, before it reads the details of the uses or sorts them. The usual time
   limit of a read still applies.
+  *Amended by [#2006: `callers` of a constructor](2006-callers-of-a-constructor.md).*
 - Reading a property that a type checker resolved to its getter can be listed as a `reference`
   without `maybeCall`. The code there has no call of its own, even though the getter runs.
 

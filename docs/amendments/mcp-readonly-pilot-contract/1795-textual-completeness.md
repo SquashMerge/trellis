@@ -23,6 +23,7 @@
   names.
 
   *Amended by [#1813: a helper attribute's string is no longer skipped](1813-helper-attribute-literals.md).*
+  *Amended by [#2006: `callers` of a constructor](2006-callers-of-a-constructor.md).*
 - **What it covers:** only that captured text, not other files. It makes no claim that the
   listed sites are all the calls.
 - **Other answers** keep `complete` and `partial`.
