@@ -2108,7 +2108,7 @@ fn identity_skips(availability: Availability) -> Option<()> {
                     > 0
             );
         } else {
-            let count: u64 = world
+            let count: i64 = world
                 .db()
                 .query_row(
                     "SELECT count(*) FROM semantic_type_relationships r
