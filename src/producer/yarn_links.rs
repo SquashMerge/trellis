@@ -1498,7 +1498,7 @@ mod capture_tests {
         checkout.put("unreadable", b"not a directory\n");
         std::fs::set_permissions(
             checkout.0.path().join("unreadable"),
-            std::fs::Permissions::from_mode(0),
+            std::fs::Permissions::from_mode(0o0),
         )
         .unwrap();
         if unsafe { libc::geteuid() } != 0 {
@@ -2851,7 +2851,7 @@ mod tests {
             &" ".repeat(crate::skipped_config::CONFIG_INPUT_MAX_BYTES as usize + 1),
         );
         checkout_refusal(&workspace, ReasonCode::MemberManifestUnreadable);
-        assert!(manifest(&[b'[', b'[', b'[']).is_none());
+        assert!(manifest(b"[[[").is_none());
         assert!(manifest(&[0xff]).is_none());
     }
 
