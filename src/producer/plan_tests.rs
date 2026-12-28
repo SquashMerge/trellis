@@ -393,6 +393,7 @@ fn prepared(cargo_toml: &str, edit: impl FnOnce(&mut Prepared)) -> Prepared {
         declared,
         basis,
         rules,
+        package_projects: None,
         settings,
         limits: LimitsRequest {
             timeout_secs: 1800,

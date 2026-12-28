@@ -213,6 +213,9 @@ pub struct RunRecord {
     /// TypeScript sources, with a low-coverage warning (#1511). `None` for other runs.
     #[serde(default)]
     pub coverage: Option<crate::producer_records::Coverage>,
+    /// Bounded planning/driver results, not import coverage or an automatic scheduling signal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_projects: Option<crate::producer_records::PackageProjectsSummary>,
     /// The scip-java documents under build output directories the run's batch dropped before
     /// admission (#1510). `None` when nothing was dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]

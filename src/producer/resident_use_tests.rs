@@ -3,6 +3,40 @@ use super::*;
 use crate::batch_descriptor::{Generation, GenerationOrigin};
 use std::io::Cursor;
 
+#[test]
+fn package_candidates_are_unserved() {
+    use super::super::settings::{Setting, Source};
+    let row = profiles::row(
+        Target::Real(ProducerName::ScipTypescript),
+        TrustProfile::Restricted,
+    )
+    .unwrap();
+    let setting = |name, value| Setting {
+        name,
+        value,
+        source: Source::Project,
+        from: Vec::new(),
+        detail: String::new(),
+    };
+    let mut settings = vec![
+        setting("typescript.projectReferences", json!([])),
+        setting(
+            "typescript.packageProjects",
+            json!({"candidates": ["packages/a"]}),
+        ),
+    ];
+    assert_eq!(
+        unserved(&row, &settings),
+        Some("package_projects_require_batch")
+    );
+    settings[1].value = json!({"candidates": [], "skipTotals": {"config": 1}});
+    assert_eq!(unserved(&row, &settings), None);
+    settings.pop();
+    assert_eq!(unserved(&row, &settings), None);
+    settings[0].value = json!(["packages/a/tsconfig.build.json"]);
+    assert_eq!(unserved(&row, &settings), Some(PROJECT_REFERENCES));
+}
+
 fn ready(sha: &str, version: &str) -> String {
     json!({
         "v": 1, "type": "ready", "driverSha256": sha, "scipTypescript": version,
