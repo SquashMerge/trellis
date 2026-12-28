@@ -1691,6 +1691,186 @@ fn bound_incoming(incoming: &Value, path: &str) {
     );
 }
 
+fn exact_resolved_incoming(
+    world: &World,
+    incoming: &Value,
+    caller_path: &str,
+    target_path: &str,
+    name: &str,
+) -> Value {
+    // Locate the current native declarations and call independently of the explored binding.
+    let store = world.store();
+    let pin = store.index_baseline().unwrap();
+    let declaration = |path: &str, name: &str| {
+        let mut declarations: Vec<_> = store
+            .native_declarations_at(pin, "typescript", name)
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.document.path == path && row.name.as_deref() == Some(name))
+            .collect();
+        assert_eq!(declarations.len(), 1, "current declaration {path}::{name}");
+        declarations.pop().unwrap()
+    };
+    let caller = declaration(caller_path, "use");
+    let target = declaration(target_path, name);
+    let head = world.status(None)["head"].clone();
+    assert_eq!(head["indexGeneration"], pin.index_generation.to_string());
+    assert_eq!(head["indexRevision"], pin.index_revision);
+    assert_eq!(head["sourceRevision"], json!(caller.revision_id));
+    assert_eq!(caller.revision_id, target.revision_id);
+    assert_eq!(caller.document.source_set_id, target.document.source_set_id);
+
+    let source = fs::read_to_string(world.checkout.root.join(caller_path)).unwrap();
+    let callee = format!("{name}(");
+    let start = source.rfind(callee.as_str()).unwrap();
+    let callee_range = json!({"start":start,"end":start + name.len()});
+    let calls: Vec<_> = store
+        .native_calls_at(pin, &caller.syntax_id)
+        .unwrap()
+        .into_iter()
+        .filter(|call| {
+            call.document == caller.document
+                && call.owner_syntax_id == caller.syntax_id
+                && call.callee_range.as_ref().is_some_and(|range| {
+                    range.start == start && range.end == start + name.len()
+                })
+        })
+        .collect();
+    assert_eq!(calls.len(), 1, "current call {caller_path}:{start}");
+    let call = &calls[0];
+    assert_eq!(call.revision_id, caller.revision_id);
+
+    let native = &incoming["meta"]["native"];
+    assert_eq!(native["root"]["document"], json!(target.document));
+    assert_eq!(native["root"]["symbolId"], target.syntax_id);
+    let documents: Vec<_> = native["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|document| {
+            document["document"] == json!(caller.document)
+                && document["revisionId"] == json!(caller.revision_id)
+        })
+        .collect();
+    assert_eq!(documents.len(), 1, "{incoming}");
+    let document_ref = documents[0]["ref"].as_u64().unwrap();
+    let incoming_rows = incoming["rows"].as_array().unwrap();
+    assert_eq!(
+        incoming_rows
+            .iter()
+            .filter(|row| row["type"] == "incoming_call")
+            .count(),
+        1,
+        "{incoming}"
+    );
+    let rows: Vec<_> = incoming_rows
+        .iter()
+        .filter(|row| {
+            row["type"] == "incoming_call"
+                && row["row"]["doc"].as_u64() == Some(document_ref)
+                && row["row"]["ownerSyntaxId"] == caller.syntax_id
+                && row["row"]["calleeRange"] == callee_range
+        })
+        .collect();
+    assert_eq!(rows.len(), 1, "{incoming}");
+    let row = &rows[0]["row"];
+    assert_eq!(row["callId"], call.id, "{incoming}");
+    assert_eq!(row["range"], json!(call.range), "{incoming}");
+    assert_eq!(row["calleeText"], name, "{incoming}");
+    assert_eq!(row["freshness"], "fresh", "{incoming}");
+    assert_eq!(row["historicalFreshness"], "fresh", "{incoming}");
+    assert_eq!(row["staleBecause"], json!([]), "{incoming}");
+    assert_eq!(row["evidenceTier"], "semantic", "{incoming}");
+    assert_eq!(row["disposition"], "resolved", "{incoming}");
+    assert_eq!(row["targetId"], target.syntax_id, "{incoming}");
+    let binding = &row["binding"];
+    assert_eq!(binding["callId"], call.id, "{incoming}");
+    assert_eq!(binding["resolution"], "resolved", "{incoming}");
+    assert_eq!(binding["staleTarget"], false, "{incoming}");
+    assert_eq!(binding["join"]["status"], "exact", "{incoming}");
+    assert_eq!(
+        binding["join"]["candidateIds"],
+        json!([call.id]),
+        "{incoming}"
+    );
+    let anchor = &binding["join"]["anchor"];
+    assert_eq!(anchor["kind"], "callee", "{incoming}");
+    assert_eq!(anchor["document"], json!(caller.document), "{incoming}");
+    assert_eq!(
+        anchor["revisionId"],
+        json!(caller.revision_id),
+        "{incoming}"
+    );
+    assert_eq!(anchor["range"], callee_range, "{incoming}");
+    assert_eq!(
+        binding["declaredTarget"],
+        json!({"kind":"internal","document":target.document,
+            "revisionId":target.revision_id,"syntaxId":target.syntax_id}),
+        "{incoming}"
+    );
+    let basis = native["semanticBases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|basis| basis["ref"] == row["semanticBasisRef"])
+        .expect("the selected call's semantic basis");
+    assert_eq!(basis["producerId"], PRODUCER, "{incoming}");
+    assert_eq!(
+        basis["sourceSetId"],
+        caller.document.source_set_id,
+        "{incoming}"
+    );
+    assert_eq!(basis["revisionId"], json!(caller.revision_id), "{incoming}");
+    let coverage = native["coverage"].as_array().unwrap();
+    assert!(
+        coverage.iter().any(|coverage| {
+            coverage["producerId"] == PRODUCER
+                && coverage["documentPath"] == caller_path
+                && coverage["sourceSetId"] == caller.document.source_set_id
+                && coverage["revisionId"] == json!(caller.revision_id)
+                && coverage["selected"] == true
+                && coverage["state"] == "complete"
+        }),
+        "{incoming}"
+    );
+    row.clone()
+}
+
+fn declaration_only_incoming(world: &World, incoming: &Value, caller: &str, target: &str) {
+    let row = exact_resolved_incoming(world, incoming, caller, target, "fetch");
+    assert_eq!(row["bindingMatch"], "pointsHere", "{incoming}");
+    assert_eq!(row["binding"]["dispatch"], "unknown", "{incoming}");
+    assert_eq!(row["boundaryReason"], "dispatch", "{incoming}");
+    let counts = &incoming["meta"]["native"]["incoming"];
+    assert_eq!(
+        counts["bindingMatches"],
+        json!({"boundHere":0,"pointsHere":1,"pointsElsewhere":0,"noTarget":0}),
+        "{incoming}"
+    );
+    assert_eq!(counts["completeness"]["status"], "listed", "{incoming}");
+    assert_eq!(counts["completeness"]["boundSites"], 0, "{incoming}");
+    assert_eq!(counts["completeness"]["unprovenSites"], 1, "{incoming}");
+    assert_eq!(
+        counts["completeness"]["unprovenBindings"],
+        json!({"pointsHere":1}),
+        "{incoming}"
+    );
+}
+
+fn body_backed_incoming(world: &World, incoming: &Value, caller: &str, target: &str) {
+    let row = exact_resolved_incoming(world, incoming, caller, target, "body");
+    bound_incoming(incoming, caller);
+    assert_eq!(row["binding"]["dispatch"], "direct", "{incoming}");
+    assert_eq!(row["boundaryReason"], "none", "{incoming}");
+    let counts = &incoming["meta"]["native"]["incoming"];
+    assert_eq!(
+        counts["bindingMatches"],
+        json!({"boundHere":1,"pointsHere":0,"pointsElsewhere":0,"noTarget":0}),
+        "{incoming}"
+    );
+    assert_eq!(counts["completeness"]["unprovenSites"], 0, "{incoming}");
+}
+
 fn b_keeps_its_target(world: &World) {
     assert_eq!(
         world.binding("b/use.ts", "who"),
@@ -1894,9 +2074,11 @@ fn skipped_observer_identities(availability: Availability) -> Option<()> {
         put(
             &mut tree,
             "b/use.ts",
-            "import { fetch } from './lib/lib.dom';\nexport function use() { return fetch('fixture'); }\n",
+            "import { fetch } from './lib/lib.dom';\nimport { body } from './body';\n\
+             export function use() { body(); return fetch('fixture'); }\n",
         );
-        let mut config = json!({"include":["lib/lib.dom.d.ts","use.ts"]});
+        put(&mut tree, "b/body.ts", function("body"));
+        let mut config = json!({"include":["lib/lib.dom.d.ts","body.ts","use.ts"]});
         no_library(&mut config);
         put(&mut tree, "b/tsconfig.json", config);
         let fault = tempfile::tempdir().unwrap();
@@ -1925,11 +2107,14 @@ fn skipped_observer_identities(availability: Availability) -> Option<()> {
             ],
         )?;
         let run = world.imported("restricted");
-        assert!(
-            fs::read_to_string(log)
-                .unwrap()
-                .contains("fault:a/fail.ts\n")
-        );
+        let events = fs::read_to_string(log).unwrap();
+        let failed = events
+            .find("fault:a/fail.ts\n")
+            .expect("the observer failed");
+        let later = events
+            .find("file:b/body.ts\n")
+            .expect("the later package ran");
+        assert!(failed < later, "{events}");
         assert_eq!(run.reply["packageProjects"]["tried"], 2);
         assert_eq!(run.reply["packageProjects"]["skipTotals"]["failed"], 1);
         assert!(!paths(&run).iter().any(|path| path.starts_with("a/")));
@@ -1940,6 +2125,7 @@ fn skipped_observer_identities(availability: Availability) -> Option<()> {
             assert_eq!(run.reply["packageProjects"]["ran"], json!([]));
             assert!(!paths(&run).iter().any(|path| path.starts_with("b/")));
             skipped_call_has_no_target(&world, "b/use.ts", "use", "b/lib/lib.dom.d.ts::fetch");
+            skipped_call_has_no_target(&world, "b/use.ts", "use", "b/body.ts::body");
         } else {
             assert_eq!(
                 run.reply["packageProjects"]["skipTotals"],
@@ -1951,9 +2137,21 @@ fn skipped_observer_identities(availability: Availability) -> Option<()> {
                 ("resolved".into(), Some("b/lib/lib.dom.d.ts".into()))
             );
             let mut mcp = world.mcp();
-            bound_incoming(
+            declaration_only_incoming(
+                &world,
                 &section(&mut mcp, "b/lib/lib.dom.d.ts::fetch", "callers"),
                 "b/use.ts",
+                "b/lib/lib.dom.d.ts",
+            );
+            assert_eq!(
+                world.binding("b/use.ts", "body"),
+                ("resolved".into(), Some("b/body.ts".into()))
+            );
+            body_backed_incoming(
+                &world,
+                &section(&mut mcp, "b/body.ts::body", "callers"),
+                "b/use.ts",
+                "b/body.ts",
             );
         }
     }
@@ -2286,9 +2484,11 @@ fn identity_skips(availability: Availability) -> Option<()> {
             put(
                 &mut tree,
                 "shadow/use.ts",
-                "import { fetch } from './lib/lib.dom';\nexport function use() { return fetch('fixture'); }\n",
+                "import { fetch } from './lib/lib.dom';\nimport { body } from './body';\n\
+                 export function use() { body(); return fetch('fixture'); }\n",
             );
-            let mut config = json!({"include":["lib/lib.dom.d.ts","use.ts"]});
+            put(&mut tree, "shadow/body.ts", function("body"));
+            let mut config = json!({"include":["lib/lib.dom.d.ts","body.ts","use.ts"]});
             no_library(&mut config);
             put(&mut tree, "shadow/tsconfig.json", config);
         }
@@ -2352,9 +2552,21 @@ fn identity_skips(availability: Availability) -> Option<()> {
                     ("resolved".into(), Some("shadow/lib/lib.dom.d.ts".into()))
                 );
                 let mut mcp = world.mcp();
-                bound_incoming(
+                declaration_only_incoming(
+                    &world,
                     &section(&mut mcp, "shadow/lib/lib.dom.d.ts::fetch", "callers"),
                     "shadow/use.ts",
+                    "shadow/lib/lib.dom.d.ts",
+                );
+                assert_eq!(
+                    world.binding("shadow/use.ts", "body"),
+                    ("resolved".into(), Some("shadow/body.ts".into()))
+                );
+                body_backed_incoming(
+                    &world,
+                    &section(&mut mcp, "shadow/body.ts::body", "callers"),
+                    "shadow/use.ts",
+                    "shadow/body.ts",
                 );
             }
         }
