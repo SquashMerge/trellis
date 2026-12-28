@@ -15,6 +15,15 @@
 [crate.esaxx-rs.c]
 "src" = "not built: its `cpp` feature is off"
 
+[crate.faster-hex]
+licenses = ["MIT"]
+include = [
+    "LICENSE-THIRD-PARTY/Rust Project Developers",
+    "LICENSE-THIRD-PARTY/const-hex",
+    "LICENSE-THIRD-PARTY/fast-hex",
+    "LICENSE-THIRD-PARTY/vsimd",
+]
+
 [crate.libm]
 licenses = ["MIT"]
 include = ["LICENSE.txt"]
