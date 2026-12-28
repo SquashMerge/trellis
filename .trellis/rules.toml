@@ -258,6 +258,7 @@ paths = [
   # (`Work`, `owner_step` and the snapshot-scaled limits) and the reference site limit storage's
   # reads share (#1830); their test-support overrides are test.
   "src/references/cargo_workspace.rs", "src/references/work.rs",
+  "src/js_workspace_inventory.rs",
   # The exact JSON integer decoding (#1668): the MCP wire admits RPC IDs and integer arguments
   # with it, and the Architecture reads (query) parse their integer arguments the same way.
   "src/json_integer.rs",
