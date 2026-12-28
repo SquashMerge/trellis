@@ -1783,6 +1783,10 @@ mod tests {
             ("src/store/semantic_payload.rs", 7),
             // The original import's rows, read at the captured revision.
             ("src/store/native_first/witness.rs", 4),
+            // #2005: which JavaScript files to join again when a file is beside a TypeScript one.
+            // It reads the stored dispatch: the projection only takes proof away, so at most
+            // more files are joined again.
+            ("src/store/native_first.rs", 1),
             // A table list in a cancellation test.
             ("src/http/normal_post_capture_cancellation_tests.rs", 1),
             // #1248's digest storage tests: the stored join_content_hash only, no dispatch.

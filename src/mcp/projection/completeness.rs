@@ -331,10 +331,7 @@ impl Sites<'_> {
                 ),
             }
             if self.constructor_calls && !self.page.no_file {
-                clauses.push(
-                    "constructor calls aren't searched: look for `new X(` or `X(` in the text"
-                        .into(),
-                );
+                clauses.push("constructor calls aren't searched: look for `new X(` or `X(`".into());
             }
             if self.page.observed {
                 clauses.push("that this function handles the endpoint was only observed".into());

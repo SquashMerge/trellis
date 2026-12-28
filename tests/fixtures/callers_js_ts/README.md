@@ -17,7 +17,9 @@
 - `chain_*` calls a function of the other language that calls one of its own.
 - `deep_*` calls a function in more parentheses than Trellis measures.
 
-`broken.js` can't be parsed and names `cutTs`.
+`broken.js` can't be parsed and names `cutTs`. It and the two `deep_*` files end in `.txt` here,
+because Trellis can't read them whole, and its own checkout has no such source file. The tests
+write them without that ending.
 
 `typescript.scip` is real output of scip-typescript 0.4.0 over `workspace`, run by Trellis
 without installed packages. Only the top-level Index metadata was removed, because it holds the
