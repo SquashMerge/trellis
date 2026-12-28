@@ -1,6 +1,6 @@
 use super::test_support::{incoming, owner, required_call, with_lines};
 use super::*;
-use crate::store::mcp_read::{McpIncomingCallWithLines, McpIncomingWithLines};
+use crate::store::mcp_read::{CallTargets, McpIncomingCallWithLines, McpIncomingWithLines};
 
 /// #660: the owner and callers' languages are the answer's; others are omitted.
 #[test]
@@ -50,11 +50,12 @@ fn fixture(calls: usize, has_more: bool, diagnostic: usize) -> McpIncomingWithLi
                 callee_text: "Target".into(),
                 coverage: selected.selected.coverage[0].clone(),
                 provenance: selected.selected.provenance[0].clone(),
+                site: Default::default(),
             }
         })
         .collect();
     McpIncomingWithLines {
-        own_targets: vec![selected.selected.declaration.syntax_id.clone()],
+        targets: CallTargets::plain(&selected.selected.declaration),
         selected,
         calls,
         same_name_declarations: 3,

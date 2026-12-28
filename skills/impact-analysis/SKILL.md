@@ -80,6 +80,8 @@ The list is a **name match, not proof**. Read each native caller's `bindingMatch
     `include!` or for macros. You can narrow `paths` to find an `included` file, but keep the file
     that it includes in `paths`: without it, the reason can change to `unreadSource`.
   - `closureTarget`: ask about the function that contains the closure, if there is one.
+  - `constructorCalls`: Trellis can't search for the calls that create an object here. Search the
+    text for `new X(` or `X(`, with the name of the class.
   - `noFileSelected`: change `paths` so that they include a file in the function's language.
     JavaScript and TypeScript count as one language here.
   - `basisNotPinned`: ask again with the first page's `basis` as `expectedBasis`, or start again

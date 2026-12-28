@@ -269,6 +269,40 @@ pub enum UnprovenBinding {
     Stale,
 }
 
+/// #2006: what the text before a listed call's name, and a binding that only names a property, say
+/// of it when a constructor is selected. Every other call is `Plain`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CalledAs {
+    #[default]
+    Plain,
+    /// It may not be a `new` call, so no binding to the constructor proves it.
+    MaybeNew,
+    /// A `new` call, or what may be one, of a property named `constructor`. The binding doesn't
+    /// say which class the property holds.
+    Property,
+}
+
+/// The declarations that one call of the selected one can be bound to.
+#[derive(Clone, Copy, Debug)]
+pub struct CallOf<'a> {
+    /// A proved call names one of these.
+    pub own: &'a [String],
+    /// #2006: for a selected constructor, its class and the class's other constructors.
+    pub siblings: &'a [String],
+    pub site: CalledAs,
+}
+
+impl<'a> CallOf<'a> {
+    #[cfg(test)]
+    pub(crate) fn only(id: &'a String) -> Self {
+        Self {
+            own: std::slice::from_ref(id),
+            siblings: &[],
+            site: CalledAs::Plain,
+        }
+    }
+}
+
 impl BindingMatch {
     pub const ALL: [Self; 4] = [
         Self::BoundHere,
@@ -277,18 +311,21 @@ impl BindingMatch {
         Self::NoTarget,
     ];
 
-    pub fn of(bound: Option<&CallSemantic>, selected: &[String]) -> Self {
-        let Some(bound) = bound else {
+    pub fn of(bound: Option<&CallSemantic>, call: CallOf<'_>) -> Self {
+        let Some(bound) = bound.filter(|_| call.site != CalledAs::Property) else {
             return Self::NoTarget;
         };
-        if bound
-            .fresh_direct_target()
-            .is_some_and(|target| selected.iter().any(|own| own == target))
+        if call.site == CalledAs::Plain
+            && bound
+                .fresh_direct_target()
+                .is_some_and(|target| call.own.iter().any(|own| own == target))
         {
             return Self::BoundHere;
         }
         match &bound.binding.declared_target {
-            Some(sem::Target::Internal { syntax_id, .. }) if selected.contains(syntax_id) => {
+            Some(sem::Target::Internal { syntax_id, .. })
+                if call.own.contains(syntax_id) || call.siblings.contains(syntax_id) =>
+            {
                 Self::PointsHere
             }
             Some(_) => Self::PointsElsewhere,
@@ -298,8 +335,8 @@ impl BindingMatch {
 
     /// #1674: how a listed caller counts in an answer's completeness: a bound site (`true`),
     /// an unproven one (`false`), or neither, when its fresh binding proves another target.
-    pub fn site(bound: Option<&CallSemantic>, selected: &[String]) -> Option<bool> {
-        match Self::of(bound, selected) {
+    pub fn site(bound: Option<&CallSemantic>, call: CallOf<'_>) -> Option<bool> {
+        match Self::of(bound, call) {
             Self::BoundHere => Some(true),
             Self::PointsElsewhere if bound.is_some_and(CallSemantic::proves_target) => None,
             _ => Some(false),
@@ -308,8 +345,10 @@ impl BindingMatch {
 
     /// #1946: what is known of an unproven site's binding. One that isn't current is `Stale`
     /// whatever its tag. A tag that names a declaration holds only with a dispatch boundary
-    /// and a located target: the checker sees that declaration, and another body may run.
-    pub fn unproven(bound: Option<&CallSemantic>, selected: &[String]) -> UnprovenBinding {
+    /// and a located target: the checker sees that declaration, and another body may run. A
+    /// direct binding to one that `call` accepts leaves open which constructor runs, or whether
+    /// one does (#2006).
+    pub fn unproven(bound: Option<&CallSemantic>, call: CallOf<'_>) -> UnprovenBinding {
         let Some(binding) = bound else {
             return UnprovenBinding::NoTarget;
         };
@@ -318,9 +357,11 @@ impl BindingMatch {
         }
         let dispatches =
             binding.boundary_reason == BoundaryReason::Dispatch && binding.target_id.is_some();
-        match Self::of(bound, selected) {
+        match Self::of(bound, call) {
             Self::NoTarget => UnprovenBinding::NoTarget,
-            Self::PointsHere if dispatches => UnprovenBinding::PointsHere,
+            Self::PointsHere if dispatches || binding.fresh_direct_target().is_some() => {
+                UnprovenBinding::PointsHere
+            }
             Self::PointsElsewhere if dispatches => UnprovenBinding::PointsElsewhere,
             _ => UnprovenBinding::Stale,
         }
@@ -328,10 +369,10 @@ impl BindingMatch {
 
     /// #1972: a listed caller's group in the list: proven here, a fresh binding here that
     /// another body may answer, nothing current or no target, and a fresh binding elsewhere.
-    pub fn rank(bound: Option<&CallSemantic>, selected: &[String]) -> u8 {
-        match Self::site(bound, selected) {
+    pub fn rank(bound: Option<&CallSemantic>, call: CallOf<'_>) -> u8 {
+        match Self::site(bound, call) {
             Some(true) => 0,
-            Some(false) => match Self::unproven(bound, selected) {
+            Some(false) => match Self::unproven(bound, call) {
                 UnprovenBinding::PointsHere => 1,
                 UnprovenBinding::NoTarget | UnprovenBinding::Stale => 2,
                 UnprovenBinding::PointsElsewhere => 3,

@@ -521,7 +521,7 @@ fn incoming_calls_start_from_the_called_name() {
             mcp_read::RANKED_INCOMING_CALLS
         ))
         .unwrap()
-        .query_map([rusqlite::types::Null; 8], |row| row.get(3))
+        .query_map([rusqlite::types::Null; 9], |row| row.get(3))
         .unwrap()
         .map(Result::unwrap)
         .collect();

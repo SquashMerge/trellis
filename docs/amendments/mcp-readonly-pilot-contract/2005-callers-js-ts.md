@@ -62,6 +62,7 @@ an instance constructor directly in exactly this class. A role that selects the 
 - A static method named `constructor`, or a variable that holds a class, doesn't stand for the class.
 - If the type checker names several candidates, for example with overloads, the call stays unproven.
 - `callers` of the constructor itself doesn't find these calls by name yet (#2006). Ask for the callers of the class.
+  *Replaced by [#2006: `callers` of a constructor](2006-callers-of-a-constructor.md).*
 - Limit: Trellis doesn't recognize a constructor whose name is in quotes, `"constructor"() {}`. A call that creates
   such an object can be missing from a `complete` list, and a rule that forbids calls of the class can say `conforms`.
 

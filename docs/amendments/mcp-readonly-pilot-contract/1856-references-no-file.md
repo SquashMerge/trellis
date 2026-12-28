@@ -44,6 +44,8 @@ same text. The counts are those of an empty relation: a file that wasn't searche
 
 *Amended by [#2005: calls between JavaScript and TypeScript, and `new` of a class](2005-callers-js-ts.md).*
 
+*Amended by [#2006: `callers` of a constructor](2006-callers-of-a-constructor.md).*
+
 Each relation answers for itself: with `paths` on other files than the target's, `out` has no
 file and `in` can still be `complete`. The section's labels combine both, as before, so the
 section and the envelope are `partial` even when the `in` that was asked about is `complete`;

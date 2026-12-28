@@ -300,6 +300,7 @@ From the v0.1.0 eight-task MCP dogfood run (2026-11-05). `toolVersion` is **9**
     proven direct), a stale or possibly stale binding, a binding without a
     located target, and a caller with no binding.
     *Amended by [#2005: calls between JavaScript and TypeScript, and `new` of a class](amendments/mcp-readonly-pilot-contract/2005-callers-js-ts.md).*
+    *Amended by [#2006: `callers` of a constructor](amendments/mcp-readonly-pilot-contract/2006-callers-of-a-constructor.md).*
   - The exclusion runs while the ranked name matches are scanned, before
     `limit` and `has_more` are decided. Ranking is unchanged. The scan keeps
     the first `limit` callers that are not excluded and stops at the next one,
@@ -1139,6 +1140,8 @@ Resolved success uses the shared closed envelope with `data` **exactly** `{symbo
 
 *Amended by [#2005: calls between JavaScript and TypeScript, and `new` of a class](amendments/mcp-readonly-pilot-contract/2005-callers-js-ts.md).*
 
+*Amended by [#2006: `callers` of a constructor](amendments/mcp-readonly-pilot-contract/2006-callers-of-a-constructor.md).*
+
 *Amended by [#1684: report a separate bounded incoming reference sample](amendments/mcp-readonly-pilot-contract/1684-producer-references-in-native-gaps.md#directional-lists-and-graphs).*
 
 Each `IncomingItem` is **exactly** `{callId:OccurrenceId,ownerSyntaxId:SyntaxId,callerDisplayKey:Text,callerRole:"production"|"test",doc:UInt,lines:Lines,range:Range,calleeRange:Range,calleeText:string,matchedBy:"name",binding:null,disposition:"unresolved",targetId:null,boundaryReason:"missingEvidence",evidenceTier:"syntax",semanticBasis:null,freshness:"fresh",staleBecause:[]}`. The owner is the measured caller declaration (including the selected declaration for recursion); `callerDisplayKey` follows the existing measured qualified-declaration formula, not a target label. The role is the caller declaration's **stored** Decision 0011 role, never inferred from path at read time. `range` is the measured call site; `calleeRange` is its non-null measured token range; `calleeText` is the **complete** token in selected captured bytes, not the invocation, a suffix or clipped text. There is no `calleeTextTruncated`, native-candidate hint, optional-match list or cursor in this schema. Site `doc` and `lines` use the shared selected-version DocumentRef and LF-line rules. Each item has fixed null binding and target, missing-evidence boundary and fresh syntax evidence: neither name equality nor candidate ambiguity establishes semantic binding, dispatch or a graph edge.
@@ -1149,9 +1152,13 @@ A caller qualifies only when `Call.spelling` is the complete measured identifier
 
 *Amended by [#2005: calls between JavaScript and TypeScript, and `new` of a class](amendments/mcp-readonly-pilot-contract/2005-callers-js-ts.md).*
 
+*Amended by [#2006: `callers` of a constructor](amendments/mcp-readonly-pilot-contract/2006-callers-of-a-constructor.md).*
+
 Include test callers and self-recursion. Sort by `(callerRole production before test, proximity to selected declaration document: same document then same directory then elsewhere, caller document path bytes, call range.start, call range.end, callId)`. Search only selected revision documents in the declaration's source set and language with selected complete or partial native coverage; no cross-revision or fallback evidence. `scopeCoverage:LanguageStatus[]` always has five rows in #22 order. It counts **all native coverage tuples in that searched source set and language** at the pinned head, independent of matching name, limit and byte clipping; the other four rows have zero counts. `selected=complete+partial+failed`; `unselected` counts notRequested/omitted/unsupported. A failed or unselected tuple is counted but never fabricated as a caller. `documents` contains exactly the emitted caller call-site versions, sorted and ref-numbered under the shared rule; a selected declaration present only in mandatory closure adds no document ref to an empty list. `coverage` and `provenance` contain the sorted, deduplicated **required** native closure of the selected declaration and emitted calls and their measured caller declarations, not omitted callers or a borrowed name-match proof. Missing/corrupt required selected rows, source proof, coverage or provenance, invalid typed rows or mixed revisions fail `store_unavailable`, not an empty result. Keep selected-document read attestation, but do not remeasure live source or impose new per-field read-side caps.
 
 *Amended by [#2005: calls between JavaScript and TypeScript, and `new` of a class](amendments/mcp-readonly-pilot-contract/2005-callers-js-ts.md).*
+
+*Amended by [#2006: `callers` of a constructor](amendments/mcp-readonly-pilot-contract/2006-callers-of-a-constructor.md).*
 
 *Amended by [#944: compact call lists drop hints, site labels and empty-language rows](amendments/mcp-readonly-pilot-contract/944-compact-call-lists.md): with `compact:true`, `scopeCoverage` leaves out the four languages with no native tuple in the searched scope.*
 
@@ -1720,6 +1727,8 @@ When a caller's binding is stale, possibly stale or absent, the [#724](#amendmen
 *Amended by [#1638: incoming calls leave out `pointsElsewhere` callers by default](amendments/mcp-readonly-pilot-contract/1638-incoming-omits-points-elsewhere.md).*
 
 *Amended by [#2005: calls between JavaScript and TypeScript, and `new` of a class](amendments/mcp-readonly-pilot-contract/2005-callers-js-ts.md).*
+
+*Amended by [#2006: `callers` of a constructor](amendments/mcp-readonly-pilot-contract/2006-callers-of-a-constructor.md).*
 
 - **Item.** Each `IncomingItem` adds required `bindingMatch`, one of:
   - `boundHere`: proven bound to the selected declaration, by the #724 test with the located `targetId` equal to the selected `symbolId` (effective freshness `fresh`, `boundaryReason:"none"`).

@@ -1078,6 +1078,7 @@ pub(super) fn attempt(
                         candidates: &candidates,
                         window: reference_window(offset, effective_limit, proven),
                         between: native - proven,
+                        other_name: facts.relation.targets.other_name(),
                         ..Default::default()
                     },
                     check,
