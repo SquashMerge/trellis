@@ -585,6 +585,7 @@ fn owner_targets(availability: Availability) -> Option<()> {
         let world = real_world(&tree, availability)?;
         let run = world.imported("restricted");
         unique_packages(&run, &["a", "b", "c"]);
+        let covered = world.covered();
         let outer = if reverse { "c" } else { "a" };
         for path in [
             "root.ts".to_owned(),
@@ -593,7 +594,12 @@ fn owner_targets(availability: Availability) -> Option<()> {
             "b/two.ts".into(),
             "b/use.ts".into(),
         ] {
-            assert!(world.covered().contains(&path), "{path}: {}", run.reply);
+            assert_eq!(
+                covered.iter().filter(|selected| *selected == &path).count(),
+                1,
+                "{path}: {covered:?}; {}",
+                run.reply
+            );
         }
         assert_eq!(
             world.binding("b/use.ts", "who"),
@@ -1731,9 +1737,10 @@ fn exact_resolved_incoming(
         .filter(|call| {
             call.document == caller.document
                 && call.owner_syntax_id == caller.syntax_id
-                && call.callee_range.as_ref().is_some_and(|range| {
-                    range.start == start && range.end == start + name.len()
-                })
+                && call
+                    .callee_range
+                    .as_ref()
+                    .is_some_and(|range| range.start == start && range.end == start + name.len())
         })
         .collect();
     assert_eq!(calls.len(), 1, "current call {caller_path}:{start}");
@@ -1816,8 +1823,7 @@ fn exact_resolved_incoming(
         .expect("the selected call's semantic basis");
     assert_eq!(basis["producerId"], PRODUCER, "{incoming}");
     assert_eq!(
-        basis["sourceSetId"],
-        caller.document.source_set_id,
+        basis["sourceSetId"], caller.document.source_set_id,
         "{incoming}"
     );
     assert_eq!(basis["revisionId"], json!(caller.revision_id), "{incoming}");
@@ -2877,7 +2883,15 @@ fn c18_all_skipped_results_survive_run_cleanup_and_explicit_status() {
             &format!("packages/p{n:02}/package.json"),
             json!({"name":format!("p{n}")}),
         );
-        put(&mut tree, &format!("packages/p{n:02}/tsconfig.json"), "{");
+        if n == 20 {
+            put(
+                &mut tree,
+                &format!("packages/p{n:02}/tsconfig.json"),
+                json!({"extends":"missing-preset","include":["."]}),
+            );
+        } else {
+            put(&mut tree, &format!("packages/p{n:02}/tsconfig.json"), "{");
+        }
         put(
             &mut tree,
             &format!("packages/p{n:02}/source.ts"),
@@ -2891,15 +2905,25 @@ fn c18_all_skipped_results_survive_run_cleanup_and_explicit_status() {
         plan["inputs"]["packageProjects"]["table"]["candidates"],
         json!([])
     );
+    let expected_skip_totals = json!({"config":20,"preset":1});
+    let planned = &plan["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|setting| setting["name"] == "typescript.packageProjects")
+        .unwrap()["value"];
+    assert_eq!(planned["skipTotals"], expected_skip_totals);
     let run = world.imported("restricted");
     let summary = &run.reply["packageProjects"];
     assert_eq!(summary["tried"], 0);
     assert_eq!(summary["configs"], 21);
-    assert_eq!(summary["skipTotals"]["config"], 21);
+    assert_eq!(summary["skipTotals"], expected_skip_totals);
+    assert_eq!(planned["skipped"], summary["skipped"]);
     let skipped = summary["skipped"].as_array().unwrap();
     assert_eq!(skipped.len(), 20);
     for (n, skip) in skipped.iter().enumerate() {
         assert_eq!(skip["path"], format!("packages/p{n:02}"));
+        assert_eq!(skip["reason"], "config");
         assert!(skip["detail"].as_str().unwrap().chars().count() <= 200);
     }
     let dir = support::state_dir(&world.checkout)
@@ -2914,6 +2938,7 @@ fn c18_all_skipped_results_survive_run_cleanup_and_explicit_status() {
         serde_json::from_slice(&fs::read(world.scratch.path().join("dump.json")).unwrap()).unwrap();
     assert_eq!(dump["packageInputs"], false);
     assert_eq!(dump["table"], Value::Null);
+    assert!(run.report.is_none());
     let mut replacement = run.raw.as_ref().unwrap().clone();
     replacement
         .metadata
@@ -2941,6 +2966,10 @@ fn c18_all_skipped_results_survive_run_cleanup_and_explicit_status() {
     );
     let original = world.status(Some(run.reply["runId"].as_str().unwrap()));
     assert_eq!(original["run"]["state"], "done");
+    assert_eq!(
+        original["run"]["packageProjects"]["skipTotals"],
+        expected_skip_totals
+    );
     assert_eq!(original["run"]["packageProjects"], *summary);
     assert_eq!(original["run"]["coverage"], run.reply["coverage"]);
 }
