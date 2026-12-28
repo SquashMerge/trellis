@@ -226,12 +226,13 @@ def problems(executable, linked, config, accepted, root=ROOT):
     found = []
 
     def licenses(owner, entry, files, exception=False):
+        # A named file that is missing or empty has its own message below, so it needs none here.
         contents = [file.read_text(encoding="utf-8", errors="replace") for file in files if file.is_file()]
         for license in entry.get("licenses", []):
             if license not in accepted and not exception:
                 found.append("{} in {} has the license {}, which tools/notices/about.toml doesn't accept. Remove the"
                              " code, or ask the owner to accept the license.".format(owner, where, license))
-            elif any(content.strip() for content in contents) and not any(
+            elif (not files or any(content.strip() for content in contents)) and not any(
                     names_license(content, license) for content in contents):
                 found.append("{} says that {} contains the license {}, but its text isn't there. Correct the"
                              " text or the entry.".format(where, owner, license))

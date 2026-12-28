@@ -15,7 +15,7 @@ N = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(N)
 
 ROOT = Path(__file__).resolve().parents[1]
-ACCEPTED = ["Apache-2.0", "MIT", "MPL-2.0"]
+ACCEPTED = ["Apache-2.0", "BSD-2-Clause", "MIT", "MPL-2.0"]
 MIT = "Copyright (c) A. This notice shall be included in all copies or substantial portions of the Software."
 MIT_TEXT = '[[text]]\ntitle = "a"\nfile = "a.txt"\npackages = ["a"]\nlicenses = ["MIT"]\n'
 # What cargo-about 0.9.3 prints for a license that isn't on the list.
@@ -125,6 +125,13 @@ class NoticesTests(unittest.TestCase):
         (self.root / "notice.txt").write_text("")
         self.one(config.replace(', "two/LICENSE"', "") + '[crate.a.ignore]\n"two/LICENSE" = "not built"\n'
                  '[[text]]\ntitle = "a notice"\nfile = "notice.txt"\n', "names notice.txt, which is empty")
+
+    def test_a_listed_license_names_a_file_with_its_text(self):
+        self.package("a", text=MIT, files=["lib/terms.txt"])
+        entry = '[crate.a]\nlicenses = ["%s"]\n'
+        self.one(entry % "BSD-2-Clause", "a contains the license BSD-2-Clause, but its text isn't there")
+        (self.root / "a-1.0.0/lib/terms.txt").write_text("")
+        self.one(entry % "BSD-2-Clause" + 'include = ["lib/terms.txt"]\n', "includes lib/terms.txt of a 1.0.0, which is empty")
 
     def test_a_package_file_without_text(self):
         self.package("a", text=" ")
