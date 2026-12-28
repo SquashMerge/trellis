@@ -582,29 +582,26 @@ enum Exchanged {
 }
 
 /// The in-memory copy of `run.json`, written whole at every transition.
-struct Recorder<'a> {
-    state: &'a StateDir,
-    record: RunRecord,
+pub(super) struct Recorder<'a> {
+    pub(super) state: &'a StateDir,
+    pub(super) record: RunRecord,
+    /// The automatic run's token: whatever `resident` note a write put on disk, it has too, so
+    /// the scheduler and a restarted one agree (#2001).
+    pub(super) token: Option<SupersedeToken>,
 }
 
 impl Recorder<'_> {
-    fn update(&mut self, change: impl FnOnce(&mut RunRecord)) -> Result<()> {
+    pub(super) fn update(&mut self, change: impl FnOnce(&mut RunRecord)) -> Result<()> {
         change(&mut self.record);
-        self.state.write_run_record(&self.record)
+        self.state.write_run_record(&self.record)?;
+        if let (Some(token), Some(note)) = (&self.token, &self.record.resident) {
+            token.note_resident(note);
+        }
+        Ok(())
     }
 }
 
 impl Run<'_> {
-    /// Record how the run used its resident server, and tell the automatic owner (#2001).
-    pub(super) fn note_resident(&mut self, note: String) -> Result<()> {
-        self.recorder
-            .update(|record| record.resident = Some(note.clone()))?;
-        if let Some(token) = &self.active.supersede {
-            token.note_resident(&note);
-        }
-        Ok(())
-    }
-
     fn cancel_finish(&self, diagnostics: Option<&Diagnostics>) -> Finish {
         let reason = self.active.control().reason;
         let finish = match reason {
@@ -853,7 +850,8 @@ impl Run<'_> {
                 None
             };
             if let Some(note) = note {
-                self.note_resident(note)?;
+                self.recorder
+                    .update(|record| record.resident = Some(note))?;
             }
             if self.cancelled() {
                 return Ok(self.cancel_finish(None));
@@ -1314,6 +1312,11 @@ impl Run<'_> {
         let mut lease = match owner.acquire_server(request, &self.active.cancel) {
             Ok(lease) => lease,
             Err(Refusal::NotRetained(_)) => return Used::NotRetained,
+            // The runtime is closing, and this run ends with it: no `resident` note (#2001).
+            Err(refusal @ Refusal::Closed) => {
+                self.fell_back(refusal.fallback());
+                return Used::NotRetained;
+            }
             Err(Refusal::Cancelled) => return Used::Cancelled,
             // The run's own state failed while it prepared a server that never started: its
             // typed error, with no fallback and no failure counted.
@@ -1848,7 +1851,8 @@ impl Run<'_> {
         fs::rename(&staging, self.dir.join("out")).context("resident: move artifact")?;
         resident_fault("TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_HANDED_OFF")?;
         let note = resident_use::note(&reply, &mode);
-        self.note_resident(note)?;
+        self.recorder
+            .update(|record| record.resident = Some(note))?;
         self.expansions = trial;
         Ok(Driven::Produced(Box::new(Produced {
             diagnostics: None,
@@ -2420,6 +2424,7 @@ impl ProducerOwner {
             recorder: Recorder {
                 state: &state,
                 record,
+                token: request.supersede.clone(),
             },
             nested: None,
             nested_build_scripts: Default::default(),

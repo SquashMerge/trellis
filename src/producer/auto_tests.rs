@@ -2987,35 +2987,89 @@ fn loop_a_restart_keeps_the_times_after_a_fallback() {
     pass(&harness, 120, 1);
 }
 
-/// What a restart finds on disk: a readable record's choice counts, and an unreadable or a
-/// missing record is no choice.
+/// A producer state directory on disk.
+struct Disk {
+    state: StateDir,
+    _temp: tempfile::TempDir,
+}
+
+impl Disk {
+    fn new() -> Self {
+        use crate::store::topology::{TopologyRoots, WorkspaceIdentity};
+        let temp = tempfile::tempdir().unwrap();
+        let work = temp.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let roots =
+            TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
+        let identity = WorkspaceIdentity::discover(Some(&work), &work).unwrap();
+        Self {
+            state: StateDir::open(&roots, &identity).unwrap(),
+            _temp: temp,
+        }
+    }
+
+    /// The fallbacks a restarted owner takes from the records.
+    fn restarted(&self) -> BTreeSet<String> {
+        let seeds = seed_from(&self.state.runs().unwrap());
+        OwnerState::seeded(seeds, NOW_MS, Intervals::default()).fallbacks
+    }
+}
+
+/// What a restart finds on disk: the newest readable note counts, also beside a newer record
+/// that can't be read; without a readable one there is no choice.
 #[test]
 fn a_restart_takes_the_choice_only_from_a_readable_record() {
-    use crate::store::topology::{TopologyRoots, WorkspaceIdentity};
-    let temp = tempfile::tempdir().unwrap();
-    let work = temp.path().join("work");
-    std::fs::create_dir(&work).unwrap();
-    let roots =
-        TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
-    let identity = WorkspaceIdentity::discover(Some(&work), &work).unwrap();
-    let state = StateDir::open(&roots, &identity).unwrap();
-    let fallbacks = || {
-        OwnerState::seeded(
-            seed_from(&state.runs().unwrap()),
-            NOW_MS,
-            Intervals::default(),
-        )
-        .fallbacks
-    };
-    assert_eq!(fallbacks(), BTreeSet::new());
-    let run_id = "1".repeat(32);
-    let path = state.create_run_dir(&run_id).unwrap().join("run.json");
-    state
-        .write_run_record(&noted(&run_id, Some(references_note())))
+    let disk = Disk::new();
+    assert_eq!(disk.restarted(), BTreeSet::new());
+    let (old, new) = ("1".repeat(32), "2".repeat(32));
+    let path = disk.state.create_run_dir(&old).unwrap().join("run.json");
+    disk.state
+        .write_run_record(&noted(&old, Some(references_note())))
         .unwrap();
-    assert_eq!(fallbacks(), BTreeSet::from([ALPHA.to_owned()]));
+    assert_eq!(disk.restarted(), BTreeSet::from([ALPHA.to_owned()]));
+    let newer = disk.state.create_run_dir(&new).unwrap();
+    std::fs::write(newer.join("run.json"), "{").unwrap();
+    assert_eq!(disk.restarted(), BTreeSet::from([ALPHA.to_owned()]));
     std::fs::write(path, "{").unwrap();
-    assert_eq!(fallbacks(), BTreeSet::new());
+    assert_eq!(disk.restarted(), BTreeSet::new());
+}
+
+/// The write of a run's note fails, and its last write then puts the note on disk: the live
+/// owner and a restarted one decide the same, for a fallback and for a run the server served.
+#[test]
+fn a_note_first_written_with_the_outcome_counts_live_and_after_a_restart() {
+    let base = Instant::now();
+    let fallback = BTreeSet::from([ALPHA.to_owned()]);
+    for (note, before, after) in [
+        (references_note(), BTreeSet::new(), fallback.clone()),
+        ("resident: delta", fallback, BTreeSet::new()),
+    ] {
+        let disk = Disk::new();
+        let run_id = "1".repeat(32);
+        let dir = disk.state.create_run_dir(&run_id).unwrap();
+        let mut s = ready(&[ALPHA], base);
+        s.fallbacks = before;
+        let token = activate(&mut s, ALPHA, NOW_MS);
+        let mut recorder = crate::producer::run::Recorder {
+            state: &disk.state,
+            record: noted(&run_id, None),
+            token: Some(token.clone()),
+        };
+        // A directory where the write stages its file fails it before the rename.
+        let stage = dir.join(format!(".run.json.tmp-{}", std::process::id()));
+        std::fs::create_dir(&stage).unwrap();
+        let written = recorder.update(|record| record.resident = Some(note.to_owned()));
+        assert!(written.is_err(), "{note}");
+        assert_eq!(token.fell_back(), None, "{note}: not on disk yet");
+        std::fs::remove_dir(&stage).unwrap();
+        recorder
+            .update(|record| record.state = RunState::Failed)
+            .unwrap();
+        let done = tagged(ALPHA, &token, finished(failed("internal_error", "h1")));
+        assert!(s.apply(done, 1, base));
+        assert_eq!(s.fallbacks, after, "{note}: live");
+        assert_eq!(disk.restarted(), after, "{note}: restarted");
+    }
 }
 
 #[test]

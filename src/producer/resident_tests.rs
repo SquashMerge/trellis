@@ -944,6 +944,17 @@ fn shutdown_stops_every_server_and_ends_the_monitor() {
     assert_eq!(h.acquire("k").err(), Some(Refusal::Closed));
 }
 
+/// Without a monitor the runtime goes on and its runs use the batch command, so the refusal is
+/// a failed start, not a closing owner (#2001).
+#[test]
+fn an_owner_without_a_monitor_refuses_as_a_failed_start() {
+    let h = H::new();
+    h.owner.lose_monitor();
+    let refusal = h.acquire("k").err().unwrap();
+    assert_eq!(refusal.code(), "resident: start failed (monitor)");
+    assert_eq!(refusal.fallback(), ResidentFallback::StartFailed);
+}
+
 #[test]
 fn activation_sweeps_leftovers_without_signalling() {
     let base = tempfile::tempdir().unwrap();

@@ -299,7 +299,9 @@ impl Run<'_> {
         else {
             return Ok(None);
         };
-        self.note_resident("resident: delta (nested roots only)".to_owned())?;
+        self.recorder.update(|record| {
+            record.resident = Some("resident: delta (nested roots only)".to_owned());
+        })?;
         Ok(Some(Produced {
             diagnostics: None,
             frozen: false,

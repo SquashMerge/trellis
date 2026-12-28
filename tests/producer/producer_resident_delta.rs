@@ -21,6 +21,8 @@ pub(crate) const USED: &str = "used.sock";
 const PRESUPERSEDE: &str = "presupersede.sock";
 /// A cold start's prepare, before it reads the run's revision: no server is started yet.
 const PREPARE: &str = "prepare.sock";
+/// The stopping daemon, once its stop command has reached every checkout runtime.
+const STOP: &str = "stop.sock";
 /// Quiet, minimum interval and backstop, in milliseconds.
 pub(crate) const FAST: (u64, u64, u64) = (50, 0, 200);
 
@@ -43,6 +45,7 @@ fn world_env(hooks: &[&'static str], extra: &[(&str, &str)]) -> World {
             USED => ("TRELLIS_TEST_PRODUCER_RESIDENT_USED_SOCKET", USED),
             PRESUPERSEDE => ("TRELLIS_TEST_AUTORUN_PRESUPERSEDE_SOCKET", PRESUPERSEDE),
             PREPARE => ("TRELLIS_TEST_PRODUCER_RESIDENT_PREPARE_SOCKET", PREPARE),
+            STOP => ("TRELLIS_TEST_DAEMON_STOP_SOCKET", STOP),
             _ => ("TRELLIS_TEST_PRODUCER_PRESLOT_SOCKET", PRESLOT),
         })
         .collect();
@@ -433,6 +436,31 @@ fn a_fallback_makes_the_next_run_wait_as_without_the_server() {
     assert_waits_until(&world.checkout, STUB, earliest);
     restart(&world);
     assert_waits_until(&world.checkout, STUB, earliest);
+}
+
+/// #2001: Trellis stops while a run waits for a server that isn't ready yet. No batch command
+/// ran in its place, so the run records no fallback.
+#[test]
+fn a_stop_while_a_run_waits_for_its_server_records_no_fallback() {
+    let world = world(&[STOP]);
+    let stop_hook = std::os::unix::net::UnixListener::bind(world.hook(STOP)).unwrap();
+    opted_in(&world);
+    mode(&world, None, json!({"ready": "skip"}));
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function first() { g(); }\n",
+    );
+    trellis::testing::wait_until("the server is starting", || {
+        resident(&world)["processId"].is_u64()
+    });
+    let stop = support::stop_reaching_runtimes(&world.checkout.home, &stop_hook);
+    let stopped = support::output_within_backstop(stop, "daemon stop");
+    crate::child::assert_cli_success(&stopped, "daemon stop");
+    let records = auto_records(&world);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["outcome"], "root_changed", "{}", records[0]);
+    assert_eq!(records[0]["resident"], Value::Null, "{}", records[0]);
 }
 
 /// The earliest second start when an edit made now starts a run that falls back (#2001): that
