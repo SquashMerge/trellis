@@ -1491,3 +1491,461 @@ fn c10_only_selected_captured_projects_enable_packages() {
         .is_empty()
     );
 }
+
+struct CrossMemberFixture {
+    name: &'static str,
+    inputs: RetainedInputs,
+    sources: Vec<RootInput>,
+    parent: String,
+    child: String,
+    preserved_include: &'static str,
+}
+
+impl super::worktree::RetainedSource for CrossMemberFixture {
+    fn each_document(
+        &self,
+        visit: &mut dyn FnMut(&str, Vec<u8>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        for file in &self.sources {
+            visit(&file.path, file.bytes.clone())?;
+        }
+        Ok(())
+    }
+
+    fn components(&self) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
+        super::worktree::RetainedSource::components(&PlannerSource(self.inputs.clone()))
+    }
+}
+
+fn cross_member_fixtures() -> Vec<CrossMemberFixture> {
+    [
+        (
+            "nested",
+            "packages/a",
+            "packages/a/nested",
+            "../tsconfig.json",
+            "nested/types/**/*.d.ts",
+            "types/**/*.d.ts",
+        ),
+        (
+            "child-first",
+            "packages/z-parent",
+            "packages/a-child",
+            "../z-parent/tsconfig.json",
+            "../a-child/types/**/*.d.ts",
+            "../z-parent/../a-child/types/**/*.d.ts",
+        ),
+    ]
+    .into_iter()
+    .map(
+        |(name, parent, child, extends, include, preserved_include)| {
+            let mut inputs = planner_inputs(&[
+                ("package.json", r#"{"workspaces":["packages/**"]}"#),
+                ("tsconfig.json", r#"{"include":["root.ts"]}"#),
+            ]);
+            inputs.config.extend([
+                RootInput {
+                    path: format!("{parent}/package.json"),
+                    bytes: b"{}".to_vec(),
+                },
+                RootInput {
+                    path: format!("{child}/package.json"),
+                    bytes: b"{}".to_vec(),
+                },
+                RootInput {
+                    path: format!("{parent}/tsconfig.json"),
+                    bytes: json!({
+                        "files": ["entry.ts"],
+                        "include": [include],
+                        "compilerOptions": {
+                            "baseUrl": "./config",
+                            "paths": {"@shared/*": ["../shared/*"]}
+                        }
+                    })
+                    .to_string()
+                    .into_bytes(),
+                },
+                RootInput {
+                    path: format!("{child}/tsconfig.json"),
+                    bytes: json!({"extends": extends, "files": []})
+                        .to_string()
+                        .into_bytes(),
+                },
+            ]);
+            let sources = [
+                ("root.ts".into(), "export const root = 1;\n"),
+                (format!("{parent}/entry.ts"), "export const entry = 1;\n"),
+                (
+                    format!("{parent}/src/extra.ts"),
+                    "export const parentExtra = 1;\n",
+                ),
+                (
+                    format!("{child}/types/public.d.ts"),
+                    "export interface Public { value: string; }\n",
+                ),
+                (format!("{child}/src/extra.ts"), "export const extra = 1;\n"),
+                (
+                    format!("{parent}/config/origin.ts"),
+                    "export const origin = 1;\n",
+                ),
+                (
+                    format!("{parent}/shared/value.ts"),
+                    "export interface Shared { value: string; }\n",
+                ),
+            ]
+            .into_iter()
+            .map(|(path, text)| RootInput {
+                path,
+                bytes: text.as_bytes().to_vec(),
+            })
+            .collect();
+            CrossMemberFixture {
+                name,
+                inputs,
+                sources,
+                parent: parent.into(),
+                child: child.into(),
+                preserved_include,
+            }
+        },
+    )
+    .collect()
+}
+
+#[test]
+fn c16_nested_member_inherits_package_entry_widening() {
+    for fixture in cross_member_fixtures() {
+        let workspace = tempfile::tempdir().unwrap();
+        let plan = planner_prepare(&fixture.inputs, workspace.path());
+        assert_eq!(plan.candidates.len(), 2, "{}", fixture.name);
+        assert!(plan.skipped.is_empty(), "{}", fixture.name);
+        assert_eq!(plan.charged_configs.len(), 2);
+        assert!(plan.skipped_configs.is_empty());
+        assert_eq!(plan.table().configs_left, 256);
+        let child_path = format!("{}/tsconfig.json", fixture.child);
+        assert!(
+            plan.overlay.iter().any(|file| file.entry.to == child_path),
+            "PLANNER_1_PROTECTIVE_REPLACEMENT_REQUIRED: {}",
+            fixture.name
+        );
+        assert_eq!(plan.replaces.len(), 2);
+        let child: Value = serde_json::from_slice(planner_overlay(&plan, &child_path)).unwrap();
+        let original = fixture
+            .inputs
+            .config
+            .iter()
+            .find(|file| file.path == child_path)
+            .unwrap();
+        let mut expected: Value = serde_json::from_slice(&original.bytes).unwrap();
+        expected["include"] = json!([fixture.preserved_include]);
+        assert_eq!(
+            child, expected,
+            "relative options must still originate at the base"
+        );
+        let parent: Value = serde_json::from_slice(planner_overlay(
+            &plan,
+            &format!("{}/tsconfig.json", fixture.parent),
+        ))
+        .unwrap();
+        assert!(
+            parent["include"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|pattern| pattern == "**/*")
+        );
+        assert_eq!(parent["files"], json!(["entry.ts"]));
+        let mut reordered = fixture.inputs.clone();
+        reordered.config.reverse();
+        reordered.dependencies.reverse();
+        assert_eq!(plan, planner_prepare(&reordered, workspace.path()));
+    }
+}
+
+#[test]
+fn c16_cross_member_preservation_limit_keeps_prior_package() {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut fixture = cross_member_fixtures().pop().unwrap();
+    fixture
+        .inputs
+        .config
+        .iter_mut()
+        .find(|file| file.path == format!("{}/tsconfig.json", fixture.child))
+        .unwrap()
+        .bytes = br#"{"extends":"../../bases/tsconfig.00.json","files":[]}"#.to_vec();
+    for number in 0..tsconfig::MAX_CHAIN_FILES {
+        let extends = if number + 1 == tsconfig::MAX_CHAIN_FILES {
+            "../packages/z-parent/tsconfig.json".to_owned()
+        } else {
+            format!("./tsconfig.{:02}.json", number + 1)
+        };
+        fixture.inputs.config.push(RootInput {
+            path: format!("bases/tsconfig.{number:02}.json"),
+            bytes: json!({"extends": extends}).to_string().into_bytes(),
+        });
+    }
+    let plan = planner_prepare(&fixture.inputs, workspace.path());
+    assert_eq!(plan.candidates, [fixture.child]);
+    assert_eq!(plan.skipped.len(), 1);
+    assert_eq!(plan.skipped[0].path, fixture.parent);
+    assert_eq!(plan.skipped[0].reason, SkipReason::Limit);
+    assert!(
+        plan.overlay.is_empty(),
+        "the rejected widening and tentative protections must not leak"
+    );
+    assert!(plan.replaces.is_empty());
+    assert_eq!(
+        plan.charged_configs.len(),
+        2,
+        "captured bases are not attempted package projects"
+    );
+    assert_eq!(plan.skipped_configs.len(), 1);
+    assert_eq!(plan.table().configs_left, 255);
+    assert_eq!(plan.summary(None).skip_totals[&SkipReason::Limit], 1);
+}
+
+#[test]
+fn c15_forward_alias_collision_rejects_package_without_clobbering() {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut inputs = planner_inputs(&[
+        ("package.json", r#"{"workspaces":["packages/*"]}"#),
+        ("tsconfig.json", "{}"),
+        ("packages/a/package.json", "{}"),
+        (
+            "packages/a/tsconfig.json",
+            r#"{"files":["entry.ts"],"include":[]}"#,
+        ),
+        ("packages/b/package.json", "{}"),
+        ("packages/b/tsconfig.json", "{}"),
+    ]);
+    let mut earlier = inputs.clone();
+    earlier
+        .config
+        .retain(|file| file.path != "packages/b/tsconfig.json");
+    let earlier = planner_prepare(&earlier, workspace.path());
+    assert_eq!(earlier.candidates, ["packages/a"]);
+    assert!(!earlier.overlay.is_empty());
+    planner_file(
+        workspace.path(),
+        "packages/b/node_modules/preset/one.json",
+        r#"{"compilerOptions":{"strict":true}}"#,
+    );
+    planner_file(
+        workspace.path(),
+        "packages/b/node_modules/preset/two.json",
+        r#"{"compilerOptions":{"strict":false}}"#,
+    );
+    for specifiers in [
+        ["preset/node", "preset/node.json", "preset/node"],
+        ["preset/node.json", "preset/node", "preset/node.json"],
+    ] {
+        inputs
+            .config
+            .iter_mut()
+            .find(|file| file.path == "packages/b/tsconfig.json")
+            .unwrap()
+            .bytes = json!({"extends": specifiers}).to_string().into_bytes();
+        planner_file(
+            workspace.path(),
+            "packages/b/node_modules/preset/package.json",
+            r#"{"exports":{"./node":"./one.json","./node.json":"./two.json"}}"#,
+        );
+        let conflict = planner_prepare(&inputs, workspace.path());
+        assert_eq!(
+            conflict.candidates,
+            ["packages/a"],
+            "PLANNER_2_CONFLICTING_ALIAS_REJECTED: distinct forward payloads must not clobber"
+        );
+        assert_eq!(conflict.skipped.len(), 1);
+        assert_eq!(conflict.skipped[0].path, "packages/b");
+        assert_eq!(conflict.skipped[0].reason, SkipReason::Preset);
+        assert_eq!(conflict.overlay, earlier.overlay);
+        assert_eq!(conflict.replaces, earlier.replaces);
+        assert_eq!(conflict.charged_configs.len(), 2);
+        assert_eq!(conflict.skipped_configs.len(), 1);
+        assert_eq!(conflict.table().configs_left, 255);
+
+        planner_file(
+            workspace.path(),
+            "packages/b/node_modules/preset/package.json",
+            r#"{"exports":{"./node":"./one.json","./node.json":"./one.json"}}"#,
+        );
+        let equal = planner_prepare(&inputs, workspace.path());
+        assert_eq!(equal.candidates, ["packages/a", "packages/b"]);
+        assert!(equal.skipped.is_empty());
+        assert_eq!(equal.table().configs_left, 256);
+        assert_eq!(equal.overlay.len(), earlier.overlay.len() + 2);
+        assert_eq!(
+            serde_json::from_slice::<Value>(planner_overlay(
+                &equal,
+                "packages/b/node_modules/preset/node.json"
+            ))
+            .unwrap(),
+            json!({"extends":"./one.json"})
+        );
+        assert_eq!(
+            planner_overlay(&equal, "packages/b/node_modules/preset/one.json"),
+            br#"{"compilerOptions":{"strict":true}}"#
+        );
+        assert!(
+            !equal
+                .overlay
+                .iter()
+                .any(|file| file.entry.to.ends_with("/two.json"))
+        );
+        for file in &earlier.overlay {
+            assert!(
+                equal.overlay.contains(file),
+                "equal/repeated forwards must preserve prior input"
+            );
+        }
+    }
+}
+
+fn run_complete_package_overlay_oracle(required: bool) {
+    use super::detect::{self, Declared, Environment, UnavailableKind};
+    let environment = Environment::from_process().expect("valid producer environment declaration");
+    let declared = Declared::new(&environment).expect("valid declared producer paths");
+    let target = Target::Real(ProducerName::ScipTypescript);
+    let pin = target.pin().expect("existing scip-typescript pin");
+    assert_eq!(pin.version, "0.4.0");
+    let resolution = match detect::resolve_base(target, &pin, &declared, None, None) {
+        Ok(resolution) => resolution,
+        Err(error) if !required && error.1 == UnavailableKind::Missing => {
+            println!("SKIP producer_unavailable: scip-typescript: {error}");
+            return;
+        }
+        Err(error) => {
+            panic!("complete package-overlay oracle requires the pinned producer: {error}")
+        }
+    };
+    assert_eq!(resolution.verification.observed, "0.4.0");
+    let package = detect::scip_typescript_package(&resolution.launcher)
+        .expect("verified scip-typescript package directory");
+    let node = resolution.node.expect("verified native Node prerequisite");
+    assert_eq!(fs::canonicalize(&node.path).unwrap(), node.path);
+    let scratch = tempfile::tempdir().unwrap();
+    let home = scratch.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let row = profiles::row(target, TrustProfile::Trusted).unwrap();
+    let mut cases = Vec::new();
+    for fixture in cross_member_fixtures() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (rules, project, references) =
+            planner_authored(&fixture.inputs, workspace.path(), None);
+        let authored_before = rules.clone();
+        let retained_before = fixture.inputs.clone();
+        let plan = package_projects::prepare(
+            &fixture.inputs,
+            &rules,
+            &project,
+            &references,
+            workspace.path(),
+            "0.4.0",
+        )
+        .unwrap();
+        assert_eq!(plan.candidates.len(), 2);
+        assert!(plan.skipped.is_empty());
+        assert_eq!(rules, authored_before);
+        assert_eq!(fixture.inputs, retained_before);
+        let child_config = format!("{}/tsconfig.json", fixture.child);
+        for name in ["original", "widened", "prepared"] {
+            let run = scratch.path().join(fixture.name).join(name);
+            fs::create_dir_all(&run).unwrap();
+            let original_rules = profiles::rules(&row);
+            let selected_rules = if name == "original" {
+                &original_rules
+            } else {
+                &rules
+            };
+            super::worktree::materialize(
+                &fixture,
+                selected_rules,
+                &run,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap();
+            let view = run.join("worktree");
+            let authored_files = planner_tree(&view);
+            if name != "original" {
+                for file in &plan.overlay {
+                    if name != "widened" || file.entry.to != child_config {
+                        c16_write(
+                            &view,
+                            &RootInput {
+                                path: file.entry.to.clone(),
+                                bytes: file.bytes.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+            for (path, bytes) in authored_files {
+                if !plan.replaces.contains(&path) {
+                    assert_eq!(
+                        fs::read(view.join(path)).unwrap(),
+                        bytes,
+                        "unreplaced authored bytes must not change"
+                    );
+                }
+            }
+        }
+        cases.push(json!({
+            "name": fixture.name,
+            "parentConfig": format!("{}/tsconfig.json", fixture.parent),
+            "childConfig": child_config,
+            "entry": format!("{}/entry.ts", fixture.parent),
+            "types": format!("{}/types/public.d.ts", fixture.child),
+            "leak": if fixture.name == "nested" { format!("{}/src/extra.ts", fixture.child) } else { format!("{}/src/extra.ts", fixture.parent) },
+            "entryExtra": format!("{}/src/extra.ts", fixture.parent),
+            "origin": fixture.parent,
+        }));
+    }
+    fs::write(
+        scratch.path().join("complete-overlay-cases.json"),
+        serde_json::to_vec(&cases).unwrap(),
+    )
+    .unwrap();
+    let output = Command::new(&node.path)
+        .arg(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/scip-typescript-packages/inheritance-oracle.cjs"),
+        )
+        .arg(package)
+        .arg(scratch.path())
+        .arg("--complete-package-overlay")
+        .current_dir(scratch.path())
+        .env("PATH", &environment.path)
+        .env("HOME", &home)
+        .env_remove("TRELLIS_SEARCH_MODEL")
+        .env_remove("TRELLIS_SEARCH_BACKEND")
+        .env_remove("TRELLIS_INDEX_DIAGNOSTICS")
+        .output()
+        .expect("execute complete package-overlay TypeScript oracle");
+    println!("{}", String::from_utf8_lossy(&output.stdout));
+    assert!(
+        output.status.success(),
+        "complete package-overlay oracle failed ({:?}):\n{}\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = std::str::from_utf8(&output.stdout).expect("oracle stdout is UTF-8");
+    let result: Value =
+        serde_json::from_str(stdout.lines().last().expect("complete oracle result")).unwrap();
+    assert_eq!(result["marker"], "PLANNER_1_COMPLETE_OVERLAY_ROOTS_MATCH");
+    assert_eq!(result["executed"], 2);
+    assert_eq!(result["producer"], "0.4.0");
+    assert_eq!(result["typescript"], "5.9.3");
+}
+
+#[test]
+fn c16_complete_package_overlay_typescript_oracle() {
+    run_complete_package_overlay_oracle(false);
+}
+
+#[test]
+#[ignore = "strict real-producer evidence: requires scip-typescript 0.4.0 and TypeScript 5.9.3"]
+fn c16_complete_package_overlay_typescript_oracle_strict() {
+    run_complete_package_overlay_oracle(true);
+}

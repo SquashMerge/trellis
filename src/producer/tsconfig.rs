@@ -726,6 +726,13 @@ impl<'a> Chain<'a> {
                 path: found.to_owned(),
                 real: false,
             };
+            // Different captured package specifiers can normalize to this same alias.
+            // Keep stock root forwarding unchanged.
+            if self.package.is_some()
+                && let Some(prior) = self.files.get(&place)
+            {
+                return prior.as_slice() == forward.as_bytes();
+            }
             self.files.insert(place, forward.into_bytes());
         }
         true

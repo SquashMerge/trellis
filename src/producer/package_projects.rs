@@ -268,7 +268,7 @@ pub(crate) fn prepare(
         ));
     }
     let mut accepted = BTreeMap::new();
-    let mut replaces = BTreeSet::new();
+    let mut accepted_projects = Vec::new();
     for member in plan.slots.clone() {
         let mut attempted = BTreeSet::new();
         let prepared = prepare_member(
@@ -279,18 +279,24 @@ pub(crate) fn prepare(
             &mut plan,
             &mut attempted,
         );
-        let result = prepared.and_then(|files| {
-            adopt_overlay(&mut accepted, &files, MAX_OVERLAY_BYTES)?;
-            Ok(files)
+        let result = prepared.and_then(|prepared| {
+            let mut transaction = accepted.clone();
+            adopt_overlay(&mut transaction, &prepared.files, MAX_OVERLAY_BYTES)?;
+            preserve_package_includes(
+                inputs,
+                authored_rules,
+                &mut transaction,
+                accepted_projects
+                    .iter()
+                    .chain(&prepared.projects)
+                    .map(String::as_str),
+            )?;
+            Ok((transaction, prepared.projects))
         });
         match result {
-            Ok(files) => {
-                replaces.extend(
-                    files
-                        .iter()
-                        .filter(|file| !file.path.split('/').any(|part| part == "node_modules"))
-                        .map(|file| file.path.clone()),
-                );
+            Ok((transaction, projects)) => {
+                accepted = transaction;
+                accepted_projects.extend(projects);
                 plan.candidates.push(member);
             }
             Err(error) => {
@@ -300,7 +306,11 @@ pub(crate) fn prepare(
             }
         }
     }
-    plan.replaces = replaces.into_iter().collect();
+    plan.replaces = accepted
+        .keys()
+        .filter(|path| !path.split('/').any(|part| part == "node_modules"))
+        .cloned()
+        .collect();
     plan.skipped.sort_by(|a, b| a.path.cmp(&b.path));
     plan.overlay = accepted
         .into_iter()
@@ -326,6 +336,11 @@ fn failure(reason: SkipReason, detail: impl Into<String>) -> PackageConfigError 
     }
 }
 
+struct PreparedMember {
+    files: Vec<RootInput>,
+    projects: Vec<String>,
+}
+
 fn prepare_member(
     member: &str,
     inputs: &RetainedInputs,
@@ -333,7 +348,7 @@ fn prepare_member(
     workspace: &Path,
     plan: &mut Plan,
     attempted: &mut BTreeSet<String>,
-) -> Result<Vec<RootInput>, PackageConfigError> {
+) -> Result<PreparedMember, PackageConfigError> {
     let members = &plan.members;
     let configs = &plan.configs;
     let charged = &mut plan.charged_configs;
@@ -448,10 +463,58 @@ fn prepare_member(
             }
         }
     }
-    Ok(staged
-        .into_iter()
-        .map(|(path, bytes)| RootInput { path, bytes })
-        .collect())
+    Ok(PreparedMember {
+        files: staged
+            .into_iter()
+            .map(|(path, bytes)| RootInput { path, bytes })
+            .collect(),
+        projects,
+    })
+}
+
+/// All overlays are installed together. When a base arrives, protect earlier inheritors;
+/// when an inheritor arrives, its accepted bases are already visible in the proposed view.
+/// Every project below was already charged and prepared successfully; this is a pure include
+/// check over retained/frozen bytes, not another reference walk or installed-preset lookup.
+///
+/// Each check sees the same complete snapshot. Entry widenings are already present, and the
+/// only new copies restore original includes, so they cannot introduce further widening.
+/// This needs no dependency ordering or fixed-point loop. At most 256 candidates each check
+/// at most 256 distinct projects, with the existing bounded include walk and overlay cap.
+/// A failed transaction leaves all earlier accepted packages and their protections intact.
+fn preserve_package_includes<'a>(
+    inputs: &RetainedInputs,
+    authored_rules: &Rules,
+    transaction: &mut BTreeMap<String, Vec<u8>>,
+    projects: impl Iterator<Item = &'a str>,
+) -> Result<(), PackageConfigError> {
+    let mut view = authored_rules.clone();
+    for (path, bytes) in transaction.iter() {
+        let path = format!("worktree/{path}");
+        view.generated.retain(|generated| generated.path != path);
+        view.generated.push(Generated {
+            path,
+            bytes: bytes.clone(),
+            default_only: false,
+            executable: false,
+        });
+    }
+    for project in projects {
+        let replacement = tsconfig::prepare_package_config_overlay(inputs, &view, project)
+            .map_err(|error| {
+                error
+                    .downcast::<PackageConfigError>()
+                    .unwrap_or_else(|error| failure(SkipReason::Config, error.to_string()))
+            })?;
+        if let Some(replacement) = replacement {
+            adopt_overlay(
+                transaction,
+                std::slice::from_ref(&replacement),
+                MAX_OVERLAY_BYTES,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn install_view(rules: &mut Rules, files: &[RootInput]) {
