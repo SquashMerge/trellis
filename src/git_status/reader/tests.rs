@@ -127,6 +127,39 @@ fn equal_files_are_renames_without_a_look_at_their_content() {
     assert_eq!(PIECES.get(), 2);
 }
 
+/// A file over the limit is no candidate for a rename. It neither uses up the comparisons that
+/// others need nor has a file read that only it could match.
+#[test]
+fn a_file_over_the_limit_does_not_count_as_a_rename_candidate() {
+    let limits = Limits {
+        file: 100,
+        pairs: 2,
+    };
+    let line = "0123456\n";
+    let (small, large) = (line.repeat(2), "x".repeat(150));
+    let changed = |root: &Path, files: &[(&str, &str)]| {
+        fs::remove_dir_all(root.join("old")).unwrap();
+        for (path, text) in files {
+            write(root, path, text);
+        }
+        PIECES.set(0);
+        (listed(read(root, limits)), PIECES.get())
+    };
+    let (small_new, large_new) = (line.repeat(3), "y".repeat(80));
+
+    let dir = commit(&[("old/a", &small), ("old/b", &large)]);
+    let files = [("new/a", small_new.as_str()), ("new/b", &large_new)];
+    let (changes, pieces) = changed(dir.path(), &files);
+    let expected = ["Renamed old/a new/a", "Added - new/b", "Deleted - old/b"];
+    assert_eq!(changes, expected);
+    assert_eq!(pieces, 2);
+
+    let dir = commit(&[("old/b", &large)]);
+    let (changes, pieces) = changed(dir.path(), &files[1..]);
+    assert_eq!(changes, expected[1..]);
+    assert_eq!(pieces, 0);
+}
+
 /// Equal files keep their names when they move to folders in the opposite order.
 #[test]
 fn equal_files_are_paired_by_name_in_any_order() {

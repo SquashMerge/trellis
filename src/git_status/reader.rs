@@ -848,11 +848,14 @@ fn renames(tree: &mut Tree<'_>, changes: &mut Vec<Change>) -> R<()> {
     let sizes = |files: &[(usize, gix::ObjectId, u64)]| -> BTreeSet<u64> {
         files.iter().map(|file| file.2).collect()
     };
+    // First without the files that are never compared: they are no reason to keep another one.
     let limit = tree.limits.file;
+    deleted.retain(|file| (1..=limit).contains(&file.2));
+    added.retain(|file| (1..=limit).contains(&file.2));
     let (old_sizes, new_sizes) = (sizes(&deleted), sizes(&added));
-    for (files, others) in [(&mut deleted, new_sizes), (&mut added, old_sizes)] {
-        files.retain(|f| (1..=limit).contains(&f.2) && others.range(fits(f.2)).next().is_some());
-    }
+    deleted.retain(|file| new_sizes.range(fits(file.2)).next().is_some());
+    // Without a candidate on one side, there is now none on the other either.
+    added.retain(|file| old_sizes.range(fits(file.2)).next().is_some());
     if deleted.len().saturating_mul(added.len()) < tree.limits.pairs {
         let mut contents = Vec::new();
         for (at, id, size) in added {
