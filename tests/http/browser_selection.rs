@@ -263,6 +263,7 @@ async fn git_reads_do_not_activate_or_renew_and_keep_the_final_identity_fence() 
     assert!(registry.lock().await.runtime(&identity.root_key).is_none());
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn production_git_routes_read_cold_checkout_and_enrich_discovered_rows() {
     let temp = TempDir::new().unwrap();
