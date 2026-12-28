@@ -29,6 +29,7 @@ fn main() {
     );
     semantic_join_inputs();
     resident_driver();
+    package_projects_driver();
     native_driver_source(
         "drivers/rust-analyzer",
         "ide-compute-only.patch",
@@ -134,6 +135,20 @@ fn resident_driver() {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     println!("cargo:rustc-env=TRELLIS_TS_DRIVER_SHA256={hex}");
+}
+
+/// The batch package-projects driver's bytes are part of the full producer plan, independently
+/// of the resident driver's qualified identity and the approval template.
+fn package_projects_driver() {
+    use sha2::{Digest, Sha256};
+    const DRIVER: &str = "src/producer/drivers/scip-typescript-packages.cjs";
+    println!("cargo:rerun-if-changed={DRIVER}");
+    let bytes = std::fs::read(DRIVER).unwrap_or_else(|error| panic!("read {DRIVER}: {error}"));
+    let hex: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    println!("cargo:rustc-env=TRELLIS_TS_PACKAGES_DRIVER_SHA256={hex}");
 }
 
 /// Hashes the semantic join's inputs into `TRELLIS_SEMANTIC_JOIN_INPUTS_HASH` (Decision 0021
