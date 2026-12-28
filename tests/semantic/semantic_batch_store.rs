@@ -9509,7 +9509,7 @@ fn rust_analyzer_publications(
 }
 
 /// `(document, callee spelling, resolution, dispatch)` of every call binding, sorted.
-pub(crate) fn rust_calls(
+fn rust_calls(
     world: &World,
     bindings: &[trellis::semantic_evidence::CallBinding],
 ) -> Vec<[String; 4]> {
