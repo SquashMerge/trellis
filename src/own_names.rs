@@ -365,8 +365,8 @@ pub(crate) struct OwnNames<C> {
     checkout: C,
     packages: Option<Rc<Packages>>,
     declarations: HashMap<(Family, String), Rc<[Own]>>,
-    /// Java: the package that a file declares, `None` if it can't be read.
-    java: HashMap<String, Option<Vec<String>>>,
+    /// Java: the package that a file declares.
+    java: HashMap<String, JavaPackage>,
     /// Rust: the type of the `impl` block at a place.
     blocks: HashMap<(String, usize), Option<String>>,
     /// Rust: what [`Self::only_a_type`] found, by crate and name.
@@ -504,8 +504,10 @@ impl<C: Checkout> OwnNames<C> {
             self.java.insert(own.path.clone(), package);
         }
         Ok(match &self.java[&own.path] {
-            Some(package) => *package == external.place,
-            None => {
+            JavaPackage::Declared(package) => *package == external.place,
+            // The comparison is cut short, so the name counts as fitting.
+            JavaPackage::TooLong => true,
+            JavaPackage::Unreadable => {
                 let mut folder: Vec<_> = own.path.split('/').collect();
                 folder.pop();
                 ends(&external.place, &folder)
@@ -629,15 +631,13 @@ fn javascript(external: &External, own: &Own, called: &str, packages: &Packages)
         && folder == ["lib"]
         && file.starts_with("lib.")
         && file.ends_with("d.ts");
-    let package = nearest(&packages.npm, &own.path, |_| true);
+    // The nearest one with a name. A manifest that can't be read may have one, so the package is
+    // unknown then.
+    let package = nearest(&packages.npm, &own.path, |package| {
+        *package != Package::Unnamed
+    });
     let unreadable = package == Some(&Package::Unreadable);
-    // Below a manifest that can't be read, no name further up is the package's.
-    let named = nearest(&packages.npm, &own.path, |package| {
-        matches!(package, Package::Named(_))
-    })
-    .filter(|_| !unreadable);
-    let is_it = |package: Option<&Package>| package.is_some_and(|own| own.is(&external.package));
-    if !library && (is_it(package) || is_it(named)) {
+    if !library && package.is_some_and(|own| own.is(&external.package)) {
         if same_name && within(names) {
             return true;
         }
@@ -757,15 +757,20 @@ fn is_alias(text: &[u8]) -> bool {
     rust_item(text, |item| Some(item.kind() == "type_item")).unwrap_or(true)
 }
 
-/// The package that a Java source declares, empty for none. `None` if it can't be read: an error
-/// in the source can hide the line, and a name can have more parts than are read.
-fn java_package(
-    source: &[u8],
-    check: &mut dyn FnMut() -> Result<()>,
-) -> Result<Option<Vec<String>>> {
+/// What a Java source says about its package.
+enum JavaPackage {
+    /// Its parts, empty for none.
+    Declared(Vec<String>),
+    /// An error in the source can hide the line.
+    Unreadable,
+    /// The name has more parts than are read.
+    TooLong,
+}
+
+fn java_package(source: &[u8], check: &mut dyn FnMut() -> Result<()>) -> Result<JavaPackage> {
     let grammar = tree_sitter_java::LANGUAGE.into();
     let Some(tree) = crate::measured_parse::parse_checked(&grammar, source, check)? else {
-        return Ok(None);
+        return Ok(JavaPackage::Unreadable);
     };
     let root = tree.root_node();
     let mut cursor = root.walk();
@@ -773,13 +778,18 @@ fn java_package(
         check()?;
         if child.kind() == "package_declaration" {
             if child.has_error() {
-                return Ok(None);
+                return Ok(JavaPackage::Unreadable);
             }
-            return java_path(child, source, check);
+            let parts = java_path(child, source, check)?;
+            return Ok(parts.map_or(JavaPackage::TooLong, JavaPackage::Declared));
         }
     }
     let hidden = root.has_error() && source.windows(7).any(|word| word == b"package");
-    Ok((!hidden).then(Vec::new))
+    Ok(if hidden {
+        JavaPackage::Unreadable
+    } else {
+        JavaPackage::Declared(Vec::new())
+    })
 }
 
 /// The parts of the dotted name in `declared`. `None` past the bound.
