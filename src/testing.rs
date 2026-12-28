@@ -75,6 +75,16 @@ pub fn retry_admission<T>(mut open: impl FnMut() -> anyhow::Result<T>) -> T {
     result.unwrap()
 }
 
+/// Wait until the daemon has finished the semantic catch-up after a native
+/// publication, and return the head it leaves. The daemon publishes at the same
+/// time, so each read retries typed contention as [`retry_admission`] does.
+pub fn wait_until_caught_up(store: &crate::store::Store) -> crate::model::IndexPin {
+    wait_until("semantic catch-up", || {
+        !retry_admission(|| store.semantic_catch_up_pending_for_tests())
+    });
+    retry_admission(|| store.index_baseline())
+}
+
 /// Accept one connection on a blocking test listener, such as a hook socket,
 /// panicking at [`HANG_BACKSTOP`] if none arrives instead of blocking until the
 /// test runner kills the test (#742). Reads on the accepted stream are bounded
