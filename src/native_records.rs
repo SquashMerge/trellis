@@ -284,10 +284,10 @@ pub struct Call {
 }
 impl Declaration {
     /// Whether this is what `new` runs in JavaScript or TypeScript: a method named
-    /// `constructor`, unless it is static.
+    /// `constructor`, unless it is static. The name can be written with escapes.
     pub(crate) fn is_js_constructor(&self) -> bool {
         self.kind == "method"
-            && self.name.as_deref() == Some("constructor")
+            && self.lookup_key.as_deref() == Some("constructor")
             && !self.header.modifiers.iter().any(|word| word == "static")
             && matches!(&*self.document.language, "javascript" | "typescript")
     }
