@@ -199,6 +199,11 @@ fn logical_entries(links: &v2::Links) -> usize {
     links.declared.values().map(BTreeMap::len).sum::<usize>()
         + links.single.len()
         + links.root_declared.len()
+        + links
+            .root_fallback_denied
+            .values()
+            .map(Vec::len)
+            .sum::<usize>()
         + links.mentions.values().map(Vec::len).sum::<usize>()
         + links.boundaries.len()
         + links
@@ -241,13 +246,85 @@ fn v2_logical_entry_count_and_sorting() {
     assert_eq!(limits["limits"]["table"]["above"], "disable");
     assert_eq!(limits["limits"]["table"]["reason"], "limit");
     links.ignore.clear();
-    let remaining = 65_536 - logical_entries(&links) - 1;
+    let remaining = 65_536 - logical_entries(&links) - 2;
     links
         .ignore
         .push((String::new(), vec![String::new(); remaining]));
+    assert_eq!(logical_entries(&links), 65_535);
+    links
+        .root_fallback_denied
+        .insert("packages/b".into(), vec!["@acme/b".into()]);
     assert_eq!(logical_entries(&links), 65_536);
+    let denied = links.root_fallback_denied.remove("packages/b").unwrap();
     links.ignore[0].1.push(String::new());
+    assert_eq!(logical_entries(&links), 65_536);
+    links
+        .root_fallback_denied
+        .insert("packages/b".into(), denied);
     assert_eq!(logical_entries(&links), 65_537);
+}
+
+#[test]
+fn v2_scoped_root_fallback_contract() {
+    let fixture: Value = serde_json::from_str(LINK_TABLES).unwrap();
+    let active: v2::Table = serde_json::from_value(fixture["tables"]["v2-active"].clone()).unwrap();
+    let cases = fixture["rootFallbackCases"].as_array().unwrap();
+    for case in cases {
+        let id = case["id"].as_str().unwrap();
+        let mut table = active.clone();
+        table.members.push("packages/c".into());
+        let links = table.links.as_mut().unwrap();
+        links.root_declared = serde_json::from_value(case["rootDeclared"].clone()).unwrap();
+        links.declared = if links.root_declared.is_empty() {
+            BTreeMap::new()
+        } else {
+            BTreeMap::from([(String::new(), links.root_declared.clone())])
+        };
+        links.mentions = serde_json::from_value(case["mentions"].clone()).unwrap();
+        links.root_fallback_denied =
+            serde_json::from_value(case["rootFallbackDenied"].clone()).unwrap();
+
+        let name = "@acme/b".to_owned();
+        for (importer, names) in &links.root_fallback_denied {
+            assert!(table.members.contains(importer), "{id}");
+            assert_sorted_unique(names);
+            for denied_name in names {
+                assert!(links.root_declared.contains_key(denied_name), "{id}");
+                assert!(
+                    !links
+                        .mentions
+                        .get(importer)
+                        .is_some_and(|mentioned| mentioned.contains(denied_name)),
+                    "{id}"
+                );
+            }
+        }
+        let requested: Vec<String> = serde_json::from_value(case["requested"].clone()).unwrap();
+        let allowed: Vec<_> = requested
+            .iter()
+            .filter(|importer| {
+                links.root_declared.contains_key(&name)
+                    && !links
+                        .mentions
+                        .get(*importer)
+                        .is_some_and(|v| v.contains(&name))
+                    && !links
+                        .root_fallback_denied
+                        .get(*importer)
+                        .is_some_and(|v| v.contains(&name))
+            })
+            .collect();
+        assert_eq!(json!(allowed), case["allowed"], "{id}");
+        let encoded = serde_json::to_vec(&table).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<v2::Table>(&encoded).unwrap(),
+            table
+        );
+        if id == "covered-and-uncovered" {
+            table.links.as_mut().unwrap().root_fallback_denied.clear();
+            assert_ne!(serde_json::to_vec(&table).unwrap(), encoded);
+        }
+    }
 }
 
 #[test]
