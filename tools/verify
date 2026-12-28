@@ -236,6 +236,9 @@ checks() {
   # Contract amendments, one file each, linked from the rule they change (#1388).
   python3 tools/amendments-test.py
   python3 tools/amendments.py
+  # The licenses and notice texts of what the release packages contain (#1991).
+  python3 tools/notices-test.py
+  python3 tools/notices.py check trellis
   # tools/test-selected's mapping and refusals, on a synthetic checkout (#1145).
   python3 tools/test-selected-test.py
   python3 tools/verify-heavy-lease-test.py

@@ -55,7 +55,7 @@ def archive_name(version, target):
 # pinned` and `tools/resident-pyrefly/build.py pinned` name them; the release fetches each by
 # that hash.
 DRIVERS = ("trellis-rust-analyzer-driver", "trellis-pyrefly-driver")
-# The notices that bundled third-party code requires a binary distribution to carry.
+# The notices of everything in the executables, which tools/notices.py generates (#1991).
 NOTICES = "THIRD-PARTY-NOTICES"
 
 
@@ -116,7 +116,7 @@ def tagged_inputs(source_root, commit):
     return data
 
 
-def provenance(archive, source_root, version, target, commit, smoke_report):
+def provenance(archive, source_root, notices_path, version, target, commit, smoke_report):
     if archive.name != archive_name(version, target):
         raise ValueError("archive name does not match version and target")
     files = archived_files(archive)
@@ -135,9 +135,10 @@ def provenance(archive, source_root, version, target, commit, smoke_report):
     if report["binarySha256"] != binary_hash:
         raise ValueError("smoke report does not describe the archived binary")
     inputs = tagged_inputs(source_root, commit)
-    for name in ("LICENSE", NOTICES):
-        if files[name] != subprocess.check_output(["git", "-C", str(source_root), "show", commit + ":" + name]):
-            raise ValueError("archived {0} differs from tagged {0}".format(name))
+    if files["LICENSE"] != subprocess.check_output(["git", "-C", str(source_root), "show", commit + ":LICENSE"]):
+        raise ValueError("archived LICENSE differs from tagged LICENSE")
+    if files[NOTICES] != notices_path.read_bytes():
+        raise ValueError("archived {0} differs from the generated {0}".format(NOTICES))
     if report["embeddedPeleSha256"] != sha256(inputs[PELE_ASSET]):
         raise ValueError("smoked embedded Pele differs from tagged asset")
     digest = sha256(archive.read_bytes())
@@ -280,6 +281,7 @@ def main():
     prov = commands.add_parser("provenance")
     prov.add_argument("--archive", type=Path, required=True)
     prov.add_argument("--source-root", type=Path, required=True)
+    prov.add_argument("--notices", dest="notices_path", type=Path, required=True)
     prov.add_argument("--version", required=True)
     prov.add_argument("--target", choices=TARGETS, required=True)
     prov.add_argument("--commit", required=True)
