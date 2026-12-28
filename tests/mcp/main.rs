@@ -45,6 +45,7 @@ mod explore_short;
 mod explore_structure;
 mod explore_uses;
 mod explore_without_kind;
+mod external_names;
 mod graph_closures;
 mod graph_query_store;
 mod list_status;

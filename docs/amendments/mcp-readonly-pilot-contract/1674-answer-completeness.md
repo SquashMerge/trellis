@@ -119,6 +119,7 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
   `pointsElsewhereOmitted`. `gapDocuments` counts the searched scope's documents whose
   unmeasured source could hold a call spelled with the declaration's name, whatever the page
   emits (Explore's source filter applies).
+  *Amended by [#1982: an external name that may be the checkout's own](1982-external-may-be-ours.md).*
 - **Outgoing calls.** `boundSites` counts the listed calls with a fresh binding to a direct,
   external or dispatch target (a dispatch call names its trait method; which impl runs is the
   `dynamicDispatch` limit). Every other listed call is unproven. `gapDocuments` is 1 when the

@@ -47,6 +47,8 @@ before.
   what a macro expands to.
 - A list can be `listed` although every call in it is proved.
 
+*Amended by [#1982: an external name that may be the checkout's own](1982-external-may-be-ours.md).*
+
 **In detail, for `callees`:**
 
 - `complete` means that every measured call in the function has a current binding that names its
@@ -155,6 +157,8 @@ the pages may end at different rows:
 7. `use` rows (#1966).
 
 *Amended by [#2006: `callers` of a constructor](2006-callers-of-a-constructor.md).*
+
+*Amended by [#1982: an external name that may be the checkout's own](1982-external-may-be-ours.md).*
 
 - The calls of group 5 may reach this function, for example through a base class. The answer can't
   prove which do.

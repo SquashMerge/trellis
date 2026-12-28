@@ -523,7 +523,7 @@ impl<'a> TypeBindings<'a> {
             Some(SemanticOutcome::Internal(target, sid)) => {
                 type_id(*target, sid).map_or(Resolved::Missing, Resolved::Type)
             }
-            Some(SemanticOutcome::External) => Resolved::External,
+            Some(SemanticOutcome::External(_)) => Resolved::External,
             _ => Resolved::Missing,
         }
     }
@@ -813,7 +813,7 @@ pub(super) fn build(
 fn same_outcome(a: &SemanticOutcome, b: &SemanticOutcome) -> bool {
     match (a, b) {
         (SemanticOutcome::Internal(x, s), SemanticOutcome::Internal(y, t)) => x == y && s == t,
-        (SemanticOutcome::External, SemanticOutcome::External) => true,
+        (SemanticOutcome::External(_), SemanticOutcome::External(_)) => true,
         _ => false,
     }
 }

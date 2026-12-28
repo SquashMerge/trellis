@@ -421,8 +421,9 @@ pub enum SemanticOutcome {
     /// A declared internal target: its document's index in `Snapshot::documents` and its
     /// syntax ID.
     Internal(usize, String),
-    /// Bound outside the checkout.
-    External,
+    /// Bound outside the checkout. A call's binding keeps the name that the evidence uses
+    /// (#1982).
+    External(Option<Arc<str>>),
     Ambiguous,
     Unresolved,
     /// An endpoint is not eligible against native N; never resolve it by spelling.

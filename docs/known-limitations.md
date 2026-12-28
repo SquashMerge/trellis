@@ -102,6 +102,10 @@ A Cargo workspace inside the repository outside the root workspace is analyzed a
 
 Source files over 2 MiB (the default `--max-file-bytes`) are not read, and producers see only a placeholder. Their declarations, calls, and references are missing from both syntax and semantic evidence ([#1746](https://github.com/SquashMerge/trellis/issues/1746)).
 
+### Files that the evidence leaves out
+
+A call into a file that the producer left out, for example because `tsconfig.json` doesn't include it, may have no proven target. `callers` can then list it as unproven, and a rule that forbids it can say `unknown` ([#1982](amendments/mcp-readonly-pilot-contract/1982-external-may-be-ours.md), with its limits). To get the target, let the producer's project include the file.
+
 ### Python calls with more than one target
 
 With Pyrefly, a call on an un-narrowed union receiver or through a module name rebound after definition may be imported as resolved to only one possible target:

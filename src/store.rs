@@ -2521,6 +2521,8 @@ impl EvidenceResponse {
                 "Cargo.toml" => "Cargo",
                 "package.json" => "package.json",
                 "pyproject.toml" => "pyproject",
+                // It can name the Python project (#1982).
+                "setup.cfg" => "setup.cfg",
                 "pnpm-workspace.yaml" => "pnpm workspace",
                 "pom.xml"
                 | "build.gradle"

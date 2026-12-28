@@ -40,7 +40,7 @@ impl SemanticCharge {
         use super::SemanticOutcome;
         let outcome = match &anchor.outcome {
             SemanticOutcome::Boundary => SemanticChargeOutcome::Boundary,
-            SemanticOutcome::External => SemanticChargeOutcome::External,
+            SemanticOutcome::External(_) => SemanticChargeOutcome::External,
             SemanticOutcome::Ambiguous => SemanticChargeOutcome::Ambiguous,
             SemanticOutcome::Unresolved => SemanticChargeOutcome::Unresolved,
             SemanticOutcome::Internal(document, sid) => SemanticChargeOutcome::Internal {

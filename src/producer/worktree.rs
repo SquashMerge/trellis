@@ -15,6 +15,8 @@ use super::profiles::{BinLink, Rules};
 #[cfg(test)]
 pub(crate) use crate::producer_profiles::context_hash;
 use crate::producer_profiles::{check_cancel, omission, replaced, supplied};
+/// A root input, at its old path.
+pub use crate::root_inputs::RootInput;
 use crate::store::NativeReader;
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -49,19 +51,6 @@ impl RetainedSource for NativeReader<'_> {
     fn components(&self) -> Result<(Vec<Value>, Vec<Value>)> {
         let (_toolchain, config, dependencies) = self.retained_components()?;
         Ok((config, dependencies))
-    }
-}
-
-/// One present root input with its retained bytes.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RootInput {
-    pub path: String,
-    pub bytes: Vec<u8>,
-}
-
-impl RootInput {
-    pub fn sha256(&self) -> String {
-        hex::encode(Sha256::digest(&self.bytes))
     }
 }
 

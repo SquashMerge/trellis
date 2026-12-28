@@ -254,6 +254,59 @@ fn unproven_bindings_count_only_current_bindings_outside_stale() {
     );
 }
 
+/// #1982: a binding whose external name may be the checkout's own names no target. One that
+/// isn't current still counts as stale.
+#[test]
+fn an_external_name_that_may_be_own_is_no_target() {
+    use crate::{
+        graph_query::BoundaryReason as Boundary,
+        semantic_evidence::Freshness::{Fresh, Stale},
+        semantic_records as sem,
+        store::{BindingMatch, CallOf, UnprovenBinding},
+    };
+    let (facts, semantic) = incoming(1);
+    let id = &facts.selected.selected.declaration.syntax_id;
+    for (boundary, freshness, after, unproven) in [
+        (
+            Boundary::External,
+            Fresh,
+            Boundary::Unresolved,
+            UnprovenBinding::NoTarget,
+        ),
+        (
+            Boundary::Stale,
+            Stale,
+            Boundary::Stale,
+            UnprovenBinding::Stale,
+        ),
+    ] {
+        let mut bound = semantic.calls[0].clone().unwrap();
+        bound.boundary_reason = boundary;
+        bound.effective_freshness = freshness;
+        bound.target_id = None;
+        bound.binding.resolution = sem::Resolution::External;
+        bound.binding.declared_target = Some(sem::Target::External {
+            symbol: sem::SymbolKey {
+                scheme: sem::SymbolScheme::Scip,
+                symbol: "scip-typescript npm p 1.0.0 `a.ts`/run().".into(),
+                scope: sem::SymbolScope::Global,
+                document: None,
+            },
+        });
+        let call = CallOf::only(id);
+        assert_eq!(
+            BindingMatch::of(Some(&bound), call),
+            BindingMatch::PointsElsewhere
+        );
+        let bound = bound.without_external();
+        assert_eq!(bound.binding.resolution, sem::Resolution::Unresolved);
+        assert_eq!(bound.boundary_reason, after);
+        assert_eq!(BindingMatch::of(Some(&bound), call), BindingMatch::NoTarget);
+        assert_eq!(BindingMatch::unproven(Some(&bound), call), unproven);
+        assert_eq!(BindingMatch::rank(Some(&bound), call), 2);
+    }
+}
+
 /// #2006: a current binding to the selected constructor's class or to another constructor of it
 /// points here, whether or not a graph would follow it. A call that may not be a `new` call is
 /// never proved, and one of a property names no class.

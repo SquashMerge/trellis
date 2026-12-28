@@ -597,9 +597,16 @@ fn prepare_with_workers(
             }
         }
     }
+    let calls = |rule: &super::Rule| rule.constraints.iter().any(|c| c.kind == "calls");
+    let uncertain = if semantic && config.rules.iter().any(calls) {
+        super::own_declarations::uncertain_calls(snapshot, &documents, &mut work, check)?
+    } else {
+        Default::default()
+    };
     let documents = DocumentEvaluation {
         config,
         targets: &targets,
+        uncertain: &uncertain,
         inheritance,
         source_set,
         #[cfg(test)]

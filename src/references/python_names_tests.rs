@@ -141,7 +141,7 @@ fn evidence_on_a_package_path_never_replaces_its_imported_names() {
     }
     let outcomes: [fn(&Snapshot) -> SemanticOutcome; 4] = [
         package,
-        |_| SemanticOutcome::External,
+        |_| SemanticOutcome::External(None),
         |_| SemanticOutcome::Ambiguous,
         |_| SemanticOutcome::Unresolved,
     ];
@@ -173,7 +173,7 @@ fn evidence_on_a_package_path_never_replaces_its_imported_names() {
 fn evidence_on_other_python_import_paths_still_counts() {
     let plain = full(&fixture(), 1);
     assert_eq!(answer(&plain, "use3.py").1, ["module_path_not_indexed"]);
-    let external = full(&bound(|_| SemanticOutcome::External, "fresh"), 1);
+    let external = full(&bound(|_| SemanticOutcome::External(None), "fresh"), 1);
     assert_eq!(answer(&external, "use3.py").1, Vec::<String>::new());
     let internal = full(&bound(package, "fresh"), 1);
     let (targets, unresolved, semantic, _) = answer(&internal, "use4.py");

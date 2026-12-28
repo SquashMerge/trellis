@@ -56,20 +56,21 @@ async fn callers_through_another_module_path_are_listed_and_never_complete() {
     let (checkout, _startup) = semantic_checkout(&files, documents).await;
     let mut explore = checkout.session();
     // The calls of each function, and those through a path rust-analyzer didn't define. The
-    // `old` package's `same` is another function: its call stays external.
-    for (key, bound, unbound, elsewhere) in [
-        ("src/shared.rs::same", 1, 2, 1),
-        ("src/deep/leaf.rs::tip", 2, 1, 0),
-        ("src/deep/below.rs::root", 1, 1, 0),
-        ("src/alt.rs::renamed", 1, 2, 0),
-        ("src/pulled.rs::piece", 0, 1, 0),
+    // `old` package's `same` is another function, but the package has the same name as this one,
+    // so its call may be meant for `same` here (#1982).
+    for (key, bound, unbound) in [
+        ("src/shared.rs::same", 1, 3),
+        ("src/deep/leaf.rs::tip", 2, 1),
+        ("src/deep/below.rs::root", 1, 1),
+        ("src/alt.rs::renamed", 1, 2),
+        ("src/pulled.rs::piece", 0, 1),
     ] {
         let explored = explore.explore(json!({"schemaVersion":1,"target":key,"kind":"symbol",
             "aspects":["callers"],"detail":"full"}));
         let native = &explored["data"]["sections"][0]["meta"]["native"]["incoming"];
         assert_eq!(
             native["bindingMatches"],
-            json!({"boundHere":bound,"pointsHere":0,"noTarget":unbound,"pointsElsewhere":elsewhere}),
+            json!({"boundHere":bound,"pointsHere":0,"noTarget":unbound,"pointsElsewhere":0}),
             "{key}"
         );
         let compact = explore
