@@ -85,6 +85,7 @@ pub mod producer_pin;
 mod producer_profiles;
 mod producer_records;
 pub mod references;
+mod root_inputs;
 pub mod rules;
 mod rules_edit;
 mod rust_sources;

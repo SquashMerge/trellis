@@ -21,6 +21,8 @@ use super::settings::{Origin, Setting, Source, TsProject};
 use super::worktree::{RetainedInputs, RootInput};
 use crate::capture_records::{MAX_PROJECT_CONFIG_INPUTS, is_project_config_name};
 use crate::jsonc::parse_jsonc;
+/// The typed refusal of a config, at its old path.
+pub use crate::root_inputs::CONFIG_UNRESOLVED;
 use anyhow::Result;
 use serde_json::Value;
 use std::{
@@ -30,7 +32,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const CONFIG_UNRESOLVED: &str = "producer_config_unresolved";
 /// The largest config or `package.json` read from `node_modules`.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// The most files (configs and `package.json` manifests) one resolution reads.

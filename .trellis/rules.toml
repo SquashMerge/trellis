@@ -173,6 +173,9 @@ paths = [
   # Whether an external name may mean a declaration of the checkout (#1982): it compares names
   # over a trait that storage's `callers` and the rules check (query) each implement.
   "src/own_names.rs", "src/own_names_tests.rs",
+  # The root's Python project name, read from `pyproject.toml` and `setup.cfg`: pure over the
+  # captured bytes. The producer settings (indexing) and src/own_names.rs share it.
+  "src/root_inputs.rs",
   # The persisted semantic evidence records, their closed vocabularies and the language
   # order (S3, #1002). Validation and the emission validator stay in semantic_evidence.rs.
   "src/semantic_records.rs",

@@ -134,7 +134,7 @@ impl Packages {
         }
         let root = |path| manifests.get(path).map(Vec::as_slice);
         let pyproject = root("pyproject.toml");
-        let name = crate::producer::settings::python_project_name(pyproject, root("setup.cfg"));
+        let name = crate::root_inputs::python_project_name(pyproject, root("setup.cfg"));
         let mut python_roots: Vec<_> = pyproject
             .map(crate::scip_raw::python_source_roots)
             .unwrap_or_default()
