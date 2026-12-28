@@ -191,7 +191,7 @@ The driver needs scip-typescript 0.4.0 exactly. With another version, the plan t
 
     ✓ Controls for empty fields: `"version": ""` and no version don't share a name; an empty name with version `1.0.0` and a missing name don't either.
 
-    ✓ An authored child project without a manifest in a folder of a named package, and another package without a name: skipped.
+    ✓ An authored child project without a manifest in a folder of a named package, and another package without a name: skipped. Once #2003 is fixed, this case becomes an admitted one.
 
     ✓ A shared identity that a package neither defines nor uses costs nothing.
 15. ✓ Each package gets its own version of a preset. ✓ A captured base config outside the package names the preset, also with pnpm's layout and with a subpath. ✓ A base config that isn't captured skips with `config`.

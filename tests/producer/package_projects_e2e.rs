@@ -560,7 +560,8 @@ fn owner_targets(availability: Availability) -> Option<()> {
         put(
             &mut tree,
             "b/tsconfig.lib.json",
-            json!({"include":["two.ts","use.ts"]}),
+            json!({"include":["two.ts","use.ts"], "compilerOptions":{
+                "baseUrl":"..","paths":{"selector":["b/two.ts"]}}}),
         );
         put(
             &mut tree,
@@ -896,7 +897,7 @@ fn late_overlay(availability: Availability) -> Option<()> {
     put(
         &mut tree,
         "tsconfig.json",
-        json!({"include":["root.ts"],"compilerOptions":{
+        json!({"include":["root.ts","fallback.ts"],"compilerOptions":{
         "module":"commonjs","moduleResolution":"node10","resolveJsonModule":true,
         "paths":{"selector":["./node_modules/preset/tsconfig.json", "./fallback.ts"]}}}),
     );
@@ -912,7 +913,14 @@ fn late_overlay(availability: Availability) -> Option<()> {
     );
     let world = real_world(&tree, availability)?;
     let stock = stock(&world);
+    assert!(stock.documents.iter().any(|document| {
+        document.relative_path == "fallback.ts"
+            && document.occurrences.iter().any(|occurrence| {
+                occurrence.symbol_roles & 1 != 0 && occurrence.symbol.ends_with("who().")
+            })
+    }));
     let run = world.imported("restricted");
+    assert!(run.raw.as_ref().unwrap().documents.len() >= stock.documents.len());
     for (got, expected) in run
         .raw
         .as_ref()
@@ -944,10 +952,11 @@ fn authored_outcomes(availability: Availability) -> Option<()> {
         let mut root = json!({"include":if empty {json!([])} else {json!(["root.ts"])}});
         if invalid_child {
             root["references"] = json!([{"path":"./child"}]);
+            put(&mut tree, "child/captured.ts", "export {};\n");
             put(
                 &mut tree,
                 "child/tsconfig.json",
-                json!({"include":["../root.ts"],"compilerOptions":{"module":"not-a-module"}}),
+                json!({"include":["captured.ts"],"compilerOptions":{"module":"not-a-module"}}),
             );
         }
         put(&mut tree, "tsconfig.json", root);
@@ -956,6 +965,12 @@ fn authored_outcomes(availability: Availability) -> Option<()> {
         if empty && invalid_child {
             assert_eq!(run.reply["state"], "failed", "{}", run.reply);
             assert!(world.covered().is_empty());
+            let report = run
+                .report
+                .as_ref()
+                .expect("completed invalid authored phase");
+            assert_eq!(report["authored"], "invalid");
+            assert_eq!(report["tried"], 0);
         } else {
             assert_eq!(run.reply["outcome"], "imported", "{}", run.reply);
             assert!(world.covered().contains(&"b/use.ts".into()));
@@ -1461,23 +1476,50 @@ fn skipped_relative_target(availability: Availability) -> Option<()> {
         .output()
         .unwrap();
     let check: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let instances: Vec<_> = check["instances"]
+    assert!(output.status.success(), "{check}");
+    assert!(check.get("error").is_none(), "{check}");
+    assert_eq!(check["catchingUp"], false, "{check}");
+    let store = world.store();
+    let pin = store.index_baseline().unwrap();
+    let callers = store
+        .native_declarations_at(pin, "typescript", "call")
+        .unwrap();
+    let caller = callers
+        .iter()
+        .find(|declaration| {
+            declaration.document.path == "a/use.ts" && declaration.name.as_deref() == Some("call")
+        })
+        .expect("the current a/use.ts::call declaration");
+    assert_eq!(
+        check["payload"]["indexGeneration"],
+        pin.index_generation.to_string()
+    );
+    assert_eq!(check["payload"]["indexRevision"], pin.index_revision);
+    let instances: Vec<_> = check["payload"]["instances"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|row| row["rule"] == "forbidden")
         .collect();
-    assert!(!instances.is_empty(), "{check}");
+    assert_eq!(instances.len(), 1, "{check}");
     for instance in instances {
+        assert_eq!(instance["target"]["path"], "a/use.ts", "{check}");
+        assert_eq!(instance["target"]["sid"], caller.syntax_id, "{check}");
         assert_eq!(instance["status"], "unknown", "{check}");
         assert!(
             instance["constraints"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|constraint| constraint["unresolved"]
-                    .as_array()
-                    .is_some_and(|reasons| reasons.contains(&json!("call_binding_incomplete")))),
+                .any(|constraint| {
+                    constraint["mode"] == "forbid"
+                        && constraint["kind"] == "calls"
+                        && constraint["targetRole"] == "target"
+                        && constraint["status"] == "unknown"
+                        && constraint["unresolved"].as_array().is_some_and(|reasons| {
+                            reasons.contains(&json!("call_binding_incomplete"))
+                        })
+                }),
             "{check}"
         );
     }
@@ -1489,6 +1531,434 @@ real_case!(
     c17_calls_into_skipped_packages_are_not_complete_or_conforming_strict,
     skipped_relative_target
 );
+
+fn producer_coverage(world: &World) -> Value {
+    let status = world.status(None);
+    status["producers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|producer| producer["name"] == PRODUCER)
+        .unwrap()["coverage"]
+        .clone()
+}
+
+fn nameless_reference_refusal(world: &World) {
+    // Once #2003 is fixed, this case becomes an admitted one.
+    // Keep the named parent, manifest-free authored reference root and nameless member.
+    // First publish real evidence with the normal generated-root run, without editing any
+    // of those inputs, so both subsequent refusals must preserve an actual selected import.
+    let inputs = file_bytes(&world.checkout.root);
+    let seed_plan = world.plan("restricted", &["--ts-project", "generated"]);
+    let seed = world.run_hash_options(
+        "restricted",
+        &["--ts-project", "generated"],
+        seed_plan["planSha256"].as_str().unwrap(),
+        || {},
+    );
+    assert_eq!(seed.reply["outcome"], "imported", "{}", seed.reply);
+    assert!(world.covered().contains(&"b/use.ts".into()));
+    let selected = world.selected();
+    let head = world.status(None)["head"].clone();
+    let coverage = producer_coverage(world);
+    assert!(coverage["documents"].as_u64().unwrap() > 0);
+    let binding = world.binding("b/use.ts", "who");
+    let mut mcp = world.mcp();
+    let answer = section(&mut mcp, "b/use.ts::call", "callees");
+    assert!(!answer["rows"].as_array().unwrap().is_empty(), "{answer}");
+
+    let refused = world.run("restricted");
+    assert_eq!(refused.reply["diagnostics"]["exit"]["code"], 0);
+    let report = refused
+        .report
+        .as_ref()
+        .expect("the real driver's completed report");
+    assert_eq!(report["authored"], "documents");
+    assert_eq!(report["tried"], 2);
+    assert_eq!(report["ran"], json!([["a", 1]]));
+    assert!(
+        report["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|skip| skip[0] == "b" && skip[1] == "identity")
+    );
+    let raw = refused.raw.as_ref().unwrap();
+    assert!(
+        raw.documents
+            .iter()
+            .any(|document| document.relative_path == "a/src/index.ts")
+    );
+    assert!(
+        !raw.documents
+            .iter()
+            .any(|document| document.relative_path.starts_with("b/"))
+    );
+    assert_eq!(refused.reply["state"], "failed");
+    assert_eq!(refused.reply["outcome"], "import_failed");
+    assert_eq!(
+        refused.reply["errorCode"],
+        "invalid_artifact: empty or reversed SCIP range"
+    );
+    assert!(refused.reply["import"]["requestId"].is_string());
+    assert!(refused.reply["import"]["publishedRevision"].is_null());
+    assert_eq!(world.selected(), selected);
+    assert_eq!(world.status(None)["head"], head);
+    assert_eq!(producer_coverage(world), coverage);
+    assert_eq!(world.binding("b/use.ts", "who"), binding);
+    assert_eq!(section(&mut mcp, "b/use.ts::call", "callees"), answer);
+
+    // Switch off only the prepared package phase. This fixture needs no generated files,
+    // so stock can read the byte-identical checkout itself. Its physical project root is
+    // then one the ordinary pickup importer accepts, with no rewriting of SCIP documents
+    // or metadata. Compare the stock authored prefix before submitting the unchanged file.
+    let mut prepared = world.prepared(TrustProfile::Restricted);
+    assert!(prepared.package_projects.take().is_some());
+    assert!(
+        worktree::layout(&prepared.basis.inputs, &prepared.rules)
+            .generated
+            .is_empty()
+    );
+    let dir = world.scratch.path().join("stock-control");
+    for name in ["out", "home", "tmp"] {
+        fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let stock = prepared.build(&world.store(), None, dir.to_str().unwrap());
+    assert!(!stock["command"]["argv"].to_string().contains("driver.cjs"));
+    let argv: Vec<_> = stock["command"]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    let env: BTreeMap<String, String> =
+        serde_json::from_value(stock["command"]["env"].clone()).unwrap();
+    let output = Command::new(argv[0])
+        .args(&argv[1..])
+        .current_dir(&world.checkout.root)
+        .env_clear()
+        .envs(env)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stock failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let artifact = dir.join("out/index.scip");
+    let stock_index = scip::types::Index::parse_from_bytes(&fs::read(&artifact).unwrap()).unwrap();
+    assert!(!stock_index.documents.is_empty());
+    assert!(raw.documents.len() >= stock_index.documents.len());
+    for (actual, stock) in raw.documents.iter().zip(&stock_index.documents) {
+        assert_eq!(
+            actual.write_to_bytes().unwrap(),
+            stock.write_to_bytes().unwrap()
+        );
+    }
+    let output = world
+        .command("pickup", &["--artifact", artifact.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let pickup: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(pickup["state"], "failed");
+    assert_eq!(
+        pickup["errorCode"],
+        "invalid_artifact: empty or reversed SCIP range"
+    );
+    assert!(pickup["requestId"].is_string());
+    assert!(pickup["publishedRevision"].is_null());
+    assert_eq!(world.selected(), selected);
+    assert_eq!(world.status(None)["head"], head);
+    assert_eq!(producer_coverage(world), coverage);
+    assert_eq!(world.binding("b/use.ts", "who"), binding);
+    assert_eq!(section(&mut mcp, "b/use.ts::call", "callees"), answer);
+    assert_eq!(file_bytes(&world.checkout.root), inputs);
+}
+
+fn bound_incoming(incoming: &Value, path: &str) {
+    let calls: Vec<_> = incoming["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["type"] == "incoming_call" && row.to_string().contains(path))
+        .collect();
+    assert_eq!(calls.len(), 1, "{incoming}");
+    assert_eq!(calls[0]["row"]["bindingMatch"], "boundHere", "{incoming}");
+    assert_eq!(
+        incoming["meta"]["native"]["incoming"]["completeness"]["boundSites"], 1,
+        "{incoming}"
+    );
+}
+
+fn b_keeps_its_target(world: &World) {
+    assert_eq!(
+        world.binding("b/use.ts", "who"),
+        ("resolved".into(), Some("b/two.ts".into()))
+    );
+    let mut mcp = world.mcp();
+    bound_incoming(&section(&mut mcp, "b/two.ts::who", "callers"), "b/use.ts");
+    let wrong = section(&mut mcp, "a/one.ts::who", "callers");
+    assert_eq!(
+        wrong["meta"]["native"]["incoming"]["completeness"]["boundSites"], 0,
+        "{wrong}"
+    );
+}
+
+fn skipped_call_has_no_target(world: &World, caller: &str, function: &str, target: &str) {
+    assert!(!world.covered().contains(&caller.to_owned()));
+    let mut mcp = world.mcp();
+    unproven_incoming(&section(&mut mcp, target, "callers"), caller);
+    let outgoing = section(&mut mcp, &format!("{caller}::{function}"), "callees");
+    assert!(
+        !outgoing["rows"].as_array().unwrap().is_empty(),
+        "{outgoing}"
+    );
+    let completeness = &outgoing["meta"]["native"]["outgoing"]["completeness"];
+    assert_eq!(completeness["boundSites"], 0, "{outgoing}");
+    assert!(
+        completeness["unprovenSites"].as_u64().unwrap() > 0,
+        "{outgoing}"
+    );
+    assert_ne!(completeness["status"], "complete", "{outgoing}");
+}
+
+fn external_call_has_no_local_target(
+    world: &World,
+    caller: &str,
+    function: &str,
+    callee: &str,
+    local: &str,
+) {
+    assert!(world.covered().contains(&caller.to_owned()));
+    let binding = world.binding(caller, callee);
+    assert_ne!(binding.0, "resolved");
+    assert_eq!(binding.1, None);
+    let mut mcp = world.mcp();
+    let outgoing = section(&mut mcp, &format!("{caller}::{function}"), "callees");
+    assert!(
+        !outgoing["rows"].as_array().unwrap().is_empty(),
+        "{outgoing}"
+    );
+    unproven_incoming(&section(&mut mcp, local, "callers"), caller);
+}
+
+fn no_library(config: &mut Value) {
+    if config.get("compilerOptions").is_none() {
+        config["compilerOptions"] = json!({});
+    }
+    config["compilerOptions"]["noLib"] = json!(true);
+    config["compilerOptions"]["types"] = json!([]);
+}
+
+fn authored_outside_identities(availability: Availability) -> Option<()> {
+    for kind in ["library", "types", "absolute"] {
+        let outside = tempfile::tempdir().unwrap();
+        write(
+            outside.path(),
+            "package.json",
+            json!({"name":"outside","version":"1"}).to_string(),
+        );
+        write(outside.path(), "index.ts", function("external"));
+        let mut tree = base();
+        let (identity, version, local_file, callee, source) = match kind {
+            "library" => (
+                "typescript",
+                "5.9.3",
+                "a/lib/lib.dom.d.ts",
+                "fetch",
+                "export function root() { return fetch('fixture'); }\n",
+            ),
+            "types" => (
+                "@types/outside",
+                "1",
+                "a/index.d.ts",
+                "outside",
+                "export function root() { return outside(); }\n",
+            ),
+            "absolute" => (
+                "outside",
+                "1",
+                "a/index.ts",
+                "external",
+                "import { external } from 'outside';\nexport function root() { return external(); }\n",
+            ),
+            _ => unreachable!(),
+        };
+        put(
+            &mut tree,
+            "a/package.json",
+            json!({"name":identity,"version":version}),
+        );
+        put(
+            &mut tree,
+            local_file,
+            if kind == "absolute" {
+                function(callee)
+            } else {
+                format!("export declare function {callee}(input: string): unknown;\n")
+            },
+        );
+        let local_name = local_file.strip_prefix("a/").unwrap();
+        let mut config = json!({"include":[local_name]});
+        no_library(&mut config);
+        put(&mut tree, "a/tsconfig.json", config);
+        let mut config: Value = serde_json::from_str(&tree["b/tsconfig.json"]).unwrap();
+        no_library(&mut config);
+        put(&mut tree, "b/tsconfig.json", config);
+        put(&mut tree, "root.ts", source);
+        if kind == "absolute" {
+            put(
+                &mut tree,
+                "tsconfig.json",
+                json!({"include":["root.ts"],"compilerOptions":{
+                "baseUrl":".","paths":{"outside":[outside.path().join("index.ts")]}}}),
+            );
+        }
+        let world = real_world(&tree, availability)?;
+        if kind == "types" {
+            let types = support::state_dir(&world.checkout).join("node_modules/@types/outside");
+            write(
+                &types,
+                "package.json",
+                json!({"name":"@types/outside","version":"1"}).to_string(),
+            );
+            write(
+                &types,
+                "index.d.ts",
+                "declare function outside(): number;\n",
+            );
+        }
+        let run = world.imported("restricted");
+        assert_eq!(
+            run.reply["packageProjects"]["skipTotals"]["identity"], 1,
+            "{kind}: {}",
+            run.reply
+        );
+        assert!(
+            run.report.as_ref().unwrap()["skipped"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|skip| skip[0] == "a" && skip[1] == "identity")
+        );
+        assert!(
+            !paths(&run).iter().any(|path| path.starts_with("a/")),
+            "{kind}"
+        );
+        external_call_has_no_local_target(
+            &world,
+            "root.ts",
+            "root",
+            callee,
+            &format!("{local_file}::{callee}"),
+        );
+        b_keeps_its_target(&world);
+    }
+    Some(())
+}
+
+fn skipped_observer_identities(availability: Availability) -> Option<()> {
+    for observes in [true, false] {
+        let mut tree = Tree::new();
+        put(
+            &mut tree,
+            "package.json",
+            json!({"name":"root","version":"1","workspaces":["a","b"]}),
+        );
+        put(&mut tree, "root.ts", function("root"));
+        let mut root = json!({"include":["root.ts"]});
+        no_library(&mut root);
+        put(&mut tree, "tsconfig.json", root);
+        put(
+            &mut tree,
+            "a/package.json",
+            json!({"name":"observer","version":"1"}),
+        );
+        put(&mut tree, "a/fail.ts", function("fail"));
+        let mut observer = json!({"include":["fail.ts"],"compilerOptions":{"types":[]}});
+        if !observes {
+            no_library(&mut observer);
+        }
+        put(&mut tree, "a/tsconfig.json", observer);
+        put(
+            &mut tree,
+            "b/package.json",
+            json!({"name":"typescript","version":"5.9.3"}),
+        );
+        put(
+            &mut tree,
+            "b/lib/lib.dom.d.ts",
+            "export declare function fetch(input: string): number;\n",
+        );
+        put(
+            &mut tree,
+            "b/use.ts",
+            "import { fetch } from './lib/lib.dom';\nexport function use() { return fetch('fixture'); }\n",
+        );
+        let mut config = json!({"include":["lib/lib.dom.d.ts","use.ts"]});
+        no_library(&mut config);
+        put(&mut tree, "b/tsconfig.json", config);
+        let fault = tempfile::tempdir().unwrap();
+        let mode = fault.path().join("mode.json");
+        let log = fault.path().join("log");
+        fs::write(
+            &mode,
+            json!({"compilerFault":"file","path":"a/fail.ts","log":log}).to_string(),
+        )
+        .unwrap();
+        let world = real_world_extra(
+            &tree,
+            availability,
+            &[
+                (
+                    "TRELLIS_TEST_PACKAGE_PRELOAD".into(),
+                    repo()
+                        .join("tests/fixtures/scip-typescript-packages/process-stub.cjs")
+                        .display()
+                        .to_string(),
+                ),
+                (
+                    "TRELLIS_TEST_PACKAGE_PROCESS_MODE".into(),
+                    mode.display().to_string(),
+                ),
+            ],
+        )?;
+        let run = world.imported("restricted");
+        assert!(
+            fs::read_to_string(log)
+                .unwrap()
+                .contains("fault:a/fail.ts\n")
+        );
+        assert_eq!(run.reply["packageProjects"]["tried"], 2);
+        assert_eq!(run.reply["packageProjects"]["skipTotals"]["failed"], 1);
+        assert!(!paths(&run).iter().any(|path| path.starts_with("a/")));
+        if observes {
+            // Only the now-discarded earlier program read the outside library. The later
+            // package has noLib/types:[] and imports its own captured declaration instead.
+            assert_eq!(run.reply["packageProjects"]["skipTotals"]["identity"], 1);
+            assert_eq!(run.reply["packageProjects"]["ran"], json!([]));
+            assert!(!paths(&run).iter().any(|path| path.starts_with("b/")));
+            skipped_call_has_no_target(&world, "b/use.ts", "use", "b/lib/lib.dom.d.ts::fetch");
+        } else {
+            assert_eq!(
+                run.reply["packageProjects"]["skipTotals"],
+                json!({"failed":1})
+            );
+            assert!(world.covered().contains(&"b/use.ts".into()));
+            assert_eq!(
+                world.binding("b/use.ts", "fetch"),
+                ("resolved".into(), Some("b/lib/lib.dom.d.ts".into()))
+            );
+            let mut mcp = world.mcp();
+            bound_incoming(
+                &section(&mut mcp, "b/lib/lib.dom.d.ts::fetch", "callers"),
+                "b/use.ts",
+            );
+        }
+    }
+    Some(())
+}
 
 fn identity_skips(availability: Availability) -> Option<()> {
     let mut no_root_manifest = base();
@@ -1503,6 +1973,7 @@ fn identity_skips(availability: Availability) -> Option<()> {
     let run = world.imported("restricted");
     assert_eq!(run.reply["packageProjects"]["skipTotals"]["identity"], 1);
     assert!(!world.covered().contains(&"a/one.ts".into()));
+    b_keeps_its_target(&world);
 
     for (left, right, shared) in [
         (
@@ -1625,6 +2096,32 @@ fn identity_skips(availability: Availability) -> Option<()> {
             for target in ["a/index.ts::target", "b/index.ts::target"] {
                 unproven_incoming(&section(&mut mcp, target, "callers"), "c/use.ts");
             }
+            let outgoing = section(&mut mcp, "c/use.ts::call", "callees");
+            assert_eq!(
+                outgoing["meta"]["native"]["outgoing"]["completeness"]["boundSites"],
+                0
+            );
+            assert!(
+                outgoing["meta"]["native"]["outgoing"]["completeness"]["unprovenSites"]
+                    .as_u64()
+                    .unwrap()
+                    > 0
+            );
+        } else {
+            let count: u64 = world
+                .db()
+                .query_row(
+                    "SELECT count(*) FROM semantic_type_relationships r
+                 JOIN semantic_coverage c USING(payload_id)
+                 WHERE c.revision_id=?1 AND c.selected=1 AND c.path='c/use.ts'",
+                    [world.revision()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                count, 0,
+                "the skipped subclass has no selected wrong relationship"
+            );
         }
     }
     // Several nameless inner manifests, and a nameless authored reference root, retain
@@ -1647,16 +2144,60 @@ fn identity_skips(availability: Availability) -> Option<()> {
             );
         }
         let world = real_world(&tree, availability)?;
-        let run = world.imported("restricted");
-        let member = if inner { "a" } else { "b" };
-        assert!(
-            run.reply["packageProjects"]["skipped"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|skip| skip["path"] == member && skip["reason"] == "identity")
+        if inner {
+            let run = world.imported("restricted");
+            assert!(
+                run.reply["packageProjects"]["skipped"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|skip| skip["path"] == "a" && skip["reason"] == "identity")
+            );
+            b_keeps_its_target(&world);
+        } else {
+            nameless_reference_refusal(&world);
+        }
+    }
+    let mut unused_shared = base();
+    for member in ["x", "y"] {
+        put(
+            &mut unused_shared,
+            &format!("{member}/package.json"),
+            json!({"name":"shared-but-unused","version":"1"}),
+        );
+        put(
+            &mut unused_shared,
+            &format!("{member}/index.ts"),
+            function("unused"),
         );
     }
+    let world = real_world(&unused_shared, availability)?;
+    let run = world.imported("restricted");
+    assert_eq!(run.reply["packageProjects"]["skipTotals"], json!({}));
+    assert_eq!(run.reply["packageProjects"]["tried"], 2);
+    let captured = world.prepared(TrustProfile::Restricted).basis.inputs;
+    for member in ["x", "y"] {
+        assert!(
+            captured
+                .config
+                .iter()
+                .chain(&captured.dependencies)
+                .any(|input| input.path == format!("{member}/package.json"))
+        );
+        assert!(
+            !paths(&run)
+                .iter()
+                .any(|path| path.starts_with(&format!("{member}/")))
+        );
+    }
+    assert!(run.raw.as_ref().unwrap().documents.iter().all(|document| {
+        document
+            .occurrences
+            .iter()
+            .all(|occurrence| !occurrence.symbol.contains(" npm shared-but-unused 1 "))
+    }));
+    b_keeps_its_target(&world);
+
     // Captured files with no documents count too; an unobserved outside identity doesn't.
     for observed in [false, true] {
         let outside = tempfile::tempdir().unwrap();
@@ -1673,6 +2214,7 @@ fn identity_skips(availability: Availability) -> Option<()> {
             json!({"name":"outside","version":"1"}),
         );
         put(&mut tree, "shadow/empty.d.ts", "");
+        put(&mut tree, "shadow/index.ts", function("external"));
         if observed {
             put(
                 &mut tree,
@@ -1691,9 +2233,12 @@ fn identity_skips(availability: Availability) -> Option<()> {
         if observed {
             assert_eq!(run.reply["packageProjects"]["skipTotals"]["identity"], 1);
             assert!(!world.covered().contains(&"a/use.ts".into()));
+            skipped_call_has_no_target(&world, "a/use.ts", "use", "shadow/index.ts::external");
         } else {
             assert_eq!(run.reply["packageProjects"]["skipTotals"], json!({}));
         }
+        assert!(!paths(&run).iter().any(|path| path.starts_with("shadow/")));
+        b_keeps_its_target(&world);
     }
     // The actual installed TypeScript library, observed from its first program read.
     for (matching, uses_library, later) in [
@@ -1721,6 +2266,31 @@ fn identity_skips(availability: Availability) -> Option<()> {
                 "a/fetch.ts",
                 "export function use() { return fetch('fixture'); }\n",
             );
+        } else {
+            for path in ["tsconfig.json", "a/tsconfig.json", "b/tsconfig.json"] {
+                let mut config: Value = serde_json::from_str(&tree[path]).unwrap();
+                no_library(&mut config);
+                put(&mut tree, path, config);
+            }
+            put(
+                &mut tree,
+                "package.json",
+                json!({"name":"root","version":"1",
+                "workspaces":["a","b","shadow"]}),
+            );
+            put(
+                &mut tree,
+                "shadow/lib/lib.dom.d.ts",
+                "export declare function fetch(input: string): number;\n",
+            );
+            put(
+                &mut tree,
+                "shadow/use.ts",
+                "import { fetch } from './lib/lib.dom';\nexport function use() { return fetch('fixture'); }\n",
+            );
+            let mut config = json!({"include":["lib/lib.dom.d.ts","use.ts"]});
+            no_library(&mut config);
+            put(&mut tree, "shadow/tsconfig.json", config);
         }
         if later {
             put(
@@ -1754,6 +2324,12 @@ fn identity_skips(availability: Availability) -> Option<()> {
                 run.reply
             );
             assert!(!world.covered().contains(&"a/fetch.ts".into()));
+            skipped_call_has_no_target(
+                &world,
+                "a/fetch.ts",
+                "use",
+                "shadow/lib/lib.dom.d.ts::fetch",
+            );
         } else {
             assert_eq!(
                 run.reply["packageProjects"]["skipTotals"],
@@ -1761,7 +2337,28 @@ fn identity_skips(availability: Availability) -> Option<()> {
                 "{}",
                 run.reply
             );
+            if uses_library {
+                external_call_has_no_local_target(
+                    &world,
+                    "a/fetch.ts",
+                    "use",
+                    "fetch",
+                    "shadow/lib/lib.dom.d.ts::fetch",
+                );
+            } else {
+                assert_eq!(run.reply["packageProjects"]["tried"], 3);
+                assert_eq!(
+                    world.binding("shadow/use.ts", "fetch"),
+                    ("resolved".into(), Some("shadow/lib/lib.dom.d.ts".into()))
+                );
+                let mut mcp = world.mcp();
+                bound_incoming(
+                    &section(&mut mcp, "shadow/lib/lib.dom.d.ts::fetch", "callers"),
+                    "shadow/use.ts",
+                );
+            }
         }
+        b_keeps_its_target(&world);
     }
     // An ancestor @types directory is outside the materialized checkout; neither its
     // existence nor a match alone skips a package that doesn't name the shared identity.
@@ -1773,7 +2370,11 @@ fn identity_skips(availability: Availability) -> Option<()> {
             json!({"name":"@types/outside",
             "version":if matching {"1"} else {"2"}}),
         );
-        put(&mut tree, "shadow/index.d.ts", "");
+        put(
+            &mut tree,
+            "shadow/index.d.ts",
+            "export declare function outside(): number;\n",
+        );
         put(&mut tree, "a/tsconfig.json", json!({"include":["."]}));
         put(
             &mut tree,
@@ -1781,7 +2382,7 @@ fn identity_skips(availability: Availability) -> Option<()> {
             "export function use() { return outside(); }\n",
         );
         let world = real_world(&tree, availability)?;
-        let types = support::state_dir(&world.checkout).join("runs/node_modules/@types/outside");
+        let types = support::state_dir(&world.checkout).join("node_modules/@types/outside");
         write(
             &types,
             "package.json",
@@ -1800,10 +2401,21 @@ fn identity_skips(availability: Availability) -> Option<()> {
                 run.reply
             );
             assert!(!world.covered().contains(&"a/use.ts".into()));
+            skipped_call_has_no_target(&world, "a/use.ts", "use", "shadow/index.d.ts::outside");
         } else {
             assert_eq!(run.reply["packageProjects"]["skipTotals"], json!({}));
+            external_call_has_no_local_target(
+                &world,
+                "a/use.ts",
+                "use",
+                "outside",
+                "shadow/index.d.ts::outside",
+            );
         }
+        b_keeps_its_target(&world);
     }
+    authored_outside_identities(availability)?;
+    skipped_observer_identities(availability)?;
     Some(())
 }
 real_case!(
@@ -2082,11 +2694,43 @@ fn c18_all_skipped_results_survive_run_cleanup_and_explicit_status() {
         .join("runs")
         .join(run.reply["runId"].as_str().unwrap());
     assert!(!dir.join("producer-config").exists());
-    assert!(!dir.join("out").exists());
+    assert!(
+        dir.join("out").exists(),
+        "the selected run keeps its import inputs"
+    );
     let dump: Value =
         serde_json::from_slice(&fs::read(world.scratch.path().join("dump.json")).unwrap()).unwrap();
     assert_eq!(dump["packageInputs"], false);
     assert_eq!(dump["table"], Value::Null);
+    let mut replacement = run.raw.as_ref().unwrap().clone();
+    replacement
+        .metadata
+        .as_mut()
+        .unwrap()
+        .tool_info
+        .as_mut()
+        .unwrap()
+        .arguments
+        .push("superseding-run".into());
+    world.mode(json!({"artifact":hex::encode(replacement.write_to_bytes().unwrap())}));
+    let newer = world.imported("restricted");
+    assert_ne!(newer.reply["runId"], run.reply["runId"]);
+    assert_eq!(
+        world.selected().1["generation"]["generationId"],
+        newer.reply["runId"]
+    );
+    trellis::testing::wait_until("superseded run's terminal cleanup", || {
+        !dir.join("out").exists() && !dir.join("batch").exists() && !dir.join("snapshot").exists()
+    });
+    assert!(
+        fs::read_dir(&dir)
+            .unwrap()
+            .all(|entry| entry.unwrap().file_name() == "run.json")
+    );
+    let original = world.status(Some(run.reply["runId"].as_str().unwrap()));
+    assert_eq!(original["run"]["state"], "done");
+    assert_eq!(original["run"]["packageProjects"], *summary);
+    assert_eq!(original["run"]["coverage"], run.reply["coverage"]);
 }
 
 #[test]
@@ -2254,7 +2898,9 @@ fn settle_auto(world: &World, minimum: usize) -> Vec<Value> {
         }
         let status = world.status(None);
         ended.len() >= minimum
+            && auto_status(&status)["enabled"] == true
             && auto_status(&status)["state"] == "idle"
+            && auto_status(&status)["reason"].is_null()
             && auto_status(&status)["dueSince"].is_null()
             && status["activeRun"].is_null()
     });
@@ -2385,7 +3031,7 @@ fn c19_plan_acceptance_freezes_presets_without_expanding_approval() {
     assert!(run.reply["coverage"]["documents"].as_u64().unwrap() > 0);
 
     support::enable_auto(&world.checkout.root, PRODUCER, "resident = true");
-    settle_auto(&world, 1);
+    settle_auto(&world, 0);
     let before_records = records(&world);
     let before_head = world.status(None)["head"].clone();
     let selected = world.selected();
@@ -2437,7 +3083,7 @@ fn automatic_batch(availability: Availability) -> Option<()> {
             assert_eq!(manual.reply["packageProjects"]["nothingToAdd"], 2);
         }
         support::enable_auto(&world.checkout.root, PRODUCER, "resident = true");
-        let settled = settle_auto(&world, 1);
+        let settled = settle_auto(&world, 0);
         let count = settled.len();
         let before = world.status(None)["head"]["sourceRevision"].clone();
         write(
