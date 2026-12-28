@@ -72,8 +72,10 @@ makes up for one.
 |---|---|
 | `missing` | the compiled program calls the function there and the answer lists nothing |
 | `reference only` | only a producer reference is there, which isn't a claim that it's a call |
+| `use only (<kind>)` | only another use of the function is there (#1966): a `call` that the calls by name leave out, a `reference` or an `import`. It isn't counted, and closes no gap |
 | `producer call` | the call is listed as one that rust-analyzer found in a macro (#1690), which proves nothing and isn't counted |
 | `wrong producer call` | such a row, where no build makes the call |
+| `wrong use in <builds>` | another use says that it is a `call`, and those builds compile the place and don't call the function; `uncheckable use` in code that no build compiled |
 | `unbound` | a call is listed there, without a target |
 | `unproven` | a call is listed there, and names this function without proof |
 | `points elsewhere` | a call is listed there, and names another function. Calls at one place that differ give each of these |
@@ -85,22 +87,22 @@ makes up for one.
 | `builds differ` | builds have different numbers of calls there. A row names no build, so no number of rows can be right for all of them |
 | `wrong in <builds>` | a proven row is there, and those builds compile the place and don't call the function; `wrong hint` for an unproven one |
 | `uncheckable` | a proven row is in code that no build compiled, so nothing supports the proof; `uncheckable hint` for an unproven one |
-| `false complete`, `false textual` | the status rules out something that is there |
+| `false complete`, `false listed` | the status rules out something that is there |
 | `complete but for <limit>` | the same, excused by a limit the answer states; it is listed so that a promoted answer shows |
-| `textual, where it was complete` | an answer that was right and `complete` lost it |
+| `listed, where it was complete`, `gaps, where it was complete` | an answer that was right and `complete` lost it |
 
 A finding names its line, and its column when the line spells the same text twice.
 A finding doesn't depend on the answer's status: a lost call is a finding even when the answer
-says `partial`.
+says `gaps`.
 
-`textual` promises the places that spell the name. Such a place that no row proves must be told of by a
+`listed` promises the places that spell the name. Such a place that no row proves must be told of by a
 listed caller at that very token or, for generated code, by the `OUT_DIR` include that holds it. A call that a
 string names can also be told of by its document as a `literal` candidate, at the line and region of a
 string literal that `cases.toml` lists by hand. A name in code can't, whatever the answer calls it.
 
 `known.txt` lists **what the check observes today**. A finding is not in itself a broken promise. Only
-`false complete` and `false textual` contradict a status. A reference that claims no call, an alias, a call left unbound and a
-gap that `partial` admits are honest answers with less in them, and some can stay so. A finding that isn't listed fails the
+`false complete` and `false listed` contradict a status. A reference that claims no call, an alias, a call left unbound and a
+gap that `gaps` admits are honest answers with less in them, and some can stay so. A finding that isn't listed fails the
 check, and so does a listed one that is gone: **a change that fixes a case removes its line**. Each effect has a line of its
 own, so a change that only takes back a false `complete` removes that line and leaves the call's. A line
 is never added to make a check pass without saying why in the pull request.
@@ -116,18 +118,18 @@ field that the comparison and the reader read, and require that a wrong value of
 
 | Way | What is changed, and what shows it |
 |---|---|
-| **missing** | a row, or one of two (`missing`, `1 of 2`, `reference only`, `false complete`); a compiled or a hand-written call, a whole build's seal or rows, a field, a linked definition or file, a call's target or place (stops) |
-| **extra** | a row where nothing is called (`wrong in`), in code or a file that no build compiled (`uncheckable`), or of another name (`another name`); a compiled call, an unknown field or row type (stops) |
+| **missing** | a row, or one of two (`missing`, `1 of 2`, `reference only`, `use only`, `false complete`); a compiled or a hand-written call, a whole build's seal or rows, a field, a linked definition or file, a call's target or place (stops) |
+| **extra** | a row where nothing is called (`wrong in`), in code or a file that no build compiled (`uncheckable`), or of another name (`another name`); another use that says it is a call (`wrong use in`, `uncheckable use`); a compiled call, an unknown field or row type (stops) |
 | **duplicated** | a proven or an unproven row (`extra`, `repeated`); a file or definition ID, a ledger, a seal, a hand-written call, a build's identity (stops) |
 | **wrong target** | a row for another call (`wrong in`, `wrong hint in`); a compiled call's target, or a second function at the declaration (stops) |
 | **wrong build** | a row right in one build only (`wrong in`), one count for builds that differ (`builds differ`); a missing, repeated or unexpected build, or another package, crate, root, feature, `cfg`, triple or compiler (stops) |
 | **wrong role** | a test build as the library, another crate type (stops) |
 | **wrong class** | an unproven row for a proven one (`unproven`, `unbound`, `points elsewhere`); an operator, value or constructor taken for a call, or a trait's method for its implementation (stops) |
 | **wrong file** | other bytes than were compiled, none to compare, a file or place that isn't there or isn't one place (stops) |
-| **wrong page** | a row cut, repeated or jumped over, an early end, counts or a status that don't follow from the rows (stops) |
+| **wrong page** | a row cut, repeated, jumped over or out of order, an early end, counts, reasons or a status that don't follow from the rows (stops) |
 | **wrong pin** | another index, other bytes, another producer or run, the batch of the run by hand, two artifacts, evidence carried over from an older run (stops) |
 | **missing evidence** | a row that claims a proof without its binding, proof or basis, with one of another run, producer, call, function or other bytes, or with a stale one (stops). The same for a reference. "Every field of a caller row" below has the rest |
-| **wrong or absent disclosure** | a status that hides uncompiled code, a dispatch or an operator, a candidate or an include for another place (`false complete`, `false textual`); uncompiled code the case leaves out, compiled code it calls uncompiled (stops) |
+| **wrong or absent disclosure** | a status that hides uncompiled code, a dispatch or an operator, a candidate or an include for another place (`false complete`, `false listed`); uncompiled code the case leaves out, compiled code it calls uncompiled (stops) |
 
 ## Every step that folds values together
 
@@ -141,15 +143,15 @@ the result look right. Each row is a list of controls in `FOLDS`, in the same tw
 | **relations of one place** | a call in one build, and in another only a call that could run it (`wrong in`, `false complete`) |
 | **names that no build holds** | a name that one build leaves out and another compiles, or a macro that a `cfg` can cut in one build only (stops) |
 | **loads of one file in a build** | a name that one load leaves out and the other compiles (`wrong in`) |
-| **uses of the name in one range** | a compiled use beside a dropped one (stops); a listed one beside an unlisted one (`false textual`) |
+| **uses of the name in one range** | a compiled use beside a dropped one (stops); a listed one beside an unlisted one (`false listed`) |
 | **functions at one declaration** | two in one build, or one in each of two (stops, unless the case says `shares`) |
 | **limits of one place** | an entry for one build with a limit and one for another without (stops) |
 | **ledgers of one build** | a proc macro's two, with different facts (stops) |
 | **a build's `cfg`s, as a set** | a second value for a name that has one (stops) |
 | **rows at one place, as counts** | one row for two calls; two rows with different bindings (each is named) |
-| **literals of one document, as one candidate** | a literal, and code that spells the name too (`false textual`) |
+| **literals of one document, as one candidate** | a literal, and code that spells the name too (`false listed`) |
 | **places on one line, as one finding** | either of two calls lost (the column says which) |
-| **pages, as the last one's summary** | gaps, causes, candidates, limits or a total that another page has otherwise (stops) |
+| **pages, as the last one's summary** | a status, reasons, counts, gaps, causes, candidates, limits, other uses or a total that another page has otherwise (stops) |
 | **causes, as a count for each** | one cause twice (stops) |
 | **bases of one page** | a checked and an older one, two with one number, a row with its evidence and one without (stops) |
 
@@ -158,6 +160,33 @@ Paths are folded to the fixture's own names, and the findings to `known.txt`:
 two files with one name stop the run, and findings are compared with
 their multiplicity. Those have tests of their own. Two folds are deliberate: the number of references at a place is
 not compared, and `implicit` doesn't say whether an operator runs the function or only could.
+
+## The status, its reasons and the order of the rows
+
+Each page says how the whole list of calls stands (#1972). The check works that out again from the rows of all pages
+and from the causes that the answer gives for its files, so no page can say it otherwise:
+
+| Reason | There when | Status |
+|---|---|---|
+| `unprovenMentions` | a file's cause is `name`, `alias` or `bounds` | `gaps` |
+| `unreadSource` | a file's cause is `unread` or `include` | `gaps` |
+| `unprovenSites` | a listed call isn't `boundHere` | `listed` |
+| `gapCandidates` | a file's cause is `literal` | `listed` |
+| `included`, `macroText` | a file has that cause | `listed` |
+| `unverifiedInclude` | `unverifiedIncludes` isn't 0, whatever the files' causes | `listed` |
+
+`gaps` wins over `listed`, and without a reason the status is `complete`. The reasons come in this order, and their numbers
+are there only with them. A list can have other reasons too, but not here: the check asks about named functions, at one
+pin and without `paths`. A cause that the table doesn't have stops the run.
+
+The rows come in seven groups: proven calls, producer calls, calls that point here, calls without a target, calls that point
+elsewhere, producer references, and other uses with imports last. `truncated` says whether a row of the first six follows,
+so it is false on a page that only other uses follow.
+
+Another use (#1966) has no evidence of its own on the page. The check holds it to its file's bytes and to its innermost
+caller, and it may not be at a place that is listed already. `maybeCall` is only on a `reference`. The header must
+give the number of uses, and may not say that there are too many or older ones. The compiler's record has calls only,
+so a `reference` or an `import` can't be wrong here.
 
 ## Every field of a caller row
 
@@ -255,7 +284,7 @@ inherent method. A new crate, target or feature set also needs a line under `[co
 ## Controls for the settlement slices
 
 Two cases guard rules that #1789's design sets for counting a place as settled. Today's answers for them are
-`partial`, so they pass, and they fail as soon as an answer is promoted wrongly:
+`gaps`, so they pass, and they fail as soon as an answer is promoted wrongly:
 
 - `failed-workspace/*`: a build loads a file once, and a second workspace that has it too can't be loaded. The
   one load that was seen must not make the second workspace's function `complete`. The workspace fails for want of one crate,
