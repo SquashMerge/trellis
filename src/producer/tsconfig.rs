@@ -1320,6 +1320,16 @@ pub fn references(inputs: &RetainedInputs, project: &Setting) -> Result<Setting>
 /// `include`, every source under the config's directory that its options admit.
 pub const COVER_PATTERN: &str = "**/*";
 
+/// Prepare a checkout-relative package-phase replacement without changing the retained inputs
+/// or authored rules. No replacement is prepared yet.
+pub(super) fn prepare_package_config_overlay(
+    _inputs: &RetainedInputs,
+    _authored_rules: &Rules,
+    _package_config_path: &str,
+) -> Result<Option<RootInput>> {
+    Ok(None)
+}
+
 /// One followed project as the plan has it before any widening.
 struct Followed {
     path: String,
