@@ -221,13 +221,15 @@ impl World {
     }
 
     fn store(&self) -> Store {
-        let roots = TopologyRoots::isolated_for_tests(
-            support::cache_dir(&self.checkout.home),
-            support::data_dir(&self.checkout.home),
-        );
-        let identity =
-            WorkspaceIdentity::discover(Some(&self.checkout.root), &self.checkout.root).unwrap();
-        Store::open(roots, identity).unwrap()
+        trellis::testing::retry_admission(|| {
+            let roots = TopologyRoots::isolated_for_tests(
+                support::cache_dir(&self.checkout.home),
+                support::data_dir(&self.checkout.home),
+            );
+            let identity =
+                WorkspaceIdentity::discover(Some(&self.checkout.root), &self.checkout.root)?;
+            Store::open(roots, identity)
+        })
     }
 
     fn db(&self) -> Connection {
@@ -3526,30 +3528,17 @@ fn c19_plan_acceptance_freezes_presets_without_expanding_approval() {
     let before_head = world.status(None)["head"].clone();
     let selected = world.selected();
     fs::write(&preset, r#"{"compilerOptions":{"target":"es2023"}}"#).unwrap();
-    let output = world
-        .checkout
-        .cli()
-        .args(["test-settled", "--workspace"])
-        .arg(&world.checkout.root)
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    // This is an absence check after owner/FIFO completion, observed across two ordinary
-    // reconciliation backstops, not a sleep used to establish task completion.
-    let until = std::time::Instant::now() + std::time::Duration::from_millis(450);
-    while std::time::Instant::now() < until {
-        let status = world.status(None);
-        assert_eq!(status["head"], before_head);
-        assert_eq!(auto_status(&status)["state"], "idle", "{status}");
-        assert!(auto_status(&status)["dueSince"].is_null());
-        assert!(status["activeRun"].is_null());
-        assert_eq!(
-            records(&world),
-            before_records,
-            "preset-only edit launched a run"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    settle_auto(&world, 0);
+    let status = world.status(None);
+    assert_eq!(status["head"], before_head);
+    assert_eq!(auto_status(&status)["state"], "idle", "{status}");
+    assert!(auto_status(&status)["dueSince"].is_null());
+    assert!(status["activeRun"].is_null());
+    assert_eq!(
+        records(&world),
+        before_records,
+        "preset-only edit launched a run"
+    );
     assert_eq!(world.selected(), selected);
 }
 

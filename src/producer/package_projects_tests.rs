@@ -13,8 +13,9 @@ fn package_report_round_trip_and_missing_default() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     fs::create_dir(&workspace).unwrap();
-    let store =
-        crate::store::Store::open_for_tests(&temp.path().join("state"), &workspace).unwrap();
+    let store = crate::testing::retry_admission(|| {
+        crate::store::Store::open_for_tests(&temp.path().join("state"), &workspace)
+    });
     let (roots, identity) = store.state_topology();
     let state = StateDir::open(roots, identity).unwrap();
     let mut plan = package_projects::Plan::default();

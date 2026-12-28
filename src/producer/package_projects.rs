@@ -289,7 +289,7 @@ pub(crate) fn prepare(
         ));
     }
     let mut accepted = BTreeMap::new();
-    let mut accepted_projects = Vec::new();
+    let mut accepted_inheritors = Vec::new();
     for member in plan.slots.clone() {
         (preparation.check)()?;
         let mut attempted = BTreeSet::new();
@@ -318,18 +318,18 @@ pub(crate) fn prepare(
                 inputs,
                 authored_rules,
                 &mut transaction,
-                accepted_projects
+                accepted_inheritors
                     .iter()
-                    .chain(&prepared.projects)
+                    .chain(&prepared.inheritors)
                     .map(String::as_str),
                 preparation.check,
             )?;
-            Ok((transaction, prepared.projects))
+            Ok((transaction, prepared.inheritors))
         });
         match result {
-            Ok((transaction, projects)) => {
+            Ok((transaction, inheritors)) => {
                 accepted = transaction;
-                accepted_projects.extend(projects);
+                accepted_inheritors.extend(inheritors);
                 plan.candidates.push(member);
             }
             Err(error) => {
@@ -470,7 +470,7 @@ fn incompatible_manifest(bytes: &[u8]) -> bool {
 
 struct PreparedMember {
     files: Vec<RootInput>,
-    projects: Vec<String>,
+    inheritors: Vec<String>,
 }
 
 fn prepare_member(
@@ -491,6 +491,7 @@ fn prepare_member(
     }
     let mut pending = vec![Task::Project(format!("{member}/tsconfig.json"))];
     let mut projects = Vec::new();
+    let mut inheritors = Vec::new();
     while let Some(task) = pending.pop() {
         (preparation.check)()?;
         let path = match task {
@@ -545,6 +546,11 @@ fn prepare_member(
             .filter(Value::is_object)
             .ok_or_else(|| failure(SkipReason::Config, format!("{path} is not a JSON object")))?;
         projects.push(path.clone());
+        // A project without extends cannot inherit a later include overlay. Keep every
+        // potential inheritor, regardless of lookup kind, base location or ownership.
+        if config.get("extends").is_some_and(|value| !value.is_null()) {
+            inheritors.push(path.clone());
+        }
         let references = match config.get("references") {
             None | Some(Value::Null) => continue,
             Some(Value::Array(references)) => references,
@@ -623,14 +629,16 @@ fn prepare_member(
             .into_iter()
             .map(|(path, bytes)| RootInput { path, bytes })
             .collect(),
-        projects,
+        inheritors,
     })
 }
 
 /// All overlays are installed together. When a base arrives, protect earlier inheritors;
 /// when an inheritor arrives, its accepted bases are already visible in the proposed view.
-/// Every project below was already charged and prepared successfully; this is a pure include
+/// Every inheritor below was already charged and prepared successfully; this is a pure include
 /// check over retained/frozen bytes, not another reference walk or installed-preset lookup.
+/// Projects without extends were widened locally and cannot inherit a later overlay, so
+/// they never need this global recheck. Package overlays do not add extends to such projects.
 ///
 /// Each check sees the same complete snapshot. Entry widenings are already present, and the
 /// only new copies restore original includes, so they cannot introduce further widening.
@@ -644,6 +652,10 @@ fn preserve_package_includes<'a>(
     projects: impl Iterator<Item = &'a str>,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
+    let mut projects = projects.peekable();
+    if projects.peek().is_none() {
+        return Ok(());
+    }
     let mut view = authored_rules.clone();
     for (path, bytes) in transaction.iter() {
         check()?;
