@@ -291,7 +291,7 @@ pub enum UnprovenBinding {
 /// #2006: what the text before a listed call's name, and a binding that only names a property, say
 /// of it when a constructor is selected. Every other call is `Plain`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CallSite {
+pub enum CalledAs {
     #[default]
     Plain,
     /// It may not be a `new` call, so no binding to the constructor proves it.
@@ -308,7 +308,7 @@ pub struct CallOf<'a> {
     pub own: &'a [String],
     /// #2006: for a selected constructor, its class and the class's other constructors.
     pub siblings: &'a [String],
-    pub site: CallSite,
+    pub site: CalledAs,
 }
 
 impl<'a> CallOf<'a> {
@@ -317,7 +317,7 @@ impl<'a> CallOf<'a> {
         Self {
             own: std::slice::from_ref(id),
             siblings: &[],
-            site: CallSite::Plain,
+            site: CalledAs::Plain,
         }
     }
 }
@@ -331,10 +331,10 @@ impl BindingMatch {
     ];
 
     pub fn of(bound: Option<&CallSemantic>, call: CallOf<'_>) -> Self {
-        let Some(bound) = bound.filter(|_| call.site != CallSite::Property) else {
+        let Some(bound) = bound.filter(|_| call.site != CalledAs::Property) else {
             return Self::NoTarget;
         };
-        if call.site == CallSite::Plain
+        if call.site == CalledAs::Plain
             && bound
                 .fresh_direct_target()
                 .is_some_and(|target| call.own.iter().any(|own| own == target))

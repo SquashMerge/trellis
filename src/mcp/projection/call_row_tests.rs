@@ -315,7 +315,7 @@ fn a_binding_beside_a_constructor_points_here() {
     use crate::{
         graph_query::BoundaryReason as Boundary,
         semantic_evidence::Freshness::{Fresh, Stale},
-        store::{BindingMatch, CallOf, CallSite, UnprovenBinding},
+        store::{BindingMatch, CallOf, CalledAs, UnprovenBinding},
     };
     let (facts, semantic) = incoming(1);
     let named = std::slice::from_ref(&facts.selected.selected.declaration.syntax_id);
@@ -350,15 +350,15 @@ fn a_binding_beside_a_constructor_points_here() {
         2,
     );
     for boundary in [Boundary::None, Boundary::Dispatch] {
-        let beside = |freshness| says(&other, named, CallSite::Plain, boundary, freshness);
+        let beside = |freshness| says(&other, named, CalledAs::Plain, boundary, freshness);
         assert_eq!(beside(Fresh), here);
         assert_eq!(beside(Stale), stale);
         assert_eq!(
-            says(named, &other, CallSite::MaybeNew, boundary, Fresh),
+            says(named, &other, CalledAs::MaybeNew, boundary, Fresh),
             here
         );
         assert_eq!(
-            says(named, &other, CallSite::Property, boundary, Fresh),
+            says(named, &other, CalledAs::Property, boundary, Fresh),
             (
                 BindingMatch::NoTarget,
                 Some(false),
@@ -367,7 +367,7 @@ fn a_binding_beside_a_constructor_points_here() {
             )
         );
     }
-    let (of, site, _, rank) = says(named, &other, CallSite::Plain, Boundary::None, Fresh);
+    let (of, site, _, rank) = says(named, &other, CalledAs::Plain, Boundary::None, Fresh);
     assert_eq!((of, site, rank), (BindingMatch::BoundHere, Some(true), 0));
 }
 
