@@ -119,8 +119,69 @@ fn equal_files_are_renames_without_a_look_at_their_content() {
     let cut_off = [&exact[..2], &["Added - new/c", "Deleted - old/c"]].concat();
     assert_eq!(listed(read(root, none)), cut_off);
     assert_eq!(PIECES.get(), 0);
-    assert_eq!(listed(read(root, LIMITS)), exact);
+    // One comparison is left: at the limit there is none.
+    let pairs = |pairs| Limits { pairs, ..LIMITS };
+    assert_eq!(listed(read(root, pairs(1))), cut_off);
+    assert_eq!(PIECES.get(), 0);
+    assert_eq!(listed(read(root, pairs(2))), exact);
     assert_eq!(PIECES.get(), 2);
+}
+
+/// Equal files keep their names when they move to folders in the opposite order.
+#[test]
+fn equal_files_are_paired_by_name_in_any_order() {
+    let count = 50;
+    let old = |n: usize| format!("old/{n:02}/file{n:02}");
+    let new = |n: usize| format!("new/{:02}/file{n:02}", count - n);
+    let paths: Vec<String> = (0..count).map(old).collect();
+    let files: Vec<_> = paths.iter().map(|path| (path.as_str(), "same\n")).collect();
+    let dir = commit(&files);
+    fs::remove_dir_all(dir.path().join("old")).unwrap();
+    for n in 0..count {
+        write(dir.path(), &new(n), "same\n");
+    }
+    let none = Limits { pairs: 0, ..LIMITS };
+    let mut expected: Vec<_> = (0..count).map(|n| (new(n), old(n))).collect();
+    expected.sort();
+    let line = |(new, old)| format!("Renamed {old} {new}");
+    let expected: Vec<String> = expected.into_iter().map(line).collect();
+    assert_eq!(listed(read(dir.path(), none)), expected);
+}
+
+/// `.gitmodules` is read within the limit, from the checkout, the index or HEAD.
+#[test]
+fn a_submodule_file_over_the_limit_is_unavailable() {
+    let dir = commit(&[("a.txt", "one\n")]);
+    let root = dir.path();
+    let sub = root.join("sub");
+    fs::create_dir(&sub).unwrap();
+    git(&sub, &["init", "-q"]);
+    git(&sub, &["commit", "-q", "--allow-empty", "-m", "sub"]);
+    let modules = "[submodule \"s\"]\n\tpath = sub\n\tignore = all\n";
+    write(
+        root,
+        ".gitmodules",
+        &format!("{modules}{}", "# more\n".repeat(50)),
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "sub"]);
+    git(&sub, &["commit", "-q", "--allow-empty", "-m", "moved"]);
+    let limits = Limits {
+        file: 100,
+        ..LIMITS
+    };
+    let deleted = ["Deleted - .gitmodules"];
+    assert!(read(root, LIMITS).unwrap().is_empty());
+    assert_eq!(reason(read(root, limits)), GitReason::Unreadable);
+    fs::remove_file(root.join(".gitmodules")).unwrap();
+    assert_eq!(listed(read(root, LIMITS)), deleted);
+    assert_eq!(reason(read(root, limits)), GitReason::Unreadable);
+    git(root, &["rm", "-q", "--cached", ".gitmodules"]);
+    assert_eq!(listed(read(root, LIMITS)), deleted);
+    assert_eq!(reason(read(root, limits)), GitReason::Unreadable);
+    // A small one in the checkout counts before all of them.
+    write(root, ".gitmodules", modules);
+    assert_eq!(listed(read(root, limits)), ["Modified - .gitmodules"]);
 }
 
 /// A folder that becomes a link is never read through: the open folder stays the one that was

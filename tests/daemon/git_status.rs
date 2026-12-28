@@ -160,7 +160,8 @@ async fn a_reftable_repository_is_unavailable() {
     let own = f.git_dir().join("config");
     let text = fs::read_to_string(&own).unwrap();
     let text = text.replace("repositoryformatversion = 0", "repositoryformatversion = 1");
-    fs::write(&own, format!("{text}{format}")).unwrap();
+    let after = "[include]\n\tpath = included\n";
+    fs::write(&own, format!("{text}{format}{after}")).unwrap();
     fs::write(
         f.git_dir().join("included"),
         format.replace("reftable", "files"),
@@ -1055,6 +1056,14 @@ async fn files_left_out_of_the_checkout_keep_their_staged_changes() {
     f.git(&["update-index", "--cacheinfo", &entry]);
     f.git(&["update-index", "--skip-worktree", "tracked.txt"]);
     assert_eq!(listed(&f).await, ["Modified tracked.txt"]);
+    let staged = git_input(f.root(), &["hash-object", "-w", "--stdin"], "staged\n");
+    let entry = format!("100644,{staged},tracked.txt");
+    f.git(&["update-index", "--cacheinfo", &entry]);
+    f.git(&["update-index", "--skip-worktree", "tracked.txt"]);
+    let diff = reader().diff(f.root(), "tracked.txt").await.unwrap();
+    let hunks = diff.file.unwrap().hunks;
+    let lines: Vec<_> = hunks[0].lines.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(lines, ["original\n", "staged\n"]);
     // A file that is there counts, whatever its mark says.
     f.write("tracked.txt", "present\n");
     assert_eq!(listed(&f).await, ["Modified tracked.txt"]);
@@ -1077,6 +1086,9 @@ async fn files_left_out_of_the_checkout_keep_their_staged_changes() {
         f.git(&["sparse-checkout", "reapply"]);
         assert!(listed(&f).await.is_empty(), "{sparse_index}");
         f.git(&["reset", "-q", "--soft", "HEAD~1"]);
+        let entries = f.git(&["ls-files", "--sparse"]);
+        let collapsed = entries.lines().any(|entry| entry == "out/");
+        assert_eq!(collapsed, sparse_index == "--sparse-index");
         assert_eq!(listed(&f).await, ["Renamed out/b.txt"], "{sparse_index}");
     }
 }
@@ -1095,27 +1107,31 @@ async fn an_unedited_file_with_a_custom_filter_is_unchanged_if_the_index_vouches
     f.write(".gitattributes", "*.dat filter=probe\n");
     f.write("large.dat", "real content\n");
     let (file, index) = (f.root().join("large.dat"), f.git_dir().join("index"));
-    let now = SystemTime::now();
-    let hour = Duration::from_secs(3600);
-    set_time(&file, now - 2 * hour);
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    set_time(&file, start);
     // Git records the real file's size and times with the pointer's object ID.
     let clean = "filter.probe.clean=cat >/dev/null; echo pointer";
     f.git(&["-c", clean, "add", "-A"]);
     f.commit("pointer");
     assert_eq!(f.git(&["show", "HEAD:large.dat"]), "pointer");
     assert!(listed(&f).await.is_empty());
-    set_time(&index, now - 2 * hour);
+    set_time(&index, start);
     assert_eq!(listed(&f).await, ["Modified large.dat"]);
-    set_time(&index, now);
+    // Also when the index is later in the same second, and nanoseconds are to count.
+    let later = |ms| start + Duration::from_millis(ms);
+    f.config("gitoxide.core.useNsec", "true");
+    set_time(&index, later(500));
+    assert_eq!(listed(&f).await, ["Modified large.dat"]);
+    set_time(&index, later(1000));
     assert!(listed(&f).await.is_empty());
-    set_time(&file, now - hour);
+    set_time(&file, later(500));
     assert_eq!(listed(&f).await, ["Modified large.dat"]);
 }
 
-/// A submodule that is in conflict or has no commit has changed. Neither is a reason to say
-/// nothing about the checkout.
+/// A submodule that is in conflict, or has no commit or a staged file, has changed. That is
+/// never a reason to say nothing about the checkout.
 #[tokio::test]
-async fn a_submodule_in_conflict_or_without_a_commit_has_changed() {
+async fn a_submodule_in_conflict_without_a_commit_or_with_a_staged_file_has_changed() {
     let f = with_submodule();
     let sub = f.root().join("sub");
     assert!(listed(&f).await.is_empty());
@@ -1123,6 +1139,14 @@ async fn a_submodule_in_conflict_or_without_a_commit_has_changed() {
     assert_eq!(listed(&f).await, ["Modified sub"]);
     f.config("submodule.s.ignore", "dirty");
     assert!(listed(&f).await.is_empty());
+
+    // `untracked` hides a new file until it is staged.
+    let f = with_submodule();
+    f.config("submodule.s.ignore", "untracked");
+    f.write("sub/new.txt", "new\n");
+    assert!(listed(&f).await.is_empty());
+    git(&f.root().join("sub"), &["add", "new.txt"]);
+    assert_eq!(listed(&f).await, ["Modified sub"]);
 
     let f = with_submodule();
     git(

@@ -27,7 +27,7 @@ fn invalid<E>(_: E) -> GitReason {
 struct Limits {
     /// Larger files are compared as they are, and have no text diff, as in Git.
     file: u64,
-    /// Comparisons by content for renames. Beyond it, only equal files are paired.
+    /// From this many comparisons by content for renames, only equal files are paired.
     pairs: usize,
 }
 const LIMITS: Limits = Limits {
@@ -230,6 +230,8 @@ struct Change {
     new: Option<Kind>,
     /// The content is this staged object: the file is left out of the checkout.
     staged: Option<gix::ObjectId>,
+    /// The index doesn't have it.
+    untracked: bool,
 }
 impl Change {
     fn status(&self) -> GitChangeKind {
@@ -355,6 +357,54 @@ impl<'r> Tree<'r> {
         Ok((file, len))
     }
 
+    /// The file at `path` as it is, which was within the limit a moment ago.
+    fn bytes(&mut self, path: &BStr) -> R<Vec<u8>> {
+        let (file, len) = self.file(path)?;
+        if len > self.limits.file {
+            return Err(GitReason::GitChanged);
+        }
+        let mut bytes = Vec::new();
+        file.take(len + 1)
+            .read_to_end(&mut bytes)
+            .map_err(io_error)?;
+        if bytes.len() as u64 != len {
+            return Err(GitReason::GitChanged);
+        }
+        Ok(bytes)
+    }
+
+    /// `.gitmodules`: the file in the checkout, or else the staged one, or else HEAD's. As in gix,
+    /// whose own function has no limit; a link counts as no file.
+    fn modules(&mut self) -> R<Option<gix::submodule::File>> {
+        let path: &BStr = ".gitmodules".into();
+        let bytes = match self.metadata(path)?.filter(|meta| !meta.is_symlink()) {
+            Some(meta) if !meta.is_file() || meta.len() > self.limits.file => {
+                return Err(GitReason::Unreadable);
+            }
+            Some(_) => self.bytes(path)?,
+            None => {
+                let id = match self.index.entry_by_path(path) {
+                    Some(entry) => entry.id,
+                    None => {
+                        let head = self.repo.head_tree().map_err(invalid)?;
+                        match head.find_entry(".gitmodules") {
+                            Some(entry) => entry.object_id(),
+                            None => return Ok(None),
+                        }
+                    }
+                };
+                if self.repo.find_header(id).map_err(invalid)?.size() > self.limits.file {
+                    return Err(GitReason::Unreadable);
+                }
+                self.repo.find_blob(id).map_err(invalid)?.take_data()
+            }
+        };
+        let config = self.repo.config_snapshot();
+        gix::submodule::File::from_bytes(&bytes, None, config.plumbing())
+            .map(Some)
+            .map_err(invalid)
+    }
+
     /// What Git would store for the file at `path`, with the built-in conversions only. `kind` is
     /// what Git calls it: without `core.symlinks`, a plain file can hold a link's text.
     fn content(&mut self, path: &BStr, kind: Kind) -> R<Vec<u8>> {
@@ -366,17 +416,7 @@ impl<'r> Tree<'r> {
         if on_disk.is_symlink() {
             return self.dir.link(path).map_err(io_error);
         }
-        let (file, len) = self.file(path)?;
-        if len > self.limits.file {
-            return Err(GitReason::GitChanged); // It was smaller a moment ago.
-        }
-        let mut bytes = Vec::new();
-        file.take(len + 1)
-            .read_to_end(&mut bytes)
-            .map_err(io_error)?;
-        if bytes.len() as u64 != len {
-            return Err(GitReason::GitChanged);
-        }
+        let bytes = self.bytes(path)?;
         if kind == Kind::Link {
             return Ok(bytes);
         }
@@ -435,6 +475,7 @@ impl<'r> Tree<'r> {
                 old: Some((kind, id)),
                 new,
                 staged: None,
+                untracked: false,
             })
         };
         let Some(meta) = self.metadata(path)? else {
@@ -472,11 +513,15 @@ impl<'r> Tree<'r> {
         };
         let entry = self.index.entry_by_path(path);
         // As in Git, a file that is older than the index and matches its entry isn't read. One
-        // from the same second is: it can have been edited since.
+        // from the same second is, whatever `useNsec` says: it can have been edited since.
+        let second = gix::index::entry::stat::Options {
+            use_nsec: false,
+            ..self.stat
+        };
         let known = entry.filter(|entry| {
             let now = meta.stat();
             now.matches(&entry.stat, self.stat)
-                && !now.is_racy(self.index.timestamp(), self.stat)
+                && !now.is_racy(self.index.timestamp(), second)
                 && (entry.stat.size != 0 || entry.id.is_empty_blob())
         });
         let known = known.map(|entry| entry.id);
@@ -519,7 +564,7 @@ impl<'r> Tree<'r> {
         }
         if self.submodules.is_none() {
             let mut all = HashMap::new();
-            if let Some(modules) = self.repo.modules().map_err(invalid)? {
+            if let Some(modules) = self.modules()? {
                 for name in modules.names() {
                     // As in Git, a section without a path is no submodule.
                     if let Some(path) = modules.try_path(name).map_err(invalid)? {
@@ -557,7 +602,7 @@ impl<'r> Tree<'r> {
         };
         Ok(changes
             .iter()
-            .any(|c| ignore != Ignore::Untracked || c.old.is_some()))
+            .any(|c| ignore != Ignore::Untracked || c.old.is_some() || !c.untracked))
     }
 }
 
@@ -622,7 +667,7 @@ fn changes(checkout: &Checkout, head: gix::ObjectId) -> R<Vec<Change>> {
         changes.extend(tree.compare(path.as_ref(), kind, id)?);
         seen.insert(path);
     }
-    let mut added: BTreeMap<BString, (Kind, Option<gix::ObjectId>)> = BTreeMap::new();
+    let mut added: BTreeMap<BString, (Kind, Option<gix::ObjectId>, bool)> = BTreeMap::new();
     // Tracked files that HEAD doesn't have, also those that an ignore rule matches.
     for (entry_path, mode) in index.entries().iter().map(|e| (e.path(&index), e.mode)) {
         if seen.contains(entry_path) || mode.is_sparse() {
@@ -648,7 +693,7 @@ fn changes(checkout: &Checkout, head: gix::ObjectId) -> R<Vec<Change>> {
         } else {
             continue;
         };
-        added.insert(entry_path.to_owned(), (kind, None));
+        added.insert(entry_path.to_owned(), (kind, None, false));
     }
     let mut found = gix::dir::walk::delegate::Collect::default();
     let outcome = repo
@@ -686,20 +731,23 @@ fn changes(checkout: &Checkout, head: gix::ObjectId) -> R<Vec<Change>> {
             Some(Disk::Repository) => Kind::Repository,
             _ => continue,
         };
-        added.insert(path, (kind, None));
+        added.entry(path).or_insert((kind, None, true));
     }
     for (path, (kind, id)) in std::mem::take(&mut tree.left_out) {
         if !seen.contains(&path) && tree.metadata(path.as_ref())?.is_none() {
-            added.insert(path, (kind, Some(id)));
+            added.insert(path, (kind, Some(id), false));
         }
     }
-    changes.extend(added.into_iter().map(|(path, (kind, staged))| Change {
-        path,
-        previous: None,
-        old: None,
-        new: Some(kind),
-        staged,
-    }));
+    for (path, (kind, staged, untracked)) in added {
+        changes.push(Change {
+            path,
+            previous: None,
+            old: None,
+            new: Some(kind),
+            staged,
+            untracked,
+        });
+    }
     renames(&mut tree, &mut changes)?;
     changes.sort_by(|a, b| a.path.cmp(&b.path));
     if index_stamp(&index) != stamp {
@@ -795,11 +843,17 @@ fn renames(tree: &mut Tree<'_>, changes: &mut Vec<Change>) -> R<()> {
         });
         deleted.retain(|d| !done.contains(&d.0));
     }
-    let fits = |a: u64, b: u64| a.min(b) * 2 >= a.max(b) && a.max(b) > 0;
+    // Half in common needs a size between half and double: looked up in order, not pair by pair.
+    let fits = |size: u64| size.div_ceil(2)..=size.saturating_mul(2);
+    let sizes = |files: &[(usize, gix::ObjectId, u64)]| -> BTreeSet<u64> {
+        files.iter().map(|file| file.2).collect()
+    };
     let limit = tree.limits.file;
-    deleted.retain(|d| d.2 <= limit && added.iter().any(|a| fits(d.2, a.2)));
-    added.retain(|a| a.2 <= limit && deleted.iter().any(|d| fits(d.2, a.2)));
-    if deleted.len().saturating_mul(added.len()) <= tree.limits.pairs {
+    let (old_sizes, new_sizes) = (sizes(&deleted), sizes(&added));
+    for (files, others) in [(&mut deleted, new_sizes), (&mut added, old_sizes)] {
+        files.retain(|f| (1..=limit).contains(&f.2) && others.range(fits(f.2)).next().is_some());
+    }
+    if deleted.len().saturating_mul(added.len()) < tree.limits.pairs {
         let mut contents = Vec::new();
         for (at, id, size) in added {
             let change = &changes[at];
@@ -817,7 +871,7 @@ fn renames(tree: &mut Tree<'_>, changes: &mut Vec<Change>) -> R<()> {
         let mut scores = Vec::new();
         for (d, id, size) in deleted {
             let old = pieces(&tree.repo.find_blob(id).map_err(invalid)?.data);
-            for (a, len, new) in contents.iter().filter(|a| fits(size, a.1)) {
+            for (a, len, new) in contents.iter().filter(|a| fits(size).contains(&a.1)) {
                 let shared = |(piece, n): (&u64, &u64)| new.get(piece).map_or(0, |m| *n.min(m));
                 let score = old.iter().map(shared).sum::<u64>() * 100 / size.max(*len);
                 if score >= 50 {
