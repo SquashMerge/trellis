@@ -1,4 +1,4 @@
-use super::package_projects::{AuthoredOutcome, Overlay, Report, SkipReason, Table};
+use super::package_projects::{self, AuthoredOutcome, Overlay, Report, SkipReason, Table};
 use super::profiles::{self, Rules, Target};
 use super::tsconfig;
 use super::worktree::{RetainedInputs, RootInput};
@@ -358,4 +358,1136 @@ fn c16_inheritance_typescript_oracle() {
 #[ignore = "strict real-producer evidence: requires scip-typescript 0.4.0 and TypeScript 5.9.3"]
 fn c16_inheritance_typescript_oracle_strict() {
     run_c16_oracle(true);
+}
+
+fn planner_inputs(files: &[(&str, &str)]) -> RetainedInputs {
+    RetainedInputs {
+        config: files
+            .iter()
+            .map(|(path, text)| RootInput {
+                path: (*path).into(),
+                bytes: text.as_bytes().to_vec(),
+            })
+            .collect(),
+        dependencies: vec![],
+    }
+}
+
+fn planner_authored(
+    inputs: &RetainedInputs,
+    workspace: &Path,
+    choice: Option<super::settings::TsProject>,
+) -> (Rules, super::settings::Setting, super::settings::Setting) {
+    let row = profiles::row(
+        Target::Real(ProducerName::ScipTypescript),
+        TrustProfile::Trusted,
+    )
+    .unwrap();
+    let mut rules = profiles::rules(&row);
+    let project = tsconfig::apply(&mut rules, inputs, workspace, choice).unwrap();
+    let references = tsconfig::references(inputs, &project).unwrap();
+    tsconfig::cover_entry_projects(&mut rules, inputs, &project, &references).unwrap();
+    (rules, project, references)
+}
+
+fn planner_prepare(inputs: &RetainedInputs, workspace: &Path) -> package_projects::Plan {
+    let (rules, project, references) = planner_authored(inputs, workspace, None);
+    let retained_before = inputs.clone();
+    let authored_before = rules.clone();
+    let plan = package_projects::prepare(inputs, &rules, &project, &references, workspace, "0.4.0")
+        .unwrap();
+    assert_eq!(*inputs, retained_before);
+    assert_eq!(rules, authored_before);
+    plan
+}
+
+fn planner_file(workspace: &Path, path: &str, text: &str) {
+    c16_write(
+        workspace,
+        &RootInput {
+            path: path.into(),
+            bytes: text.as_bytes().to_vec(),
+        },
+    );
+}
+
+fn planner_overlay<'a>(plan: &'a package_projects::Plan, path: &str) -> &'a [u8] {
+    &plan
+        .overlay
+        .iter()
+        .find(|file| file.entry.to == path)
+        .unwrap_or_else(|| panic!("missing overlay {path}: {:?}", plan.overlay))
+        .bytes
+}
+
+#[test]
+fn c03_table_configs_exclude_nonmember_configs() {
+    let workspace = tempfile::tempdir().unwrap();
+    for (path, text) in [
+        ("package.json", r#"{"workspaces":["packages/*"]}"#),
+        ("tsconfig.json", r#"{"include":["root.ts"]}"#),
+        ("root.ts", "export const root = 1;\n"),
+        ("packages/a/package.json", r#"{"name":"a"}"#),
+        (
+            "packages/a/tsconfig.json",
+            r#"{"extends":"../../scripts/tsconfig.json","include":["src"]}"#,
+        ),
+        ("packages/a/src/index.ts", "export const member = 1;\n"),
+        (
+            "scripts/tsconfig.json",
+            r#"{"compilerOptions":{"strict":true}}"#,
+        ),
+        ("scripts/check.ts", "export const check = true;\n"),
+    ] {
+        planner_file(workspace.path(), path, text);
+    }
+    let capture = crate::capture::Capture::admit(
+        &crate::model::IndexOptions::new(workspace.path().to_owned()),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        &|_| {},
+    )
+    .unwrap();
+    assert!(
+        capture
+            .files
+            .iter()
+            .any(|file| file.path == "scripts/check.ts")
+    );
+    let config = capture
+        .admitted_inputs()
+        .filter_map(|(path, bytes)| {
+            let relative = path.strip_prefix(capture.physical_root()).ok()?.to_str()?;
+            let bytes = bytes?;
+            (relative.ends_with("package.json") || relative.ends_with("tsconfig.json")).then(|| {
+                RootInput {
+                    path: relative.into(),
+                    bytes: bytes.to_vec(),
+                }
+            })
+        })
+        .collect();
+    let inputs = RetainedInputs {
+        config,
+        dependencies: vec![],
+    };
+    assert!(
+        inputs
+            .config
+            .iter()
+            .any(|file| file.path == "scripts/tsconfig.json")
+    );
+    let plan = planner_prepare(&inputs, workspace.path());
+    assert_eq!(plan.candidates, ["packages/a"]);
+    assert!(plan.skipped.is_empty());
+    assert_eq!(plan.table().configs, ["packages/a/tsconfig.json"]);
+    assert_eq!(
+        plan.charged_configs,
+        std::collections::BTreeSet::from(["packages/a/tsconfig.json".into()])
+    );
+}
+
+#[test]
+fn c21_workspace_declarations_and_unreadable_reporting() {
+    for (declaration_path, declaration) in [
+        (
+            "package.json",
+            r#"{"workspaces":["packages/**","!packages/excluded"]}"#,
+        ),
+        (
+            "package.json",
+            r#"{"workspaces":{"packages":["packages/**","!packages/excluded"]}}"#,
+        ),
+        (
+            "pnpm-workspace.yaml",
+            "packages:\n  - packages/**\n  - '!packages/excluded'\n",
+        ),
+    ] {
+        let workspace = tempfile::tempdir().unwrap();
+        let inputs = planner_inputs(&[
+            ("tsconfig.json", "{}"),
+            (declaration_path, declaration),
+            ("packages/a/package.json", "{broken"),
+            ("packages/a/tsconfig.json", "{}"),
+            ("packages/a/nested/package.json", "{}"),
+        ]);
+        // A captured, unusable manifest is still an ownership boundary.
+        let mut inputs = inputs;
+        inputs.config.last_mut().unwrap().bytes = crate::skipped_config::PLACEHOLDER.to_vec();
+        inputs.config.extend(
+            planner_inputs(&[
+                ("packages/a/nested/tsconfig.json", "{broken"),
+                ("packages/excluded/package.json", "{}"),
+                ("packages/excluded/tsconfig.json", "{}"),
+                ("packages/no-manifest/tsconfig.json", "{}"),
+            ])
+            .config,
+        );
+        let plan = planner_prepare(&inputs, workspace.path());
+        assert_eq!(plan.members, ["packages/a", "packages/a/nested"]);
+        assert_eq!(plan.candidates, ["packages/a"]);
+        assert_eq!(plan.skipped[0].reason, SkipReason::Config);
+        assert_eq!(
+            package_projects::owner(&plan.members, "packages/a/nested/src/index.ts"),
+            Some("packages/a/nested")
+        );
+        assert_eq!(
+            package_projects::owner(&plan.members, "packages/ab/index.ts"),
+            None
+        );
+        assert!(plan.reason.is_none());
+    }
+    for (path, bytes) in [
+        ("package.json", r#"{"workspaces":7}"#.to_owned()),
+        ("package.json", "{broken".into()),
+        ("pnpm-workspace.yaml", "packages: [\n".into()),
+        ("pnpm-workspace.yaml", "packages:\n  - &anchor x\n".into()),
+        (
+            "package.json",
+            json!({"workspaces": vec!["packages/*"; 257]}).to_string(),
+        ),
+        (
+            "package.json",
+            json!({"workspaces": ["a".repeat(513)]}).to_string(),
+        ),
+    ] {
+        let workspace = tempfile::tempdir().unwrap();
+        let inputs = planner_inputs(&[
+            ("tsconfig.json", "{}"),
+            (path, &bytes),
+            ("packages/a/package.json", "{}"),
+            ("packages/a/tsconfig.json", "{}"),
+        ]);
+        let plan = planner_prepare(&inputs, workspace.path());
+        assert!(plan.members.is_empty(), "{path}: {bytes}");
+        assert!(plan.candidates.is_empty());
+        assert!(plan.reason.as_deref().unwrap().contains("cannot be read"));
+        assert!(plan.charged_configs.is_empty());
+    }
+}
+
+#[test]
+fn c03_package_references_follow_listed_order_and_exact_eligibility() {
+    let workspace = tempfile::tempdir().unwrap();
+    let inputs = planner_inputs(&[
+        ("package.json", r#"{"workspaces":["packages/*"]}"#),
+        (
+            "tsconfig.json",
+            r#"{"references":[{"path":"packages/a/tsconfig.build.json"}]}"#,
+        ),
+        ("packages/a/package.json", "{}"),
+        ("packages/a/tsconfig.build.json", "{}"),
+        (
+            "packages/a/tsconfig.json",
+            r#"{"references":[{"path":"./tsconfig.first.json"},{"path":"./tsconfig.second.json"},{"path":"../b"}]}"#,
+        ),
+        (
+            "packages/a/tsconfig.first.json",
+            r#"{"references":[{"path":"./tsconfig.json"},{"path":"./tsconfig.shared.json"}]}"#,
+        ),
+        ("packages/a/tsconfig.shared.json", "{}"),
+        ("packages/a/tsconfig.second.json", "{broken"),
+        ("packages/b/package.json", "{}"),
+    ]);
+    let plan = planner_prepare(&inputs, workspace.path());
+    assert_eq!(
+        plan.slots,
+        ["packages/a"],
+        "an authored sibling config must not exclude the own config"
+    );
+    assert_eq!(plan.skipped[0].reason, SkipReason::Config);
+    assert_eq!(plan.charged_configs.len(), 4);
+    assert!(!plan.charged_configs.contains("packages/b/tsconfig.json"));
+    assert!(
+        !plan
+            .charged_configs
+            .contains("packages/a/tsconfig.build.json")
+    );
+    let mut valid = inputs.clone();
+    valid
+        .config
+        .iter_mut()
+        .find(|file| file.path == "packages/a/tsconfig.second.json")
+        .unwrap()
+        .bytes =
+        br#"{"references":[{"path":"./tsconfig.shared.json"},{"path":"./tsconfig.shared.json"}]}"#
+            .to_vec();
+    let plan = planner_prepare(&valid, workspace.path());
+    assert_eq!(
+        plan.candidates,
+        ["packages/a"],
+        "a reference to another member with no config is ignored"
+    );
+    assert_eq!(plan.charged_configs.len(), 4);
+    for reference in [
+        "../../scripts",
+        "./tsconfig.absent.json",
+        "../../../../outside",
+        "/outside/tsconfig.json",
+    ] {
+        let mut invalid = valid.clone();
+        invalid
+            .config
+            .iter_mut()
+            .find(|file| file.path == "packages/a/tsconfig.json")
+            .unwrap()
+            .bytes = json!({"references":[{"path":"./tsconfig.first.json"},{"path":reference}]})
+            .to_string()
+            .into_bytes();
+        let plan = planner_prepare(&invalid, workspace.path());
+        assert_eq!(plan.skipped[0].reason, SkipReason::Reference, "{reference}");
+        assert!(
+            plan.charged_configs
+                .contains("packages/a/tsconfig.shared.json"),
+            "earlier references must be charged before the later failure"
+        );
+    }
+    let mut authored_own = valid;
+    authored_own
+        .config
+        .iter_mut()
+        .find(|file| file.path == "tsconfig.json")
+        .unwrap()
+        .bytes = br#"{"references":[{"path":"packages/a"}]}"#.to_vec();
+    // The authored traversal has a different policy: make its child valid and reference-free.
+    authored_own
+        .config
+        .iter_mut()
+        .find(|file| file.path == "packages/a/tsconfig.json")
+        .unwrap()
+        .bytes = b"{}".to_vec();
+    assert!(
+        planner_prepare(&authored_own, workspace.path())
+            .slots
+            .is_empty()
+    );
+}
+
+#[test]
+fn c16_package_entry_widening_stays_local_to_each_project() {
+    let workspace = tempfile::tempdir().unwrap();
+    let inputs = planner_inputs(&[
+        ("package.json", r#"{"workspaces":["packages/*"]}"#),
+        ("tsconfig.json", "{}"),
+        ("packages/a/package.json", "{}"),
+        (
+            "packages/a/tsconfig.json",
+            r#"{"files":["src/entry.ts"],"include":["types/**/*.d.ts"],"references":[{"path":"./tsconfig.child.json"}],"compilerOptions":{"baseUrl":"./config"}}"#,
+        ),
+        (
+            "packages/a/tsconfig.child.json",
+            r#"{"extends":"./tsconfig.json","files":[]}"#,
+        ),
+    ]);
+    let plan = planner_prepare(&inputs, workspace.path());
+    assert_eq!(plan.candidates, ["packages/a"]);
+    let parent: Value =
+        serde_json::from_slice(planner_overlay(&plan, "packages/a/tsconfig.json")).unwrap();
+    let child: Value =
+        serde_json::from_slice(planner_overlay(&plan, "packages/a/tsconfig.child.json")).unwrap();
+    assert_eq!(parent["include"], json!(["types/**/*.d.ts", "**/*"]));
+    assert_eq!(parent["files"], json!(["src/entry.ts"]));
+    assert_eq!(
+        parent["references"],
+        json!([{"path":"./tsconfig.child.json"}])
+    );
+    assert_eq!(parent["compilerOptions"]["baseUrl"], "./config");
+    assert_eq!(
+        child,
+        json!({"extends":"./tsconfig.json","files":[],"include":["types/**/*.d.ts"]})
+    );
+}
+
+#[test]
+fn c15_package_presets_preserve_origin_layout_and_failures() {
+    use std::os::unix::fs::symlink;
+    let workspace = tempfile::tempdir().unwrap();
+    let inputs = planner_inputs(&[
+        ("package.json", r#"{"workspaces":["packages/*"]}"#),
+        ("tsconfig.json", "{}"),
+        ("packages/a/package.json", "{}"),
+        ("packages/a/tsconfig.json", r#"{"extends":"preset"}"#),
+        ("packages/b/package.json", "{}"),
+        ("packages/b/tsconfig.json", r#"{"extends":"preset"}"#),
+    ]);
+    planner_file(
+        workspace.path(),
+        "packages/a/node_modules/preset/tsconfig.json",
+        r#"{"compilerOptions":{"target":"es2020"}}"#,
+    );
+    planner_file(
+        workspace.path(),
+        "packages/b/node_modules/preset/tsconfig.json",
+        r#"{"compilerOptions":{"target":"es2022"}}"#,
+    );
+    let plan = planner_prepare(&inputs, workspace.path());
+    assert_eq!(plan.candidates, ["packages/a", "packages/b"]);
+    assert!(
+        plan.replaces.is_empty(),
+        "preset lookup must not rewrite captured configs"
+    );
+    assert_ne!(
+        planner_overlay(&plan, "packages/a/node_modules/preset/tsconfig.json"),
+        planner_overlay(&plan, "packages/b/node_modules/preset/tsconfig.json")
+    );
+    let frozen = plan.clone();
+    planner_file(
+        workspace.path(),
+        "packages/a/node_modules/preset/tsconfig.json",
+        "{}",
+    );
+    assert_eq!(plan, frozen);
+    assert_ne!(
+        planner_prepare(&inputs, workspace.path()).overlay,
+        frozen.overlay
+    );
+
+    let workspace = tempfile::tempdir().unwrap();
+    let inputs = planner_inputs(&[
+        ("package.json", r#"{"workspaces":["packages/*"]}"#),
+        ("tsconfig.json", "{}"),
+        ("packages/a/package.json", "{}"),
+        (
+            "packages/a/tsconfig.json",
+            r#"{"extends":"../../configs/tsconfig.json"}"#,
+        ),
+        ("configs/tsconfig.json", r#"{"extends":"preset/node"}"#),
+    ]);
+    planner_file(
+        workspace.path(),
+        "node_modules/preset/package.json",
+        r#"{"exports":{"./node":"./configs/node.json"}}"#,
+    );
+    planner_file(
+        workspace.path(),
+        "node_modules/preset/configs/node.json",
+        r#"{"compilerOptions":{"baseUrl":"./relative"}}"#,
+    );
+    let plan = planner_prepare(&inputs, workspace.path());
+    assert_eq!(plan.candidates, ["packages/a"]);
+    assert!(
+        !plan
+            .table()
+            .configs
+            .contains(&"configs/tsconfig.json".into())
+    );
+    let forward: Value =
+        serde_json::from_slice(planner_overlay(&plan, "node_modules/preset/node.json")).unwrap();
+    assert_eq!(forward["extends"], "./configs/node.json");
+    assert_eq!(
+        planner_overlay(&plan, "node_modules/preset/configs/node.json"),
+        br#"{"compilerOptions":{"baseUrl":"./relative"}}"#
+    );
+
+    let workspace = tempfile::tempdir().unwrap();
+    let inputs = planner_inputs(&[
+        ("package.json", r#"{"workspaces":["packages/*"]}"#),
+        ("tsconfig.json", "{}"),
+        ("packages/a/package.json", "{}"),
+        (
+            "packages/a/tsconfig.json",
+            r#"{"extends":["preset","../../node_modules/preset/relative.json"]}"#,
+        ),
+    ]);
+    let real = "node_modules/.pnpm/preset/node_modules/preset";
+    planner_file(
+        workspace.path(),
+        &format!("{real}/tsconfig.json"),
+        r#"{"extends":"dep","compilerOptions":{"baseUrl":"./npm-origin"}}"#,
+    );
+    planner_file(
+        workspace.path(),
+        &format!("{real}/relative.json"),
+        r#"{"extends":"dep","compilerOptions":{"baseUrl":"./lexical-origin"}}"#,
+    );
+    planner_file(
+        workspace.path(),
+        "node_modules/.pnpm/preset/node_modules/dep/tsconfig.json",
+        r#"{"compilerOptions":{"strict":true}}"#,
+    );
+    planner_file(
+        workspace.path(),
+        "node_modules/dep/tsconfig.json",
+        r#"{"compilerOptions":{"strict":false}}"#,
+    );
+    symlink(
+        ".pnpm/preset/node_modules/preset",
+        workspace.path().join("node_modules/preset"),
+    )
+    .unwrap();
+    let plan = planner_prepare(&inputs, workspace.path());
+    assert_eq!(plan.candidates, ["packages/a"]);
+    let npm: Value =
+        serde_json::from_slice(planner_overlay(&plan, &format!("{real}/tsconfig.json"))).unwrap();
+    let lexical: Value =
+        serde_json::from_slice(planner_overlay(&plan, "node_modules/preset/relative.json"))
+            .unwrap();
+    assert_eq!(npm["compilerOptions"]["baseUrl"], "./npm-origin");
+    assert_eq!(lexical["compilerOptions"]["baseUrl"], "./lexical-origin");
+    assert_eq!(
+        planner_overlay(
+            &plan,
+            "node_modules/.pnpm/preset/node_modules/dep/tsconfig.json"
+        ),
+        br#"{"compilerOptions":{"strict":true}}"#
+    );
+    assert_eq!(
+        planner_overlay(&plan, "node_modules/dep/tsconfig.json"),
+        br#"{"compilerOptions":{"strict":false}}"#
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(planner_overlay(
+            &plan,
+            "node_modules/preset/tsconfig.json"
+        ))
+        .unwrap()["extends"],
+        "../.pnpm/preset/node_modules/preset/tsconfig.json"
+    );
+
+    for kind in [
+        "missing",
+        "invalid-nearest",
+        "outside-nearest",
+        "foreign-nearest",
+        "workspace",
+        "missing-base",
+        "cycle",
+        "files",
+        "probes",
+        "bytes",
+    ] {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let mut inputs = planner_inputs(&[
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            ("tsconfig.json", "{}"),
+            ("packages/a/package.json", "{}"),
+            ("packages/a/tsconfig.json", r#"{"extends":"preset"}"#),
+        ]);
+        let nearest = workspace.path().join("packages/a/node_modules/preset");
+        match kind {
+            "missing" => {}
+            "invalid-nearest" => {
+                planner_file(workspace.path(), "node_modules/preset/tsconfig.json", "{}");
+                planner_file(
+                    workspace.path(),
+                    "packages/a/node_modules/preset/tsconfig.json",
+                    "{broken",
+                );
+            }
+            "outside-nearest" | "foreign-nearest" | "workspace" => {
+                planner_file(workspace.path(), "node_modules/preset/tsconfig.json", "{}");
+                let target = if kind == "workspace" {
+                    planner_file(workspace.path(), "packages/preset/tsconfig.json", "{}");
+                    inputs
+                        .config
+                        .extend(planner_inputs(&[("packages/preset/package.json", "{}")]).config);
+                    workspace.path().join("packages/preset")
+                } else if kind == "foreign-nearest" {
+                    planner_file(
+                        workspace.path(),
+                        "foreign/node_modules/preset/tsconfig.json",
+                        "{}",
+                    );
+                    inputs.config.extend(
+                        planner_inputs(&[("foreign/tsconfig.json", r#"{"extends":"preset"}"#)])
+                            .config,
+                    );
+                    inputs
+                        .config
+                        .iter_mut()
+                        .find(|file| file.path == "packages/a/tsconfig.json")
+                        .unwrap()
+                        .bytes =
+                        br#"{"extends":["../../foreign/tsconfig.json","preset"]}"#.to_vec();
+                    workspace.path().join("foreign/node_modules/preset")
+                } else {
+                    planner_file(outside.path(), "tsconfig.json", "{}");
+                    outside.path().to_owned()
+                };
+                fs::create_dir_all(nearest.parent().unwrap()).unwrap();
+                symlink(target, &nearest).unwrap();
+            }
+            "missing-base" => {
+                inputs.config.last_mut().unwrap().bytes =
+                    br#"{"extends":"../../missing/tsconfig.json"}"#.to_vec()
+            }
+            "cycle" => planner_file(
+                workspace.path(),
+                "packages/a/node_modules/preset/tsconfig.json",
+                r#"{"extends":"./tsconfig.json"}"#,
+            ),
+            "files" => {
+                for number in 0..17 {
+                    let path = if number == 0 {
+                        "tsconfig.json".into()
+                    } else {
+                        format!("{number}.json")
+                    };
+                    let text = if number == 16 {
+                        "{}".into()
+                    } else {
+                        json!({"extends":format!("./{}.json",number+1)}).to_string()
+                    };
+                    planner_file(
+                        workspace.path(),
+                        &format!("packages/a/node_modules/preset/{path}"),
+                        &text,
+                    );
+                }
+            }
+            "probes" => {
+                let paths: Vec<_> = (0..257).map(|n| format!("./absent-{n}.json")).collect();
+                planner_file(
+                    workspace.path(),
+                    "packages/a/node_modules/preset/package.json",
+                    &json!({"exports":{".":paths}}).to_string(),
+                );
+            }
+            "bytes" => planner_file(
+                workspace.path(),
+                "packages/a/node_modules/preset/tsconfig.json",
+                &" ".repeat(tsconfig::MAX_FILE_BYTES as usize + 1),
+            ),
+            _ => unreachable!(),
+        }
+        let plan = planner_prepare(&inputs, workspace.path());
+        assert!(plan.candidates.is_empty(), "{kind}: {plan:?}");
+        assert!(plan.overlay.is_empty(), "{kind}");
+        assert_eq!(plan.skipped.len(), 1, "{kind}");
+        let expected = match kind {
+            "missing-base" => SkipReason::Config,
+            "files" | "probes" | "bytes" => SkipReason::Limit,
+            _ => SkipReason::Preset,
+        };
+        assert_eq!(
+            plan.skipped[0].reason, expected,
+            "{kind}: {:?}",
+            plan.skipped
+        );
+    }
+}
+
+#[test]
+fn overlay_conflict_keeps_prior_entries() {
+    let file = |path: &str, bytes: &[u8]| RootInput {
+        path: path.into(),
+        bytes: bytes.to_vec(),
+    };
+    let mut accepted = BTreeMap::new();
+    package_projects::adopt_overlay(
+        &mut accepted,
+        &[file("node_modules/preset/tsconfig.json", b"{}")],
+        32,
+    )
+    .unwrap();
+    let before = accepted.clone();
+    package_projects::adopt_overlay(
+        &mut accepted,
+        &[file("node_modules/preset/tsconfig.json", b"{}")],
+        32,
+    )
+    .unwrap();
+    assert_eq!(accepted, before);
+    let error = package_projects::adopt_overlay(
+        &mut accepted,
+        &[
+            file("node_modules/new/tsconfig.json", b"{}"),
+            file("node_modules/preset/tsconfig.json", b"[]"),
+        ],
+        32,
+    )
+    .unwrap_err();
+    assert_eq!(error.reason, SkipReason::Preset);
+    assert_eq!(accepted, before, "the entire later package must roll back");
+    let error = package_projects::adopt_overlay(
+        &mut accepted,
+        &[file("node_modules/new/tsconfig.json", &[b' '; 32])],
+        32,
+    )
+    .unwrap_err();
+    assert_eq!(error.reason, SkipReason::Limit);
+    assert_eq!(accepted, before);
+    assert_eq!(package_projects::MAX_OVERLAY_BYTES, 16 * 1024 * 1024);
+}
+
+#[test]
+fn c18_slots_config_budget_and_merged_skip_report() {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut inputs = planner_inputs(&[
+        ("package.json", r#"{"workspaces":["packages/*"]}"#),
+        ("tsconfig.json", "{}"),
+    ]);
+    for number in 0..257 {
+        inputs.config.push(RootInput {
+            path: format!("packages/p{number:03}/package.json"),
+            bytes: b"{}".to_vec(),
+        });
+        inputs.config.push(RootInput {
+            path: format!("packages/p{number:03}/tsconfig.json"),
+            bytes: if number == 0 {
+                b"{broken".to_vec()
+            } else {
+                b"{}".to_vec()
+            },
+        });
+    }
+    let plan = planner_prepare(&inputs, workspace.path());
+    assert_eq!(plan.slots.len(), 256);
+    assert_eq!(plan.candidates.len(), 255);
+    assert!(!plan.slots.contains(&"packages/p256".into()));
+    assert_eq!(
+        plan.skipped
+            .iter()
+            .map(|skip| skip.reason)
+            .collect::<Vec<_>>(),
+        [SkipReason::Config, SkipReason::Limit]
+    );
+    assert_eq!(plan.charged_configs.len(), 256);
+    assert_eq!(plan.skipped_configs.len(), 1);
+    assert_eq!(plan.table().configs_left, 255);
+    assert!(!plan.charged_configs.contains("packages/p256/tsconfig.json"));
+
+    let mut bounded = planner_inputs(&[
+        ("package.json", r#"{"workspaces":["packages/*"]}"#),
+        ("tsconfig.json", "{}"),
+        ("packages/a/package.json", "{}"),
+        ("packages/b/package.json", "{}"),
+        ("packages/b/tsconfig.json", "{}"),
+    ]);
+    let refs: Vec<_> = (0..256)
+        .map(|n| json!({"path":format!("./tsconfig.{n:03}.json")}))
+        .collect();
+    bounded.config.push(RootInput {
+        path: "packages/a/tsconfig.json".into(),
+        bytes: json!({"references":refs}).to_string().into_bytes(),
+    });
+    for number in 0..256 {
+        bounded.config.push(RootInput {
+            path: format!("packages/a/tsconfig.{number:03}.json"),
+            bytes: b"{}".to_vec(),
+        });
+    }
+    let plan = planner_prepare(&bounded, workspace.path());
+    assert!(plan.candidates.is_empty());
+    assert_eq!(plan.charged_configs.len(), 256);
+    assert!(
+        !plan
+            .charged_configs
+            .contains("packages/a/tsconfig.255.json")
+    );
+    assert!(!plan.charged_configs.contains("packages/b/tsconfig.json"));
+    assert_eq!(plan.table().configs_left, 0);
+    assert!(
+        plan.skipped
+            .iter()
+            .all(|skip| skip.reason == SkipReason::Limit)
+    );
+
+    let mut all_skipped = planner_inputs(&[
+        ("package.json", r#"{"workspaces":["packages/*"]}"#),
+        ("tsconfig.json", "{}"),
+    ]);
+    for number in 0..21 {
+        all_skipped.config.push(RootInput {
+            path: format!("packages/p{number:02}/package.json"),
+            bytes: b"{}".to_vec(),
+        });
+        all_skipped.config.push(RootInput {
+            path: format!("packages/p{number:02}/tsconfig.json"),
+            bytes: b"{broken".to_vec(),
+        });
+    }
+    let plan = planner_prepare(&all_skipped, workspace.path());
+    assert!(plan.candidates.is_empty());
+    let summary = plan.summary(None);
+    assert_eq!(summary.configs, 21);
+    assert_eq!(summary.skip_totals[&SkipReason::Config], 21);
+    assert_eq!(summary.skipped.len(), 20);
+    assert_eq!(summary.skipped.last().unwrap().path, "packages/p19");
+    assert_eq!(plan.setting_value()["skipTotals"]["config"], 21);
+    let report = Report {
+        version: 1,
+        authored: AuthoredOutcome::Documents,
+        tried: 1,
+        configs: 2,
+        nothing_to_add: 0,
+        ran: vec![],
+        skipped: vec![("packages/z".into(), SkipReason::Preset, "é".repeat(300))],
+    };
+    let merged = plan.summary(Some(&report));
+    assert_eq!(merged.skip_totals[&SkipReason::Preset], 1);
+    assert_eq!(merged.configs, 23);
+    let empty = package_projects::Plan::default().summary(Some(&report));
+    assert_eq!(empty.skipped[0].detail.chars().count(), 200);
+}
+
+#[test]
+fn c15_later_package_conflict_is_transactional_and_equal_presets_coalesce() {
+    use std::os::unix::fs::symlink;
+    let workspace = tempfile::tempdir().unwrap();
+    let mut inputs = planner_inputs(&[
+        ("package.json", r#"{"workspaces":["packages/*"]}"#),
+        ("tsconfig.json", "{}"),
+        ("packages/a/package.json", "{}"),
+        ("packages/a/tsconfig.json", r#"{"extends":"preset"}"#),
+        ("packages/b/package.json", "{}"),
+        ("packages/b/tsconfig.json", r#"{"extends":"preset"}"#),
+    ]);
+    planner_file(
+        workspace.path(),
+        "node_modules/.pnpm/preset/node_modules/preset/tsconfig.json",
+        r#"{"extends":"dep"}"#,
+    );
+    planner_file(
+        workspace.path(),
+        "node_modules/.pnpm/preset/node_modules/dep/tsconfig.json",
+        r#"{"compilerOptions":{"strict":true}}"#,
+    );
+    planner_file(
+        workspace.path(),
+        "node_modules/dep/tsconfig.json",
+        r#"{"compilerOptions":{"strict":false}}"#,
+    );
+    symlink(
+        ".pnpm/preset/node_modules/preset",
+        workspace.path().join("node_modules/preset"),
+    )
+    .unwrap();
+    let coalesced = planner_prepare(&inputs, workspace.path());
+    assert_eq!(coalesced.candidates, ["packages/a", "packages/b"]);
+    assert_eq!(coalesced.overlay.len(), 3);
+    let mut earlier = inputs.clone();
+    earlier
+        .config
+        .retain(|file| file.path != "packages/b/tsconfig.json");
+    let earlier = planner_prepare(&earlier, workspace.path());
+    assert_eq!(earlier.overlay, coalesced.overlay);
+    inputs
+        .config
+        .iter_mut()
+        .find(|file| file.path == "packages/b/tsconfig.json")
+        .unwrap()
+        .bytes = br#"{"extends":"../../node_modules/preset/tsconfig.json"}"#.to_vec();
+    let conflict = planner_prepare(&inputs, workspace.path());
+    assert_eq!(conflict.candidates, ["packages/a"]);
+    assert_eq!(conflict.skipped[0].path, "packages/b");
+    assert_eq!(conflict.skipped[0].reason, SkipReason::Preset);
+    assert_eq!(conflict.overlay, earlier.overlay);
+    assert_eq!(conflict.table().configs_left, 255);
+}
+
+#[test]
+fn c15_captured_bases_reached_from_presets_and_export_fallback() {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut inputs = planner_inputs(&[
+        ("package.json", r#"{"workspaces":["packages/*"]}"#),
+        ("tsconfig.json", "{}"),
+        ("packages/a/package.json", "{}"),
+        ("packages/a/tsconfig.json", r#"{"extends":"preset"}"#),
+        ("configs/tsconfig.json", r#"{"extends":"dep"}"#),
+    ]);
+    planner_file(
+        workspace.path(),
+        "node_modules/preset/tsconfig.json",
+        r#"{"extends":"../../configs/tsconfig.json"}"#,
+    );
+    planner_file(
+        workspace.path(),
+        "node_modules/dep/tsconfig.json",
+        r#"{"compilerOptions":{"strict":true}}"#,
+    );
+    // The nearest package exists but exports no config for the requested name. Like #1986,
+    // this passes outward rather than trying its unexported file.
+    planner_file(
+        workspace.path(),
+        "packages/a/node_modules/preset/package.json",
+        r#"{"exports":{"./other":"./other.json"}}"#,
+    );
+    planner_file(
+        workspace.path(),
+        "packages/a/node_modules/preset/tsconfig.json",
+        "{broken",
+    );
+    let plan = planner_prepare(&inputs, workspace.path());
+    assert_eq!(plan.candidates, ["packages/a"]);
+    assert_eq!(plan.charged_configs.len(), 1);
+    assert_eq!(plan.table().configs, ["packages/a/tsconfig.json"]);
+    assert_eq!(plan.overlay.len(), 2);
+    assert_eq!(
+        planner_overlay(&plan, "node_modules/preset/tsconfig.json"),
+        br#"{"extends":"../../configs/tsconfig.json"}"#
+    );
+    inputs
+        .config
+        .iter_mut()
+        .find(|file| file.path == "configs/tsconfig.json")
+        .unwrap()
+        .bytes = br#"{"extends":"preset"}"#.to_vec();
+    let cycle = planner_prepare(&inputs, workspace.path());
+    assert_eq!(cycle.skipped[0].reason, SkipReason::Config);
+    assert!(cycle.overlay.is_empty());
+    inputs
+        .config
+        .retain(|file| file.path != "configs/tsconfig.json");
+    let missing = planner_prepare(&inputs, workspace.path());
+    assert_eq!(missing.skipped[0].reason, SkipReason::Config);
+}
+
+struct PlannerSource(RetainedInputs);
+
+impl super::worktree::RetainedSource for PlannerSource {
+    fn each_document(
+        &self,
+        visit: &mut dyn FnMut(&str, Vec<u8>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        visit("root.ts", b"export const root = 1;\n".to_vec())?;
+        visit("root.js", b"export const root = 1;\n".to_vec())
+    }
+
+    fn components(&self) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
+        let present = |files: &[RootInput]| {
+            files.iter().map(|file| json!({
+            "path": file.path, "type": "present", "bytes": hex::encode(&file.bytes), "byteLength": file.bytes.len(),
+        })).collect()
+        };
+        Ok((present(&self.0.config), present(&self.0.dependencies)))
+    }
+}
+
+fn planner_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut result = BTreeMap::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                result.insert(
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_owned(),
+                    fs::read(path).unwrap(),
+                );
+            }
+        }
+    }
+    result
+}
+
+#[test]
+fn c08_no_candidate_planning_preserves_stock_materialization_and_command() {
+    use super::detect::{self, Declared, Environment};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let toolchain = tempfile::tempdir().unwrap();
+    let launcher = toolchain
+        .path()
+        .join("node_modules/@sourcegraph/scip-typescript/dist/src/main.js");
+    planner_file(
+        toolchain.path(),
+        "node_modules/@sourcegraph/scip-typescript/package.json",
+        r#"{"name":"@sourcegraph/scip-typescript","version":"0.4.0"}"#,
+    );
+    planner_file(
+        toolchain.path(),
+        "node_modules/@sourcegraph/scip-typescript/dist/src/main.js",
+        "// not executed\n",
+    );
+    fs::create_dir(toolchain.path().join("bin")).unwrap();
+    symlink(&launcher, toolchain.path().join("bin/scip-typescript")).unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    // Detection reads the native magic and hash only; this fixture must never be executed.
+    fs::write(
+        toolchain.path().join("bin/node"),
+        [0x7f, b'E', b'L', b'F', 0, 0, 0, 0],
+    )
+    .unwrap();
+    fs::set_permissions(
+        toolchain.path().join("bin/node"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let declared = Declared::new(&Environment {
+        path: toolchain.path().join("bin").to_str().unwrap().into(),
+        home: toolchain.path().join("home").to_str().unwrap().into(),
+        ..Environment::default()
+    })
+    .unwrap();
+    let target = Target::Real(ProducerName::ScipTypescript);
+    let pin = target.pin().unwrap();
+    let resolution = detect::resolve_base(target, &pin, &declared, None, None).unwrap();
+    assert_eq!(resolution.verification.observed, "0.4.0");
+    let row = profiles::row(target, TrustProfile::Trusted).unwrap();
+    for case in [
+        "typescript",
+        "javascript",
+        "widening",
+        "preset",
+        "generated",
+        "explicit-generated",
+        "missing-preset",
+        "all-skipped",
+    ] {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut inputs = planner_inputs(&[("package.json", r#"{"workspaces":["packages/*"]}"#)]);
+        let config = match case {
+            "typescript" | "all-skipped" => Some(("tsconfig.json", r#"{"include":["root.ts"]}"#)),
+            "javascript" => Some(("jsconfig.json", r#"{"include":["root.js"]}"#)),
+            "widening" => Some(("tsconfig.json", r#"{"files":["root.ts"]}"#)),
+            "explicit-generated" => Some(("tsconfig.json", r#"{"files":["root.ts"]}"#)),
+            "missing-preset" => Some(("tsconfig.json", r#"{"extends":"missing"}"#)),
+            "preset" => {
+                planner_file(
+                    workspace.path(),
+                    "node_modules/preset/tsconfig.json",
+                    r#"{"compilerOptions":{"strict":true}}"#,
+                );
+                Some(("tsconfig.json", r#"{"extends":"preset"}"#))
+            }
+            "generated" => None,
+            _ => unreachable!(),
+        };
+        if let Some((path, text)) = config {
+            inputs.config.extend(planner_inputs(&[(path, text)]).config);
+        }
+        if matches!(
+            case,
+            "all-skipped" | "generated" | "explicit-generated" | "missing-preset"
+        ) {
+            inputs.config.extend(
+                planner_inputs(&[
+                    ("packages/a/package.json", "{}"),
+                    ("packages/a/tsconfig.json", r#"{"extends":"missing"}"#),
+                ])
+                .config,
+            );
+        }
+        let choice =
+            (case == "explicit-generated").then_some(super::settings::TsProject::Generated);
+        let (rules, project, references) = planner_authored(&inputs, workspace.path(), choice);
+        let baseline_rules = rules.clone();
+        let baseline_command = profiles::command(
+            &row,
+            &resolution,
+            &declared,
+            None,
+            &pin,
+            &rules,
+            "/run",
+            1024,
+        );
+        let baseline_layout = super::worktree::layout(&inputs, &rules);
+        let source = PlannerSource(inputs.clone());
+        let baseline = tempfile::tempdir().unwrap();
+        let after = tempfile::tempdir().unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        super::worktree::materialize(&source, &rules, baseline.path(), &cancel).unwrap();
+        let plan = package_projects::prepare(
+            &inputs,
+            &rules,
+            &project,
+            &references,
+            workspace.path(),
+            "0.4.0",
+        )
+        .unwrap();
+        assert!(plan.candidates.is_empty(), "{case}");
+        assert!(plan.overlay.is_empty(), "{case}");
+        assert_eq!(rules, baseline_rules, "{case}");
+        assert_eq!(
+            super::worktree::layout(&inputs, &rules),
+            baseline_layout,
+            "{case}"
+        );
+        assert_eq!(
+            profiles::command(
+                &row,
+                &resolution,
+                &declared,
+                None,
+                &pin,
+                &rules,
+                "/run",
+                1024
+            ),
+            baseline_command,
+            "{case}"
+        );
+        super::worktree::materialize(&source, &rules, after.path(), &cancel).unwrap();
+        assert_eq!(
+            planner_tree(&after.path().join("worktree")),
+            planner_tree(&baseline.path().join("worktree")),
+            "{case}"
+        );
+        if case == "all-skipped" {
+            assert_eq!(plan.skipped[0].reason, SkipReason::Preset);
+        }
+    }
+}
+
+#[test]
+fn c10_only_selected_captured_projects_enable_packages() {
+    let workspace = tempfile::tempdir().unwrap();
+    let inputs = planner_inputs(&[
+        ("package.json", r#"{"workspaces":["packages/*"]}"#),
+        ("jsconfig.json", "{}"),
+        ("packages/a/package.json", "{}"),
+        ("packages/a/tsconfig.json", "{}"),
+    ]);
+    assert_eq!(
+        planner_prepare(&inputs, workspace.path()).candidates,
+        ["packages/a"]
+    );
+    let (rules, project, references) = planner_authored(
+        &inputs,
+        workspace.path(),
+        Some(super::settings::TsProject::Generated),
+    );
+    assert!(
+        package_projects::prepare(
+            &inputs,
+            &rules,
+            &project,
+            &references,
+            workspace.path(),
+            "0.4.0"
+        )
+        .unwrap()
+        .candidates
+        .is_empty()
+    );
+    let (rules, project, references) = planner_authored(&inputs, workspace.path(), None);
+    let wrong_version = package_projects::prepare(
+        &inputs,
+        &rules,
+        &project,
+        &references,
+        workspace.path(),
+        "0.5.0",
+    )
+    .unwrap();
+    assert!(wrong_version.candidates.is_empty());
+    assert!(wrong_version.reason.unwrap().contains("0.4.0"));
+    let mut fallback = inputs;
+    fallback.config.push(RootInput {
+        path: "tsconfig.json".into(),
+        bytes: br#"{"extends":"missing"}"#.to_vec(),
+    });
+    let (rules, project, references) = planner_authored(&fallback, workspace.path(), None);
+    assert_eq!(project.value, "generated");
+    assert!(
+        package_projects::prepare(
+            &fallback,
+            &rules,
+            &project,
+            &references,
+            workspace.path(),
+            "0.4.0"
+        )
+        .unwrap()
+        .candidates
+        .is_empty()
+    );
 }
