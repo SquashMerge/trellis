@@ -182,6 +182,7 @@ fn document_work_overlaps_but_rows_and_counts_are_admitted_in_order() {
     let evaluation = DocumentEvaluation {
         config: &config,
         targets: &targets,
+        uncertain: &Default::default(),
         inheritance: true,
         source_set: None,
         before_document: None,
@@ -222,7 +223,7 @@ fn document_work_overlaps_but_rows_and_counts_are_admitted_in_order() {
     // Each file fits locally, but the sum exceeds the single request allowance.
     let per_file = evaluate_document(
         &config,
-        &targets,
+        (&targets, &Default::default()),
         documents[0],
         true,
         None,
@@ -257,6 +258,7 @@ fn worker_callback_error_is_preserved_without_rows() {
     let evaluation = DocumentEvaluation {
         config: &config,
         targets: &targets,
+        uncertain: &Default::default(),
         inheritance: true,
         source_set: None,
         before_document: None,

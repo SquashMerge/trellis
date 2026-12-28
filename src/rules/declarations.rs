@@ -13,7 +13,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 fn selection(selector: &Selector, d: &Declaration, bases: Option<&Bases>) -> Option<bool> {
@@ -109,7 +109,7 @@ impl DocumentEvaluation<'_> {
                     }
                     evaluate_document(
                         self.config,
-                        self.targets,
+                        (self.targets, self.uncertain),
                         doc,
                         self.inheritance,
                         self.source_set,
@@ -182,7 +182,7 @@ impl<'a> ClosureCalls<'a> {
 
 pub(super) fn evaluate_document(
     config: &Config,
-    targets: &Targets<'_>,
+    (targets, uncertain): (&Targets<'_>, &HashSet<&str>),
     doc: &crate::references::DocumentInput,
     inheritance: bool,
     source_set: Option<&str>,
@@ -205,7 +205,11 @@ pub(super) fn evaluate_document(
     if !config.rules.is_empty() {
         for anchor in &doc.semantic.anchors {
             ensure!(work.charge(1), "bounded_work: rule constraint budget");
-            if let Some(call) = &anchor.call_id {
+            // #1982: such a call counts as one without a binding. An older binding proves no
+            // absence anyway, and stays among the evidence.
+            if let Some(call) = &anchor.call_id
+                && (doc.semantic.projection.is_some() || !uncertain.contains(call.as_str()))
+            {
                 anchors.insert(call.as_str(), anchor);
             }
         }
@@ -345,6 +349,22 @@ pub(super) fn unassigned_row(
 /// The reserved rule of a production file in no layer (#1267).
 pub(super) const UNASSIGNED: &str = "$unassigned";
 
+/// The syntax ID of the class that `target` is a JavaScript or TypeScript constructor of.
+fn constructed_class(target: &Declaration) -> Option<String> {
+    let (class, ancestors) = target.ancestors.split_last()?;
+    if !target.is_js_constructor() || class.kind != "type" {
+        return None;
+    }
+    crate::native_ids::syntax_id(&json!({
+        "sourceSet": target.document.source_set_id,
+        "path": target.document.path,
+        "language": target.document.language,
+        "ancestors": ancestors,
+        "declaration": class,
+    }))
+    .ok()
+}
+
 /// One semantic constraint of a selected declaration (#523): its status, the reason it is
 /// unknown, and its evidence. A call counts when its selected binding is direct (or a
 /// constructor) to a declaration the target role selects; a type relationship counts when
@@ -375,6 +395,19 @@ fn constraint(
             .get(&(*document, sid))
             .and_then(|target| selection(role, target, None))
     };
+    // #2005: `new X()` is a call of the class, also when the checker names the constructor
+    // written in it.
+    let select_call = |document: &usize, sid: &str, constructor: bool| {
+        let class = targets
+            .get(&(*document, sid))
+            .filter(|_| constructor)
+            .and_then(|target| constructed_class(target));
+        let found = select(document, sid);
+        match class.map(|class| select(document, &class)) {
+            Some(of_class) if found != Some(true) && of_class != Some(false) => of_class,
+            _ => found,
+        }
+    };
     if calls {
         for call in doc.calls.iter().filter(|call| {
             call.owner_syntax_id == d.syntax_id
@@ -394,15 +427,17 @@ fn constraint(
                 evidence.push(semantic_evidence(json!({"document":call.document,"revisionId":call.revision_id,"range":anchor.range,"kind":"semanticBinding","syntaxId":call.owner_syntax_id,"callId":call.id,"provenanceId":anchor.provenance_id}), &anchor.metadata));
             }
             match &anchor.outcome {
-                SemanticOutcome::Internal(key, sid) if anchor.direct => match select(key, sid) {
-                    Some(true) => {
-                        hits += 1;
-                        evidence.push(semantic_evidence(json!({"document":call.document,"revisionId":call.revision_id,"range":anchor.range,"kind":"semanticBinding","syntaxId":sid,"callId":call.id,"provenanceId":anchor.provenance_id}), &anchor.metadata));
+                SemanticOutcome::Internal(key, sid) if anchor.direct => {
+                    match select_call(key, sid, anchor.constructor) {
+                        Some(true) => {
+                            hits += 1;
+                            evidence.push(semantic_evidence(json!({"document":call.document,"revisionId":call.revision_id,"range":anchor.range,"kind":"semanticBinding","syntaxId":sid,"callId":call.id,"provenanceId":anchor.provenance_id}), &anchor.metadata));
+                        }
+                        Some(false) => {}
+                        None => uncertain += 1,
                     }
-                    Some(false) => {}
-                    None => uncertain += 1,
-                },
-                SemanticOutcome::External => {}
+                }
+                SemanticOutcome::External(_) => {}
                 _ => uncertain += 1,
             }
         }

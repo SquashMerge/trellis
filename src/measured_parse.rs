@@ -42,6 +42,32 @@ pub(crate) enum Parse {
     Cancelled,
 }
 
+/// Parse `text` with `grammar` until `check`, asked on the way, fails. `None` if the parser gives
+/// no tree.
+pub(crate) fn parse_checked(
+    grammar: &tree_sitter::Language,
+    text: &[u8],
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<Option<tree_sitter::Tree>> {
+    let mut parser = parser();
+    parser.set_language(grammar)?;
+    let mut checked = Ok(());
+    let mut progress = |_: &tree_sitter::ParseState| {
+        checked = check();
+        if checked.is_err() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    let tree = parser.parse_with_options(
+        &mut |offset, _| text.get(offset..).unwrap_or_default(),
+        None,
+        Some(tree_sitter::ParseOptions::new().progress_callback(&mut progress)),
+    );
+    checked.map(|()| tree)
+}
+
 /// Parse `text` as Rust with a fresh parser, within [`limit`] and observing `cancel`.
 pub(crate) fn parse(text: &str, cancel: Option<&AtomicBool>) -> anyhow::Result<Parse> {
     parse_within(text, limit(text.len()), cancel)

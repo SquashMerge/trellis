@@ -942,6 +942,10 @@ impl World {
             .iter()
             .flat_map(|inventory| inventory.artifact_hashes.clone())
             .collect();
+        merged.lost_definitions = inventories
+            .iter()
+            .flat_map(|inventory| inventory.lost_definitions.clone())
+            .collect();
         let mut seen = std::collections::BTreeSet::new();
         merged.exclusions = inventories
             .iter()
@@ -1071,7 +1075,7 @@ impl World {
 }
 
 /// The per-language claim tallies of a report, by language name.
-fn report_tallies(report: &Value) -> std::collections::BTreeMap<String, [u64; 6]> {
+pub(crate) fn report_tallies(report: &Value) -> std::collections::BTreeMap<String, [u64; 6]> {
     report["languages"]
         .as_array()
         .unwrap()
@@ -1093,7 +1097,11 @@ fn report_tallies(report: &Value) -> std::collections::BTreeMap<String, [u64; 6]
         .collect()
 }
 
-fn assert_same_publication(staged: &SemanticPublication, memory: &SemanticPublication, case: &str) {
+pub(crate) fn assert_same_publication(
+    staged: &SemanticPublication,
+    memory: &SemanticPublication,
+    case: &str,
+) {
     assert_eq!(staged.coverage, memory.coverage, "{case}: coverage");
     assert_eq!(staged.provenance, memory.provenance, "{case}: provenance");
     assert_eq!(staged.symbols, memory.symbols, "{case}: symbols");
@@ -4493,30 +4501,16 @@ fn typescript_calls_dispatch_direct_constructor_and_dynamic() {
     assert_eq!(calls, expected);
 }
 
-/// The own-language guard is unchanged: a JavaScript document's call of a declaration in a
-/// TypeScript document of the same artifact stays unknown.
+/// #2005: JavaScript and TypeScript are one language for dispatch, so a JavaScript document's
+/// calls of a TypeScript document's declarations dispatch as TypeScript's own do.
 #[test]
-fn javascript_call_of_a_typescript_declaration_stays_unknown() {
-    use trellis::semantic_evidence::Dispatch::{Direct, Unknown};
-    let resolved = Resolution::Resolved;
-    let calls = issue444_calls(
-        "src/lib.ts",
-        "src/main.js",
-        &["javascript", "typescript"],
-        None,
+fn javascript_calls_of_typescript_declarations_dispatch_like_typescripts() {
+    let calls =
+        |main: &str, languages: &[&str]| issue444_calls("src/lib.ts", main, languages, None);
+    assert_eq!(
+        calls("src/main.js", &["javascript", "typescript"]),
+        calls("src/main.ts", &["typescript"])
     );
-    let by_callee = |name: &str| -> Vec<_> {
-        calls
-            .iter()
-            .filter(|(callee, _, _)| callee == name)
-            .map(|(_, resolution, dispatch)| (*resolution, *dispatch))
-            .collect()
-    };
-    for imported in ["helper", "Widget", "run"] {
-        assert_eq!(by_callee(imported), [(resolved, Unknown)], "{imported}");
-    }
-    assert_eq!(by_callee("plain"), [(resolved, Direct), (resolved, Direct)]);
-    assert_eq!(by_callee("register"), [(resolved, Direct)]);
 }
 
 /// #473 for TypeScript: the constructor's explicit kind `Constructor` (9) binds, `Method` (26)

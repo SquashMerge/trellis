@@ -167,6 +167,8 @@ pub struct SemanticAnchor {
     pub type_role: bool,
     /// A call binding whose dispatch is direct or a constructor.
     pub direct: bool,
+    /// A call binding whose dispatch is a constructor.
+    pub constructor: bool,
     pub outcome: SemanticOutcome,
     /// The binding resolves to an internal declaration its own basis confirmed current: the
     /// binding a site of its own needs at that basis. A projected binding keeps it when its
@@ -419,8 +421,9 @@ pub enum SemanticOutcome {
     /// A declared internal target: its document's index in `Snapshot::documents` and its
     /// syntax ID.
     Internal(usize, String),
-    /// Bound outside the checkout.
-    External,
+    /// Bound outside the checkout. A call's binding keeps the name that the evidence uses
+    /// (#1982).
+    External(Option<Arc<str>>),
     Ambiguous,
     Unresolved,
     /// An endpoint is not eligible against native N; never resolve it by spelling.

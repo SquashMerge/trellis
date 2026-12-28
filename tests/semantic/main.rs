@@ -34,3 +34,4 @@ mod semantic_payloads;
 mod semantic_publication_paths;
 mod semantic_rejoin;
 mod semantic_store;
+mod semantic_uncertain_names;

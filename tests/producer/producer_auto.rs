@@ -702,7 +702,7 @@ fn failed_auto_run_reports_reason_and_waits_for_head_change() {
 
 /// Retire the daemon and bring a new one up through the armed environment: its owner is
 /// seeded from the run records.
-fn restart(world: &World) {
+pub(crate) fn restart(world: &World) {
     support::stop_daemon(&world.checkout.home);
     let output = world.producer("status", &[]);
     assert!(output.status.success(), "{}", stderr(&output));

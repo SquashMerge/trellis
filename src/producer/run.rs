@@ -57,7 +57,8 @@ pub const STALE_DURING: &str = "stale_basis: the checkout changed during the run
 
 /// Asks one automatic run to end because the head moved on (#660). The owner raises it before
 /// it looks at the slot, so a run that installs later still finds it. The run marks it started
-/// once its `run.json` is written, so the owner can tell a run that ran from a refusal (#1216).
+/// once its `run.json` is written, so the owner can tell a run that ran from a refusal (#1216),
+/// and leaves its choice between the resident server and the batch command there (#2001).
 #[derive(Clone, Debug, Default)]
 pub struct SupersedeToken(Arc<TokenFlags>);
 
@@ -65,6 +66,7 @@ pub struct SupersedeToken(Arc<TokenFlags>);
 struct TokenFlags {
     requested: AtomicBool,
     started: AtomicBool,
+    fell_back: Mutex<Option<bool>>,
 }
 
 impl SupersedeToken {
@@ -83,6 +85,24 @@ impl SupersedeToken {
 
     pub(super) fn started(&self) -> bool {
         self.0.started.load(Ordering::SeqCst)
+    }
+
+    /// The token's run recorded the `resident` note `note`.
+    pub(super) fn note_resident(&self, note: &str) {
+        *self
+            .0
+            .fell_back
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(!resident_use::served(note));
+    }
+
+    /// Whether the token's run fell back to the batch command; `None` until it recorded that.
+    pub(super) fn fell_back(&self) -> Option<bool> {
+        *self
+            .0
+            .fell_back
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(super) fn same(&self, other: &Self) -> bool {
@@ -562,15 +582,22 @@ enum Exchanged {
 }
 
 /// The in-memory copy of `run.json`, written whole at every transition.
-struct Recorder<'a> {
-    state: &'a StateDir,
-    record: RunRecord,
+pub(super) struct Recorder<'a> {
+    pub(super) state: &'a StateDir,
+    pub(super) record: RunRecord,
+    /// The automatic run's token: whatever `resident` note a write put on disk, it has too, so
+    /// the scheduler and a restarted one agree (#2001).
+    pub(super) token: Option<SupersedeToken>,
 }
 
 impl Recorder<'_> {
-    fn update(&mut self, change: impl FnOnce(&mut RunRecord)) -> Result<()> {
+    pub(super) fn update(&mut self, change: impl FnOnce(&mut RunRecord)) -> Result<()> {
         change(&mut self.record);
-        self.state.write_run_record(&self.record)
+        self.state.write_run_record(&self.record)?;
+        if let (Some(token), Some(note)) = (&self.token, &self.record.resident) {
+            token.note_resident(note);
+        }
+        Ok(())
     }
 }
 
@@ -1285,6 +1312,11 @@ impl Run<'_> {
         let mut lease = match owner.acquire_server(request, &self.active.cancel) {
             Ok(lease) => lease,
             Err(Refusal::NotRetained(_)) => return Used::NotRetained,
+            // The runtime is closing, and this run ends with it: no `resident` note (#2001).
+            Err(refusal @ Refusal::Closed) => {
+                self.fell_back(refusal.fallback());
+                return Used::NotRetained;
+            }
             Err(Refusal::Cancelled) => return Used::Cancelled,
             // The run's own state failed while it prepared a server that never started: its
             // typed error, with no fallback and no failure counted.
@@ -2392,6 +2424,7 @@ impl ProducerOwner {
             recorder: Recorder {
                 state: &state,
                 record,
+                token: request.supersede.clone(),
             },
             nested: None,
             nested_build_scripts: Default::default(),

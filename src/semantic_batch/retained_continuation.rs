@@ -61,8 +61,20 @@ pub(crate) struct RetainedStageContinuation {
     copy: Option<crate::store::native_first::CopyFilter>,
     /// A selected delta's base, whose artifacts follow the delta's own (#1416).
     base: Option<StagedDeltaBase>,
+    base_inventory: BaseInventory,
     inherited: u64,
 }
+
+/// The progress of [`Phase::BaseSources`]: the language being read, by its place in the source
+/// set, its last path, and the manifest hash of what was read.
+struct BaseInventory {
+    language: usize,
+    path: String,
+    hasher: Option<SourceManifestHasher>,
+}
+
+/// Documents of a delta's base inventory staged per admission unit.
+const BASE_INVENTORY_PAGE: usize = 256;
 
 /// Stage bytes charged per row a unit changes, beyond the payload it reports.
 const ROW_STAGE_BYTES: u64 = 512;
@@ -70,6 +82,7 @@ const ROW_STAGE_BYTES: u64 = 512;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Inventory,
+    BaseSources,
     Sources,
     Cargo,
     Coverage,
@@ -184,6 +197,11 @@ impl RetainedStageContinuation {
         };
         stage.conn()?.execute_batch("CREATE TABLE retained_assignments(artifact INTEGER PRIMARY KEY, documents INTEGER NOT NULL); CREATE INDEX retained_claims_artifact ON claims(artifact,claim_id)")?;
         let hasher = Some(SourceManifestHasher::new(&descriptor.source_set.id));
+        let base_inventory = BaseInventory {
+            language: 0,
+            path: String::new(),
+            hasher: Some(SourceManifestHasher::new(&descriptor.source_set.id)),
+        };
         Ok(Self {
             stage: Some(stage),
             descriptor: Some(descriptor),
@@ -234,6 +252,7 @@ impl RetainedStageContinuation {
             witness: WitnessCursor::default(),
             copy: None,
             base,
+            base_inventory,
             inherited: 0,
         })
     }
@@ -366,6 +385,52 @@ impl RetainedStageContinuation {
                             scip_raw::CargoTargetsBuilder::from_native_config(&self.native_config),
                         );
                     }
+                    self.phase = match self.base {
+                        Some(_) => Phase::BaseSources,
+                        None => Phase::Sources,
+                    };
+                }
+            }
+            Phase::BaseSources => {
+                // The base's documents at C, as ordinary admission stages them. A list without the
+                // base's manifest hash ends the catch-up like the batch's own: a missing file
+                // would count as absent at C (#2005).
+                let base_rows = rows.base_rows().ok_or_else(|| admission("delta base"))?;
+                let base = self.base.as_ref().ok_or_else(|| admission("delta base"))?;
+                let cursor = &mut self.base_inventory;
+                if let Some(language) = descriptor.source_set.languages.get(cursor.language) {
+                    let page = base_rows.captured_documents_after(
+                        language,
+                        &cursor.path,
+                        BASE_INVENTORY_PAGE,
+                    )?;
+                    let hasher = cursor.hasher.as_mut().expect("base inventory hasher");
+                    for (path, content_hash, byte_length) in &page {
+                        hasher.push(language, path, content_hash);
+                        if self.producer.languages.contains(language) {
+                            conn.prepare_cached(
+                                "INSERT INTO base_documents(language,path,content_hash,byte_length) VALUES(?1,?2,?3,?4)",
+                            )?
+                            .execute(params![language, path, content_hash, byte_length])?;
+                        }
+                    }
+                    match page.into_iter().next_back() {
+                        Some((path, ..)) => cursor.path = path,
+                        None => {
+                            cursor.language += 1;
+                            cursor.path.clear();
+                        }
+                    }
+                } else {
+                    let hash = cursor
+                        .hasher
+                        .take()
+                        .expect("base inventory hasher")
+                        .finish();
+                    ensure!(
+                        hash == base.descriptor.source_manifest_hash,
+                        "retained delta base source manifest hash"
+                    );
                     self.phase = Phase::Sources;
                 }
             }

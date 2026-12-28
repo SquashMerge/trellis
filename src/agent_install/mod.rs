@@ -1500,26 +1500,15 @@ fn plan_file(
     Ok(())
 }
 
-/// The planned files Git tracks, read with libgit2 in this process (no Git subprocess).
+/// The planned files Git tracks, read in this process (no Git subprocess). None if the repository
+/// can't be read: this is only a hint.
 fn git_tracked(checkout: &Path, changes: &[files::Change]) -> Vec<PathBuf> {
-    let Ok(repo) = git2::Repository::open(checkout) else {
-        return Vec::new();
-    };
-    let Ok(index) = repo.index() else {
-        return Vec::new();
-    };
-    let Some(workdir) = repo.workdir().and_then(|dir| dir.canonicalize().ok()) else {
+    let Some(tracked) = crate::git_status::tracked(checkout) else {
         return Vec::new();
     };
     changes
         .iter()
-        .filter(|change| {
-            change
-                .real
-                .strip_prefix(&workdir)
-                .ok()
-                .is_some_and(|relative| index.get_path(relative, 0).is_some())
-        })
+        .filter(|change| tracked(&change.real))
         .map(|change| change.path.clone())
         .collect()
 }

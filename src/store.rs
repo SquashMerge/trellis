@@ -51,9 +51,9 @@ pub use semantic_display::set_architecture_semantic_rows_for_tests;
 #[cfg(feature = "test-support")]
 pub(crate) use semantic_display::status_semantic_projections_on_thread_for_tests;
 pub use semantic_display::{
-    ArchitectureSemanticCounts, AutoRunLabels, BindingMatch, CallSemantic, CoverageDocument,
-    LanguagePending, LanguageTier, McpSemantic, ProducerNotPublished, ProducerSelection,
-    UnprovenBinding, relabel_status,
+    ArchitectureSemanticCounts, AutoRunLabels, BindingMatch, CallOf, CallSemantic, CalledAs,
+    CoverageDocument, LanguagePending, LanguageTier, McpSemantic, ProducerNotPublished,
+    ProducerSelection, UnprovenBinding, relabel_status,
 };
 #[cfg(feature = "test-support")]
 pub use semantic_display::{
@@ -1107,11 +1107,11 @@ UNION ALL
 SELECT (SELECT length(content_hash)+20 FROM class_projections WHERE cid=x.cid)+COALESCE(length(CAST(x.id AS BLOB)),0)+39+(CASE WHEN x.target IS NULL THEN 0 ELSE 39 END)+COALESCE(length(CAST(x.payload AS BLOB)),0) AS row_bytes,1 AS class,0 AS read_a FROM class_relations x WHERE x.cid=?2
 )"#;
 /// The `user_version` of an index of this build. An older index is built again.
-pub const DATABASE_SCHEMA_VERSION: u32 = 66;
+pub const DATABASE_SCHEMA_VERSION: u32 = 67;
 const EXTRACTOR_VERSION: &str = "native-v6-delta-v1";
 const EVIDENCE_FORMAT: &str = "terminal-native-graph-v1";
-const CACHE_SCHEMA_V66: &str = r#"
-CREATE TABLE index_metadata(singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL CHECK(schema_version=66), extractor_version TEXT NOT NULL CHECK(extractor_version='native-v6-delta-v1'), root_spelling TEXT NOT NULL, root_device TEXT NOT NULL, root_inode TEXT NOT NULL, index_generation TEXT NOT NULL, index_revision INTEGER NOT NULL CHECK(index_revision BETWEEN 0 AND 9007199254740991), last_opened_at INTEGER NOT NULL CHECK(last_opened_at BETWEEN 0 AND 9007199254740991), indexed_at TEXT NOT NULL, stats TEXT NOT NULL, diagnostics TEXT NOT NULL, reconcile_options TEXT);
+const CACHE_SCHEMA_V67: &str = r#"
+CREATE TABLE index_metadata(singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL CHECK(schema_version=67), extractor_version TEXT NOT NULL CHECK(extractor_version='native-v6-delta-v1'), root_spelling TEXT NOT NULL, root_device TEXT NOT NULL, root_inode TEXT NOT NULL, index_generation TEXT NOT NULL, index_revision INTEGER NOT NULL CHECK(index_revision BETWEEN 0 AND 9007199254740991), last_opened_at INTEGER NOT NULL CHECK(last_opened_at BETWEEN 0 AND 9007199254740991), indexed_at TEXT NOT NULL, stats TEXT NOT NULL, diagnostics TEXT NOT NULL, reconcile_options TEXT);
 CREATE TABLE native_producers(id TEXT NOT NULL,version TEXT NOT NULL,executable_hash TEXT NOT NULL CHECK(length(executable_hash)=64),kind TEXT NOT NULL CHECK(kind='native'),position_encoding TEXT NOT NULL CHECK(position_encoding='utf8'),PRIMARY KEY(id,version));
 CREATE TABLE native_producer_languages(producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,inventory_authenticated INTEGER NOT NULL CHECK(inventory_authenticated IN (0,1)),ordinal INTEGER NOT NULL CHECK(ordinal>=0),PRIMARY KEY(producer_id,producer_version,language),UNIQUE(producer_id,producer_version,ordinal),FOREIGN KEY(producer_id,producer_version) REFERENCES native_producers(id,version) DEFERRABLE INITIALLY DEFERRED);
 CREATE TABLE native_producer_inputs(producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,component_name TEXT NOT NULL,ordinal INTEGER NOT NULL CHECK(ordinal>=0),PRIMARY KEY(producer_id,producer_version,language,component_name),UNIQUE(producer_id,producer_version,language,ordinal),FOREIGN KEY(producer_id,producer_version,language) REFERENCES native_producer_languages(producer_id,producer_version,language) DEFERRABLE INITIALLY DEFERRED);
@@ -2521,6 +2521,8 @@ impl EvidenceResponse {
                 "Cargo.toml" => "Cargo",
                 "package.json" => "package.json",
                 "pyproject.toml" => "pyproject",
+                // It can name the Python project (#1982).
+                "setup.cfg" => "setup.cfg",
                 "pnpm-workspace.yaml" => "pnpm workspace",
                 "pom.xml"
                 | "build.gradle"
@@ -3646,7 +3648,7 @@ fn expected_cache_objects() -> Result<&'static Vec<CacheObject>> {
     #[cfg(test)]
     EXPECTED_CACHE_SHAPE_BUILDS.with(|count| count.set(count.get() + 1));
     let expected = Connection::open_in_memory()?;
-    expected.execute_batch(CACHE_SCHEMA_V66)?;
+    expected.execute_batch(CACHE_SCHEMA_V67)?;
     let built = cache_objects(&expected)?;
     Ok(EXPECTED.get_or_init(|| built))
 }
@@ -3670,7 +3672,7 @@ mod cache_shape_once_tests {
 
     fn current_schema_db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V66).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V67).unwrap();
         db.pragma_update(None, "user_version", DATABASE_SCHEMA_VERSION)
             .unwrap();
         db
@@ -6132,6 +6134,7 @@ fn authenticate_stored_batch(
     let limits = &store.batch_limits().map_err(anyhow::Error::msg)?;
     let mut claims = Vec::new();
     let mut capped = scip_raw::CappedDocuments::new();
+    let mut lost = BTreeSet::new();
     for capture in &raw.captures {
         // The artifact covers every retained document of its language that the batch did not
         // exclude, unless a stored document row assigns it to another artifact.
@@ -6231,6 +6234,7 @@ fn authenticate_stored_batch(
         .map_err(anyhow::Error::from)
         .context("raw original binary admission")?;
         capped.extend(sink.capped_documents().clone());
+        lost.extend(sink.lost_definitions().iter().cloned());
         claims.extend(sink.finish().context("raw original binary admission")?);
     }
     // The decoded claims must name exactly the stored proofs: a proof ID commits to its fact
@@ -6286,6 +6290,7 @@ fn authenticate_stored_batch(
             ))
     });
     inventory.claims = claims;
+    inventory.lost_definitions = lost;
     let attested = pinned.producer();
     Ok(AttestedProfileProducer {
         id: raw.producer_id.clone(),
@@ -8944,6 +8949,8 @@ fn decoded_selected_inventory(raw: &SelectedRawBatch) -> crate::scip_raw::Captur
         completion: raw.descriptor.completion,
         exclusions: raw.exclusions.clone(),
         capped_documents: raw.capped_documents.clone(),
+        // The decoder finds them again with the claims.
+        lost_definitions: Default::default(),
         claims: Vec::new(),
     }
 }
@@ -10465,7 +10472,7 @@ fn validate_v8_bootstrap(db: &Connection) -> Result<()> {
         indexed_at.is_empty() && options.is_none(),
         "incompatible_index: invalid v8 bootstrap metadata"
     );
-    // Fixed identifiers from CACHE_SCHEMA_V66 only. Do not read table names from
+    // Fixed identifiers from CACHE_SCHEMA_V67 only. Do not read table names from
     // sqlite_master or treat a partial publication as a valid empty bootstrap.
     for name in [
         "class_projections",
@@ -13468,7 +13475,7 @@ impl Store {
             db.pragma_update(None, "synchronous", "FULL")?;
             db.execute_batch("BEGIN IMMEDIATE")?;
             let result = (|| -> Result<()> {
-                db.execute_batch(CACHE_SCHEMA_V66)?;
+                db.execute_batch(CACHE_SCHEMA_V67)?;
                 let age = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
                 ensure!(age <= 9_007_199_254_740_991, "invalid_open_age");
                 db.execute(
@@ -22283,7 +22290,7 @@ impl Store {
 #[test]
 fn selected_ancillary_budget_matches_main_text_key_bytes() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V66).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V67).unwrap();
     // The aggregate needs only synthetic child rows; FK behavior is covered by
     // publication/retention tests, not this isolated budget-SQL fixture.
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
@@ -22426,7 +22433,7 @@ fn selected_ancillary_budget_matches_main_text_key_bytes() {
 #[test]
 fn immutable_reference_slot_rejects_changed_payload() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V66).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V67).unwrap();
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
     let owner = [0x11u8; 16];
     let original = [0x22u8; 16];
@@ -22493,7 +22500,7 @@ fn immutable_rows(db: &Connection, table: &str) -> Vec<(Option<i64>, Option<i64>
 #[test]
 fn immutable_append_inserts_skips_identical_and_rejects_changed_rows() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V66).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V67).unwrap();
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
     let sql = "INSERT INTO native_version_macro_expansions VALUES(?1,?2,?3,?4)";
     let mut append = ImmutableAppend::default();

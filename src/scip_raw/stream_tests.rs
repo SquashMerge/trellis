@@ -255,6 +255,7 @@ pub(super) fn decode_whole_index_oracle(
         completion: input.completion,
         exclusions: input.exclusions.clone(),
         capped_documents: Default::default(),
+        lost_definitions: Default::default(),
         claims,
     })
 }

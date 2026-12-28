@@ -15,27 +15,14 @@
 [crate.esaxx-rs.c]
 "src" = "not built: its `cpp` feature is off"
 
-[crate.libgit2-sys.c]
-"libgit2/include/**" = "libgit2"
-"libgit2/src/**" = "libgit2, with parts of other projects: texts/libgit2.txt"
-"libgit2/script" = "not built"
-"libgit2/deps/clar/**" = "not built: for tests only"
-"libgit2/deps/llhttp/**" = "llhttp: texts/libgit2.txt"
-"libgit2/deps/ntlmclient/**" = "not built"
-"libgit2/deps/pcre2/**" = "PCRE2: texts/libgit2.txt"
-"libgit2/deps/reftable/**" = "reftable: texts/libgit2.txt"
-"libgit2/deps/winhttp/**" = "Windows only"
-"libgit2/deps/xdiff/**" = "LibXDiff: texts/libgit2.txt"
-"libgit2/deps/zlib/**" = "not built: libz-sys supplies zlib"
-
-[crate.libgit2-sys.ignore]
-"libgit2/COPYING" = "texts/libgit2.txt has the parts that apply"
-"libgit2/deps/llhttp/LICENSE-MIT" = "in texts/libgit2.txt"
-"libgit2/deps/pcre2/LICENCE.md" = "in texts/libgit2.txt"
-"libgit2/deps/reftable/LICENSE" = "in texts/libgit2.txt"
-"libgit2/deps/winhttp/COPYING.GPL" = "Windows only"
-"libgit2/deps/winhttp/COPYING.LGPL" = "Windows only"
-"libgit2/deps/zlib/LICENSE" = "not built: libz-sys supplies zlib"
+[crate.faster-hex]
+licenses = ["MIT"]
+include = [
+    "LICENSE-THIRD-PARTY/Rust Project Developers",
+    "LICENSE-THIRD-PARTY/const-hex",
+    "LICENSE-THIRD-PARTY/fast-hex",
+    "LICENSE-THIRD-PARTY/vsimd",
+]
 
 [crate.libm]
 licenses = ["MIT"]
@@ -44,20 +31,6 @@ include = ["LICENSE.txt"]
 [crate.libsqlite3-sys.c]
 "." = "the package's own"
 "sqlite3" = "SQLite, in the public domain"
-
-[crate.libz-sys]
-licenses = ["Zlib"]
-include = ["src/zlib/LICENSE"]
-
-[crate.libz-sys.c]
-"src" = "the package's own"
-"src/zlib" = "zlib"
-"src/zlib-ng/**" = "not built: its feature is off"
-
-[crate.libz-sys.ignore]
-"src/zlib-ng/LICENSE.md" = "not built: its feature is off"
-"src/zlib/contrib/dotzlib/LICENSE_1_0.txt" = "not built"
-"src/zlib/contrib/minizip/LICENSE.Info-Zip" = "not built"
 
 [crate.onig_sys]
 licenses = ["BSD-2-Clause"]
@@ -143,15 +116,6 @@ include = ["src/unicode/LICENSE"]
 
 [same]
 pulp-wasm-simd-flag = "pulp"
-
-# LGPL and GPL aren't accepted. libgit2 is an exception until gitoxide replaces it (#2011), which
-# removes this entry, [crate.libgit2-sys] and the text.
-[[text]]
-title = "libgit2 (libgit2-sys)"
-file = "tools/notices/texts/libgit2.txt"
-packages = ["libgit2-sys"]
-licenses = ["GPL-2.0-only WITH GCC-exception-2.0", "LGPL-2.1-or-later"]
-exception = "https://github.com/SquashMerge/trellis/issues/2011"
 
 [[text]]
 title = "objc2, objc2-encode, objc2-foundation, block2"

@@ -22,7 +22,7 @@ use std::{
 
 pub(super) enum RawIndex<'a> {
     Borrowed(&'a InventoryIndex<'a>),
-    Owned(InventoryIndex<'a>),
+    Owned(Box<InventoryIndex<'a>>),
 }
 
 impl<'a> std::ops::Deref for RawIndex<'a> {
@@ -40,8 +40,12 @@ pub(super) struct MemoryJoinStore<'a> {
     coordinates: &'a CoordinateMaps,
     measured: &'a MeasuredFacts<'a>,
     sources: &'a BTreeMap<native::DocumentKey, Vec<u8>>,
+    /// The captured revision's sources, on both sides of a rejoin.
+    captured: &'a BTreeMap<native::DocumentKey, Vec<u8>>,
     /// [`JoinStore::has_unclaimed_source`] by language, once computed.
     unread: std::cell::RefCell<BTreeMap<String, bool>>,
+    /// [`JoinFacts::ambient_ranges`] by path, once parsed.
+    ambient: std::cell::RefCell<BTreeMap<String, std::rc::Rc<[std::ops::Range<usize>]>>>,
 }
 
 impl<'a> MemoryJoinStore<'a> {
@@ -56,8 +60,19 @@ impl<'a> MemoryJoinStore<'a> {
             coordinates,
             measured,
             sources,
+            captured: sources,
             unread: Default::default(),
+            ambient: Default::default(),
         }
+    }
+
+    /// The store of a rejoin's destination, whose batch was captured with the sources `captured`.
+    pub(super) fn with_captured(
+        mut self,
+        captured: &'a BTreeMap<native::DocumentKey, Vec<u8>>,
+    ) -> Self {
+        self.captured = captured;
+        self
     }
 }
 
@@ -123,6 +138,31 @@ impl JoinFacts for MemoryJoinStore<'_> {
 
     fn source_set_id(&self) -> &str {
         &self.measured.native.revision.source_set_id
+    }
+
+    fn ambient_ranges(
+        &self,
+        document: &native::DocumentKey,
+    ) -> Result<std::rc::Rc<[std::ops::Range<usize>]>> {
+        if let Some(ranges) = self.ambient.borrow().get(&document.path) {
+            return Ok(ranges.clone());
+        }
+        let source = self
+            .bytes_of(document)?
+            .context("missing TypeScript source")?;
+        let ranges: std::rc::Rc<[_]> =
+            crate::indexer_ts::ambient_ranges(&document.path, &source)?.into();
+        self.ambient
+            .borrow_mut()
+            .insert(document.path.clone(), ranges.clone());
+        Ok(ranges)
+    }
+
+    fn captured_with(&self, caller: &native::DocumentKey, path: &str) -> Result<bool> {
+        Ok(self.captured.contains_key(&native::DocumentKey {
+            path: path.to_owned(),
+            ..caller.clone()
+        }))
     }
 
     fn join(
@@ -332,6 +372,15 @@ impl<'a> JoinStore for MemoryJoinStore<'a> {
             .contains(&claim.captured_proof_id))
     }
 
+    fn incomplete_name(&self, symbol: &str) -> Result<bool> {
+        Ok(self.raw.lost_definitions.contains(symbol)
+            || self
+                .raw
+                .split_names
+                .get()
+                .is_some_and(|names| names.contains(symbol)))
+    }
+
     fn occurrence_range(
         &self,
         claim: &CapturedClaim,
@@ -376,16 +425,53 @@ impl<'a> IndexedJoinStore for MemoryJoinStore<'a> {
         // counts.
         let mut raw = InventoryIndex::new(claims)?;
         raw.shared_information = shared;
+        // The captured join found these over all claims (#1995).
+        raw.lost_definitions = self.raw.lost_definitions;
+        raw.split_names = self.raw.split_names.clone();
         Ok(MemoryJoinStore {
-            raw: RawIndex::Owned(raw),
+            raw: RawIndex::Owned(Box::new(raw)),
             coordinates: self.coordinates,
             measured: self.measured,
             sources: self.sources,
+            captured: self.captured,
             unread: Default::default(),
+            ambient: Default::default(),
         })
     }
 
     type Index = MemoryJoinIndex;
+
+    fn record_split_names(&self, index: &MemoryJoinIndex) {
+        self.raw.split_names.get_or_init(|| {
+            let mut documents: BTreeMap<&str, BTreeSet<(&str, &str)>> = BTreeMap::new();
+            for claim in self.raw.claims {
+                if claim.envelope.record_kind == "occurrence"
+                    && claim.envelope.raw["symbolRoles"].as_u64().unwrap_or(0) & 1 != 0
+                    && let Some(symbol) = claim.envelope.raw["symbol"].as_str()
+                    && crate::scip_raw::may_define_code(symbol)
+                {
+                    documents
+                        .entry(symbol)
+                        .or_default()
+                        .insert((&claim.language, &claim.envelope.relative_path));
+                }
+            }
+            documents
+                .into_iter()
+                .filter(|(symbol, documents)| {
+                    let supplied: BTreeSet<_> = index
+                        .declarations
+                        .get(&((*symbol).to_owned(), None))
+                        .into_iter()
+                        .flatten()
+                        .map(|(document, _)| (document.language.as_str(), document.path.as_str()))
+                        .collect();
+                    (1..documents.len()).contains(&supplied.len())
+                })
+                .map(|(symbol, _)| symbol.to_owned())
+                .collect()
+        });
+    }
 
     fn new_index(&self) -> MemoryJoinIndex {
         MemoryJoinIndex::default()

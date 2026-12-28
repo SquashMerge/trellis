@@ -129,6 +129,8 @@ An explicit override on `producer plan` and `producer run` replaces the derived 
 
 *Amended by [#1979: names that scip-typescript makes up](../amendments/producer-provisioning/1979-numbered-names.md).*
 
+*Amended by [#1995: names in several files](../amendments/producer-provisioning/1995-names-in-several-files.md).*
+
 A `jsconfig.json` project follows no references, because TypeScript does not inherit `references` through the generated config's `extends`, and the generated tsconfig has none. `--ts-project` replaces the project and so its references; `--ts-project generated` follows none. A nested `tsconfig.json` that no reference reaches is still in the worktree, unused. scip-typescript's `--yarn-workspaces` and `--pnpm-workspaces` are not derived (owner ruling 2026-11-10); see [known limitations](../known-limitations.md#project-settings-a-producer-plan-does-not-read).
 
 *Amended by [#1873: evidence for workspace packages](../amendments/producer-provisioning/1873-package-projects.md).*

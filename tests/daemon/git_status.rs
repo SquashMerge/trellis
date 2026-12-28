@@ -1,4 +1,3 @@
-use git2::{Oid, Repository, RepositoryInitOptions, Signature};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -7,20 +6,20 @@ use trellis::git_status::{
     GitChangeKind, GitHeadKind, GitReader, GitReason, GitRequestError, GitSummary, READ_DEADLINE,
     RESPONSE_LIMIT,
 };
+use trellis::testing::{git, git_conflict, git_input};
 
 struct Fixture {
     temp: tempfile::TempDir,
-    repo: Repository,
 }
 impl Fixture {
     fn new() -> Self {
-        Self::with_options(RepositoryInitOptions::new())
+        Self::with_options(&[])
     }
-    fn with_options(mut options: RepositoryInitOptions) -> Self {
+    /// With these options of `git init`.
+    fn with_options(options: &[&str]) -> Self {
         let temp = tempfile::tempdir().unwrap();
-        options.initial_head("main").unwrap();
-        let repo = Repository::init_opts(temp.path(), &options).unwrap();
-        let this = Self { temp, repo };
+        let this = Self { temp };
+        this.git(&[&["init", "-q"], options].concat());
         this.write("tracked.txt", "original\n");
         this.stage("tracked.txt");
         this.commit("initial");
@@ -29,34 +28,33 @@ impl Fixture {
     fn root(&self) -> &Path {
         self.temp.path()
     }
+    fn git_dir(&self) -> PathBuf {
+        self.root().join(".git")
+    }
+    fn git(&self, args: &[&str]) -> String {
+        git(self.root(), args)
+    }
+    fn head(&self) -> String {
+        self.git(&["rev-parse", "HEAD"])
+    }
+    fn config(&self, key: &str, value: &str) {
+        self.git(&["config", key, value]);
+    }
+    /// `main` follows `origin/main`, whose remote can't be reached.
+    fn track_origin(&self) {
+        self.config("remote.origin.url", "https://example.invalid/never-contact");
+        self.config("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+        self.config("branch.main.remote", "origin");
+        self.config("branch.main.merge", "refs/heads/main");
+    }
     fn write(&self, path: &str, content: &str) {
         fs::write(self.root().join(path), content).unwrap();
     }
     fn stage(&self, path: &str) {
-        let mut index = self.repo.index().unwrap();
-        index.add_path(Path::new(path)).unwrap();
-        index.write().unwrap();
+        self.git(&["add", "-f", "--", &format!(":(literal){path}")]);
     }
-    fn commit(&self, message: &str) -> Oid {
-        let mut index = self.repo.index().unwrap();
-        let tree = self.repo.find_tree(index.write_tree().unwrap()).unwrap();
-        let signature = Signature::now("Git reader test", "reader@example.invalid").unwrap();
-        let parent = self
-            .repo
-            .head()
-            .ok()
-            .and_then(|head| head.peel_to_commit().ok());
-        let parents: Vec<_> = parent.iter().collect();
-        self.repo
-            .commit(
-                Some("HEAD"),
-                &signature,
-                &signature,
-                message,
-                &tree,
-                &parents,
-            )
-            .unwrap()
+    fn commit(&self, message: &str) {
+        self.git(&["commit", "-q", "-m", message]);
     }
 }
 fn reader() -> GitReader {
@@ -77,21 +75,9 @@ fn available(
 #[tokio::test]
 async fn branch_tracking_uses_local_remote_ref_and_detects_missing_tracking() {
     let f = Fixture::new();
-    let base = f.repo.head().unwrap().target().unwrap();
-    f.repo
-        .reference("refs/remotes/origin/main", base, true, "test")
-        .unwrap();
-    let mut config = f.repo.config().unwrap();
-    config
-        .set_str("remote.origin.url", "https://example.invalid/never-contact")
-        .unwrap();
-    config
-        .set_str("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
-        .unwrap();
-    config.set_str("branch.main.remote", "origin").unwrap();
-    config
-        .set_str("branch.main.merge", "refs/heads/main")
-        .unwrap();
+    let base = f.head();
+    f.git(&["update-ref", "refs/remotes/origin/main", &base]);
+    f.track_origin();
     f.write("tracked.txt", "local commit\n");
     f.stage("tracked.txt");
     f.commit("ahead");
@@ -103,24 +89,13 @@ async fn branch_tracking_uses_local_remote_ref_and_detects_missing_tracking() {
     assert_eq!(upstream.name, "origin/main");
     assert_eq!(upstream.basis, "last_fetch");
     // Move only the measured remote-tracking ref to a divergent commit, without a fetch.
-    let signature = Signature::now("test", "test@example.invalid").unwrap();
-    let parent = f.repo.find_commit(base).unwrap();
-    let tree = parent.tree().unwrap();
-    let remote = f
-        .repo
-        .commit(None, &signature, &signature, "remote", &tree, &[&parent])
-        .unwrap();
-    f.repo
-        .reference("refs/remotes/origin/main", remote, true, "test")
-        .unwrap();
+    let tree = format!("{base}^{{tree}}");
+    let remote = f.git(&["commit-tree", "-p", &base, "-m", "remote", &tree]);
+    f.git(&["update-ref", "refs/remotes/origin/main", &remote]);
     let (_, upstream) = available(reader().summary(f.root()).await);
     let upstream = upstream.unwrap();
     assert_eq!((upstream.ahead, upstream.behind), (1, 1));
-    f.repo
-        .find_reference("refs/remotes/origin/main")
-        .unwrap()
-        .delete()
-        .unwrap();
+    f.git(&["update-ref", "-d", "refs/remotes/origin/main"]);
     assert_eq!(
         reader().summary(f.root()).await,
         GitSummary::Unavailable {
@@ -135,11 +110,11 @@ async fn branch_tracking_uses_local_remote_ref_and_detects_missing_tracking() {
 #[tokio::test]
 async fn an_upstream_name_that_is_not_utf8_is_unsupported() {
     let f = Fixture::new();
-    let head = f.repo.head().unwrap().target().unwrap();
+    let head = f.head();
     let mut packed = format!("# pack-refs with: peeled fully-peeled sorted \n{head} ").into_bytes();
     packed.extend_from_slice(b"refs/remotes/origin/caf\xe9\n");
-    fs::write(f.repo.path().join("packed-refs"), packed).unwrap();
-    let config = f.repo.path().join("config");
+    fs::write(f.git_dir().join("packed-refs"), packed).unwrap();
+    let config = f.git_dir().join("config");
     let mut text = fs::read(&config).unwrap();
     text.extend_from_slice(
         b"[remote \"origin\"]\n\turl = https://example.invalid/never-contact\n\
@@ -155,25 +130,49 @@ async fn an_upstream_name_that_is_not_utf8_is_unsupported() {
     );
 }
 
-/// libgit2 2.0 opens repositories with SHA-256 object IDs or reftable refs. Their branch and
-/// their changes are read like any other's.
+/// A repository with SHA-256 object IDs is read like any other.
 #[tokio::test]
-async fn sha256_and_reftable_repositories_are_measured() {
-    let mut sha256 = RepositoryInitOptions::new();
-    sha256.object_format(git2::ObjectFormat::Sha256);
-    let mut reftable = RepositoryInitOptions::new();
-    reftable.ref_format(git2::RefFormat::Reftable);
-    for (options, length) in [(sha256, 64), (reftable, 40)] {
-        let f = Fixture::with_options(options);
-        f.write("tracked.txt", "changed\n");
-        let (head, _) = available(reader().summary(f.root()).await);
-        assert_eq!(head.name.as_deref(), Some("main"));
-        assert_eq!(head.commit.len(), length);
-        let changes = reader().status(f.root()).await.changes.unwrap();
-        assert_eq!(changes.len(), 1, "{length}: {changes:?}");
-        let diff = reader().diff(f.root(), "tracked.txt").await.unwrap();
-        assert_eq!(diff.file.unwrap().hunks.len(), 1);
-    }
+async fn a_sha256_repository_is_measured() {
+    let f = Fixture::with_options(&["--object-format=sha256"]);
+    f.write("tracked.txt", "changed\n");
+    let (head, _) = available(reader().summary(f.root()).await);
+    assert_eq!(head.name.as_deref(), Some("main"));
+    assert_eq!(head.commit.len(), 64);
+    let changes = reader().status(f.root()).await.changes.unwrap();
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    let diff = reader().diff(f.root(), "tracked.txt").await.unwrap();
+    assert_eq!(diff.file.unwrap().hunks.len(), 1);
+}
+
+/// Refs in a reftable are not supported. That is what the repository's own config says: a file
+/// that it includes, or the user's config, changes nothing. The format is written by hand,
+/// because an older Git can't make such a repository.
+#[tokio::test]
+async fn a_reftable_repository_is_unavailable() {
+    let f = Fixture::new();
+    let format = "[extensions]\n\trefStorage = reftable\n";
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join(".gitconfig"), format).unwrap();
+    fs::write(f.git_dir().join("included"), format).unwrap();
+    f.config("include.path", "included");
+    let reader = reader().with_home(home.path());
+    available(reader.summary(f.root()).await);
+    let own = f.git_dir().join("config");
+    let text = fs::read_to_string(&own).unwrap();
+    let text = text.replace("repositoryformatversion = 0", "repositoryformatversion = 1");
+    let after = "[include]\n\tpath = included\n";
+    fs::write(&own, format!("{text}{format}{after}")).unwrap();
+    fs::write(
+        f.git_dir().join("included"),
+        format.replace("reftable", "files"),
+    )
+    .unwrap();
+    assert_eq!(
+        reader.summary(f.root()).await,
+        GitSummary::Unavailable {
+            reason: GitReason::InvalidRepository
+        }
+    );
 }
 
 #[tokio::test]
@@ -182,13 +181,13 @@ async fn detached_no_upstream_non_repository_and_unborn_are_explicit() {
     let (head, upstream) = available(reader().summary(f.root()).await);
     assert_eq!(head.name.as_deref(), Some("main"));
     assert!(upstream.is_none());
-    let oid = f.repo.head().unwrap().target().unwrap();
-    f.repo.set_head_detached(oid).unwrap();
+    let oid = f.head();
+    f.git(&["checkout", "-q", "--detach"]);
     let (head, upstream) = available(reader().summary(f.root()).await);
     assert_eq!(head.kind, GitHeadKind::Detached);
     assert_eq!(head.name, None);
-    assert_eq!(head.commit, oid.to_string());
-    assert_eq!(head.short_commit, oid.to_string()[..7]);
+    assert_eq!(head.commit, oid);
+    assert_eq!(head.short_commit, oid[..7]);
     assert!(upstream.is_none());
     let plain = tempfile::tempdir().unwrap();
     assert_eq!(
@@ -199,7 +198,7 @@ async fn detached_no_upstream_non_repository_and_unborn_are_explicit() {
     );
     let result = reader().status(plain.path()).await;
     assert!(result.changes.is_none());
-    Repository::init(plain.path()).unwrap();
+    git(plain.path(), &["init", "-q"]);
     assert_eq!(
         reader().summary(plain.path()).await,
         GitSummary::Unavailable {
@@ -213,7 +212,7 @@ async fn linked_worktree_reads_its_own_head() {
     let f = Fixture::new();
     let parent = tempfile::tempdir().unwrap();
     let path = parent.path().join("linked");
-    f.repo.worktree("linked", &path, None).unwrap();
+    f.git(&["worktree", "add", "-q", path.to_str().unwrap()]);
     let (head, _) = available(reader().summary(&path).await);
     assert_eq!(head.name.as_deref(), Some("linked"));
     fs::write(path.join("tracked.txt"), "linked modification\n").unwrap();
@@ -422,30 +421,10 @@ async fn summary_count_reuses_complete_net_changes_and_successful_selected_count
 #[tokio::test]
 async fn conflicted_index_is_unavailable_never_clean() {
     let f = Fixture::new();
-    let head = f.repo.head().unwrap().target().unwrap();
-    f.repo
-        .reference("refs/remotes/origin/main", head, true, "test")
-        .unwrap();
-    let mut config = f.repo.config().unwrap();
-    config
-        .set_str("remote.origin.url", "https://example.invalid/never-contact")
-        .unwrap();
-    config
-        .set_str("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
-        .unwrap();
-    config.set_str("branch.main.remote", "origin").unwrap();
-    config
-        .set_str("branch.main.merge", "refs/heads/main")
-        .unwrap();
-    let mut index = f.repo.index().unwrap();
-    let mut entry = index.get_path(Path::new("tracked.txt"), 0).unwrap();
-    index.remove_path(Path::new("tracked.txt")).unwrap();
-    entry.flags = (entry.flags & !0x3000) | 0x1000;
-    index.add(&entry).unwrap();
-    entry.flags = (entry.flags & !0x3000) | 0x2000;
-    index.add(&entry).unwrap();
-    index.write().unwrap();
-    assert!(index.has_conflicts());
+    let head = f.head();
+    f.git(&["update-ref", "refs/remotes/origin/main", &head]);
+    f.track_origin();
+    git_conflict(f.root(), "tracked.txt");
     let summary = serde_json::to_value(reader().summary(f.root()).await).unwrap();
     assert_eq!(summary["state"], "available");
     assert_eq!(summary["head"]["name"], "main");
@@ -527,16 +506,9 @@ async fn configured_programs_do_not_run_and_index_bytes_and_stat_do_not_change()
         );
     }
     // Set dangerous config only after creating the baseline fixture.
-    let mut config = f.repo.config().unwrap();
-    config
-        .set_str("core.hooksPath", hooks.to_str().unwrap())
-        .unwrap();
-    config
-        .set_str("core.fsmonitor", helper.to_str().unwrap())
-        .unwrap();
-    config
-        .set_str("credential.helper", &format!("!{}", helper.display()))
-        .unwrap();
+    f.config("core.hooksPath", hooks.to_str().unwrap());
+    f.config("core.fsmonitor", helper.to_str().unwrap());
+    f.config("credential.helper", &format!("!{}", helper.display()));
     for key in [
         "filter.probe.clean",
         "filter.probe.smudge",
@@ -545,11 +517,11 @@ async fn configured_programs_do_not_run_and_index_bytes_and_stat_do_not_change()
         "diff.probe.textconv",
         "diff.external",
     ] {
-        config.set_str(key, helper.to_str().unwrap()).unwrap();
+        f.config(key, helper.to_str().unwrap());
     }
     f.write(".gitattributes", "tracked.txt filter=probe diff=probe\n");
     f.write("tracked.txt", "modified\n");
-    let index_path = f.repo.path().join("index");
+    let index_path = f.git_dir().join("index");
     let before_bytes = fs::read(&index_path).unwrap();
     let before = fs::metadata(&index_path).unwrap();
     available(reader().summary(f.root()).await);
@@ -580,8 +552,7 @@ async fn configured_programs_do_not_run_and_index_bytes_and_stat_do_not_change()
     );
 }
 
-/// libgit2 2.0 by default refreshes index entries whose recorded times are out of date. Neither
-/// the checkout's index nor a submodule's is written, although both hold such entries.
+/// Index entries whose recorded times are out of date are not refreshed. Neither the checkout's index nor a submodule's is written, although both hold such entries.
 #[tokio::test]
 async fn out_of_date_index_entries_are_not_refreshed() {
     let f = Fixture::new();
@@ -600,9 +571,7 @@ async fn out_of_date_index_entries_are_not_refreshed() {
     f.commit("submodule");
     // An added file that is ignored is compared through the index.
     f.write("ignored.txt", "tracked all the same\n");
-    let mut index = f.repo.index().unwrap();
-    index.add_path(Path::new("ignored.txt")).unwrap();
-    index.write().unwrap();
+    f.stage("ignored.txt");
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
     for file in ["ignored.txt", "tracked.txt", "sub/tracked.txt"] {
         let file = fs::File::options()
@@ -611,7 +580,7 @@ async fn out_of_date_index_entries_are_not_refreshed() {
             .unwrap();
         file.set_modified(old).unwrap();
     }
-    let indexes = [f.repo.path().join("index"), nested.join(".git/index")];
+    let indexes = [f.git_dir().join("index"), nested.join(".git/index")];
     let read = || indexes.each_ref().map(|path| fs::read(path).unwrap());
     let before = read();
     let changes = reader().status(f.root()).await.changes.unwrap();
@@ -697,9 +666,7 @@ async fn assert_reaped(pid: i32) {
 #[tokio::test]
 async fn staged_deletion_and_recreation_compares_current_content_with_head() {
     let f = Fixture::new();
-    let mut index = f.repo.index().unwrap();
-    index.remove_path(Path::new("tracked.txt")).unwrap();
-    index.write().unwrap();
+    f.git(&["rm", "-q", "--cached", "tracked.txt"]);
     // HEAD=A, index absent, worktree=A: staging does not invent a net change.
     assert!(reader().status(f.root()).await.changes.unwrap().is_empty());
     assert_eq!(
@@ -747,7 +714,8 @@ async fn staged_addition_removed_from_worktree_is_not_a_net_change() {
 async fn untracked_nested_repository_is_one_added_nontext_change() {
     let f = Fixture::new();
     let nested = f.root().join("nested");
-    Repository::init(&nested).unwrap();
+    fs::create_dir(&nested).unwrap();
+    git(&nested, &["init", "-q"]);
     fs::write(nested.join("inner.txt"), "inside the nested checkout\n").unwrap();
     f.write("tracked.txt", "edited\n");
     let summary = serde_json::to_value(reader().summary(f.root()).await).unwrap();
@@ -852,11 +820,7 @@ async fn repository_workdir_cannot_redirect_selected_root() {
         "outside selected checkout\n",
     )
     .unwrap();
-    f.repo
-        .config()
-        .unwrap()
-        .set_str("core.worktree", other.path().to_str().unwrap())
-        .unwrap();
+    f.config("core.worktree", other.path().to_str().unwrap());
     let expected = GitSummary::Unavailable {
         reason: GitReason::InvalidRepository,
     };
@@ -873,11 +837,7 @@ async fn repository_workdir_cannot_redirect_selected_root() {
 async fn missing_or_noncommit_head_never_reports_available() {
     let f = Fixture::new();
     let missing = "1111111111111111111111111111111111111111";
-    fs::write(
-        f.repo.path().join("refs/heads/main"),
-        format!("{missing}\n"),
-    )
-    .unwrap();
+    fs::write(f.git_dir().join("refs/heads/main"), format!("{missing}\n")).unwrap();
     assert_eq!(
         reader().summary(f.root()).await,
         GitSummary::Unavailable {
@@ -885,31 +845,21 @@ async fn missing_or_noncommit_head_never_reports_available() {
         }
     );
     // Equal missing HEAD/tracking OIDs must not pass graph's equality shortcut.
-    fs::create_dir_all(f.repo.path().join("refs/remotes/origin")).unwrap();
+    fs::create_dir_all(f.git_dir().join("refs/remotes/origin")).unwrap();
     fs::write(
-        f.repo.path().join("refs/remotes/origin/main"),
+        f.git_dir().join("refs/remotes/origin/main"),
         format!("{missing}\n"),
     )
     .unwrap();
-    let mut config = f.repo.config().unwrap();
-    config
-        .set_str("remote.origin.url", "https://example.invalid/never-contact")
-        .unwrap();
-    config
-        .set_str("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
-        .unwrap();
-    config.set_str("branch.main.remote", "origin").unwrap();
-    config
-        .set_str("branch.main.merge", "refs/heads/main")
-        .unwrap();
+    f.track_origin();
     assert_eq!(
         reader().summary(f.root()).await,
         GitSummary::Unavailable {
             reason: GitReason::InvalidRepository
         }
     );
-    let blob = f.repo.blob(b"not a commit").unwrap();
-    fs::write(f.repo.path().join("refs/heads/main"), format!("{blob}\n")).unwrap();
+    let blob = git_input(f.root(), &["hash-object", "-w", "--stdin"], "not a commit");
+    fs::write(f.git_dir().join("refs/heads/main"), format!("{blob}\n")).unwrap();
     assert_eq!(
         reader().summary(f.root()).await,
         GitSummary::Unavailable {
@@ -921,28 +871,16 @@ async fn missing_or_noncommit_head_never_reports_available() {
 #[tokio::test]
 async fn missing_or_noncommit_tracking_object_never_reports_counts() {
     let f = Fixture::new();
-    let valid = f.repo.head().unwrap().target().unwrap();
-    f.repo
-        .reference("refs/remotes/origin/main", valid, true, "fixture")
-        .unwrap();
-    let mut config = f.repo.config().unwrap();
-    config
-        .set_str("remote.origin.url", "https://example.invalid/never-contact")
-        .unwrap();
-    config
-        .set_str("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
-        .unwrap();
-    config.set_str("branch.main.remote", "origin").unwrap();
-    config
-        .set_str("branch.main.merge", "refs/heads/main")
-        .unwrap();
-    let ref_path = f.repo.path().join("refs/remotes/origin/main");
+    let valid = f.head();
+    f.git(&["update-ref", "refs/remotes/origin/main", &valid]);
+    f.track_origin();
+    let ref_path = f.git_dir().join("refs/remotes/origin/main");
     fs::write(&ref_path, "1111111111111111111111111111111111111111\n").unwrap();
     let expected = GitSummary::Unavailable {
         reason: GitReason::TrackingUnavailable,
     };
     assert_eq!(reader().summary(f.root()).await, expected);
-    let blob = f.repo.blob(b"not a commit").unwrap();
+    let blob = git_input(f.root(), &["hash-object", "-w", "--stdin"], "not a commit");
     fs::write(&ref_path, format!("{blob}\n")).unwrap();
     assert_eq!(reader().summary(f.root()).await, expected);
 }
@@ -1057,4 +995,290 @@ async fn count_from_a_changed_head_or_upstream_is_not_combined_with_first_read()
             })
         );
     }
+}
+
+/// The changes as `status path`.
+async fn listed(f: &Fixture) -> Vec<String> {
+    let status = reader().status(f.root()).await;
+    let changes = status.changes.unwrap_or_else(|| panic!("{:?}", status.git));
+    let line =
+        |change: trellis::git_status::GitChange| format!("{:?} {}", change.status, change.path);
+    changes.into_iter().map(line).collect()
+}
+async fn unavailable(f: &Fixture) -> GitReason {
+    match reader().status(f.root()).await.git {
+        GitSummary::Unavailable { reason } => reason,
+        other => panic!("{other:?}"),
+    }
+}
+/// Another repository's commit, checked out at `sub`.
+fn with_submodule() -> Fixture {
+    let (f, other) = (Fixture::new(), Fixture::new());
+    let sub = f.root().join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::rename(other.git_dir(), sub.join(".git")).unwrap();
+    git(&sub, &["reset", "-q", "--hard"]);
+    f.write(
+        ".gitmodules",
+        "[submodule \"s\"]\n\tpath = sub\n\turl = ./s\n",
+    );
+    f.git(&["add", "-A"]);
+    f.commit("submodule");
+    f
+}
+
+/// `refs/replace` changes neither which files count as changed nor their diffs.
+#[tokio::test]
+async fn replaced_objects_are_not_used() {
+    let f = Fixture::new();
+    let old = f.git(&["rev-parse", "HEAD:tracked.txt"]);
+    let new = git_input(f.root(), &["hash-object", "-w", "--stdin"], "replaced\n");
+    f.git(&["replace", &old, &new]);
+    assert!(listed(&f).await.is_empty());
+    f.write("tracked.txt", "replaced\n");
+    assert_eq!(listed(&f).await, ["Modified tracked.txt"]);
+    let diff = reader().diff(f.root(), "tracked.txt").await.unwrap();
+    let hunks = diff.file.unwrap().hunks;
+    let lines: Vec<_> = hunks[0].lines.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(lines, ["original\n", "replaced\n"]);
+}
+
+/// A file that Git leaves out of the checkout is compared by what the index has for it: its
+/// mode, its content and its name.
+#[tokio::test]
+async fn files_left_out_of_the_checkout_keep_their_staged_changes() {
+    let f = Fixture::new();
+    f.git(&["update-index", "--skip-worktree", "tracked.txt"]);
+    fs::remove_file(f.root().join("tracked.txt")).unwrap();
+    assert!(listed(&f).await.is_empty());
+    let blob = f.git(&["rev-parse", "HEAD:tracked.txt"]);
+    let entry = format!("100755,{blob},tracked.txt");
+    f.git(&["update-index", "--cacheinfo", &entry]);
+    f.git(&["update-index", "--skip-worktree", "tracked.txt"]);
+    assert_eq!(listed(&f).await, ["Modified tracked.txt"]);
+    let staged = git_input(f.root(), &["hash-object", "-w", "--stdin"], "staged\n");
+    let entry = format!("100644,{staged},tracked.txt");
+    f.git(&["update-index", "--cacheinfo", &entry]);
+    f.git(&["update-index", "--skip-worktree", "tracked.txt"]);
+    let diff = reader().diff(f.root(), "tracked.txt").await.unwrap();
+    let hunks = diff.file.unwrap().hunks;
+    let lines: Vec<_> = hunks[0].lines.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(lines, ["original\n", "staged\n"]);
+    // A file that is there counts, whatever its mark says.
+    f.write("tracked.txt", "present\n");
+    assert_eq!(listed(&f).await, ["Modified tracked.txt"]);
+
+    for sparse_index in ["--no-sparse-index", "--sparse-index"] {
+        let f = Fixture::new();
+        for folder in ["in", "out"] {
+            fs::create_dir(f.root().join(folder)).unwrap();
+            f.write(&format!("{folder}/a.txt"), &format!("{folder}\n"));
+        }
+        f.git(&["add", "-A"]);
+        f.commit("folders");
+        f.git(&["sparse-checkout", "set", "--cone", sparse_index, "in"]);
+        assert!(!f.root().join("out").exists());
+        assert!(listed(&f).await.is_empty(), "{sparse_index}");
+        f.git(&["mv", "--sparse", "out/a.txt", "out/b.txt"]);
+        assert_eq!(listed(&f).await, ["Renamed out/b.txt"], "{sparse_index}");
+        // Collapsed again, the folder's own tree differs from HEAD.
+        f.commit("rename");
+        f.git(&["sparse-checkout", "reapply"]);
+        assert!(listed(&f).await.is_empty(), "{sparse_index}");
+        f.git(&["reset", "-q", "--soft", "HEAD~1"]);
+        let entries = f.git(&["ls-files", "--sparse"]);
+        let collapsed = entries.lines().any(|entry| entry == "out/");
+        assert_eq!(collapsed, sparse_index == "--sparse-index");
+        assert_eq!(listed(&f).await, ["Renamed out/b.txt"], "{sparse_index}");
+    }
+}
+
+/// A custom filter never runs. As in Git, a file that is older than the index and matches its
+/// entry is unchanged. Any other file's bytes are compared: right after a clone, when file and
+/// index have the same time, and after its time changes.
+#[tokio::test]
+async fn an_unedited_file_with_a_custom_filter_is_unchanged_if_the_index_vouches_for_it() {
+    use std::time::{Duration, SystemTime};
+    let set_time = |path: &Path, time| {
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+    };
+    let f = Fixture::new();
+    f.write(".gitattributes", "*.dat filter=probe\n");
+    f.write("large.dat", "real content\n");
+    let (file, index) = (f.root().join("large.dat"), f.git_dir().join("index"));
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    set_time(&file, start);
+    // Git records the real file's size and times with the pointer's object ID.
+    let clean = "filter.probe.clean=cat >/dev/null; echo pointer";
+    f.git(&["-c", clean, "add", "-A"]);
+    f.commit("pointer");
+    assert_eq!(f.git(&["show", "HEAD:large.dat"]), "pointer");
+    assert!(listed(&f).await.is_empty());
+    set_time(&index, start);
+    assert_eq!(listed(&f).await, ["Modified large.dat"]);
+    // Also when the index is later in the same second, and nanoseconds are to count.
+    let later = |ms| start + Duration::from_millis(ms);
+    f.config("gitoxide.core.useNsec", "true");
+    set_time(&index, later(500));
+    assert_eq!(listed(&f).await, ["Modified large.dat"]);
+    set_time(&index, later(1000));
+    assert!(listed(&f).await.is_empty());
+    set_time(&file, later(500));
+    assert_eq!(listed(&f).await, ["Modified large.dat"]);
+}
+
+/// A submodule that is in conflict, or has no commit or a staged file, has changed. That is
+/// never a reason to say nothing about the checkout.
+#[tokio::test]
+async fn a_submodule_in_conflict_without_a_commit_or_with_a_staged_file_has_changed() {
+    let f = with_submodule();
+    let sub = f.root().join("sub");
+    assert!(listed(&f).await.is_empty());
+    git_conflict(&sub, "tracked.txt");
+    assert_eq!(listed(&f).await, ["Modified sub"]);
+    f.config("submodule.s.ignore", "dirty");
+    assert!(listed(&f).await.is_empty());
+
+    // `untracked` hides a new file until it is staged.
+    let f = with_submodule();
+    f.config("submodule.s.ignore", "untracked");
+    f.write("sub/new.txt", "new\n");
+    assert!(listed(&f).await.is_empty());
+    git(&f.root().join("sub"), &["add", "new.txt"]);
+    assert_eq!(listed(&f).await, ["Modified sub"]);
+
+    let f = with_submodule();
+    git(
+        &f.root().join("sub"),
+        &["checkout", "-q", "--orphan", "new"],
+    );
+    f.config("submodule.s.ignore", "dirty");
+    assert_eq!(listed(&f).await, ["Modified sub"]);
+    f.config("submodule.s.ignore", "all");
+    assert!(listed(&f).await.is_empty());
+}
+
+/// A submodule's configuration can't lead to another folder. `.gitmodules` must be readable, but
+/// a section without a path in it means nothing.
+#[tokio::test]
+async fn a_submodule_is_read_in_its_own_folder() {
+    let f = with_submodule();
+    let modules = fs::read_to_string(f.root().join(".gitmodules")).unwrap();
+    f.write(
+        ".gitmodules",
+        &format!("{modules}[submodule \"x\"]\n\turl = y\n"),
+    );
+    assert_eq!(listed(&f).await, ["Modified .gitmodules"]);
+    f.write(".gitmodules", "[submodule \"s\n");
+    assert_eq!(unavailable(&f).await, GitReason::InvalidRepository);
+    f.write(".gitmodules", &modules);
+    let other = tempfile::tempdir().unwrap();
+    let elsewhere = other.path().to_str().unwrap();
+    git(
+        &f.root().join("sub"),
+        &["config", "core.worktree", elsewhere],
+    );
+    assert_eq!(unavailable(&f).await, GitReason::InvalidRepository);
+}
+
+/// What can't be read is never taken for empty, unchanged or absent.
+#[tokio::test]
+async fn unreadable_files_and_folders_and_missing_objects_are_unavailable() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let f = Fixture::new();
+    // The file that was renamed, or another one? Its content would tell.
+    let (old, new) = (f.root().join("tracked.txt"), f.root().join("new.txt"));
+    fs::rename(&old, &new).unwrap();
+    mode(&new, 0);
+    assert_eq!(unavailable(&f).await, GitReason::Unreadable);
+    mode(&new, 0o600);
+    assert_eq!(listed(&f).await, ["Renamed new.txt"]);
+    fs::rename(&new, &old).unwrap();
+    let folder = f.root().join("folder");
+    fs::create_dir(&folder).unwrap();
+    mode(&folder, 0);
+    let reason = unavailable(&f).await;
+    mode(&folder, 0o700);
+    assert_eq!(reason, GitReason::Unreadable);
+
+    f.write("tracked.txt", "edited\n");
+    let blob = f.git(&["rev-parse", "HEAD:tracked.txt"]);
+    let object = f
+        .git_dir()
+        .join("objects")
+        .join(&blob[..2])
+        .join(&blob[2..]);
+    fs::remove_file(object).unwrap();
+    let diff = reader().diff(f.root(), "tracked.txt").await.unwrap();
+    assert_eq!(
+        diff.git,
+        GitSummary::Unavailable {
+            reason: GitReason::InvalidRepository
+        }
+    );
+}
+
+/// An ignore rule for a folder also holds for a link to one, such as a linked `node_modules`.
+#[tokio::test]
+async fn a_linked_ignored_folder_is_ignored() {
+    let f = Fixture::new();
+    f.write(".gitignore", "node_modules/\n");
+    f.stage(".gitignore");
+    f.commit("ignore");
+    let other = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(other.path(), f.root().join("node_modules")).unwrap();
+    assert!(listed(&f).await.is_empty());
+}
+
+/// An upstream can be a branch of the same repository, and an index can be split in two files.
+#[tokio::test]
+async fn a_local_upstream_and_a_split_index_are_read() {
+    let f = Fixture::new();
+    f.git(&["branch", "base"]);
+    f.config("branch.main.remote", ".");
+    f.config("branch.main.merge", "refs/heads/base");
+    f.git(&["commit", "-q", "--allow-empty", "-m", "ahead"]);
+    let (_, upstream) = available(reader().summary(f.root()).await);
+    let upstream = upstream.unwrap();
+    assert_eq!(upstream.name, "base");
+    assert_eq!((upstream.ahead, upstream.behind), (1, 0));
+    f.git(&["update-index", "--split-index"]);
+    f.write("added.txt", "new\n");
+    f.stage("added.txt");
+    assert_eq!(listed(&f).await, ["Added added.txt"]);
+}
+
+/// Git's environment variables don't lead a read to another repository, folder or setting.
+#[tokio::test]
+async fn git_environment_variables_change_nothing() {
+    let (f, other) = (Fixture::new(), Fixture::new());
+    f.write("tracked.txt", "edited\n");
+    let status = |vars: &[(&str, &Path)]| -> serde_json::Value {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_trellis"))
+            .args(["git-read", "--mode", "status", "--root"])
+            .arg(f.root())
+            .envs(vars.iter().copied())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let (dir, root) = (other.git_dir(), other.root());
+    let (objects, index) = (dir.join("objects"), dir.join("index"));
+    let changed = status(&[
+        ("GIT_DIR", &dir),
+        ("GIT_COMMON_DIR", &dir),
+        ("GIT_WORK_TREE", root),
+        ("GIT_INDEX_FILE", &index),
+        ("GIT_OBJECT_DIRECTORY", &objects),
+        ("GIT_CONFIG_COUNT", Path::new("1")),
+        ("GIT_CONFIG_KEY_0", Path::new("core.worktree")),
+        ("GIT_CONFIG_VALUE_0", root),
+    ]);
+    assert!(changed.to_string().contains("\"tracked.txt\""), "{changed}");
+    assert_eq!(changed, status(&[]));
 }

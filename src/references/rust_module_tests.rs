@@ -198,6 +198,7 @@ fn bind(snapshot: &mut Snapshot, outcome: SemanticOutcome, freshness: &str) {
         call_id: None,
         type_role: false,
         direct: false,
+        constructor: false,
         outcome,
         basis_site: false,
         provenance_id: "proof".into(),
@@ -236,7 +237,7 @@ fn evidence_never_replaces_a_module_import() {
         for outcome in [
             declared(&snapshot, MODULE, "module"),
             declared(&snapshot, DECLARING, "module"),
-            SemanticOutcome::External,
+            SemanticOutcome::External(None),
             SemanticOutcome::Ambiguous,
             SemanticOutcome::Unresolved,
         ] {

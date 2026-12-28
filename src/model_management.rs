@@ -182,7 +182,17 @@ fn managed_create_dir_all_durable(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-fn management_lock(models_dir: &Path) -> Result<File> {
+struct ManagementLock(File);
+
+impl Drop for ManagementLock {
+    fn drop(&mut self) {
+        // A forked child can share this open file until it execs. Unlock before
+        // closing our handle, which still happens if unlocking fails.
+        let _ = self.0.unlock();
+    }
+}
+
+fn management_lock(models_dir: &Path) -> Result<ManagementLock> {
     managed_create_dir_all_durable(models_dir).context("create models directory")?;
     let lock = OpenOptions::new()
         .read(true)
@@ -192,7 +202,7 @@ fn management_lock(models_dir: &Path) -> Result<File> {
         .open(models_dir.join(".management.lock"))
         .context("open model management lock")?;
     match lock.try_lock() {
-        Ok(()) => Ok(lock),
+        Ok(()) => Ok(ManagementLock(lock)),
         Err(std::fs::TryLockError::WouldBlock) => Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "model management is busy; retry after the other install/remove finishes",
@@ -701,6 +711,28 @@ mod tests {
             fs::read(report.directory.join("weights.bin")).unwrap(),
             b"modified"
         );
+        assert!(remove(&models, name, revision).unwrap().removed);
+    }
+
+    #[tokio::test]
+    async fn model_management_reacquires_lock_with_a_cloned_handle_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let models = temp.path();
+        let name = supported_model_name();
+        let revision = supported_model_revision();
+        let hashes = hashes();
+        let files = descriptor(&hashes);
+
+        let lock = management_lock(models).unwrap();
+        // Simulate a forked child retaining the same open file until it execs.
+        let inherited_file = lock.0.try_clone().unwrap();
+        drop(lock);
+
+        install_with(models, name, revision, &files, &FixtureSource::good())
+            .await
+            .unwrap();
+        assert!(remove(models, name, revision).unwrap().removed);
+        drop(inherited_file);
     }
 
     #[tokio::test]
@@ -764,9 +796,12 @@ mod tests {
             supported_model_revision(),
         )
         .unwrap_err();
+        assert_eq!(error.to_string(), "lock model management");
+        let error = error.downcast_ref::<io::Error>().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(
-            error.downcast_ref::<io::Error>().unwrap().kind(),
-            io::ErrorKind::WouldBlock
+            error.to_string(),
+            "model management is busy; retry after the other install/remove finishes"
         );
         drop(install);
         let namespace = temp.path().join(supported_model_name());

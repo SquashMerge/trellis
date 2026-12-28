@@ -13,13 +13,17 @@ configured filters, fsmonitor, credential helpers or diff programs.
 
 ## Reader
 
-The reader uses exact-version-pinned `git2` 0.22.0 with vendored libgit2 and no
-network features. `Cargo.lock` pins `libgit2-sys` 0.19.0+2.0.0 (libgit2 2.0.0). It uses libgit2's built-in content conversions only. External filter
-registration and transport/credential callbacks are not enabled. For paths with
-custom filters (for example Git LFS), the comparison is of stored/worktree bytes
-with those external transformations omitted; it does not claim native Git
-porcelain equivalence for transformations it deliberately cannot execute. Build environments
-must not set `LIBGIT2_NO_VENDOR`, which would override the vendored choice.
+The reader uses exact-version-pinned `gix` 0.91.0 (gitoxide) with no network client
+features, and `similar` 2.7.0 for text diffs. It uses built-in content conversions and
+never configures external filter drivers. External filter registration and
+transport/credential callbacks are not enabled. Custom filters, such as Git LFS, never
+run. The reader can use the content recorded in the index without rereading a file if
+its stat checks accept the index entry as current, including checking that the file's
+modification time is older than the index. When it reads a working-tree file for
+comparison or a diff, it applies built-in conversions only. An unedited Git LFS file can
+therefore show as modified, for example right after checkout or after its modification
+time changes. Repositories using Git's `reftable` reference backend return
+`invalid_repository`.
 
 A hidden Trellis child performs synchronous library reads. The parent enforces a
 5-second deadline and a 2MiB complete JSON response budget, matching the existing
@@ -41,13 +45,15 @@ index writer, persistent cache or polling owner is involved.
 - `GET /api/checkouts/{rootKey}/git` returns a summary and changed paths.
 - `GET /api/checkouts/{rootKey}/git/diff?path=...` returns one changed file's hunks.
 
-These routes retain the existing Bearer, Host, Origin and CSP boundary. The
-selected root is checked before and after the live read. The repository workdir
-must resolve to that selected root; `core.worktree` cannot redirect reads elsewhere.
-Git reads do not require a ready semantic index and do not activate an index runtime
-just to inspect Git.
-Malformed paths are caller errors. A diff is not an arbitrary file-read endpoint:
-the requested path must belong to the measured changed set.
+These routes retain the existing Bearer, Host, Origin and CSP boundary. The selected
+root is checked before and after the live read. The repository workdir must resolve to
+that selected root; `core.worktree` cannot redirect reads elsewhere. The same workdir
+check applies when opening a submodule. The reader can use Git metadata outside the
+checkout, including linked-worktree metadata, object alternates, configuration includes,
+and configured ignore and attribute files. Git reads do not require a ready semantic
+index and do not activate an index runtime just to inspect Git. Malformed paths are
+caller errors. A diff is not an arbitrary file-read endpoint: the requested path must
+belong to the measured changed set.
 
 A summary is tagged `available` or `unavailable`. Available summaries identify a
 branch or detached HEAD, full and short commit, an optional upstream with
@@ -72,23 +78,38 @@ change the count.
 
 ## Change semantics
 
-Changes are the net difference from HEAD to the working tree, including staged
-and unstaged changes. Ordinary untracked files count as added; ignored files are
-excluded. The summary count uses this same complete changed-set classification,
-not staged plus unstaged totals: each changed path counts once, a rename counts
-once, and a staged change undone in the working tree counts zero. Paths have
-modified, added, deleted or renamed status; a rename carries its previous path. A submodule is reported as one nontext gitlink change, never as
-nested changed paths. Libgit2 may inspect its dirtiness to classify that gitlink;
-the same child deadline applies. An untracked nested repository, which Git reports as one
-`dir/` entry, is likewise one added nontext change at `dir`, never nested paths (#976). Conflicts and unsupported or unreadable repository
-state are typed unavailable, not silently clean.
+Changes are the net difference from HEAD to the working tree, including staged and
+unstaged changes. Ordinary untracked files count as added; ignored files are excluded.
+Git can leave a tracked file out of the working tree on purpose, with a `skip-worktree`
+mark or a sparse checkout. For such an absent file, the reader compares the content and
+mode in the index with HEAD, so staged changes still count. If the file is present, the
+working tree is compared as usual. The summary count uses this same complete changed-set
+classification, not staged plus unstaged totals: each changed path counts once, a rename
+counts once, and a staged change undone in the working tree counts zero. Paths have
+modified, added, deleted or renamed status; a rename carries its previous path. A
+submodule is reported as one nontext gitlink change, never as nested changed paths. The
+reader may read the submodule's own checkout to decide whether it changed, subject to
+the submodule's `ignore` setting. Under that setting, a submodule with conflicts, or
+with no commit on its current branch, counts as changed. If a submodule that has to be
+read can't be read, the parent's change set is unavailable. The rules for reading the
+selected checkout and the child deadline also apply to the submodule. An untracked
+nested repository, which Git reports as one `dir/` entry, is likewise one added nontext
+change at `dir`, never nested paths (#976). A conflicted index in the selected checkout
+makes its change set unavailable. Unsupported or unreadable repository state needed to
+complete a read also results in a typed unavailable answer.
 
-Paths are lossless UTF-8 or the read fails explicitly; absolute/traversing paths
-and path spellings unsupported by the checkout-bound reader are refused. Structured
-hunks retain exact line text and line terminators. Binary files explicitly have no textual hunks.
-Output over the response budget is rejected as a whole, never silently clipped.
-A changed HEAD during a read is `git_changed`; later reads are fresh observations,
-not a promise of an atomic working-tree snapshot across requests.
+Paths are lossless UTF-8 or the read fails explicitly; absolute/traversing paths and
+path spellings unsupported by the checkout-bound reader are refused. Structured hunks
+retain exact line text and line terminators. Binary files explicitly have no textual
+hunks. Output over the response budget is rejected as a whole, never silently clipped.
+The search for a text diff has its own time limit, shorter than the read deadline. When
+it is reached, the hunks can be larger than necessary, and can differ between two reads
+of the same files. They still cover the whole change, with exact line text and
+terminators. If an object needed for either side of a file diff is missing, the diff is
+unavailable with `invalid_repository`. A missing index object needed for built-in
+line-ending conversion also makes the read unavailable with `invalid_repository`. A
+changed HEAD during a read is `git_changed`; later reads are fresh observations, not a
+promise of an atomic working-tree snapshot across requests.
 
 The checkout list and existing Viewer header show the measured branch or detached
 commit, upstream counts and last-fetch label, or **Git unavailable**. Cold or broken

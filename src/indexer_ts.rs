@@ -1,4 +1,5 @@
 //! TypeScript grammar choice and syntax-category policy for the native extractor.
+use std::ops::Range;
 use tree_sitter::{Language, Node};
 
 /// The TSX grammar for a `.tsx` path, otherwise the TypeScript grammar. The language is
@@ -15,6 +16,93 @@ pub(crate) fn grammar(path: &str) -> Language {
 /// match is case-sensitive, like the extension match that admits the document.
 pub(crate) fn declaration_only(path: &str) -> bool {
     path.ends_with(".d.ts") || path.ends_with(".d.mts") || path.ends_with(".d.cts")
+}
+
+/// The parts of a TypeScript source that only declare what other code implements: each
+/// `declare …`, also `declare global { … }`, and what the parser couldn't read.
+pub(crate) fn ambient_ranges(path: &str, text: &[u8]) -> anyhow::Result<Vec<Range<usize>>> {
+    // Most files have none, and need no parse.
+    if !text.windows(7).any(|word| word == b"declare") {
+        return Ok(Vec::new());
+    }
+    let mut parser = crate::measured_parse::parser();
+    parser.set_language(&grammar(path))?;
+    let Some(tree) = parser.parse(text, None) else {
+        return Ok(std::iter::once(0..text.len()).collect());
+    };
+    let mut ranges = Vec::new();
+    let mut cursor = tree.walk();
+    loop {
+        let node = cursor.node();
+        let ambient = node.is_error() || node.kind() == "ambient_declaration";
+        if ambient {
+            ranges.push(node.byte_range());
+        }
+        if !ambient && cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return Ok(ranges);
+            }
+        }
+    }
+}
+
+/// Where a method that is written `constructor` stands (#2006).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ClassAround {
+    /// Directly in the class at `start`, with its own name if it has one.
+    Class {
+        start: usize,
+        name: Option<Range<usize>>,
+    },
+    /// In an object or an interface.
+    NoClass,
+}
+
+/// [`ClassAround`] for the methods of a JavaScript or TypeScript file whose names start at
+/// `names`. One whose place the parse doesn't show has no entry. The parse stops when `check`
+/// fails.
+pub(crate) fn classes_around(
+    document: &crate::native_records::DocumentKey,
+    text: &[u8],
+    names: impl Iterator<Item = usize>,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<std::collections::BTreeMap<usize, ClassAround>> {
+    let grammar = if document.language == "typescript" {
+        grammar(&document.path)
+    } else {
+        tree_sitter_javascript::LANGUAGE.into()
+    };
+    let Some(tree) = crate::measured_parse::parse_checked(&grammar, text, check)? else {
+        return Ok(Default::default());
+    };
+    Ok(names
+        .filter_map(|name| {
+            let mut node = tree.root_node().descendant_for_byte_range(name, name + 1)?;
+            while !matches!(
+                node.kind(),
+                "method_definition" | "method_signature" | "abstract_method_signature"
+            ) {
+                node = node.parent()?;
+            }
+            let own = node.child_by_field_name("name")?.start_byte() == name;
+            let body = node.parent().filter(|_| own)?;
+            let around = match body.kind() {
+                "class_body" => {
+                    let class = body.parent()?;
+                    ClassAround::Class {
+                        start: class.start_byte(),
+                        name: class.child_by_field_name("name").map(|n| n.byte_range()),
+                    }
+                }
+                "object" | "interface_body" | "object_type" => ClassAround::NoClass,
+                _ => return None,
+            };
+            Some((name, around))
+        })
+        .collect())
 }
 
 /// The body of a function, method, arrow or generator, or a class static block. A
@@ -146,4 +234,81 @@ pub(crate) fn in_type_context(n: Node<'_>) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod ambient_tests {
+    #[test]
+    fn declarations_and_unreadable_parts_are_ambient() {
+        let text = "declare const a: string;\nfunction cut(){ const b = @@; }\n";
+        let ranges = super::ambient_ranges("cut.ts", text.as_bytes()).unwrap();
+        let body = text.find('{').unwrap()..text.rfind('}').unwrap();
+        let [declared, unreadable @ ..] = &ranges[..] else {
+            panic!("no range");
+        };
+        assert_eq!(declared.start, 0);
+        assert!(!unreadable.is_empty());
+        for range in unreadable {
+            assert!(
+                body.start < range.start && range.end <= body.end,
+                "{ranges:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod class_tests {
+    use super::{ClassAround, classes_around};
+
+    /// Each constructor's own class, whatever is around it.
+    #[test]
+    fn a_constructor_belongs_to_the_class_it_is_written_in() {
+        for (path, text, expected) in [
+            ("a.js", "class A { constructor() {} }", Some(Some("A"))),
+            ("a.js", "const A = class { constructor() {} };", Some(None)),
+            (
+                "a.js",
+                "const A = class B { constructor() {} };",
+                Some(Some("B")),
+            ),
+            (
+                "a.js",
+                "class X extends mix(class { constructor() {} }) {}",
+                Some(None),
+            ),
+            ("a.js", "const o = { constructor() {} };", None),
+            (
+                "a.ts",
+                "abstract class A<T> { constructor(x: T); }",
+                Some(Some("A")),
+            ),
+            ("a.ts", "interface I { constructor(): void; }", None),
+            (
+                "a.tsx",
+                "export default class { constructor() {} }",
+                Some(None),
+            ),
+        ] {
+            let document = crate::native_records::DocumentKey {
+                source_set_id: String::new(),
+                language: if path == "a.js" {
+                    "javascript"
+                } else {
+                    "typescript"
+                }
+                .into(),
+                path: path.into(),
+            };
+            let at = text.find("constructor").unwrap();
+            let found =
+                classes_around(&document, text.as_bytes(), [at].into_iter(), &mut || Ok(()))
+                    .unwrap();
+            let found = match &found[&at] {
+                ClassAround::Class { name, .. } => Some(name.clone().map(|name| &text[name])),
+                ClassAround::NoClass => None,
+            };
+            assert_eq!(found, expected, "{text}");
+        }
+    }
 }

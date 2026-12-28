@@ -53,6 +53,7 @@ fn anchor(
         type_role: call.is_none(),
         call_id: call,
         direct: true,
+        constructor: false,
         outcome,
         basis_site: true,
         provenance_id: "proof".into(),

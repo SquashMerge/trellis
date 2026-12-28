@@ -625,6 +625,8 @@ struct Entry {
 #[derive(Default)]
 struct State {
     closed: bool,
+    /// The monitor thread could not start: no server ever runs, but the runtime goes on.
+    unmonitored: bool,
     /// Bumped by every change the monitor must look at.
     version: u64,
     /// The version the monitor's last pass saw, when that pass stopped nothing.
@@ -685,6 +687,16 @@ fn close(core: &Core) {
     let mut st = core.lock();
     st.closed = true;
     st.bump();
+    drop(st);
+    core.notify();
+}
+
+/// The monitor thread could not start: the owner lends nothing for as long as the runtime lives.
+fn unmonitored(core: &Core) {
+    let mut st = core.lock();
+    st.unmonitored = true;
+    st.closed = true;
+    st.monitor_done = true;
     drop(st);
     core.notify();
 }
@@ -756,11 +768,7 @@ impl ResidentOwner {
                 monitor(&monitored);
             });
         if started.is_err() {
-            let mut st = core.lock();
-            st.closed = true;
-            st.monitor_done = true;
-            drop(st);
-            core.notify();
+            unmonitored(&core);
             let _ = writeln!(std::io::stderr(), "trellis: resident servers unavailable");
         }
     }
@@ -841,6 +849,13 @@ impl ResidentOwner {
         let mut awaited: Option<Arc<OnceLock<String>>> = None;
         let mut st = core.lock();
         loop {
+            if st.unmonitored {
+                // A cancelled run ends here too: it uses no batch command (#2001).
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(Refusal::Cancelled);
+                }
+                return Err(Refusal::StartFailed("monitor".to_owned()));
+            }
             if st.closed {
                 return Err(Refusal::Closed);
             }
@@ -1054,6 +1069,12 @@ impl ResidentOwner {
             .unwrap_or_else(PoisonError::into_inner);
         assert!(!waited.timed_out(), "no acquisition waited");
         started
+    }
+
+    /// Test hook: the monitor thread could not start.
+    #[cfg(test)]
+    pub(crate) fn lose_monitor(&self) {
+        unmonitored(self.core.get().expect("started"));
     }
 
     /// Test hook: whether the monitor has exited.

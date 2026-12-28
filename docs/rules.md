@@ -979,7 +979,9 @@ binding is resolved, direct (or a constructor) and its internal target is a
 declaration of this snapshot that the target role selects; the binding is added as
 `semanticBinding` evidence. A type relationship counts when it is a fresh
 `extends`/`implements` relationship of the declaration whose internal target the
-role selects (`typeRelationship` evidence). Then:
+role selects (`typeRelationship` evidence).
+*Amended by [#2005: calls between JavaScript and TypeScript, and `new` of a class](amendments/mcp-readonly-pilot-contract/2005-callers-js-ts.md): in JavaScript and TypeScript, a call bound to a class's own constructor also counts for a role that selects the class.*
+Then:
 
 - `require` **conforms** with one counted binding, and otherwise stays `unknown`:
   absence of a required edge never establishes a violation (`required_call_absent`,
@@ -989,6 +991,8 @@ role selects (`typeRelationship` evidence). Then:
   or direct to a declaration outside the role, in a document the producer covers
   completely; otherwise it stays `unknown` with `call_binding_incomplete`. Forbidden
   type relationships never conform by absence.
+
+*Amended by [#1982: an external name that may be the checkout's own](amendments/mcp-readonly-pilot-contract/1982-external-may-be-ours.md).*
 
 *Amended by [#1872: a rule's calls include those in closures](amendments/rules/1872-calls-in-closures.md): a call in a closure counts for its nearest named function, or without one for the container around it.*
 

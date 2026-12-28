@@ -3445,7 +3445,7 @@ fn target_reason(
 ) -> &'static str {
     match outcome {
         _ if structural && !has_producer => "structural_only",
-        Some(SemanticOutcome::External) => "external",
+        Some(SemanticOutcome::External(_)) => "external",
         Some(SemanticOutcome::Ambiguous) => "ambiguous",
         _ => "unresolved",
     }

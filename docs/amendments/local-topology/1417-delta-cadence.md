@@ -14,3 +14,5 @@ value out of range is still `invalidConfig` with reason
 table's defaults (60 s and 120 s, the latter from
 [#1421](1421-min-interval-default-120.md)) and its 60 s floor. Every rule that waits on these
 values is otherwise unchanged.
+
+*Amended by [#2001: after a batch fallback, the times of a run without the server](2001-times-after-batch-fallback.md).*

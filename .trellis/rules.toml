@@ -50,8 +50,8 @@ paths = [
   "src/main.rs", "src/cli/**", "src/daemon_main/**", "src/auth.rs", "src/http.rs", "src/http/**",
   "src/daemon/**", "src/mcp/**",
   # `trellis install`, `uninstall` and `doctor` (#1378): the planner and writers behind
-  # src/cli/agents.rs. Entry code by its users (main.rs, the CLI, an MCP prompt test); it
-  # reads no lower layer, and its plan tests read the MCP catalog.
+  # src/cli/agents.rs. Entry code by its users (main.rs, the CLI, an MCP prompt test); of
+  # the lower layers it reads only git_status, and its plan tests read the MCP catalog.
   "src/agent_install/**",
 ]
 
@@ -64,7 +64,7 @@ paths = [
   "src/behavior_js.rs", "src/behavior_python.rs", "src/behavior_rust.rs",
   "src/dependencies.rs", "src/dependency_links.rs", "src/dependency_rust.rs",
   "src/dependency_rust_symbols.rs", "src/file_tree.rs", 
-  "src/git_status.rs", "src/metrics.rs", "src/references.rs", "src/references/**",
+  "src/git_status.rs", "src/git_status/**", "src/metrics.rs", "src/references.rs", "src/references/**",
   "src/rules.rs", "src/rust_sources.rs", "src/search_embed/**",
   "src/search_model.rs", "src/search_rank.rs",
   "src/architecture_details.rs", "src/behavior_incidental.rs",
@@ -170,6 +170,12 @@ paths = [
   # Card preparation and serialization over shared records and native_ids only; storage
   # renders stored cards with it (S2, #1001). Capture stays in search_capture.rs.
   "src/search_card.rs",
+  # Whether an external name may mean a declaration of the checkout (#1982): it compares names
+  # over a trait that storage's `callers` and the rules check (query) each implement.
+  "src/own_names.rs", "src/own_names_tests.rs",
+  # The root's Python project name, read from `pyproject.toml` and `setup.cfg`: pure over the
+  # captured bytes. The producer settings (indexing) and src/own_names.rs share it.
+  "src/root_inputs.rs",
   # The persisted semantic evidence records, their closed vocabularies and the language
   # order (S3, #1002). Validation and the emission validator stay in semantic_evidence.rs.
   "src/semantic_records.rs",

@@ -213,6 +213,7 @@ pub fn incoming_rows(
     let semantic = retained_semantics(semantic, &selection, documents);
     let retained = McpIncomingWithLines {
         selected: facts.selected.clone(),
+        targets: facts.targets.clone(),
         calls: calls.to_vec(),
         same_name_declarations: facts.same_name_declarations,
         scope: facts.scope,

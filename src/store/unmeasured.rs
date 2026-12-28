@@ -3068,10 +3068,15 @@ impl EvidenceResponse {
     pub(crate) fn mcp_classify_unmeasured(
         &self,
         document: &DocumentRegions,
-        name: &str,
+        names: &[String],
         unmeasured: &mut Unmeasured,
     ) -> Result<()> {
-        let Some(class) = document.classify(name) else {
+        // #2006: a document counts once, for the most serious cause any of the names gives it.
+        let Some((name, class)) = names
+            .iter()
+            .filter_map(|name| Some((name, document.classify(name)?)))
+            .min_by_key(|(_, class)| (class.cause, class.at))
+        else {
             return Ok(());
         };
         let line = |at: usize| -> Result<u64> {
@@ -3427,14 +3432,21 @@ impl EvidenceResponse {
             check()?;
             match direction {
                 GraphDirection::Callers => {
-                    if let Some(name) = subject.lookup_key.as_deref() {
-                        names
-                            .entry((
-                                subject.document.source_set_id.as_str(),
-                                subject.document.language.as_str(),
-                            ))
-                            .or_default()
-                            .push(Probe::Reference(name));
+                    for name in subject
+                        .lookup_key
+                        .as_deref()
+                        .into_iter()
+                        .chain(scope.other_name)
+                    {
+                        // #2005: a use can be in either of JavaScript and TypeScript.
+                        for language in
+                            crate::semantic_records::language_group(&subject.document.language)
+                        {
+                            names
+                                .entry((subject.document.source_set_id.as_str(), *language))
+                                .or_default()
+                                .push(Probe::Reference(name));
+                        }
                     }
                 }
                 GraphDirection::Callees => {

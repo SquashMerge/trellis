@@ -161,6 +161,8 @@ Reasons are present exactly on import-derived `partial` rows and name at least o
 
 *Amended by [#1979: a use of a made-up name that Trellis didn't measure counts as `other`](../amendments/producer-provisioning/1979-numbered-names.md).*
 
+*Amended by [#1995: the same holds for the names in several files that it covers](../amendments/producer-provisioning/1995-names-in-several-files.md).*
+
 ## #279 amendment: production measurement capabilities
 
 **Status: ratified by the owner, 2026-10-24.** This section defines native-v9's capability and join rules. [Decision 0017's Amendment 4](decisions/0017-conformance-corpus-storage-and-producers.md#amendment-4-2026-10-24-production-capability-reports) defines the corresponding corpus count authority. Other join, semantic resolution and publication rules remain unchanged.
@@ -697,6 +699,8 @@ Expansion is allowed **only** for a fresh, exact, unambiguous internal call bind
 - A plain or member call whose target is a free function is `direct` (a plain call, or a module-attribute call such as `m.f()`). A plain or member call whose target is a class is `constructor`. A member call whose target is a method is `dynamic`. Everything else stays `unknown`, such as a plain call bound to a method or a call bound to a variable.
 
 TypeScript calls follow the JavaScript plain, `new` and member shapes and target kinds of both rulings (#683). The own-language precondition is unchanged, so a JavaScript call bound to a TypeScript declaration, or the reverse, stays `unknown`.
+
+*Amended by [#2005: calls between JavaScript and TypeScript, and `new` of a class](../amendments/mcp-readonly-pilot-contract/2005-callers-js-ts.md): JavaScript and TypeScript count as one language here.*
 
 A `dynamic` or `unknown` binding is still a boundary. For a resolved one, the graph edge shows the exact declaration as its target: the declaration is admitted as a node under the unchanged `maxNodes` bound and is never expanded, `visit` stays `boundary` and `boundaryReason` stays `dispatch`. A boundary never fans out to implementations. With no node left, the edge stays target-less and the target stays only in its binding. Sequence reports the same declaration in the call's evidence (`callEvidence.dispatchTarget`) and gives it no participant lane.
 

@@ -86,3 +86,4 @@ only when its binding proves its other target by #1674's test: a fresh direct or
 binding. Every other `pointsElsewhere` caller is listed with its `bindingMatch`, and is
 counted once, in `unprovenSites`. `pointsElsewhereOmitted` counts only the proven ones.
 `boundElsewhereOmitted` (#724) is unchanged.
+*Amended by [#2006: `callers` of a constructor](2006-callers-of-a-constructor.md).*

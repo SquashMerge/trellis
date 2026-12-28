@@ -113,6 +113,8 @@ whole document is uncovered; a `partialFiles` row is not the probe. Every gap ha
 
 *Amended by [#1979: names that scip-typescript makes up](../producer-provisioning/1979-numbered-names.md): a searched JavaScript or TypeScript file is also a gap document if it has a use that Trellis didn't measure, at a place where scip-typescript uses a made-up name. If this is the file's only gap, the cause is `other`.*
 
+*Amended by [#1995: names in several files](../producer-provisioning/1995-names-in-several-files.md): the same holds for the names it covers.*
+
 *Amended by [#1958: a path or import in a measured macro is a gap](1958-macro-paths.md): the grouped read below covers the documents and recorded gaps. Measured macros are read separately for each file, from the same snapshot, with a deadline check for each macro.*
 
 The probe reads only the admitted snapshot, in one grouped read, checks the deadline per

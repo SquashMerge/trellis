@@ -62,6 +62,14 @@ Sequence still treats **every** Rust macro as a boundary (even macros measured f
 
 When a Rust file belongs to more than one module (for example via `#[path]`), `rust-analyzer` resolves calls in that file for one module only. Callers of a function reached through another module can therefore miss that call and still report `complete` ([#1819](https://github.com/SquashMerge/trellis/issues/1819)).
 
+### JavaScript calls that run another file than the type checker picks
+
+Trellis checks only for the indexed JavaScript file in the same directory, with the same base name and the matching suffix: `.js` for `.ts` or `.tsx`, `.mjs` for `.mts`, `.cjs` for `.cts`. If the type checker picks a TypeScript target and the program runs JavaScript elsewhere, Trellis can count the call as proved to go to the TypeScript target. Examples: `foo.js` beside `foo/index.ts`, or a package whose `types` name `src/index.ts` and whose `main` names `lib/index.js`. The call can then be missing from the callers of the JavaScript function, although the status is `complete`, and a rule about either function can give the wrong answer ([#2005](https://github.com/SquashMerge/trellis/issues/2005)).
+
+### Constructors with a quoted name
+
+Trellis doesn't recognize a JavaScript or TypeScript constructor whose name is in quotes, `"constructor"() {}`. A call that creates such an object can be missing from a `complete` list of callers, and a rule that forbids calls of the class can say `conforms` ([#2005](https://github.com/SquashMerge/trellis/issues/2005)).
+
 ### Named function expressions in JavaScript and TypeScript
 
 In `const load = function inner() { … }`, the calls belong to `inner`, and nothing links it to `load`. Callees of `load` are empty and callers stop at `inner`, and both answers can still say `complete` ([#1886](https://github.com/SquashMerge/trellis/issues/1886)).
@@ -93,6 +101,10 @@ A Cargo workspace inside the repository outside the root workspace is analyzed a
 ### Large files
 
 Source files over 2 MiB (the default `--max-file-bytes`) are not read, and producers see only a placeholder. Their declarations, calls, and references are missing from both syntax and semantic evidence ([#1746](https://github.com/SquashMerge/trellis/issues/1746)).
+
+### Files that the evidence leaves out
+
+A call into a file that the producer left out, for example because `tsconfig.json` doesn't include it, may have no proven target. `callers` can then list it as unproven, and a rule that forbids it can say `unknown` ([#1982](amendments/mcp-readonly-pilot-contract/1982-external-may-be-ours.md), with its limits). To get the target, let the producer's project include the file.
 
 ### Python calls with more than one target
 
@@ -175,7 +187,7 @@ A producer plan reads settings from repository files ([#717](https://github.com/
 - **Entry-only `files` widening:** a project listing entry files in `files` is widened to every source under its directory rather than its import closure (files imported from outside its directory are missed; unimported files under its directory are included). `files` inherited through `extends` is not widened. A low share of indexed files shows as the [coverage warning](semantic-evidence/producer-provisioning.md#project-settings).
 - **Overlapping projects:** a file in multiple projects is indexed once, with the options of the first project `scip-typescript` emits depth-first in `references` order.
 - **Members of object literals and unnamed types:** scip-typescript makes up names for them, and one name can mean different code. Trellis doesn't use such a name to prove a target or to rule one out ([#1979](amendments/producer-provisioning/1979-numbered-names.md)). So a call of a member of an unnamed type, such as `size` in `type Shape = { area: { size(): number } }`, stays listed as unproven. If Trellis didn't measure a use of such a name, the use counts as a gap of its file. `coverage.uncertainUses` counts scip-typescript's records of such uses. In got, 460 of 7,908 calls with a target in the checkout lose it this way, in hono 17 of 13,456, and in express none.
-- **Two packages with the same name and version:** scip-typescript names code by package and path, so two such packages in one checkout can share names. A use can then point at the wrong package.
+- **Two packages with the same name and version, or without a name:** scip-typescript names code by package and path, so two such packages in one checkout can share names. A use can have candidates in both packages. It has no target if Trellis dropped a definition of the name, or if the kept output defines it in both packages and only one has a measured declaration that fits ([#1995](amendments/producer-provisioning/1995-names-in-several-files.md)). It can still point at the wrong package if scip-typescript didn't write a definition, or if only a later copy of a file has it.
 - **Module augmentation:** when only one of several projects adds declarations to a module, the documents of the other projects don't know them, and a use can miss a target or point at only some of the declarations.
 - **No resident deltas for multi-project TypeScript checkouts:** a root `tsconfig.json` with `references` always runs in batch mode (`resident: project references unsupported`).
 - **Per-command tsconfig override:** `--ts-project` applies only to manual `plan`/`run`; `.trellis/producers.toml` cannot specify a tsconfig for automatic runs.

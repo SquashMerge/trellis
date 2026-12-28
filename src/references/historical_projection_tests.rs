@@ -6,6 +6,7 @@ fn anchor(outcome: SemanticOutcome) -> SemanticAnchor {
         call_id: None,
         type_role: true,
         direct: false,
+        constructor: false,
         outcome,
         basis_site: false,
         provenance_id: "proof".into(),
@@ -24,7 +25,7 @@ fn historical_unknown_and_external_claims_never_use_current_structural_targets()
     for outcome in [
         SemanticOutcome::Unresolved,
         SemanticOutcome::Ambiguous,
-        SemanticOutcome::External,
+        SemanticOutcome::External(None),
         SemanticOutcome::Boundary,
     ] {
         let result =

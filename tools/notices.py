@@ -75,8 +75,6 @@ TERMS = {
     "CDLA-Permissive-2.0": "Community Data License Agreement - Permissive - Version 2.0",
     "MPL-2.0": "Mozilla Public License",
 }
-# The one package that may have a license that isn't accepted, until #2011 replaces it.
-EXCEPTION = "libgit2-sys"
 # Each driver's build script; its `pinned` names the release whose binaries Trellis ships.
 DRIVERS = {"rust-analyzer": "tools/resident-ra/build.py", "pyrefly": "tools/resident-pyrefly/build.py"}
 NOT_BUILT = {"test", "tests", "testing", "example", "examples", "bench", "benches", "benchmarks"}
@@ -181,7 +179,7 @@ def packages(about):
 
 def names_license(text, license):
     """Whether `text` contains the terms of `license`, by words that every copy has."""
-    # Without known words, as for the exception, a text that isn't empty is enough.
+    # Without known words, a text that isn't empty is enough.
     return bool(text.strip()) and TERMS.get(license, "").casefold() in " ".join(text.split()).casefold()
 
 
@@ -225,11 +223,11 @@ def problems(executable, linked, config, accepted, root=ROOT):
     crates, texts, same = config.get("crate", {}), config.get("text", []), config.get("same", {})
     found = []
 
-    def licenses(owner, entry, files, exception=False):
+    def licenses(owner, entry, files):
         # A named file that is missing or empty has its own message below, so it needs none here.
         contents = [file.read_text(encoding="utf-8", errors="replace") for file in files if file.is_file()]
         for license in entry.get("licenses", []):
-            if license not in accepted and not exception:
+            if license not in accepted:
                 found.append("{} in {} has the license {}, which tools/notices/about.toml doesn't accept. Remove the"
                              " code, or ask the owner to accept the license.".format(owner, where, license))
             elif (not files or any(content.strip() for content in contents)) and not any(
@@ -241,8 +239,7 @@ def problems(executable, linked, config, accepted, root=ROOT):
         found.append("{} lists the package {}, which {} no longer contains. Remove the entry.".format(
             where, name, executable))
     for text in texts:
-        excepted = "exception" in text and text.get("packages") == [EXCEPTION]
-        licenses(text["file"], text, [root / text["file"]], excepted)
+        licenses(text["file"], text, [root / text["file"]])
         if not (root / text["file"]).is_file():
             found.append("{} names {}, which doesn't exist. Name the new file, or remove the entry.".format(
                 where, text["file"]))

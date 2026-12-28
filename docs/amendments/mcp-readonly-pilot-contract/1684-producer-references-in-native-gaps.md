@@ -98,6 +98,7 @@ without the call-specific `(` test. Keep the unread or whole-document fallback a
 refuse credit when the inventory cannot be proved. A graph counts the union of
 uncovered documents for its retained expanded subjects.
 *Amended by [#1738: the name test for references keeps format placeholders and skips other literal text and comments](1738-probes-skip-literals.md).*
+*Amended by [#2006: `callers` of a constructor](2006-callers-of-a-constructor.md).*
 
 ## Shared status and catalog
 

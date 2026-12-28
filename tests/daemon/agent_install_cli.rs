@@ -27,10 +27,10 @@ impl World {
         let home = root.join("home");
         let checkout = root.join("repo");
         let bin = root.join("bin");
-        for dir in [&home, &bin] {
+        for dir in [&home, &bin, &checkout] {
             fs::create_dir_all(dir).unwrap();
         }
-        git2::Repository::init(&checkout).unwrap();
+        trellis::testing::git(&checkout, &["init", "-q"]);
         std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_trellis"), bin.join("trellis")).unwrap();
         World {
             _temp: temp,
@@ -447,6 +447,56 @@ fn detected_clients_are_listed_in_the_preview() {
             .any(|w| w.as_str().unwrap().contains("target/")),
         "{plan:#}"
     );
+}
+
+/// The preview says which files Git tracks. No program that the repository or the user has
+/// configured runs for that, and Git's environment doesn't lead to another repository.
+#[test]
+fn tracked_files_are_found_without_configured_programs_or_gits_environment() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new();
+    let git = |args: &[&str]| trellis::testing::git(&world.checkout, args);
+    fs::write(world.checkout.join("AGENTS.md"), "# Agents\n").unwrap();
+    git(&["add", "AGENTS.md"]);
+    let sentinel = world.home.join("executed");
+    let helper = world.home.join("helper");
+    let body = format!("#!/bin/sh\necho called >> '{}'\n", sentinel.display());
+    fs::write(&helper, body).unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+    for name in ["git", "sh"] {
+        std::os::unix::fs::symlink(&helper, world.bin.join(name)).unwrap();
+    }
+    let program = helper.to_str().unwrap();
+    for key in [
+        "core.fsmonitor",
+        "filter.probe.clean",
+        "filter.probe.process",
+    ] {
+        git(&["config", key, program]);
+    }
+    fs::write(world.checkout.join(".gitattributes"), "* filter=probe\n").unwrap();
+    let user = format!("[core]\n\tfsmonitor = {program}\n");
+    fs::write(world.home.join(".gitconfig"), user).unwrap();
+    let other = world.home.join("other");
+    fs::create_dir(&other).unwrap();
+    trellis::testing::git(&other, &["init", "-q"]);
+
+    let output = world
+        .command(&["install", "--agents", "codex", "--dry-run"])
+        .env("GIT_DIR", other.join(".git"))
+        .env("GIT_WORK_TREE", &other)
+        .env("GIT_INDEX_FILE", other.join(".git/index"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    let tracked: Vec<_> = text
+        .lines()
+        .filter(|l| l.contains("[tracked by Git"))
+        .collect();
+    assert_eq!(tracked.len(), 1, "{text}");
+    assert!(tracked[0].contains("AGENTS.md"), "{text}");
+    assert!(!sentinel.exists(), "a configured program ran");
 }
 
 /// Review of #1503: `--json` without `--yes` prints the plan, with the files, flags and
