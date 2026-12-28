@@ -228,7 +228,7 @@ async fn a_javascript_call_past_a_javascript_twin_proves_nothing() {
         let [js, ts] = ["js.js", "ts.ts"].map(|end| format!("app/to_twin_{end}:{line} native"));
         assert_calls(
             &format!("app/twin.ts::{name}"),
-            &[&js, &ts],
+            &[&ts, &js],
             json!(["listed", 1, 1]),
         )
         .await;
@@ -247,11 +247,8 @@ async fn a_javascript_call_past_a_javascript_twin_proves_nothing() {
 async fn a_javascript_twin_added_later_takes_the_proof_away() {
     let twin = ("app/near_ts.js", "exports.nearTs = () => 2;\n");
     let checkout = imported_files(FILES, "scip-typescript", CAPTURED, Some(twin)).await;
-    let section = callers(
-        &mut checkout.session(),
-        "app/near_ts.ts::nearTs",
-        json!({"detail":"full"}),
-    );
+    let mut session = checkout.session();
+    let section = callers(&mut session, "app/near_ts.ts::nearTs", json!({}));
     assert_eq!(completeness(&section)["boundSites"], 0, "{section:#}");
     assert!(lines(&section).contains(&"app/from_js.js:4 native".to_owned()));
 }
@@ -380,18 +377,19 @@ fn a_new_twin_stops_graph_and_sequence_at_once() {
         let [step] = &steps[..] else {
             panic!("one call: {steps:#?}");
         };
-        let reason = step.call_evidence.as_ref().unwrap().boundary_reason;
+        let reason = step.call_evidence.as_ref().map(|call| call.boundary_reason);
         (view.nodes.len() - 1, followed, reason)
     };
     let cancel = Arc::new(AtomicBool::new(false));
     assert!(store.semantic_catch_up_pending_for_tests().unwrap());
-    let pending = (0, 0, BoundaryReason::CatchingUp);
+    let pending = (0, 0, Some(BoundaryReason::CatchingUp));
     assert_eq!(targets("app/from_js.js"), pending);
-    assert_eq!(targets("app/own_ts.ts"), (1, 1, BoundaryReason::None));
+    assert_eq!(targets("app/own_ts.ts"), (1, 1, Some(BoundaryReason::None)));
     let later = |text| index_edit(&store, &identity.root, ("pkg/later.js", text));
     later("exports.later = 1;\n");
     assert_eq!(targets("app/from_js.js"), pending);
     store.catch_up_semantic_for_tests(&cancel).unwrap();
+    // Evidence from before a file was added is only possibly stale then, so Sequence uses none.
     let (nodes, followed, _) = targets("app/from_js.js");
     assert_eq!((nodes, followed), (0, 0));
     later("exports.later = 2;\n");
