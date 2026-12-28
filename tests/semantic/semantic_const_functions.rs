@@ -28,7 +28,11 @@ fn imported() -> (World, (PathBuf, String)) {
 
 /// The world and its evidence, not imported yet.
 fn prepared() -> (World, (PathBuf, String)) {
-    let world = world(|root| copy_tree(&Path::new(FIXTURE).join("workspace"), root));
+    let world = world(|root| {
+        copy_tree(&Path::new(FIXTURE).join("workspace"), root);
+        let broken = root.join("app/broken.ts");
+        fs::rename(broken.with_extension("ts.txt"), broken).unwrap();
+    });
     let mut batch = world.fixture().reference("scip-typescript");
     let docs: Vec<_> = LANGUAGES
         .iter()
@@ -52,7 +56,8 @@ fn marked(mark: &str) -> BTreeSet<Line> {
     let mut lines = BTreeSet::new();
     for entry in fs::read_dir(app).unwrap() {
         let entry = entry.unwrap();
-        let path = format!("app/{}", entry.file_name().to_str().unwrap());
+        let name = entry.file_name().into_string().unwrap();
+        let path = format!("app/{}", name.trim_end_matches(".txt"));
         for (at, line) in fs::read_to_string(entry.path())
             .unwrap()
             .lines()

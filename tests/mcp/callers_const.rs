@@ -7,12 +7,14 @@ use serde_json::{Value, json};
 use trellis::{behavior::SequenceStep, model::ViewQuery};
 
 macro_rules! workspace {
-    ($($path:literal),* $(,)?) => {
-        &[$(($path, include_str!(concat!("../fixtures/callers_const/workspace/", $path)))),*]
+    ($($path:literal),* $(,)?; as_text: $($text:literal),* $(,)?) => {
+        &[
+            $(($path, include_str!(concat!("../fixtures/callers_const/workspace/", $path))),)*
+            $(($text, include_str!(concat!("../fixtures/callers_const/workspace/", $text, ".txt"))),)*
+        ]
     };
 }
 const FILES: &[(&str, &str)] = workspace![
-    "app/broken.ts",
     "app/common.js",
     "app/from_broken.ts",
     "app/from_common.js",
@@ -35,7 +37,8 @@ const FILES: &[(&str, &str)] = workspace![
     "app/script_two_name.js",
     "app/script_two_ts.ts",
     "package.json",
-    "tsconfig.json",
+    "tsconfig.json";
+    as_text: "app/broken.ts",
 ];
 const CAPTURED: (&[&str], &[u8]) = (
     &["javascript", "typescript"],

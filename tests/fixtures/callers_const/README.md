@@ -12,7 +12,9 @@ it as `proved` or `unproven`:
   calls in both `script_one_*` and `script_two_*` for calls of the function in `script_one_*`.
   `script_one_name.js` has `export` as the name of a property, before a `const`,
   and `script_one_jsx.js` has it in the name of a JSX attribute.
-- `broken.ts` has an `export` and a syntax error, and `from_broken.ts` calls its function.
+- `broken.ts` has an `export` and a syntax error, and `from_broken.ts` calls its function. It ends
+  in `.txt` here, because Trellis's own checkout has no source file that it can't read whole. The
+  tests write it without that ending.
 - `same_name.ts` has another `arrow`.
 
 `typescript.scip` is real output of scip-typescript 0.4.0 over `workspace`, without installed
