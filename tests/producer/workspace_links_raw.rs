@@ -222,6 +222,13 @@ raw_cases!(ported_combined_cases {
 fn strict_pinned_producer() {
     assert!(run("ported_guard_cases", Availability::Required).is_some());
     assert!(run("ported_combined_cases", Availability::Required).is_some());
+    assert!(
+        run(
+            "scoped_root_fallback_covered_and_uncovered",
+            Availability::Required
+        )
+        .is_some()
+    );
 }
 
 macro_rules! protocol_tests {
@@ -251,4 +258,7 @@ protocol_tests!(
     other_name_node_modules_miss_refuses_link,
     linked_member_ambient_declaration_applies,
     discarded_link_attempt_overflow_does_not_reject_run,
+    root_fallback_denied_admission,
+    scoped_root_fallback_covered_and_uncovered,
+    root_fallback_denial_entry_cap,
 );

@@ -45,7 +45,7 @@ function expand(value, spec) {
 
 function links(declared, single, rootDeclared, mentions) {
   return {
-    typescript: '5.9.3', declared, single, rootDeclared, mentions,
+    typescript: '5.9.3', declared, single, rootDeclared, rootFallbackDenied: {}, mentions,
     boundaries: [], ignore: [], symlinks: [], notCaptured: [],
   };
 }
@@ -531,6 +531,158 @@ function capBoundary() {
   assert.match(source, /const MAX_RELIED_ON = 262144;/);
 }
 
+function refusedTable(result, diagnostic) {
+  assert.equal(result.child.status, 2, result.child.stderr);
+  assert.match(result.child.stderr, /^package table refused:/);
+  assert.match(result.child.stderr, diagnostic);
+  assert.equal(result.child.stdout, '', 'no indexing before admission');
+  assert.equal(result.bytes, null, 'no SCIP for a refused table');
+  assert.equal(result.report, null, 'no complete report for a refused table');
+}
+
+function rootFallbackAdmission() {
+  const prepared = basic('root-fallback-admission');
+  const table = structuredClone(prepared.table);
+  table.links.rootDeclared = { '@acme/b': 'b', '@acme/B': 'b' };
+  for (const [id, denied] of [
+    ['empty-map', {}],
+    ['empty-list', { a: [] }],
+    ['sorted-lists', { a: ['@acme/B', '@acme/b'], b: ['@acme/b'] }],
+  ]) {
+    check(`root-fallback-${id}`, () => {
+      protocol(run(prepared, id, { links: { ...table.links, rootFallbackDenied: denied } }));
+    });
+  }
+  check('root-fallback-own-property-name', () => {
+    protocol(run(prepared, 'own-property-name', { links: {
+      ...table.links,
+      rootDeclared: { ...table.links.rootDeclared, constructor: 'b' },
+      rootFallbackDenied: { a: ['constructor'] },
+    } }));
+  });
+  for (const [id, denied] of [
+    ['missing-map', undefined],
+    ['null-map', null],
+    ['array-map', []],
+    ['text-map', 'a'],
+    ['number-map', 1],
+    ['text-list', { a: '@acme/b' }],
+    ['null-list', { a: null }],
+    ['object-list', { a: {} }],
+    ['nontext-name', { a: [1] }],
+    ['unknown-importer', { other: ['@acme/b'] }],
+    ['unknown-empty-importer', { other: [] }],
+    ['root-importer', { '': ['@acme/b'] }],
+    ['folder-not-member', { 'a/src': ['@acme/b'] }],
+    ['invalid-importer-path', { 'a/../b': ['@acme/b'] }],
+    ['unknown-name', { a: ['@acme/missing'] }],
+    ['inherited-constructor', { a: ['constructor'] }],
+    ['inherited-to-string', { a: ['toString'] }],
+    ['inherited-proto', { a: ['__proto__'] }],
+    ['unsorted-names', { a: ['@acme/b', '@acme/B'] }],
+    ['duplicate-names', { a: ['@acme/b', '@acme/b'] }],
+  ]) {
+    check(`root-fallback-${id}`, () => {
+      const result = run(prepared, id, { links: { ...table.links, rootFallbackDenied: denied } });
+      refusedTable(result, /rootFallbackDenied|unexpected or missing fields/);
+    });
+  }
+}
+
+function rootFallbackRuntime() {
+  const recipe = combinedRecipe({ ...combinedRows[0], root: true,
+    members: ['a', 'b', 'c'], candidates: [] });
+  const importers = ['root.ts', 'a/src/use.ts', 'a/src/deep/use.ts', 'c/src/use.ts', 'c/src/deep/use.ts'];
+  recipe.tree['package.json'].workspaces = ['a', 'b', 'c'];
+  recipe.tree['yarn.lock'] += `\n${lockEntry('@acme/c', 'c')}`;
+  recipe.tree['tsconfig.json'] = { compilerOptions: co, files: [...importers, 'b/src/index.ts'] };
+  recipe.tree['a/package.json'] = { name: '@acme/a', version: '1.0.0' };
+  recipe.tree['c/package.json'] = { name: '@acme/c', version: '1.0.0' };
+  for (const file of importers) recipe.tree[file] = use();
+  recipe.links.declared = { '': { '@acme/b': 'b' } };
+  recipe.links.mentions = { '': ['@acme/b'] };
+  recipe.links.rootFallbackDenied = { a: ['@acme/b'] };
+  const prepared = prepare('root-fallback-runtime', recipe);
+  const covered = run(prepared, 'covered-and-uncovered');
+  protocol(covered);
+  const targets = Object.fromEntries(importers.map((file) => [file, 'b/src/index.ts']));
+  const expected = { ...targets, 'a/src/use.ts': null, 'a/src/deep/use.ts': null };
+  assert.deepEqual(calls(covered.index, recipe.tree), expected,
+    'covered owner is denied at both depths; uncovered same-name importers still bind');
+  assert.equal(covered.report.links.bound, 3);
+  assert.deepEqual(covered.report.links.refused, [
+    ['undeclared', '@acme/b', 'a/src', 1],
+    ['undeclared', '@acme/b', 'a/src/deep', 1],
+  ]);
+  assert.equal(covered.report.links.rejected, null);
+  assert.equal(covered.report.tried, 0);
+  const documents = [...importers, 'b/src/index.ts'].sort(byteOrder);
+  assert.deepEqual(covered.index.documents.map((document) => document.relative_path).sort(byteOrder), documents);
+
+  const empty = run(prepared, 'empty-denials', { links: { ...recipe.links, rootFallbackDenied: {} } });
+  protocol(empty);
+  assert.deepEqual(calls(empty.index, recipe.tree), targets, 'empty denial map retains all fallback');
+  assert.equal(empty.report.links.bound, 5);
+  assert.deepEqual(empty.report.links.refused, []);
+
+  const declared = run(prepared, 'declared-authorization', { links: {
+    ...recipe.links,
+    declared: { ...recipe.links.declared, a: { '@acme/b': 'b' } },
+    mentions: { ...recipe.links.mentions, a: ['@acme/b'] },
+  } });
+  protocol(declared);
+  assert.deepEqual(calls(declared.index, recipe.tree), targets, 'denial is consulted only for root fallback');
+  assert.equal(declared.report.links.bound, 5);
+  assert.deepEqual(declared.report.links.refused, []);
+  assert.deepEqual(declared.bytes, empty.bytes, 'declared authorization preserves linked documents');
+
+  const without = run(prepared, 'without-links', { links: null });
+  protocol(without);
+  assert.deepEqual(calls(without.index, recipe.tree),
+    Object.fromEntries(importers.map((file) => [file, null])), 'ordinary unresolved control');
+  for (const file of ['a/src/use.ts', 'a/src/deep/use.ts']) {
+    const document = (result) => result.index.documents.find((document) => document.relative_path === file);
+    assert.deepEqual(document(covered).serializeBinary(), document(without).serializeBinary(),
+      `${file}: denied fallback preserves ordinary resolution`);
+  }
+
+  recipe.tree['fallback.ts'] = who(2);
+  recipe.tree['tsconfig.json'] = {
+    compilerOptions: { ...co, paths: { '@acme/b': ['./fallback.ts'] } },
+    files: [...importers, 'b/src/index.ts', 'fallback.ts'],
+  };
+  const mapped = run(prepared, 'ordinary-captured-target');
+  protocol(mapped);
+  assert.deepEqual(calls(mapped.index, recipe.tree),
+    Object.fromEntries(importers.map((file) => [file, 'fallback.ts'])),
+    'denial does not block an ordinary captured target');
+}
+
+function rootFallbackCap() {
+  const prepared = basic('root-fallback-cap');
+  const table = structuredClone(prepared.table);
+  table.links.rootDeclared = { '@acme/b': 'b', '@acme/c': 'b' };
+  table.links.rootFallbackDenied = { a: ['@acme/b', '@acme/c'] };
+  // Three original entries, two root names, one ignore folder and two denial pairs.
+  table.links.ignore = [['', Array(65536 - 8).fill('')]];
+  check('root-fallback-65536-with-two-denials', () => {
+    protocol(run(prepared, 'exact-with-denials', {}, null, JSON.stringify(table)));
+  });
+  table.links.rootFallbackDenied.a.pop();
+  check('root-fallback-65535-with-one-denial', () => {
+    protocol(run(prepared, 'below-with-one-denial', {}, null, JSON.stringify(table)));
+  });
+  table.links.ignore[0][1].push('');
+  check('root-fallback-65536-with-one-denial', () => {
+    protocol(run(prepared, 'exact-with-one-denial', {}, null, JSON.stringify(table)));
+  });
+  table.links.rootFallbackDenied.a.push('@acme/c');
+  check('root-fallback-65537-second-denial-tips-over', () => {
+    refusedTable(run(prepared, 'over-with-two-denials', {}, null, JSON.stringify(table)),
+      /links exceed 65536 entries/);
+  });
+}
+
 function boundaries() {
   for (const field of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies', 'workspaces']) {
     const row = { ...guardRows[38], id: `boundary-${field}`,
@@ -634,7 +786,7 @@ function v1Inventory() {
 }
 
 const named = {
-  strict_pinned_producer: () => rows(['G01', 'B01']),
+  strict_pinned_producer: () => { rows(['G01', 'B01']); rootFallbackRuntime(); },
   v1_raw_inventory_remains_85: v1Inventory,
   v2_bad_table_fails_before_output: badTables,
   v2_report_protocol_and_retained_counts: () => { nullAndV1(); counts(); },
@@ -650,6 +802,9 @@ const named = {
   other_name_node_modules_miss_refuses_link: foreignMisses,
   linked_member_ambient_declaration_applies: ambient,
   discarded_link_attempt_overflow_does_not_reject_run: discardedOverflow,
+  root_fallback_denied_admission: rootFallbackAdmission,
+  scoped_root_fallback_covered_and_uncovered: rootFallbackRuntime,
+  root_fallback_denial_entry_cap: rootFallbackCap,
 };
 if (selection === 'ported_guard_cases') rows(guardRows.map(({ id }) => id));
 else if (selection === 'ported_combined_cases') rows(combinedRows.map(({ id }) => id));

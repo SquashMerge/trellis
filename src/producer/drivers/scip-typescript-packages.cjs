@@ -71,7 +71,7 @@ function sorted(values, valid) {
 
 function validateLinks(links, members) {
   if (links === null) return;
-  object(links, ['typescript', 'declared', 'single', 'rootDeclared', 'mentions',
+  object(links, ['typescript', 'declared', 'single', 'rootDeclared', 'rootFallbackDenied', 'mentions',
     'boundaries', 'ignore', 'symlinks', 'notCaptured'], 'links');
   if (links.typescript !== TYPESCRIPT) throw new Error(`links require TypeScript ${TYPESCRIPT}`);
   const importer = (file) => file === '' || normalized(file);
@@ -89,6 +89,11 @@ function validateLinks(links, members) {
   map(links.declared, importer, (value) => { targets(value); return true; }, 'declared');
   targets(links.single);
   targets(links.rootDeclared);
+  map(links.rootFallbackDenied, (member) => members.has(member), (names) => {
+    if (!sorted(names, (name) => packageName(name) && Object.hasOwn(links.rootDeclared, name))) return false;
+    entries += names.length;
+    return true;
+  }, 'rootFallbackDenied');
   map(links.mentions, importer, (names) => {
     if (!sorted(names, packageName)) return false;
     entries += names.length;
@@ -451,7 +456,9 @@ class WorkspaceLinks {
             slot = owner;
             member = declared[name];
           } else if (Object.hasOwn(this.table.rootDeclared, name)
-              && !mentions.includes(name)) {
+              && !mentions.includes(name)
+              && !(Object.hasOwn(this.table.rootFallbackDenied, owner)
+                && this.table.rootFallbackDenied[owner].includes(name))) {
             slot = '';
             member = this.table.rootDeclared[name];
           } else why = 'undeclared';
