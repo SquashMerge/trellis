@@ -21,7 +21,9 @@ clap = { version = "4", features = ["derive"] }
 directories = "6"
 flate2 = "1"
 hex = "0.4"
-git2 = { version = "=0.22.0", default-features = false, features = ["vendored-libgit2"] }
+# Git reads (src/git_status/reader.rs). Without `status` and `blob-diff`: they bring in code that
+# starts configured diff and textconv programs.
+gix = { version = "=0.91.0", default-features = false, features = ["dirwalk", "attributes", "excludes", "index", "revision", "sha1", "sha256"] }
 ignore = "0.4"
 globset = "0.4"
 icu_normalizer = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
@@ -45,6 +47,8 @@ scip = "0.10"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
 sha2 = "0.11"
+# Text diffs of the Git reads. Not 3.x, whose heuristics follow Git's xdiff (LGPL).
+similar = { version = "=2.7.0", default-features = false }
 strsim = "0.11"
 subtle = "2"
 tempfile = "3"

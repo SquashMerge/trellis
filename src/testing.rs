@@ -316,6 +316,47 @@ impl Drop for ScopeGuard {
     }
 }
 
+/// Run `git` in `root` for a fixture, without the user's configuration, and give its output.
+#[cfg(any(test, feature = "test-support"))]
+pub fn git(root: &std::path::Path, args: &[&str]) -> String {
+    git_input(root, args, "")
+}
+
+/// [`git`] with this standard input.
+#[cfg(any(test, feature = "test-support"))]
+pub fn git_input(root: &std::path::Path, args: &[&str], input: &str) -> String {
+    use std::{io::Write, process::Stdio};
+    let mut child = std::process::Command::new("git")
+        .current_dir(root)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["-c", "init.defaultBranch=main", "-c", "user.name=Fixture"])
+        .args(["-c", "user.email=fixture@example.invalid"])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if !input.is_empty() {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "git {args:?}: {error}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// Give a tracked file the two sides of a conflict in the index.
+#[cfg(any(test, feature = "test-support"))]
+pub fn git_conflict(root: &std::path::Path, path: &str) {
+    let entry = git(root, &["ls-files", "-s", path]);
+    let id = entry.split_whitespace().nth(1).unwrap();
+    let sides = format!("0 {id}\t{path}\n100644 {id} 1\t{path}\n100644 {id} 2\t{path}\n");
+    git_input(root, &["update-index", "--index-info"], &sides);
+}
+
 /// The `git` a common-directory lookup runs: the fixture scope's, or the one
 /// on `PATH`.
 pub(crate) fn git_executable() -> std::path::PathBuf {

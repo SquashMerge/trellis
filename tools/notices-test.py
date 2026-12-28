@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Offline checks of tools/notices.py on small made-up packages (#1991)."""
 import importlib.util
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -71,16 +70,13 @@ class NoticesTests(unittest.TestCase):
         self.one(entry, "a in tools/notices/trellis.toml has the license LGPL-2.1", "ask the owner")
         self.one(entry + 'exception = "#1"\n', "has the license LGPL-2.1")
 
-    def test_only_libgit2_may_have_an_exception(self):
+    def test_a_text_must_have_an_accepted_license_and_words(self):
         self.package("a")
-        self.package("libgit2-sys")
         (self.root / "a.txt").write_text("GNU LESSER GENERAL PUBLIC LICENSE")
-        text = '[[text]]\ntitle = "a"\nfile = "a.txt"\npackages = %s\nlicenses = ["LGPL-2.1"]\nexception = "#1"\n'
-        self.one(text % '["a"]', "a.txt in tools/notices/trellis.toml has the license LGPL-2.1", "ask the owner")
-        self.one(text % '["a", "libgit2-sys"]', "has the license LGPL-2.1")
-        self.assertEqual(self.problems(text % '["libgit2-sys"]'), [])
+        refused = MIT_TEXT.replace("MIT", "LGPL-2.1") + 'exception = "#1"\n'
+        self.one(refused, "a.txt in tools/notices/trellis.toml has the license LGPL-2.1", "ask the owner")
         (self.root / "a.txt").write_text(" ")
-        self.one(text % '["libgit2-sys"]', "a.txt, which is empty")
+        self.one(MIT_TEXT, "a.txt, which is empty")
 
     def test_every_accepted_license_can_be_recognized(self):
         accepted = tomllib.loads((ROOT / "tools/notices/about.toml").read_text())["accepted"]
@@ -232,25 +228,6 @@ class PinnedTests(unittest.TestCase):
     def test_a_comment_in_the_toolchain_file_changes_nothing(self):
         same = b"# another comment\n" + (ROOT / "rust-toolchain.toml").read_bytes()
         self.assertEqual(self.differs("pyrefly", rust_toolchain=same), [])
-
-
-class Libgit2Tests(unittest.TestCase):
-    """The libgit2 text is copied by hand; #2011 removes it with these tests."""
-    def setUp(self):
-        self.text = (ROOT / "tools/notices/texts/libgit2.txt").read_text(encoding="utf-8")
-        lock = (ROOT / "Cargo.lock").read_text(encoding="utf-8")
-        self.version = re.search(r'name = "libgit2-sys"\nversion = "([^"]+)"', lock).group(1)
-
-    def test_the_text_is_for_the_locked_libgit2(self):
-        self.assertIn("libgit2-sys " + self.version + ".", self.text,
-                      "libgit2-sys changed: compare the text with the new source, then update the version there")
-
-    def test_the_reftable_notice_is_the_vendored_one(self):
-        cargo = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
-        found = list(cargo.glob("registry/src/*/libgit2-sys-{}/libgit2/deps/reftable/LICENSE".format(self.version)))
-        if not found:
-            self.skipTest("the libgit2-sys source is not in the Cargo registry")
-        self.assertIn(found[0].read_text(encoding="utf-8"), self.text)
 
 
 if __name__ == "__main__":
