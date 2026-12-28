@@ -1,7 +1,8 @@
 //! #1982: the declarations and manifests that an external name is compared with, from the
 //! selected index.
+use super::super::semantic_display::{CallSemantic, CalledAs};
 use super::*;
-use crate::own_names::{Checkout, Family, KINDS, Own};
+use crate::own_names::{Checkout, Family, KINDS, Own, OwnNames};
 use std::rc::Rc;
 
 /// One lookup name's declarations in the selected documents of a family.
@@ -30,13 +31,39 @@ pub(super) struct Captured<'a> {
     pub selected: &'a ReadRevision,
 }
 
+/// `bound`, the binding of a call written with the lookup name `called`, as `callers` uses it: with
+/// no target if its external name may mean a declaration of the checkout.
+pub(super) fn as_caller(
+    bound: CallSemantic,
+    site: CalledAs,
+    called: &str,
+    names: &mut OwnNames<Captured<'_>>,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<CallSemantic> {
+    let may_be_own = match bound.external_name() {
+        Some(name) if site != CalledAs::Property => names.may_be_own(name, called, check)?,
+        _ => false,
+    };
+    Ok(if may_be_own {
+        bound.without_external()
+    } else {
+        bound
+    })
+}
+
 impl Checkout for Captured<'_> {
-    fn declarations(&mut self, family: Family, name: &str) -> Result<Vec<Own>> {
+    fn declarations(
+        &mut self,
+        family: Family,
+        name: &str,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Vec<Own>> {
         let [one, other] = family.languages();
         let mut statement = self.db.prepare_cached(DECLARATIONS)?;
         let mut rows = statement.query(params![self.selected.key, name, one, other])?;
         let mut found = Vec::new();
         while let Some(row) = rows.next()? {
+            check()?;
             let kind: String = row.get(4)?;
             if !KINDS.contains(&kind.as_str()) {
                 continue;

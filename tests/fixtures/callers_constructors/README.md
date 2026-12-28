@@ -9,6 +9,8 @@
   and have calls by its name that aren't `new` calls or don't look like one.
 - `elsewhere.ts` has two other classes by the same name, one of them a subclass without a
   constructor. `typed.js` has a third, whose types are in `typed.d.ts`.
+- `escaped.js` writes the names of a class, a constructor and some calls with escapes, and has a
+  no-break space after a `new`.
 - `unnamed.ts` has constructors in classes without a name.
 - `odd.js` has a class named `constructor`, and methods named `constructor` that aren't
   constructors.

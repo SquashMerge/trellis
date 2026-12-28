@@ -18,6 +18,7 @@ const FILES: &[(&str, &str)] = workspace![
     "app/box_ts.ts",
     "app/crate_js.js",
     "app/elsewhere.ts",
+    "app/escaped.js",
     "app/from_js.js",
     "app/from_ts.ts",
     "app/odd.js",
@@ -79,13 +80,14 @@ async fn a_constructors_callers_are_the_new_calls_of_its_class() {
                 "app/crate_js.js:11 noTarget",
                 "app/crate_js.js:16 noTarget",
                 "app/elsewhere.ts:17 noTarget",
+                "app/escaped.js:11 noTarget",
                 "app/from_ts.ts:11 noTarget",
                 "app/from_ts.ts:14 noTarget",
                 "app/odd.js:18 noTarget",
                 "app/box_ts.ts:27 pointsElsewhere",
                 "app/to_typed.ts:3 pointsElsewhere",
             ][..],
-            json!({"pointsHere":1,"noTarget":10,"pointsElsewhere":2}),
+            json!({"pointsHere":1,"noTarget":11,"pointsElsewhere":2}),
             // Of other classes: `same::Box`, `sub::Box`, which runs this constructor although
             // it has none of its own, and the class named `constructor`.
             3,
@@ -102,10 +104,11 @@ async fn a_constructors_callers_are_the_new_calls_of_its_class() {
                 "app/box_ts.ts:5 noTarget",
                 "app/box_ts.ts:9 noTarget",
                 "app/box_ts.ts:26 noTarget",
+                "app/escaped.js:11 noTarget",
                 "app/from_ts.ts:7 noTarget",
                 "app/odd.js:18 noTarget",
             ],
-            json!({"pointsHere":1,"noTarget":8}),
+            json!({"pointsHere":1,"noTarget":9}),
             1,
         ),
     ] {
@@ -152,6 +155,41 @@ async fn a_new_call_of_a_property_keeps_its_binding() {
         row["binding"].to_string().contains("Object#constructor."),
         "{row:#}"
     );
+}
+
+/// Names written with escapes are the same names, and a `new` before a space outside ASCII may be
+/// a `new` call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn escaped_names_and_other_spaces_are_found() {
+    let checkout = imported_with(&[], None).await;
+    let mut session = checkout.session();
+    let property = "app/escaped.js:11 noTarget";
+    for (target, expected) in [
+        (
+            r"\u0058::constructor",
+            &[
+                "app/escaped.js:10 boundHere",
+                "app/escaped.js:10 boundHere",
+                property,
+            ][..],
+        ),
+        (
+            r"Escaped::constr\u0075ctor",
+            &["app/escaped.js:10 boundHere", property],
+        ),
+        (
+            "Spaced::constructor",
+            &["app/escaped.js:10 pointsHere", property],
+        ),
+    ] {
+        let target = format!("app/escaped.js::{target}");
+        let full = callers(&mut session, &target, json!({"detail":"full"}));
+        let found: Vec<_> = matches(&full)
+            .into_iter()
+            .filter(|row| row.starts_with("app/escaped.js"))
+            .collect();
+        assert_eq!(found, expected, "{full:#}");
+    }
 }
 
 /// The names of both searches are counted, and a file that spells either in unmeasured source is

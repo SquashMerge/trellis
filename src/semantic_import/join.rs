@@ -308,7 +308,7 @@ fn measure_occurrence<S: JoinStore>(
                     if matches!(
                         candidate.document.language.as_str(),
                         "javascript" | "typescript"
-                    ) && candidate.name.as_deref() == Some("constructor") =>
+                    ) && candidate.lookup_key.as_deref() == Some("constructor") =>
                 {
                     matches!(kind, 9 | 26)
                 }

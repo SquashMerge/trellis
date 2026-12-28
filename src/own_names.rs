@@ -79,7 +79,12 @@ pub(crate) const KINDS: [&str; 6] = [
 /// The index that an answer is read from.
 pub(crate) trait Checkout {
     /// The declarations of [`KINDS`] with the lookup name `name`, in the languages of `family`.
-    fn declarations(&mut self, family: Family, name: &str) -> Result<Vec<Own>>;
+    fn declarations(
+        &mut self,
+        family: Family,
+        name: &str,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Vec<Own>>;
     /// The captured `package.json` and `Cargo.toml` files, and the root's `pyproject.toml` and
     /// `setup.cfg`, by path.
     fn manifests(&mut self) -> Result<BTreeMap<String, Vec<u8>>>;
@@ -110,9 +115,13 @@ struct Packages {
 }
 
 impl Packages {
-    fn new(manifests: &BTreeMap<String, Vec<u8>>) -> Self {
+    fn new(
+        manifests: &BTreeMap<String, Vec<u8>>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Self> {
         let (mut npm, mut cargo) = (HashMap::new(), HashMap::new());
         for (path, bytes) in manifests {
+            check()?;
             let (directory, file) = path.rsplit_once('/').unwrap_or(("", path));
             match file {
                 "package.json" => {
@@ -125,14 +134,14 @@ impl Packages {
         }
         let root = |path| manifests.get(path).map(Vec::as_slice);
         let pyproject = root("pyproject.toml");
-        let name = crate::producer::settings::python_project_name(pyproject, root("setup.cfg"));
+        let name = crate::root_inputs::python_project_name(pyproject, root("setup.cfg"));
         let mut python_roots: Vec<_> = pyproject
             .map(crate::scip_raw::python_source_roots)
             .unwrap_or_default()
             .into_iter()
             .collect();
         python_roots.sort_by_key(|root| std::cmp::Reverse(root.len()));
-        Self {
+        Ok(Self {
             npm,
             cargo,
             python: match name {
@@ -141,7 +150,7 @@ impl Packages {
                 Err(_) => Package::Unreadable,
             },
             python_roots,
-        }
+        })
     }
 }
 
@@ -195,7 +204,7 @@ fn cargo_package(bytes: &[u8]) -> Option<Package> {
 #[derive(Clone, Debug)]
 struct Part {
     name: String,
-    suffix: i32,
+    suffix: Suffix,
 }
 
 /// An external name, taken apart.
@@ -218,12 +227,6 @@ enum Read {
     Unreadable,
 }
 
-const NAMESPACE: i32 = Suffix::Namespace as i32;
-const TYPE: i32 = Suffix::Type as i32;
-const TYPE_PARAMETER: i32 = Suffix::TypeParameter as i32;
-const PARAMETER: i32 = Suffix::Parameter as i32;
-const METHOD: i32 = Suffix::Method as i32;
-
 fn read(symbol: &str) -> Read {
     let Ok(symbol) = scip::symbol::parse_symbol(symbol) else {
         return Read::Unreadable;
@@ -239,7 +242,7 @@ fn read(symbol: &str) -> Read {
         .descriptors
         .into_iter()
         .map(|part| Part {
-            suffix: part.suffix.value(),
+            suffix: part.suffix.enum_value_or_default(),
             name: match family {
                 Family::JavaScript => plain(part.name),
                 _ => part.name,
@@ -250,26 +253,31 @@ fn read(symbol: &str) -> Read {
     let place = parts
         .iter()
         .position(|part| match family {
-            Family::JavaScript => part.suffix == NAMESPACE && stem(&part.name).is_some(),
-            Family::Python => part.suffix == NAMESPACE,
-            Family::Java | Family::Rust => part.suffix != NAMESPACE,
+            Family::JavaScript => part.suffix == Suffix::Namespace && stem(&part.name).is_some(),
+            Family::Python => part.suffix == Suffix::Namespace,
+            Family::Java | Family::Rust => part.suffix != Suffix::Namespace,
         })
         .map(|at| match family {
             Family::JavaScript | Family::Python => at + 1,
             Family::Java | Family::Rust => at,
         });
     let Some(place) = place else {
-        return if parts.iter().all(|part| part.suffix == NAMESPACE) {
+        return if parts.iter().all(|part| part.suffix == Suffix::Namespace) {
             Read::Place
         } else {
             Read::Unreadable
         };
     };
     let mut names = parts.split_off(place);
+    if family == Family::JavaScript {
+        for part in &mut names {
+            part.name = decoded(std::mem::take(&mut part.name));
+        }
+    }
     if family != Family::Rust {
         while names
             .last()
-            .is_some_and(|part| matches!(part.suffix, PARAMETER | TYPE_PARAMETER))
+            .is_some_and(|part| [Suffix::Parameter, Suffix::TypeParameter].contains(&part.suffix))
         {
             names.pop();
         }
@@ -305,6 +313,15 @@ fn read(symbol: &str) -> Read {
         names,
         own,
     })
+}
+
+/// A JavaScript name without its escapes, as calls are searched by.
+fn decoded(name: String) -> String {
+    if name.contains('\\') {
+        crate::native_records::lookup("javascript", &name).unwrap_or(name)
+    } else {
+        name
+    }
 }
 
 /// A part of a scip-typescript name as the index has it: `text` for `<get>text`, and an ambient
@@ -371,22 +388,33 @@ impl<C: Checkout> OwnNames<C> {
     }
 
     /// Whether the external `symbol` of a call written with the lookup name `called` may mean a
-    /// declaration of the checkout.
-    pub(crate) fn may_be_own(&mut self, symbol: &str, called: &str) -> Result<bool> {
+    /// declaration of the checkout. `check` is asked for each declaration compared, and its error
+    /// ends the answer.
+    pub(crate) fn may_be_own(
+        &mut self,
+        symbol: &str,
+        called: &str,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<bool> {
         if let Some(known) = self.answers.get(symbol).and_then(|by| by.get(called)) {
             return Ok(*known);
         }
         let own = match read(symbol) {
             Read::Unreadable => true,
             Read::Place => false,
-            Read::Name(external) => self.any_fits(&external, called)?,
+            Read::Name(external) => self.any_fits(&external, called, check)?,
         };
         let answers = self.answers.entry(symbol.to_owned()).or_default();
         answers.insert(called.to_owned(), own);
         Ok(own)
     }
 
-    fn any_fits(&mut self, external: &External, called: &str) -> Result<bool> {
+    fn any_fits(
+        &mut self,
+        external: &External,
+        called: &str,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<bool> {
         if external.family == Family::Rust
             && external
                 .version
@@ -394,7 +422,7 @@ impl<C: Checkout> OwnNames<C> {
         {
             return Ok(false);
         }
-        let packages = self.packages()?;
+        let packages = self.packages(check)?;
         if external.family == Family::Python
             && external.package == "python-stdlib"
             && !packages.python.is("python-stdlib")
@@ -408,12 +436,13 @@ impl<C: Checkout> OwnNames<C> {
         }
         let names = [external.own.as_str(), called];
         for name in &names[..1 + usize::from(external.own != called)] {
-            for own in self.named(external.family, name)?.iter() {
+            for own in self.named(external.family, name, check)?.iter() {
+                check()?;
                 let fits = match external.family {
                     Family::JavaScript => javascript(external, own, called, &packages),
                     Family::Python => python(external, own, &packages),
-                    Family::Java => self.java(external, own)?,
-                    Family::Rust => self.rust(external, own, &packages)?,
+                    Family::Java => self.java(external, own, check)?,
+                    Family::Rust => self.rust(external, own, &packages, check)?,
                 };
                 if fits {
                     return Ok(true);
@@ -423,33 +452,55 @@ impl<C: Checkout> OwnNames<C> {
         Ok(false)
     }
 
-    fn packages(&mut self) -> Result<Rc<Packages>> {
+    fn packages(&mut self, check: &mut dyn FnMut() -> Result<()>) -> Result<Rc<Packages>> {
         if let Some(packages) = &self.packages {
             return Ok(packages.clone());
         }
-        let packages = Rc::new(Packages::new(&self.checkout.manifests()?));
+        let packages = Rc::new(Packages::new(&self.checkout.manifests()?, check)?);
         self.packages = Some(packages.clone());
         Ok(packages)
     }
 
-    fn named(&mut self, family: Family, name: &str) -> Result<Rc<[Own]>> {
+    fn named(
+        &mut self,
+        family: Family,
+        name: &str,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Rc<[Own]>> {
         let key = (family, name.to_owned());
         if let Some(known) = self.declarations.get(&key) {
             return Ok(known.clone());
         }
-        let found: Rc<[Own]> = self.checkout.declarations(family, name)?.into();
+        let mut found = self.checkout.declarations(family, name, check)?;
+        if family == Family::JavaScript {
+            for own in &mut found {
+                own.name = decoded(std::mem::take(&mut own.name));
+                for (_, name) in &mut own.around {
+                    *name = name.take().map(decoded);
+                }
+            }
+        }
+        let found: Rc<[Own]> = found.into();
         self.declarations.insert(key, found.clone());
         Ok(found)
     }
 
     /// Java: the file declares the same package, and the outermost type is the same.
-    fn java(&mut self, external: &External, own: &Own) -> Result<bool> {
-        let class = external.names.iter().find(|part| part.suffix == TYPE);
+    fn java(
+        &mut self,
+        external: &External,
+        own: &Own,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<bool> {
+        let class = external
+            .names
+            .iter()
+            .find(|part| part.suffix == Suffix::Type);
         if class.is_none_or(|class| own.outermost() != Some(class.name.as_str())) {
             return Ok(false);
         }
         if !self.java.contains_key(&own.path) {
-            let package = java_package(&*self.checkout.source(own)?);
+            let package = java_package(&self.checkout.source(own)?, check)?;
             self.java.insert(own.path.clone(), package);
         }
         Ok(match &self.java[&own.path] {
@@ -463,7 +514,13 @@ impl<C: Checkout> OwnNames<C> {
     }
 
     /// Rust: the crate is the same, and so is the type that a method is declared for.
-    fn rust(&mut self, external: &External, own: &Own, packages: &Packages) -> Result<bool> {
+    fn rust(
+        &mut self,
+        external: &External,
+        own: &Own,
+        packages: &Packages,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<bool> {
         let of = external_type(external);
         let Some(Package::Named(name)) = nearest(&packages.cargo, &own.path, |_| true) else {
             // The crate isn't known: the module and both names decide.
@@ -478,7 +535,7 @@ impl<C: Checkout> OwnNames<C> {
         Ok(*name == external.package
             && match self.rust_type(own)? {
                 Declared::For(declared) => {
-                    declared == of || !self.only_a_type(&declared, name, packages)?
+                    declared == of || !self.only_a_type(&declared, name, packages, check)?
                 }
                 Declared::Alone | Declared::Unclear => true,
             })
@@ -505,13 +562,20 @@ impl<C: Checkout> OwnNames<C> {
     }
 
     /// Whether `name` is a struct, enum, union or trait of the crate, and no alias there.
-    fn only_a_type(&mut self, name: &str, krate: &str, packages: &Packages) -> Result<bool> {
+    fn only_a_type(
+        &mut self,
+        name: &str,
+        krate: &str,
+        packages: &Packages,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<bool> {
         let key = (krate.to_owned(), name.to_owned());
         if let Some(known) = self.types.get(&key) {
             return Ok(*known);
         }
         let mut found = false;
-        for own in self.named(Family::Rust, name)?.iter() {
+        for own in self.named(Family::Rust, name, check)?.iter() {
+            check()?;
             let package = nearest(&packages.cargo, &own.path, |_| true);
             if own.kind != "type" || !package.is_some_and(|package| package.is(krate)) {
                 continue;
@@ -552,7 +616,9 @@ fn javascript(external: &External, own: &Own, called: &str, packages: &Packages)
             .any(|part| Some(part.name.as_str()) == outermost)
     };
     // The declaration can lack namespaces from the start of the external name.
-    let first = names.iter().position(|part| part.suffix != NAMESPACE);
+    let first = names
+        .iter()
+        .position(|part| part.suffix != Suffix::Namespace);
     let first = first.unwrap_or(names.len() - 1);
     let both = same_name && within(&names[..=first]);
     let same_stem = stem(file) == Some(stem(own_file).unwrap_or(own_file));
@@ -564,9 +630,12 @@ fn javascript(external: &External, own: &Own, called: &str, packages: &Packages)
         && file.starts_with("lib.")
         && file.ends_with("d.ts");
     let package = nearest(&packages.npm, &own.path, |_| true);
+    let unreadable = package == Some(&Package::Unreadable);
+    // Below a manifest that can't be read, no name further up is the package's.
     let named = nearest(&packages.npm, &own.path, |package| {
         matches!(package, Package::Named(_))
-    });
+    })
+    .filter(|_| !unreadable);
     let is_it = |package: Option<&Package>| package.is_some_and(|own| own.is(&external.package));
     if !library && (is_it(package) || is_it(named)) {
         if same_name && within(names) {
@@ -581,8 +650,8 @@ fn javascript(external: &External, own: &Own, called: &str, packages: &Packages)
         }
         let constructor = usize::from(names[names.len() - 1].name == "<constructor>");
         let kind = match names[first].suffix {
-            TYPE => "type",
-            METHOD => "function",
+            suffix if suffix == Suffix::Type => "type",
+            suffix if suffix == Suffix::Method => "function",
             _ => "variable",
         };
         return same_name
@@ -591,7 +660,6 @@ fn javascript(external: &External, own: &Own, called: &str, packages: &Packages)
                 && own.name == called
                 && own.kind == kind);
     }
-    let unreadable = package == Some(&Package::Unreadable);
     both && (file == own_file || (unreadable && same_stem))
         && (ends(folder, own_folder) || ends(own_folder, folder))
 }
@@ -621,7 +689,7 @@ fn python(external: &External, own: &Own, packages: &Packages) -> bool {
 fn external_type(external: &External) -> &str {
     let names = &external.names;
     let of = match names.get(1) {
-        Some(of) if names[0].name == "impl" && of.suffix == TYPE_PARAMETER => &of.name,
+        Some(of) if names[0].name == "impl" && of.suffix == Suffix::TypeParameter => &of.name,
         _ => &names[0].name,
     };
     let mut of = of.trim_start_matches('&').trim_start();
@@ -690,39 +758,55 @@ fn is_alias(text: &[u8]) -> bool {
 }
 
 /// The package that a Java source declares, empty for none. `None` if it can't be read: an error
-/// in the source can hide the line.
-fn java_package(source: &[u8]) -> Option<Vec<String>> {
-    fn names(node: tree_sitter::Node<'_>, source: &[u8], found: &mut Vec<String>) {
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            match child.kind() {
-                "identifier" => {
-                    let name = source.get(child.byte_range()).unwrap_or_default();
-                    found.push(String::from_utf8_lossy(name).into_owned());
-                }
-                "scoped_identifier" => names(child, source, found),
-                _ => {}
-            }
-        }
-    }
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&tree_sitter_java::LANGUAGE.into())
-        .ok()?;
-    let tree = parser.parse(source, None)?;
+/// in the source can hide the line, and a name can have more parts than are read.
+fn java_package(
+    source: &[u8],
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Option<Vec<String>>> {
+    let grammar = tree_sitter_java::LANGUAGE.into();
+    let Some(tree) = crate::measured_parse::parse_checked(&grammar, source, check)? else {
+        return Ok(None);
+    };
     let root = tree.root_node();
     let mut cursor = root.walk();
-    let mut children = root.named_children(&mut cursor);
-    match children.find(|child| child.kind() == "package_declaration") {
-        Some(declared) if declared.has_error() => None,
-        Some(declared) => {
-            let mut package = Vec::new();
-            names(declared, source, &mut package);
-            Some(package)
+    for child in root.named_children(&mut cursor) {
+        check()?;
+        if child.kind() == "package_declaration" {
+            if child.has_error() {
+                return Ok(None);
+            }
+            return java_path(child, source, check);
         }
-        None if root.has_error() && source.windows(7).any(|word| word == b"package") => None,
-        None => Some(Vec::new()),
     }
+    let hidden = root.has_error() && source.windows(7).any(|word| word == b"package");
+    Ok((!hidden).then(Vec::new))
+}
+
+/// The parts of the dotted name in `declared`. `None` past the bound.
+fn java_path(
+    declared: tree_sitter::Node<'_>,
+    source: &[u8],
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Option<Vec<String>>> {
+    let mut parts = Vec::new();
+    let mut pending = vec![(declared, 0)];
+    while let Some((node, depth)) = pending.pop() {
+        check()?;
+        if depth > crate::syntax_bounds::DEPTH {
+            return Ok(None);
+        }
+        if node.kind() == "identifier" {
+            let name = source.get(node.byte_range()).unwrap_or_default();
+            parts.push(String::from_utf8_lossy(name).into_owned());
+            continue;
+        }
+        let mut cursor = node.walk();
+        let names = node.named_children(&mut cursor);
+        let names = names.filter(|n| matches!(n.kind(), "identifier" | "scoped_identifier"));
+        let names: Vec<_> = names.map(|name| (name, depth + 1)).collect();
+        pending.extend(names.into_iter().rev());
+    }
+    Ok(Some(parts))
 }
 
 #[cfg(test)]

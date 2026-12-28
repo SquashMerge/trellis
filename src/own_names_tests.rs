@@ -11,9 +11,14 @@ struct One {
 }
 
 impl Checkout for One {
-    fn declarations(&mut self, _: Family, name: &str) -> Result<Vec<Own>> {
+    fn declarations(
+        &mut self,
+        _: Family,
+        name: &str,
+        _: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Vec<Own>> {
         let mut found: Vec<_> = Some(&self.own)
-            .filter(|own| own.name == name)
+            .filter(|own| decoded(own.name.clone()) == name)
             .cloned()
             .into_iter()
             .collect();
@@ -87,7 +92,7 @@ impl One {
     }
     #[track_caller]
     fn fits_called(&self, expected: bool, symbol: &str, called: &str) {
-        let found = OwnNames::new(self.clone()).may_be_own(symbol, called);
+        let found = OwnNames::new(self.clone()).may_be_own(symbol, called, &mut || Ok(()));
         assert_eq!(found.unwrap(), expected, "{symbol} for {:?}", self.own);
     }
 }
@@ -98,6 +103,15 @@ const BAD: (&str, &str) = ("package.json", "{");
 
 fn npm(package: (&'static str, &'static str), path: &str, name: &str, kind: &str) -> One {
     at(path, name, kind).with(package.0, package.1)
+}
+
+#[test]
+fn a_javascript_name_written_with_escapes_is_the_same_name() {
+    let run = npm(P, "src/data.js", r"\u0058::r\u0075n", "method");
+    for name in ["X#run().", r"`\u0058`#`r\u0075n`()."] {
+        let symbol = format!("scip-typescript npm p 1.0.0 dist/`index.d.ts`/{name}");
+        run.fits_called(true, &symbol, "run");
+    }
 }
 
 #[test]
@@ -199,6 +213,40 @@ fn a_typescript_name_of_another_package_needs_the_file_and_both_names() {
 }
 
 #[test]
+fn a_manifest_that_cant_be_read_hides_the_name_above_it() {
+    let build = "scip-typescript npm p 1.0.0 dist/`public.d.ts`/publicRun().";
+    for (nearer, fits) in [
+        (r#"{"type":"module"}"#, true),
+        (r#"{"name":"q"}"#, false),
+        ("{", false),
+    ] {
+        let run = npm(P, "pkg/lib.ts", "run", "function").with("pkg/package.json", nearer);
+        run.fits(fits, build);
+        run.fits(fits, &build.replace("publicRun", "run"));
+        // Where and what it is called still decide.
+        run.fits(true, "scip-typescript npm p 1.0.0 pkg/`lib.ts`/run().");
+    }
+}
+
+#[test]
+fn a_check_that_fails_ends_the_answer() {
+    let run = npm(P, "src/lib.ts", "run", "function");
+    let symbol = "scip-typescript npm other 1.0.0 `other.ts`/run().";
+    let mut names = OwnNames::new(run);
+    for allowed in 0..3 {
+        let mut left = allowed;
+        let answer = names.may_be_own(symbol, "run", &mut || {
+            anyhow::ensure!(left > 0, "stopped");
+            left -= 1;
+            Ok(())
+        });
+        // One step for the manifest and one for the declaration.
+        assert_eq!(answer.is_ok(), allowed == 2, "{allowed}: {answer:?}");
+    }
+    assert!(!names.may_be_own(symbol, "run", &mut || Ok(())).unwrap());
+}
+
+#[test]
 fn a_typescript_name_without_a_package_needs_the_file_name_and_both_names() {
     for package in [P, UNNAMED, BAD] {
         let worker = npm(package, "src/worker.ts", "run", "function");
@@ -278,6 +326,11 @@ fn a_java_name_fits_by_its_package_and_outermost_type() {
     declared.fits(false, "scip-java maven . . demo/Data#Box#open().");
     declared.fits(false, "scip-java maven . . demo/inner/Other#open().");
     declared.fits(false, "scip-java maven . . demo/inner/");
+    // A name with too many parts can't be read either.
+    let long = format!("package a{};\nclass Data {{}}\n", ".a".repeat(20_000));
+    let long = open.clone().source(long.leak());
+    long.fits(true, "scip-java maven . . src/demo/Data#open().");
+    long.fits(false, "scip-java maven . . a/a/Data#open().");
     let class = at("src/App.java", "App", "type").source("class App {}\n");
     class.fits(true, "scip-java maven . . _empty_/App#`<init>`().");
     class.fits(false, "scip-java maven . . app/App#`<init>`().");

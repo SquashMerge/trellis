@@ -554,6 +554,25 @@ class A {
 }
 
 #[test]
+fn a_constructor_can_be_written_with_escapes() {
+    let source = "\
+class A { constr\\u0075ctor() {} }
+class B { static constr\\u0075ctor() {} }
+class C { constr\\u0075ctors() {} }
+";
+    for (path, artifact) in both(source) {
+        no_gap(path, &artifact);
+        let constructors: Vec<_> = artifact
+            .declarations
+            .iter()
+            .filter(|d| d.kind == "method")
+            .map(|d| d.is_js_constructor())
+            .collect();
+        assert_eq!(constructors, [true, false, false], "{path}");
+    }
+}
+
+#[test]
 fn typed_members_and_headers() {
     let source = "\
 class A {
