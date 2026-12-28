@@ -2,7 +2,7 @@
 //! #2006: `callers` of a constructor also searches for `new` with its class's name, and says so
 //! where the calls that create an object can't be searched for. The bindings come from real
 //! scip-typescript output (`tests/fixtures/callers_constructors`).
-use crate::explore_catalog::{Checkout, completeness, section, success};
+use crate::explore_catalog::{Checkout, Session, completeness, section, success};
 use crate::explore_uses::{callers, imported_files, lines};
 use serde_json::{Value, json};
 
@@ -42,6 +42,23 @@ async fn imported_with(more: &[(&str, &str)], edit: Option<(&str, &str)>) -> Che
     imported_files(&[FILES, more].concat(), "scip-typescript", CAPTURED, edit).await
 }
 
+/// The full list, whose rows can take more than one page. The rest is the first page's.
+fn all_calls(session: &mut Session, target: &str) -> Value {
+    let page = |session: &mut Session, offset: &Value| {
+        callers(session, target, json!({"detail":"full","offset":offset}))
+    };
+    let mut all = page(session, &json!(0));
+    let mut next = all["page"]["nextOffset"].clone();
+    while !next.is_null() {
+        let more = page(session, &next);
+        let rows = more["rows"].as_array().unwrap();
+        assert!(!rows.is_empty(), "{more:#}");
+        all["rows"].as_array_mut().unwrap().extend_from_slice(rows);
+        next = more["page"]["nextOffset"].clone();
+    }
+    all
+}
+
 /// Each listed call as `file:line match`, in the list's order.
 fn matches(section: &Value) -> Vec<String> {
     section["rows"]
@@ -53,7 +70,8 @@ fn matches(section: &Value) -> Vec<String> {
             let row = &row["row"];
             let key = row["callerDisplayKey"].as_str().unwrap();
             let line = &row["lines"]["start"];
-            let path = key.split("::").next().unwrap();
+            // A caller without a name is `file#kind@offset`.
+            let path = key.split("::").next().unwrap().split('#').next().unwrap();
             format!("{path}:{line} {}", row["bindingMatch"].as_str().unwrap())
         })
         .collect()
@@ -83,11 +101,11 @@ async fn a_constructors_callers_are_the_new_calls_of_its_class() {
                 "app/escaped.js:11 noTarget",
                 "app/from_ts.ts:11 noTarget",
                 "app/from_ts.ts:14 noTarget",
-                "app/odd.js:18 noTarget",
                 "app/box_ts.ts:27 pointsElsewhere",
+                "app/odd.js:18 pointsElsewhere",
                 "app/to_typed.ts:3 pointsElsewhere",
             ][..],
-            json!({"pointsHere":1,"noTarget":11,"pointsElsewhere":2}),
+            json!({"pointsHere":1,"noTarget":10,"pointsElsewhere":3}),
             // Of other classes: `same::Box`, `sub::Box`, which runs this constructor although
             // it has none of its own, and the class named `constructor`.
             3,
@@ -106,13 +124,13 @@ async fn a_constructors_callers_are_the_new_calls_of_its_class() {
                 "app/box_ts.ts:26 noTarget",
                 "app/escaped.js:11 noTarget",
                 "app/from_ts.ts:7 noTarget",
-                "app/odd.js:18 noTarget",
+                "app/odd.js:18 pointsElsewhere",
             ],
-            json!({"pointsHere":1,"noTarget":9}),
+            json!({"pointsHere":1,"noTarget":8,"pointsElsewhere":1}),
             1,
         ),
     ] {
-        let full = callers(&mut session, target, json!({"detail":"full"}));
+        let full = all_calls(&mut session, target);
         assert_eq!(matches(&full), calls, "{full:#}");
         let status = completeness(&full);
         assert_eq!(status["status"], "listed", "{full:#}");
@@ -143,7 +161,7 @@ async fn a_constructors_callers_are_the_new_calls_of_its_class() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_call_of_a_property_keeps_its_binding() {
     let checkout = imported_with(&[], None).await;
-    let full = callers(&mut checkout.session(), BOX, json!({"detail":"full"}));
+    let full = all_calls(&mut checkout.session(), BOX);
     let row = full["rows"]
         .as_array()
         .unwrap()
@@ -183,7 +201,7 @@ async fn escaped_names_and_other_spaces_are_found() {
         ),
     ] {
         let target = format!("app/escaped.js::{target}");
-        let full = callers(&mut session, &target, json!({"detail":"full"}));
+        let full = all_calls(&mut session, &target);
         let found: Vec<_> = matches(&full)
             .into_iter()
             .filter(|row| row.starts_with("app/escaped.js"))
@@ -199,13 +217,13 @@ async fn both_names_are_counted_and_looked_for() {
     let broken = "function broken( {\n  new Box(1); class Lost { constructor( { }\n";
     let checkout = imported_with(&[("app/broken.js", broken)], None).await;
     let mut session = checkout.session();
-    let full = callers(&mut session, BOX, json!({"detail":"full"}));
+    let full = all_calls(&mut session, BOX);
     let status = completeness(&full);
     assert_eq!(status["status"], "gaps", "{full:#}");
     assert_eq!(status["unprovenMentions"], 1, "{full:#}");
     assert_eq!(full["meta"]["referenceCoverage"]["gapDocuments"], 1);
     let count = |target: &str| {
-        let full = callers(&mut checkout.session(), target, json!({"detail":"full"}));
+        let full = all_calls(&mut checkout.session(), target);
         full["meta"]["native"]["incoming"]["match"]["sameNameDeclarations"]
             .as_u64()
             .unwrap()
@@ -218,7 +236,8 @@ async fn both_names_are_counted_and_looked_for() {
     assert_eq!(count("app/odd.js::constructor::constructor"), constructor);
 }
 
-/// Evidence for older text proves no call. A `new` call of a property is then counted as stale.
+/// Until the evidence has caught up with an edit, no call is proved, also in the other files. All
+/// are still listed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn older_evidence_proves_no_new_call() {
     let text = FILES
@@ -228,17 +247,23 @@ async fn older_evidence_proves_no_new_call() {
         .1;
     let edited = format!("{text}\nexports.more = () => new Box(6);\n");
     let checkout = imported_with(&[], Some(("app/from_js.js", &edited))).await;
-    let full = callers(&mut checkout.session(), BOX, json!({"detail":"full"}));
+    let full = all_calls(&mut checkout.session(), BOX);
     let bound: Vec<_> = matches(&full)
         .into_iter()
         .filter(|row| row.ends_with("boundHere"))
         .collect();
-    assert_eq!(bound, ["app/box_ts.ts:25 boundHere"], "{full:#}");
-    for line in [4, 6, 8, 14] {
-        let place = format!("app/from_js.js:{line} ");
+    assert!(bound.is_empty(), "{full:#}");
+    assert_eq!(completeness(&full)["boundSites"], 0, "{full:#}");
+    for place in [
+        "app/box_ts.ts:25 ",
+        "app/from_js.js:4 ",
+        "app/from_js.js:6 ",
+        "app/from_js.js:8 ",
+        "app/from_js.js:14 ",
+    ] {
         assert!(
-            matches(&full).iter().any(|row| row.starts_with(&place)),
-            "{line}: {full:#}"
+            matches(&full).iter().any(|row| row.starts_with(place)),
+            "{place}: {full:#}"
         );
     }
 }
@@ -248,7 +273,7 @@ async fn older_evidence_proves_no_new_call() {
 async fn without_evidence_new_calls_are_listed_by_name() {
     let checkout = Checkout::with_files(FILES).await;
     let mut session = checkout.session();
-    let full = callers(&mut session, BOX, json!({"detail":"full"}));
+    let full = all_calls(&mut session, BOX);
     let places: Vec<_> = matches(&full)
         .into_iter()
         .filter(|row| row.contains("/from_") || row.contains("/box_ts"))
@@ -274,16 +299,23 @@ async fn without_evidence_new_calls_are_listed_by_name() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_overloaded_constructor_has_the_calls_of_its_class() {
     let checkout = imported_with(&[], None).await;
-    let full = callers(
-        &mut checkout.session(),
-        "app/box_ts.ts::Many::constructor(n)",
-        json!({"detail":"full"}),
-    );
-    let many: Vec<_> = matches(&full)
-        .into_iter()
-        .filter(|row| row.starts_with("app/box_ts.ts:28 "))
-        .collect();
-    assert_eq!(many, ["app/box_ts.ts:28 noTarget"; 2], "{full:#}");
+    let mut session = checkout.session();
+    let overloads = session.explore(json!({"schemaVersion":1,"kind":"symbol",
+        "target":"app/box_ts.ts::Many::constructor"}));
+    success(&overloads);
+    let overloads = overloads["data"]["candidates"].as_array().unwrap();
+    assert_eq!(overloads.len(), 3, "{overloads:#?}");
+    for overload in overloads {
+        let full = all_calls(
+            &mut session,
+            overload["identity"]["syntaxId"].as_str().unwrap(),
+        );
+        let many: Vec<_> = matches(&full)
+            .into_iter()
+            .filter(|row| row.starts_with("app/box_ts.ts:28 "))
+            .collect();
+        assert_eq!(many, ["app/box_ts.ts:28 noTarget"; 2], "{full:#}");
+    }
 }
 
 /// The constructor of a class without a name has nothing to search for, whatever is around it.
@@ -295,7 +327,7 @@ async fn a_class_without_a_name_cant_be_searched_for() {
         ("app/unnamed.ts::Held::constructor", "app/unnamed.ts:7 "),
         ("app/unnamed.ts::Mixed::constructor", "app/unnamed.ts:12 "),
     ] {
-        let full = callers(&mut session, target, json!({"detail":"full"}));
+        let full = all_calls(&mut session, target);
         let status = completeness(&full);
         assert_eq!(status["status"], "gaps", "{full:#}");
         assert_eq!(status["reasons"][0], "constructorCalls", "{full:#}");
@@ -316,18 +348,15 @@ async fn a_class_without_a_name_cant_be_searched_for() {
 async fn other_methods_named_constructor_are_searched_by_that_name_only() {
     let checkout = imported_with(&[], None).await;
     let mut session = checkout.session();
-    let full = callers(
-        &mut session,
-        "app/odd.js::Still::constructor",
-        json!({"detail":"full"}),
+    let full = all_calls(&mut session, "app/odd.js::Still::constructor");
+    // Line 11 calls it, but the type checker binds that call, like the `new` calls of a property,
+    // to the library's `Object#constructor`. Such calls are left out for any method.
+    assert_eq!(
+        matches(&full),
+        ["app/odd.js:18 pointsElsewhere"],
+        "{full:#}"
     );
-    // A `new` call of a property is external here, and proves nothing about a method.
-    assert_eq!(matches(&full), ["app/odd.js:18 noTarget"], "{full:#}");
-    let full = callers(
-        &mut session,
-        "app/odd.js::constructor::constructor",
-        json!({"detail":"full"}),
-    );
+    let full = all_calls(&mut session, "app/odd.js::constructor::constructor");
     let found = matches(&full);
     assert_eq!(found[0], "app/odd.js:4 boundHere", "{full:#}");
     assert!(
@@ -355,9 +384,7 @@ async fn a_python_constructor_cant_be_searched_for_by_its_class() {
     ])
     .await;
     let mut session = checkout.session();
-    let mut status = |target: &str| {
-        completeness(&callers(&mut session, target, json!({"detail":"full"}))).clone()
-    };
+    let mut status = |target: &str| completeness(&all_calls(&mut session, target)).clone();
     for target in ["shop.py::Base::__init__", "shop.py::Base::__new__"] {
         let status = status(target);
         assert_eq!(status["status"], "gaps", "{target}: {status:#}");
@@ -375,25 +402,38 @@ async fn a_python_constructor_cant_be_searched_for_by_its_class() {
         let reasons = status(target)["reasons"].to_string();
         assert!(!reasons.contains("constructorCalls"), "{target}: {reasons}");
     }
-    let mut paged = Vec::new();
-    let mut basis = Value::Null;
-    for offset in 0..2 {
-        let mut arguments = json!({"schemaVersion":1,"kind":"symbol",
-            "target":"shop.py::Base::__init__","aspects":["callers"],"limit":1,"offset":offset});
-        if offset > 0 {
-            arguments["expectedBasis"] = basis.clone();
+    // Pages of one call each. The reason is on both, and only the first is cut. A full answer says
+    // so in `truncated`, a compact one only by its next offset.
+    for (detail, calls) in [
+        ("compact", ["shop.py:13 native", "shop.py:18 native"]),
+        ("full", ["shop.py:13 noTarget", "shop.py:18 noTarget"]),
+    ] {
+        let mut paged = Vec::new();
+        let mut basis = Value::Null;
+        for offset in 0..2 {
+            let mut arguments = json!({"schemaVersion":1,"kind":"symbol",
+                "target":"shop.py::Base::__init__","aspects":["callers"],"detail":detail,
+                "limit":1,"offset":offset});
+            if offset > 0 {
+                arguments["expectedBasis"] = basis.clone();
+            }
+            let page = session.explore(arguments);
+            success(&page);
+            basis = page["basis"].clone();
+            let page = section(&page, "callers");
+            let status = completeness(page);
+            assert_eq!(status["status"], "gaps", "{page:#}");
+            assert_eq!(status["reasons"][0], "constructorCalls", "{page:#}");
+            assert_eq!(page["page"]["nextOffset"].is_null(), offset > 0, "{page:#}");
+            if detail == "full" {
+                assert_eq!(status["truncated"], offset == 0, "{page:#}");
+                paged.extend(matches(page));
+            } else {
+                paged.extend(lines(page));
+            }
         }
-        let page = session.explore(arguments);
-        success(&page);
-        basis = page["basis"].clone();
-        let page = section(&page, "callers");
-        let status = completeness(page);
-        assert_eq!(status["status"], "gaps", "{page:#}");
-        assert_eq!(status["reasons"][0], "constructorCalls", "{page:#}");
-        assert_eq!(status["truncated"], offset == 0, "{page:#}");
-        paged.extend(lines(page));
+        assert_eq!(paged, calls, "{detail}");
     }
-    assert_eq!(paged, ["shop.py:13 native", "shop.py:18 native"]);
     let empty = callers(
         &mut session,
         "shop.py::Base::__init__",

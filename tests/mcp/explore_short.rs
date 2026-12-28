@@ -304,9 +304,19 @@ async fn explore_short_unproven_callers_are_split_by_binding() {
             "function a_here(x) { x.update(); }\nfunction b_elsewhere(x) { x.update(); }\nfunction c_unbound(x) { x.update(); }\nfunction d_here(x) { x.update(); }\nfunction e_outside(x) { x.update(); }\n",
         ),
     ];
-    for (language, files, dispatch) in [
-        (Language::Python, python, Dispatch::Dynamic),
-        (Language::Typescript, typescript, Dispatch::Unknown),
+    for (language, files, dispatch, library) in [
+        (
+            Language::Python,
+            python,
+            Dispatch::Dynamic,
+            "scip-python python requests 2.32.0 `requests.sessions`/Session#update().",
+        ),
+        (
+            Language::Typescript,
+            typescript,
+            Dispatch::Unknown,
+            "scip-typescript npm library 1.0.0 lib/`session.d.ts`/Session#update().",
+        ),
     ] {
         let mut spec = Spec::new(&files);
         spec.languages = vec![language];
@@ -319,7 +329,8 @@ async fn explore_short_unproven_callers_are_split_by_binding() {
             binding.dispatch = dispatch;
             spec.bindings.push(binding);
         }
-        // Proven to call an external method: left out (#1638) and in no count.
+        // Proven to call a library's method: left out (#1638) and in no count.
+        spec.external_symbol = library.into();
         let mut outside = bind("e_outside", 0, "");
         outside.resolution = Resolution::External;
         outside.dispatch = Dispatch::Unknown;
