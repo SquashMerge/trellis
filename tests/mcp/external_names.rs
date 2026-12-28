@@ -5,7 +5,7 @@ use crate::explore_catalog::{Checkout, section, success};
 use crate::mcp_protocol::published_inactive_checkout;
 use crate::semantic_batch_support::{BatchFixture, DocSpec};
 use serde_json::json;
-use std::{collections::BTreeSet, sync::Arc, sync::atomic::AtomicBool};
+use std::{sync::Arc, sync::atomic::AtomicBool};
 use trellis::{
     semantic_batch::{BatchLimits, testing},
     store::{Store, topology::WorkspaceIdentity},
@@ -840,9 +840,11 @@ impl Case {
         let mut session = checkout.session();
         let mut problems = Vec::new();
         let (status, rows, omitted, unproven, rule) = if self.ours {
-            ("listed", 1, json!(null), json!(1), "unknown")
+            let rule = ("unknown", json!(["call_binding_incomplete"]));
+            ("listed", 1, json!(null), json!(1), rule)
         } else {
-            ("complete", 0, json!(1), json!(null), "conforms")
+            let rule = ("conforms", json!([]));
+            ("complete", 0, json!(1), json!(null), rule)
         };
         for detail in ["compact", "full"] {
             let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol",
@@ -878,14 +880,18 @@ impl Case {
             }
         }
         let check = checkout.whole("check", json!({})).await;
-        let found: BTreeSet<_> = check["instances"]
+        let found: Vec<_> = check["instances"]
             .as_array()
             .unwrap()
             .iter()
             .filter(|row| row["rule"] == "forbidden" && row.to_string().contains("\"call\""))
-            .map(|row| row["status"].as_str().unwrap().to_owned())
+            .map(|row| {
+                let reasons = &row["constraints"][0]["unresolved"];
+                let reasons = reasons.as_array().cloned().unwrap_or_default();
+                (row["status"].as_str().unwrap(), json!(reasons))
+            })
             .collect();
-        if found != BTreeSet::from([rule.to_owned()]) {
+        if found.is_empty() || found.iter().any(|row| *row != rule) {
             problems.push(format!("{}: rule {found:?}", self.what));
         }
         problems
