@@ -274,7 +274,7 @@ fn measure_occurrence<S: JoinStore>(
         } else if let Some(captured) = store.captured_constant(doc, &candidate.syntax_id)? {
             captured
         } else {
-            callable_of(&store.function_constants(doc)?, &candidate)
+            super::constants::callable_of(&store.function_constants(doc)?, &candidate)
         };
         if matches!(
             callable,
