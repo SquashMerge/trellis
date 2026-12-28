@@ -91,7 +91,7 @@ fn real_native_capture_normalizes_and_preserves_a_fresh_output() {
 }
 
 fn manifest(root: &Path, documents: Value) -> Value {
-    let manifest = json!({"sourceSets":[{"id":"main", "rootId":"root", "languages":["java","rust","python","javascript"], "dependencies":[]}],
+    let manifest = json!({"sourceSets":[{"id":"main", "rootId":"root", "languages":["java","rust","python","javascript","typescript"], "dependencies":[]}],
         "revisions":[{"id":"r0", "sourceSetId":"main", "documents":documents,
         "toolchainHash":"1".repeat(64), "configHash":"2".repeat(64), "dependencyHash":"3".repeat(64)}]});
     fs::write(

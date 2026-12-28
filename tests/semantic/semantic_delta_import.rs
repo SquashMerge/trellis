@@ -1428,12 +1428,13 @@ fn a_capture_bound_call_into_a_reemitted_document_equals_a_full_import() {
 }
 
 /// #2016: a delta that re-emits a `const`'s file, now with a `let`, settles its unchanged caller
-/// again without the proof, and one with the `const` again proves it. Between them, a changed
-/// file alone has taken the proof away.
+/// again without the proof, and one with another `const` proves it again. Before each delta, the
+/// changed file alone has no proof.
 #[test]
 fn a_delta_proves_a_function_constant_by_its_new_text() {
     const LET: &str = "export let run = () => 1;\n";
     const CONST: &str = "export const run = () => 1;\n";
+    const OTHER: &str = "export const run = () => 2;\n";
     let world = world_of(
         &[
             ("src/user.ts", "function use(){ run(); }\n"),
@@ -1454,9 +1455,8 @@ fn a_delta_proves_a_function_constant_by_its_new_text() {
     };
     let base = world.import(&world.full()).unwrap();
     assert_eq!(dispatch(base), "Direct");
-    for (text, expected) in [(LET, "Unknown"), (CONST, "Direct")] {
+    for (text, expected) in [(LET, "Unknown"), (OTHER, "Direct")] {
         world.edit(&[("src/lib.ts", Some(text))]);
-        // The captured `const` is back in the second round, but not in the capture of the delta.
         assert_eq!(dispatch(world.head()), "Unknown");
         let delta = world.import(&world.delta(&["src/lib.ts"])).unwrap();
         assert_eq!(dispatch(delta), expected);

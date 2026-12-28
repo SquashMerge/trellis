@@ -1,6 +1,7 @@
 #![cfg(feature = "test-support")]
 //! #2016: what the answers say about a call to a `const` that holds a function. The bindings
 //! come from real scip-typescript output (`tests/fixtures/callers_const`).
+use crate::callees::{callees, declared};
 use crate::explore_catalog::{Checkout, completeness};
 use crate::explore_uses::{callers, imported_files, imported_store};
 use serde_json::{Value, json};
@@ -56,7 +57,10 @@ fn counted(checkout: &Checkout, target: &str) -> Value {
     json!([
         status["status"],
         status["boundSites"],
-        full["meta"]["native"]["incoming"]["boundElsewhereOmitted"],
+        // Left out of the answer when there are none.
+        full["meta"]["native"]["incoming"]["boundElsewhereOmitted"]
+            .as_u64()
+            .unwrap_or(0),
     ])
 }
 
@@ -94,8 +98,8 @@ async fn callers_of_a_const_that_became_a_let_are_unproven() {
     }
 }
 
-/// The call view goes through the `const` and its closure to what the closure calls. Sequence
-/// shows the `const` in its file's column and doesn't expand it.
+/// The call view shows the `const`, whose callees are the calls of its closure. Sequence shows the
+/// `const` in its file's column and doesn't expand it.
 #[test]
 fn the_graph_goes_through_a_const_and_sequence_shows_it() {
     let (_temp, _, _, store) = imported_store(FILES, "scip-typescript", CAPTURED, None);
@@ -113,10 +117,16 @@ fn the_graph_goes_through_a_const_and_sequence_shows_it() {
     let view = store.query_view(&query).unwrap().unwrap();
     let shown = |id: &str| view.nodes.iter().any(|node| node.id == id);
     assert!(shown(&id("app/lib.ts", "arrow")));
-    assert!(shown(&id("app/leaf.ts", "leaf")));
     assert!(!shown(&id("app/lib.ts", "loose")));
 
     let pin = store.index_baseline().unwrap();
+    let callees = callees(&store, pin, None, &id("app/lib.ts", "arrow")).unwrap();
+    let to_leaf = callees.named("leaf");
+    let [(_, Some(bound))] = &to_leaf[..] else {
+        panic!("one bound call of leaf");
+    };
+    let leaf = id("app/leaf.ts", "leaf");
+    assert_eq!(declared(bound), Some((leaf.as_str(), "app/leaf.ts")));
     let sequence = store.sequence_at(&called, pin, false).unwrap().unwrap();
     let lane = |name: &str| {
         let id = id("app/lib.ts", name);

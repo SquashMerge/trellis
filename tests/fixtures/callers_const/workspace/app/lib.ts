@@ -34,7 +34,7 @@ export function own() {
   arrow?.(); // proved
   second(); // proved
   loose(); // unproven
-  new (unnamed as any)(); // unproven
+  new (unnamed as any)(); // no measured call
   changeable.value(); // unproven
 }
 

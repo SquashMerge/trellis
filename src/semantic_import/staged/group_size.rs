@@ -1038,8 +1038,12 @@ mod tests {
         );
         assert!(group.constants.get().is_none());
         let admitted = LiveBudget::new(scratch);
-        let (constants, kept, peak) =
-            crate::test_alloc::measure_peak(|| group.function_constants(&admitted).unwrap());
+        let (constants, kept, peak) = crate::test_alloc::measure_peak(|| {
+            let constants = group.function_constants(&admitted).unwrap();
+            // The test's own list of parsed files isn't part of what is kept.
+            crate::semantic_import::take_export_parses_for_tests();
+            constants
+        });
         assert_eq!(constants.len(), count);
         assert!(
             constants
