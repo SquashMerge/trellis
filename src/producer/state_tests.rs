@@ -76,6 +76,7 @@ fn record(n: u32, state: RunState, daemon: DaemonIdentity) -> RunRecord {
         settings_sha256: None,
         resident: None,
         coverage: None,
+        package_projects: None,
         build_output_omitted: None,
         build_scripts_without_output: None,
         build_scripts_scan: None,

@@ -93,6 +93,55 @@ pub struct Coverage {
     pub warning: Option<String>,
 }
 
+/// The bounded package-project result of a TypeScript run, independent of import coverage.
+/// The producer merges planning and execution skips before writing this ordinary run record.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PackageProjectsSummary {
+    pub tried: u64,
+    pub configs: u64,
+    pub nothing_to_add: u64,
+    pub ran: Vec<(String, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authored: Option<PackageProjectsAuthored>,
+    pub skip_totals: std::collections::BTreeMap<PackageProjectSkipReason, u64>,
+    pub skipped: Vec<PackageProjectSkip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_reason: Option<String>,
+}
+
+/// One of the first twenty package skips, sorted by path; detail is at most 200 characters.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PackageProjectSkip {
+    pub path: String,
+    pub reason: PackageProjectSkipReason,
+    pub detail: String,
+}
+
+/// The authored phase's completed outcome, in the persisted package result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PackageProjectsAuthored {
+    Documents,
+    Empty,
+    Invalid,
+}
+
+/// Closed package skip vocabulary; malformed persisted values are corrupt state.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PackageProjectSkipReason {
+    Config,
+    Reference,
+    Preset,
+    Identity,
+    Limit,
+    Failed,
+}
+
 /// A TypeScript run that covers under this share of the checkout's admitted JavaScript and
 /// TypeScript sources warns (#1511). A project's own config may leave tests, fixtures and
 /// scripts out, so a healthy project can cover well under all of them; the configurations

@@ -8,6 +8,136 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
 
 #[test]
+fn package_report_round_trip_and_missing_default() {
+    use super::state::{RunRecord, StateDir};
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let store =
+        crate::store::Store::open_for_tests(&temp.path().join("state"), &workspace).unwrap();
+    let (roots, identity) = store.state_topology();
+    let state = StateDir::open(roots, identity).unwrap();
+    let mut plan = package_projects::Plan::default();
+    for n in 0..21 {
+        plan.skipped.push(package_projects::SkippedPackage {
+            path: format!("packages/p{n:02}"),
+            reason: SkipReason::Config,
+            detail: "invalid config".into(),
+        });
+    }
+    plan.candidates.push("packages/z".into());
+    plan.charged_configs
+        .insert("packages/z/tsconfig.json".into());
+    let inputs = super::worktree::PackageInputs::new(plan).unwrap();
+    let report = Report {
+        version: 1,
+        authored: AuthoredOutcome::Documents,
+        tried: 1,
+        configs: 1,
+        nothing_to_add: 0,
+        ran: vec![("packages/z".into(), 2)],
+        skipped: Vec::new(),
+    };
+    inputs.validate_report(&report).unwrap();
+    let summary = inputs.summary(Some(&report));
+    assert_eq!(
+        summary.skip_totals[&crate::producer_records::PackageProjectSkipReason::Config],
+        21
+    );
+    assert_eq!(summary.skipped.len(), 20);
+    assert_eq!(summary.skipped[19].path, "packages/p19");
+    assert_eq!(
+        summary.batch_reason.as_deref(),
+        Some("package_projects_require_batch")
+    );
+    let mut value = json!({
+        "version": 1, "runId": "18730000000000000000000000000000",
+        "producer": "scip-typescript", "trustProfile": "restricted",
+        "planSha256": "0".repeat(64), "sourceRevision": "revision",
+        "state": "done", "outcome": "imported", "errorCode": null,
+        "daemon": {"pid": 1, "startTime": 0}, "process": null, "requestId": null,
+        "createdAt": 1, "finishedAt": 2, "diagnostics": null, "groupStatus": null,
+        "packageProjects": summary,
+    });
+    let record: RunRecord = serde_json::from_value(value.clone()).unwrap();
+    state.create_run(&record).unwrap();
+    assert_eq!(
+        state.read_run_record(&record.run_id).unwrap(),
+        Some(record.clone())
+    );
+    assert!(record.coverage.is_none());
+    let mut corrupt = value.clone();
+    corrupt["packageProjects"]["authored"] = json!("not-an-outcome");
+    assert!(serde_json::from_value::<RunRecord>(corrupt).is_err());
+    value.as_object_mut().unwrap().remove("packageProjects");
+    let legacy: RunRecord = serde_json::from_value(value).unwrap();
+    assert!(legacy.package_projects.is_none());
+    state.write_run_record(&legacy).unwrap();
+    assert_eq!(state.read_run_record(&legacy.run_id).unwrap(), Some(legacy));
+
+    for bad in [
+        Report {
+            version: 2,
+            ..report.clone()
+        },
+        Report {
+            configs: 0,
+            ..report.clone()
+        },
+        Report {
+            nothing_to_add: 1,
+            ..report.clone()
+        },
+        Report {
+            nothing_to_add: u64::MAX,
+            ..report.clone()
+        },
+        Report {
+            ran: vec![("packages/not-planned".into(), 2)],
+            ..report.clone()
+        },
+        Report {
+            authored: AuthoredOutcome::Invalid,
+            ..report.clone()
+        },
+        Report {
+            skipped: vec![("packages/z".into(), SkipReason::Failed, "failed".into())],
+            ..report.clone()
+        },
+    ] {
+        assert!(inputs.validate_report(&bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn package_report_settings_do_not_change_the_compiler_settings_digest() {
+    use super::settings::{Setting, Source};
+    let project = Setting {
+        name: "typescript.project",
+        value: json!("tsconfig.json"),
+        source: Source::Project,
+        from: Vec::new(),
+        detail: String::new(),
+    };
+    let digest = super::plan::settings_sha256(std::slice::from_ref(&project));
+    let mut settings = vec![
+        project,
+        Setting {
+            name: "typescript.packageProjects",
+            value: json!({"candidates":["a"],"skipped":[],"skipTotals":{}}),
+            source: Source::Project,
+            from: Vec::new(),
+            detail: String::new(),
+        },
+    ];
+    assert_eq!(super::plan::settings_sha256(&settings), digest);
+    settings[1].value = json!({"candidates":[],"skipped":[],"skipTotals":{"preset":1}});
+    assert_eq!(super::plan::settings_sha256(&settings), digest);
+    settings[0].value = json!("jsconfig.json");
+    assert_ne!(super::plan::settings_sha256(&settings), digest);
+}
+
+#[test]
 fn v1_contract_fixtures_deserialize() {
     let valid =
         include_str!("../../tests/fixtures/scip-typescript-packages/contract/table-valid.json");
