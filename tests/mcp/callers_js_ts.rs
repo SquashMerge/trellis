@@ -8,17 +8,17 @@ use std::sync::{Arc, atomic::AtomicBool};
 use trellis::{behavior::SequenceStep, graph_query::BoundaryReason, model::ViewQuery};
 
 macro_rules! workspace {
-    ($($path:literal),* $(,)?) => {
-        &[$(($path, include_str!(concat!("../fixtures/callers_js_ts/workspace/", $path)))),*]
+    ($($path:literal),* $(,)?; as_text: $($text:literal),* $(,)?) => {
+        &[
+            $(($path, include_str!(concat!("../fixtures/callers_js_ts/workspace/", $path))),)*
+            $(($text, include_str!(concat!("../fixtures/callers_js_ts/workspace/", $text, ".txt"))),)*
+        ]
     };
 }
 const FILES: &[(&str, &str)] = workspace![
     "app/ambient.ts",
-    "app/broken.js",
     "app/chain_js.js",
     "app/chain_ts.ts",
-    "app/deep_js.js",
-    "app/deep_ts.ts",
     "app/elsewhere_js.js",
     "app/elsewhere_ts.ts",
     "app/from_js.js",
@@ -45,7 +45,8 @@ const FILES: &[(&str, &str)] = workspace![
     "pkg/far_js.js",
     "pkg/far_ts.ts",
     "pkg/package.json",
-    "tsconfig.json",
+    "tsconfig.json";
+    as_text: "app/broken.js", "app/deep_js.js", "app/deep_ts.ts",
 ];
 
 const CAPTURED: (&[&str], &[u8]) = (
