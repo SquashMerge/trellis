@@ -254,11 +254,16 @@ async fn older_evidence_proves_no_new_call() {
         .collect();
     assert!(bound.is_empty(), "{full:#}");
     assert_eq!(completeness(&full)["boundSites"], 0, "{full:#}");
-    for line in [4, 6, 8, 14] {
-        let place = format!("app/from_js.js:{line} ");
+    for place in [
+        "app/box_ts.ts:25 ",
+        "app/from_js.js:4 ",
+        "app/from_js.js:6 ",
+        "app/from_js.js:8 ",
+        "app/from_js.js:14 ",
+    ] {
         assert!(
-            matches(&full).iter().any(|row| row.starts_with(&place)),
-            "{line}: {full:#}"
+            matches(&full).iter().any(|row| row.starts_with(place)),
+            "{place}: {full:#}"
         );
     }
 }
@@ -397,25 +402,38 @@ async fn a_python_constructor_cant_be_searched_for_by_its_class() {
         let reasons = status(target)["reasons"].to_string();
         assert!(!reasons.contains("constructorCalls"), "{target}: {reasons}");
     }
-    let mut paged = Vec::new();
-    let mut basis = Value::Null;
-    for offset in 0..2 {
-        let mut arguments = json!({"schemaVersion":1,"kind":"symbol",
-            "target":"shop.py::Base::__init__","aspects":["callers"],"limit":1,"offset":offset});
-        if offset > 0 {
-            arguments["expectedBasis"] = basis.clone();
+    // Pages of one call each. The reason is on both, and only the first is cut. A full answer says
+    // so in `truncated`, a compact one only by its next offset.
+    for (detail, calls) in [
+        ("compact", ["shop.py:13 native", "shop.py:18 native"]),
+        ("full", ["shop.py:13 noTarget", "shop.py:18 noTarget"]),
+    ] {
+        let mut paged = Vec::new();
+        let mut basis = Value::Null;
+        for offset in 0..2 {
+            let mut arguments = json!({"schemaVersion":1,"kind":"symbol",
+                "target":"shop.py::Base::__init__","aspects":["callers"],"detail":detail,
+                "limit":1,"offset":offset});
+            if offset > 0 {
+                arguments["expectedBasis"] = basis.clone();
+            }
+            let page = session.explore(arguments);
+            success(&page);
+            basis = page["basis"].clone();
+            let page = section(&page, "callers");
+            let status = completeness(page);
+            assert_eq!(status["status"], "gaps", "{page:#}");
+            assert_eq!(status["reasons"][0], "constructorCalls", "{page:#}");
+            assert_eq!(page["page"]["nextOffset"].is_null(), offset > 0, "{page:#}");
+            if detail == "full" {
+                assert_eq!(status["truncated"], offset == 0, "{page:#}");
+                paged.extend(matches(page));
+            } else {
+                paged.extend(lines(page));
+            }
         }
-        let page = session.explore(arguments);
-        success(&page);
-        basis = page["basis"].clone();
-        let page = section(&page, "callers");
-        let status = completeness(page);
-        assert_eq!(status["status"], "gaps", "{page:#}");
-        assert_eq!(status["reasons"][0], "constructorCalls", "{page:#}");
-        assert_eq!(page["page"]["nextOffset"].is_null(), offset > 0, "{page:#}");
-        paged.extend(lines(page));
+        assert_eq!(paged, calls, "{detail}");
     }
-    assert_eq!(paged, ["shop.py:13 native", "shop.py:18 native"]);
     let empty = callers(
         &mut session,
         "shop.py::Base::__init__",
