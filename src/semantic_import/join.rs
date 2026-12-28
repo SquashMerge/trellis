@@ -1500,7 +1500,7 @@ fn classify_dispatch<S: JoinStore, I: DocumentJoinState>(
                     shape,
                     index
                         .target_callable(document, syntax_id)?
-                        .from_file(document == doc),
+                        .called_from(document == doc),
                 ),
             }
         }

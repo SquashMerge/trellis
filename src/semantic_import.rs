@@ -169,7 +169,7 @@ impl TargetCallable {
     }
 
     /// What a call from the target's own file, or from another one, can take it for (#2016).
-    fn from_file(self, own: bool) -> Self {
+    fn called_from(self, own: bool) -> Self {
         match self {
             Self::OwnFileConstant if own => Self::FunctionConstant,
             Self::OwnFileConstant => Self::Other,

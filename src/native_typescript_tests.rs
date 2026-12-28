@@ -1019,6 +1019,7 @@ fn a_variable_has_its_const_as_modifier() {
 }
 
 /// #2016: native capture still refuses every other word outside a declaration's range.
+#[cfg(feature = "test-support")]
 #[test]
 fn only_a_const_may_be_outside_its_declaration() {
     use crate::native_evidence::Range;
