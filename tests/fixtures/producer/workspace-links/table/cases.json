@@ -1,0 +1,174 @@
+{
+  "base": {
+    "package.json": "{\"name\":\"root\",\"workspaces\":[\"app\",\"packages/*\"]}",
+    "app/package.json": "{\"name\":\"app\",\"dependencies\":{\"@acme/foo\":\"workspace:^\"}}",
+    "app/a.ts": "export {};\n",
+    "packages/foo/package.json": "{\"name\":\"@acme/foo\"}",
+    "packages/foo/index.ts": "export function who() { return 1; }\n",
+    ".yarnrc.yml": "nodeLinker: node-modules\n",
+    "yarn.lock": "__metadata:\n  version: 8\n\n\"@acme/foo@workspace:^, @acme/foo@workspace:packages/foo\":\n  version: 0.0.0-use.local\n  resolution: \"@acme/foo@workspace:packages/foo\"\n  languageName: unknown\n  linkType: soft\n\n\"app@workspace:app\":\n  version: 0.0.0-use.local\n  resolution: \"app@workspace:app\"\n  dependencies:\n    \"@acme/foo\": \"workspace:^\"\n  languageName: unknown\n  linkType: soft\n"
+  },
+  "cases": [
+    {"id":"T01","declared":1},
+    {
+      "id":"T02",
+      "settings":"packageExtensions:\n  \"react-x@*\":\n    dependencies:\n      lodash: ^4.0.0 # explanation\n    peerDependencies:\n      react: \"*\"\n    peerDependenciesMeta:\n      react:\n        optional: true\n",
+      "declared":1
+    },
+    {"id":"T03","settings":"packageExtensions: {}\n","declared":1},
+    {
+      "id":"T04",
+      "settings":"packageExtensions:\n  \"@acme/foo@*\":\n    dependencies:\n      lodash: \"*\"\n",
+      "declared":0,
+      "reason":"packageExtensionsMember",
+      "scope":"checkout"
+    },
+    {
+      "id":"T05",
+      "settings":"packageExtensions:\n  \"react-x@*\":\n    dependencies:\n      \"@acme/foo\": \"*\"\n",
+      "declared":0,
+      "reason":"packageExtensionsMember",
+      "scope":"checkout"
+    },
+    {
+      "id":"T06",
+      "settings":"packageExtensions:\n  react-x@*:\n    peerDependencies:\n      \"@acme/foo\": \"*\"\n",
+      "declared":0,
+      "reason":"packageExtensionsMember",
+      "scope":"checkout"
+    },
+    {
+      "id":"T07",
+      "settings":"packageExtensions:\n  \"react-x@*\": {dependencies: {\"@acme/foo\": \"*\"}}\n",
+      "declared":0,
+      "reason":"packageExtensionsUnreadable",
+      "scope":"checkout"
+    },
+    {
+      "id":"T08",
+      "settings":"packageExtensions:\n  \"react-x@*\":\n    dependencies: *dependencyAlias\n",
+      "declared":0,
+      "reason":"packageExtensionsUnreadable",
+      "scope":"checkout"
+    },
+    {
+      "id":"T09",
+      "settings":"packageExtensions:\n  \"react-x@*\":\n    dependencies:\n      \"\\u0040acme/foo\": \"*\"\n",
+      "declared":0,
+      "reason":"packageExtensionsUnreadable",
+      "scope":"checkout"
+    },
+    {
+      "id":"T10",
+      "files":{
+        "packages/foo/test/fixture/package.json":"{\"name\":\"@acme/foo\"}",
+        "packages/foo/test/fixture/index.ts":"export {};\n"
+      },
+      "declared":0,
+      "reason":"nonunique",
+      "scope":"name"
+    },
+    {
+      "id":"T11",
+      "files":{
+        "packages/foo/test/fixture/package.json":"{\"name\":\"@acme/foo\",\"version\":\"9.0.0\"}",
+        "packages/foo/test/fixture/index.ts":"export {};\n"
+      },
+      "declared":1
+    },
+    {"id":"T12","schema":6,"declared":1},
+    {"id":"T13","schema":9,"declared":1},
+    {"id":"T14","schema":10,"declared":1},
+    {"id":"T15","schema":11,"declared":0,"reason":"lockfileSchema","scope":"checkout"},
+    {
+      "id":"T16",
+      "extraLock":"\n\"@types/acme__foo@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"@types/acme__foo@npm:1.0.0\"\n  checksum: 10/abc\n  languageName: node\n  linkType: hard\n",
+      "files":{"app/package.json":"{\"name\":\"app\",\"dependencies\":{\"@acme/foo\":\"workspace:^\"},\"devDependencies\":{\"@types/acme__foo\":\"^1.0.0\"}}"},
+      "extraDependency":"    \"@types/acme__foo\": \"npm:^1.0.0\"\n",
+      "declared":0,
+      "reason":"typesPackage",
+      "scope":"name"
+    },
+    {
+      "id":"T17",
+      "extraLock":"\n\"@types/acme__foo@npm:other@1\":\n  version: 1.0.0\n  resolution: \"other@npm:1.0.0\"\n  languageName: node\n  linkType: hard\n",
+      "extraDependency":"    \"@types/acme__foo\": \"npm:other@1\"\n",
+      "declared":0,
+      "reason":"typesPackage",
+      "scope":"name"
+    },
+    {
+      "id":"T18",
+      "extraLock":"\n\"p@npm:1\":\n  version: 1.0.0\n  resolution: \"p@npm:1.0.0\"\n  dependencies:\n    \"@acme/foo\": \"npm:other@1\"\n  languageName: node\n  linkType: hard\n\n\"@acme/foo@npm:other@1\":\n  version: 1.0.0\n  resolution: \"other@npm:1.0.0\"\n  languageName: node\n  linkType: hard\n",
+      "declared":0,
+      "reason":"otherPackage",
+      "scope":"name"
+    },
+    {
+      "id":"T19",
+      "files":{"package.json":"{\"name\":\"root\",\"workspaces\":[\"app\",\"packages/*\"],\"resolutions\":{\"p/@acme/foo\":\"workspace:^\"}}"},
+      "extraLock":"\n\"p@npm:1\":\n  version: 1.0.0\n  resolution: \"p@npm:1.0.0\"\n  dependencies:\n    \"@acme/foo\": \"npm:^11.0.0\"\n  languageName: node\n  linkType: hard\n",
+      "declared":1
+    },
+    {
+      "id":"T20",
+      "files":{"package.json":"{\"name\":\"root\",\"workspaces\":[\"app\",\"packages/*\"],\"resolutions\":{\"p/@acme/foo\":\"npm:other@1\"}}"},
+      "extraLock":"\n\"p@npm:1\":\n  version: 1.0.0\n  resolution: \"p@npm:1.0.0\"\n  dependencies:\n    \"@acme/foo\": \"npm:^11.0.0\"\n  languageName: node\n  linkType: hard\n\n\"@acme/foo@npm:other@1\":\n  version: 1.0.0\n  resolution: \"other@npm:1.0.0\"\n  languageName: node\n  linkType: hard\n",
+      "declared":0,
+      "reason":"otherPackage",
+      "scope":"name"
+    },
+    {
+      "id":"T21",
+      "files":{"app/package.json":"{\"name\":\"app\",\"peerDependencies\":{\"@acme/foo\":\"workspace:^\"}}"},
+      "declared":0,
+      "reason":"noDeclaration",
+      "scope":"pair"
+    },
+    {
+      "id":"T22",
+      "files":{"app/package.json":"{\"name\":\"app\",\"peerDependencies\":{\"@acme/foo\":\"*\"},\"devDependencies\":{\"@acme/foo\":\"workspace:^\"}}"},
+      "declared":1
+    },
+    {
+      "id":"T23",
+      "rootDeclaration":true,
+      "declared":1,
+      "rootDeclared":1
+    },
+    {
+      "id":"T24",
+      "rootDeclaration":true,
+      "files":{"packages/doc/package.json":"{\"name\":\"doc\",\"installConfig\":{\"hoistingLimits\":\"workspaces\"}}"},
+      "uncapturedMembers":["packages/doc"],
+      "declared":1,
+      "rootDeclared":0,
+      "reason":"hoisting",
+      "scope":"name"
+    },
+    {
+      "id":"T25",
+      "rootDeclaration":true,
+      "files":{"packages/doc/package.json":"{"},
+      "uncapturedMembers":["packages/doc"],
+      "declared":1,
+      "rootDeclared":0,
+      "reason":"hoisting",
+      "scope":"name"
+    },
+    {
+      "id":"T26",
+      "files":{"packages/doc/package.json":"{"},
+      "uncapturedMembers":["packages/doc"],
+      "declared":1
+    },
+    {
+      "id":"T27",
+      "files":{"packages/doc/package.json":"{","packages/doc/index.ts":"export {};\n"},
+      "capturedMembers":["packages/doc"],
+      "declared":0,
+      "reason":"memberManifestUnreadable",
+      "scope":"checkout"
+    }
+  ]
+}
