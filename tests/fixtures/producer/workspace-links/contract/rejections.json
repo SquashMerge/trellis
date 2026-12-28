@@ -1,0 +1,65 @@
+{
+  "table": [
+    {"id": "missing-links", "remove": "/links", "deserializes": false},
+    {"id": "unknown-table-field", "pointer": "/extra", "value": true, "deserializes": false},
+    {"id": "links-array", "pointer": "/links", "value": [], "deserializes": false},
+    {"id": "missing-typescript", "remove": "/links/typescript", "deserializes": false},
+    {"id": "unknown-link-field", "pointer": "/links/extra", "value": true, "deserializes": false},
+    {"id": "declared-not-map", "pointer": "/links/declared", "value": [], "deserializes": false},
+    {"id": "member-not-text", "pointer": "/links/single/@acme~1b", "value": 3, "deserializes": false},
+    {"id": "mentions-not-list", "pointer": "/links/mentions", "value": {"packages/a": "@acme/b"}, "deserializes": false},
+    {"id": "ignore-line-not-text", "pointer": "/links/ignore", "value": [["", [3]]], "deserializes": false},
+    {"id": "ignore-tuple-length", "pointer": "/links/ignore", "value": [["", [], "extra"]], "deserializes": false},
+    {"id": "wrong-version", "pointer": "/version", "value": 3, "deserializes": true},
+    {"id": "wrong-typescript", "pointer": "/links/typescript", "value": "5.9.2", "deserializes": true},
+    {"id": "absolute-path", "pointer": "/links/boundaries", "value": ["/nested"], "deserializes": true},
+    {"id": "parent-path", "pointer": "/links/symlinks", "value": ["packages/../linked"], "deserializes": true},
+    {"id": "backslash-path", "pointer": "/links/notCaptured", "value": ["packages\\b\\dist"], "deserializes": true},
+    {"id": "duplicate-list", "pointer": "/links/boundaries", "value": ["nested", "nested"], "deserializes": true},
+    {"id": "unsorted-list", "pointer": "/links/boundaries", "value": ["z", "a"], "deserializes": true},
+    {"id": "unsorted-mentions", "pointer": "/links/mentions", "value": {"": ["z", "a"]}, "deserializes": true},
+    {"id": "unsorted-ignore-folders", "pointer": "/links/ignore", "value": [["z", []], ["a", []]], "deserializes": true},
+    {"id": "nonmember-target", "pointer": "/links/single/@acme~1b", "value": "packages/other", "deserializes": true},
+    {"id": "nonmember-config", "pointer": "/configs", "value": ["scripts/tsconfig.json"], "deserializes": true}
+  ],
+  "report": [
+    {"id": "missing-links", "remove": "/links", "deserializes": false},
+    {"id": "missing-rejected", "remove": "/links/rejected", "deserializes": false},
+    {"id": "unknown-link-field", "pointer": "/links/extra", "value": true, "deserializes": false},
+    {"id": "negative-bound", "pointer": "/links/bound", "value": -1, "deserializes": false},
+    {"id": "fractional-projects", "pointer": "/links/projectsWithout", "value": 0.5, "deserializes": false},
+    {"id": "text-count", "pointer": "/links/bound", "value": "1", "deserializes": false},
+    {"id": "negative-refused-count", "pointer": "/links/refused", "value": [["imports", "#target", "src", -1]], "deserializes": false},
+    {"id": "unknown-refusal", "pointer": "/links/refused", "value": [["unknown", "@acme/b", "src", 1]], "deserializes": false},
+    {"id": "planner-reason-in-driver", "pointer": "/links/refused", "value": [["lockfileSchema", "@acme/b", "src", 1]], "deserializes": false},
+    {"id": "unknown-rejection", "pointer": "/links/rejected", "value": "reliedOn", "deserializes": false},
+    {"id": "unknown-path-kind", "pointer": "/links/reliedOn", "value": [["src/missing", "directory"]], "deserializes": false},
+    {"id": "path-not-text", "pointer": "/links/reliedOn", "value": [[3, "file"]], "deserializes": false},
+    {"id": "untyped-path", "pointer": "/links/reliedOn", "value": ["src/missing"], "deserializes": false},
+    {"id": "refusal-tuple-length", "pointer": "/links/refused", "value": [["imports", "#target", "src"]], "deserializes": false},
+    {"id": "node-modules-proof", "pointer": "/links/reliedOn", "value": [["node_modules/@acme/b/index.ts", "file"]], "deserializes": true},
+    {"id": "duplicate-proof", "pointer": "/links/reliedOn", "value": [["src/missing", "file"], ["src/missing", "file"]], "deserializes": true},
+    {"id": "unsorted-proof", "pointer": "/links/reliedOn", "value": [["z", "file"], ["a", "file"]], "deserializes": true},
+    {"id": "unsorted-refusals", "pointer": "/links/refused", "value": [["paths", "@acme/b", "src", 1], ["imports", "#target", "src", 1]], "deserializes": true},
+    {"id": "unsorted-retries", "pointer": "/links/withoutLinks", "value": ["packages/b", "packages/a"], "deserializes": true}
+  ],
+  "consumerOutcomes": {
+    "malformedTable": {"exit": 2, "output": false, "repeatWithoutLinks": false},
+    "fatal": {"repeatWithoutLinks": false},
+    "incompleteReport": {"repeatWithoutLinks": false},
+    "failedReliedOn": {"repeatWithoutLinks": true, "summaryReason": "reliedOn"}
+  },
+  "limits": {
+    "table": {"maximum": 65536, "at": "admit", "above": "disable", "reason": "limit"},
+    "reliedOn": {"maximum": 262144, "at": "admit", "above": "completeRejection", "reason": "limit"},
+    "refusedDisplay": 20,
+    "memberManifestBytes": 1048576,
+    "allMemberManifestBytes": 16777216
+  },
+  "reasons": {
+    "plan": ["lockfileSchema", "lockfileSyntax", "lockfileUnreadable", "yarnSettingsUnreadable", "nodeLinker", "yarnPath", "packageExtensionsUnreadable", "packageExtensionsMember", "rootManifestUnreadable", "memberManifestUnreadable", "resolutionsUnreadable", "producerVersion", "typescriptVersion", "limit"],
+    "pair": ["boundary", "otherPackage", "memberName", "typesPackage", "nonunique", "noDeclaration", "range", "rangeMismatch", "conflict", "resolution", "mentioned", "rootDeclaration", "hoisting"],
+    "driver": ["baseUrl", "boundary", "ignored", "importText", "imports", "notSingle", "notThroughMember", "otherPackageMiss", "outsideMember", "paths", "preserveSymlinks", "symlink", "uncaptured", "undeclared"],
+    "rejected": ["identity", "limit"]
+  }
+}

@@ -55,3 +55,9 @@ mod producer_run;
 mod producer_spawn_inventory;
 mod producer_telemetry;
 mod producer_triggers;
+#[cfg(feature = "test-support")]
+mod workspace_links_e2e;
+#[cfg(feature = "test-support")]
+mod workspace_links_plan;
+#[cfg(feature = "test-support")]
+mod workspace_links_raw;
