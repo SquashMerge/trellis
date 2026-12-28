@@ -134,7 +134,7 @@ fn the_graph_goes_through_a_const_and_sequence_shows_it() {
     };
     let arrow = lane("arrow").unwrap();
     assert_eq!(arrow.label, "arrow");
-    assert_eq!(arrow.column.as_ref().unwrap().label, "lib");
+    assert_eq!(arrow.column.as_ref().unwrap().label, "lib.ts");
     assert!(lane("loose").is_none());
     let to_arrow: Vec<&SequenceStep> = sequence
         .steps
