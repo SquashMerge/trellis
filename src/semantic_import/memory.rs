@@ -170,18 +170,10 @@ impl JoinFacts for MemoryJoinStore<'_> {
             .bytes_of(document)?
             .context("missing constant source")?;
         let declarations = self.measured.by_document.get(document);
-        let references = self.measured.native.references.iter();
-        let parsed = self.measured.native.coverage.iter().any(|coverage| {
-            coverage.language == document.language
-                && coverage.document_path == document.path
-                && coverage.state == "complete"
-        });
         let constants = super::function_constants(
             document,
             declarations.cloned().unwrap_or_default(),
-            references.filter(|reference| *reference.document == *document),
             &source,
-            parsed,
         )?;
         self.constants
             .borrow_mut()

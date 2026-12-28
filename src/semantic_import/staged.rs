@@ -597,9 +597,7 @@ impl DocGroup {
         let constants = super::function_constants(
             &self.document.key,
             native.declarations.iter().collect(),
-            native.references.iter(),
             self.text.as_bytes(),
-            native.coverage.iter().all(|c| c.state == "complete"),
         )?;
         Ok(self.constants.get_or_init(|| constants).clone())
     }
@@ -1294,6 +1292,27 @@ impl JoinFacts for StagedSide<'_> {
             self.charge_reference_work(1 + group.native.declarations.len())?;
         }
         group.function_constants(&self.ctx.live)
+    }
+
+    fn captured_constant(
+        &self,
+        document: &native::DocumentKey,
+        syntax_id: &str,
+    ) -> Result<Option<TargetCallable>> {
+        if self.rev == 0 {
+            return Ok(None);
+        }
+        self.ctx.charge(1)?;
+        let code: Option<i64> = self
+            .ctx
+            .conn
+            .prepare_cached(streaming::CAPTURED_CONSTANT_SQL)?
+            .query_row(
+                params![document.language, document.path, codec::sid(syntax_id)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        code.map(TargetCallable::from_code).transpose()
     }
 
     fn captured_with(&self, caller: &native::DocumentKey, path: &str) -> Result<bool> {

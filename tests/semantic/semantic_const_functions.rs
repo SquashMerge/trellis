@@ -21,6 +21,13 @@ const LANGUAGES: [&str; 2] = ["javascript", "typescript"];
 type Line = (String, usize);
 
 fn imported() -> (World, (PathBuf, String)) {
+    let (world, descriptor) = prepared();
+    drop(world.publish(&descriptor).unwrap());
+    (world, descriptor)
+}
+
+/// The world and its evidence, not imported yet.
+fn prepared() -> (World, (PathBuf, String)) {
     let world = world(|root| copy_tree(&Path::new(FIXTURE).join("workspace"), root));
     let mut batch = world.fixture().reference("scip-typescript");
     let docs: Vec<_> = LANGUAGES
@@ -36,7 +43,6 @@ fn imported() -> (World, (PathBuf, String)) {
     let ordinal = batch.artifact_languages(&LANGUAGES, docs);
     batch.override_artifact_raw(ordinal, index.write_to_bytes().unwrap());
     let descriptor = world.write(&batch);
-    drop(world.publish(&descriptor).unwrap());
     (world, descriptor)
 }
 
@@ -109,6 +115,44 @@ fn only_the_named_forms_are_proved() {
     for line in &proved {
         assert_eq!(calls[line], [(Resolution::Resolved, Dispatch::Direct)]);
     }
+}
+
+/// An import parses a file for its `export`s at most once, also when the checkout has changed
+/// since the capture and two revisions are joined.
+#[test]
+fn an_import_parses_a_file_for_its_exports_once() {
+    let parsed = |edit: bool| {
+        let (world, descriptor) = prepared();
+        if edit {
+            fs::write(
+                world.root.join("app/leaf.ts"),
+                "export function leaf(): number { return 2; }\n",
+            )
+            .unwrap();
+            world.republish();
+        }
+        trellis::semantic_import::take_export_parses_for_tests();
+        let published = world.publish(&descriptor).unwrap();
+        let mut parsed = trellis::semantic_import::take_export_parses_for_tests();
+        drop(published);
+        assert_head_matches_full(&world, &descriptor);
+        assert!(!direct(&calls(&world)).is_empty());
+        parsed.sort();
+        parsed
+    };
+    let unchanged = parsed(false);
+    assert!(
+        unchanged.contains(&"app/lib.ts".to_owned()),
+        "{unchanged:?}"
+    );
+    // It has no `export`.
+    assert!(
+        !unchanged.contains(&"app/script_two_js.js".to_owned()),
+        "{unchanged:?}"
+    );
+    let files: BTreeSet<_> = unchanged.iter().collect();
+    assert_eq!(files.len(), unchanged.len(), "{unchanged:?}");
+    assert_eq!(parsed(true), unchanged);
 }
 
 /// An edit of the `const`'s file, with nothing changed in its callers, takes the proof from the

@@ -236,6 +236,7 @@ fn has_javascript_twin<S: JoinStore>(
     twin.map_or(Ok(false), |twin| store.captured_with(caller, &twin))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn measure_occurrence<S: JoinStore>(
     store: &S,
     claim: &CapturedClaim,
@@ -243,6 +244,7 @@ fn measure_occurrence<S: JoinStore>(
     symbol: &str,
     roles: u64,
     range: native::Range,
+    records_callable: bool,
     operation: &mut S::Operation,
 ) -> Result<Option<MeasuredOccurrence>> {
     // Valid empty module markers retain their raw proof and declared symbol,
@@ -265,10 +267,14 @@ fn measure_occurrence<S: JoinStore>(
             .declaration_of(doc, &binding.candidate_ids[0])?
             .context("missing exact native declaration")?;
         let parent = TargetCallable::parent(store, &candidate)?;
-        callable = if candidate.is_js_const() {
-            callable_of(&store.function_constants(doc)?, &candidate)
-        } else {
+        callable = if !candidate.is_js_const() {
             TargetCallable::of(&candidate, parent.as_deref())
+        } else if !records_callable {
+            TargetCallable::Other
+        } else if let Some(captured) = store.captured_constant(doc, &candidate.syntax_id)? {
+            captured
+        } else {
+            callable_of(&store.function_constants(doc)?, &candidate)
         };
         if matches!(
             callable,
@@ -409,8 +415,16 @@ pub(super) fn discover_join_claim<S: JoinStore, G: GlobalDiscoverySink>(
         if declaration {
             global.symbol_presence(symbol, target.as_ref(), true, false)?;
         }
-        let Some(measured) =
-            measure_occurrence(store, claim, &doc, symbol, roles, range.clone(), operation)?
+        let Some(measured) = measure_occurrence(
+            store,
+            claim,
+            &doc,
+            symbol,
+            roles,
+            range.clone(),
+            G::RECORDS_CALLABLES,
+            operation,
+        )?
         else {
             return Ok(None);
         };

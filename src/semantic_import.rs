@@ -80,7 +80,9 @@ pub(crate) use work::{
     restore_publication_work,
 };
 #[cfg(feature = "test-support")]
-pub use work::{take_copied_symbols_for_tests, take_gap_ranges_read_for_tests};
+pub use work::{
+    take_copied_symbols_for_tests, take_export_parses_for_tests, take_gap_ranges_read_for_tests,
+};
 
 /// How a call's exact bound target declaration can be called, measured from its native
 /// declaration (owner rulings 2026-10-30, #470, and 2026-10-31, #557). Python and a Rust
