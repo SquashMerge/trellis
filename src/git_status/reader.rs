@@ -42,11 +42,13 @@ struct Checkout {
     limits: Limits,
 }
 
-/// Where a test changes the checkout during a read.
+#[cfg(test)]
+type Hook = Box<dyn FnMut(&str)>;
 #[cfg(test)]
 thread_local! {
-    static PAUSE: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> = Default::default();
+    static PAUSE: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
 }
+/// Where a test changes the checkout during a read.
 fn pause(_at: &str) {
     #[cfg(test)]
     PAUSE.with_borrow_mut(|hook| {
@@ -110,7 +112,6 @@ fn open(root: &Path, folder: Option<File>) -> R<Checkout> {
     if refs.is_some_and(|format| format != "files") {
         return Err(GitReason::InvalidRepository);
     }
-    drop(config);
     // `core.worktree` must not lead anywhere else, and the folder must still be the same one.
     let workdir = repo.workdir().ok_or(GitReason::InvalidRepository)?;
     let workdir = fs::metadata(workdir).map_err(|_| GitReason::Unreadable)?;

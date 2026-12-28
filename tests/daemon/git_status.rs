@@ -1166,16 +1166,14 @@ async fn unreadable_files_and_folders_and_missing_objects_are_unavailable() {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     };
     let f = Fixture::new();
-    f.write("empty.txt", "");
-    f.stage("empty.txt");
-    f.commit("empty");
-    // Taken for empty, it would be the file that was renamed.
-    fs::remove_file(f.root().join("empty.txt")).unwrap();
-    f.write("new.txt", "content\n");
-    mode(&f.root().join("new.txt"), 0);
+    // The file that was renamed, or another one? Its content would tell.
+    let (old, new) = (f.root().join("tracked.txt"), f.root().join("new.txt"));
+    fs::rename(&old, &new).unwrap();
+    mode(&new, 0);
     assert_eq!(unavailable(&f).await, GitReason::Unreadable);
-    fs::remove_file(f.root().join("new.txt")).unwrap();
-    assert_eq!(listed(&f).await, ["Deleted empty.txt"]);
+    mode(&new, 0o600);
+    assert_eq!(listed(&f).await, ["Renamed new.txt"]);
+    fs::rename(&new, &old).unwrap();
     let folder = f.root().join("folder");
     fs::create_dir(&folder).unwrap();
     mode(&folder, 0);
