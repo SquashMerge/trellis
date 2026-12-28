@@ -72,7 +72,7 @@ scip-typescript runs `index --output <out>` in the run's worktree, with no `--in
 
 The worktree holds no `node_modules`, so TypeScript cannot resolve a root `tsconfig.json` whose `extends` names an npm package (TS6053, #799). The plan handles such an `extends` in this order, under either trust profile, because both use the same worktree:
 
-1. **Supply the base config.** Trellis looks the package up in the checkout's own `node_modules` as TypeScript 5.9 does for a config's `extends`. It checks the `node_modules` of the extending config's directory, then of each ancestor up to the checkout root. A package directory with no config passes the lookup outward, unless its `exports` decided it. Inside a package, the order is:
+1. **Supply the base config.** Trellis looks the package up in the checkout's own `node_modules` as TypeScript 5.9 does for a config's `extends`. It checks the `node_modules` of the extending config's directory, then of each ancestor up to the checkout root. A package directory with no config for the name passes the lookup outward. Inside a package, the order is:
    - the `exports` entry for `.` or the subpath, with conditions matched in the manifest's own order (`require`, `types`, `node` and `default` match, and a target that is missing passes to the next);
    - else the `tsconfig` field of `package.json`;
    - else `tsconfig.json`.
@@ -84,6 +84,8 @@ The worktree holds no `node_modules`, so TypeScript cannot resolve a root `tscon
    - nothing is executed.
 
    Each config is generated at its own path under `worktree/node_modules/`, so relative options in it keep their meaning, and the root's package `extends` is rewritten to a relative path. The plan lists the root under `omitted` with the packages it extends, and lists the rewritten root and every supplied file under `generatedConfig`, so a change to any of them changes `planSha256`. A file with no package `extends` is supplied byte for byte.
+
+   *Amended by [#1986: a preset is read at its real path](../amendments/producer-provisioning/1986-preset-real-path.md).*
 2. **Fall back to the generated tsconfig.** When the package or its config file is absent from `node_modules`, for example because dependencies are not installed, the generated tsconfig above replaces the repo's (owner ruling #652, `default_only`). The plan lists `tsconfig.json` under `omitted`, with a reason that names the `extends` and says it was replaced. Only absence falls back.
 3. **Typed refusal.** Any other failure of an `extends` refuses `producer plan` and `producer run` with `producer_config_unresolved`. The message names the `extends` and the reason. Such failures include:
    - a permission or other I/O error;
@@ -93,7 +95,7 @@ The worktree holds no `node_modules`, so TypeScript cannot resolve a root `tscon
    - a cycle, a file over the cap, or a resolution over either bound;
    - `exports` subpath patterns or versioned `types@` conditions, which are not supported.
 
-A relative `extends` in the root config is left to TypeScript. A root config Trellis cannot parse is refused with `producer_config_unresolved` (#717). The project config is chosen as [Project settings](#project-settings) describes; the same `extends` handling applies to a root `jsconfig.json`.
+A relative `extends` in the root config is left to TypeScript, except for what [#1986](../amendments/producer-provisioning/1986-preset-real-path.md) supplies for it. A root config Trellis cannot parse is refused with `producer_config_unresolved` (#717). The project config is chosen as [Project settings](#project-settings) describes; the same `extends` handling applies to a root `jsconfig.json`.
 
 ### Project settings
 
