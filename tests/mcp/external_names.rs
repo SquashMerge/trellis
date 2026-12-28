@@ -705,6 +705,40 @@ const CASES: &[Case] = &[
         target: "src/types.d.ts::my-ambient::hello",
         ours: true,
     },
+    // Python takes `ﬀ` for `ff`, so the declaration and the call have the same name.
+    Case {
+        what: "a Python function written with a ligature",
+        producer: "pyrefly",
+        files: &[
+            (
+                "use.py",
+                "from worker import offer\n\n\ndef use():\n    return offer()\n",
+            ),
+            ("worker.py", "def o\u{fb00}er():\n    return 1\n"),
+        ],
+        name: "offer",
+        symbol: "scip-python python app 1 worker/offer().",
+        target: "worker.py::o\u{fb00}er",
+        ours: true,
+    },
+    Case {
+        what: "a method of a Python class written with a ligature",
+        producer: "pyrefly",
+        files: &[
+            (
+                "use.py",
+                "from worker import Offer\n\n\ndef use(x: Offer):\n    return x.run()\n",
+            ),
+            (
+                "worker.py",
+                "class O\u{fb00}er:\n    def run(self):\n        return 1\n",
+            ),
+        ],
+        name: "run",
+        symbol: "scip-python python app 1 worker/Offer#run().",
+        target: "worker.py::O\u{fb00}er::run",
+        ours: true,
+    },
     // One part is enough only for the project itself, whose name can be in `setup.cfg` alone.
     Case {
         what: "a nested Python module of a project named in `setup.cfg`",

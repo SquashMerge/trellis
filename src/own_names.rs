@@ -269,10 +269,8 @@ fn read(symbol: &str) -> Read {
         };
     };
     let mut names = parts.split_off(place);
-    if family == Family::JavaScript {
-        for part in &mut names {
-            part.name = decoded(std::mem::take(&mut part.name));
-        }
+    for part in &mut names {
+        part.name = normal(family, std::mem::take(&mut part.name));
     }
     if family != Family::Rust {
         while names
@@ -315,13 +313,10 @@ fn read(symbol: &str) -> Read {
     })
 }
 
-/// A JavaScript name without its escapes, as calls are searched by.
-fn decoded(name: String) -> String {
-    if name.contains('\\') {
-        crate::native_records::lookup("javascript", &name).unwrap_or(name)
-    } else {
-        name
-    }
+/// A name in the form that calls are searched by, whatever way it is written: JavaScript without
+/// escapes, Python in NFKC, Rust in NFC and without `r#`. Paths and packages aren't names.
+fn normal(family: Family, name: String) -> String {
+    crate::native_records::lookup(family.languages()[0], &name).unwrap_or(name)
 }
 
 /// A part of a scip-typescript name as the index has it: `text` for `<get>text`, and an ambient
@@ -472,12 +467,10 @@ impl<C: Checkout> OwnNames<C> {
             return Ok(known.clone());
         }
         let mut found = self.checkout.declarations(family, name, check)?;
-        if family == Family::JavaScript {
-            for own in &mut found {
-                own.name = decoded(std::mem::take(&mut own.name));
-                for (_, name) in &mut own.around {
-                    *name = name.take().map(decoded);
-                }
+        for own in &mut found {
+            own.name = normal(family, std::mem::take(&mut own.name));
+            for (_, name) in &mut own.around {
+                *name = name.take().map(|name| normal(family, name));
             }
         }
         let found: Rc<[Own]> = found.into();
@@ -551,6 +544,7 @@ impl<C: Checkout> OwnNames<C> {
                 None => {
                     let source = self.checkout.source(own)?;
                     let name = source.get(block.clone()).and_then(impl_type);
+                    let name = name.map(|name| normal(Family::Rust, name));
                     self.blocks.insert(place, name.clone());
                     name
                 }
@@ -699,11 +693,14 @@ fn external_type(external: &External) -> &str {
     let of = of.strip_prefix("mut ").unwrap_or(of);
     let end = of.find(|character: char| character == '<' || character.is_whitespace());
     let of = &of[..end.unwrap_or(of.len())];
-    of.rsplit("::").next().unwrap_or_default()
+    let of = of.rsplit("::").next().unwrap_or_default();
+    of.strip_prefix("r#").unwrap_or(of)
 }
 
-/// Whether the module of an external Rust name is where `own` is, by the end of its path.
+/// Whether the module of an external Rust name is where `own` is, by the end of its path. A
+/// module's name is an identifier too, and that of its file has no `r#`.
 fn rust_place(external: &External, own: &Own) -> bool {
+    let normal = |part: &str| normal(Family::Rust, part.to_owned());
     let path = own.path.strip_suffix(".rs").unwrap_or(&own.path);
     let mut parts: Vec<&str> = path.split('/').collect();
     let file = parts[parts.len() - 1];
@@ -715,7 +712,9 @@ fn rust_place(external: &External, own: &Own) -> bool {
     }
     parts.retain(|part| *part != "src");
     parts.extend(own.namespaces());
-    ends(&external.place, &parts)
+    let parts: Vec<_> = parts.into_iter().map(normal).collect();
+    let place: Vec<_> = external.place.iter().map(|part| normal(part)).collect();
+    ends(&place, &parts)
 }
 
 /// The first item of a Rust text.
