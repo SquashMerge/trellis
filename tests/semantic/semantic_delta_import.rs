@@ -1560,16 +1560,18 @@ fn a_delta_whose_base_list_is_incomplete_proves_nothing() {
             |row| row.get(0),
         )
         .unwrap();
-    let store_inventory = |inventory: &str| {
-        let sql = format!("UPDATE native_revisions SET source_inventory=?1 WHERE id IN {base}");
-        assert_eq!(db.execute(&sql, [inventory]).unwrap(), 1);
+    // The import made a second revision with the same sources, and admission may read either.
+    let store_inventory = |from: &str, to: &str| {
+        let sql = "UPDATE native_revisions SET source_inventory=?2 WHERE source_inventory=?1";
+        assert!(db.execute(sql, [from, to]).unwrap() >= 1);
     };
     let mut documents: Vec<serde_json::Value> = serde_json::from_str(&whole).unwrap();
     documents.retain(|document| !document.to_string().contains("src/other.js"));
     assert_eq!(documents.len(), 3);
-    store_inventory(&serde_json::to_string(&documents).unwrap());
+    let short = serde_json::to_string(&documents).unwrap();
+    store_inventory(&whole, &short);
     assert_delta_base(world.import(&world.delta(&["src/other.js"])));
-    store_inventory(&whole);
+    store_inventory(&short, &whole);
     let removed = db
         .execute(
             &format!(
