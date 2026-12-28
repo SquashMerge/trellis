@@ -59,19 +59,22 @@ pub(super) enum NewCall {
     Unclear,
 }
 
-/// The measured name of `call`, and whether it is a `new` call. `None` when `source` doesn't
-/// have the call.
-pub(super) fn new_call<'s>(
+/// The lookup key of `call`'s measured name, and whether it is a `new` call. `None` when
+/// `source` doesn't have the call.
+pub(super) fn new_call(
     call: &crate::native_records::Call,
-    source: &'s [u8],
-) -> Option<(&'s [u8], NewCall)> {
+    source: &[u8],
+) -> Option<(String, NewCall)> {
     let name = call.callee_range.as_ref()?;
     let before = source.get(call.range.start..name.start)?;
-    Some((source.get(name.start..name.end)?, is_new(before)))
+    let name = std::str::from_utf8(source.get(name.start..name.end)?).ok()?;
+    let key = crate::native_records::lookup(&call.document.language, name).ok()?;
+    Some((key, is_new(before)))
 }
 
 /// `new X()` and `new a.b.X()` are `new` calls. `new Factory().X()`, `new /* x */ X()` and
-/// `new .target.X()` can't be told from the text alone.
+/// `new .target.X()` can't be told from the text alone. A character outside ASCII after `new` can
+/// be a space or belong to a name.
 fn is_new(before: &[u8]) -> NewCall {
     let in_name = |byte: &u8| {
         byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'\\') || !byte.is_ascii()
@@ -79,7 +82,10 @@ fn is_new(before: &[u8]) -> NewCall {
     let Some(rest) = before.strip_prefix(b"new") else {
         return NewCall::No;
     };
-    if rest.first().is_some_and(in_name) {
+    if rest
+        .first()
+        .is_some_and(|byte| byte.is_ascii() && in_name(byte))
+    {
         return NewCall::No;
     }
     let path = rest.trim_ascii_start();
@@ -182,14 +188,18 @@ impl EvidenceResponse {
         };
         targets.constructor = true;
         let name = class.and_then(|(_, name)| name.as_ref());
-        targets.unsearched = name.is_none();
+        targets.unsearched = true;
         if let Some(name) = name {
             let text = source
                 .get(name.clone())
                 .and_then(|name| std::str::from_utf8(name).ok())
                 .ok_or_else(|| self.corrupt_evidence("store_unavailable: class name"))?;
-            if targets.names.iter().all(|known| known != text) {
-                targets.names.push(text.to_owned());
+            // Without the key that calls are found by, they can't be searched for.
+            if let Ok(key) = crate::native_records::lookup(&chosen.document.language, text) {
+                targets.unsearched = false;
+                if !targets.names.contains(&key) {
+                    targets.names.push(key);
+                }
             }
         }
         for other in &beside {
@@ -250,7 +260,10 @@ mod tests {
                     "new é.",
                 ][..],
             ),
-            (NewCall::No, &["", "newest.", "a.new.", "new1.", "await "]),
+            (
+                NewCall::No,
+                &["", "newest.", "a.new.", "new1.", "new\\u00e4.", "await "],
+            ),
             (
                 NewCall::Unclear,
                 &[
@@ -266,6 +279,10 @@ mod tests {
                     "new a .",
                     "new (",
                     "new 1.",
+                    "new\u{a0}",
+                    "new\u{2028}",
+                    "new\u{feff}a.",
+                    "newä.",
                 ],
             ),
         ] {

@@ -4122,9 +4122,9 @@ impl EvidenceResponse {
                     let (named, new) = new_call(call, &source.lines.bytes).ok_or_else(|| {
                         self.corrupt_evidence("store_unavailable: incoming callee outside source")
                     })?;
-                    new_property = named == lookup.as_bytes() && new != NewCall::No;
+                    new_property = named == *lookup && new != NewCall::No;
                     match new {
-                        NewCall::No if named != lookup.as_bytes() => continue,
+                        NewCall::No if named != *lookup => continue,
                         NewCall::Unclear => site = CalledAs::MaybeNew,
                         NewCall::No | NewCall::Yes => {}
                     }
