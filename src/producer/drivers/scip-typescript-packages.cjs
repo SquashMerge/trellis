@@ -15,6 +15,8 @@ const MAX_OVERLAY_BYTES = 16 * 1024 * 1024;
 const MAX_TABLE_BYTES = 16 * 1024 * 1024;
 const MAX_DETAIL_CHARS = 200;
 const SOURCE = /\.([cm]?[jt]s|[jt]sx)$/;
+// Emission matches capture_records::SCRIPT_EXTENSIONS; SOURCE also observes JSX reads.
+const CAPTURED_SOURCE = /\.(js|mjs|cjs|ts|tsx|mts|cts)$/;
 const [, , launcher, tableFile, reportFile, ...args] = process.argv;
 
 class Skip extends Error {
@@ -449,8 +451,8 @@ class PackageProjects {
     };
     for (const [file, config] of projects) {
       const wanted = config.fileNames.filter((source) =>
-        this.owner(source) === member && !this.reserved.has(real(source)) && !added.has(real(source)));
-      if (!wanted.length) continue;
+        CAPTURED_SOURCE.test(source) && this.owner(source) === member
+        && !this.reserved.has(real(source)) && !added.has(real(source)));
       const run = new this.Stock(config, {
         ...options,
         globalCaches: false,
@@ -461,6 +463,7 @@ class PackageProjects {
       }, { sources: new Map(), parsedCommandLines: new Map() });
       this.throwIfFatal();
       this.observeProgramFiles(run.program);
+      if (!wanted.length) continue;
       // Construct the complete program, but emit only effective roots belonging to this member.
       run.config = { ...config, fileNames: wanted };
       run.index();
@@ -488,16 +491,11 @@ class PackageProjects {
       this.report.nothingToAdd++;
       return;
     }
-    const temporary = `${output}.packages-${process.pid}.tmp`;
-    try {
-      if (fs.existsSync(output)) fs.copyFileSync(output, temporary, fs.constants.COPYFILE_EXCL);
-      else fs.writeFileSync(temporary, this.header(), { flag: 'wx' });
-      for (const chunk of result.chunks) fs.appendFileSync(temporary, chunk);
-      this.throwIfFatal();
-      fs.renameSync(temporary, output);
-    } finally {
-      removeFile(temporary);
-    }
+    // All package checks have finished. A write failure here is fatal, even after a partial
+    // append: without the final report no prefix or partially appended artifact is usable.
+    if (!fs.existsSync(output)) fs.writeFileSync(output, this.header(), { flag: 'wx' });
+    for (const chunk of result.chunks) fs.appendFileSync(output, chunk);
+    this.throwIfFatal();
     for (const file of result.added) this.reserved.add(file);
     this.report.ran.push([member, result.documents]);
   }

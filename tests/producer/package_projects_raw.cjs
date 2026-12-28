@@ -787,6 +787,37 @@ function runC22() {
   check('C22-valid', 'exact supplied table and report', () => checkCase({
     ...cases[66], id: 'C22-valid',
   }));
+  check('C22-emission-inputs', 'JSON and actual JSX stay in the program, not the output', () => {
+    checkCase({
+      id: 'C22-emission-inputs',
+      tree: two({
+        'a/tsconfig.json': {
+          compilerOptions: { allowJs: true, jsx: 'preserve', module: 'esnext', moduleResolution: 'bundler' },
+          include: ['one.ts', 'package.json', 'tsconfig.json', 'view.jsx'],
+        },
+        'a/view.jsx': 'export const view = <div />;\n',
+      }),
+      table: both,
+      want: { ...ordinary, prefix: true },
+    });
+    assert.ok(fs.existsSync(path.join(suite, 'C22-emission-inputs/a/view.jsx')),
+      'raw proof really materializes JSX, unlike source capture');
+  });
+  check('C22-nonemittable-only', 'nonemittable roots count only as nothing to add', () => {
+    const value = checkCase({
+      id: 'C22-nonemittable-only',
+      tree: two({
+        'a/tsconfig.json': {
+          compilerOptions: { allowJs: true, jsx: 'preserve', module: 'esnext', moduleResolution: 'bundler' },
+          files: ['package.json', 'view.jsx'],
+        },
+        'a/view.jsx': 'export const view = <div />;\n',
+      }),
+      table: both,
+      want: { call: 'b/two.ts', docs: ['root.ts', 'b/two.ts', 'b/use.ts'], ran: 'b', prefix: true },
+    });
+    assert.equal(value.nothingToAdd, 1);
+  });
   for (const entry of cases.filter((entry) => entry.want.status === 2)) {
     check(`C22-${entry.id}`, entry.name, () => {
       const prepared = prepare(entry, `C22-${entry.id}`);
@@ -835,7 +866,7 @@ function runC22() {
   for (const [phase, operation, code] of [
     ['package-write', 'appendFileSync', 'EIO'],
     ['package-write', 'appendFileSync', 'ENOSPC'],
-    ['package-rename', 'renameSync', 'EIO'],
+    ['package-partial-append', 'appendFileSync', 'EIO'],
     ['report-write', 'writeFileSync', 'EIO'],
     ['report-write', 'writeFileSync', 'ENOSPC'],
     ['report-rename', 'renameSync', 'EIO'],
@@ -843,32 +874,57 @@ function runC22() {
     const id = `C22-${phase}-${code}`;
     check(id, 'fatal writes cannot publish a usable report', () => {
       const prepared = prepare(cases[66], id);
+      const stock = child([launcher, 'index', '--output', prepared.stock, '--no-progress-bar'], prepared.root);
+      assert.equal(stock.status, 0, stock.stderr);
+      const authored = fs.readFileSync(prepared.stock);
       const fault = path.join(prepared.input, 'write-fault.cjs');
       write(fault, `
 'use strict';
 const fs = require('node:fs');
 const original = fs[${JSON.stringify(operation)}];
+let appends = 0;
 fs[${JSON.stringify(operation)}] = function (file, ...args) {
   const target = String(file);
   const output = process.env.TRELLIS_RAW_OUTPUT;
   const report = process.env.TRELLIS_RAW_REPORT;
   const matches = ${phase.startsWith('package')
-    ? 'target.startsWith(output + ".packages-")'
+    ? 'target === output && new Error().stack.includes("commitPackage")'
     : 'target.startsWith(report + ".")'};
-  if (matches) throw Object.assign(new Error('injected ${code}'), { code: ${JSON.stringify(code)} });
+  if (matches) {
+    ${phase === 'package-partial-append' ? `
+    if (++appends === 1) {
+      const result = original.call(this, file, ...args);
+      fs.writeFileSync(process.env.TRELLIS_RAW_APPEND_LOG, 'complete\\n');
+      return result;
+    }
+    const chunk = Buffer.from(args[0]);
+    original.call(this, file, chunk.subarray(0, Math.max(1, Math.floor(chunk.length / 2))));
+    fs.appendFileSync(process.env.TRELLIS_RAW_APPEND_LOG, 'partial\\n');
+    ` : ''}
+    throw Object.assign(new Error('injected ${code}'), { code: ${JSON.stringify(code)} });
+  }
   return original.call(this, file, ...args);
 };
 `);
       const result = runDriver(prepared, {}, ['--require', fault], {
         TRELLIS_RAW_OUTPUT: prepared.output,
         TRELLIS_RAW_REPORT: prepared.report,
+        TRELLIS_RAW_APPEND_LOG: path.join(prepared.input, 'append.log'),
       });
       assert.equal(result.status, 1, result.stderr);
       assert.match(result.stderr, new RegExp(`package projects failed: injected ${code}`));
       assert.equal(fs.existsSync(prepared.report), false);
-      assert.deepEqual(readIndex(prepared.output).documents.map((document) => document.relative_path),
-        phase.startsWith('package') ? ['root.ts'] : ['root.ts', 'packages/a/lib.ts', 'packages/a/one.ts'],
-        'package publication is atomic and report failure is last');
+      const actual = fs.readFileSync(prepared.output);
+      assert.ok(actual.subarray(0, authored.length).equals(authored),
+        'fatal append and report failures retain the exact authored prefix bytes');
+      if (phase === 'package-partial-append') {
+        assert.equal(fs.readFileSync(path.join(prepared.input, 'append.log'), 'utf8'), 'complete\npartial\n');
+        assert.ok(actual.length > authored.length, 'failure follows a completed chunk and a partial later append');
+      } else {
+        assert.deepEqual(readIndex(prepared.output).documents.map((document) => document.relative_path),
+          phase.startsWith('package') ? ['root.ts'] : ['root.ts', 'packages/a/lib.ts', 'packages/a/one.ts'],
+          'failed first append commits nothing; report failure is last');
+      }
       assert.equal(fs.readdirSync(suite).some((name) => name.startsWith(`${id}.scip.packages-`)), false);
       assert.equal(fs.readdirSync(suite).some((name) => name.startsWith(`${id}.report.json.`)), false);
     });

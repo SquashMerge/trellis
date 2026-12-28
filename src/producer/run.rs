@@ -1054,6 +1054,16 @@ impl Run<'_> {
             .package_projects
             .as_ref()
             .filter(|packages| packages.has_candidates());
+        // Only a normal exit 1 can describe a completed empty wrapper run. Its bounded,
+        // failure-specific report updates diagnostics, never admission or the failure code.
+        if exit == Some(1)
+            && let Some(packages) = packages
+            && let Ok(report) = packages.read_empty_failure_report(&self.dir.join("out"))
+        {
+            let summary = packages.summary(Some(&report));
+            self.recorder
+                .update(|record| record.package_projects = Some(summary))?;
+        }
         // A package wrapper is never a permissive stock run: even a document-bearing
         // partial artifact is unusable after a failure or without the final complete report.
         if !exit.is_some_and(|code| profiles::exit_writes_index(&row, code))
@@ -2357,7 +2367,28 @@ impl ProducerOwner {
     /// `producer_busy` while another run of this checkout is active.
     pub fn start_run(&self, ctx: &RunContext<'_>, request: &RunRequest) -> Result<Value> {
         let store = ctx.store;
-        let prepared = plan::prepare(store, &request.plan, ctx.stub)?;
+        let prepared = match plan::prepare_with_check(store, &request.plan, ctx.stub, &mut || {
+            ensure!(
+                !request
+                    .supersede
+                    .as_ref()
+                    .is_some_and(SupersedeToken::is_requested),
+                "cancelled: superseded"
+            );
+            Ok(())
+        }) {
+            Ok(prepared) => prepared,
+            Err(error) if error.to_string() == "cancelled: superseded" => {
+                // No slot or run record exists yet. Use the same automatic cancellation
+                // disposition, without marking the operation started or failed.
+                return Ok(json!({
+                    "state": RunState::Cancelled,
+                    "outcome": "cancelled",
+                    "errorCode": "cancelled: superseded",
+                }));
+            }
+            Err(error) => return Err(error),
+        };
         let template = plan::run_dir_template(store);
         let planned = plan::with_hash(prepared.build(store, ctx.stub, &template));
         ensure!(

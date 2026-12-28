@@ -383,7 +383,7 @@ pub struct Prepared {
     /// The row's rules, with a root `tsconfig.json` package `extends` resolved (#799) and the
     /// project's settings applied (#717).
     pub rules: Rules,
-    /// Frozen package-only state, never installed in the authored rules or approval template.
+    /// Frozen package overlays and safe input omissions, excluded from the approval template.
     pub package_projects: Option<PackageInputs>,
     pub settings: Vec<Setting>,
     pub limits: LimitsRequest,
@@ -632,6 +632,16 @@ pub(crate) fn recheck_launcher(
 /// checkout's `node_modules` (#799). Refusals and unavailable producers are typed errors;
 /// nothing is created or executed.
 pub fn prepare(store: &Store, request: &PlanRequest, stub: Option<&Stub>) -> Result<Prepared> {
+    prepare_with_check(store, request, stub, &mut || Ok(()))
+}
+
+pub(crate) fn prepare_with_check(
+    store: &Store,
+    request: &PlanRequest,
+    stub: Option<&Stub>,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Prepared> {
+    check()?;
     let target = Target::parse(&request.producer, stub.is_some())
         .ok_or_else(|| anyhow::anyhow!("invalid_request: unknown producer"))?;
     let row = profiles::row(target, request.trust_profile)?;
@@ -658,7 +668,12 @@ pub fn prepare(store: &Store, request: &PlanRequest, stub: Option<&Stub>) -> Res
             &settings[1],
             Path::new(store.workspace_root()),
             &resolution.verification.observed,
+            &mut super::package_projects::Preparation {
+                scripts: &basis.requested_paths,
+                check,
+            },
         )?)?;
+        packages.apply_omissions(&mut rules);
         settings.push(Setting {
             name: worktree::PACKAGE_SETTING,
             value: packages.plan.setting_value(),

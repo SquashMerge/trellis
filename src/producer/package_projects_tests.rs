@@ -138,6 +138,95 @@ fn package_report_settings_do_not_change_the_compiler_settings_digest() {
 }
 
 #[test]
+fn completed_empty_failure_report_has_separate_strict_validation() {
+    let mut plan = package_projects::Plan {
+        candidates: vec!["a".into()],
+        ..Default::default()
+    };
+    plan.charged_configs.insert("a/tsconfig.json".into());
+    let inputs = super::worktree::PackageInputs::new(plan).unwrap();
+    let output = tempfile::tempdir().unwrap();
+    let path = output.path().join(super::worktree::PACKAGE_REPORT);
+    let complete = Report {
+        version: 1,
+        authored: AuthoredOutcome::Empty,
+        tried: 1,
+        configs: 1,
+        nothing_to_add: 0,
+        ran: vec![],
+        skipped: vec![("a".into(), SkipReason::Config, "invalid module".into())],
+    };
+    assert!(inputs.read_empty_failure_report(output.path()).is_err());
+    fs::write(&path, serde_json::to_vec(&complete).unwrap()).unwrap();
+    assert_eq!(
+        inputs.read_empty_failure_report(output.path()).unwrap(),
+        complete
+    );
+    assert!(inputs.read_report(output.path()).is_err());
+    for bad in [
+        Report {
+            version: 2,
+            ..complete.clone()
+        },
+        Report {
+            authored: AuthoredOutcome::Invalid,
+            ..complete.clone()
+        },
+        Report {
+            authored: AuthoredOutcome::Documents,
+            ..complete.clone()
+        },
+        Report {
+            tried: 0,
+            ..complete.clone()
+        },
+        Report {
+            configs: 0,
+            ..complete.clone()
+        },
+        Report {
+            configs: 257,
+            ..complete.clone()
+        },
+        Report {
+            ran: vec![("a".into(), 1)],
+            skipped: vec![],
+            ..complete.clone()
+        },
+        Report {
+            skipped: vec![("unplanned".into(), SkipReason::Config, String::new())],
+            ..complete.clone()
+        },
+        Report {
+            skipped: vec![("a".into(), SkipReason::Config, "x".repeat(201))],
+            ..complete.clone()
+        },
+    ] {
+        fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+        assert!(
+            inputs.read_empty_failure_report(output.path()).is_err(),
+            "{bad:?}"
+        );
+    }
+    for malformed in [b"{".as_slice(), b"null", b"{}"] {
+        fs::write(&path, malformed).unwrap();
+        assert!(inputs.read_empty_failure_report(output.path()).is_err());
+    }
+    fs::write(&path, vec![b' '; 1024 * 1024]).unwrap();
+    assert!(inputs.read_empty_failure_report(output.path()).is_err());
+    let nothing = Report {
+        nothing_to_add: 1,
+        skipped: vec![],
+        ..complete
+    };
+    fs::write(&path, serde_json::to_vec(&nothing).unwrap()).unwrap();
+    assert_eq!(
+        inputs.read_empty_failure_report(output.path()).unwrap(),
+        nothing
+    );
+}
+
+#[test]
 fn v1_contract_fixtures_deserialize() {
     let valid =
         include_str!("../../tests/fixtures/scip-typescript-packages/contract/table-valid.json");
@@ -524,8 +613,19 @@ fn planner_prepare(inputs: &RetainedInputs, workspace: &Path) -> package_project
     let (rules, project, references) = planner_authored(inputs, workspace, None);
     let retained_before = inputs.clone();
     let authored_before = rules.clone();
-    let plan = package_projects::prepare(inputs, &rules, &project, &references, workspace, "0.4.0")
-        .unwrap();
+    let plan = package_projects::prepare(
+        inputs,
+        &rules,
+        &project,
+        &references,
+        workspace,
+        "0.4.0",
+        &mut package_projects::Preparation {
+            scripts: &[],
+            check: &mut || Ok(()),
+        },
+    )
+    .unwrap();
     assert_eq!(*inputs, retained_before);
     assert_eq!(rules, authored_before);
     plan
@@ -548,6 +648,526 @@ fn planner_overlay<'a>(plan: &'a package_projects::Plan, path: &str) -> &'a [u8]
         .find(|file| file.entry.to == path)
         .unwrap_or_else(|| panic!("missing overlay {path}: {:?}", plan.overlay))
         .bytes
+}
+
+#[test]
+fn prime01_exact_package_inputs_drive_frozen_omissions_and_materialization() {
+    let workspace = tempfile::tempdir().unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    for (unread, config) in [
+        ("b/tsconfig.json", "{}"),
+        (
+            "tsconfig.shared.json",
+            r#"{"extends":"../tsconfig.shared.json"}"#,
+        ),
+        (
+            "a/tsconfig.shared.json",
+            r#"{"extends":"../a/tsconfig.shared.json"}"#,
+        ),
+    ] {
+        for all_skipped in [false, true] {
+            let mut inputs = planner_inputs(&[
+                ("package.json", r#"{"workspaces":["a","b"]}"#),
+                ("tsconfig.json", r#"{"include":["root.ts"]}"#),
+                ("a/package.json", r#"{"name":"a"}"#),
+                ("a/tsconfig.json", if all_skipped { "{" } else { "{}" }),
+                ("b/package.json", r#"{"name":"b"}"#),
+                ("b/tsconfig.json", config),
+            ]);
+            if let Some(file) = inputs.config.iter_mut().find(|file| file.path == unread) {
+                file.bytes = crate::skipped_config::PLACEHOLDER.to_vec();
+            } else {
+                inputs.config.push(RootInput {
+                    path: unread.into(),
+                    bytes: crate::skipped_config::PLACEHOLDER.to_vec(),
+                });
+            }
+            let (mut rules, project, _) = planner_authored(&inputs, workspace.path(), None);
+            let plan = planner_prepare(&inputs, workspace.path());
+            assert_eq!(
+                plan.candidates,
+                if all_skipped { vec![] } else { vec!["a"] }
+            );
+            assert!(
+                plan.skipped
+                    .iter()
+                    .any(|skip| skip.path == "b" && skip.reason == SkipReason::Config)
+            );
+            assert_eq!(
+                plan.omitted_inputs,
+                std::collections::BTreeSet::from([unread.to_owned()])
+            );
+            let packages = super::worktree::PackageInputs::new(plan).unwrap();
+            let binding = packages.binding();
+            packages.apply_omissions(&mut rules);
+            assert_eq!(
+                super::worktree::layout(&inputs, &rules)
+                    .omitted
+                    .iter()
+                    .filter(|(path, _)| path == unread)
+                    .count(),
+                1
+            );
+            let run = tempfile::tempdir().unwrap();
+            super::worktree::materialize(
+                &PlannerSource(inputs.clone()),
+                &rules,
+                run.path(),
+                &cancel,
+            )
+            .unwrap();
+            packages.materialize(run.path(), &cancel).unwrap();
+            assert!(!run.path().join("worktree").join(unread).exists());
+            assert_eq!(
+                run.path().join(super::worktree::PACKAGE_INPUT_DIR).exists(),
+                !all_skipped
+            );
+            assert_eq!(binding, packages.binding());
+
+            // The same captured base is not package-only when authored extends reaches it.
+            if unread != "b/tsconfig.json" {
+                inputs
+                    .config
+                    .iter_mut()
+                    .find(|file| file.path == "tsconfig.json")
+                    .unwrap()
+                    .bytes = json!({"extends":format!("./{unread}"),"include":["root.ts"]})
+                    .to_string()
+                    .into_bytes();
+                let (mut rules, project, references) =
+                    planner_authored(&inputs, workspace.path(), None);
+                let plan = package_projects::prepare(
+                    &inputs,
+                    &rules,
+                    &project,
+                    &references,
+                    workspace.path(),
+                    "0.4.0",
+                    &mut package_projects::Preparation {
+                        scripts: &[],
+                        check: &mut || Ok(()),
+                    },
+                )
+                .unwrap();
+                assert!(plan.omitted_inputs.is_empty());
+                super::worktree::PackageInputs::new(plan)
+                    .unwrap()
+                    .apply_omissions(&mut rules);
+                let run = tempfile::tempdir().unwrap();
+                assert!(
+                    super::worktree::materialize(
+                        &PlannerSource(inputs),
+                        &rules,
+                        run.path(),
+                        &cancel
+                    )
+                    .unwrap_err()
+                    .to_string()
+                    .starts_with("capture_unavailable:")
+                );
+            } else {
+                // References and unread root projects retain their existing planning refusals.
+                inputs
+                    .config
+                    .iter_mut()
+                    .find(|file| file.path == "tsconfig.json")
+                    .unwrap()
+                    .bytes = br#"{"include":["root.ts"],"references":[{"path":"./b"}]}"#.to_vec();
+                assert!(
+                    tsconfig::references(&inputs, &project)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("over the config input cap")
+                );
+                inputs
+                    .config
+                    .iter_mut()
+                    .find(|file| file.path == "tsconfig.json")
+                    .unwrap()
+                    .bytes = crate::skipped_config::PLACEHOLDER.to_vec();
+                assert!(
+                    tsconfig::references(&inputs, &project)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("over the config input cap")
+                );
+            }
+        }
+    }
+    for unrelated in [
+        "scripts/tsconfig.json",
+        "b/tsconfig.unused.json",
+        "b/package.json",
+    ] {
+        let mut inputs = planner_inputs(&[
+            ("package.json", r#"{"workspaces":["a","b"]}"#),
+            ("tsconfig.json", "{}"),
+            ("a/package.json", "{}"),
+            ("a/tsconfig.json", "{}"),
+            ("b/package.json", "{}"),
+            ("b/tsconfig.json", "{}"),
+        ]);
+        if let Some(file) = inputs.config.iter_mut().find(|file| file.path == unrelated) {
+            file.bytes = crate::skipped_config::PLACEHOLDER.to_vec();
+        } else {
+            inputs.config.push(RootInput {
+                path: unrelated.into(),
+                bytes: crate::skipped_config::PLACEHOLDER.to_vec(),
+            });
+        }
+        let plan = planner_prepare(&inputs, workspace.path());
+        assert!(plan.omitted_inputs.is_empty(), "{unrelated}");
+        let (mut rules, _, _) = planner_authored(&inputs, workspace.path(), None);
+        super::worktree::PackageInputs::new(plan)
+            .unwrap()
+            .apply_omissions(&mut rules);
+        let run = tempfile::tempdir().unwrap();
+        assert!(
+            super::worktree::materialize(&PlannerSource(inputs), &rules, run.path(), &cancel)
+                .unwrap_err()
+                .to_string()
+                .starts_with("capture_unavailable:")
+        );
+    }
+    for config in [
+        r#"{"include":["root.ts"],"compilerOptions":{"resolveJsonModule":true}}"#,
+        r#"{"include":["root.ts"],"compilerOptions":{"moduleResolution":"bundler"}}"#,
+        r#"{"files":["root.ts","b/tsconfig.json"]}"#,
+    ] {
+        let mut inputs = planner_inputs(&[
+            ("package.json", r#"{"workspaces":["b"]}"#),
+            ("tsconfig.json", config),
+            ("b/package.json", "{}"),
+            ("b/tsconfig.json", "{}"),
+        ]);
+        inputs
+            .config
+            .iter_mut()
+            .find(|file| file.path == "b/tsconfig.json")
+            .unwrap()
+            .bytes = crate::skipped_config::PLACEHOLDER.to_vec();
+        assert!(
+            planner_prepare(&inputs, workspace.path())
+                .omitted_inputs
+                .is_empty(),
+            "config traversal cannot rule out an authored JSON source read: {config}"
+        );
+    }
+}
+
+#[test]
+fn b02_package_identity_uses_only_nearest_captured_script_manifests() {
+    let workspace = tempfile::tempdir().unwrap();
+    let base = planner_inputs(&[
+        ("package.json", r#"{"name":"root","workspaces":["a","b"]}"#),
+        ("tsconfig.json", r#"{"include":["root.ts"]}"#),
+        ("a/package.json", r#"{"name":"a"}"#),
+        ("a/tsconfig.json", "{}"),
+        ("b/package.json", r#"{"name":"b"}"#),
+        ("b/tsconfig.json", "{}"),
+    ]);
+    let scripts = ["root.ts", "a/one.ts", "b/inner/deep/use.ts"].map(str::to_owned);
+    let prepare = |inputs: &RetainedInputs| {
+        let (rules, project, references) = planner_authored(inputs, workspace.path(), None);
+        package_projects::prepare(
+            inputs,
+            &rules,
+            &project,
+            &references,
+            workspace.path(),
+            "0.4.0",
+            &mut package_projects::Preparation {
+                scripts: &scripts,
+                check: &mut || Ok(()),
+            },
+        )
+        .unwrap()
+    };
+    for bad in [
+        b"{\"name\":\"legacy\",\"version\":\"2\",\"author\":\"Jos\xe9\"}".as_slice(),
+        br#"{"name":"b","description":"\ud83d"}"#,
+        br#"{"name":"b","description":"\udc00"}"#,
+        br#"{"name":"a  b"}"#,
+        br#"{"name":"b","version":"1  2"}"#,
+        crate::skipped_config::PLACEHOLDER,
+    ] {
+        for path in [
+            "b/package.json",
+            "b/inner/package.json",
+            "b/inner/deep/package.json",
+        ] {
+            let mut inputs = base.clone();
+            if let Some(file) = inputs.config.iter_mut().find(|file| file.path == path) {
+                file.bytes = bad.to_vec();
+            } else {
+                inputs.config.push(RootInput {
+                    path: path.into(),
+                    bytes: bad.to_vec(),
+                });
+            }
+            // An invalid manifest without a captured script below it is irrelevant.
+            inputs.config.push(RootInput {
+                path: "a/unused/package.json".into(),
+                bytes: bad.to_vec(),
+            });
+            let plan = prepare(&inputs);
+            assert_eq!(plan.candidates, ["a"], "{path}: {plan:?}");
+            assert_eq!(plan.skipped[0].reason, SkipReason::Config);
+            assert_eq!(
+                package_projects::owner(&plan.members, &scripts[2]),
+                Some("b")
+            );
+            assert!(
+                plan.omitted_inputs.is_empty(),
+                "manifest refusals are not exemptions"
+            );
+            // A nearer compatible captured boundary replaces the bad ancestor's identity.
+            if path != "b/inner/deep/package.json" {
+                inputs.config.push(RootInput {
+                    path: "b/inner/deep/package.json".into(),
+                    bytes: br#"{"name":"nested"}"#.to_vec(),
+                });
+                assert_eq!(prepare(&inputs).candidates, ["a", "b"]);
+            }
+        }
+    }
+    for compatible in [
+        "{}",
+        "{",
+        r#"{"name":null}"#,
+        r#"{"name":""}"#,
+        r#"{"name":".","version":"."}"#,
+        r#"{"name":"b"}"#,
+        r#"{"name":"b","version":""}"#,
+        r#"{"name":"b","description":"\ud83d\ude00"}"#,
+        r#"{"name":"b","description":"\\ud83d"}"#,
+    ] {
+        let mut inputs = base.clone();
+        inputs
+            .config
+            .iter_mut()
+            .find(|file| file.path == "b/package.json")
+            .unwrap()
+            .bytes = compatible.as_bytes().to_vec();
+        assert_eq!(prepare(&inputs).candidates, ["a", "b"], "{compatible}");
+    }
+    let mut authored = base;
+    authored
+        .config
+        .iter_mut()
+        .find(|file| file.path == "package.json")
+        .unwrap()
+        .bytes = br#"{"name":"root  identity","workspaces":["a","b"]}"#.to_vec();
+    assert_eq!(
+        prepare(&authored).candidates,
+        ["a", "b"],
+        "authored-only manifest behavior is stock"
+    );
+}
+
+#[test]
+fn n03_package_planning_cooperatively_stops_without_a_partial_plan() {
+    let workspace = tempfile::tempdir().unwrap();
+    let inputs = planner_inputs(&[
+        ("package.json", r#"{"workspaces":["a","b"]}"#),
+        ("tsconfig.json", r#"{"include":["root.ts"]}"#),
+        ("a/package.json", "{}"),
+        (
+            "a/tsconfig.json",
+            r#"{"files":["entry.ts"],"references":[{"path":"./tsconfig.lib.json"}]}"#,
+        ),
+        ("a/tsconfig.lib.json", r#"{"files":["lib.ts"]}"#),
+        ("b/package.json", "{}"),
+        (
+            "b/tsconfig.json",
+            r#"{"extends":"../a/tsconfig.json","files":[]}"#,
+        ),
+    ]);
+    let (rules, project, references) = planner_authored(&inputs, workspace.path(), None);
+    let mut checks = 0;
+    let expected = package_projects::prepare(
+        &inputs,
+        &rules,
+        &project,
+        &references,
+        workspace.path(),
+        "0.4.0",
+        &mut package_projects::Preparation {
+            scripts: &[],
+            check: &mut || {
+                checks += 1;
+                Ok(())
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(expected.candidates, ["a", "b"]);
+    for stop in [1, checks / 2, checks - 1] {
+        let token = super::run::SupersedeToken::default();
+        let mut visited = 0;
+        let error = package_projects::prepare(
+            &inputs,
+            &rules,
+            &project,
+            &references,
+            workspace.path(),
+            "0.4.0",
+            &mut package_projects::Preparation {
+                scripts: &[],
+                check: &mut || {
+                    visited += 1;
+                    if visited == stop {
+                        token.request();
+                    }
+                    anyhow::ensure!(!token.is_requested(), "cancelled: superseded");
+                    Ok(())
+                },
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "cancelled: superseded");
+        assert_eq!(
+            visited, stop,
+            "cancellation cannot become a package skip or continue work"
+        );
+        assert!(!token.started());
+    }
+}
+
+#[test]
+fn n03_preslot_supersession_keeps_the_existing_automatic_disposition() {
+    use super::import::{ImportScheduler, SchedulerPhase};
+    use super::run::{ProducerOwner, RunContext, RunRequest, SupersedeToken};
+    struct NoImport;
+    impl ImportScheduler for NoImport {
+        fn phase(&self) -> SchedulerPhase {
+            panic!("cancelled preparation must not query the scheduler")
+        }
+        fn state_version(&self) -> u64 {
+            panic!("cancelled preparation must not query the scheduler")
+        }
+        fn wait_state_change(&self, _: u64, _: std::time::Duration) {
+            panic!("cancelled preparation must not wait")
+        }
+        fn enqueue_generated_semantic_import(
+            &self,
+            _: &crate::store::requests::GeneratedImportOptions,
+            _: uuid::Uuid,
+        ) -> anyhow::Result<crate::store::requests::Request> {
+            panic!("cancelled preparation must not enqueue")
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let store =
+        crate::store::Store::open_for_tests(&temp.path().join("state"), &workspace).unwrap();
+    let owner = ProducerOwner::default();
+    let token = SupersedeToken::default();
+    assert_eq!(owner.supersede(&token), super::run::AutoCancel::NoAutoRun);
+    let request = RunRequest::automatic(
+        super::plan::PlanRequest {
+            version: 1,
+            producer: "scip-typescript".into(),
+            trust_profile: TrustProfile::Restricted,
+            limits: super::plan::LimitsRequest {
+                timeout_secs: 1800,
+                memory_mib: 8192,
+            },
+            executable: None,
+            environment: Default::default(),
+            settings: Default::default(),
+        },
+        "0".repeat(64),
+        token.clone(),
+    );
+    let reply = owner
+        .start_run(
+            &RunContext {
+                store: &store,
+                scheduler: &NoImport,
+                stub: None,
+                resident: None,
+            },
+            &request,
+        )
+        .unwrap();
+    assert_eq!(reply["state"], "cancelled");
+    assert_eq!(reply["errorCode"], "cancelled: superseded");
+    assert!(matches!(
+        super::auto::run_ended(&reply, "basis"),
+        super::auto::LaunchOutcome::Finished {
+            run_id: None,
+            outcome: super::auto::AutoOutcome::Superseded,
+        }
+    ));
+    assert!(!token.started());
+    assert!(owner.status().is_null());
+    let (roots, identity) = store.state_topology();
+    if let Some(state) = super::state::StateDir::existing(roots, identity).unwrap() {
+        assert!(state.runs().unwrap().is_empty());
+    }
+}
+
+#[test]
+#[ignore = "manual package-planning-only timing; run under the approved serial lease"]
+fn n03_package_planning_256_files_list_timing() {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut inputs = planner_inputs(&[
+        (
+            "package.json",
+            r#"{"name":"root","workspaces":["packages/*"]}"#,
+        ),
+        ("tsconfig.json", r#"{"include":["root.ts"]}"#),
+    ]);
+    let mut scripts = vec!["root.ts".to_owned()];
+    planner_file(workspace.path(), "root.ts", "export const root = 1;\n");
+    for number in 0..256 {
+        let member = format!("packages/p{number:03}");
+        for (name, value) in [
+            ("package.json", json!({"name":format!("p{number:03}")})),
+            ("tsconfig.json", json!({"files":["entry.ts"]})),
+        ] {
+            let path = format!("{member}/{name}");
+            let text = value.to_string();
+            planner_file(workspace.path(), &path, &text);
+            inputs.config.push(RootInput {
+                path,
+                bytes: text.into_bytes(),
+            });
+        }
+        let path = format!("{member}/entry.ts");
+        planner_file(workspace.path(), &path, "export const entry = 1;\n");
+        scripts.push(path);
+    }
+    for file in &inputs.config {
+        c16_write(workspace.path(), file);
+    }
+    let (rules, project, references) = planner_authored(&inputs, workspace.path(), None);
+    let mut preparation = package_projects::Preparation {
+        scripts: &scripts,
+        check: &mut || Ok(()),
+    };
+    let start = std::time::Instant::now();
+    let plan = package_projects::prepare(
+        &inputs,
+        &rules,
+        &project,
+        &references,
+        workspace.path(),
+        "0.4.0",
+        &mut preparation,
+    )
+    .unwrap();
+    let elapsed = start.elapsed();
+    println!(
+        "N03_PACKAGE_PLANNING_256_FILES_LIST elapsed_seconds={:.6}",
+        elapsed.as_secs_f64()
+    );
+    assert_eq!(plan.candidates.len(), 256);
+    assert_eq!(plan.charged_configs.len(), 256);
+    assert!(plan.skipped.is_empty());
+    assert_eq!(plan.overlay.len(), 256);
 }
 
 #[test]
@@ -1521,6 +2141,10 @@ fn c08_no_candidate_planning_preserves_stock_materialization_and_command() {
             &references,
             workspace.path(),
             "0.4.0",
+            &mut package_projects::Preparation {
+                scripts: &[],
+                check: &mut || Ok(()),
+            },
         )
         .unwrap();
         assert!(plan.candidates.is_empty(), "{case}");
@@ -1582,7 +2206,11 @@ fn c10_only_selected_captured_projects_enable_packages() {
             &project,
             &references,
             workspace.path(),
-            "0.4.0"
+            "0.4.0",
+            &mut package_projects::Preparation {
+                scripts: &[],
+                check: &mut || Ok(())
+            },
         )
         .unwrap()
         .candidates
@@ -1596,6 +2224,10 @@ fn c10_only_selected_captured_projects_enable_packages() {
         &references,
         workspace.path(),
         "0.5.0",
+        &mut package_projects::Preparation {
+            scripts: &[],
+            check: &mut || Ok(()),
+        },
     )
     .unwrap();
     assert!(wrong_version.candidates.is_empty());
@@ -1614,7 +2246,11 @@ fn c10_only_selected_captured_projects_enable_packages() {
             &project,
             &references,
             workspace.path(),
-            "0.4.0"
+            "0.4.0",
+            &mut package_projects::Preparation {
+                scripts: &[],
+                check: &mut || Ok(())
+            },
         )
         .unwrap()
         .candidates
@@ -1793,7 +2429,7 @@ fn c16_nested_member_inherits_package_entry_widening() {
 }
 
 #[test]
-fn c16_cross_member_preservation_limit_keeps_prior_package() {
+fn c16_cross_member_preservation_work_bound_keeps_prior_package() {
     let workspace = tempfile::tempdir().unwrap();
     let mut fixture = cross_member_fixtures().pop().unwrap();
     fixture
@@ -1803,8 +2439,8 @@ fn c16_cross_member_preservation_limit_keeps_prior_package() {
         .find(|file| file.path == format!("{}/tsconfig.json", fixture.child))
         .unwrap()
         .bytes = br#"{"extends":"../../bases/tsconfig.00.json","files":[]}"#.to_vec();
-    for number in 0..tsconfig::MAX_CHAIN_FILES {
-        let extends = if number + 1 == tsconfig::MAX_CHAIN_FILES {
+    for number in 0..tsconfig::MAX_PROBES {
+        let extends = if number + 1 == tsconfig::MAX_PROBES {
             "../packages/z-parent/tsconfig.json".to_owned()
         } else {
             format!("./tsconfig.{:02}.json", number + 1)
@@ -1832,6 +2468,121 @@ fn c16_cross_member_preservation_limit_keeps_prior_package() {
     assert_eq!(plan.skipped_configs.len(), 1);
     assert_eq!(plan.table().configs_left, 255);
     assert_eq!(plan.summary(None).skip_totals[&SkipReason::Limit], 1);
+}
+
+#[test]
+fn n01_captured_chain_and_repeats_do_not_charge_installed_preset_files() {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut fixture = cross_member_fixtures().pop().unwrap();
+    fixture
+        .inputs
+        .config
+        .iter_mut()
+        .find(|file| file.path == format!("{}/tsconfig.json", fixture.child))
+        .unwrap()
+        .bytes = br#"{"extends":"../../bases/tsconfig.00.json","files":[]}"#.to_vec();
+    for number in 0..24 {
+        let extends = if number == 23 {
+            "../packages/z-parent/tsconfig.json".to_owned()
+        } else {
+            format!("./tsconfig.{:02}.json", number + 1)
+        };
+        fixture.inputs.config.push(RootInput {
+            path: format!("bases/tsconfig.{number:02}.json"),
+            bytes: json!({"extends": extends}).to_string().into_bytes(),
+        });
+    }
+    let plan = planner_prepare(&fixture.inputs, workspace.path());
+    assert_eq!(
+        plan.candidates,
+        [fixture.child.clone(), fixture.parent.clone()]
+    );
+    assert!(plan.skipped.is_empty());
+    assert_eq!(plan.charged_configs.len(), 2);
+    let child: Value = serde_json::from_slice(planner_overlay(
+        &plan,
+        &format!("{}/tsconfig.json", fixture.child),
+    ))
+    .unwrap();
+    assert_eq!(child["extends"], "../../bases/tsconfig.00.json");
+    let includes = child["include"].as_array().unwrap();
+    assert_eq!(includes.len(), 1);
+    assert!(includes[0].as_str().unwrap().ends_with("types/**/*.d.ts"));
+    let parent: Value = serde_json::from_slice(planner_overlay(
+        &plan,
+        &format!("{}/tsconfig.json", fixture.parent),
+    ))
+    .unwrap();
+    assert_eq!(
+        parent["compilerOptions"],
+        json!({"baseUrl":"./config","paths":{"@shared/*":["../shared/*"]}})
+    );
+    assert!(
+        parent["include"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("**/*"))
+    );
+
+    let mut inputs = planner_inputs(&[
+        ("package.json", r#"{"workspaces":["a"]}"#),
+        ("tsconfig.json", r#"{"include":["root.ts"]}"#),
+        ("a/package.json", r#"{"name":"a"}"#),
+        (
+            "a/tsconfig.base.json",
+            r#"{"compilerOptions":{"strict":true}}"#,
+        ),
+    ]);
+    planner_file(
+        workspace.path(),
+        "a/node_modules/preset/tsconfig.json",
+        r#"{"compilerOptions":{"baseUrl":"./origin"}}"#,
+    );
+    let extends: Vec<_> = (0..24)
+        .flat_map(|_| ["./tsconfig.base.json", "preset/tsconfig.json"])
+        .collect();
+    inputs.config.push(RootInput {
+        path: "a/tsconfig.json".into(),
+        bytes: json!({"files":["entry.ts"],"extends":extends})
+            .to_string()
+            .into_bytes(),
+    });
+    let plan = planner_prepare(&inputs, workspace.path());
+    assert_eq!(plan.candidates, ["a"]);
+    assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+    let config: Value = serde_json::from_slice(planner_overlay(&plan, "a/tsconfig.json")).unwrap();
+    assert_eq!(config["include"], json!(["**/*"]));
+
+    // The actual installed-file bound is still sixteen, excluding captured bases and repeats.
+    for number in 0..16 {
+        let value = if number == 15 {
+            json!({"compilerOptions":{"strict":true}})
+        } else {
+            json!({"extends": format!("./{:02}.json", number + 1)})
+        };
+        planner_file(
+            workspace.path(),
+            &format!("a/node_modules/chain/{number:02}.json"),
+            &value.to_string(),
+        );
+    }
+    inputs
+        .config
+        .iter_mut()
+        .find(|file| file.path == "a/tsconfig.json")
+        .unwrap()
+        .bytes = br#"{"extends":"chain/00.json","files":["entry.ts"]}"#.to_vec();
+    assert_eq!(planner_prepare(&inputs, workspace.path()).candidates, ["a"]);
+    planner_file(
+        workspace.path(),
+        "a/node_modules/chain/15.json",
+        r#"{"extends":"./16.json"}"#,
+    );
+    planner_file(workspace.path(), "a/node_modules/chain/16.json", "{}");
+    let limited = planner_prepare(&inputs, workspace.path());
+    assert!(limited.candidates.is_empty());
+    assert_eq!(limited.skipped[0].reason, SkipReason::Limit);
+    assert!(limited.overlay.is_empty());
 }
 
 #[test]
@@ -1972,6 +2723,10 @@ fn run_complete_package_overlay_oracle(required: bool) {
             &references,
             workspace.path(),
             "0.4.0",
+            &mut package_projects::Preparation {
+                scripts: &[],
+                check: &mut || Ok(()),
+            },
         )
         .unwrap();
         assert_eq!(plan.candidates.len(), 2);

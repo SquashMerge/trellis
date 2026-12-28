@@ -121,6 +121,15 @@ struct Run {
 
 impl World {
     fn new(tree: &Tree, fake: bool, extra: &[(String, String)]) -> Self {
+        Self::new_with_bytes(tree, fake, extra, &[])
+    }
+
+    fn new_with_bytes(
+        tree: &Tree,
+        fake: bool,
+        extra: &[(String, String)],
+        bytes: &[(&str, &[u8])],
+    ) -> Self {
         let scratch = tempfile::Builder::new()
             .prefix("pp-")
             .tempdir_in("/tmp")
@@ -167,6 +176,9 @@ impl World {
                 fs::create_dir(root.join(".git")).unwrap();
                 for (path, text) in tree {
                     write(root, path, text);
+                }
+                for (path, bytes) in bytes {
+                    write(root, path, bytes);
                 }
             },
             &daemon,
@@ -449,6 +461,15 @@ fn real_world_extra(
     availability: Availability,
     extra: &[(String, String)],
 ) -> Option<World> {
+    real_world_bytes(tree, availability, extra, &[])
+}
+
+fn real_world_bytes(
+    tree: &Tree,
+    availability: Availability,
+    extra: &[(String, String)],
+    bytes: &[(&str, &[u8])],
+) -> Option<World> {
     // Resolve before assigning the fixture HOME. Wrong versions, unverifiable installs and
     // absent runtime prerequisites fail even the hosted case.
     let mut environment = detect::Environment::from_process().unwrap();
@@ -480,7 +501,7 @@ fn real_world_extra(
         .current_dir(home.path()).output().unwrap();
     assert!(output.status.success());
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "5.9.3");
-    Some(World::new(tree, false, extra))
+    Some(World::new_with_bytes(tree, false, extra, bytes))
 }
 
 fn paths(run: &Run) -> Vec<String> {
@@ -644,6 +665,152 @@ real_case!(
     c02_unusable_member_retains_ownership,
     c02_unusable_member_retains_ownership_strict,
     unusable_member
+);
+
+fn unread_package_configs(availability: Availability) -> Option<()> {
+    // These are real over-cap files, not injected retained placeholders.
+    let over_cap = format!("{{}}{}", " ".repeat(16 * 1024 * 1024));
+    for unread in [
+        "b/tsconfig.json",
+        "tsconfig.shared.json",
+        "a/tsconfig.shared.json",
+    ] {
+        let mut tree = base();
+        if unread != "b/tsconfig.json" {
+            put(
+                &mut tree,
+                "b/tsconfig.json",
+                json!({"extends":format!("../{unread}"),"include":["."]}),
+            );
+        }
+        put(&mut tree, unread, &over_cap);
+        let world = real_world(&tree, availability)?;
+        let planned = world.plan("restricted", &[]);
+        assert_eq!(
+            planned["inputs"]["packageProjects"]["omittedInputs"],
+            json!([unread])
+        );
+        assert!(
+            planned["inputs"]["omitted"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["path"] == unread)
+        );
+        let run = world.imported("restricted");
+        assert_eq!(
+            run.reply["packageProjects"]["skipTotals"],
+            json!({"config":1})
+        );
+        assert_eq!(run.reply["packageProjects"]["skipped"][0]["path"], "b");
+        assert_eq!(run.reply["packageProjects"]["tried"], 1);
+        assert_eq!(world.covered(), vec!["a/one.ts", "root.ts"]);
+        assert!(!paths(&run).iter().any(|path| path.starts_with("b/")));
+    }
+    // Authored extends really consumes this same unread input. It must still refuse before
+    // starting the producer, rather than silently indexing without its compiler settings.
+    let mut tree = base();
+    put(&mut tree, "tsconfig.shared.json", &over_cap);
+    put(
+        &mut tree,
+        "tsconfig.json",
+        json!({"extends":"./tsconfig.shared.json","include":["root.ts"]}),
+    );
+    put(
+        &mut tree,
+        "b/tsconfig.json",
+        json!({"extends":"../tsconfig.shared.json","include":["."]}),
+    );
+    let world = real_world(&tree, availability)?;
+    let planned = world.plan("restricted", &[]);
+    assert_eq!(
+        planned["inputs"]["packageProjects"]["omittedInputs"],
+        json!([])
+    );
+    let output = world
+        .command(
+            "run",
+            &[
+                "--trust",
+                "restricted",
+                "--plan-sha256",
+                planned["planSha256"].as_str().unwrap(),
+            ],
+        )
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["state"], "failed");
+    assert!(
+        reply["errorCode"]
+            .as_str()
+            .unwrap()
+            .starts_with("capture_unavailable:")
+    );
+    assert!(world.covered().is_empty());
+    assert!(
+        !world.exited.with_extension("ready").exists(),
+        "no producer started"
+    );
+    Some(())
+}
+real_case!(
+    prime01_unread_package_configs_are_local,
+    prime01_unread_package_configs_are_local_strict,
+    unread_package_configs
+);
+
+fn package_emission_and_identity_compatibility(availability: Availability) -> Option<()> {
+    let mut tree = base();
+    put(
+        &mut tree,
+        "b/tsconfig.json",
+        json!({
+            "compilerOptions":{"module":"esnext","moduleResolution":"bundler","allowJs":true,"jsx":"preserve",
+                "baseUrl":"..","paths":{"selector":["b/two.ts"]}},
+            "include":[".","package.json","tsconfig.json","view.jsx"]
+        }),
+    );
+    put(&mut tree, "b/view.jsx", "export const view = <div />;\n");
+    let world = real_world(&tree, availability)?;
+    let run = world.imported("restricted");
+    assert_eq!(
+        world.binding("b/use.ts", "who"),
+        ("resolved".into(), Some("b/two.ts".into()))
+    );
+    assert_eq!(
+        world.covered(),
+        vec!["a/one.ts", "b/two.ts", "b/use.ts", "root.ts"]
+    );
+    assert!(
+        !paths(&run)
+            .iter()
+            .any(|path| path.ends_with(".json") || path.ends_with(".jsx"))
+    );
+    assert_eq!(
+        run.reply["packageProjects"]["ran"],
+        json!([["a", 1], ["b", 2]])
+    );
+
+    // A Latin-1 byte survives capture exactly; Node accepts a replacement character but Rust
+    // cannot read the manifest. Only b is skipped, with healthy authored and a evidence admitted.
+    let latin1 = b"{\"name\":\"legacy\",\"version\":\"2.0.0\",\"author\":\"Jos\xe9\"}";
+    let world = real_world_bytes(&base(), availability, &[], &[("b/package.json", latin1)])?;
+    let run = world.imported("restricted");
+    assert_eq!(world.covered(), vec!["a/one.ts", "root.ts"]);
+    assert_eq!(
+        run.reply["packageProjects"]["skipTotals"],
+        json!({"config":1})
+    );
+    assert_eq!(run.reply["packageProjects"]["skipped"][0]["path"], "b");
+    assert!(!paths(&run).iter().any(|path| path.starts_with("b/")));
+    Some(())
+}
+real_case!(
+    b01_b02_emission_and_manifest_compatibility,
+    b01_b02_emission_and_manifest_compatibility_strict,
+    package_emission_and_identity_compatibility
 );
 
 fn reference_targets(availability: Availability) -> Option<()> {
@@ -1015,6 +1182,46 @@ fn authored_outcomes(availability: Availability) -> Option<()> {
     put(&mut tree, "b/tsconfig.json", "{");
     let world = real_world(&tree, availability)?;
     assert_eq!(world.run("restricted").reply["state"], "failed");
+    // Unlike a planning skip, this candidate is attempted by the compiler and writes a
+    // complete exit-1 report. The terminal reply and retained record must keep that result.
+    let mut tree = base();
+    put(&mut tree, "tsconfig.json", json!({"files":[]}));
+    tree.remove("a/tsconfig.json");
+    put(
+        &mut tree,
+        "b/tsconfig.json",
+        json!({"compilerOptions":{"module":"not-a-module"},"include":["."]}),
+    );
+    let world = real_world(&tree, availability)?;
+    let seed_plan = world.plan("restricted", &["--ts-project", "generated"]);
+    let seed = world.run_hash_options(
+        "restricted",
+        &["--ts-project", "generated"],
+        seed_plan["planSha256"].as_str().unwrap(),
+        || {},
+    );
+    assert_eq!(seed.reply["outcome"], "imported", "{}", seed.reply);
+    let selected = world.selected();
+    let head = world.status(None)["head"].clone();
+    let coverage = producer_coverage(&world);
+    let run = world.run("restricted");
+    assert_eq!(run.reply["state"], "failed");
+    assert_eq!(run.reply["errorCode"], "producer_failed");
+    assert!(run.reply["import"].is_null());
+    let summary = &run.reply["packageProjects"];
+    assert_eq!(summary["authored"], "empty");
+    assert_eq!(summary["tried"], 1);
+    assert_eq!(summary["configs"], 1);
+    assert_eq!(summary["ran"], json!([]));
+    assert_eq!(summary["skipTotals"], json!({"config":1}));
+    assert_eq!(summary["skipped"][0]["path"], "b");
+    assert_eq!(
+        world.status(Some(run.reply["runId"].as_str().unwrap()))["run"]["packageProjects"],
+        *summary
+    );
+    assert_eq!(world.selected(), selected);
+    assert_eq!(world.status(None)["head"], head);
+    assert_eq!(producer_coverage(&world), coverage);
     Some(())
 }
 real_case!(
@@ -3027,6 +3234,34 @@ fn c12_fatal_bounds_and_writes_preserve_selected_evidence() {
             "producer_output_invalid",
         ),
         ("nonzero", json!({"exit":1}), "producer_failed"),
+        (
+            "exit1-missing",
+            json!({"exit":1,"fault":"missingReport"}),
+            "producer_failed",
+        ),
+        (
+            "exit1-malformed",
+            json!({"exit":1,"fault":"malformedReport"}),
+            "producer_failed",
+        ),
+        (
+            "exit1-invalid",
+            json!({"exit":1,"report":{"version":1,"authored":"empty","tried":1,
+            "configs":2,"nothingToAdd":0,"ran":[],"skipped":[]}}),
+            "producer_failed",
+        ),
+        (
+            "exit2-complete",
+            json!({"exit":2,"report":{"version":1,"authored":"empty","tried":2,
+            "configs":2,"nothingToAdd":0,"ran":[],"skipped":[["a","config","invalid module"],["b","config","invalid module"]]}}),
+            "producer_failed",
+        ),
+        (
+            "completed-empty",
+            json!({"exit":1,"report":{"version":1,"authored":"empty","tried":2,
+            "configs":2,"nothingToAdd":0,"ran":[],"skipped":[["a","config","invalid module"],["b","config","invalid module"]]}}),
+            "producer_failed",
+        ),
         ("artifact", json!({"grow":65537}), "limit_exceeded"),
         (
             "memory",
@@ -3058,6 +3293,20 @@ fn c12_fatal_bounds_and_writes_preserve_selected_evidence() {
             run.reply
         );
         assert!(run.reply["import"].is_null(), "{name}: {}", run.reply);
+        if name == "completed-empty" {
+            let summary = &run.reply["packageProjects"];
+            assert_eq!(summary["tried"], 2);
+            assert_eq!(summary["configs"], 2);
+            assert_eq!(summary["authored"], "empty");
+            assert_eq!(summary["skipTotals"], json!({"config":2}));
+            assert_eq!(
+                world.status(Some(run.reply["runId"].as_str().unwrap()))["run"]["packageProjects"],
+                *summary
+            );
+        } else if name.starts_with("exit1-") || name == "exit2-complete" || name == "nonzero" {
+            assert_eq!(run.reply["packageProjects"]["tried"], 0, "{name}");
+            assert!(run.reply["packageProjects"]["authored"].is_null(), "{name}");
+        }
         assert_eq!(
             world.selected(),
             selected,
