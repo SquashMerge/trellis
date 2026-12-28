@@ -65,6 +65,6 @@ an instance constructor directly in exactly this class. A role that selects the 
 - Limit: Trellis doesn't recognize a constructor whose name is in quotes, `"constructor"() {}`. A call that creates
   such an object can be missing from a `complete` list, and a rule that forbids calls of the class can say `conforms`.
 
-**Existing indexes.** The index schema is now 66, so an older index is built again.
+**Existing indexes.** The index schema is now 67, so an older index is built again.
 
 `toolVersion` is **93** (previously 92).
