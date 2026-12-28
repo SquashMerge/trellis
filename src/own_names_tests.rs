@@ -148,7 +148,11 @@ fn a_rust_name_is_the_same_raw_and_composed() {
     for module in ["async", "`r#async`"] {
         let symbol = format!("{app} {module}/go().");
         rust("src/async.rs", "go").fits(true, &symbol);
+        rust("src/async/mod.rs", "go").fits(true, &symbol);
         rust("src/lib.rs", "mod r#async::go").fits(true, &symbol);
+        // Files and folders are compared as they are named.
+        rust("src/r#async.rs", "go").fits(false, &symbol);
+        rust("src/r#async/mod.rs", "go").fits(false, &symbol);
     }
     let composed = format!("{app} `caf\u{e9}`().");
     rust("src/lib.rs", "cafe\u{301}").fits_called(true, &composed, "caf\u{e9}");

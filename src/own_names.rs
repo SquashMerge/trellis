@@ -698,9 +698,9 @@ fn external_type(external: &External) -> &str {
 }
 
 /// Whether the module of an external Rust name is where `own` is, by the end of its path. A
-/// module's name is an identifier too, and that of its file has no `r#`.
+/// module's name is an identifier, but files and folders are taken as they are: `mod r#async;` is
+/// in `async.rs`.
 fn rust_place(external: &External, own: &Own) -> bool {
-    let normal = |part: &str| normal(Family::Rust, part.to_owned());
     let path = own.path.strip_suffix(".rs").unwrap_or(&own.path);
     let mut parts: Vec<&str> = path.split('/').collect();
     let file = parts[parts.len() - 1];
@@ -712,8 +712,10 @@ fn rust_place(external: &External, own: &Own) -> bool {
     }
     parts.retain(|part| *part != "src");
     parts.extend(own.namespaces());
-    let parts: Vec<_> = parts.into_iter().map(normal).collect();
-    let place: Vec<_> = external.place.iter().map(|part| normal(part)).collect();
+    let place = external.place.iter();
+    let place: Vec<_> = place
+        .map(|part| normal(Family::Rust, part.clone()))
+        .collect();
     ends(&place, &parts)
 }
 
