@@ -380,12 +380,21 @@ async fn a_python_constructor_cant_be_searched_for_by_its_class() {
             "[project]\nname = 'shop'\nversion = '1'\n",
         ),
         ("shop.py", source),
+        // Python reads the wide letter as `i`.
+        (
+            "wide.py",
+            "class Wide:\n    def __ｉnit__(self):\n        pass\n",
+        ),
         ("tool.js", "exports.a = 1;\n"),
     ])
     .await;
     let mut session = checkout.session();
     let mut status = |target: &str| completeness(&all_calls(&mut session, target)).clone();
-    for target in ["shop.py::Base::__init__", "shop.py::Base::__new__"] {
+    for target in [
+        "shop.py::Base::__init__",
+        "shop.py::Base::__new__",
+        "wide.py::Wide::__ｉnit__",
+    ] {
         let status = status(target);
         assert_eq!(status["status"], "gaps", "{target}: {status:#}");
         assert_eq!(

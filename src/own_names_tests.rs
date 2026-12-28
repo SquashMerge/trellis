@@ -13,12 +13,12 @@ struct One {
 impl Checkout for One {
     fn declarations(
         &mut self,
-        _: Family,
+        family: Family,
         name: &str,
         _: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Vec<Own>> {
         let mut found: Vec<_> = Some(&self.own)
-            .filter(|own| decoded(own.name.clone()) == name)
+            .filter(|own| normal(family, own.name.clone()) == name)
             .cloned()
             .into_iter()
             .collect();
@@ -111,6 +111,60 @@ fn a_javascript_name_written_with_escapes_is_the_same_name() {
     for name in ["X#run().", r"`\u0058`#`r\u0075n`()."] {
         let symbol = format!("scip-typescript npm p 1.0.0 dist/`index.d.ts`/{name}");
         run.fits_called(true, &symbol, "run");
+    }
+}
+
+#[test]
+fn a_python_name_is_the_same_in_every_compatible_spelling() {
+    let app = "scip-python python app 1";
+    for (own, external, called) in [
+        ("o\u{fb00}er", "offer().", "offer"),
+        ("offer", "`o\u{fb00}er`().", "offer"),
+        ("O\u{fb00}er::run", "Offer#run().", "run"),
+        ("Offer::run", "`O\u{fb00}er`#run().", "run"),
+        ("O\u{fb00}er", "Offer#`__\u{ff49}nit__`().", "Offer"),
+    ] {
+        let one = at("worker.py", own, "function");
+        one.fits_called(true, &format!("{app} worker/{external}"), called);
+        // A module is a file, whose name isn't changed.
+        one.fits_called(false, &format!("{app} `w\u{ff4f}rker`/{external}"), called);
+    }
+    at("worker.py", "o\u{fb00}er", "function").fits_called(
+        false,
+        &format!("{app} worker/Other#offer()."),
+        "offer",
+    );
+}
+
+#[test]
+fn a_rust_name_is_the_same_raw_and_composed() {
+    // The crate isn't known, so the module and both names are compared.
+    let rust = |path, name| at(path, name, "function").with("Cargo.toml", "[package\n");
+    let app = "rust-analyzer cargo app 0.1.0";
+    for name in ["match().", "`r#match`()."] {
+        let symbol = format!("{app} {name}");
+        rust("src/lib.rs", "r#match").fits_called(true, &symbol, "match");
+    }
+    for module in ["async", "`r#async`"] {
+        let symbol = format!("{app} {module}/go().");
+        rust("src/async.rs", "go").fits(true, &symbol);
+        rust("src/async/mod.rs", "go").fits(true, &symbol);
+        rust("src/lib.rs", "mod r#async::go").fits(true, &symbol);
+        // Files and folders are compared as they are named.
+        rust("src/r#async.rs", "go").fits(false, &symbol);
+        rust("src/r#async/mod.rs", "go").fits(false, &symbol);
+    }
+    let composed = format!("{app} `caf\u{e9}`().");
+    rust("src/lib.rs", "cafe\u{301}").fits_called(true, &composed, "caf\u{e9}");
+    // The type of an `impl` block, in a crate that is known.
+    let mut run = at("data/src/lib.rs", "run", "method").with(DATA.0, DATA.1);
+    run = run.implementation("impl r#Actual { fn run() {} }");
+    run.types = vec![("data/src/lib.rs", "pub struct Actual;")];
+    for (of, fits) in [("Actual", true), ("`r#Actual`", true), ("Other", false)] {
+        run.fits(
+            fits,
+            &format!("rust-analyzer cargo data 0.1.0 impl#[{of}]run()."),
+        );
     }
 }
 

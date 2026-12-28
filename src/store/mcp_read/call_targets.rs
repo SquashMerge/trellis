@@ -129,12 +129,13 @@ impl EvidenceResponse {
                 self.constructor_targets(chosen, source, selected, &mut targets, check)?;
             }
             ("python", _) => {
-                targets.unsearched = matches!(chosen.name.as_deref(), Some("__init__" | "__new__"))
-                    && matches!(chosen.kind.as_str(), "function" | "method")
-                    && chosen
-                        .ancestors
-                        .last()
-                        .is_some_and(|parent| parent.kind == "type");
+                targets.unsearched =
+                    matches!(chosen.lookup_key.as_deref(), Some("__init__" | "__new__"))
+                        && matches!(chosen.kind.as_str(), "function" | "method")
+                        && chosen
+                            .ancestors
+                            .last()
+                            .is_some_and(|parent| parent.kind == "type");
             }
             ("java", "constructor") => targets.unsearched = true,
             ("java", "type") => {

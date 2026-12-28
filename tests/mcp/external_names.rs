@@ -5,7 +5,7 @@ use crate::explore_catalog::{Checkout, section, success};
 use crate::mcp_protocol::published_inactive_checkout;
 use crate::semantic_batch_support::{BatchFixture, DocSpec};
 use serde_json::json;
-use std::{collections::BTreeSet, sync::Arc, sync::atomic::AtomicBool};
+use std::{sync::Arc, sync::atomic::AtomicBool};
 use trellis::{
     semantic_batch::{BatchLimits, testing},
     store::{Store, topology::WorkspaceIdentity},
@@ -705,6 +705,40 @@ const CASES: &[Case] = &[
         target: "src/types.d.ts::my-ambient::hello",
         ours: true,
     },
+    // Python takes `ﬀ` for `ff`, so the declaration and the call have the same name.
+    Case {
+        what: "a Python function written with a ligature",
+        producer: "pyrefly",
+        files: &[
+            (
+                "use.py",
+                "from worker import offer\n\n\ndef use():\n    return offer()\n",
+            ),
+            ("worker.py", "def o\u{fb00}er():\n    return 1\n"),
+        ],
+        name: "offer",
+        symbol: "scip-python python app 1 worker/offer().",
+        target: "worker.py::o\u{fb00}er",
+        ours: true,
+    },
+    Case {
+        what: "a method of a Python class written with a ligature",
+        producer: "pyrefly",
+        files: &[
+            (
+                "use.py",
+                "from worker import Offer\n\n\ndef use(x: Offer):\n    return x.run()\n",
+            ),
+            (
+                "worker.py",
+                "class O\u{fb00}er:\n    def run(self):\n        return 1\n",
+            ),
+        ],
+        name: "run",
+        symbol: "scip-python python app 1 worker/Offer#run().",
+        target: "worker.py::O\u{fb00}er::run",
+        ours: true,
+    },
     // One part is enough only for the project itself, whose name can be in `setup.cfg` alone.
     Case {
         what: "a nested Python module of a project named in `setup.cfg`",
@@ -806,9 +840,11 @@ impl Case {
         let mut session = checkout.session();
         let mut problems = Vec::new();
         let (status, rows, omitted, unproven, rule) = if self.ours {
-            ("listed", 1, json!(null), json!(1), "unknown")
+            let rule = ("unknown", json!(["call_binding_incomplete"]));
+            ("listed", 1, json!(null), json!(1), rule)
         } else {
-            ("complete", 0, json!(1), json!(null), "conforms")
+            let rule = ("conforms", json!([]));
+            ("complete", 0, json!(1), json!(null), rule)
         };
         for detail in ["compact", "full"] {
             let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol",
@@ -844,14 +880,18 @@ impl Case {
             }
         }
         let check = checkout.whole("check", json!({})).await;
-        let found: BTreeSet<_> = check["instances"]
+        let found: Vec<_> = check["instances"]
             .as_array()
             .unwrap()
             .iter()
             .filter(|row| row["rule"] == "forbidden" && row.to_string().contains("\"call\""))
-            .map(|row| row["status"].as_str().unwrap().to_owned())
+            .map(|row| {
+                let reasons = &row["constraints"][0]["unresolved"];
+                let reasons = reasons.as_array().cloned().unwrap_or_default();
+                (row["status"].as_str().unwrap(), json!(reasons))
+            })
             .collect();
-        if found != BTreeSet::from([rule.to_owned()]) {
+        if found.is_empty() || found.iter().any(|row| *row != rule) {
             problems.push(format!("{}: rule {found:?}", self.what));
         }
         problems
