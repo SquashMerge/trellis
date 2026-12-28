@@ -55,14 +55,16 @@ def archive_name(version, target):
 # pinned` and `tools/resident-pyrefly/build.py pinned` name them; the release fetches each by
 # that hash.
 DRIVERS = ("trellis-rust-analyzer-driver", "trellis-pyrefly-driver")
+# The notices of everything in the executables, which tools/notices.py generates (#1991).
+NOTICES = "THIRD-PARTY-NOTICES"
 
 
-def package(binary, license_path, version, target, epoch, output_dir, driver=None):
+def package(binary, license_path, notices_path, version, target, epoch, output_dir, driver=None):
     """`driver` lists the pinned drivers to archive: (name, path, SHA-256) each."""
     name = archive_name(version, target)
     if not 0 <= epoch <= 0xffffffff:
         raise ValueError("source date epoch must fit the gzip timestamp")
-    members = [(binary, "trellis", 0o755), (license_path, "LICENSE", 0o644)]
+    members = [(binary, "trellis", 0o755), (license_path, "LICENSE", 0o644), (notices_path, NOTICES, 0o644)]
     drivers = {}
     for member, path, digest in driver or []:
         if member not in DRIVERS or member in drivers:
@@ -89,10 +91,11 @@ def archived_files(archive):
     with tarfile.open(archive, "r:gz") as tar:
         members = tar.getmembers()
         names = [member.name for member in members]
-        drivers = names[2:]
-        if (names[:2] != ["trellis", "LICENSE"] or drivers != [d for d in DRIVERS if d in drivers]
+        drivers = names[3:]
+        if (names[:3] != ["trellis", "LICENSE", NOTICES] or drivers != [d for d in DRIVERS if d in drivers]
                 or not all(m.isfile() for m in members)):
-            raise ValueError("release archive must contain only trellis, LICENSE and the pinned drivers as regular files")
+            raise ValueError("release archive must contain only trellis, LICENSE, {} and the pinned drivers"
+                             " as regular files".format(NOTICES))
         return {member.name: tar.extractfile(member).read() for member in members}
 
 
@@ -113,7 +116,7 @@ def tagged_inputs(source_root, commit):
     return data
 
 
-def provenance(archive, source_root, version, target, commit, smoke_report):
+def provenance(archive, source_root, notices_path, version, target, commit, smoke_report):
     if archive.name != archive_name(version, target):
         raise ValueError("archive name does not match version and target")
     files = archived_files(archive)
@@ -134,6 +137,8 @@ def provenance(archive, source_root, version, target, commit, smoke_report):
     inputs = tagged_inputs(source_root, commit)
     if files["LICENSE"] != subprocess.check_output(["git", "-C", str(source_root), "show", commit + ":LICENSE"]):
         raise ValueError("archived LICENSE differs from tagged LICENSE")
+    if files[NOTICES] != notices_path.read_bytes():
+        raise ValueError("archived {0} differs from the generated {0}".format(NOTICES))
     if report["embeddedPeleSha256"] != sha256(inputs[PELE_ASSET]):
         raise ValueError("smoked embedded Pele differs from tagged asset")
     digest = sha256(archive.read_bytes())
@@ -143,6 +148,7 @@ def provenance(archive, source_root, version, target, commit, smoke_report):
         "archiveSha256": digest,
         "binarySha256": binary_hash,
         "licenseSha256": sha256(files["LICENSE"]),
+        "noticesSha256": sha256(files[NOTICES]),
         "build": build,
         "cargoLockSha256": sha256(inputs["Cargo.lock"]),
         "inputHashes": {path: sha256(data) for path, data in inputs.items()},
@@ -265,6 +271,7 @@ def main():
     pack = commands.add_parser("package")
     pack.add_argument("--binary", type=Path, required=True)
     pack.add_argument("--license", dest="license_path", type=Path, required=True)
+    pack.add_argument("--notices", dest="notices_path", type=Path, required=True)
     pack.add_argument("--version", required=True)
     pack.add_argument("--target", choices=TARGETS, required=True)
     pack.add_argument("--source-date-epoch", dest="epoch", type=int, required=True)
@@ -274,6 +281,7 @@ def main():
     prov = commands.add_parser("provenance")
     prov.add_argument("--archive", type=Path, required=True)
     prov.add_argument("--source-root", type=Path, required=True)
+    prov.add_argument("--notices", dest="notices_path", type=Path, required=True)
     prov.add_argument("--version", required=True)
     prov.add_argument("--target", choices=TARGETS, required=True)
     prov.add_argument("--commit", required=True)

@@ -2,8 +2,8 @@
 use super::super::join_store::{ClaimTarget, GlobalDiscoverySink, MethodSummary, RowReserve};
 use super::super::{
     discover_join_claim, emit_join_symbols, emit_type_relationships, join::SettledFacts,
-    join::join_generated_use, join_occurrence, method_target_owner_matches, scoped_key,
-    settle_join_references,
+    join::join_generated_use, join::mark_uncertain_place, join_occurrence,
+    method_target_owner_matches, scoped_key, settle_join_references,
 };
 use super::*;
 use crate::store::staging::codec;
@@ -754,6 +754,7 @@ struct DocumentIndex<'g, 'a> {
     document: native::DocumentKey,
     retained: Reservation,
     type_uses: BTreeMap<(usize, usize), BTreeSet<String>>,
+    uncertain_places: BTreeSet<(usize, usize)>,
     occurrences: Vec<OccurrenceRow>,
     relationships: Vec<RelationshipRow>,
     endpoints: BTreeMap<String, BTreeMap<String, Vec<usize>>>,
@@ -787,6 +788,7 @@ impl<'g, 'a> DocumentIndex<'g, 'a> {
             document: document.clone(),
             retained,
             type_uses: BTreeMap::new(),
+            uncertain_places: BTreeSet::new(),
             occurrences: Vec::new(),
             relationships: Vec::new(),
             endpoints: BTreeMap::new(),
@@ -989,11 +991,49 @@ impl DocumentJoinState for DocumentIndex<'_, '_> {
         end: usize,
     ) -> Result<BTreeSet<String>> {
         self.check_document(&document.language, &document.path)?;
-        Ok(self
+        let symbols = self
             .type_uses
             .get(&(start, end))
             .cloned()
-            .unwrap_or_default())
+            .unwrap_or_default();
+        #[cfg(feature = "test-support")]
+        crate::semantic_import::work::note_copied_symbols(symbols.len());
+        Ok(symbols)
+    }
+    fn only_type_use(
+        &self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
+        symbol: &str,
+    ) -> Result<bool> {
+        self.check_document(&document.language, &document.path)?;
+        Ok(self
+            .type_uses
+            .get(&(start, end))
+            .is_some_and(|symbols| symbols.len() == 1 && symbols.contains(symbol)))
+    }
+    fn put_uncertain_place(
+        &mut self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
+    ) -> Result<()> {
+        self.check_document(&document.language, &document.path)?;
+        if self.uncertain_places.insert((start, end)) {
+            self.retained
+                .grow(sizes::map_entries::<(usize, usize), ()>(1)?)?;
+        }
+        Ok(())
+    }
+    fn uncertain_place(
+        &self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
+    ) -> Result<bool> {
+        self.check_document(&document.language, &document.path)?;
+        Ok(self.uncertain_places.contains(&(start, end)))
     }
     fn put_occurrence(&mut self, row: OccurrenceRow) -> Result<()> {
         self.check_document(&row.document.language, &row.document.path)?;
@@ -1404,6 +1444,14 @@ impl JoinSink for DocumentSink {
         )
     }
 
+    fn uncertain_use(&mut self, language: &str) {
+        *self
+            .facts
+            .uncertain_uses
+            .entry(language.to_owned())
+            .or_default() += 1;
+    }
+
     fn diagnostic(&mut self, document: &native::DocumentKey, code: &str) -> Result<()> {
         if self
             .facts
@@ -1631,6 +1679,7 @@ pub(super) fn join_document(
             &mut operation,
         )? {
             index.put_type_use(&row.document, range.start, range.end, &row.symbol)?;
+            mark_uncertain_place(store, &mut index, &row, &range)?;
             index.put_occurrence(row)?;
         }
     }

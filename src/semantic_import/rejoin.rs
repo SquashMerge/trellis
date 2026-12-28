@@ -1359,9 +1359,15 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
     let languages: Vec<_> = language_counts
         .into_iter()
         .map(|(language, counts)| {
+            // Over the documents that are settled, as the staged join counts them.
+            let uncertain = serde_json::to_value(language)
+                .ok()
+                .and_then(|name| facts.uncertain_uses.get(name.as_str()?).copied())
+                .unwrap_or_default();
             serde_json::json!({
                 "language":language,"requested":counts[0],"matched":counts[1],"skipped":counts[2],
                 "ambiguous":counts[3],"unsupported":counts[4],
+                "uncertainUses":uncertain,
                 "partialReasons":reasons.remove(&language).unwrap_or_default().json()
             })
         })

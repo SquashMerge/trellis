@@ -339,6 +339,29 @@ pub(super) trait DocumentJoinState: GlobalJoinReads {
         start: usize,
         end: usize,
     ) -> Result<BTreeSet<String>>;
+    /// Whether `symbol` is the only one used at the place. Copies nothing: every use at the place
+    /// asks (#1979).
+    fn only_type_use(
+        &self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
+        symbol: &str,
+    ) -> Result<bool>;
+    /// Marks a place where a made-up name is used (#1979): no name used there proves a target or
+    /// rules one out.
+    fn put_uncertain_place(
+        &mut self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
+    ) -> Result<()>;
+    fn uncertain_place(
+        &self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
+    ) -> Result<bool>;
     fn put_occurrence(&mut self, row: OccurrenceRow) -> Result<()>;
     fn occurrence_count(&self) -> usize;
     /// Logical clone bytes. Memory is unmetered; decoded staged rows override this.
@@ -482,6 +505,8 @@ pub(super) trait JoinSink {
     ) -> Result<usize>;
     fn type_relationship(&mut self, row: semantic::TypeRelationship) -> Result<()>;
     fn diagnostic(&mut self, document: &native::DocumentKey, code: &str) -> Result<()>;
+    /// Counts a use of a made-up name (#1979).
+    fn uncertain_use(&mut self, language: &str);
 }
 
 /// The final rows of a rejoin, emitted once every closure decision is made.
@@ -514,6 +539,17 @@ pub(super) trait JoinStore: JoinFacts + ProofIdentities {
     /// symbol both a global key and another key. Decided over every captured claim, on every
     /// side, so a key shared once stays suppressed in each rejoin.
     fn shared_symbol_information(&self, claim: &CapturedClaim) -> Result<bool>;
+    /// Whether `symbol`, at a place in `document`, doesn't say which code it means (#1979): it is
+    /// a name scip-typescript made up ([`made_up_name`]). Such a name proves no target and rules
+    /// none out.
+    ///
+    /// [`made_up_name`]: super::keys::made_up_name
+    fn uncertain_name(&self, document: &native::DocumentKey, symbol: &str) -> Result<bool> {
+        Ok(
+            matches!(document.language.as_str(), "javascript" | "typescript")
+                && super::keys::made_up_name(symbol),
+        )
+    }
     fn occurrence_range(
         &self,
         claim: &CapturedClaim,

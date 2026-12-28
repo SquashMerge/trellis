@@ -1,0 +1,26 @@
+# The licenses that Trellis accepts for the code in its releases (owner decision, #1991). GPL and
+# LGPL are not accepted. A new license is an owner decision. cargo-about takes the first one that a
+# package allows; Apache-2.0 is first because it doesn't ask for a copyright line.
+accepted = [
+    "Apache-2.0",
+    "MIT",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+    "BSL-1.0",
+    "0BSD",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "MPL-2.0",
+]
+targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# Trellis's own license; its text is in the package as LICENSE.
+[trellis]
+accepted = ["BUSL-1.1"]

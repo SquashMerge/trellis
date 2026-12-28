@@ -464,11 +464,15 @@ fn head_summary(repo: &Repository) -> Result<HeadSummary, GitReason> {
                 .graph_ahead_behind(oid, upstream_oid)
                 .map_err(|_| GitReason::TrackingUnavailable)?;
             Some(GitUpstream {
-                name: upstream
-                    .name()
-                    .map_err(|_| GitReason::TrackingUnavailable)?
-                    .ok_or(GitReason::UnsupportedPath)?
-                    .to_owned(),
+                // The bytes, because `name` gives the same kind of error for a name that can't
+                // be read and for one that isn't UTF-8.
+                name: std::str::from_utf8(
+                    upstream
+                        .name_bytes()
+                        .map_err(|_| GitReason::TrackingUnavailable)?,
+                )
+                .map_err(|_| GitReason::UnsupportedPath)?
+                .to_owned(),
                 ahead,
                 behind,
                 basis: "last_fetch".into(),
@@ -540,14 +544,15 @@ fn measure_changes(
         .path()
         .and_then(|path| std::fs::metadata(path).ok())
         .map(|meta| (meta.len(), meta.modified().ok()));
-    let oid = git2::Oid::from_str(&head.head.commit).map_err(git_error)?;
+    let oid =
+        git2::Oid::from_str_ext(&head.head.commit, repo.object_format()).map_err(git_error)?;
     let tree = repo
         .find_commit(oid)
         .map_err(git_error)?
         .tree()
         .map_err(git_error)?;
     let mut options = DiffOptions::new();
-    // No UPDATE_INDEX: libgit2 documents that the index is left untouched.
+    // `update_index(false)` leaves the index untouched; by default libgit2 refreshes it.
     options
         .include_untracked(true)
         .recurse_untracked_dirs(true)
@@ -592,7 +597,10 @@ fn measure_changes(
             .include_untracked(false)
             .include_unmodified(true);
         for path in &tracked_ignored {
-            options.pathspec(path);
+            // Only a NUL is refused. The path must not be skipped: its change would be missing.
+            options
+                .pathspec(path)
+                .map_err(|_| GitReason::UnsupportedPath)?;
         }
         let supplemental = repo
             .diff_tree_to_workdir_with_index(Some(&tree), Some(&mut options))

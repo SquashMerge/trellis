@@ -14,9 +14,11 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_options(RepositoryInitOptions::new())
+    }
+    fn with_options(mut options: RepositoryInitOptions) -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let mut options = RepositoryInitOptions::new();
-        options.initial_head("main");
+        options.initial_head("main").unwrap();
         let repo = Repository::init_opts(temp.path(), &options).unwrap();
         let this = Self { temp, repo };
         this.write("tracked.txt", "original\n");
@@ -125,6 +127,53 @@ async fn branch_tracking_uses_local_remote_ref_and_detects_missing_tracking() {
             reason: GitReason::TrackingUnavailable
         }
     );
+}
+
+/// An upstream whose name isn't UTF-8 is measured but can't be named, which is not the same as
+/// tracking that can't be measured. The ref is packed: macOS allows no such file name.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_upstream_name_that_is_not_utf8_is_unsupported() {
+    let f = Fixture::new();
+    let head = f.repo.head().unwrap().target().unwrap();
+    let mut packed = format!("# pack-refs with: peeled fully-peeled sorted \n{head} ").into_bytes();
+    packed.extend_from_slice(b"refs/remotes/origin/caf\xe9\n");
+    fs::write(f.repo.path().join("packed-refs"), packed).unwrap();
+    let config = f.repo.path().join("config");
+    let mut text = fs::read(&config).unwrap();
+    text.extend_from_slice(
+        b"[remote \"origin\"]\n\turl = https://example.invalid/never-contact\n\
+          \tfetch = +refs/heads/*:refs/remotes/origin/*\n\
+          [branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/caf\xe9\n",
+    );
+    fs::write(&config, text).unwrap();
+    assert_eq!(
+        reader().summary(f.root()).await,
+        GitSummary::Unavailable {
+            reason: GitReason::UnsupportedPath
+        }
+    );
+}
+
+/// libgit2 2.0 opens repositories with SHA-256 object IDs or reftable refs. Their branch and
+/// their changes are read like any other's.
+#[tokio::test]
+async fn sha256_and_reftable_repositories_are_measured() {
+    let mut sha256 = RepositoryInitOptions::new();
+    sha256.object_format(git2::ObjectFormat::Sha256);
+    let mut reftable = RepositoryInitOptions::new();
+    reftable.ref_format(git2::RefFormat::Reftable);
+    for (options, length) in [(sha256, 64), (reftable, 40)] {
+        let f = Fixture::with_options(options);
+        f.write("tracked.txt", "changed\n");
+        let (head, _) = available(reader().summary(f.root()).await);
+        assert_eq!(head.name.as_deref(), Some("main"));
+        assert_eq!(head.commit.len(), length);
+        let changes = reader().status(f.root()).await.changes.unwrap();
+        assert_eq!(changes.len(), 1, "{length}: {changes:?}");
+        let diff = reader().diff(f.root(), "tracked.txt").await.unwrap();
+        assert_eq!(diff.file.unwrap().hunks.len(), 1);
+    }
 }
 
 #[tokio::test]
@@ -529,6 +578,47 @@ async fn configured_programs_do_not_run_and_index_bytes_and_stat_do_not_change()
             after.ctime_nsec()
         )
     );
+}
+
+/// libgit2 2.0 by default refreshes index entries whose recorded times are out of date. Neither
+/// the checkout's index nor a submodule's is written, although both hold such entries.
+#[tokio::test]
+async fn out_of_date_index_entries_are_not_refreshed() {
+    let f = Fixture::new();
+    let sub = Fixture::new();
+    let nested = f.root().join("sub");
+    // A repository inside the checkout, added as a gitlink.
+    fs::rename(sub.root().join(".git"), {
+        fs::create_dir(&nested).unwrap();
+        nested.join(".git")
+    })
+    .unwrap();
+    fs::write(nested.join("tracked.txt"), "original\n").unwrap();
+    f.write(".gitignore", "ignored.txt\n");
+    f.stage(".gitignore");
+    f.stage("sub");
+    f.commit("submodule");
+    // An added file that is ignored is compared through the index.
+    f.write("ignored.txt", "tracked all the same\n");
+    let mut index = f.repo.index().unwrap();
+    index.add_path(Path::new("ignored.txt")).unwrap();
+    index.write().unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for file in ["ignored.txt", "tracked.txt", "sub/tracked.txt"] {
+        let file = fs::File::options()
+            .write(true)
+            .open(f.root().join(file))
+            .unwrap();
+        file.set_modified(old).unwrap();
+    }
+    let indexes = [f.repo.path().join("index"), nested.join(".git/index")];
+    let read = || indexes.each_ref().map(|path| fs::read(path).unwrap());
+    let before = read();
+    let changes = reader().status(f.root()).await.changes.unwrap();
+    let listed: Vec<_> = changes.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(listed, ["ignored.txt"]);
+    assert!(reader().diff(f.root(), "ignored.txt").await.is_ok());
+    assert!(read() == before, "an index was written");
 }
 
 #[cfg(unix)]

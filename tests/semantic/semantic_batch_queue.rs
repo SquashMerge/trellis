@@ -138,9 +138,7 @@ impl World {
             self.head() != before
         });
         // Native N completes the watcher generation; semantic S follows as worker maintenance.
-        trellis::testing::wait_until("semantic catch-up", || {
-            !self.store.semantic_catch_up_pending_for_tests().unwrap()
-        });
+        trellis::testing::wait_until_caught_up(&self.store);
         self.quiet();
     }
 

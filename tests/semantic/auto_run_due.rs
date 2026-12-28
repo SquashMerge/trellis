@@ -103,10 +103,7 @@ impl World {
     /// Waits for the daemon's semantic catch-up after the reply's native publication.
     fn caught_up(&self, reply: &Value) -> IndexPin {
         let native: IndexPin = serde_json::from_value(reply["publishedRevision"].clone()).unwrap();
-        trellis::testing::wait_until("semantic catch-up", || {
-            !self.store.semantic_catch_up_pending_for_tests().unwrap()
-        });
-        let head = self.store.index_baseline().unwrap();
+        let head = trellis::testing::wait_until_caught_up(&self.store);
         assert_eq!(head.index_generation, native.index_generation);
         assert!(head.index_revision >= native.index_revision);
         head

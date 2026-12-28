@@ -3176,6 +3176,7 @@ impl StagedJoin<'_> {
             ],
             counts,
             unsupported,
+            uncertain_uses: outcome.uncertain_uses,
             state: row.state,
             diagnostic: row.diagnostic.clone(),
             reasons: row.reasons.clone(),
@@ -3299,6 +3300,8 @@ pub(crate) struct SettlementRecord {
     w: [u64; 10],
     counts: [u64; 5],
     unsupported: bool,
+    /// [`settle::DocumentOutcome::uncertain_uses`].
+    uncertain_uses: u64,
     state: semantic::CoverageState,
     diagnostic: Option<String>,
     reasons: Option<semantic::CoverageReasons>,
@@ -3331,6 +3334,7 @@ fn add_tally(
         _ => {}
     }
     tally.unsupported_documents += u64::from(record.unsupported);
+    tally.uncertain_uses += record.uncertain_uses;
     tally
         .reasons
         .add_document(path, record.diagnostic.as_deref(), record.reasons.as_ref());
@@ -3346,6 +3350,7 @@ struct LanguageTally {
     failed: u64,
     omitted: u64,
     unsupported_documents: u64,
+    uncertain_uses: u64,
     reasons: super::LanguageReasons,
 }
 
@@ -3556,6 +3561,7 @@ impl StagedJoin<'_> {
                     "ambiguous": tally.counts[3], "unsupported": tally.counts[4],
                     "complete": tally.complete, "partial": tally.partial, "failed": tally.failed,
                     "omitted": tally.omitted, "unsupportedDocuments": tally.unsupported_documents,
+                    "uncertainUses": tally.uncertain_uses,
                     "partialReasons": tally.reasons.json(),
                 })
             })

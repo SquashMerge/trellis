@@ -72,7 +72,7 @@ scip-typescript runs `index --output <out>` in the run's worktree, with no `--in
 
 The worktree holds no `node_modules`, so TypeScript cannot resolve a root `tsconfig.json` whose `extends` names an npm package (TS6053, #799). The plan handles such an `extends` in this order, under either trust profile, because both use the same worktree:
 
-1. **Supply the base config.** Trellis looks the package up in the checkout's own `node_modules` as TypeScript 5.9 does for a config's `extends`. It checks the `node_modules` of the extending config's directory, then of each ancestor up to the checkout root. A package directory with no config passes the lookup outward, unless its `exports` decided it. Inside a package, the order is:
+1. **Supply the base config.** Trellis looks the package up in the checkout's own `node_modules` as TypeScript 5.9 does for a config's `extends`. It checks the `node_modules` of the extending config's directory, then of each ancestor up to the checkout root. A package directory with no config for the name passes the lookup outward. Inside a package, the order is:
    - the `exports` entry for `.` or the subpath, with conditions matched in the manifest's own order (`require`, `types`, `node` and `default` match, and a target that is missing passes to the next);
    - else the `tsconfig` field of `package.json`;
    - else `tsconfig.json`.
@@ -84,6 +84,8 @@ The worktree holds no `node_modules`, so TypeScript cannot resolve a root `tscon
    - nothing is executed.
 
    Each config is generated at its own path under `worktree/node_modules/`, so relative options in it keep their meaning, and the root's package `extends` is rewritten to a relative path. The plan lists the root under `omitted` with the packages it extends, and lists the rewritten root and every supplied file under `generatedConfig`, so a change to any of them changes `planSha256`. A file with no package `extends` is supplied byte for byte.
+
+   *Amended by [#1986: a preset is read at its real path](../amendments/producer-provisioning/1986-preset-real-path.md).*
 2. **Fall back to the generated tsconfig.** When the package or its config file is absent from `node_modules`, for example because dependencies are not installed, the generated tsconfig above replaces the repo's (owner ruling #652, `default_only`). The plan lists `tsconfig.json` under `omitted`, with a reason that names the `extends` and says it was replaced. Only absence falls back.
 3. **Typed refusal.** Any other failure of an `extends` refuses `producer plan` and `producer run` with `producer_config_unresolved`. The message names the `extends` and the reason. Such failures include:
    - a permission or other I/O error;
@@ -93,7 +95,7 @@ The worktree holds no `node_modules`, so TypeScript cannot resolve a root `tscon
    - a cycle, a file over the cap, or a resolution over either bound;
    - `exports` subpath patterns or versioned `types@` conditions, which are not supported.
 
-A relative `extends` in the root config is left to TypeScript. A root config Trellis cannot parse is refused with `producer_config_unresolved` (#717). The project config is chosen as [Project settings](#project-settings) describes; the same `extends` handling applies to a root `jsconfig.json`.
+A relative `extends` in the root config is left to TypeScript, except for what [#1986](../amendments/producer-provisioning/1986-preset-real-path.md) supplies for it. A root config Trellis cannot parse is refused with `producer_config_unresolved` (#717). The project config is chosen as [Project settings](#project-settings) describes; the same `extends` handling applies to a root `jsconfig.json`.
 
 ### Project settings
 
@@ -124,6 +126,8 @@ An explicit override on `producer plan` and `producer run` replaces the derived 
 **Files in several projects (#1511).** scip-typescript 0.4.0 emits a file once for every project that includes it, and an artifact must name each document once. For scip-typescript artifacts, from a run or a pickup, the batch keeps the first document emitted for each path and drops the later ones, as scip-typescript 0.5.1 and later keep it. Projects are emitted depth-first, a project's references before its own files, in `references` order. So in an Angular checkout a file both the app and spec projects include, such as `src/typings.d.ts`, is the app project's. When a document is dropped, the batch freezes the kept bytes into `snapshot/index.scip` and its descriptor names that file. Other producers' artifacts that repeat a path are still invalid.
 
 **Coverage warning (#1511).** An imported scip-typescript run records `coverage: {documents, sources, warning}`, from the import's report: `documents` counts the documents with evidence (`complete` or `partial`), and `sources` those and the `failed` and `omitted` ones, among the checkout's JavaScript and TypeScript sources. A delta's inherited documents count as its base left them, covered or excluded. `warning` is set when they are under a quarter of the sources, and names the project config and references the run used. A project's own config can leave tests, fixtures and scripts out, so a healthy project may cover well under all of them, but the configurations this catches cover a few percent: a config that lists only some files, a referenced project TypeScript could not load, or sources outside every project. The run reply and `run.json` carry it, `producer status` gives each producer's newest imported run's `coverage`, and `producer doctor` prints the warning.
+
+*Amended by [#1979: names that scip-typescript makes up](../amendments/producer-provisioning/1979-numbered-names.md).*
 
 A `jsconfig.json` project follows no references, because TypeScript does not inherit `references` through the generated config's `extends`, and the generated tsconfig has none. `--ts-project` replaces the project and so its references; `--ts-project generated` follows none. A nested `tsconfig.json` that no reference reaches is still in the worktree, unused. scip-typescript's `--yarn-workspaces` and `--pnpm-workspaces` are not derived (owner ruling 2026-11-10); see [known limitations](../known-limitations.md#project-settings-a-producer-plan-does-not-read).
 

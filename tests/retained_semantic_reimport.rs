@@ -33,6 +33,8 @@ struct World {
     index: PathBuf,
     requests: PathBuf,
     language: &'static str,
+    /// The symbol the stub's index gives `g`.
+    called: &'static str,
 }
 
 fn reply(operation: &str, output: Output) -> Value {
@@ -119,6 +121,7 @@ impl World {
             index,
             requests,
             language,
+            called: "pkg g().",
         }
     }
 
@@ -150,10 +153,10 @@ impl World {
             .into_iter()
             .map(|doc| {
                 doc.occurrence(&definition, &[], "pkg u00000().", 1)
-                    .occurrence(&call, &[], "pkg g().", 0)
-                    .occurrence(&target, &[], "pkg g().", 1)
+                    .occurrence(&call, &[], self.called, 0)
+                    .occurrence(&target, &[], self.called, 1)
                     .symbol("pkg u00000().", 17, &[])
-                    .symbol("pkg g().", 17, &[])
+                    .symbol(self.called, 17, &[])
             })
             .collect::<Vec<_>>();
         fixture.artifact(self.language, docs.clone());
@@ -247,7 +250,7 @@ impl World {
         let version: u32 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 65);
+        assert_eq!(version, 66);
         db.pragma_update(None, "user_version", version - 1).unwrap();
         drop(db);
         // The real daemon establishes the new native head and owns retained FIFO work.
@@ -1612,6 +1615,49 @@ fn upgrade_automatically_readmits_original_generated_run_without_rerunning_produ
         )
         .unwrap();
     assert_eq!(retained, original);
+    assert_eq!(world.invocation_count(), 1);
+}
+
+/// #1979: an older index that gives a call its target through a made-up name is built again from
+/// the kept run, and the call then has no target.
+#[test]
+fn upgrade_takes_the_target_of_a_made_up_name_from_an_old_call() {
+    let mut world = World::new();
+    world.called = "scip-typescript npm p 1.0.0 `u00000.js`/x0:g().";
+    world.run_once();
+    let calls = || -> Vec<(String, Option<Vec<u8>>)> {
+        let db =
+            Connection::open_with_flags(&world.index, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        db.prepare("SELECT resolution,declared_internal_syntax_id FROM semantic_call_bindings")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let unproven = vec![("unresolved".to_owned(), None)];
+    assert_eq!(calls(), unproven);
+    world.upgrade(|_| {
+        let db = Connection::open(&world.index).unwrap();
+        db.execute(
+            "UPDATE semantic_call_bindings SET resolution='resolved',declared_kind='internal',
+             declared_internal_syntax_id=(SELECT max(syntax_id) FROM semantic_declaration_bindings),
+             declared_internal_language=join_document_language,
+             declared_internal_path=join_document_path",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let old = calls();
+        assert_eq!(old[0].0, "resolved");
+        assert!(old[0].1.is_some());
+    });
+    trellis::testing::wait_until("retained run published by worker FIFO", || {
+        let rows = world.generated_rows();
+        rows.len() == 2 && matches!(rows[1].0.as_str(), "done" | "failed")
+    });
+    assert_eq!(world.generated_rows()[1].0, "done");
+    assert_eq!(calls(), unproven);
     assert_eq!(world.invocation_count(), 1);
 }
 

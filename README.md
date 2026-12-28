@@ -55,7 +55,7 @@ See [MCP tools reference](docs/mcp-tools.md) for inputs, defaults, limits, examp
 
 ## Capabilities and limits
 
-- **Languages:** `.js`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, `.cts`, `.rs`, `.java`, `.py` (no `.jsx`; files over 2 MiB skipped by default).
+- **Languages and frameworks:** JavaScript, TypeScript, Rust, Java, and Python. See [Coverage](docs/coverage.md) for exact file types, framework-aware HTTP routes, semantic producers, and gaps.
 - **Web app:** **Architecture**, **Treemap**, **Sequence**, **Classes**, **Deviations**, **Files** (cached source + live Git diff), and **Inspector**.
 - **Semantic evidence (optional):** without a SCIP producer, calls stay unresolved syntax. Run `trellis producer doctor` for pinned indexers (`scip-typescript`, `rust-analyzer`, `scip-java`, `pyrefly`); see [Semantic producers](docs/producers.md).
 - **Local semantic search (optional):** run `trellis model install` for local `voyageai/voyage-4-nano` embeddings in `trellis_search`, then restart the daemon; see [Local semantic search](docs/semantic-search-local-cache.md).
@@ -84,8 +84,10 @@ summary does not.
 Versions published before the switch remain available under the MIT License. Third-party material
 is not part of the Licensed Work: bundled fonts keep their own SIL OFL licenses under `web/fonts/`,
 the Feature Factory fixtures (`tests/fixtures/extraction/inputs/feature-factory/` and
-`tests/fixtures/extraction/feature-factory.*`) carry their original project's terms, and the
-Candle/Voyage embedding adaptation retains its [upstream terms](src/search_embed/licenses/README.md).
+`tests/fixtures/extraction/feature-factory.*`) carry their original project's terms, the
+Candle/Voyage embedding adaptation retains its [upstream terms](src/search_embed/licenses/README.md),
+and the software inside the released executables has its notices in the `THIRD-PARTY-NOTICES` file of
+each release package ([how it is made](docs/releases.md#license-notices)).
 
 ## Documentation
 

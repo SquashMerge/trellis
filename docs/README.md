@@ -5,6 +5,7 @@ The main Trellis documentation, grouped by reader. If you are new to Trellis, st
 ## Users and developers
 
 - [Quickstart](quickstart.md) — install Trellis, open the web app, connect an agent, add semantic evidence, and read results
+- [Language and framework coverage](coverage.md) — native indexing, optional semantic producers, HTTP route and client patterns, and how to check your checkout
 - [Known limitations](known-limitations.md) — evidence gaps, macro limits, performance observations, and platform limits
 - [Semantic producers](producers.md) — pinned SCIP indexers, trust profiles, automatic re-runs, resident servers, project settings, and upgrades
 - [Daemon, web server, and storage operations](daemon-operations.md) — daemon lifecycle, detached `serve`, browser tokens, and `trellis gc`

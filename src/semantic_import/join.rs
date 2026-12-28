@@ -13,7 +13,7 @@ use super::{
     },
     keys::{
         claim_target, defining_key, may_be_declared, scoped_declaration_targets, scoped_symbol_key,
-        using_key,
+        symbol_key, using_key,
     },
     measured::{MeasuredFacts, ReferenceGap, ScopedKey},
     memory::{MemoryJoinSink, MemoryJoinStore},
@@ -50,6 +50,8 @@ pub struct JoinedFacts {
 pub(super) struct SettledFacts {
     pub(super) native: JoinedFacts,
     pub(super) producer_uses: BTreeMap<String, ProducerUse>,
+    /// Uses of made-up names (#1979), by language.
+    pub(super) uncertain_uses: BTreeMap<String, u64>,
 }
 
 impl std::ops::Deref for SettledFacts {
@@ -411,6 +413,7 @@ pub(super) fn build_join_index<S: IndexedJoinStore>(
             discover_join_claim(admitted_encoding, store, &mut index, &claim, &mut operation)?
         {
             index.put_type_use(&row.document, range.start, range.end, &row.symbol)?;
+            mark_uncertain_place(store, &mut index, &row, &range)?;
             index.put_occurrence(row)?;
         }
     }
@@ -547,6 +550,29 @@ struct Targets {
     candidates: Vec<semantic::Target>,
 }
 
+impl Targets {
+    const NONE: Self = Self {
+        resolution: semantic::Resolution::Unresolved,
+        resolved: None,
+        candidates: Vec::new(),
+    };
+}
+
+/// Marks the place of an occurrence that uses a made-up name (#1979). The other names used there
+/// lose their target too: alone, they would look like the only target. A made-up name that is only
+/// defined at the place, as by the shorthand `{ cache }`, says nothing about them.
+pub(super) fn mark_uncertain_place<S: JoinStore, I: DocumentJoinState>(
+    store: &S,
+    index: &mut I,
+    row: &OccurrenceRow,
+    range: &native::Range,
+) -> Result<()> {
+    if row.roles & 1 == 0 && store.uncertain_name(&row.document, &row.symbol)? {
+        index.put_uncertain_place(&row.document, range.start, range.end)?;
+    }
+    Ok(())
+}
+
 pub(super) fn join_occurrence<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
     admitted_encoding: u8,
     store: &S,
@@ -568,7 +594,22 @@ pub(super) fn join_occurrence<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
         call,
     } = measured;
     let claim = store.claim(&proof_id, "occurrence", &fact_digest)?;
-    let (key, targets) = resolve_targets(store, index, &claim, &symbol, &doc, operation)?;
+    // A definition that Trellis doesn't measure as a declaration (`{ open: 2 }`, `{ open }`) is
+    // stored as a use, so it is one here (#1979).
+    let declared = roles & 1 != 0
+        && matches!(
+            binding.status,
+            semantic::JoinStatus::Exact | semantic::JoinStatus::Ambiguous
+        );
+    let made_up = !declared && store.uncertain_name(&doc, &symbol)?;
+    let place = &reference.anchor.range;
+    let uncertain =
+        made_up || (!declared && index.uncertain_place(&doc, place.start, place.end)?);
+    let (key, targets) = if uncertain {
+        (symbol_key(&symbol, &doc), Targets::NONE)
+    } else {
+        resolve_targets(store, index, &claim, &symbol, &doc, operation)?
+    };
     if roles & 1 != 0 {
         emit_declaration_binding(store, out, &claim, &binding, &key, operation)?;
     }
@@ -606,10 +647,16 @@ pub(super) fn join_occurrence<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
     } else {
         false
     };
+    if made_up && roles & 1 == 0 {
+        out.uncertain_use(&doc.language);
+    }
     if roles & 1 == 0 {
+        let measured = [reference.status, call.status].contains(&semantic::JoinStatus::Exact);
         if !native_accepted {
             let gap = store.reference_gap(&reference.anchor)?;
-            if gap != ReferenceGap::None {
+            // An uncertain use where Trellis measured nothing (`box["open"]()`) has no place in
+            // the index, so it is a gap of its document (#1979).
+            if gap != ReferenceGap::None || (uncertain && !measured) {
                 out.producer_reference(classify_producer_use(
                     store, index, occurrence, &targets, gap, role_sites, operation,
                 )?)?;
@@ -1162,13 +1209,10 @@ fn assign_roles<S: JoinStore, I: DocumentJoinState>(
     if roles & 2 != 0 && sites.imports.contains(&site) {
         assigned.insert(semantic::Role::Import);
     }
-    if !declaration_site && sites.types.contains(&site) && {
-        store.reserve_operation(operation, || {
-            index.type_uses_clone_bytes(doc, site.0, site.1)
-        })?;
-        let keys = index.type_uses(doc, site.0, site.1)?;
-        keys.len() == 1 && keys.contains(symbol)
-    } {
+    if !declaration_site
+        && sites.types.contains(&site)
+        && index.only_type_use(doc, site.0, site.1, symbol)?
+    {
         assigned.insert(semantic::Role::Type);
     }
     if roles & 4 != 0 {

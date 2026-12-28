@@ -44,7 +44,7 @@ trellis --version
 
 Add the `export PATH` line to your shell startup file (such as `~/.zshrc`).
 
-**What is in the archive:** `trellis`, `LICENSE`, `trellis-rust-analyzer-driver`, and `trellis-pyrefly-driver`. The two drivers keep Rust and Python semantic evidence fresh after edits. Trellis looks for them only beside its own executable and accepts only matching release builds, so keep all three together and upgrade them together. Without the drivers, everything else still works.
+**What is in the archive:** `trellis`, `LICENSE`, `THIRD-PARTY-NOTICES`, `trellis-rust-analyzer-driver`, and `trellis-pyrefly-driver`. The two drivers keep Rust and Python semantic evidence fresh after edits. Trellis looks for them only beside its own executable and accepts only matching release builds, so keep the three programs together and upgrade them together. Without the drivers, everything else still works.
 
 Examples below also use [`jq`](https://jqlang.org) to filter JSON output.
 

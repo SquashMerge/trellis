@@ -26,7 +26,7 @@ Follow every step below in order. Any blocking condition stops the release until
    - Native test suite on each target. It runs beside the build: `tests` and `checks` together run every default lane of `./tools/verify`, and macOS also has `metal` (clippy and the tests with the Metal feature).
    - Archived-binary indexing, status, and browser smoke on the exact packaged bytes.
    - Linux ELF architecture, interpreter, dynamic dependency, and imported GLIBC `<= 2.31` audit, plus clean glibc `2.31` userspace execution smoke.
-   - Every archive packages `trellis`, `LICENSE`, and the target's pinned resident drivers (`trellis-rust-analyzer-driver`, `trellis-pyrefly-driver`).
+   - Every archive packages `trellis`, `LICENSE`, `THIRD-PARTY-NOTICES`, and the target's pinned resident drivers (`trellis-rust-analyzer-driver`, `trellis-pyrefly-driver`).
 
 4. **Run the installed-binary MCP dogfood check (blocking).**
    Stop any existing daemon first, clean-install the candidate archive, index and import Rust and JavaScript semantic evidence, configure the optional search model, wait for background embedding to finish, and run `./tools/mcp-smoke` (details under [Installed-binary MCP dogfood](#installed-binary-mcp-dogfood)). Any nonzero exit blocks publication: finish the setup or fix the cause and rerun, and never mark a failed or partial run as qualified. Retain `mcp-smoke.json` with the archive checksum and tested checkout SHA.
@@ -75,6 +75,23 @@ Unsigned browser downloads on macOS may be quarantined. After verifying the publ
 ```sh
 xattr -d com.apple.quarantine trellis trellis-*-driver
 ```
+
+### License notices
+
+`THIRD-PARTY-NOTICES` in each package lists the software inside the three executables, with its license texts. The `notices` job of `release-candidates.yml` generates it once for all packages. It isn't checked in:
+
+```sh
+python3 tools/resident-ra/build.py prepare
+python3 tools/resident-pyrefly/build.py prepare
+python3 tools/notices.py generate --output /tmp/THIRD-PARTY-NOTICES trellis rust-analyzer pyrefly
+```
+
+- **What finds the licenses:** a pinned [`cargo-about`](https://github.com/EmbarkStudios/cargo-about), plus `tools/notices/<executable>.toml` for what it can't find: missing texts, and C code and license files inside a package.
+- **What is accepted:** the list in `tools/notices/about.toml`. Adding a license is an owner decision.
+- **What checks it:** the `checks` lane runs `python3 tools/notices.py check trellis`, and the two driver workflows check the drivers. The message names the package and says what to do. A new version passes if its licenses and license files are the same and its C code is in the folders that `tools/notices/` lists.
+- **Network:** the first run downloads `cargo-about` into `~/.cache/trellis/`, and Cargo downloads the packages it doesn't have, including those for other platforms. After that, the check works offline until `Cargo.lock` or the `cargo-about` version changes.
+- **Intel Macs:** there is no pinned `cargo-about` for them, so the check fails there.
+- **Drivers:** a new driver release (`ra-driver-*`, `pyrefly-driver-*`) publishes its own `THIRD-PARTY-NOTICES`. For the packages, `python3 tools/notices.py pinned rust-analyzer pyrefly` checks that a driver's sources, its `build.py` and the Rust toolchain are those of the pinned driver release. If one changed, the check fails. If the driver source hash still gives the old tag, bump the version in `drivers/<driver>/Cargo.toml` and refresh that driver's `Cargo.lock`, then publish the new driver release and update the pin.
 
 ### Provenance and release assets
 

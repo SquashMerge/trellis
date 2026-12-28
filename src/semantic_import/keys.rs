@@ -83,6 +83,23 @@ fn key_names_package(symbol: &str, name: &str, version: Option<&str>) -> bool {
     }
 }
 
+/// Whether `symbol` is, or is inside, something scip-typescript made up a name for (#1979): a
+/// property of an object literal (`Box0:`) or an unnamed type (`typeLiteral2:`), which it writes
+/// as SCIP meta descriptors. The one other use it makes of them is the type reference around an
+/// unnamed type (`Partial:typeLiteral2:`). The number comes from a counter of the file being
+/// emitted, so two declarations can get one number, and the evidence need not have a definition
+/// record of each.
+pub(super) fn made_up_name(symbol: &str) -> bool {
+    symbol.starts_with("scip-typescript ")
+        && symbol.contains(':')
+        && scip::symbol::parse_symbol(symbol).is_ok_and(|symbol| {
+            symbol
+                .descriptors
+                .iter()
+                .any(|part| part.suffix.enum_value() == Ok(scip::types::descriptor::Suffix::Meta))
+        })
+}
+
 /// The identity a use names (#394). A symbol present in the use's own Cargo target is that
 /// target's. Otherwise one present in exactly one library target is that library's: a library
 /// is the only kind of target another can depend on, and rust-analyzer's key names its
@@ -315,6 +332,50 @@ mod tests {
         }
         for symbol in ["scip-typescript npm p 0.1.0 a/`b.ts`/f().", "local 3"] {
             assert_eq!(rust_crate_and_impl_type(symbol), None, "{symbol}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod made_up_name_tests {
+    use super::made_up_name;
+
+    /// #1979: the names scip-typescript 0.4.0 makes up, and what lies inside them, but no other
+    /// name of its, whatever kind of declaration it is for and whatever characters it has.
+    #[test]
+    fn only_names_with_a_meta_descriptor_are_made_up() {
+        for (made_up, names) in [
+            (
+                true,
+                &[
+                    "Box0:",
+                    "Box0:Box#open().",
+                    "typeLiteral2:x.",
+                    "A#Wrapped:typeLiteral0:x.",
+                ][..],
+            ),
+            (
+                false,
+                &[
+                    "Plain#",
+                    "Plain#word.",
+                    "Box0#open().",
+                    "typeLiteral2.",
+                    "C#`<get>g`().",
+                    "C#[T]",
+                    "f().(a)",
+                    "N/inner.",
+                    "C#`a:b`().",
+                ],
+            ),
+        ] {
+            for name in names {
+                let symbol = format!("scip-typescript npm p 1.0.0 src/`a.ts`/{name}");
+                assert_eq!(made_up_name(&symbol), made_up, "{symbol}");
+            }
+        }
+        for symbol in ["local 3", "scip-java maven a b 1 p/Box0:open()."] {
+            assert!(!made_up_name(symbol), "{symbol}");
         }
     }
 }
