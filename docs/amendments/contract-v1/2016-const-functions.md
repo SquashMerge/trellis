@@ -1,9 +1,9 @@
 # Amendment (#2016): a call to a `const` that holds a function
 
 - **Issue:** [#2016](https://github.com/SquashMerge/trellis/issues/2016)
-- **Owner ruling:** to be added when the owner approves this text
+- **Owner ruling:** "yes, approve both" to this text (owner, 2026-12-27)
 - **Date:** 2026-12-28
-- **Ratification:** proposed, for the owner's ratification
+- **Ratification:** ratified under the owner's ruling above, after both reviewers approved this text
 - **Amends:** [Dispatch](../../semantic-evidence/contract-v1.md#dispatch), [Durable anchors](../../semantic-evidence/contract-v1.md#durable-anchors), [Decision 0020](../../semantic-evidence/decisions/0020-typescript-language.md#decision), [#1855 The contains step](../mcp-readonly-pilot-contract/1855-graph-through-closures.md#the-contains-step), [Sequence participants (#522)](../../sequence-slice-contract.md#participants-expansion-and-incidental-calls-522), [Decision 0021](../../semantic-evidence/decisions/0021-shared-semantic-payloads.md#decision)
 - **Version:** `toolVersion` is **95** (previously 94)
 
