@@ -265,10 +265,21 @@ fn measure_occurrence<S: JoinStore>(
             .declaration_of(doc, &binding.candidate_ids[0])?
             .context("missing exact native declaration")?;
         let parent = TargetCallable::parent(store, &candidate)?;
-        callable = TargetCallable::of(&candidate, parent.as_deref());
+        callable = if candidate.is_js_const() {
+            let constants = store.function_constants(doc)?;
+            constants
+                .get(&candidate.syntax_id)
+                .copied()
+                .unwrap_or_default()
+        } else {
+            TargetCallable::of(&candidate, parent.as_deref())
+        };
         if matches!(
             callable,
-            TargetCallable::FreeFunction | TargetCallable::Constructor
+            TargetCallable::FreeFunction
+                | TargetCallable::Constructor
+                | TargetCallable::FunctionConstant
+                | TargetCallable::OwnFileConstant
         ) && doc.language == "typescript"
             && declares_only(
                 &candidate,
@@ -1477,7 +1488,9 @@ fn classify_dispatch<S: JoinStore, I: DocumentJoinState>(
                 shape => call_dispatch(
                     &doc.language,
                     shape,
-                    index.target_callable(document, syntax_id)?,
+                    index
+                        .target_callable(document, syntax_id)?
+                        .from_file(document == doc),
                 ),
             }
         }

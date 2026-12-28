@@ -7,6 +7,7 @@ use anyhow::Result;
 #[cfg(test)]
 use std::collections::{BTreeMap, BTreeSet};
 
+mod constants;
 mod coordinates;
 mod dispatch;
 mod join;
@@ -20,6 +21,7 @@ mod report;
 mod role_sites;
 mod staged;
 mod work;
+use constants::{FunctionConstants, function_constants};
 pub use coordinates::occurrence_range;
 use coordinates::{
     CoordinateMap, CoordinateMaps, InventoryIndex, document_coordinates, mapped_range,
@@ -99,6 +101,10 @@ pub(super) enum TargetCallable {
     /// A declaration, not the runtime body: a Rust `trait` method, a JavaScript method other
     /// than `constructor`, any other Java method, or a Python `def` directly in a class body.
     DynamicMethod = 4,
+    /// A JavaScript or TypeScript `const` whose whole value is a function (#2016).
+    FunctionConstant = 5,
+    /// One that only a plain call in its own file is proved to run.
+    OwnFileConstant = 6,
 }
 
 impl TargetCallable {
@@ -160,6 +166,15 @@ impl TargetCallable {
         }
     }
 
+    /// What a call from the target's own file, or from another one, can take it for (#2016).
+    fn from_file(self, own: bool) -> Self {
+        match self {
+            Self::OwnFileConstant if own => Self::FunctionConstant,
+            Self::OwnFileConstant => Self::Other,
+            other => other,
+        }
+    }
+
     /// The immediate parent a Rust method's classification reads, which is only its
     /// `implementation`: a method's measured ancestors name the parent's identity input.
     fn parent<'s, S: JoinStore>(
@@ -193,6 +208,8 @@ impl TargetCallable {
             2 => Self::Constructor,
             3 => Self::FixedMethod,
             4 => Self::DynamicMethod,
+            5 => Self::FunctionConstant,
+            6 => Self::OwnFileConstant,
             _ => anyhow::bail!("corrupt staged target callable"),
         })
     }
@@ -267,12 +284,13 @@ pub(super) fn settled_dispatch(
 /// captured, was made against the settled target. A rejoin can settle a call on a captured
 /// target retargeted to the destination (its syntax ID verified unchanged) that the
 /// destination join alone did not resolve; the call's document bytes are unchanged, so the
-/// captured shape and target kind still hold. A method's `direct` is the exception: the facts
-/// behind it, its `impl`'s bases and its modifiers, are outside its syntax ID, so it does not
-/// survive without a destination classification (#557). `target_is_method` reads the
-/// destination's declaration of the settled target.
+/// captured shape and target kind still hold. The `direct` of a method or a variable is the
+/// exception ([`crate::semantic_records::text_bound`]): the facts behind it, such as a method's
+/// `impl` bases or a `const`'s value, are outside its syntax ID, so it does not survive without a
+/// destination classification (#557, #2016). `target_is_text_bound` reads the destination's
+/// declaration of the settled target.
 ///
-/// `kept_for_read` says whether that method's document changed since the capture and the
+/// `kept_for_read` says whether that target's document changed since the capture and the
 /// caller writes a payload (#1279, Decision 0021 D1/D4 as amended 2026-11-21). The destination
 /// classification is then missing only because of the change: once the document returns to its
 /// captured bytes the destination branch gives the captured `direct` again. So the payload keeps
@@ -283,7 +301,7 @@ pub(super) fn rejoined_dispatch(
     destination: Option<(semantic::Dispatch, Option<&semantic::Target>)>,
     captured: Option<(semantic::Dispatch, Option<&semantic::Target>)>,
     settled: &semantic::CallBinding,
-    target_is_method: impl FnOnce(&str, &native::DocumentKey) -> Result<bool>,
+    target_is_text_bound: impl FnOnce(&str, &native::DocumentKey) -> Result<bool>,
     kept_for_read: impl FnOnce(&native::DocumentKey) -> Result<bool>,
 ) -> Result<semantic::Dispatch> {
     if let Some((dispatch, target)) = destination
@@ -301,7 +319,7 @@ pub(super) fn rejoined_dispatch(
             document,
             ..
         }) = target
-        && target_is_method(syntax_id, document)?
+        && target_is_text_bound(syntax_id, document)?
         && !kept_for_read(document)?
     {
         return Ok(semantic::Dispatch::Unknown);

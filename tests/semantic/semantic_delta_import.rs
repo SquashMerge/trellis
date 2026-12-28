@@ -39,7 +39,7 @@ pub(crate) const SETTINGS: &str =
     "5e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e77";
 
 /// The stub's SCIP for one JavaScript document: each `NAME(...){` (a function or a class
-/// method) defines `pkg NAME.`, and each other `NAME(` uses it. A `// shares NAME` line gives
+/// method) or `NAME = () =>` defines `pkg NAME.`, and each other `NAME(` uses it. A `// shares NAME` line gives
 /// only symbol information for `pkg NAME.`, as a producer claiming another document's key does
 /// (#1611). Output depends only on the document's own text, so an unchanged document has the
 /// same output in every run.
@@ -66,6 +66,13 @@ fn doc_spec(path: &str, text: &str) -> DocSpec {
                 at += 1;
             }
             let name = &content[start..at];
+            if content[at..].starts_with(" = () =>") {
+                let symbol = format!("pkg {name}.");
+                doc = doc
+                    .occurrence(&[line, start as i32, at as i32], &[], &symbol, 1)
+                    .symbol(&symbol, 0, &[]);
+                continue;
+            }
             if name == "function" || bytes.get(at) != Some(&b'(') {
                 continue;
             }
@@ -1418,6 +1425,50 @@ fn a_capture_bound_call_into_a_reemitted_document_equals_a_full_import() {
     let full = world.import(&world.full()).unwrap();
     assert_eq!(direct(delta), direct(full));
     testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB).unwrap();
+}
+
+/// #2016: a delta that re-emits a `const`'s file, now with a `let`, settles its unchanged caller
+/// again without the proof, and one with the `const` again proves it. Between them, a changed
+/// file alone has taken the proof away.
+#[test]
+fn a_delta_proves_a_function_constant_by_its_new_text() {
+    const LET: &str = "export let run = () => 1;\n";
+    const CONST: &str = "export const run = () => 1;\n";
+    let world = world_of(
+        &[
+            ("src/user.ts", "function use(){ run(); }\n"),
+            ("src/lib.ts", CONST),
+        ],
+        "typescript",
+    );
+    let dispatch = |pin: IndexPin| {
+        let semantic = world.store.semantic_at(pin).unwrap();
+        let mut calls = semantic
+            .call_bindings
+            .iter()
+            .filter(|call| call.join.anchor.document.path == "src/user.ts");
+        let call = calls.next().unwrap();
+        assert!(calls.next().is_none());
+        assert_eq!(call.resolution, SemanticResolution::Resolved);
+        format!("{:?}", call.dispatch)
+    };
+    let base = world.import(&world.full()).unwrap();
+    assert_eq!(dispatch(base), "Direct");
+    for (text, expected) in [(LET, "Unknown"), (CONST, "Direct")] {
+        world.edit(&[("src/lib.ts", Some(text))]);
+        // The captured `const` is back in the second round, but not in the capture of the delta.
+        assert_eq!(dispatch(world.head()), "Unknown");
+        let delta = world.import(&world.delta(&["src/lib.ts"])).unwrap();
+        assert_eq!(dispatch(delta), expected);
+        let full = world.import(&world.full()).unwrap();
+        assert_eq!(dispatch(full), expected);
+        testing::delta_equals_full(
+            (&world.store, delta),
+            (&world.store, full),
+            &world.producer(),
+        )
+        .unwrap();
+    }
 }
 
 /// #2005: a JavaScript call into `twin.ts` is direct only if neither the capture of its own

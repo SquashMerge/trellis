@@ -74,7 +74,7 @@ impl WitnessPreparation {
         if !self.tables_ready {
             self.tables_ready = true;
             conn.execute_batch("CREATE TABLE IF NOT EXISTS witness_required_targets(id INTEGER PRIMARY KEY,language TEXT NOT NULL,path TEXT NOT NULL,syntax_id TEXT NOT NULL,UNIQUE(language,path,syntax_id));
-            CREATE TABLE IF NOT EXISTS witness_target_status(rev INTEGER NOT NULL,language TEXT NOT NULL,path TEXT NOT NULL,syntax_id BLOB NOT NULL,n INTEGER NOT NULL,named INTEGER NOT NULL,name_ok INTEGER NOT NULL,method INTEGER NOT NULL,UNIQUE(rev,language,path,syntax_id,n));
+            CREATE TABLE IF NOT EXISTS witness_target_status(rev INTEGER NOT NULL,language TEXT NOT NULL,path TEXT NOT NULL,syntax_id BLOB NOT NULL,n INTEGER NOT NULL,named INTEGER NOT NULL,name_ok INTEGER NOT NULL,text_bound INTEGER NOT NULL,UNIQUE(rev,language,path,syntax_id,n));
             CREATE TABLE IF NOT EXISTS witness_reference_sources(source_ord INTEGER PRIMARY KEY, has_gap INTEGER NOT NULL, same_version INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS witness_reference_version ON witness_reference_sources(same_version);")?;
         }
@@ -261,7 +261,7 @@ impl WitnessPreparation {
                             encoded,
                             named,
                             root || (named && row.name.is_some()),
-                            row.kind == "method"
+                            crate::semantic_records::text_bound(&row.kind)
                         ])?;
                     }
                 }

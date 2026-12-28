@@ -8261,7 +8261,7 @@ const MODULE_ROOTS: &str = concat!(
 const PROJECT_MARKER: &str = "scip-typescript npm . . src/`a.js`/";
 const NESTED_MARKER: &str = "scip-typescript npm @fixture/x 2.0.0 lib/`c.js`/";
 
-fn copy_tree(from: &Path, to: &Path) {
+pub(crate) fn copy_tree(from: &Path, to: &Path) {
     for entry in fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
         let target = to.join(entry.file_name());
@@ -9509,7 +9509,7 @@ fn rust_analyzer_publications(
 }
 
 /// `(document, callee spelling, resolution, dispatch)` of every call binding, sorted.
-fn rust_calls(
+pub(crate) fn rust_calls(
     world: &World,
     bindings: &[trellis::semantic_evidence::CallBinding],
 ) -> Vec<[String; 4]> {
@@ -13484,7 +13484,7 @@ const ISSUE_826_WITNESS_LIMITS: &str = r#"{"unit_expansion_bytes":24576}"#;
 
 /// Turns on `world`'s work counts at `counts` and its in-S oracle, with `limits` (or
 /// production limits) for every operation and no separate witnessed settlement limit.
-fn issue_826_env(world: &World, counts: &Path, limits: Option<&str>) {
+pub(crate) fn issue_826_env(world: &World, counts: &Path, limits: Option<&str>) {
     world.store.update_semantic_test_hooks_for_tests(|hooks| {
         hooks.work_counts_file = Some(counts.to_owned());
         hooks.full_oracle = true;
@@ -13500,7 +13500,7 @@ fn issue_826_witness_limit(world: &World) {
     });
 }
 
-fn assert_head_matches_full(world: &World, descriptor: &(PathBuf, String)) {
+pub(crate) fn assert_head_matches_full(world: &World, descriptor: &(PathBuf, String)) {
     assert_eq!(world.rejoin_failures(), 0);
     assert_delayed_import_matches_full(world, descriptor);
 }
@@ -13860,7 +13860,7 @@ fn issue_863_world(
 }
 
 /// Whether the S of `work` copied `path`'s payload.
-fn copied(work: &Value, path: &str) -> bool {
+pub(crate) fn copied(work: &Value, path: &str) -> bool {
     work["copiedDocuments"]
         .as_array()
         .unwrap()

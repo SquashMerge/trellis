@@ -434,7 +434,7 @@ fn write_target_status(
                 i64::try_from(n)?,
                 semantic::retargetable(declaration),
                 name_ok,
-                declaration.kind == "method"
+                crate::semantic_records::text_bound(&declaration.kind)
             ])?;
     }
     Ok(())

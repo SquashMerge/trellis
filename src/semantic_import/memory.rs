@@ -1,6 +1,7 @@
 //! In-memory `JoinStore` over fully materialized indexes.
 use super::{
-    CoordinateMaps, InventoryIndex, MeasuredFacts, RoleSites, ScopedKey, TargetCallable,
+    CoordinateMaps, FunctionConstants, InventoryIndex, MeasuredFacts, RoleSites, ScopedKey,
+    TargetCallable,
     join::SettledFacts,
     join_store::{
         BasisFor, Bytes, DocumentJoinState, GlobalJoinReads, IndexedJoinStore, JoinFacts,
@@ -46,6 +47,8 @@ pub(super) struct MemoryJoinStore<'a> {
     unread: std::cell::RefCell<BTreeMap<String, bool>>,
     /// [`JoinFacts::ambient_ranges`] by path, once parsed.
     ambient: std::cell::RefCell<BTreeMap<String, std::rc::Rc<[std::ops::Range<usize>]>>>,
+    /// [`JoinFacts::function_constants`] by document, once read.
+    constants: std::cell::RefCell<BTreeMap<native::DocumentKey, std::rc::Rc<FunctionConstants>>>,
 }
 
 impl<'a> MemoryJoinStore<'a> {
@@ -63,6 +66,7 @@ impl<'a> MemoryJoinStore<'a> {
             captured: sources,
             unread: Default::default(),
             ambient: Default::default(),
+            constants: Default::default(),
         }
     }
 
@@ -156,6 +160,30 @@ impl JoinFacts for MemoryJoinStore<'_> {
             .borrow_mut()
             .insert(document.path.clone(), ranges.clone());
         Ok(ranges)
+    }
+
+    fn function_constants(
+        &self,
+        document: &native::DocumentKey,
+    ) -> Result<std::rc::Rc<FunctionConstants>> {
+        if let Some(constants) = self.constants.borrow().get(document) {
+            return Ok(constants.clone());
+        }
+        let source = self
+            .bytes_of(document)?
+            .context("missing constant source")?;
+        let declarations = self.measured.by_document.get(document);
+        let references = self.measured.native.references.iter();
+        let constants = std::rc::Rc::new(super::function_constants(
+            document,
+            declarations.cloned().unwrap_or_default(),
+            references.filter(|reference| *reference.document == *document),
+            &source,
+        )?);
+        self.constants
+            .borrow_mut()
+            .insert(document.clone(), constants.clone());
+        Ok(constants)
     }
 
     fn captured_with(&self, caller: &native::DocumentKey, path: &str) -> Result<bool> {
@@ -424,6 +452,7 @@ impl<'a> IndexedJoinStore for MemoryJoinStore<'a> {
             captured: self.captured,
             unread: Default::default(),
             ambient: Default::default(),
+            constants: Default::default(),
         })
     }
 

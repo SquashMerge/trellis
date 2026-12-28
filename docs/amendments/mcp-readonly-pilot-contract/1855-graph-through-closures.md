@@ -48,6 +48,8 @@ its text. No edge or row names the place that calls it: that call goes through a
 is the `functionValues` limit. So a caller above the step may never run the closure, and a
 `complete` answer doesn't claim that it does.
 
+*Amended by [#2016: a call to a `const` that holds a function](../contract-v1/2016-const-functions.md): eligible plain calls can name the `const` as their proved target; the containment step from that variable to the closure is still not a call.*
+
 - **Callers.** When the walk reaches a closure, or starts at one, it also admits the closure's
   nearest named function, at the closure's depth, and goes on to that function's callers.
 - **Callees.** A function's calls are its own and those of the closures it is the nearest named

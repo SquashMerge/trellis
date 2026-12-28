@@ -55,15 +55,10 @@ pub(crate) fn around_unnamed_functions(
     if !declarations.iter().any(is_unnamed_function) {
         return found;
     }
-    let mut ordered: Vec<&Declaration> = declarations.iter().collect();
-    ordered.sort_by_key(|d| (d.range.start, std::cmp::Reverse(d.range.end), depth(d)));
+    let ordered = outermost_first(declarations.iter().collect());
     let mut around: Vec<&Declaration> = Vec::new();
     for declaration in ordered {
-        while around.last().is_some_and(|last| {
-            last.range.end < declaration.range.end || depth(last) >= depth(declaration)
-        }) {
-            around.pop();
-        }
+        leave(&mut around, declaration);
         if !is_unnamed_function(declaration) {
             if counts(&declaration.kind) {
                 around.push(declaration);
@@ -91,6 +86,57 @@ fn depth(declaration: &Declaration) -> usize {
     } else {
         declaration.ancestors.len() + 1
     }
+}
+
+/// Declarations by position, each before those in it.
+fn outermost_first(mut declarations: Vec<&Declaration>) -> Vec<&Declaration> {
+    declarations.sort_by_key(|d| (d.range.start, std::cmp::Reverse(d.range.end), depth(d)));
+    declarations
+}
+
+/// Leaves in `around` only the declarations around `next`, the one that follows them.
+fn leave(around: &mut Vec<&Declaration>, next: &Declaration) {
+    while around
+        .last()
+        .is_some_and(|last| last.range.end < next.range.end || depth(last) >= depth(next))
+    {
+        around.pop();
+    }
+}
+
+/// #2016: the file-level `const`s of a JavaScript or TypeScript document whose whole value is an
+/// arrow function or an unnamed `function` expression. TypeScript can make a property of a
+/// `const` in a namespace, so none of those counts.
+pub(crate) fn function_constants<'a>(
+    declarations: Vec<&'a Declaration>,
+    source: &[u8],
+) -> Vec<&'a Declaration> {
+    let mut around: Vec<&Declaration> = Vec::new();
+    let mut found = Vec::new();
+    for declaration in outermost_first(declarations) {
+        leave(&mut around, declaration);
+        if is_closure(declaration)
+            && let Some((&holder, outside)) = around.split_last()
+            && holder.is_js_const()
+            && has_simple_name(source, holder)
+            && holder.ancestors.iter().all(|key| key.kind != "namespace")
+            && may_name_value(outside, holder, declaration)
+            && is_whole_value(source, holder, declaration)
+        {
+            found.push(holder);
+        }
+        around.push(declaration);
+    }
+    found
+}
+
+/// Whether `declaration` is named by an identifier, not by a pattern such as `{ a, b }`.
+fn has_simple_name(source: &[u8], declaration: &Declaration) -> bool {
+    declaration
+        .name_range
+        .as_ref()
+        .and_then(|name| source.get(name.start))
+        .is_some_and(|first| !matches!(first, b'{' | b'['))
 }
 
 /// Whether `holder` may be the file- or class-level variable or field that `closure` is the
@@ -168,11 +214,11 @@ impl Closures {
         declarations: impl IntoIterator<Item = &'a Declaration>,
         source: ReadSource<'_, '_>,
     ) -> Result<Self> {
-        let mut ordered: Vec<&Declaration> = declarations.into_iter().collect();
+        let ordered: Vec<&Declaration> = declarations.into_iter().collect();
         if !ordered.iter().any(|declaration| is_closure(declaration)) {
             return Ok(Self::default());
         }
-        ordered.sort_by_key(|d| (d.range.start, std::cmp::Reverse(d.range.end), depth(d)));
+        let ordered = outermost_first(ordered);
         // The declarations around the current one, outermost first.
         let mut around: Vec<&Declaration> = Vec::new();
         let mut closures = BTreeMap::new();
@@ -195,11 +241,7 @@ impl Closures {
             ))
         };
         for declaration in ordered {
-            while around.last().is_some_and(|last| {
-                last.range.end < declaration.range.end || depth(last) >= depth(declaration)
-            }) {
-                around.pop();
-            }
+            leave(&mut around, declaration);
             if is_closure(declaration) {
                 let (closure, holders) = Self::resolve(declaration, &around, &mut names_value)?;
                 for holder in holders {

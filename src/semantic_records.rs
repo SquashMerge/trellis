@@ -684,6 +684,16 @@ pub fn language_order(language: &str) -> Option<usize> {
     LANGUAGE_ORDER.iter().position(|name| *name == language)
 }
 
+/// Whether a call's `direct` to a declaration of this kind rests on facts outside its syntax ID,
+/// so that it holds only for the text it was found with: a method's `impl` and modifiers (#557), and
+/// that a variable is a `const` holding a function (#2016). SQL reads it as [`TEXT_BOUND_SQL`].
+pub(crate) fn text_bound(kind: &str) -> bool {
+    matches!(kind, "method" | "variable")
+}
+
+/// [`text_bound`] of a `kind` column.
+pub(crate) const TEXT_BOUND_SQL: &str = "kind IN ('method','variable')";
+
 /// The languages whose code can use a declaration written in `language` by name. JavaScript and
 /// TypeScript are one language here (#2005).
 pub(crate) fn language_group(language: &str) -> &'static [&'static str] {

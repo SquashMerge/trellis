@@ -7,7 +7,7 @@
 //! r's dispatch (#1279, Decision 0021 D1 as amended 2026-11-21).
 use super::*;
 use crate::native_records::DocumentKey;
-use crate::semantic_records as sem;
+use crate::semantic_records::{self as sem, TEXT_BOUND_SQL};
 use std::cell::RefCell;
 
 /// The provenance IDs of `coverage`'s own tuple: the rows the tuple owns in `publication`.
@@ -32,7 +32,7 @@ pub(in crate::store) fn owned_provenance<'a>(
 /// an own symbol row declares in it ([`TARGET_DECLARATION`]).
 pub(in crate::store) type TargetFlags = u8;
 /// A call binding's declared target. Its dependency term reads the target's declaration status,
-/// method included; whether the document changed since the capture is read at read time
+/// text-bound included; whether the document changed since the capture is read at read time
 /// instead, for a capture-bound call ([`capture_bound`], #1279).
 pub(in crate::store) const TARGET_CALL: TargetFlags = 1;
 /// An own symbol row's declaration. Such a declaration in another document comes from the
@@ -137,12 +137,13 @@ pub(in crate::store) struct DependencyRecord {
 }
 
 /// Whether a batch-written call binding of the tuple of `own_language`/`own_path` is
-/// capture-bound (#1279): a `direct` call whose declared target is a `method` declaration of
-/// another document D at `revision`. Its dispatch then holds only while D's content is unchanged
-/// since the capture: #557 makes it `unknown` otherwise, because the facts behind a method's
-/// `direct` (its `impl`'s bases, its modifiers) are outside its syntax ID. The payload keeps the
-/// `direct`; every read applies the demotion ([`PayloadProjection::dispatch`]). D's term records
-/// the target's declaration status, so the method status read here holds at every revision that
+/// capture-bound (#1279): a `direct` call whose declared target is a `method` or, for a function
+/// `const`, a `variable` declaration ([`crate::semantic_records::text_bound`]) of another
+/// document D at `revision`. Its dispatch then holds only while D's content is unchanged
+/// since the capture: #557 makes it `unknown` otherwise, because the facts behind the `direct` (a
+/// method's `impl` bases and modifiers, a `const`'s value) are outside its syntax ID. The payload
+/// keeps the `direct`; every read applies the demotion ([`PayloadProjection::dispatch`]). D's term records
+/// the target's declaration status, so the kind read here holds at every revision that
 /// names the payload. A call into its own document is never bound: a settled document is
 /// unchanged since the capture.
 pub(in crate::store) fn capture_bound(
@@ -170,7 +171,7 @@ pub(in crate::store) fn capture_bound(
         super::id_codec::encode_sid(syntax_id).context("invalid semantic call target ID")?;
     Ok(db
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM revision_documents d JOIN native_version_declarations v ON v.vid=d.vid WHERE d.revision_id=?1 AND d.language=?2 AND d.path=?3 AND v.syntax_id=?4 AND v.kind='method')",
+            &format!("SELECT EXISTS(SELECT 1 FROM revision_documents d JOIN native_version_declarations v ON v.vid=d.vid WHERE d.revision_id=?1 AND d.language=?2 AND d.path=?3 AND v.syntax_id=?4 AND v.{TEXT_BOUND_SQL})"),
         )?
         .query_row(
             params![revision, document.language, document.path, syntax_id],
@@ -255,7 +256,7 @@ pub(in crate::store) const TERM_LOOKUP_BOUND: usize = 200_000;
 ///
 /// - whether D is present (`retarget` keeps a target only when `doc_row(N, D)` exists);
 /// - for each targeted syntax ID of D, the declaration status the settlement reads
-///   (`declaration_status`: none, or named, name matches, method), which is read by `retarget`,
+///   (`declaration_status`: none, or named, name matches, text-bound), which is read by `retarget`,
 ///   `check_row`'s `known` and `rejoined_dispatch`;
 /// - only when an own symbol row declares in D (#863), whether D's content hash equals its hash
 ///   at the capture. An own symbol with no captured exact definition in its document takes the
@@ -265,10 +266,10 @@ pub(in crate::store) const TERM_LOOKUP_BOUND: usize = 200_000;
 ///   always settles through FULL. It compares content hashes, not versions: a config-only
 ///   change keeps the bytes and the declaration.
 ///
-/// A call bound to a method of D also depends on D being unchanged since the capture (#557):
-/// the destination row's declared target is cleared for a changed D (`staged/witness.rs`
+/// A `direct` call to a method or variable of D also depends on D being unchanged since the
+/// capture (#557): the destination row's declared target is cleared for a changed D (`staged/witness.rs`
 /// `reused_source`, FULL's `StagedSide::unchanged`), and `rejoined_dispatch` then turns a
-/// captured `Direct` call on a method into `Unknown`. That is not in the term (Decision 0021 D4
+/// captured `Direct` call on one into `Unknown`. That is not in the term (Decision 0021 D4
 /// as amended 2026-11-21, #1279): the settlement keeps the `Direct`, the writer marks the row
 /// capture-bound ([`capture_bound`]) and every read applies the demotion while D differs from
 /// the capture ([`PayloadProjection::dispatch`]), so a first edit of D or its revert leaves the
@@ -298,7 +299,7 @@ pub(in crate::store) fn dependency_term(
     for (syntax_id, flags) in targets {
         let status: Option<(bool, bool, bool)> = match &current {
             Some((vid, _)) => db
-                .prepare_cached("SELECT name_start IS NOT NULL,name_start IS NOT NULL AND name IS NOT NULL,kind='method' FROM native_version_declarations WHERE vid=?1 AND syntax_id=?2")?
+                .prepare_cached(&format!("SELECT name_start IS NOT NULL,name_start IS NOT NULL AND name IS NOT NULL,{TEXT_BOUND_SQL} FROM native_version_declarations WHERE vid=?1 AND syntax_id=?2"))?
                 .query_row(params![vid, syntax_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .optional()?,
             None => None,
@@ -1719,13 +1720,14 @@ mod tests {
         assert!(not_direct.is::<SelectedIntegrity>(), "{not_direct:#}");
     }
 
-    /// Only a `direct` call whose declared target is a `method` of another document is
-    /// capture-bound.
+    /// Only a `direct` call whose declared target is a `method` or `variable` of another document
+    /// is capture-bound.
     #[test]
-    fn only_a_direct_method_call_into_another_document_is_capture_bound() {
+    fn only_a_direct_text_bound_call_into_another_document_is_capture_bound() {
         let db = bound_call(false, None);
         db.execute("INSERT INTO native_version_declarations(vid,syntax_id,kind,role,name,lookup_key,key_signature_present,key_ordinal,start_byte,end_byte,name_start,name_end) VALUES(1,?1,'method','production','m','m',0,0,0,10,1,2)", [vec![7u8; 16]]).unwrap();
         db.execute("INSERT INTO native_version_declarations(vid,syntax_id,kind,role,name,lookup_key,key_signature_present,key_ordinal,start_byte,end_byte,name_start,name_end) VALUES(1,?1,'function','production','f','f',0,0,0,10,1,2)", [vec![8u8; 16]]).unwrap();
+        db.execute("INSERT INTO native_version_declarations(vid,syntax_id,kind,role,name,lookup_key,key_signature_present,key_ordinal,start_byte,end_byte,name_start,name_end) VALUES(1,?1,'variable','production','v','v',0,0,0,10,1,2)", [vec![9u8; 16]]).unwrap();
         let call = |sid: u8, path: &str, dispatch: sem::Dispatch| sem::CallBinding {
             call_id: None,
             join: anchor("a.js", sem::JoinKind::Callee),
@@ -1746,6 +1748,11 @@ mod tests {
             capture_bound(&db, "same", "javascript", own, &binding).unwrap()
         };
         assert!(bound(call(7, "d.js", sem::Dispatch::Direct), "a.js"));
+        assert!(bound(call(9, "d.js", sem::Dispatch::Direct), "a.js"));
+        assert!(
+            !bound(call(9, "d.js", sem::Dispatch::Unknown), "a.js"),
+            "an ordinary binding to a variable (#2016)"
+        );
         assert!(
             !bound(call(7, "d.js", sem::Dispatch::Direct), "d.js"),
             "own document"

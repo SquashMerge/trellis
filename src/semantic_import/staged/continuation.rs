@@ -495,7 +495,7 @@ impl JoinContinuation {
     fn step_witness_targets(&mut self, join: &StagedJoin<'_>) -> Result<()> {
         let conn = join.conn();
         let mut statement = conn.prepare_cached(
-            "SELECT rowid,rev,language,path,syntax_id,n,named,name_ok,method \
+            "SELECT rowid,rev,language,path,syntax_id,n,named,name_ok,text_bound \
             FROM witness_target_status WHERE rowid>?1 ORDER BY rowid LIMIT 128",
         )?;
         let mut rows = statement.query([self.last])?;

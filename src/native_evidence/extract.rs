@@ -355,6 +355,15 @@ fn header_with_witnesses(
             _ => {}
         }
     }
+    // #2016: the `const` of a declarator is the keyword of the declaration directly around it.
+    if n.kind() == "variable_declarator"
+        && matches!(f.language.as_str(), "javascript" | "typescript")
+        && let Some(around) = n.parent().filter(|p| p.kind() == "lexical_declaration")
+    {
+        let mut cursor = around.walk();
+        let keyword = around.children(&mut cursor).find(|c| c.kind() == "const");
+        modifier_tokens.extend(keyword.and_then(|node| Some((node, from(node)?))));
+    }
     modifier_tokens.sort_by_key(|(node, _)| (node.start_byte(), node.end_byte()));
     let modifiers = modifier_tokens
         .into_iter()
