@@ -406,16 +406,24 @@ pub(super) fn build_join_index<S: IndexedJoinStore>(
     store: &S,
 ) -> Result<S::Index> {
     let mut index = store.new_index();
+    let mut rows = Vec::new();
     for claim in store.claims() {
         let claim = claim?;
         let mut operation = store.operation()?;
-        if let Some((range, row)) =
-            discover_join_claim(admitted_encoding, store, &mut index, &claim, &mut operation)?
-        {
-            index.put_type_use(&row.document, range.start, range.end, &row.symbol)?;
-            mark_uncertain_place(store, &mut index, &row, &range)?;
-            index.put_occurrence(row)?;
-        }
+        rows.extend(discover_join_claim(
+            admitted_encoding,
+            store,
+            &mut index,
+            &claim,
+            &mut operation,
+        )?);
+    }
+    // Which names are uncertain depends on every definition.
+    store.record_split_names(&index);
+    for (range, row) in rows {
+        index.put_type_use(&row.document, range.start, range.end, &row.symbol)?;
+        mark_uncertain_place(store, &mut index, &row, &range)?;
+        index.put_occurrence(row)?;
     }
     Ok(index)
 }

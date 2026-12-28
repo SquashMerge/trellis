@@ -2283,6 +2283,7 @@ mod reservation_tests {
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             unread: Default::default(),
             proofs: Default::default(),
+            incomplete_names: Default::default(),
             timer: RefCell::new(crate::diagnostic_markers::PhaseTimer::new("join")),
             delta_scan: Default::default(),
         }
@@ -2552,6 +2553,7 @@ mod reservation_tests {
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             unread: Default::default(),
             proofs: Default::default(),
+            incomplete_names: Default::default(),
             timer: RefCell::new(crate::diagnostic_markers::PhaseTimer::new("join")),
             delta_scan: Default::default(),
         };

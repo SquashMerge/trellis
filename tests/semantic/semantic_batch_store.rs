@@ -942,6 +942,10 @@ impl World {
             .iter()
             .flat_map(|inventory| inventory.artifact_hashes.clone())
             .collect();
+        merged.lost_definitions = inventories
+            .iter()
+            .flat_map(|inventory| inventory.lost_definitions.clone())
+            .collect();
         let mut seen = std::collections::BTreeSet::new();
         merged.exclusions = inventories
             .iter()
@@ -1071,7 +1075,7 @@ impl World {
 }
 
 /// The per-language claim tallies of a report, by language name.
-fn report_tallies(report: &Value) -> std::collections::BTreeMap<String, [u64; 6]> {
+pub(crate) fn report_tallies(report: &Value) -> std::collections::BTreeMap<String, [u64; 6]> {
     report["languages"]
         .as_array()
         .unwrap()
@@ -1093,7 +1097,11 @@ fn report_tallies(report: &Value) -> std::collections::BTreeMap<String, [u64; 6]
         .collect()
 }
 
-fn assert_same_publication(staged: &SemanticPublication, memory: &SemanticPublication, case: &str) {
+pub(crate) fn assert_same_publication(
+    staged: &SemanticPublication,
+    memory: &SemanticPublication,
+    case: &str,
+) {
     assert_eq!(staged.coverage, memory.coverage, "{case}: coverage");
     assert_eq!(staged.provenance, memory.provenance, "{case}: provenance");
     assert_eq!(staged.symbols, memory.symbols, "{case}: symbols");
