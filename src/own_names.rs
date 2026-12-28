@@ -650,8 +650,8 @@ fn javascript(external: &External, own: &Own, called: &str, packages: &Packages)
         }
         let constructor = usize::from(names[names.len() - 1].name == "<constructor>");
         let kind = match names[first].suffix {
-            suffix if suffix == Suffix::Type => "type",
-            suffix if suffix == Suffix::Method => "function",
+            Suffix::Type => "type",
+            Suffix::Method => "function",
             _ => "variable",
         };
         return same_name
