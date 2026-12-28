@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import select
 import shutil
@@ -486,6 +487,7 @@ class Asker:
             self.marked(row["callId"], row, in_macro(self.sources[path], row["range"]), caller)
             rows[row["callId"]] = {"place": token(path, row["calleeRange"], row["calleeText"], self.sources),
                                    "binding": row["bindingMatch"], "reason": row["boundaryReason"], "call": row["callId"],
+                                   "group": self.group("incoming_call", row),
                                    "caller": caller}
         return tags
 
@@ -567,6 +569,18 @@ class Asker:
             return "import" if kind == "use" and row["use"] == "import" else kind
         return row["bindingMatch"] if row["bindingMatch"] == "boundHere" or row["boundaryReason"] == "dispatch" else "noTarget"
 
+    def position(self, symbol, kind, row, documents):
+        """Where a row belongs in the list: its group, and its place in the group. A later row's is never lower."""
+        path = (row if kind != "incoming_call" else documents[row["doc"]])["document"]["path"]
+        group, at = self.group(kind, row), (path, row["range"]["start"], row["range"]["end"])
+        if kind in ("incoming_call", "use"):
+            at = (row["callerRole"] == "test", *at)
+        if kind == "incoming_call":
+            # The function's own file comes first, then the others of its directory.
+            own, there = self.asked[symbol], posixpath.dirname
+            at = (at[0], 0 if path == own else 1 if there(path) == there(own) else 2, *at[1:], row["callId"])
+        return ORDER.index(group), at
+
     @staticmethod
     def counted(symbol, tags, meta):
         said = {tag: meta["bindingMatches"][tag] for tag in compare.BINDINGS}
@@ -603,12 +617,14 @@ class Asker:
         after = page["nextOffset"]
         if page["offset"] != offset or after is not None and (after != offset + size or not size):
             raise Broken(f"a page of {size} rows from {page['offset']} to {after}, asked for {offset}")
+        if after is not None and after >= page["total"]:
+            raise Broken(f"a page that goes on at {after}, after the last of {page['total']} rows")
         return after
 
     def callers(self, symbol):
         """Who calls one function, from every page of its section."""
         rows, made, references, uses, pages = {}, {}, {}, {}, self.explored(symbol, "callers", limit=PAGE)
-        whole, last, more = None, 0, None
+        whole, last, more = None, (0, ()), None
         offset, section = next(pages)
         while True:
             native, tagged = section["meta"]["native"], section["rows"]
@@ -624,13 +640,13 @@ class Asker:
             self.produced_calls(symbol, producer_calls, cited, made)
             self.references(symbol, others, cited, references)
             self.used(elsewhere, uses)
-            groups = [last, *(ORDER.index(self.group(t["type"], t["row"])) for t in tagged)]
-            if groups != sorted(groups):
-                raise Broken(f"{symbol}: rows out of order: {[ORDER[i] for i in groups]}")
+            order = [last, *(self.position(symbol, t["type"], t["row"], native["documents"]) for t in tagged)]
+            if order != sorted(order):
+                raise Broken(f"{symbol}: rows out of order: {[(ORDER[group], *at) for group, at in order]}")
             # `truncated` is about the calls and the producer's rows, and no use comes before one of those.
-            if more is not None and more != (len(groups) > 1 and groups[1] < ORDER.index("use")):
+            if more is not None and more != (len(order) > 1 and order[1][0] < ORDER.index("use")):
                 raise Broken(f"the page before {offset} says {'there are more calls' if more else 'nothing follows'}, and it has {tagged[:1]}")
-            last, more = groups[-1], completeness["truncated"]
+            last, more = order[-1], completeness["truncated"]
             whole = self.steady(whole, meta, section["page"]["total"])
             after = self.following(offset, section["page"], len(tagged))
             if after is None:
@@ -650,6 +666,10 @@ class Asker:
         if (completeness["boundSites"], completeness["unprovenSites"]) != (bound, len(rows) - bound):
             raise Broken(f"{symbol}: the answer counts {completeness['boundSites']} bound calls and {completeness['unprovenSites']} unproven "
                          f"ones, but its pages hold {bound} and {len(rows) - bound}")
+        # The calls that prove nothing, by why (#1946). One that names a function, and isn't in that group for a dispatch, is `stale`.
+        kinds = collections.Counter(row["group"] if row["group"] == row["binding"] else "stale" for row in rows.values() if row["binding"] != "boundHere")
+        if completeness.get("unprovenBindings") != (dict(kinds) or None):
+            raise Broken(f"{symbol}: its unproven calls are {dict(kinds)}, and it says {completeness.get('unprovenBindings')}")
         if causes.keys() - CAUSES or len(causes) != len(completeness["causes"]) or sum(causes.values()) != completeness["gapDocuments"]:
             raise Broken(f"{symbol}: {completeness['gapDocuments']} documents with gaps, and causes {causes}")
         includes = completeness["unverifiedIncludes"]

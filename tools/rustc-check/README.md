@@ -177,10 +177,13 @@ and from the causes that the answer gives for its files, so no page can say it o
 
 `gaps` wins over `listed`, and without a reason the status is `complete`. The reasons come in this order, and their numbers
 are there only with them. A list can have other reasons too, but not here: the check asks about named functions, at one
-pin and without `paths`. A cause that the table doesn't have stops the run.
+pin and without `paths`. `unprovenBindings` must count the unproven calls by what their rows say (#1946), and is left out when
+there are none. A cause that the table doesn't have stops the run.
 
 The rows come in seven groups: proven calls, producer calls, calls that point here, calls without a target, calls that point
-elsewhere, producer references, and other uses with imports last. `truncated` says whether a row of the first six follows,
+elsewhere, producer references, and other uses with imports last. Within a group, the calls that Trellis measured go by role,
+nearness to the function's own file, path and position; producer rows by path and position; other uses by role, path and
+position. `page.nextOffset` must lead to a row. `truncated` says whether a row of the first six follows,
 so it is false on a page that only other uses follow.
 
 Another use (#1966) has no evidence of its own on the page. The check holds it to its file's bytes and to its innermost
