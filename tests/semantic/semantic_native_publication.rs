@@ -111,10 +111,7 @@ fn run(home: &Path, args: &[&str]) -> Value {
 fn caught_up(store: &trellis::store::Store, reply: &Value) -> trellis::model::IndexPin {
     let native: trellis::model::IndexPin =
         serde_json::from_value(reply["publishedRevision"].clone()).unwrap();
-    trellis::testing::wait_until("semantic catch-up", || {
-        !store.semantic_catch_up_pending_for_tests().unwrap()
-    });
-    let head = store.index_baseline().unwrap();
+    let head = trellis::testing::wait_until_caught_up(store);
     assert_eq!(head.index_generation, native.index_generation);
     assert!(head.index_revision >= native.index_revision);
     head
