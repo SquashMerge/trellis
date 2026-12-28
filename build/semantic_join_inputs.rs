@@ -32,6 +32,7 @@
 ///   destination check, moved out of `semantic_batch`.
 /// - `batch_descriptor`: the batch descriptor and page grammar and the source-manifest hash,
 ///   moved out of `semantic_batch`.
+/// - `closures`: which JavaScript and TypeScript `const`s hold a function (#2016).
 /// - `expansions`: the rust-analyzer expansion sidecar and its validator (#1690), which staged
 ///   admission runs and whose accepted records the slices after the reader settle.
 /// - `producer_pin`: the checked-in producer pin and its registry, whose identity the stored
@@ -48,6 +49,7 @@
 /// selection).
 pub const JOIN_MODULES: &[&str] = &[
     "src/batch_descriptor.rs",
+    "src/closures.rs",
     "src/expansions.rs",
     "src/indexer_ts.rs",
     "src/measured_parse.rs",
