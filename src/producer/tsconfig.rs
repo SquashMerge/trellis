@@ -998,14 +998,20 @@ fn resolve_root(
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for ((place, bytes), key) in supplied.into_iter().zip(&keys) {
         let path = chain.read_at(&place);
-        let same = |other: &str| other.to_lowercase() == *key;
+        // A name with other characters can stand for this one, as `\u{17f}` can for `s`.
+        let same = |other: &str| {
+            let other = other.to_lowercase();
+            let mut names = other.split('/').zip(key.split('/'));
+            other.split('/').count() == key.split('/').count()
+                && names.all(|(other, name)| other == name || !other.is_ascii())
+        };
         let captured = inputs.config.iter().chain(&inputs.dependencies);
         let mut captured = captured.filter(|file| same(&file.path)).peekable();
         let conflict = if path == place.path {
             None
         } else if !path.is_ascii() {
             Some("the name has characters that a volume can spell in more than one way")
-        } else if keys.iter().filter(|other| *other == key).count() > 1 {
+        } else if keys.iter().filter(|other| same(other)).count() > 1 {
             Some("another one of them belongs")
         } else if captured.peek().is_some() {
             if captured.all(|file| file.path == path && file.bytes == bytes) {

@@ -1200,6 +1200,21 @@ fn a_moved_preset_that_a_volume_can_take_for_another_file_is_not_generated() {
     assert_eq!(rules.generated, ts_rules().generated);
     let reason = &rules.omit.last().unwrap().reason;
     assert!(reason.contains(decomposed), "{reason}");
+
+    // The captured config, or its folder, has a long s, which a volume can take for an s.
+    write(dir.path(), &format!("{preset}/tsconfig.s.json"), b"{}");
+    write(dir.path(), &at, br#"{"extends":"./tsconfig.s.json"}"#);
+    let root: &[u8] = br#"{"extends":"preset"}"#;
+    for (captured, falls_back) in [
+        ("vendor/deps/preset/tsconfig.\u{17f}.json", true),
+        ("vendor/dep\u{17f}/preset/tsconfig.s.json", true),
+        ("vendor/other/preset/tsconfig.\u{17f}.json", false),
+    ] {
+        let files: [(&str, &[u8]); 2] = [("tsconfig.json", root), (captured, b"{}")];
+        let (rules, _) = worktree_of(&files, dir.path());
+        let generated = rules.generated == ts_rules().generated;
+        assert_eq!(generated, falls_back, "{captured}");
+    }
 }
 
 /// #808 review: a symlink whose real target is outside the checkout's `node_modules` is
