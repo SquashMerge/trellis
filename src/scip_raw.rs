@@ -290,6 +290,8 @@ pub struct CapturedScipInventory {
     pub exclusions: Vec<Exclusion>,
     /// Documents the decoder admitted under a per-document cap ([`DocumentCap`]).
     pub capped_documents: CappedDocuments,
+    /// Names whose definition the decoder dropped ([`ClaimSink::lost_definition`]).
+    pub lost_definitions: BTreeSet<String>,
     pub claims: Vec<CapturedClaim>,
 }
 impl CapturedScipInventory {
@@ -1176,6 +1178,13 @@ pub trait ClaimSink {
     fn begin_document(&mut self, doc: &UnitDocument<'_>) -> Result<(), ScipCaptureError>;
     fn claim(&mut self, claim: CapturedClaim) -> Result<(), ScipCaptureError>;
     fn end_document(&mut self) -> Result<(), ScipCaptureError>;
+    /// The document defines `symbol`, but the decoder dropped the record (#1995): the document is
+    /// over a limit, has an invalid range or wasn't read. Another document's definition of the
+    /// name would look like the only one. Only names that [`may_define_code`] accepts, except the
+    /// document's own.
+    fn lost_definition(&mut self, _symbol: &str) -> Result<(), ScipCaptureError> {
+        Ok(())
+    }
     /// A document the resolver skipped (a delta's base copy of a document it does not
     /// inherit, #1416): the non-local symbols its claims would have given presence to, each with
     /// whether they define it, or `None` when they were not read (a capped document). It
@@ -1216,11 +1225,16 @@ pub struct VecSink {
     claims: Vec<CapturedClaim>,
     paths: BTreeSet<String>,
     capped: CappedDocuments,
+    lost: BTreeSet<String>,
 }
 impl VecSink {
     /// The documents admitted under a per-document cap so far.
     pub fn capped_documents(&self) -> &CappedDocuments {
         &self.capped
+    }
+    /// The names whose definition was dropped so far.
+    pub fn lost_definitions(&self) -> &BTreeSet<String> {
+        &self.lost
     }
     pub fn finish(mut self) -> Result<Vec<CapturedClaim>, ScipCaptureError> {
         self.claims.sort_by(|a, b| {
@@ -1264,6 +1278,10 @@ impl ClaimSink for VecSink {
         Ok(())
     }
     fn end_document(&mut self) -> Result<(), ScipCaptureError> {
+        Ok(())
+    }
+    fn lost_definition(&mut self, symbol: &str) -> Result<(), ScipCaptureError> {
+        self.lost.insert(symbol.to_owned());
         Ok(())
     }
 }
@@ -1348,6 +1366,49 @@ fn unresolved_module_marker(
     };
     module_roots::typescript_module_path(&symbol).is_some()
         && !artifact.module_roots.names_document(&symbol, path)
+}
+
+/// Whether scip-typescript's `symbol` can define code that Trellis measures (#1995). A quoted
+/// module (`declare module "x"`) can't, since its record includes the quotation marks. A name with
+/// a `Meta` part follows #1979. A name that doesn't parse can: one name too many costs a target,
+/// one too few leaves a wrong one.
+pub(crate) fn may_define_code(symbol: &str) -> bool {
+    may_define_code_beside(symbol, |_| false)
+}
+
+fn may_define_code_beside(symbol: &str, file: impl FnOnce(&types::Symbol) -> bool) -> bool {
+    use types::descriptor::Suffix;
+    if !symbol.starts_with("scip-typescript ") {
+        return false;
+    }
+    let Ok(parsed) = scip::symbol::parse_symbol(symbol) else {
+        return true;
+    };
+    let quoted = parsed.descriptors.last().is_some_and(|last| {
+        last.suffix.enum_value() == Ok(Suffix::Package)
+            && last.name.len() >= 2
+            && ['"', '\'']
+                .iter()
+                .any(|mark| last.name.starts_with(*mark) && last.name.ends_with(*mark))
+    });
+    let made_up = parsed
+        .descriptors
+        .iter()
+        .any(|part| part.suffix.enum_value() == Ok(Suffix::Meta));
+    !quoted && !made_up && !file(&parsed)
+}
+
+/// Whether dropping `o` from the document at `path` loses the definition of a name that can
+/// define code there. The document's own name can't: its record has an empty range.
+fn loses_definition(
+    artifact: &AuthenticatedArtifact<'_>,
+    path: &str,
+    o: &types::Occurrence,
+) -> bool {
+    o.symbol_roles & 1 != 0
+        && may_define_code_beside(&o.symbol, |symbol| {
+            artifact.module_roots.names_document(symbol, path)
+        })
 }
 
 /// Whether a definition occurrence of `symbol` has the shape of a pinned producer's raw
@@ -1758,7 +1819,8 @@ fn java_document(
 /// [`DocumentCap::Document`] it also validates every symbol, one at a time, and keeps no
 /// occurrence and no symbol. A document with an invalid range ([`range_problem`]) is admitted
 /// that way under [`DocumentCap::InvalidRange`] whatever its cap, which it returns. No
-/// occurrence becomes a claim here; the caller decodes the kept unit as usual.
+/// occurrence becomes a claim here; the caller decodes the kept unit as usual. The names of the
+/// definitions it drops go to `lost` (#1995), charged to the batch live budget with the unit.
 #[allow(clippy::too_many_arguments)]
 fn cap_document(
     bytes: &mut Vec<u8>,
@@ -1769,6 +1831,7 @@ fn cap_document(
     cap: DocumentCap,
     limits: &BatchLimits,
     traversed: &mut usize,
+    lost: &mut Vec<String>,
     cancel: &CancelFlag,
 ) -> Result<DocumentCap, ScipCaptureError> {
     let mut cap = cap;
@@ -1876,6 +1939,16 @@ fn cap_document(
                 }
                 positions.clear();
             }
+            if !keep_definitions && loses_definition(artifact, path, &o) {
+                if lost.is_empty() {
+                    held = held.max(bytes.len() as u64);
+                }
+                held = held.saturating_add((o.symbol.len() + RETAINED_STRING_OVERHEAD) as u64);
+                if held > limits.unit_expansion_bytes {
+                    return Err(limit("unit expansion"));
+                }
+                lost.push(o.symbol);
+            }
             keep_definitions && o.symbol_roles & 1 != 0
         } else if number == 3 && excluded {
             *traversed += 1;
@@ -1976,6 +2049,8 @@ pub(crate) struct ScipDecodeContinuation<R> {
     /// The presence symbols of the document the resolver last skipped; `None` when its
     /// claims were not read.
     skipped: Option<Vec<(String, bool)>>,
+    /// The names whose definition [`cap_document`] dropped from the current document (#1995).
+    lost: Vec<String>,
 }
 
 impl<R: Read> ScipDecodeContinuation<R> {
@@ -2003,6 +2078,7 @@ impl<R: Read> ScipDecodeContinuation<R> {
             relationships: 0,
             traversed: 0,
             skipped: None,
+            lost: Vec::new(),
         })
     }
 
@@ -2188,6 +2264,9 @@ impl<R: Read> ScipDecodeContinuation<R> {
             wire_digest: &wire_digest,
             cap: cap.filter(|_| read),
         })?;
+        for symbol in std::mem::take(&mut self.lost) {
+            sink.lost_definition(&symbol)?;
+        }
         if read && !d.text.is_empty() && d.text.as_bytes() != source.bytes.as_ref() {
             return Err(invalid("document source binding"));
         }
@@ -2251,6 +2330,7 @@ impl<R: Read> ScipDecodeContinuation<R> {
                 over,
                 limits,
                 &mut self.traversed,
+                &mut self.lost,
                 cancel,
             )?);
             let d = types::Document::parse_from_bytes(&unit.bytes)
@@ -2287,7 +2367,9 @@ impl<R: Read> ScipDecodeContinuation<R> {
                             .map_err(|_| invalid("non-UTF8 source"))?,
                     )
                 };
-                let path = d.relative_path.clone();
+                let path = std::mem::take(&mut d.relative_path);
+                // Not live beside the names that `cap_document` collects.
+                drop(d);
                 cap = Some(cap_document(
                     &mut unit.bytes,
                     artifact,
@@ -2297,6 +2379,7 @@ impl<R: Read> ScipDecodeContinuation<R> {
                     DocumentCap::InvalidRange,
                     limits,
                     &mut self.traversed,
+                    &mut self.lost,
                     cancel,
                 )?);
                 d = types::Document::parse_from_bytes(&unit.bytes)
@@ -2340,6 +2423,8 @@ impl<R: Read> ScipDecodeContinuation<R> {
             }
             if read {
                 sink.claim(make_claim(artifact, d, &source.language, "occurrence", raw))?;
+            } else if loses_definition(artifact, &d.relative_path, o) {
+                sink.lost_definition(&o.symbol)?;
             }
         }
         if let Some(text) = text {
@@ -2484,6 +2569,7 @@ pub(crate) fn decode_authenticated_with(
         completion: input.completion,
         exclusions: input.exclusions.clone(),
         capped_documents: sink.capped_documents().clone(),
+        lost_definitions: sink.lost_definitions().clone(),
         claims: sink.finish()?,
     })
 }

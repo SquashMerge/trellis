@@ -22,7 +22,7 @@ use std::{
 
 pub(super) enum RawIndex<'a> {
     Borrowed(&'a InventoryIndex<'a>),
-    Owned(InventoryIndex<'a>),
+    Owned(Box<InventoryIndex<'a>>),
 }
 
 impl<'a> std::ops::Deref for RawIndex<'a> {
@@ -372,6 +372,15 @@ impl<'a> JoinStore for MemoryJoinStore<'a> {
             .contains(&claim.captured_proof_id))
     }
 
+    fn incomplete_name(&self, symbol: &str) -> Result<bool> {
+        Ok(self.raw.lost_definitions.contains(symbol)
+            || self
+                .raw
+                .split_names
+                .get()
+                .is_some_and(|names| names.contains(symbol)))
+    }
+
     fn occurrence_range(
         &self,
         claim: &CapturedClaim,
@@ -416,8 +425,11 @@ impl<'a> IndexedJoinStore for MemoryJoinStore<'a> {
         // counts.
         let mut raw = InventoryIndex::new(claims)?;
         raw.shared_information = shared;
+        // The captured join found these over all claims (#1995).
+        raw.lost_definitions = self.raw.lost_definitions;
+        raw.split_names = self.raw.split_names.clone();
         Ok(MemoryJoinStore {
-            raw: RawIndex::Owned(raw),
+            raw: RawIndex::Owned(Box::new(raw)),
             coordinates: self.coordinates,
             measured: self.measured,
             sources: self.sources,
@@ -428,6 +440,38 @@ impl<'a> IndexedJoinStore for MemoryJoinStore<'a> {
     }
 
     type Index = MemoryJoinIndex;
+
+    fn record_split_names(&self, index: &MemoryJoinIndex) {
+        self.raw.split_names.get_or_init(|| {
+            let mut documents: BTreeMap<&str, BTreeSet<(&str, &str)>> = BTreeMap::new();
+            for claim in self.raw.claims {
+                if claim.envelope.record_kind == "occurrence"
+                    && claim.envelope.raw["symbolRoles"].as_u64().unwrap_or(0) & 1 != 0
+                    && let Some(symbol) = claim.envelope.raw["symbol"].as_str()
+                    && crate::scip_raw::may_define_code(symbol)
+                {
+                    documents
+                        .entry(symbol)
+                        .or_default()
+                        .insert((&claim.language, &claim.envelope.relative_path));
+                }
+            }
+            documents
+                .into_iter()
+                .filter(|(symbol, documents)| {
+                    let supplied: BTreeSet<_> = index
+                        .declarations
+                        .get(&((*symbol).to_owned(), None))
+                        .into_iter()
+                        .flatten()
+                        .map(|(document, _)| (document.language.as_str(), document.path.as_str()))
+                        .collect();
+                    (1..documents.len()).contains(&supplied.len())
+                })
+                .map(|(symbol, _)| symbol.to_owned())
+                .collect()
+        });
+    }
 
     fn new_index(&self) -> MemoryJoinIndex {
         MemoryJoinIndex::default()

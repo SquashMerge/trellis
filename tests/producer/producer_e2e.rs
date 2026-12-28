@@ -707,6 +707,84 @@ fn scip_typescript_numbered_name_of_a_file_not_included_is_unproven_strict() {
     assert!(typescript_numbered_name_not_included(Availability::Required).is_some());
 }
 
+/// #1995: two packages without a name share the names of `src/index.ts`, and so do two with the
+/// same name. The import leaves the first pair's second file out, because it has too many symbols.
+/// Trellis can't measure `run` in the second pair's second file, which has a syntax error. In each
+/// pair both callers' calls stay in the list without a target, not only the wrong one.
+fn typescript_names_in_several_files(availability: Availability) -> Option<()> {
+    let run = "export function run() { return 1; }\n";
+    let constants: String = (0..10_001)
+        .map(|n| format!("export const c{n} = {n};\n"))
+        .collect();
+    let large = format!("{run}{constants}");
+    let broken = "export function run( { return 2; }\n";
+    let user = "import { run } from \"./index\";\nexport function use() { return run(); }\n";
+    let unnamed = "{}";
+    let named = r#"{"name": "@acme/pair", "version": "1.0.0"}"#;
+    let checkout = support::start_checkout(
+        |root| {
+            write_sources(
+                root,
+                &[
+                    ("a/package.json", unnamed),
+                    ("a/src/index.ts", run),
+                    ("a/src/use.ts", user),
+                    ("b/package.json", unnamed),
+                    ("b/src/index.ts", &large),
+                    ("b/src/use.ts", user),
+                    ("c/package.json", named),
+                    ("c/src/index.ts", run),
+                    ("c/src/use.ts", user),
+                    ("d/package.json", named),
+                    ("d/src/index.ts", broken),
+                    ("d/src/use.ts", user),
+                    ("tsconfig.json", r#"{"include": ["*/src"]}"#),
+                ],
+            );
+        },
+        &[],
+    );
+    let reply = typescript_import(&checkout, availability)?;
+    // `run` in the import and in the call of each `use.ts`.
+    assert_eq!(reply["coverage"]["uncertainUses"], 8, "{reply}");
+    let mut mcp = crate::producer_auto::Mcp::handshake(crate::producer_auto::Mcp::start_in(
+        &checkout,
+        &[],
+        checkout.temp.path().join("mcp.stderr"),
+    ));
+    for (function, users) in [
+        ("a/src/index.ts::run", ["a/src/use.ts", "b/src/use.ts"]),
+        ("b/src/index.ts::run", ["a/src/use.ts", "b/src/use.ts"]),
+        ("c/src/index.ts::run", ["c/src/use.ts", "d/src/use.ts"]),
+    ] {
+        let section = &callers_section(&mut mcp, function);
+        for user in users {
+            let calls: Vec<_> = section["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["type"] == "incoming_call" && row.to_string().contains(user))
+                .collect();
+            assert_eq!(calls.len(), 1, "{function}, {user}: {section}");
+            let call = &calls[0]["row"];
+            assert_eq!(call["bindingMatch"], "noTarget", "{function}: {section}");
+        }
+        assert_unproven_list(section);
+    }
+    Some(())
+}
+
+#[test]
+fn scip_typescript_names_in_several_files_prove_no_target() {
+    typescript_names_in_several_files(Availability::SkipIfUnavailable);
+}
+
+#[test]
+#[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
+fn scip_typescript_names_in_several_files_prove_no_target_strict() {
+    assert!(typescript_names_in_several_files(Availability::Required).is_some());
+}
+
 /// #799: a root `tsconfig.json` that `extends` an npm package runs, whether the package is
 /// supplied from the checkout's `node_modules` or the generated tsconfig replaces the root.
 #[test]

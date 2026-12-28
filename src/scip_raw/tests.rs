@@ -2039,6 +2039,62 @@ fn excluded_document_still_validates_its_occurrences_and_symbols() {
     }
 }
 
+/// #1995: the names whose definition a left-out document drops. They count against the batch live
+/// budget while they are held, and a name Trellis can't parse counts as one that defines code.
+#[test]
+fn an_excluded_document_reports_its_lost_definitions() {
+    let name = |rest: &str| format!("scip-typescript npm . . src/`B.js`/{rest}");
+    let define = |symbol: &str, roles| occ([0, 9, 10], symbol, roles);
+    let long = name(&format!("{}().", "x".repeat(3000)));
+    let fields = [
+        define(&name("h()."), 1),
+        define(&name("h()."), 1),
+        define(&name("used()."), 0),
+        define(&name("x0:open()."), 1),
+        define("local 0", 1),
+        define("H#", 1),
+        define(&long, 1),
+        occ([0, 0, 0], &name(""), 1),
+        info(&name("h().")),
+    ];
+    let bytes = two_documents(&fields, &[]);
+    let full = decode_two(&bytes, &symbols_capped_at(1)).unwrap();
+    assert_eq!(full.lost_definitions, BTreeSet::new());
+    let excluded = decode_two(&bytes, &symbols_capped_at(0));
+    // `src/A.js` has a symbol too, but none of scip-typescript's names.
+    let lost = excluded.unwrap().lost_definitions;
+    assert_eq!(lost, BTreeSet::from([name("h()."), long]));
+    let needed = (1..64)
+        .find(|kib| {
+            let limits = BatchLimits {
+                unit_expansion_bytes: kib * 1024,
+                ..symbols_capped_at(0)
+            };
+            decode_two(&bytes, &limits).is_ok()
+        })
+        .unwrap();
+    let many = [fields.to_vec(), vec![fields[6].clone(); 20]].concat();
+    let limits = BatchLimits {
+        unit_expansion_bytes: (needed + 24) * 1024,
+        ..symbols_capped_at(0)
+    };
+    assert!(decode_two(&bytes, &limits).is_ok());
+    assert_eq!(
+        decode_two(&two_documents(&many, &[]), &limits).unwrap_err(),
+        limit("unit expansion")
+    );
+    assert!(may_define_code("scip-typescript npm p 1.0.0 `B.js`/h("));
+    for (symbol, code) in [
+        ("`\"x\"`/", false),
+        ("`'x'`/", false),
+        ("`\"x'`/", true),
+        ("`\"`/", true),
+        ("`\"x\"`/click().", true),
+    ] {
+        assert_eq!(may_define_code(&name(symbol)), code, "{symbol}");
+    }
+}
+
 /// #635 review: an entry of an excluded document may be over its own counts, so its parse is
 /// bounded by the batch live budget before anything is allocated. Under a reduced budget an
 /// occurrence with 1,001 diagnostics fails `unit expansion` typed; the same document without

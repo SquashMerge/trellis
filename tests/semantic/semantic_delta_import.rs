@@ -939,6 +939,139 @@ fn a_made_up_definition_leaves_the_variable_of_a_shorthand_its_target() {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Names in several files (#1995).
+// ---------------------------------------------------------------------------------------------
+
+const SHARED: &str = "scip-typescript npm p 1.0.0 src/`index.js`/run().";
+
+/// A run over `docs`. Its artifact names the run, since one that an earlier run wrote too is refused.
+fn shared_run(world: &World, docs: &[DocSpec], delta: Option<BTreeSet<String>>) -> Run {
+    use protobuf::Message;
+    let mut index = scip::types::Index::parse_from_bytes(&world.artifact_of(docs)).unwrap();
+    let tool = index.metadata.as_mut().unwrap().tool_info.as_mut().unwrap();
+    tool.arguments.push(world.runs.get().to_string());
+    let artifact = index.write_to_bytes().unwrap();
+    world.run_artifact(TrustProfile::Restricted, artifact, delta, Some(SETTINGS))
+}
+
+/// What the producer writes for the files of `a_delta_follows_a_name_in_several_files`. `b.js`
+/// defines [`SHARED`] where Trellis measures no declaration if it starts with `let`, and has an
+/// invalid range, which leaves it out, if it says `left out`.
+fn shared_docs(world: &World, paths: &[String]) -> Vec<DocSpec> {
+    let mut docs = Vec::new();
+    for path in paths {
+        let text = fs::read_to_string(world.root.join(path)).unwrap();
+        let mut doc = DocSpec::new(path);
+        doc = match path.as_str() {
+            "src/u.js" => doc.occurrence(&[0, 16, 19], &[], SHARED, 0),
+            "src/z.js" => doc.occurrence(&[0, 9, 14], &[], PLAIN, 1),
+            _ => {
+                if text.starts_with("let") {
+                    doc.occurrence(&[0, 8, 11], &[], SHARED, 1)
+                } else {
+                    doc.occurrence(&[0, 9, 12], &[], SHARED, 1)
+                        .symbol(SHARED, 17, &[])
+                }
+            }
+        };
+        if text.contains("left out") {
+            doc = doc.occurrence(&[0, 10, 0, 9], &[], "local 1", 0);
+        }
+        docs.push(doc);
+    }
+    docs
+}
+
+/// Each step edits one file and imports a delta that emits only that file. It emits both files that
+/// define the name if both are measured: a document whose symbol record another one of the same
+/// artifact repeats says so (#1602). The caller in `u.js` isn't emitted again, and still loses or
+/// gets back its target with the definitions of the name, as in a full run of the same files. The
+/// evidence that follows a native edit agrees.
+#[test]
+fn a_delta_follows_a_name_in_several_files() {
+    use SemanticResolution::{Ambiguous, Resolved, Unresolved};
+    let measured = "function run(){ }\n";
+    let other = "function run(){ } // again\n";
+    let split = "let x = run;\n";
+    let left_out = "function run(){ } // left out\n";
+    let world = world_of(
+        &[
+            ("src/a.js", measured),
+            ("src/b.js", measured),
+            ("src/u.js", "function use(){ run(); }\n"),
+            ("src/z.js", "function plain(){ }\n"),
+        ],
+        "javascript",
+    );
+    let full = |world: &World| shared_run(world, &shared_docs(world, &world.sources()), None);
+    let pin = world.import(&full(&world)).unwrap();
+    assert_eq!(use_resolution(&world, pin, "src/u.js", "run"), Ambiguous);
+    for (step, path, text, expected) in [
+        ("left out", "src/b.js", Some(left_out), Unresolved),
+        (
+            "an unrelated file",
+            "src/z.js",
+            Some("function plain(){ return 1; }\n"),
+            Unresolved,
+        ),
+        (
+            "the file that supplies it",
+            "src/a.js",
+            Some(other),
+            Unresolved,
+        ),
+        ("comes back", "src/b.js", Some(other), Ambiguous),
+        ("not measured", "src/b.js", Some(split), Unresolved),
+        (
+            "an unrelated file again",
+            "src/z.js",
+            Some("function plain(){ return 2; }\n"),
+            Unresolved,
+        ),
+        ("measured again", "src/b.js", Some(measured), Ambiguous),
+        ("left out again", "src/b.js", Some(left_out), Unresolved),
+        ("removed", "src/b.js", None, Resolved),
+        ("added, not measured", "src/b.js", Some(split), Unresolved),
+        ("removed again", "src/b.js", None, Resolved),
+    ] {
+        world.edit(&[(path, text)]);
+        let emitted: BTreeSet<String> = match text {
+            Some(_) if expected == Ambiguous => ["src/a.js", "src/b.js"].map(String::from).into(),
+            Some(_) => [path.to_owned()].into(),
+            None => BTreeSet::new(),
+        };
+        let mut covered = emitted.clone();
+        covered.insert(path.to_owned());
+        let run = shared_run(
+            &world,
+            &shared_docs(&world, &emitted.into_iter().collect::<Vec<_>>()),
+            Some(covered),
+        );
+        let delta = world.import(&run).unwrap();
+        assert_eq!(
+            use_resolution(&world, delta, "src/u.js", "run"),
+            expected,
+            "{step}"
+        );
+        let counted = report_languages(&world, delta, &run);
+        // A native edit of a file without the name joins the delta's evidence again.
+        world.edit(&[("src/w.js", Some(&format!("function w(){{ }} // {step}\n")))]);
+        let head = world.head();
+        assert_eq!(
+            use_resolution(&world, head, "src/u.js", "run"),
+            expected,
+            "{step}, edited"
+        );
+        world.edit(&[("src/w.js", None)]);
+        let run = full(&world);
+        let pin = world.import(&run).unwrap();
+        testing::delta_equals_full((&world.store, delta), (&world.store, pin), STUB)
+            .unwrap_or_else(|error| panic!("{step}: {error:#}"));
+        assert_eq!(report_languages(&world, pin, &run), counted, "{step}");
+    }
+}
+
 /// The coverage state of `path` and its count of uses that Trellis has no place for.
 fn other_gaps(world: &World, pin: IndexPin, path: &str) -> (CoverageState, u64) {
     let snapshot = world.store.semantic_at(pin).unwrap();

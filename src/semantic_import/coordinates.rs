@@ -239,6 +239,10 @@ pub(super) struct InventoryIndex<'a> {
     /// Languages with a document admitted with no claims under
     /// `scip_raw::DOCUMENT_CAP_EXCEEDED` (#634).
     pub(super) excluded_languages: BTreeSet<String>,
+    /// [`CapturedScipInventory::lost_definitions`].
+    pub(super) lost_definitions: &'a BTreeSet<String>,
+    /// The names only some of their documents supply (#1995), once the first join has found them.
+    pub(super) split_names: std::rc::Rc<std::cell::OnceCell<BTreeSet<String>>>,
 }
 
 /// Folds one more stated SCIP kind of a document's symbol into the kind stated so far (#1602).
@@ -323,6 +327,8 @@ impl<'a> InventoryIndex<'a> {
                 .filter(|(_, cap)| cap.excludes())
                 .map(|((language, _), _)| language.clone())
                 .collect(),
+            lost_definitions: &inventory.lost_definitions,
+            split_names: Default::default(),
         };
         for claim in &inventory.claims {
             #[cfg(test)]
