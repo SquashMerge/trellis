@@ -85,94 +85,62 @@ export PLAYWRIGHT_BROWSERS_PATH
 logs=$(mktemp -d "${TMPDIR:-/tmp}/trellis-verify.XXXXXX")
 deps_pid=""
 deps_identity=""
-deps_interrupt_identity=""
-# ps lstart has second resolution. Record the parent too and recheck before
-# signaling. This is a fail-closed check, not atomic ownership. Include the
-# command on the normal installer path; interruption freezes the tree, so keep
-# its identity stable across an in-flight exec.
+# ps lstart has second resolution. Record command and parent too; recheck
+# immediately before TERM. This is fail-closed mitigation, not atomic ownership.
 process_identity() {
-  # Call inside a command substitution so the signal disposition is local.
-  # Keep that shell alive until it finishes recording the child on group TERM.
-  trap '' INT TERM
-  columns=ppid=,lstart=
-  if [ "${2:-TERM}" = TERM ]; then
-    columns=$columns,args=
-  fi
-  ps ww -p "$1" -o "$columns" 2>/dev/null | awk '{$1=$1; print}'
-}
-record_identity() {
-  # The group's signal can arrive just before the substitution sets its trap.
-  identity=$(process_identity "$@") || identity=$(process_identity "$@")
+  ps ww -p "$1" -o ppid=,lstart=,args= 2>/dev/null | awk '{$1=$1; print}'
 }
 stop_tree() (
-  stop_signal=${3:-TERM}
-  [ -n "$2" ] && [ "$(process_identity "$1" "$stop_signal")" = "$2" ] || return 0
-  if [ "$stop_signal" = KILL ]; then
-    # Keep each parent from starting more children while we walk its tree.
-    kill -STOP "$1" 2>/dev/null || return 0
-  fi
+  [ -n "$2" ] && [ "$(process_identity "$1")" = "$2" ] || return 0
   for child in $(pgrep -P "$1" 2>/dev/null); do
-    identity=$(process_identity "$child" "$stop_signal")
+    identity=$(process_identity "$child")
     # A reparented/reused candidate is not a member of this recorded tree.
     case $identity in
       "$1 "*)
-        [ "$(process_identity "$1" "$stop_signal")" = "$2" ] || return 0
-        stop_tree "$child" "$identity" "$stop_signal"
+        [ "$(process_identity "$1")" = "$2" ] || return 0
+        stop_tree "$child" "$identity"
         ;;
     esac
   done
-  [ "$(process_identity "$1" "$stop_signal")" = "$2" ] || return 0
-  kill "-$stop_signal" "$1" 2>/dev/null || true
+  [ "$(process_identity "$1")" = "$2" ] || return 0
+  kill -TERM "$1" 2>/dev/null || true
 )
-stop_and_wait() {
-  stop_tree "$1" "$2" "$3"
-  current=$(process_identity "$1" "$3")
-  # Do not wait indefinitely if inspection was ambiguous and cleanup deferred.
-  if [ -z "$current" ] || { [ -n "$2" ] && [ "$current" = "$2" ]; }; then
-    wait "$1" 2>/dev/null || true
-  else
-    echo "verify: $4 cleanup incomplete: recorded identity changed" >&2
-  fi
-}
 # An early lane failure can leave the background install running; stop and
 # reap it on every exit before its logs go away.
 cleanup() {
   if [ -n "$deps_pid" ]; then
-    stop_and_wait "$deps_pid" "$deps_identity" TERM installer
+    stop_tree "$deps_pid" "$deps_identity"
+    # Do not wait indefinitely if inspection was ambiguous and cleanup deferred.
+    current=$(process_identity "$deps_pid")
+    if [ -z "$current" ] || { [ -n "$deps_identity" ] && [ "$current" = "$deps_identity" ]; }; then
+      wait "$deps_pid" 2>/dev/null || true
+    else
+      echo "verify: installer cleanup incomplete: recorded identity changed" >&2
+    fi
   fi
   rm -rf "$logs"
 }
 trap cleanup EXIT
 
 pending_logs=$lanes
-interrupted=""
-waiting=""
-interrupt() {
+on_signal() {
   trap '' INT TERM
   set +e
   for lane in $pending_logs; do
-    eval "pid=\${pid_$lane:-} identity=\${identity_$lane:-}"
-    [ -z "$pid" ] || stop_and_wait "$pid" "$identity" KILL "lane $lane"
+    echo "==> verify lane $lane (output at interruption)"
+    [ ! -f "$logs/$lane" ] || cat "$logs/$lane"
   done
-  if [ -n "$deps_pid" ]; then
-    stop_and_wait "$deps_pid" "$deps_interrupt_identity" KILL installer
-    deps_pid=""
-  fi
   for lane in $pending_logs; do
-    if [ -f "$logs/$lane" ]; then
-      echo "==> verify lane $lane (output at interruption)"
-      cat "$logs/$lane"
-    fi
+    eval "pid=\${pid_$lane:-} identity=\${identity_$lane:-}"
+    [ -z "$pid" ] || stop_tree "$pid" "$identity"
   done
   cleanup
   # Preserve a signal exit, including what the caller sees from wait(2).
-  trap - EXIT "$interrupted"
-  kill "-$interrupted" "$$"
+  trap - EXIT "$1"
+  kill "-$1" "$$"
 }
-# Defer cleanup while registering children or printing a log. A signal during
-# wait must act immediately so a stalled lane cannot keep verify there.
-trap 'interrupted=${interrupted:-INT}; [ -z "$waiting" ] || interrupt' INT
-trap 'interrupted=${interrupted:-TERM}; [ -z "$waiting" ] || interrupt' TERM
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
 
 # Linux CI sets TRELLIS_BROWSER_SYSTEM_DEPS to make sure Chromium's system
 # packages are present while the lanes build. If every shared library of the
@@ -201,10 +169,7 @@ if [ -n "${TRELLIS_BROWSER_SYSTEM_DEPS:-}" ] && [ -n "$browser_lane" ]; then
     mv "$logs/browser-deps.tmp" "$logs/browser-deps.status"
   ) &
   deps_pid=$!
-  record_identity "$deps_pid" TERM
-  deps_identity=$identity
-  record_identity "$deps_pid" KILL
-  deps_interrupt_identity=$identity
+  deps_identity=$(process_identity "$deps_pid")
 fi
 browser_system_deps() {
   [ -n "${TRELLIS_BROWSER_SYSTEM_DEPS:-}" ] || return 0
@@ -365,7 +330,6 @@ started=$(date +%s)
 # Keep a copy of stdout for progress from the checks lane.
 exec 3>&1
 for lane in $lanes; do
-  [ -z "$interrupted" ] || interrupt
   # The inner subshell keeps errexit (it is not the left side of || or &&);
   # the outer one records the lane's wall time whatever its outcome.
   (
@@ -373,16 +337,14 @@ for lane in $lanes; do
     if [ "$lane" != checks ]; then
       exec 3>&-
     fi
-    # On a group TERM, keep the wrappers available for the parent's tree walk.
-    trap ':' TERM
     start=$(date +%s)
-    (trap ':' TERM; set -e; "$lane")
+    (set -e; "$lane")
     code=$?
     echo "<== verify lane $lane took $(($(date +%s) - start)) s"
     exit "$code"
   ) >"$logs/$lane" 2>&1 &
   pid=$!
-  record_identity "$pid" KILL
+  identity=$(process_identity "$pid")
   eval "pid_$lane=\$pid identity_$lane=\$identity"
 done
 exec 3>&-
@@ -391,16 +353,10 @@ status=0
 failed=""
 for lane in $lanes; do
   code=0
-  waiting=1
-  [ -z "$interrupted" ] || interrupt
   eval "wait \$pid_$lane" || code=$?
-  waiting=""
+  unset "pid_$lane"
   echo "==> verify lane $lane (exit $code)"
-  cat "$logs/$lane" || {
-    output_status=$?
-    [ -z "$interrupted" ] || interrupt
-    exit "$output_status"
-  }
+  cat "$logs/$lane"
   pending_logs=${pending_logs#"$lane"}
   pending_logs=${pending_logs# }
   if [ "$code" -ne 0 ]; then
@@ -408,8 +364,6 @@ for lane in $lanes; do
     failed="$failed $lane"
   fi
 done
-waiting=1
-[ -z "$interrupted" ] || interrupt
 echo "verify: lanes took $(($(date +%s) - started)) s"
 if [ "$status" -ne 0 ]; then
   echo "verify: failed lane(s):$failed" >&2

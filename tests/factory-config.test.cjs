@@ -642,24 +642,25 @@ if [ "\${FAKE_VERIFY_FAIL_SEMANTIC:-0}" = 1 ] && [ "$1" = tools/semantic-contrac
   }
 });
 
-for (const [signal, group] of [["SIGINT", false], ["SIGTERM", false], ["SIGTERM", true]]) {
-  test(`verify reports checks and recovers unfinished logs on ${signal}${group ? " to its process group" : ""}`, async () => {
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  test(`verify reports the running check and prints unfinished output on ${signal}`, async () => {
     const dir = mkdtempSync(join(tmpdir(), "trellis-verify-interrupt-"));
     const fakeTool = `#!/bin/sh
 case "$1" in
   tools/verify-env.mjs) echo /fake-browser-cache ;;
-  tools/semantic-contract/test/run.mjs)
-    echo "unfinished semantic output"
-    trap '' TERM
-    echo "$$" > "$TMPDIR/semantic.ready"
-    exec sleep 600 ;;
   tools/flaky-patterns-test.py) echo "earlier checks output" ;;
   tools/flaky-patterns.py)
-    echo "running check stderr" >&2
-    trap '' TERM
-    sleep 600 &
-    printf '%s %s\\n' "$$" "$!" > "$TMPDIR/checks.ready"
-    wait ;;
+    exec "$REAL_NODE" -e '
+      const { writeFileSync } = require("node:fs");
+      const dir = process.env.TMPDIR;
+      process.on("SIGTERM", () => {
+        writeFileSync(dir + "/checks.terminated", "");
+        process.exit(0);
+      });
+      setInterval(() => {}, 60_000);
+      console.error("running check stderr");
+      writeFileSync(dir + "/checks.ready", process.pid + "\\n");
+    ' ;;
   --version) echo "fake rustc" ;;
   *) exit 39 ;;
 esac
@@ -667,20 +668,7 @@ esac
     for (const name of ["rustc", "node", "python3"]) {
       writeFileSync(join(dir, name), fakeTool, { mode: 0o755 });
     }
-    if (group) {
-      // Stop the parent at the second lane's PID probe, where group TERM
-      // must not discard the identity needed for cleanup.
-      writeFileSync(join(dir, "ps"), `#!/bin/sh
-if [ "$1" = ww ] && ! mkdir "$TMPDIR/first-probe" 2>/dev/null && mkdir "$TMPDIR/second-probe" 2>/dev/null; then
-  echo ready > "$TMPDIR/identity.ready"
-  while [ ! -e "$TMPDIR/identity.release" ]; do sleep 0.01; done
-fi
-exec /bin/ps "$@"
-`, { mode: 0o755 });
-    }
-    // Put the blocked semantic lane first, so verify is waiting on it when
-    // the checks lane needs to report its progress.
-    const verify = spawn("./tools/verify", ["--lane", "semantic", "--lane", "checks"], {
+    const verify = spawn("./tools/verify", ["--lane", "checks"], {
       cwd: ROOT,
       detached: true,
       stdio: ["ignore", "pipe", "pipe"],
@@ -688,6 +676,7 @@ exec /bin/ps "$@"
         ...process.env,
         PATH: `${dir}${delimiter}${process.env.PATH ?? ""}`,
         TMPDIR: dir,
+        REAL_NODE: process.execPath,
         MIMIR_HEAVY_LOCK_FILE: "",
       },
     });
@@ -702,34 +691,30 @@ exec /bin/ps "$@"
       once(backstop, "abort").then(() => [null, null]),
     ]);
     try {
-      const ready = ["semantic.ready", "checks.ready"].map((name) => join(dir, name));
-      const markers = group ? [...ready, join(dir, "identity.ready")] : ready;
+      const ready = join(dir, "checks.ready");
       const progress = /^verify: starting check: python3 tools\/flaky-patterns\.py$/m;
-      while (!progress.test(output) || !markers.every((path) => existsSync(path) && readFileSync(path, "utf8").endsWith("\n"))) {
+      while (!progress.test(output) || !existsSync(ready) || !readFileSync(ready, "utf8").endsWith("\n")) {
         assert.equal(verify.exitCode, null, output);
         assert.equal(verify.signalCode, null, output);
         assert.ok(!backstop.aborted, `running check never became visible:\n${output}`);
         await delay(10);
       }
-      assert.doesNotMatch(output, /earlier checks output|unfinished semantic output/);
-      const pids = ready.flatMap((path) => readFileSync(path, "utf8").trim().split(" "));
-      assert.equal(process.kill(group ? -verify.pid : verify.pid, signal), true);
-      if (group) writeFileSync(join(dir, "identity.release"), "");
+      assert.doesNotMatch(output, /earlier checks output/);
+      const pid = readFileSync(ready, "utf8").trim();
+      assert.equal(verify.kill(signal), true);
       const [code, endedBy] = await finished;
       assert.deepEqual([code, endedBy], [null, signal], output);
-      assert.match(output, /^earlier checks output$/m);
+      assert.match(output, /^==> verify lane checks \(output at interruption\)\nearlier checks output$/m);
       assert.match(output, /^running check stderr$/m);
-      assert.match(output, /^unfinished semantic output$/m);
       assert.ok(!readdirSync(dir).some((name) => name.startsWith("trellis-verify.")));
-      for (const pid of pids) {
+      while (true) {
         const state = spawnSync("ps", ["-o", "stat=", "-p", pid], { encoding: "utf8" }).stdout.trim();
         // Orphaned grandchildren may be zombies until the system reaps them.
-        if (state === "") {
-          assert.throws(() => process.kill(Number(pid), 0), { code: "ESRCH" });
-        } else {
-          assert.match(state, /^Z/, `lane process ${pid} is still running (${state})`);
-        }
+        if (state === "" || state.startsWith("Z")) break;
+        assert.ok(!backstop.aborted, `lane process ${pid} is still running (${state})`);
+        await delay(10);
       }
+      assert.ok(existsSync(join(dir, "checks.terminated")), "the running check did not receive TERM");
     } finally {
       try {
         process.kill(-verify.pid, "SIGKILL");
@@ -868,43 +853,30 @@ test("the resident-driver qualification triggers on every input", () => {
   }
 });
 
-test("verify cancellation rechecks recorded identities without PID fallback", () => {
+test("verify cancellation rechecks recorded identities after descending, without PID fallback", () => {
   const source = readFileSync(join(ROOT, "tools/verify"), "utf8");
   const functions = source.slice(source.indexOf("process_identity()"), source.indexOf("# An early lane failure"));
   const temp = mkdtempSync(join(tmpdir(), "trellis-verify-identity-"));
   try {
-    const rootIdentity = "99 Mon Nov 2 10:00:00 2026";
-    for (const stopSignal of ["TERM", "KILL"]) {
-      writeFileSync(join(temp, "123"), rootIdentity + "\n");
-      writeFileSync(join(temp, "124"), "123 Mon Nov 2 10:00:00 2026\n");
-      writeFileSync(join(temp, "125"), "99 Mon Nov 2 10:00:00 2026\n");
-      writeFileSync(join(temp, "133"), rootIdentity + "\n");
-      writeFileSync(join(temp, "134"), "133 Mon Nov 2 10:00:00 2026\n");
-      writeFileSync(join(temp, "signals"), "");
-      const script = `${functions}
+    const rootIdentity = "99 Mon Nov 2 10:00:00 2026 installer";
+    const childIdentity = "123 Mon Nov 2 10:00:00 2026 child";
+    writeFileSync(join(temp,"123"),rootIdentity+"\n");
+    writeFileSync(join(temp,"124"),childIdentity+"\n");
+    const script = `${functions}
 process_identity() { cat "$FIXTURE/$1" 2>/dev/null || true; }
 pgrep() {
-  case $2 in
-    123) echo "125 124" ;;
-    124) echo '99 Mon Nov 2 10:00:01 2026' > "$FIXTURE/123" ;;
-    133)
-      echo '99 Mon Nov 2 10:00:01 2026' > "$FIXTURE/133"
-      echo 134 ;;
-  esac
+  if [ "$2" = 123 ]; then echo 124; fi
+  if [ "$2" = 124 ]; then
+    printf '%s\n' '99 Mon Nov 2 10:00:01 2026 replacement' > "$FIXTURE/123"
+  fi
 }
 kill() { printf '%s\n' "$*" >> "$FIXTURE/signals"; }
-stop_tree 123 '${rootIdentity}' "$STOP_SIGNAL"
-stop_tree 126 '' "$STOP_SIGNAL"
-stop_tree 124 'wrong identity' "$STOP_SIGNAL"
-stop_tree 133 '${rootIdentity}' "$STOP_SIGNAL"
+stop_tree 123 '${rootIdentity}'
+stop_tree 125 ''
+stop_tree 124 'wrong identity'
 `;
-      const result = spawnSync("/bin/sh", ["-c", script], {
-        encoding: "utf8",
-        env: { ...process.env, FIXTURE: temp, STOP_SIGNAL: stopSignal },
-      });
-      assert.equal(result.status, 0, result.stderr);
-      assert.equal(readFileSync(join(temp, "signals"), "utf8"),
-        stopSignal === "TERM" ? "-TERM 124\n" : "-STOP 123\n-STOP 124\n-KILL 124\n-STOP 133\n");
-    }
+    const result = spawnSync("/bin/sh", ["-c",script], {encoding:"utf8", env:{...process.env,FIXTURE:temp}});
+    assert.equal(result.status,0,result.stderr);
+    assert.equal(readFileSync(join(temp,"signals"),"utf8"),"-TERM 124\n");
   } finally { rmSync(temp,{recursive:true,force:true}); }
 });
