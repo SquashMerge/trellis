@@ -6982,6 +6982,61 @@ fn a_reselected_batch_brings_its_pending_import_revision_back() {
     assert_eq!(work["fullFallbacks"], 0, "{work}");
 }
 
+/// A maintenance unit whose budget is spent collects at most one payload, and later units finish
+/// the release (#2047).
+#[test]
+fn a_unit_without_budget_collects_one_payload_and_later_units_finish() {
+    let world = definitions_world();
+    world.store.set_retention_clock_for_tests(1_000, 0);
+    let (a, b) = definitions_docs();
+    let mut fixture = world.fixture().reference("scip-typescript");
+    fixture.artifact("javascript", vec![a, b]);
+    let import = world.publish(&world.write(&fixture)).unwrap().0;
+    // Two more imports with other claims for both files: nothing names the first one's payloads
+    // any more, and the head's batch was captured on the second import, not on the first.
+    for symbol in ["pkg extra.", "pkg other."] {
+        let (a, b) = definitions_docs();
+        let mut fixture = world.fixture().reference("scip-typescript");
+        fixture.artifact(
+            "javascript",
+            vec![
+                a.occurrence(&[0, 0, 1], &[], symbol, 0),
+                b.occurrence(&[0, 0, 1], &[], symbol, 0),
+            ],
+        );
+        world.publish(&world.write(&fixture)).unwrap();
+    }
+    world.store.set_retention_clock_for_tests(2_002, 1_002);
+    world
+        .store
+        .set_maintenance_unit_budget_for_tests(std::time::Duration::ZERO);
+    let payloads = || world.count("SELECT COUNT(*) FROM semantic_payloads");
+    let mut before = payloads();
+    let mut collecting_units = 0;
+    let leader = world.store.publication_for_tests().unwrap();
+    for _ in 0..500 {
+        if !world
+            .store
+            .maintain_one_revision_step_for_tests(&leader)
+            .unwrap()
+        {
+            break;
+        }
+        let after = payloads();
+        assert!(before - after <= 1, "one unit took {before} to {after}");
+        collecting_units += before - after;
+        before = after;
+    }
+    drop(leader);
+    assert!(collecting_units >= 2, "{collecting_units}");
+    assert_eq!(revision_state(&world, import), "released");
+    assert_eq!(
+        world.count("SELECT COUNT(*) FROM semantic_release_candidate_payloads"),
+        0
+    );
+    world.full_oracle(true);
+}
+
 /// Release past its first unit cannot be undone: a revision that no longer selects anything is
 /// no witness, and a reselection of its batch leaves it to finish releasing.
 #[test]

@@ -91,6 +91,55 @@ fn raw_proof_release_probes_provenance_by_index() {
     );
 }
 
+/// Cleanup deletes a bounded number of rows at a time. The rows must be found by key: a scan of
+/// the table per chunk made one maintenance unit last minutes (#2047). Only the first step is
+/// checked, the table deleted from; how each statement picks its rows is its own matter.
+#[test]
+fn chunked_deletes_find_their_rows_by_key() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(CACHE_SCHEMA_V67).unwrap();
+    let mut statements: Vec<String> = Vec::new();
+    for (table, filter) in semantic_payload::PAYLOAD_CHILDREN {
+        statements.push(semantic_payload::payload_chunk_sql(table, filter));
+    }
+    for kind in ["class", "graph", "version"] {
+        let (_, _, _, children, child_key, _) = release_candidate_kind(kind);
+        for child in children {
+            statements.push(native_child_chunk_sql(child, child_key));
+        }
+    }
+    for table in RELEASE_BEFORE_MANIFEST
+        .iter()
+        .chain(&RELEASE_AFTER_PAYLOADS)
+    {
+        statements.push(revision_chunk_sql(table));
+    }
+    statements.extend(UNSELECTED_BATCH_RAW_SQL.map(String::from));
+    statements.extend(
+        [
+            UNSELECTED_WITNESSES_OF_DOCUMENTS_SQL,
+            UNSELECTED_WITNESS_DOCUMENTS_SQL,
+            UNSELECTED_WITNESS_HEADERS_SQL,
+            UNSELECTED_CAPTURES_SQL,
+            UNSELECTED_EXCLUSIONS_SQL,
+            UNSELECTED_INHERITED_SQL,
+            UNSELECTED_BATCHES_SQL,
+        ]
+        .map(String::from),
+    );
+    statements.push(unselected_proofs_sql());
+    let scans: Vec<String> = statements
+        .iter()
+        .filter_map(|sql| {
+            let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            // Unbound parameters do not change the plan.
+            let step: String = plan.raw_query().next().unwrap().unwrap().get(3).unwrap();
+            (!step.starts_with("SEARCH ")).then(|| format!("{step}: {sql}"))
+        })
+        .collect();
+    assert!(scans.is_empty(), "{scans:#?}");
+}
+
 #[test]
 fn incomplete_current_schema_is_rejected() {
     let db = Connection::open_in_memory().unwrap();
