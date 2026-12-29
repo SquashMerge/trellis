@@ -428,6 +428,27 @@ test("real Chromium validates pinned SVG and source note identity under unchange
         assert.equal(JSON.parse(entry).callId, step.children[0].callId);
       }
     });
+    for (const {name, input, display} of collapsedLabelCases) {
+      await t.test(`${name} and renders in Chromium`, async () => {
+        const result = await page.evaluate(async view => {
+          const container = document.querySelector("#diagram");
+          const outcome = await window.TrellisPeleSequence.render(container, view, null);
+          const row = container.querySelector('.pele-note[data-trellis-step-id="chain"], .pele-edge-label[data-trellis-step-id="chain"]');
+          return {status:outcome.status, reason:outcome.reason, text:row?.querySelector("text")?.textContent};
+        }, collapsedLabelView(input));
+        assert.equal(result.status, "rendered", result.reason);
+        assert.equal(result.text, display);
+      });
+    }
+    await t.test("an empty entry label is omitted from the accessible name", async () => {
+      const view = collapsedLabelView({entryLabel:""});
+      const result = await page.evaluate(view => window.TrellisPeleSequence.render(
+        document.querySelector("#diagram"), view, null), view);
+      assert.equal(result.status, "rendered", result.reason);
+      const group = page.locator('.pele-note[data-trellis-step-id="chain"]');
+      assert.match(await group.getAttribute("aria-label"), /^Inspect group: Call chain · 1 more call collapsed \(/);
+      assert.equal(await group.getAttribute("data-trellis-preview-call-id"), view.steps[0].children[0].callId);
+    });
     const controlView = peleFixture("rust");
     const measured = controlView.steps[0], measuredNext = controlView.steps[2];
     controlView.steps = [
@@ -477,6 +498,54 @@ function resolvedSequence() {
   view.steps = [call];
   return {view, call, target};
 }
+function collapsedLabelView({groupLabel = "Call chain", entryLabel = "entry", targetName}) {
+  const {view, call, target} = resolvedSequence();
+  call.label = entryLabel;
+  if (targetName) {
+    target.name = targetName;
+    view.participants.at(-1).label = targetName;
+  } else {
+    call.target = null;
+    call.callEvidence = null;
+  }
+  const second = {...call, id:"second", callId:"second-occurrence"};
+  view.steps = [{...call, id:"chain", kind:"group", label:groupLabel, callId:null, target:null, callEvidence:null, children:[call, second]}];
+  return view;
+}
+const collapsedLabelCases = [
+  {
+    // A long entry leaves 60 units for the group, of which 3 are for "...".
+    name:"collapsed note drops a split surrogate from the group label",
+    type:"note",
+    input:{groupLabel:`${"g".repeat(56)}😀 continued`, entryLabel:"e".repeat(62)},
+    display:`[001] ${"g".repeat(56)}... · starts with ${"e".repeat(58)}... · 1 more call collapsed`
+  },
+  {
+    // The row marker, suffix and ellipsis leave 41 units for the target prefix.
+    name:"collapsed arrow drops a split surrogate from the target name",
+    type:"message",
+    input:{targetName:`${"t".repeat(40)}𐐀continued`},
+    display:`[001] ${"t".repeat(40)}… · 1 more call collapsed`
+  }
+];
+for (const {name, type, input, display} of collapsedLabelCases) {
+  test(name, () => {
+    const {rows, source} = peleProjector().project(collapsedLabelView(input));
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].type, type);
+    assert.doesNotMatch(rows[0].display, /[\uD800-\uDFFF]/u);
+    assert.equal(rows[0].display, display);
+    const sandbox = {};
+    vm.runInNewContext(fs.readFileSync("web/vendor/pele-1.10.0-trellis.2.js", "utf8"), sandbox);
+    assert.ok(sandbox.pele.render(source).svg.includes(`>${display}</text>`), "Pele draws the whole compact label");
+  });
+}
+test("an empty entry label keeps the collapsed note's count and preview identity", () => {
+  const view = collapsedLabelView({entryLabel:""});
+  const [row] = peleProjector().project(view).rows;
+  assert.equal(row.display, "[001] Call chain · 1 more call collapsed");
+  assert.equal(row.previewEntryCallId, view.steps[0].children[0].callId);
+});
 test("resolved projection maps original occurrences and participants, not call spelling or statement offsets", () => {
   const adapter = peleProjector(), {view, call, target} = resolvedSequence();
   const repeat = {...call,id:"repeat",callId:"second-occurrence"};

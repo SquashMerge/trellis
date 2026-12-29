@@ -261,9 +261,10 @@ and #542's "any other guard is unchanged".
 - **Arrow labels.** The compact diagram labels an arrow with its row number
   and the target declaration's name, not the call's source spelling. Rows and frame headers
   use the compact labels, at most 72 characters; a collapsed chain whose entry call draws no
-  arrow keeps its entry call ID and may run longer. The #594 calls-first display projects the
-  diagram from original DTO objects: standalone writes/bindings, return text and deferred-definition
-  leaves stay hidden by default. Admitted measured calls, enclosing branch/alternative/loop/try
+  arrow may run longer. Its entry call ID stays in the preview metadata and the inspector;
+  it is not drawn. The #594 calls-first display projects the diagram from original DTO objects:
+  standalone writes/bindings, return text and deferred-definition leaves stay hidden by
+  default. Admitted measured calls, enclosing branch/alternative/loop/try
   frames, unknown/protocol boundaries and concise early-exit context remain visible. No call list
   replaces conditional scope. Options → Show all steps restores admitted non-call rows and exact
   DTO text, using the same setting that reveals incidental calls. This does not change backend

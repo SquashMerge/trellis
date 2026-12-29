@@ -212,6 +212,12 @@ function compactAnalysis(step) {
 }
 // Compact rows stay near one screen wide; the full label is in the inspector (#558).
 const SEQUENCE_LABEL_LIMIT = 72;
+// Keep a UTF-16 length budget without leaving half of a surrogate pair at the cut.
+function sequenceLabelPrefix(text, limit) {
+  if (text.length <= limit) return text;
+  const last = text.charCodeAt(limit - 1);
+  return text.slice(0, last >= 0xD800 && last <= 0xDBFF ? limit - 1 : limit);
+}
 function sequenceCollapsedSuffix(count) {
   return ` · ${count} more ${count === 1 ? "call" : "calls"} collapsed`;
 }
@@ -224,10 +230,10 @@ function sequenceArrowLabel(ordinal, target, collapsed, early, limit = SEQUENCE_
     // The confidence and the caveat always show; a long path template is cut instead (#853).
     const tail = ` · ${SEQUENCE_HOP_CONFIDENCE[hop.confidence]} · structural match, not proof${suffix}`, method = `${hop.method} `;
     const room = Math.max(8, Math.max(limit, 96) - marker.length - 1 - method.length - tail.length);
-    return `${marker} ${method}${hop.pathTemplate.length > room ? `${hop.pathTemplate.slice(0, room - 1)}…` : hop.pathTemplate}${tail}`;
+    return `${marker} ${method}${hop.pathTemplate.length > room ? `${sequenceLabelPrefix(hop.pathTemplate, room - 1)}…` : hop.pathTemplate}${tail}`;
   }
   const room = Math.max(12, limit - marker.length - 1 - suffix.length);
-  return `${marker} ${name.length > room ? `${name.slice(0, room - 1)}…` : name}${suffix}`;
+  return `${marker} ${name.length > room ? `${sequenceLabelPrefix(name, room - 1)}…` : name}${suffix}`;
 }
 // The short text of a step (#558). The exact label stays in the DTO and the inspector.
 function sequenceCompactLabel(step) {
@@ -396,7 +402,7 @@ function sequenceInteractions(view, options, earlyReturn) {
   return {interactions:true, visible, through, loops, branches, callees, returns, hiddenSteps, omittedInteractions, loopLabel, frameKind, frameLabel, frameText, earlyReturn};
 }
 function compactName(text, limit) {
-  return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
+  return text.length > limit ? `${sequenceLabelPrefix(text, limit - 1)}…` : text;
 }
 // What to say when the admitted view has no displayed calls (#594).
 // Counts come from the server; the reasons are the steps' own.
@@ -435,4 +441,4 @@ function beginSequenceRender(container) {
   return () => sequenceRenders.get(container) === owner;
 }
 
-window.TrellisSequence = {target:sequenceTarget, hop:sequenceHop, hopLabel:sequenceHopLabel, hopGroups:sequenceHopGroups, interfaceText:sequenceInterfaceText, interfaceSummary:sequenceInterfaceSummary, evidenceLabel:sequenceEvidenceLabel, evidenceSummary:sequenceEvidenceSummary, basisLabel:sequenceBasisLabel, entry:sequenceEntry, earlyReturn:sequenceEarlyReturn, display:sequenceDisplay, beginRender:beginSequenceRender, targetActionLabel:sequenceTargetActionLabel, column:sequenceColumn, laneHeader:sequenceLaneHeader, compactLabel:sequenceCompactLabel, arrowLabel:sequenceArrowLabel, collapsedSuffix:sequenceCollapsedSuffix, labelLimit:SEQUENCE_LABEL_LIMIT, emptySummary:sequenceEmptySummary, stepColumn:sequenceStepColumn};
+window.TrellisSequence = {target:sequenceTarget, hop:sequenceHop, hopLabel:sequenceHopLabel, hopGroups:sequenceHopGroups, interfaceText:sequenceInterfaceText, interfaceSummary:sequenceInterfaceSummary, evidenceLabel:sequenceEvidenceLabel, evidenceSummary:sequenceEvidenceSummary, basisLabel:sequenceBasisLabel, entry:sequenceEntry, earlyReturn:sequenceEarlyReturn, display:sequenceDisplay, beginRender:beginSequenceRender, targetActionLabel:sequenceTargetActionLabel, column:sequenceColumn, laneHeader:sequenceLaneHeader, compactLabel:sequenceCompactLabel, arrowLabel:sequenceArrowLabel, collapsedSuffix:sequenceCollapsedSuffix, labelLimit:SEQUENCE_LABEL_LIMIT, labelPrefix:sequenceLabelPrefix, emptySummary:sequenceEmptySummary, stepColumn:sequenceStepColumn};

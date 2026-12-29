@@ -12,7 +12,8 @@
     large:"SVG output too large", root:"Unexpected Pele root", theme:"Unexpected Pele theme", style:"Unexpected inline Pele style",
     active:"Unexpected SVG element", invalid:"Invalid SVG", element:"Unexpected SVG element", attribute:"Unexpected SVG attribute"}};
   const witness = window.TrellisSourceWitness;
-  const shorten = (text, max) => text.length > max ? text.slice(0, Math.max(1, max - 3)) + "..." : text;
+  const shorten = (text, max) => text.length > max ? window.TrellisSequence.labelPrefix(text, Math.max(1, max - 3)) + "..." : text;
+  const STARTS_WITH = " · starts with ";
   const targetFor = (p, step) => window.TrellisSequence?.target(p.view, step);
   // One lane per type or module (#558); its targets are the exact methods drawn in it.
   const columnOf = participant => window.TrellisSequence.column(participant);
@@ -67,13 +68,13 @@
     // Keep validating the identity used to bind the preview, even though it's not drawn.
     const entryId = preview.callId || preview.id;
     if (typeof entryId !== "string" || !/^[A-Za-z0-9:_-]+$/.test(entryId)) unsupported("Unrepresentable preview identity");
-    const startsWith = " · starts with ";
     const suffix = window.TrellisSequence.collapsedSuffix(step.children.length - 1);
-    const room = 160 - startsWith.length - suffix.length;
+    const room = 160 - STARTS_WITH.length - suffix.length;
     // Split the space for names, giving any unused space to the longer name.
     const groupLimit = Math.max(Math.floor(room / 2), room - preview.label.length);
     const entryLimit = room - Math.min(label.length, groupLimit);
-    const displayLabel = `${shorten(label, groupLimit)}${startsWith}${shorten(preview.label, entryLimit)}${suffix}`;
+    const entry = preview.label ? STARTS_WITH + shorten(preview.label, entryLimit) : "";
+    const displayLabel = `${shorten(label, groupLimit)}${entry}${suffix}`;
     return preview.callEvidence ? `${window.TrellisSequence.evidenceLabel(preview, p.view)} · ${displayLabel}` : displayLabel;
   }
   function noteLabel(p, step, preview, early) {
@@ -357,7 +358,8 @@
     if (row.type === "message") bindArrow(d, row);
     if (row.previewEntryCallId) note.setAttribute("data-trellis-preview-call-id", row.previewEntryCallId);
     const {startLine, startColumn, endLine, endColumn} = step.range;
-    const label = row.preview ? `${step.label} · starts with ${row.preview.label}${window.TrellisSequence.collapsedSuffix(step.children.length - 1)}` : step.label;
+    const entry = row.preview?.label ? STARTS_WITH + row.preview.label : "";
+    const label = row.preview ? `${step.label}${entry}${window.TrellisSequence.collapsedSuffix(step.children.length - 1)}` : step.label;
     const location = row.preview
       ? `${step.path}:${startLine}${startColumn == null ? "" : `:${startColumn}`}–${endLine}${endColumn == null ? "" : `:${endColumn}`}`
       : `${step.path}:${startLine}`;
