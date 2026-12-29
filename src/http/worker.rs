@@ -1894,6 +1894,7 @@ mod quiet_read_tests {
             let watcher = &guard.as_ref().unwrap().1;
             watcher.submit_watch_event_for_tests(event);
         };
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         // One inventory, as a periodic one runs, and what it published.
         let inventory = |hook: Option<Box<dyn FnOnce() + Send>>| {
             let owner = state.retained_serving_session().unwrap();
@@ -1903,8 +1904,7 @@ mod quiet_read_tests {
                 watcher.set_before_ack_hook_for_tests(move |_| hook());
             }
             let store = &state.store;
-            let cancel = &state.watcher_cancel;
-            let done = watcher.reconcile_due(store, &owner, &options, cancel, true);
+            let done = watcher.reconcile_due(store, &owner, &options, &cancel, true);
             state.publish_watch_status(watcher, &options);
             done
         };
@@ -1940,12 +1940,10 @@ mod quiet_read_tests {
         assert_eq!(state.store.status().unwrap().revision, baseline);
 
         // A failed inventory has to be repeated.
-        let root = &options.workspace_root;
-        let away = root.with_extension("away");
-        std::fs::rename(root, &away).unwrap();
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         inventory(None).unwrap_err();
         assert!(not_indexed(&state));
-        std::fs::rename(&away, root).unwrap();
+        cancel.store(false, std::sync::atomic::Ordering::SeqCst);
         inventory(None).unwrap();
         assert!(!not_indexed(&state));
     }
