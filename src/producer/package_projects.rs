@@ -333,10 +333,7 @@ pub(crate) fn prepare(
                 plan.candidates.push(member);
             }
             Err(error) => {
-                let error = match error.downcast::<PackageConfigError>() {
-                    Ok(error) => error,
-                    Err(error) => return Err(error),
-                };
+                let error = error.downcast::<PackageConfigError>()?;
                 plan.skipped_configs.extend(attempted);
                 plan.skipped
                     .push(skipped(&member, error.reason, error.detail));
