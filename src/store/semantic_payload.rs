@@ -1070,11 +1070,72 @@ fn chunk_key(table: &str) -> &'static str {
     }
 }
 
+/// A payload's child tables in the order their rows are deleted, each with what selects the
+/// payload's rows.
+pub(in crate::store) const PAYLOAD_CHILDREN: [(&str, &str); 24] = [
+    ("semantic_producer_references", "payload_id=?1"),
+    ("semantic_reference_regions", "payload_id=?1"),
+    ("semantic_reference_roles", "payload_id=?1"),
+    ("semantic_reference_candidates", "payload_id=?1"),
+    ("semantic_references", "payload_id=?1"),
+    (
+        "semantic_symbol_targets",
+        "symbol_id IN (SELECT symbol_id FROM semantic_symbols WHERE payload_id=?1)",
+    ),
+    (
+        "semantic_declaration_binding_symbols",
+        "binding_id IN (SELECT binding_id FROM semantic_declaration_bindings WHERE payload_id=?1)",
+    ),
+    (
+        "semantic_declaration_join_candidates",
+        "binding_id IN (SELECT binding_id FROM semantic_declaration_bindings WHERE payload_id=?1)",
+    ),
+    (
+        "semantic_call_candidates",
+        "binding_id IN (SELECT binding_id FROM semantic_call_bindings WHERE payload_id=?1)",
+    ),
+    (
+        "semantic_call_possible_dispatch",
+        "binding_id IN (SELECT binding_id FROM semantic_call_bindings WHERE payload_id=?1)",
+    ),
+    (
+        "semantic_call_join_candidates",
+        "binding_id IN (SELECT binding_id FROM semantic_call_bindings WHERE payload_id=?1)",
+    ),
+    ("semantic_type_relationships", "payload_id=?1"),
+    ("semantic_symbols", "payload_id=?1"),
+    ("semantic_declaration_bindings", "payload_id=?1"),
+    ("semantic_call_bindings", "payload_id=?1"),
+    ("semantic_provenance", "payload_id=?1"),
+    (
+        "semantic_basis_lookup_dependencies",
+        "basis_id IN (SELECT basis_id FROM semantic_basis WHERE payload_id=?1)",
+    ),
+    ("semantic_basis", "payload_id=?1"),
+    ("semantic_projection_dependencies", "payload_id=?1"),
+    ("semantic_projection_dependency_targets", "payload_id=?1"),
+    ("semantic_projection_lookup_dependencies", "payload_id=?1"),
+    ("semantic_projection_contexts", "payload_id=?1"),
+    ("semantic_coverage_roles", "payload_id=?1"),
+    ("semantic_coverage_reasons", "payload_id=?1"),
+];
+
+/// Deletes up to 256 of the payload's rows in `table`. The filter stands outside the key list
+/// too: with a key of several columns, SQLite 3.55 otherwise scans the whole table (#2047).
+pub(in crate::store) fn payload_chunk_sql(table: &str, filter: &str) -> String {
+    let key = chunk_key(table);
+    format!(
+        "DELETE FROM {table} WHERE {filter} AND ({key}) IN (SELECT {key} FROM {table} WHERE {filter} LIMIT 256)"
+    )
+}
+
 /// Collects up to 64 journaled payloads of `revision` that no manifest row names. Returns
-/// whether it made progress, which means the caller's unit continues.
+/// whether it made progress, which means the caller's unit continues. It stops after the payload
+/// during which the unit's budget ran out, so it always gets one further (#2047).
 pub(in crate::store) fn cleanup_payload_candidates(
     tx: &Connection,
     revision: &str,
+    budget_spent: &dyn Fn() -> bool,
 ) -> Result<bool> {
     let mut progress = false;
     for _ in 0..64 {
@@ -1096,6 +1157,9 @@ pub(in crate::store) fn cleanup_payload_candidates(
             "DELETE FROM semantic_release_candidate_payloads WHERE revision_id=?1 AND payload_id=?2",
             params![revision, payload],
         )?;
+        if budget_spent() {
+            break;
+        }
     }
     Ok(progress)
 }
@@ -1104,55 +1168,6 @@ pub(in crate::store) fn cleanup_payload_candidates(
 /// child table, or the payload row itself once its children are gone. True while more of the
 /// payload remains, so the caller's unit continues with it; false once it is gone or named.
 pub(in crate::store) fn collect_payload_chunk(tx: &Connection, payload: i64) -> Result<bool> {
-    const CHILDREN: [(&str, &str); 15] = [
-        ("semantic_producer_references", "payload"),
-        ("semantic_reference_regions", "payload"),
-        ("semantic_reference_roles", "payload"),
-        ("semantic_reference_candidates", "payload"),
-        ("semantic_references", "payload"),
-        (
-            "semantic_symbol_targets",
-            "symbol_id IN (SELECT symbol_id FROM semantic_symbols WHERE payload_id=?1)",
-        ),
-        (
-            "semantic_declaration_binding_symbols",
-            "binding_id IN (SELECT binding_id FROM semantic_declaration_bindings WHERE payload_id=?1)",
-        ),
-        (
-            "semantic_declaration_join_candidates",
-            "binding_id IN (SELECT binding_id FROM semantic_declaration_bindings WHERE payload_id=?1)",
-        ),
-        (
-            "semantic_call_candidates",
-            "binding_id IN (SELECT binding_id FROM semantic_call_bindings WHERE payload_id=?1)",
-        ),
-        (
-            "semantic_call_possible_dispatch",
-            "binding_id IN (SELECT binding_id FROM semantic_call_bindings WHERE payload_id=?1)",
-        ),
-        (
-            "semantic_call_join_candidates",
-            "binding_id IN (SELECT binding_id FROM semantic_call_bindings WHERE payload_id=?1)",
-        ),
-        ("semantic_type_relationships", "payload"),
-        ("semantic_symbols", "payload"),
-        ("semantic_declaration_bindings", "payload"),
-        ("semantic_call_bindings", "payload"),
-    ];
-    const TAIL: [(&str, &str); 9] = [
-        ("semantic_provenance", "payload"),
-        (
-            "semantic_basis_lookup_dependencies",
-            "basis_id IN (SELECT basis_id FROM semantic_basis WHERE payload_id=?1)",
-        ),
-        ("semantic_basis", "payload"),
-        ("semantic_projection_dependencies", "payload"),
-        ("semantic_projection_dependency_targets", "payload"),
-        ("semantic_projection_lookup_dependencies", "payload"),
-        ("semantic_projection_contexts", "payload"),
-        ("semantic_coverage_roles", "payload"),
-        ("semantic_coverage_reasons", "payload"),
-    ];
     let named: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM semantic_coverage WHERE payload_id=?1)",
         [payload],
@@ -1166,17 +1181,8 @@ pub(in crate::store) fn collect_payload_chunk(tx: &Connection, payload: i64) -> 
         "UPDATE semantic_payloads SET payload_key=NULL WHERE payload_id=?1 AND payload_key IS NOT NULL",
         [payload],
     )?;
-    for (table, filter) in CHILDREN.iter().chain(TAIL.iter()) {
-        let filter = if *filter == "payload" {
-            "payload_id=?1"
-        } else {
-            filter
-        };
-        let key = chunk_key(table);
-        let deleted = tx.execute(
-            &format!("DELETE FROM {table} WHERE ({key}) IN (SELECT {key} FROM {table} WHERE {filter} LIMIT 256)"),
-            [payload],
-        )?;
+    for (table, filter) in PAYLOAD_CHILDREN {
+        let deleted = tx.execute(&payload_chunk_sql(table, filter), [payload])?;
         if deleted == 256 {
             return Ok(true);
         }
@@ -1510,7 +1516,7 @@ mod tests {
     fn collection_clears_key_before_children() {
         let db = Connection::open_in_memory().unwrap();
         payload_with_children(&db, Some(&"a".repeat(64)), 600);
-        assert!(cleanup_payload_candidates(&db, "rev").unwrap());
+        assert!(cleanup_payload_candidates(&db, "rev", &|| false).unwrap());
         let key: Option<String> = db
             .query_row("SELECT payload_key FROM semantic_payloads", [], |r| {
                 r.get(0)
@@ -1531,7 +1537,7 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         payload_with_children(&db, Some(&"a".repeat(64)), 600);
         let mut calls = 0;
-        while cleanup_payload_candidates(&db, "rev").unwrap() {
+        while cleanup_payload_candidates(&db, "rev", &|| false).unwrap() {
             calls += 1;
             assert!(calls < 20);
         }
@@ -1576,7 +1582,7 @@ mod tests {
             }
         }
         let mut calls = 0;
-        while cleanup_payload_candidates(&db, "rev").unwrap() {
+        while cleanup_payload_candidates(&db, "rev", &|| false).unwrap() {
             calls += 1;
             assert!(calls < 40);
         }
@@ -1597,12 +1603,58 @@ mod tests {
         }
     }
 
+    /// A unit whose budget is spent collects one payload and leaves the others whole and
+    /// journaled for later units (#2047).
+    #[test]
+    fn a_spent_budget_stops_collection_after_one_payload() {
+        let db = Connection::open_in_memory().unwrap();
+        payload_with_children(&db, None, 3);
+        for payload in 2..=3 {
+            db.execute(
+                "INSERT INTO semantic_payloads(payload_id,producer_id,producer_version,language,path,version_id,batch_id) VALUES(?1,'p','1','javascript','a.js','v',1)",
+                [payload],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO semantic_symbols VALUES(NULL,?1,0,'scip','s','global',NULL,NULL,NULL,0)",
+                [payload],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO semantic_release_candidate_payloads VALUES('rev',?1)",
+                [payload],
+            )
+            .unwrap();
+        }
+        let left = |table: &str| -> Vec<i64> {
+            db.prepare(&format!(
+                "SELECT DISTINCT payload_id FROM {table} ORDER BY payload_id"
+            ))
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        };
+        for expected in [vec![2, 3], vec![3], vec![]] {
+            assert!(cleanup_payload_candidates(&db, "rev", &|| true).unwrap());
+            for table in [
+                "semantic_payloads",
+                "semantic_symbols",
+                "semantic_release_candidate_payloads",
+            ] {
+                assert_eq!(left(table), expected, "{table}");
+            }
+        }
+        assert!(!cleanup_payload_candidates(&db, "rev", &|| true).unwrap());
+    }
+
     #[test]
     fn a_payload_a_manifest_row_still_names_is_only_unjournaled() {
         let db = Connection::open_in_memory().unwrap();
         payload_with_children(&db, Some(&"a".repeat(64)), 3);
         db.execute("INSERT INTO semantic_coverage VALUES(1,'other','p','1','javascript','a.js',1,1,'complete',NULL,1)", []).unwrap();
-        cleanup_payload_candidates(&db, "rev").unwrap();
+        cleanup_payload_candidates(&db, "rev", &|| false).unwrap();
         let (payloads, symbols, key): (i64, i64, Option<String>) = db
             .query_row(
                 "SELECT (SELECT COUNT(*) FROM semantic_payloads),(SELECT COUNT(*) FROM semantic_symbols),(SELECT payload_key FROM semantic_payloads)",

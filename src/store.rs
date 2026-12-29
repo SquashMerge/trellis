@@ -3795,8 +3795,19 @@ fn maintenance_contention(error: &anyhow::Error) -> bool {
                 rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked | rusqlite::ErrorCode::OperationInterrupted)))
 }
 
-fn cleanup_release_candidate(tx: &Connection, revision: &str, kind: &str) -> Result<()> {
-    let (candidate, parent, reference, children, child_key, key) = match kind {
+/// What a native release candidate of one kind is: its journal, its own table, its column in
+/// the manifest, its child tables in deletion order, their key column and its own.
+type ReleaseCandidateKind = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+    &'static str,
+    &'static str,
+);
+
+fn release_candidate_kind(kind: &str) -> ReleaseCandidateKind {
+    match kind {
         "class" => (
             "native_release_candidate_classes",
             "class_projections",
@@ -3839,7 +3850,26 @@ fn cleanup_release_candidate(tx: &Connection, revision: &str, kind: &str) -> Res
             "vid",
         ),
         _ => unreachable!("fixed cleanup kind"),
-    };
+    }
+}
+
+/// Deletes up to 256 rows of `child` that belong to one parent. The parent stands outside the
+/// key list too: SQLite 3.55 otherwise scans the whole references table (#2047).
+fn native_child_chunk_sql(child: &str, child_key: &str) -> String {
+    if child == "native_version_references" {
+        "DELETE FROM native_version_references WHERE vid=?1 AND (vid,owner_syntax_id,ordinal) IN (
+         SELECT vid,owner_syntax_id,ordinal FROM native_version_references
+         WHERE vid=?1 ORDER BY owner_syntax_id,ordinal LIMIT 256)"
+            .into()
+    } else {
+        format!(
+            "DELETE FROM {child} WHERE rowid IN (SELECT rowid FROM {child} WHERE {child_key}=?1 LIMIT 256)"
+        )
+    }
+}
+
+fn cleanup_release_candidate(tx: &Connection, revision: &str, kind: &str) -> Result<()> {
+    let (candidate, parent, reference, children, child_key, key) = release_candidate_kind(kind);
     // A release unit can retire many small candidates. Referenced candidates
     // need just the indexed EXISTS probe and an un-journal; large child trees
     // retain the candidate while small committed DELETE batches resume later.
@@ -3912,18 +3942,8 @@ fn cleanup_release_candidate(tx: &Connection, revision: &str, kind: &str) -> Res
                 );
                 let changed = if self_referential {
                     tx.execute(&format!("DELETE FROM {child} WHERE {child_key}=?1"), [id])?
-                } else if *child == "native_version_references" {
-                    tx.execute(
-                        "DELETE FROM native_version_references WHERE (vid,owner_syntax_id,ordinal) IN (
-                         SELECT vid,owner_syntax_id,ordinal FROM native_version_references
-                         WHERE vid=?1 ORDER BY owner_syntax_id,ordinal LIMIT 256)",
-                        [id],
-                    )?
                 } else {
-                    tx.execute(
-                        &format!("DELETE FROM {child} WHERE rowid IN (SELECT rowid FROM {child} WHERE {child_key}=?1 LIMIT 256)"),
-                        [id],
-                    )?
+                    tx.execute(&native_child_chunk_sql(child, child_key), [id])?
                 };
                 if !self_referential && changed == 256 {
                     return Ok(());
@@ -9602,7 +9622,32 @@ fn write_semantic_tuple(
     Ok(basis_ids)
 }
 
-fn release_semantic_tuple(db: &Connection, revision: &str) -> Result<bool> {
+/// What a release deletes by revision before the manifest, and after the payloads.
+const RELEASE_BEFORE_MANIFEST: [&str; 3] = [
+    "semantic_projection_documents",
+    "semantic_pending_selections",
+    "semantic_projection_origins",
+];
+const RELEASE_AFTER_PAYLOADS: [&str; 5] = [
+    "semantic_import_reports",
+    "semantic_revision_raw_selections",
+    "semantic_requested_producer_languages",
+    "semantic_requested_producers",
+    "semantic_revision_producers",
+];
+
+fn revision_chunk_sql(table: &str) -> String {
+    format!(
+        "DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE revision_id=?1 LIMIT 64)"
+    )
+}
+
+/// `budget_spent` ends the chunk early between payloads.
+fn release_semantic_tuple(
+    db: &Connection,
+    revision: &str,
+    budget_spent: &dyn Fn() -> bool,
+) -> Result<bool> {
     // The selection goes first, in a chunk of its own that later chunks of the unit commit
     // with: a pending revision that still selects a batch has had nothing released, so a
     // reselection can still return it to retained.
@@ -9613,12 +9658,8 @@ fn release_semantic_tuple(db: &Connection, revision: &str) -> Result<bool> {
     {
         return Ok(true);
     }
-    for table in [
-        "semantic_projection_documents",
-        "semantic_pending_selections",
-        "semantic_projection_origins",
-    ] {
-        if db.execute(&format!("DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE revision_id=?1 LIMIT 64)"), [revision])? > 0 {
+    for table in RELEASE_BEFORE_MANIFEST {
+        if db.execute(&revision_chunk_sql(table), [revision])? > 0 {
             return Ok(true);
         }
     }
@@ -9652,20 +9693,11 @@ fn release_semantic_tuple(db: &Connection, revision: &str) -> Result<bool> {
         }
         return Ok(true);
     }
-    if semantic_payload::cleanup_payload_candidates(db, revision)? {
+    if semantic_payload::cleanup_payload_candidates(db, revision, budget_spent)? {
         return Ok(true);
     }
-    for table in [
-        "semantic_import_reports",
-        "semantic_revision_raw_selections",
-        "semantic_requested_producer_languages",
-        "semantic_requested_producers",
-        "semantic_revision_producers",
-    ] {
-        let removed = db.execute(
-                &format!("DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE revision_id=?1 LIMIT 64)"),
-                [revision],
-            )?;
+    for table in RELEASE_AFTER_PAYLOADS {
+        let removed = db.execute(&revision_chunk_sql(table), [revision])?;
         if removed > 0 {
             return Ok(true);
         }
@@ -9720,6 +9752,26 @@ fn batch_unselected(db: &Connection, batch: i64) -> Result<bool> {
     )?)
 }
 
+/// What deletes one unselected batch's raw rows, in order, a bounded number at a time.
+const UNSELECTED_BATCH_RAW_SQL: [&str; 7] = [
+    "DELETE FROM semantic_batch_witness_documents WHERE rowid IN (SELECT rowid FROM semantic_batch_witness_documents WHERE batch_id=?1 LIMIT 4096)",
+    "DELETE FROM semantic_batch_witnesses WHERE batch_id=?1 AND NOT EXISTS(SELECT 1 FROM semantic_batch_witness_documents WHERE batch_id=?1)",
+    "DELETE FROM semantic_raw_proofs WHERE rowid IN (SELECT p.rowid FROM semantic_raw_captures c CROSS JOIN semantic_raw_proofs p ON p.capture_id=c.capture_id WHERE c.batch_id=?1 AND NOT EXISTS(SELECT 1 FROM semantic_provenance v WHERE v.capture_id=p.capture_id AND v.derived_from_provenance_id=p.proof_id) LIMIT 4096)",
+    "DELETE FROM semantic_raw_captures WHERE capture_id IN (SELECT c.capture_id FROM semantic_raw_captures c WHERE c.batch_id=?1 AND NOT EXISTS(SELECT 1 FROM semantic_raw_proofs p WHERE p.capture_id=c.capture_id) LIMIT 64)",
+    "DELETE FROM semantic_raw_exclusions WHERE rowid IN (SELECT rowid FROM semantic_raw_exclusions WHERE batch_id=?1 LIMIT 4096)",
+    "DELETE FROM semantic_raw_inherited WHERE rowid IN (SELECT rowid FROM semantic_raw_inherited WHERE batch_id=?1 LIMIT 4096)",
+    "DELETE FROM semantic_raw_batches WHERE batch_id=?1
+     AND NOT EXISTS(SELECT 1 FROM semantic_raw_captures WHERE batch_id=?1)
+     AND NOT EXISTS(SELECT 1 FROM semantic_raw_exclusions WHERE batch_id=?1)
+     AND NOT EXISTS(SELECT 1 FROM semantic_raw_inherited WHERE batch_id=?1)
+     AND NOT EXISTS(SELECT 1 FROM semantic_raw_batches delta WHERE delta.base_batch_id=?1)
+     AND NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections WHERE batch_id=?1 OR base_batch_id=?1)
+     AND NOT EXISTS(SELECT 1 FROM semantic_pending_selections WHERE batch_id=?1 OR base_batch_id=?1)
+     AND NOT EXISTS(SELECT 1 FROM semantic_batch_witnesses WHERE batch_id=?1)
+     AND NOT EXISTS(SELECT 1 FROM semantic_batch_witness_documents WHERE batch_id=?1)
+     AND NOT EXISTS(SELECT 1 FROM semantic_payloads WHERE batch_id=?1)",
+];
+
 /// One bounded chunk of collecting unselected raw batch `batch` (#995): one of its payloads no
 /// manifest row names and no release journals, else up to 4096 of its witness documents,
 /// proofs no provenance derives from and exclusions, its captures left without proofs (with
@@ -9739,61 +9791,48 @@ fn collect_unselected_batch_chunk(db: &Connection, batch: i64) -> Result<bool> {
         return Ok(true);
     }
     let mut deleted = 0;
-    for statement in [
-        "DELETE FROM semantic_batch_witness_documents WHERE rowid IN (SELECT rowid FROM semantic_batch_witness_documents WHERE batch_id=?1 LIMIT 4096)",
-        "DELETE FROM semantic_batch_witnesses WHERE batch_id=?1 AND NOT EXISTS(SELECT 1 FROM semantic_batch_witness_documents WHERE batch_id=?1)",
-        "DELETE FROM semantic_raw_proofs WHERE rowid IN (SELECT p.rowid FROM semantic_raw_captures c CROSS JOIN semantic_raw_proofs p ON p.capture_id=c.capture_id WHERE c.batch_id=?1 AND NOT EXISTS(SELECT 1 FROM semantic_provenance v WHERE v.capture_id=p.capture_id AND v.derived_from_provenance_id=p.proof_id) LIMIT 4096)",
-        "DELETE FROM semantic_raw_captures WHERE capture_id IN (SELECT c.capture_id FROM semantic_raw_captures c WHERE c.batch_id=?1 AND NOT EXISTS(SELECT 1 FROM semantic_raw_proofs p WHERE p.capture_id=c.capture_id) LIMIT 64)",
-        "DELETE FROM semantic_raw_exclusions WHERE rowid IN (SELECT rowid FROM semantic_raw_exclusions WHERE batch_id=?1 LIMIT 4096)",
-        "DELETE FROM semantic_raw_inherited WHERE rowid IN (SELECT rowid FROM semantic_raw_inherited WHERE batch_id=?1 LIMIT 4096)",
-        "DELETE FROM semantic_raw_batches WHERE batch_id=?1
-         AND NOT EXISTS(SELECT 1 FROM semantic_raw_captures WHERE batch_id=?1)
-         AND NOT EXISTS(SELECT 1 FROM semantic_raw_exclusions WHERE batch_id=?1)
-         AND NOT EXISTS(SELECT 1 FROM semantic_raw_inherited WHERE batch_id=?1)
-         AND NOT EXISTS(SELECT 1 FROM semantic_raw_batches delta WHERE delta.base_batch_id=?1)
-         AND NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections WHERE batch_id=?1 OR base_batch_id=?1)
-         AND NOT EXISTS(SELECT 1 FROM semantic_pending_selections WHERE batch_id=?1 OR base_batch_id=?1)
-         AND NOT EXISTS(SELECT 1 FROM semantic_batch_witnesses WHERE batch_id=?1)
-         AND NOT EXISTS(SELECT 1 FROM semantic_batch_witness_documents WHERE batch_id=?1)
-         AND NOT EXISTS(SELECT 1 FROM semantic_payloads WHERE batch_id=?1)",
-    ] {
+    for statement in UNSELECTED_BATCH_RAW_SQL {
         deleted += db.execute(statement, [batch])?;
     }
     Ok(deleted > 0)
 }
 
-/// Up to 64 rows of each raw table that only unselected batches own. True if it deleted any.
-fn release_unselected_raw_chunk(db: &Connection) -> Result<bool> {
-    db.execute(
-            "DELETE FROM semantic_batch_witnesses WHERE batch_id IN (
+/// Each deletes up to 64 raw rows that only unselected batches own.
+const UNSELECTED_WITNESSES_OF_DOCUMENTS_SQL: &str = "DELETE FROM semantic_batch_witnesses WHERE batch_id IN (
                 SELECT d.batch_id FROM semantic_batch_witness_documents d
                 WHERE NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections s WHERE s.batch_id=d.batch_id OR s.base_batch_id=d.batch_id)
-                ORDER BY d.rowid LIMIT 64)", [],
-        )?;
-    let witnesses = db.execute(
-            "DELETE FROM semantic_batch_witness_documents WHERE rowid IN (
+                ORDER BY d.rowid LIMIT 64)";
+const UNSELECTED_WITNESS_DOCUMENTS_SQL: &str = "DELETE FROM semantic_batch_witness_documents WHERE rowid IN (
                 SELECT d.rowid FROM semantic_batch_witness_documents d
                 WHERE NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections s WHERE s.batch_id=d.batch_id OR s.base_batch_id=d.batch_id)
-                ORDER BY d.rowid LIMIT 64)", [],
-        )?;
-    if witnesses > 0 {
-        return Ok(true);
-    }
-    let witness_headers = db.execute(
-            "DELETE FROM semantic_batch_witnesses WHERE batch_id IN (
+                ORDER BY d.rowid LIMIT 64)";
+const UNSELECTED_WITNESS_HEADERS_SQL: &str = "DELETE FROM semantic_batch_witnesses WHERE batch_id IN (
                 SELECT w.batch_id FROM semantic_batch_witnesses w
                 WHERE NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections s WHERE s.batch_id=w.batch_id OR s.base_batch_id=w.batch_id)
                 AND NOT EXISTS(SELECT 1 FROM semantic_batch_witness_documents d WHERE d.batch_id=w.batch_id)
-                LIMIT 64)", [],
-        )?;
-    let proofs = db.execute(
-        &format!("DELETE FROM semantic_raw_proofs WHERE rowid IN ({RAW_PROOF_RELEASE_SQL})"),
-        [],
-    )?;
-    let captures = db.execute("DELETE FROM semantic_raw_captures WHERE capture_id IN (SELECT c.capture_id FROM semantic_raw_captures c WHERE NOT EXISTS(SELECT 1 FROM semantic_raw_proofs p WHERE p.capture_id=c.capture_id) AND NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections s WHERE s.batch_id=c.batch_id OR s.base_batch_id=c.batch_id) LIMIT 64)",[])?;
-    let exclusions = db.execute("DELETE FROM semantic_raw_exclusions WHERE rowid IN (SELECT e.rowid FROM semantic_raw_exclusions e WHERE NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections s WHERE s.batch_id=e.batch_id OR s.base_batch_id=e.batch_id) LIMIT 64)",[])?;
-    let inherited = db.execute("DELETE FROM semantic_raw_inherited WHERE rowid IN (SELECT i.rowid FROM semantic_raw_inherited i WHERE NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections s WHERE s.batch_id=i.batch_id OR s.base_batch_id=i.batch_id) LIMIT 64)",[])?;
-    let batches = db.execute("DELETE FROM semantic_raw_batches WHERE batch_id IN (SELECT b.batch_id FROM semantic_raw_batches b WHERE NOT EXISTS(SELECT 1 FROM semantic_raw_captures c WHERE c.batch_id=b.batch_id) AND NOT EXISTS(SELECT 1 FROM semantic_raw_exclusions e WHERE e.batch_id=b.batch_id) AND NOT EXISTS(SELECT 1 FROM semantic_raw_inherited i WHERE i.batch_id=b.batch_id) AND NOT EXISTS(SELECT 1 FROM semantic_raw_batches delta WHERE delta.base_batch_id=b.batch_id) AND NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections s WHERE s.batch_id=b.batch_id OR s.base_batch_id=b.batch_id) AND NOT EXISTS(SELECT 1 FROM semantic_batch_witnesses w WHERE w.batch_id=b.batch_id) AND NOT EXISTS(SELECT 1 FROM semantic_batch_witness_documents d WHERE d.batch_id=b.batch_id) AND NOT EXISTS(SELECT 1 FROM semantic_payloads p WHERE p.batch_id=b.batch_id) LIMIT 64)",[])?;
+                LIMIT 64)";
+const UNSELECTED_CAPTURES_SQL: &str = "DELETE FROM semantic_raw_captures WHERE capture_id IN (SELECT c.capture_id FROM semantic_raw_captures c WHERE NOT EXISTS(SELECT 1 FROM semantic_raw_proofs p WHERE p.capture_id=c.capture_id) AND NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections s WHERE s.batch_id=c.batch_id OR s.base_batch_id=c.batch_id) LIMIT 64)";
+const UNSELECTED_EXCLUSIONS_SQL: &str = "DELETE FROM semantic_raw_exclusions WHERE rowid IN (SELECT e.rowid FROM semantic_raw_exclusions e WHERE NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections s WHERE s.batch_id=e.batch_id OR s.base_batch_id=e.batch_id) LIMIT 64)";
+const UNSELECTED_INHERITED_SQL: &str = "DELETE FROM semantic_raw_inherited WHERE rowid IN (SELECT i.rowid FROM semantic_raw_inherited i WHERE NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections s WHERE s.batch_id=i.batch_id OR s.base_batch_id=i.batch_id) LIMIT 64)";
+const UNSELECTED_BATCHES_SQL: &str = "DELETE FROM semantic_raw_batches WHERE batch_id IN (SELECT b.batch_id FROM semantic_raw_batches b WHERE NOT EXISTS(SELECT 1 FROM semantic_raw_captures c WHERE c.batch_id=b.batch_id) AND NOT EXISTS(SELECT 1 FROM semantic_raw_exclusions e WHERE e.batch_id=b.batch_id) AND NOT EXISTS(SELECT 1 FROM semantic_raw_inherited i WHERE i.batch_id=b.batch_id) AND NOT EXISTS(SELECT 1 FROM semantic_raw_batches delta WHERE delta.base_batch_id=b.batch_id) AND NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections s WHERE s.batch_id=b.batch_id OR s.base_batch_id=b.batch_id) AND NOT EXISTS(SELECT 1 FROM semantic_batch_witnesses w WHERE w.batch_id=b.batch_id) AND NOT EXISTS(SELECT 1 FROM semantic_batch_witness_documents d WHERE d.batch_id=b.batch_id) AND NOT EXISTS(SELECT 1 FROM semantic_payloads p WHERE p.batch_id=b.batch_id) LIMIT 64)";
+
+fn unselected_proofs_sql() -> String {
+    format!("DELETE FROM semantic_raw_proofs WHERE rowid IN ({RAW_PROOF_RELEASE_SQL})")
+}
+
+/// Up to 64 rows of each raw table that only unselected batches own. True if it deleted any.
+fn release_unselected_raw_chunk(db: &Connection) -> Result<bool> {
+    db.execute(UNSELECTED_WITNESSES_OF_DOCUMENTS_SQL, [])?;
+    let witnesses = db.execute(UNSELECTED_WITNESS_DOCUMENTS_SQL, [])?;
+    if witnesses > 0 {
+        return Ok(true);
+    }
+    let witness_headers = db.execute(UNSELECTED_WITNESS_HEADERS_SQL, [])?;
+    let proofs = db.execute(&unselected_proofs_sql(), [])?;
+    let captures = db.execute(UNSELECTED_CAPTURES_SQL, [])?;
+    let exclusions = db.execute(UNSELECTED_EXCLUSIONS_SQL, [])?;
+    let inherited = db.execute(UNSELECTED_INHERITED_SQL, [])?;
+    let batches = db.execute(UNSELECTED_BATCHES_SQL, [])?;
     Ok(witness_headers > 0
         || proofs > 0
         || captures > 0
@@ -20203,8 +20242,14 @@ impl Store {
 
     /// One bounded chunk of a pending release: up to 64 rows of one semantic table, or 64
     /// manifest entries and their candidates. True once the revision is released.
-    fn release_pending_chunk(&self, tx: &Connection, selected: &str) -> Result<bool> {
-        let semantic_progress = release_semantic_tuple(tx, selected)?;
+    /// `budget_spent` ends the chunk early between payloads.
+    fn release_pending_chunk(
+        &self,
+        tx: &Connection,
+        selected: &str,
+        budget_spent: &dyn Fn() -> bool,
+    ) -> Result<bool> {
+        let semantic_progress = release_semantic_tuple(tx, selected, budget_spent)?;
         let entries: Vec<(i64, i64, Option<i64>, i64)> = if semantic_progress {
             Vec::new()
         } else {
@@ -20534,8 +20579,9 @@ impl Store {
                 let budget =
                     Duration::from_micros(self.maintenance_unit_budget_us.load(Ordering::Acquire));
                 let started = Instant::now();
-                while !self.release_pending_chunk(&tx, &selected)?
-                    && started.elapsed() < budget
+                let budget_spent = || started.elapsed() >= budget;
+                while !self.release_pending_chunk(&tx, &selected, &budget_spent)?
+                    && !budget_spent()
                     && progress.check()
                     && self.maintenance_priority(permit, probe, &mut priority)
                 {}

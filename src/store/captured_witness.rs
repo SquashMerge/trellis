@@ -236,7 +236,7 @@ mod tests {
         }
         complete(&db, 1).unwrap();
 
-        assert!(release_semantic_tuple(&db, "released").unwrap());
+        assert!(release_semantic_tuple(&db, "released", &|| false).unwrap());
         assert!(!exists(&db, 1).unwrap());
         let remaining: i64 = db
             .query_row(
@@ -305,12 +305,12 @@ mod tests {
             .unwrap()
         };
 
-        assert!(release_semantic_tuple(&db, "released").unwrap());
+        assert!(release_semantic_tuple(&db, "released", &|| false).unwrap());
         assert_eq!(count("semantic_batch_witnesses"), 1);
         assert_eq!(count("semantic_raw_proofs"), 1);
         assert_eq!(count("semantic_raw_captures"), 1);
         assert_eq!(count("semantic_raw_batches"), 2);
-        assert!(release_semantic_tuple(&db, "released").unwrap());
+        assert!(release_semantic_tuple(&db, "released", &|| false).unwrap());
         for table in [
             "semantic_batch_witness_documents",
             "semantic_batch_witnesses",
@@ -320,6 +320,6 @@ mod tests {
         ] {
             assert_eq!(count(table), 0, "{table} did not drain");
         }
-        assert!(!release_semantic_tuple(&db, "released").unwrap());
+        assert!(!release_semantic_tuple(&db, "released", &|| false).unwrap());
     }
 }
