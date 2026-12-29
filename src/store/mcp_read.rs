@@ -5838,6 +5838,66 @@ pub(crate) mod producer_reference_tests {
         );
     }
 
+    /// #2046: a use by an older basis is listed only if the publisher said that its file is still
+    /// the one the evidence is about. Without its word, or the proof's freshness, the index is
+    /// broken.
+    #[test]
+    fn a_use_by_an_older_basis_needs_its_files_disposition() {
+        let fixture = ReferenceFixture::split();
+        let native = fixture.native();
+        fixture.edit(
+            "INSERT INTO semantic_references(
+                 payload_id,reference_id,ordinal,owner_id,start_byte,end_byte,spelling,
+                 lookup_key,site,resolution,declared_kind,declared_internal_syntax_id,
+                 declared_internal_language,declared_internal_path,provenance_ordinal)
+               SELECT payload_id,zeroblob(16),1000,owner_id,start_byte,end_byte,'target',
+                 'target','use','resolved','internal',target_id,target_language,target_path,
+                 provenance_ordinal
+               FROM semantic_producer_references;",
+        );
+        let documents = BTreeSet::from([(*fixture.caller.document).clone()]);
+        let uses = |pin| {
+            let read = fixture.store.evidence_response().unwrap();
+            let window = ReferenceWindow::ALL;
+            read.mcp_uses(
+                pin,
+                &fixture.target,
+                &documents,
+                &native,
+                window,
+                &mut || Ok(()),
+            )
+        };
+        let count = |pin| {
+            let found = uses(pin).unwrap();
+            (found.total, found.older)
+        };
+        assert_eq!(count(fixture.pin), (1, 0));
+        let head = fixture.advance();
+        assert_eq!(count(head), (1, 1), "the using file didn't change");
+        fs::write(
+            fixture._root.path().join(PATH),
+            format!("{}// changed\n", fixture.source_text()),
+        )
+        .unwrap();
+        let changed = fixture.serve(head);
+        assert_eq!(count(changed), (0, 0), "the using file changed");
+        let broken = |pin, message: &str| {
+            let error = uses(pin).unwrap_err();
+            assert!(error.is::<SelectedIntegrity>(), "{error:#}");
+            assert!(error.to_string().contains(message), "{error:#}");
+        };
+        fixture.edit(&format!(
+            "DELETE FROM semantic_projection_documents
+             WHERE revision_id='{}' AND producer_id='rust-analyzer' AND path='{PATH}'",
+            semantic_pin_key(changed),
+        ));
+        broken(changed, "source projection document disposition missing");
+        assert_eq!(count(head), (1, 1));
+        fixture.edit("PRAGMA foreign_keys=OFF; DELETE FROM semantic_coverage_freshness;");
+        broken(head, "use without its freshness");
+    }
+
     #[test]
     fn missing_current_reference_target_returns_selected_integrity() {
         for missing_document in [false, true] {

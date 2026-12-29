@@ -123,3 +123,52 @@ async fn an_index_from_before_a_start_has_the_warning() {
     success(&ready);
     assert!(!codes(&ready).contains(&"editsNotIndexed"), "{ready:#}");
 }
+
+/// An import alone doesn't cause the warning, and a change reported while it runs does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_change_during_an_import_is_in_the_warning() {
+    let temp = tempfile::tempdir().unwrap();
+    let files = crate::explore_uses::FILES;
+    let (identity, topology) = crate::mcp_protocol::published_inactive_checkout(temp.path(), files);
+    let index_db = topology.index_db(&identity);
+    let checkout = Checkout::published(temp, identity, topology).await;
+    let root = checkout.identity.root.clone();
+    let captured = crate::explore_uses::captured("pyrefly");
+    let (descriptor, descriptor_sha256) =
+        crate::explore_uses::write_batch(&index_db, &root, "pyrefly", captured);
+    let options = trellis::store::requests::SemanticImportOptions {
+        version: 2,
+        descriptor: descriptor.display().to_string(),
+        descriptor_sha256,
+    };
+    let runtime = checkout.runtime().await;
+    let scheduler = runtime.browser_scheduler().unwrap();
+    assert!(scheduler.delay_timed_work_for_tests());
+    let (entered, running) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    runtime.set_after_claim_hook_for_tests(move || {
+        entered.send(()).unwrap();
+        let _ = held.recv();
+    });
+    let importing = runtime.clone();
+    let import = tokio::task::spawn_blocking(move || importing.cli_semantic_import(&options));
+    running
+        .recv_timeout(trellis::testing::HANG_BACKSTOP)
+        .unwrap();
+    let mut session = checkout.session();
+    let question = json!({"kind":"symbol","target":"rates.py::flat","aspects":["callers"]});
+    let mut warned = || {
+        let answer = ask(&mut session, "compact", question.clone());
+        success(&answer);
+        let warned = codes(&answer).contains(&"editsNotIndexed");
+        (warned, answer["catchingUp"] == true)
+    };
+    assert_eq!(warned(), (false, true), "the import alone");
+    let event = Event::new(EventKind::Modify(ModifyKind::Any)).add_path(root.join("rates.py"));
+    assert!(scheduler.submit_watch_event_for_tests(Ok(event)));
+    assert_eq!(warned(), (true, true), "a change during the import");
+    drop(release);
+    import.await.unwrap().unwrap();
+    runtime.settled_for_tests(None).await.unwrap();
+    assert!(!warned().0, "compared after the import");
+}

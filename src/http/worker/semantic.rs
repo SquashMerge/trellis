@@ -1330,6 +1330,17 @@ mod tests {
         (basis, points, head)
     }
 
+    /// #2046: evidence that still has to catch up says nothing about edits of the files on disk.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_pending_catch_up_alone_leaves_no_edit_to_index() {
+        let (basis, _points, _native) = deferred_head();
+        let state = &basis.state;
+        state.worker_step().unwrap();
+        assert!(basis.store.pending_semantic_target().unwrap().is_some());
+        assert!(!state.edits_not_indexed(state.runtime_phase()));
+    }
+
     #[cfg(feature = "test-support")]
     #[test]
     fn the_head_build_waits_for_its_queued_catch_up_whose_publication_starts_the_next() {

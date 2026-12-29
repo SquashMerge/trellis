@@ -25,7 +25,7 @@ macro_rules! workspace {
         &[$(($path, include_str!(concat!("../fixtures/uses/workspace/", $path)))),*]
     };
 }
-const FILES: &[(&str, &str)] = workspace![
+pub(super) const FILES: &[(&str, &str)] = workspace![
     "Cargo.toml",
     "java/shop/Rates.java",
     "java/shop/Table.java",
@@ -42,7 +42,7 @@ const FILES: &[(&str, &str)] = workspace![
     "tsconfig.json",
 ];
 
-fn captured(producer: &str) -> (&'static [&'static str], &'static [u8]) {
+pub(super) fn captured(producer: &str) -> (&'static [&'static str], &'static [u8]) {
     match producer {
         "scip-java" => (&["java"], include_bytes!("../fixtures/uses/java.scip")),
         "pyrefly" => (&["python"], include_bytes!("../fixtures/uses/python.scip")),
@@ -75,25 +75,15 @@ pub(crate) async fn imported_files(
     Checkout::published(temp, identity, topology).await
 }
 
-/// The store of such a checkout, before a daemon serves it.
-pub(crate) fn imported_store(
-    files: &[(&str, &str)],
+/// Write a batch with `producer`'s captured output for `languages`, as a run on the published
+/// files does, and return its descriptor's path and digest.
+pub(super) fn write_batch(
+    index_db: &Path,
+    root: &Path,
     producer: &str,
     (languages, documents): (&'static [&'static str], &[u8]),
-    edit: Option<(&str, &str)>,
-) -> (tempfile::TempDir, WorkspaceIdentity, TopologyRoots, Store) {
-    let temp = tempfile::tempdir().unwrap();
-    let (identity, topology) = crate::mcp_protocol::published_inactive_checkout(temp.path(), files);
-    let root = &identity.root;
-    let store = trellis::testing::retry_admission(|| {
-        Store::open(
-            topology.clone(),
-            WorkspaceIdentity::discover(Some(root), root)?,
-        )
-    });
-    let native = store.index_baseline().unwrap();
-    let mut batch =
-        BatchFixture::from_published(&topology.index_db(&identity), root).reference(producer);
+) -> (std::path::PathBuf, String) {
+    let mut batch = BatchFixture::from_published(index_db, root).reference(producer);
     let captured = scip::types::Index::parse_from_bytes(documents)
         .unwrap()
         .documents;
@@ -114,7 +104,32 @@ pub(crate) fn imported_store(
     index.documents = captured;
     let ordinal = batch.artifact_languages(languages, docs);
     batch.override_artifact_raw(ordinal, index.write_to_bytes().unwrap());
-    let (descriptor, digest) = batch.write(&root.join(".trellis-semantic-batch"));
+    batch.write(&root.join(".trellis-semantic-batch"))
+}
+
+/// The store of such a checkout, before a daemon serves it.
+pub(crate) fn imported_store(
+    files: &[(&str, &str)],
+    producer: &str,
+    (languages, documents): (&'static [&'static str], &[u8]),
+    edit: Option<(&str, &str)>,
+) -> (tempfile::TempDir, WorkspaceIdentity, TopologyRoots, Store) {
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, topology) = crate::mcp_protocol::published_inactive_checkout(temp.path(), files);
+    let root = &identity.root;
+    let (descriptor, digest) = write_batch(
+        &topology.index_db(&identity),
+        root,
+        producer,
+        (languages, documents),
+    );
+    let store = trellis::testing::retry_admission(|| {
+        Store::open(
+            topology.clone(),
+            WorkspaceIdentity::discover(Some(root), root)?,
+        )
+    });
+    let native = store.index_baseline().unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let (mut admitted, joined, _) = testing::stage_and_join_admitted(
         &store,
@@ -414,6 +429,20 @@ async fn uses_page_in_one_order_and_leave_the_calls_status_alone() {
     assert_eq!(status["status"], "complete", "{one:#}");
 }
 
+/// #2046: with current evidence and no waiting change, an answer with calls and uses is byte for
+/// byte what it was before `boundBefore`, `editsNotIndexed` and older uses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_by_current_evidence_is_unchanged() {
+    let checkout = imported("pyrefly", None).await;
+    let mut answer = ask(&mut checkout.session(), "rates.py::flat", json!({}));
+    // The pin and the temporary folder are no part of what is compared.
+    for field in ["basis", "workspace"] {
+        assert!(answer.as_object_mut().unwrap().remove(field).is_some());
+    }
+    let expected = include_str!("../fixtures/uses/fresh-callers.json");
+    assert_eq!(answer.to_string(), expected.trim_end());
+}
+
 /// The answer about the callers of `target`.
 fn ask(session: &mut Session, target: &str, extra: Value) -> Value {
     let mut arguments = json!({"schemaVersion":1,"kind":"symbol","target":target,
@@ -527,7 +556,16 @@ async fn uses_by_older_evidence_stay_listed_without_proof() {
                 assert_eq!(paged, lines(after), "limit {limit}");
             }
             let full = callers(&mut session, target, json!({"detail":"full"}));
-            crate::explore_restore::same_section(after, &full);
+            // One section's labels are the answer's.
+            let mut short = after.clone();
+            short["meta"]["labels"] = json!({"warnings":answer["warnings"]});
+            crate::explore_restore::same_section(&short, &full);
+            // Which older version of the index the evidence was made for is no part of a use.
+            let rows = crate::explore_catalog::typed_rows(&full);
+            for row in rows.iter().filter(|row| row["type"] == "use") {
+                assert!(row["row"].get("projection").is_none(), "{row}");
+                assert!(!row.to_string().contains("asis"), "{row}");
+            }
             let note = &full["meta"]["native"]["incoming"]["uses"]["note"];
             assert!(note.as_str().unwrap().contains("a different declaration"));
         }
@@ -631,26 +669,38 @@ async fn uses_are_missing_from_unchanged_files_until_the_evidence_catches_up() {
         let mut all = all.clone();
         all.sort();
         assert_eq!(listed, all, "{}", edit.0);
-        let unchecked = |section: &Value| {
-            let count = &section["meta"]["uses"]["filesNotChecked"];
-            count.as_u64().unwrap_or(0)
+        // The edited file, or every file the setting is about.
+        let unchecked = if edit.0 == "tsconfig.json" {
+            FILES
+                .iter()
+                .filter(|(path, _)| path.starts_with("ts/"))
+                .count()
+        } else {
+            1 + missing.len()
         };
-        assert_eq!(
-            unchecked(&pending),
-            unchecked(&after) + missing.len() as u64
-        );
+        assert_eq!(pending["meta"]["uses"]["filesNotChecked"], unchecked);
     }
 }
 
-/// #2046: a change to a JavaScript file leaves the evidence of TypeScript files current. In one
-/// list each row says which it is, and only a page with an older use warns of it.
+/// #2046: evidence of one file can be older than that of another. In one list each row says
+/// which it is, and only a page with an older row warns of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn current_and_older_uses_are_told_apart_in_one_list() {
-    let edit = (
-        "ts/half.js",
-        "export function half(amount) {\n  return amount / 3;\n}\n",
-    );
-    let checkout = imported("scip-typescript", Some(edit)).await;
+    let producer = "scip-typescript";
+    let (temp, identity, topology, store) =
+        imported_store(FILES, producer, captured(producer), None);
+    drop(store);
+    // As if the evidence of this file alone rested on something that changed.
+    let changed = rusqlite::Connection::open(topology.index_db(&identity))
+        .unwrap()
+        .execute(
+            "UPDATE semantic_coverage_freshness SET freshness='possiblyStale' WHERE tuple_id IN
+                (SELECT tuple_id FROM semantic_coverage WHERE path='ts/plain.js')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let checkout = Checkout::published(temp, identity, topology).await;
     let mut session = checkout.session();
     let target = "ts/rates.ts::flat";
     for detail in ["compact", "full"] {

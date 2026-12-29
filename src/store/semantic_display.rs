@@ -390,7 +390,7 @@ impl BindingMatch {
     /// to one of `call.own`. Only an unproven site that is [`UnprovenBinding::Stale`] is one.
     /// The target's file may have changed, so this proves nothing: its ID may mean another
     /// declaration now.
-    pub fn bound_before(bound: Option<&CallSemantic>, call: CallOf<'_>) -> bool {
+    pub(crate) fn bound_before(bound: Option<&CallSemantic>, call: CallOf<'_>) -> bool {
         bound.is_some_and(|bound| {
             call.site == CalledAs::Plain
                 && bound.effective_freshness == sem::Freshness::PossiblyStale

@@ -58,7 +58,7 @@ fn places_sql() -> String {
     format!(
         "{REFERENCE_PAYLOADS}
         SELECT m.vid,m.source_set,m.language,m.path,m.reading,m.tuple_id,m.basis_pin IS NULL,
-            r.rowid,r.start_byte,r.end_byte
+            r.rowid,r.start_byte,r.end_byte,m.basis_pin IS NOT NULL AND m.source_pending IS NULL
         FROM payloads m
         CROSS JOIN semantic_references r INDEXED BY semantic_references_target
             ON r.declared_internal_syntax_id=?3 AND r.payload_id=m.payload_id
@@ -116,7 +116,8 @@ struct Place {
 fn checked_files_sql() -> String {
     format!(
         "{REFERENCE_PAYLOADS}
-        SELECT m.source_set,m.language,m.path FROM payloads m
+        SELECT m.source_set,m.language,m.path,m.basis_pin IS NOT NULL AND m.source_pending IS NULL
+        FROM payloads m
         LEFT JOIN semantic_coverage_reasons rp ON rp.payload_id=m.payload_id
         LEFT JOIN semantic_coverage_reasons rt ON rt.tuple_id=m.tuple_id
         WHERE m.language IN (SELECT value FROM json_each(?3))
@@ -303,6 +304,7 @@ impl EvidenceResponse {
         ])?;
         while let Some(row) = checked.next()? {
             check()?;
+            self.check_reference_dispositions(row.get(3)?, false)?;
             unchecked.remove(&DocumentKey {
                 source_set_id: row.get(0)?,
                 language: row.get(1)?,
@@ -354,6 +356,8 @@ impl EvidenceResponse {
             && let Some(row) = rows.next()?
         {
             check()?;
+            // Without it nothing says that the evidence is about the file's current text.
+            self.check_reference_dispositions(row.get(10)?, false)?;
             let (vid, tuple): (i64, i64) = (row.get(0)?, row.get(5)?);
             let file = match &mut file {
                 Some(file) if (file.vid, file.tuple) == (vid, tuple) => &*file,
@@ -398,8 +402,8 @@ impl EvidenceResponse {
             // that the file is the one its evidence is about.
             Some("fresh") => file.current,
             Some("possiblyStale") => false,
-            // A proof of the current text always has its freshness.
-            None if file.current => {
+            // A selected proof always has its freshness.
+            None => {
                 return Err(self.corrupt_evidence("store_unavailable: use without its freshness"));
             }
             _ => return Ok(None),

@@ -242,7 +242,7 @@ The status and its numbers don't cover the `producerCalls`, `references` and `us
   - `pointsElsewhere`: it binds the call to another declaration. This one may still run, so it isn't ruled out.
   - `noTarget`: no binding, or a current one without a single target. For a constructor, it also means that a `new` call of a property such as `new this.constructor()` doesn't say which class it creates; its row can still show the property.
   - `stale`: the binding isn't current. The row's `bindingMatch` still says what it named.
-- **`boundBefore`** beside it: how many of the `stale` calls older evidence had resolved directly to this function, in files that still match that evidence. They aren't proved now, and it isn't a count of what an earlier answer proved. It is left out at 0.
+- **`boundBefore`** beside it: how many of the `stale` calls older evidence had resolved directly to a declaration with this function's syntax ID, in files that still match that evidence. After an edit of the function's file, that may have been a different declaration. They aren't proved now, and it isn't a count of what an earlier answer proved. It is left out at 0.
 - **`semanticStatus`**: languages whose semantic evidence is catching up or needs a re-import, with the reason.
 
 Compact warnings are only `{code}` or `{code, count}`; `detail: "full"` has the text. The most important codes:
@@ -252,7 +252,7 @@ Compact warnings are only `{code}` or `{code, count}`; `detail: "full"` has the 
 | `unprovenSites` | References whose target isn't proved. |
 | `unmeasuredSource` | Source was only partly measured. |
 | `staleEvidence` | Part of the answer rests on evidence that isn't current. |
-| `editsNotIndexed` | Files on disk may be newer than the index that this answer read. A reported change, or the first comparison after a start, is still waiting. It names no file. Without it, a change can still be missing. |
+| `editsNotIndexed` | Files on disk may be newer than the index that this answer read. A reported change, the first comparison with the disk after a start, or a comparison that has to be repeated is still waiting. It names no file. Without it, a change can still be missing. |
 | `noFileSelected`, `indexEmpty` | There was no file to search, because of `paths` or because the index has none. An empty list then says nothing about the code. For calls, `noFileSelected` is a [reason](#how-a-list-of-calls-stands) instead. |
 | `coverageIncomplete` | Partial for a reason no other code gives. |
 
@@ -484,7 +484,7 @@ Some calls fail with the [errors above](#errors-and-what-to-do-next) instead: `i
 - **`partial`, `listed` and `gaps` are never proof of absence:** read `completeness` (`reasons`, `gapCandidates`) and `warnings` to see what wasn't measured, proved or shown.
 - **What `complete` still excludes:**
   - `callers` `limits`: `aliases`, `functionValues`, `reExports`, `dynamicDispatch`, `implicitCalls`, `procMacros`.
-    - Explore's `callers` also lists other uses that a type checker resolved to the function, as `use` rows: `call` (for example by another name), `import` or `reference`. Their counts are in `meta.uses` in a compact answer and in `meta.native.incoming.uses` in a full one. `notFresh` says how many of the rows rest on older evidence: they are `possiblyStale` and prove nothing, and after an edit of the function's file one can belong to another function that had its name and place. `filesNotChecked` counts files without usable evidence for their current text. `notListed: "tooMany"` means that there were too many uses to list; the calls are still there, and narrower `paths` can bring the uses back. These rows never prove that a function has no other use.
+    - Explore's `callers` also lists other uses that a type checker resolved to the function, as `use` rows: `call` (for example by another name), `import` or `reference`. Their counts are in `meta.uses` in a compact answer and in `meta.native.incoming.uses` in a full one. `notFresh` says how many of the rows rest on older evidence: they are `possiblyStale` and prove nothing, and after an edit of the function's file one may belong to a different declaration with the same syntax ID. After an edit, uses can also be missing from unchanged files until the evidence has caught up. `filesNotChecked` counts files without usable evidence for their current text. `notListed: "tooMany"` means that there were too many uses to list; the calls are still there, and narrower `paths` can bring the uses back. These rows never prove that a function has no other use.
   - `callees` `limits`: `functionValues`, `dynamicDispatch`, `implicitCalls`, `procMacros`.
   - **Zero callers in a `complete` answer does not prove a function is unused.** Check repository text and see [What `complete` leaves out](known-limitations.md#what-complete-leaves-out).
 - **What `listed` leaves open:** `reasons` names it, for example calls without a proved target, macros that can hide a name, or an include that Trellis couldn't check. See [How a list of calls stands](#how-a-list-of-calls-stands).
