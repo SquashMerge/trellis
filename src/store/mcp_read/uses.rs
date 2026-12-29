@@ -112,7 +112,8 @@ struct Place {
 
 /// The files of the languages `?3` whose selected evidence is about their current text and
 /// was not cut short. In JavaScript and TypeScript it also has no `other` gap: such a gap is a
-/// use that Trellis has no place for, whose target nobody knows (#1979).
+/// use that Trellis has no place for, whose target nobody knows (#1979). A file whose disposition
+/// is missing (the last column) comes along whatever its evidence says, so its reader can fail.
 fn checked_files_sql() -> String {
     format!(
         "{REFERENCE_PAYLOADS}
@@ -121,10 +122,13 @@ fn checked_files_sql() -> String {
         LEFT JOIN semantic_coverage_reasons rp ON rp.payload_id=m.payload_id
         LEFT JOIN semantic_coverage_reasons rt ON rt.tuple_id=m.tuple_id
         WHERE m.language IN (SELECT value FROM json_each(?3))
-          AND coalesce(rp.capped,rt.capped,0)=0 AND coalesce(rp.omitted,rt.omitted,0)=0
-          AND (m.language NOT IN ('javascript','typescript') OR coalesce(rp.other,rt.other,0)=0)
-          AND NOT EXISTS (SELECT 1 FROM semantic_coverage_freshness f
-            WHERE f.revision_id=m.reading AND f.tuple_id=m.tuple_id AND f.freshness='stale')"
+          AND ((m.basis_pin IS NOT NULL AND m.source_pending IS NULL)
+            OR (coalesce(rp.capped,rt.capped,0)=0 AND coalesce(rp.omitted,rt.omitted,0)=0
+              AND (m.language NOT IN ('javascript','typescript')
+                OR coalesce(rp.other,rt.other,0)=0)
+              AND NOT EXISTS (SELECT 1 FROM semantic_coverage_freshness f
+                WHERE f.revision_id=m.reading AND f.tuple_id=m.tuple_id
+                  AND f.freshness='stale')))"
     )
 }
 

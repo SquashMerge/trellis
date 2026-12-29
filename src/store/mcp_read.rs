@@ -5898,6 +5898,67 @@ pub(crate) mod producer_reference_tests {
         broken(head, "use without its freshness");
     }
 
+    /// #2046: a file whose disposition is missing is an error even if its evidence was cut short
+    /// or is stale and has no use of the target, not only a file that wasn't checked.
+    #[test]
+    fn a_file_without_its_disposition_never_only_counts_as_unchecked() {
+        let fixture = ReferenceFixture::split();
+        let native = fixture.native();
+        let head = fixture.advance();
+        let documents = BTreeSet::from([(*fixture.caller.document).clone()]);
+        let uses = || {
+            let read = fixture.store.evidence_response().unwrap();
+            let window = ReferenceWindow::ALL;
+            read.mcp_uses(
+                head,
+                &fixture.target,
+                &documents,
+                &native,
+                window,
+                &mut || Ok(()),
+            )
+        };
+        let count = || {
+            let found = uses().unwrap();
+            (found.total, found.unchecked_files)
+        };
+        let row = format!(
+            "'{}','rust-analyzer','rust','{PATH}'",
+            semantic_pin_key(head)
+        );
+        let reasons = |capped: u8, omitted: u8| {
+            format!(
+                "DELETE FROM semantic_coverage_reasons;
+                 INSERT INTO semantic_coverage_reasons
+                   SELECT payload_id,NULL,0,0,0,0,{capped},{omitted},0 FROM semantic_payloads;"
+            )
+        };
+        fixture.edit(&reasons(0, 0));
+        assert_eq!(count(), (0, 0), "a checked file without a use");
+        for (what, edit) in [
+            ("capped", reasons(1, 0)),
+            ("omitted", reasons(0, 1)),
+            (
+                "stale",
+                reasons(0, 0) + "UPDATE semantic_coverage_freshness SET freshness='stale';",
+            ),
+        ] {
+            fixture.edit(&edit);
+            assert_eq!(count(), (0, 1), "{what}");
+            fixture.edit(&format!(
+                "DELETE FROM semantic_projection_documents
+                 WHERE (revision_id,producer_id,language,path)=({row});"
+            ));
+            let error = uses().unwrap_err();
+            assert!(error.is::<SelectedIntegrity>(), "{what}: {error:#}");
+            let missing = "source projection document disposition missing";
+            assert!(error.to_string().contains(missing), "{what}: {error:#}");
+            fixture.edit(&format!(
+                "INSERT INTO semantic_projection_documents VALUES({row},0);"
+            ));
+        }
+    }
+
     #[test]
     fn missing_current_reference_target_returns_selected_integrity() {
         for missing_document in [false, true] {
