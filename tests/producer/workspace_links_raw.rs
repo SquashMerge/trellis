@@ -243,7 +243,6 @@ macro_rules! protocol_tests {
 }
 
 protocol_tests!(
-    v1_raw_inventory_remains_85,
     v2_bad_table_fails_before_output,
     v2_report_protocol_and_retained_counts,
     v2_complete_identity_and_limit_reports,

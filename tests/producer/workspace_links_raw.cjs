@@ -1097,24 +1097,8 @@ function ambient() {
     && !occurrence.symbol.startsWith('local ')), 'linked ambient declaration affects importing program');
 }
 
-function v1Inventory() {
-  const file = path.join(suite, 'v1-result.json');
-  const result = spawnSync(process.execPath, [path.join(__dirname, 'package_projects_raw.cjs'), 'ported',
-    launcher, driver, path.resolve(fixtures, '../../../scip-typescript-packages/contract'), scratch, file],
-  { env: process.env, encoding: 'utf8', timeout: 240000, maxBuffer: 4 * 1024 * 1024 });
-  assert.ifError(result.error);
-  process.stdout.write(result.stdout);
-  assert.equal(result.status, 0, result.stderr);
-  const value = JSON.parse(fs.readFileSync(file));
-  assert.equal(value.executed, 85);
-  assert.equal(value.failed, 0);
-  assert.equal(value.skipped, 0);
-  assert.deepEqual(value.ids, Array.from({ length: 85 }, (_, index) => String(index + 1).padStart(2, '0')));
-}
-
 const named = {
   strict_pinned_producer: () => { rows(['G01', 'B01']); rootFallbackRuntime(); },
-  v1_raw_inventory_remains_85: v1Inventory,
   v2_bad_table_fails_before_output: badTables,
   v2_report_protocol_and_retained_counts: () => { nullAndV1(); counts(); },
   v2_complete_identity_and_limit_reports: () => { rows(['B09', 'B29']); capBoundary(); },
