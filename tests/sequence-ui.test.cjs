@@ -261,11 +261,11 @@ test("real Chromium validates pinned SVG and source note identity under unchange
     page.on("pageerror", error => errors.push(error.message));
     await page.route("http://127.0.0.1:43987/**", route => {
       const path = new URL(route.request().url()).pathname;
-      const assets = {"/vendor/pele-1.10.0-trellis.2.js":"web/vendor/pele-1.10.0-trellis.2.js", "/source-witness.js":"web/source-witness.js", "/sequence-model.js":"web/sequence-model.js", "/sequence.js":"web/sequence.js", "/pele-svg.js":"web/pele-svg.js", "/sequence-pele.js":"web/sequence-pele.js"};
+      const assets = {"/vendor/pele-1.10.0-trellis.2.js":"web/vendor/pele-1.10.0-trellis.2.js", "/source-witness.js":"web/source-witness.js", "/sequence-model.js":"web/sequence-model.js", "/sequence.js":"web/sequence.js", "/pele-svg.js":"web/pele-svg.js", "/sequence-pele.js":"web/sequence-pele.js", "/shell.js":"web/shell.js"};
       if (assets[path]) return route.fulfill({status:200, contentType:"text/javascript; charset=utf-8", body:fs.readFileSync(assets[path])});
       if (path === "/test.css") return route.fulfill({status:200, contentType:"text/css", body:"#diagram { width:240px; height:110px; overflow:auto }"});
       return route.fulfill({status:200, contentType:"text/html; charset=utf-8", body:
-        `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'"><script src="/vendor/pele-1.10.0-trellis.2.js"></script><script src="/source-witness.js"></script><script src="/sequence-model.js"></script><script src="/sequence.js"></script><script src="/pele-svg.js"></script><script src="/sequence-pele.js"></script><link rel="stylesheet" href="/test.css"><div id="diagram"></div>`});
+        `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'"><script src="/vendor/pele-1.10.0-trellis.2.js"></script><script src="/source-witness.js"></script><script src="/sequence-model.js"></script><script src="/sequence.js"></script><script src="/pele-svg.js"></script><script src="/sequence-pele.js"></script><link rel="stylesheet" href="/test.css"><div id="diagram"></div><div id="inspector-location"></div><div id="inspector-detail"></div><script src="/shell.js"></script>`});
     });
     await page.goto("http://127.0.0.1:43987/");
     await page.evaluate(() => document.addEventListener("securitypolicyviolation", event =>
@@ -327,11 +327,12 @@ test("real Chromium validates pinned SVG and source note identity under unchange
     const first = groupView.steps[0], last = groupView.steps[2];
     const nested = groupView.steps[1];
     const groupLabel = "GROUP".repeat(36), childLabel = "ENTRY".repeat(36);
+    const entry = (step, hex) => ({...step, label:childLabel, callId:`occ:${hex.repeat(64)}`, callEvidence:{boundaryReason:"external"}});
     groupView.steps = [
       {...first, id:"group-alpha", kind:"group", label:groupLabel, callId:null,
-        children:[{...first, label:childLabel}, last], alternate:[]},
-      {...nested.children[0], id:"group-beta", kind:"group", label:"second measured chain", callId:null,
-        children:[nested.children[0], nested.alternate[0]], alternate:[]}
+        children:[entry(first, "a"), last], alternate:[]},
+      {...nested.children[0], id:"group-beta", kind:"group", label:groupLabel, callId:null,
+        children:[entry(nested.children[0], "b"), nested.alternate[0]], alternate:[]}
     ];
     const group = await page.evaluate(async view => {
       window.groupView = view;
@@ -339,14 +340,19 @@ test("real Chromium validates pinned SVG and source note identity under unchange
       const container = document.querySelector("#diagram");
       const projection = window.TrellisPeleSequence.project(view);
       const originalLabel = view.steps[0].label, originalChildLabel = view.steps[0].children[0].label;
-      const result = await window.TrellisPeleSequence.render(container, view, null, new Set(),
-        {onSelect:step => window.groupSelected=step});
+      const result = await window.TrellisPeleSequence.render(container, view, null, new Set(), {onSelect:step => {
+        window.groupSelected = step;
+        window.TrellisShell.selectStep(step, view);
+      }});
       const note = container.querySelector('.pele-note[data-trellis-step-id="group-alpha"]');
       const second = container.querySelector('.pele-note[data-trellis-step-id="group-beta"]');
       const toggle = note?.querySelector("button.sequence-group-control");
       const secondToggle = second?.querySelector("button.sequence-group-control");
       if (result.status !== "rendered" || !toggle || !secondToggle) return {status:result.status, reason:result.reason};
-      const text = note.textContent.replace(/\s+/g, "");
+      const text = note.querySelector("text").textContent;
+      const {display, previewEntryCallId} = projection.rows[0];
+      const labelPrefix = "[001] External boundary · ";
+      const entryId = view.steps[0].children[0].callId;
       note.dispatchEvent(new MouseEvent("click", {bubbles:true}));
       const originalSelection = window.groupSelected === view.steps[0];
       window.groupSelected = null;
@@ -359,18 +365,17 @@ test("real Chromium validates pinned SVG and source note identity under unchange
         await new Promise(resolve => setTimeout(resolve, 10));
       const successor = container.querySelector('[data-trellis-step-id="group-alpha"] button');
       return {status:result.status, collapsed:2,
-        longEvidence:projection.rows[0].display.includes("first measured entry: ENTRY") &&
-          projection.rows[0].display.includes(view.steps[0].children[0].callId) &&
-          projection.rows[0].display.includes("+1 calls collapsed (entry preview)") &&
-          projection.source.includes("#43;1 calls collapsed #40;entry preview#41;"),
-        visibleEvidence:text.includes("ENTRY") && text.includes("+1callscollapsed(entrypreview)") &&
-          text.includes(view.steps[0].children[0].callId),
+        longEvidence:display.startsWith(`${labelPrefix}${"GROUP".repeat(10)}`) &&
+          display.includes(` · starts with ${"ENTRY".repeat(10)}`) &&
+          display.endsWith(" · 1 more call collapsed") && !display.includes("occ:") &&
+          display.length - labelPrefix.length <= 160 && previewEntryCallId === entryId,
+        visibleEvidence:text === display && !text.includes("occ:") &&
+          note.getAttribute("data-trellis-preview-call-id") === entryId,
         unchanged:originalLabel === view.steps[0].label && originalChildLabel === view.steps[0].children[0].label,
         identityBound:toggle.parentElement.localName === "foreignObject" && toggle.parentElement.parentElement === note &&
           secondToggle.parentElement.parentElement === second && toggle.getAttribute("aria-controls") === note.id &&
           secondToggle.getAttribute("aria-controls") === second.id && note.getAttribute("aria-describedby") === toggle.id,
         originalSelection, noToggleSelection:window.groupSelected === null,
-        previewCallId:note.getAttribute("data-trellis-preview-call-id"),
         expanded:container.querySelectorAll('.pele-note[data-trellis-step-id]').length,
         focused:document.activeElement === successor,
         scroll:[container.scrollTop, container.scrollLeft], before, csp:window.cspViolations || []};
@@ -378,7 +383,6 @@ test("real Chromium validates pinned SVG and source note identity under unchange
     assert.equal(group.status, "rendered", group.reason);
     for (const key of ["longEvidence", "visibleEvidence", "unchanged", "identityBound", "originalSelection", "noToggleSelection", "focused"])
       assert.equal(group[key], true, key);
-    assert.equal(group.previewCallId, first.callId);
     assert.equal(group.expanded, 4);
     assert.deepEqual(group.scroll, group.before);
     assert.deepEqual(group.csp, []);
@@ -404,6 +408,47 @@ test("real Chromium validates pinned SVG and source note identity under unchange
     await secondToggle.press("Space");
     assert.equal(await page.locator('.pele-note[data-trellis-step-id]').count(), 2);
     assert.equal(await page.evaluate(() => document.activeElement?.dataset.trellisStepId), "group-beta");
+    await t.test("same-name collapsed chains inspect their own call at their own location", async () => {
+      const rows = page.locator(".pele-note[data-trellis-preview-call-id]");
+      assert.equal(await rows.count(), 2);
+      const labels = await rows.locator("text").allTextContents();
+      assert.match(labels[0], /^\[001\] External boundary · GROUP/);
+      assert.equal(labels[1], labels[0].replace("[001]", "[002]"));
+      for (const [i, step] of groupView.steps.entries()) {
+        const {startLine, startColumn, endLine, endColumn} = step.range;
+        const location = `${step.path}:${startLine}:${startColumn}–${endLine}:${endColumn}`;
+        const name = `Inspect group: ${groupLabel} · starts with ${childLabel} · 1 more call collapsed (${location})`;
+        const row = page.getByRole("button", {name, exact:true});
+        assert.equal(await row.getAttribute("data-trellis-preview-call-id"), step.children[0].callId);
+        await row.dispatchEvent("click");
+        assert.equal(await row.getAttribute("aria-pressed"), "true");
+        assert.equal(await rows.nth(1 - i).getAttribute("aria-pressed"), "false");
+        assert.ok((await page.locator("#inspector-location").textContent()).startsWith(`${location} · revision `));
+        const [, entry] = await page.locator("#inspector-detail pre").allTextContents();
+        assert.equal(JSON.parse(entry).callId, step.children[0].callId);
+      }
+    });
+    for (const {name, input, display} of collapsedLabelCases) {
+      await t.test(`${name} and renders in Chromium`, async () => {
+        const result = await page.evaluate(async view => {
+          const container = document.querySelector("#diagram");
+          const outcome = await window.TrellisPeleSequence.render(container, view, null);
+          const row = container.querySelector('.pele-note[data-trellis-step-id="chain"], .pele-edge-label[data-trellis-step-id="chain"]');
+          return {status:outcome.status, reason:outcome.reason, text:row?.querySelector("text")?.textContent};
+        }, collapsedLabelView(input));
+        assert.equal(result.status, "rendered", result.reason);
+        assert.equal(result.text, display);
+      });
+    }
+    await t.test("an empty entry label is omitted from the accessible name", async () => {
+      const view = collapsedLabelView({entryLabel:""});
+      const result = await page.evaluate(view => window.TrellisPeleSequence.render(
+        document.querySelector("#diagram"), view, null), view);
+      assert.equal(result.status, "rendered", result.reason);
+      const group = page.locator('.pele-note[data-trellis-step-id="chain"]');
+      assert.match(await group.getAttribute("aria-label"), /^Inspect group: Call chain · 1 more call collapsed \(/);
+      assert.equal(await group.getAttribute("data-trellis-preview-call-id"), view.steps[0].children[0].callId);
+    });
     const controlView = peleFixture("rust");
     const measured = controlView.steps[0], measuredNext = controlView.steps[2];
     controlView.steps = [
@@ -453,6 +498,54 @@ function resolvedSequence() {
   view.steps = [call];
   return {view, call, target};
 }
+function collapsedLabelView({groupLabel = "Call chain", entryLabel = "entry", targetName}) {
+  const {view, call, target} = resolvedSequence();
+  call.label = entryLabel;
+  if (targetName) {
+    target.name = targetName;
+    view.participants.at(-1).label = targetName;
+  } else {
+    call.target = null;
+    call.callEvidence = null;
+  }
+  const second = {...call, id:"second", callId:"second-occurrence"};
+  view.steps = [{...call, id:"chain", kind:"group", label:groupLabel, callId:null, target:null, callEvidence:null, children:[call, second]}];
+  return view;
+}
+const collapsedLabelCases = [
+  {
+    // A long entry leaves 60 units for the group, of which 3 are for "...".
+    name:"collapsed note drops a split surrogate from the group label",
+    type:"note",
+    input:{groupLabel:`${"g".repeat(56)}😀 continued`, entryLabel:"e".repeat(62)},
+    display:`[001] ${"g".repeat(56)}... · starts with ${"e".repeat(58)}... · 1 more call collapsed`
+  },
+  {
+    // The row marker, suffix and ellipsis leave 41 units for the target prefix.
+    name:"collapsed arrow drops a split surrogate from the target name",
+    type:"message",
+    input:{targetName:`${"t".repeat(40)}𐐀continued`},
+    display:`[001] ${"t".repeat(40)}… · 1 more call collapsed`
+  }
+];
+for (const {name, type, input, display} of collapsedLabelCases) {
+  test(name, () => {
+    const {rows, source} = peleProjector().project(collapsedLabelView(input));
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].type, type);
+    assert.doesNotMatch(rows[0].display, /[\uD800-\uDFFF]/u);
+    assert.equal(rows[0].display, display);
+    const sandbox = {};
+    vm.runInNewContext(fs.readFileSync("web/vendor/pele-1.10.0-trellis.2.js", "utf8"), sandbox);
+    assert.ok(sandbox.pele.render(source).svg.includes(`>${display}</text>`), "Pele draws the whole compact label");
+  });
+}
+test("an empty entry label keeps the collapsed note's count and preview identity", () => {
+  const view = collapsedLabelView({entryLabel:""});
+  const [row] = peleProjector().project(view).rows;
+  assert.equal(row.display, "[001] Call chain · 1 more call collapsed");
+  assert.equal(row.previewEntryCallId, view.steps[0].children[0].callId);
+});
 test("resolved projection maps original occurrences and participants, not call spelling or statement offsets", () => {
   const adapter = peleProjector(), {view, call, target} = resolvedSequence();
   const repeat = {...call,id:"repeat",callId:"second-occurrence"};
@@ -483,9 +576,19 @@ test("collapsed sequence uses only first entry target and expands exact targets 
   assert.equal(folded.lanes.map(l=>l.id).join("|"),`${view.seed.id}|${target.id}`);
   assert.equal(folded.rows[0].preview,call);
   assert.equal(folded.rows[0].target.declaration,target);
+  assert.equal(folded.rows[0].display,"[001] actual_target · 1 more call collapsed");
   const open = adapter.project(view,new Set([group.id]));
   assert.equal(open.lanes.length,3);
   assert.equal(open.rows.filter(row=>row.type==="message").length,2);
+});
+test("collapsed chains reject malformed preview call IDs", () => {
+  const adapter = peleProjector(), {view, call} = resolvedSequence();
+  view.steps = [{...call, id:"chain", kind:"group", callId:null, target:null, callEvidence:null, children:[call]}];
+  assert.equal(adapter.project(view).rows[0].previewEntryCallId, call.callId);
+  for (const invalidId of ["occ:unexpected space", 42]) {
+    call.callId = invalidId;
+    assert.throws(() => adapter.project(view), /Unrepresentable preview identity/, String(invalidId));
+  }
 });
 test("nonresolved engine boundaries keep honest labels and never gain target lanes", () => {
   const adapter = peleProjector(), {view,call} = resolvedSequence();
@@ -546,9 +649,13 @@ test("collapsed chain retains the early-return marker in its compact row", () =>
     alternate:[{id:"return", kind:"return", label:"?: early return on residual", path:"main.rs", range}]}]};
   const group = {id:"chain", kind:"group", label:"Builder chain", path:"main.rs", range, children:[measured("Builder::new"), second], alternate:[], hidden:false};
   const view = {...viewWith([group]), revision:{indexGeneration:"pin", indexRevision:1}};
-  const [row] = peleProjector().project(view).rows;
+  const adapter = peleProjector();
+  const [row] = adapter.project(view).rows;
   assert.equal(row.step, group);
-  assert.match(row.display, /calls collapsed \(entry preview\) · may return early$/);
+  assert.equal(row.display, "[001] Builder chain · starts with Builder::new · 1 more call collapsed · may return early");
+  group.children.push(measured("finish"));
+  assert.equal(adapter.project(view).rows[0].display,
+    "[001] Builder chain · starts with Builder::new · 2 more calls collapsed · may return early");
 });
 
 // Normal-size admitted source tree: the display must not rewrite this evidence.

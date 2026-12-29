@@ -12,7 +12,8 @@
     large:"SVG output too large", root:"Unexpected Pele root", theme:"Unexpected Pele theme", style:"Unexpected inline Pele style",
     active:"Unexpected SVG element", invalid:"Invalid SVG", element:"Unexpected SVG element", attribute:"Unexpected SVG attribute"}};
   const witness = window.TrellisSourceWitness;
-  const shorten = (text, max) => text.length > max ? text.slice(0, Math.max(1, max - 3)) + "..." : text;
+  const shorten = (text, max) => text.length > max ? window.TrellisSequence.labelPrefix(text, Math.max(1, max - 3)) + "..." : text;
+  const STARTS_WITH = " · starts with ";
   const targetFor = (p, step) => window.TrellisSequence?.target(p.view, step);
   // One lane per type or module (#558); its targets are the exact methods drawn in it.
   const columnOf = participant => window.TrellisSequence.column(participant);
@@ -64,17 +65,17 @@
   }
   // A collapsed chain's label: its own, then its first measured entry.
   function previewLabel(p, step, preview, label) {
-    // Source labels are encoded separately; the app-generated count and
-    // original call ID stay literal and visible for long measured names.
+    // Keep validating the identity used to bind the preview, even though it's not drawn.
     const entryId = preview.callId || preview.id;
     if (typeof entryId !== "string" || !/^[A-Za-z0-9:_-]+$/.test(entryId)) unsupported("Unrepresentable preview identity");
-    const suffix = ` +${step.children.length - 1} calls collapsed (entry preview)`;
-    const fixed = ` - first measured entry:  - call ${entryId} -${suffix}`;
-    const room = Math.max(24, 160 - fixed.length);
-    const groupLimit = Math.max(12, Math.floor(room / 2));
-    const entryLimit = Math.max(12, room - groupLimit);
-    const displayLabel = `${shorten(label, groupLimit)} - first measured entry: ${shorten(preview.label, entryLimit)} - call ${entryId} -${suffix}`;
-    return preview.callEvidence ? `${window.TrellisSequence.evidenceLabel(preview, p.view)} - ${displayLabel}` : displayLabel;
+    const suffix = window.TrellisSequence.collapsedSuffix(step.children.length - 1);
+    const room = 160 - STARTS_WITH.length - suffix.length;
+    // Split the space for names, giving any unused space to the longer name.
+    const groupLimit = Math.max(Math.floor(room / 2), room - preview.label.length);
+    const entryLimit = room - Math.min(label.length, groupLimit);
+    const entry = preview.label ? STARTS_WITH + shorten(preview.label, entryLimit) : "";
+    const displayLabel = `${shorten(label, groupLimit)}${entry}${suffix}`;
+    return preview.callEvidence ? `${window.TrellisSequence.evidenceLabel(preview, p.view)} · ${displayLabel}` : displayLabel;
   }
   function noteLabel(p, step, preview, early) {
     const label = stepLabel(p, step);
@@ -356,7 +357,13 @@
     if (row.callId) note.setAttribute("data-trellis-call-id", row.callId);
     if (row.type === "message") bindArrow(d, row);
     if (row.previewEntryCallId) note.setAttribute("data-trellis-preview-call-id", row.previewEntryCallId);
-    asButton(note, `Inspect ${step.kind}: ${step.label}${row.previewEntryCallId ? `; first measured entry ${row.preview.label}, call ${row.previewEntryCallId}; remaining calls collapsed` : ""} (${step.path}:${step.range.startLine})`, () => selectRow(d, row, i));
+    const {startLine, startColumn, endLine, endColumn} = step.range;
+    const entry = row.preview?.label ? STARTS_WITH + row.preview.label : "";
+    const label = row.preview ? `${step.label}${entry}${window.TrellisSequence.collapsedSuffix(step.children.length - 1)}` : step.label;
+    const location = row.preview
+      ? `${step.path}:${startLine}${startColumn == null ? "" : `:${startColumn}`}–${endLine}${endColumn == null ? "" : `:${endColumn}`}`
+      : `${step.path}:${startLine}`;
+    asButton(note, `Inspect ${step.kind}: ${label} (${location})`, () => selectRow(d, row, i));
     note.setAttribute("aria-pressed", String(d.selected.id === row.id));
     if (step.kind === "group") attachGroupToggle(d, row, i, note);
   }

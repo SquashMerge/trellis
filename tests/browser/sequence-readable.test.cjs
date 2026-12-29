@@ -181,7 +181,7 @@ test("a long name is capped, and a collapsed chain's arrow names its entry", asy
   const texts = await page.locator("#sequence-diagram .pele-edge-label").evaluateAll(nodes => nodes.map(node => node.querySelector("text").textContent));
   for (const text of texts) assert.ok(text.length <= 72, `${text.length}: ${text}`);
   assert.match(texts[0], /^\[001\] a_declaration_name_.*… · may return early$/);
-  assert.match(texts[1], /^\[002\] a_declaration_name_.*… \+1 calls collapsed \(entry preview\)$/);
+  assert.match(texts[1], /^\[002\] a_declaration_name_.*… · 1 more call collapsed$/);
 });
 
 // #716: the dogfood diagram had 17 columns, among them type `Session` and module `session`,
