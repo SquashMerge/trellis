@@ -2521,10 +2521,12 @@ fn nonmember_config_and_schema_9_contract_fixture() {
 #[test]
 fn workspace_links_approved_amendment_is_preserved() {
     let amendment =
-        include_bytes!("../../docs/amendments/producer-provisioning/1978-workspace-links.md");
+        include_str!("../../docs/amendments/producer-provisioning/1978-workspace-links.md");
+    // The approved text is the quoted part. The header above it may change, for example its version.
+    let approved = &amendment[amendment.find("\n\n>").unwrap() + 2..];
     assert_eq!(
-        hex::encode(Sha256::digest(amendment)),
-        "2ecef8d8d45b6e0437ac611f5542d5dc3b1b644d3d44eaec9f8c758c973e71b5"
+        hex::encode(Sha256::digest(approved)),
+        "ba9174cb08d3cf682c80d30e85a0336567d5e181ae731166ce2657b858ce8c5d"
     );
 }
 
