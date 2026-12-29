@@ -667,6 +667,17 @@ esac
     for (const name of ["rustc", "node", "python3"]) {
       writeFileSync(join(dir, name), fakeTool, { mode: 0o755 });
     }
+    if (group) {
+      // Stop the parent at the second lane's PID probe, where group TERM
+      // must not discard the identity needed for cleanup.
+      writeFileSync(join(dir, "ps"), `#!/bin/sh
+if [ "$1" = ww ] && ! mkdir "$TMPDIR/first-probe" 2>/dev/null && mkdir "$TMPDIR/second-probe" 2>/dev/null; then
+  echo ready > "$TMPDIR/identity.ready"
+  while [ ! -e "$TMPDIR/identity.release" ]; do sleep 0.01; done
+fi
+exec /bin/ps "$@"
+`, { mode: 0o755 });
+    }
     // Put the blocked semantic lane first, so verify is waiting on it when
     // the checks lane needs to report its progress.
     const verify = spawn("./tools/verify", ["--lane", "semantic", "--lane", "checks"], {
@@ -692,8 +703,9 @@ esac
     ]);
     try {
       const ready = ["semantic.ready", "checks.ready"].map((name) => join(dir, name));
+      const markers = group ? [...ready, join(dir, "identity.ready")] : ready;
       const progress = /^verify: starting check: python3 tools\/flaky-patterns\.py$/m;
-      while (!progress.test(output) || !ready.every((path) => existsSync(path) && readFileSync(path, "utf8").endsWith("\n"))) {
+      while (!progress.test(output) || !markers.every((path) => existsSync(path) && readFileSync(path, "utf8").endsWith("\n"))) {
         assert.equal(verify.exitCode, null, output);
         assert.equal(verify.signalCode, null, output);
         assert.ok(!backstop.aborted, `running check never became visible:\n${output}`);
@@ -702,6 +714,7 @@ esac
       assert.doesNotMatch(output, /earlier checks output|unfinished semantic output/);
       const pids = ready.flatMap((path) => readFileSync(path, "utf8").trim().split(" "));
       assert.equal(process.kill(group ? -verify.pid : verify.pid, signal), true);
+      if (group) writeFileSync(join(dir, "identity.release"), "");
       const [code, endedBy] = await finished;
       assert.deepEqual([code, endedBy], [null, signal], output);
       assert.match(output, /^earlier checks output$/m);

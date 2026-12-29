@@ -90,15 +90,20 @@ deps_interrupt_identity=""
 # signaling. This is a fail-closed check, not atomic ownership. Include the
 # command on the normal installer path; interruption freezes the tree, so keep
 # its identity stable across an in-flight exec.
-process_identity() (
-  # Finish recording the child even if a signal is sent to the whole group.
+process_identity() {
+  # Call inside a command substitution so the signal disposition is local.
+  # Keep that shell alive until it finishes recording the child on group TERM.
   trap '' INT TERM
   columns=ppid=,lstart=
   if [ "${2:-TERM}" = TERM ]; then
     columns=$columns,args=
   fi
   ps ww -p "$1" -o "$columns" 2>/dev/null | awk '{$1=$1; print}'
-)
+}
+record_identity() {
+  # The group's signal can arrive just before the substitution sets its trap.
+  identity=$(process_identity "$@") || identity=$(process_identity "$@")
+}
 stop_tree() (
   stop_signal=${3:-TERM}
   [ -n "$2" ] && [ "$(process_identity "$1" "$stop_signal")" = "$2" ] || return 0
@@ -196,8 +201,10 @@ if [ -n "${TRELLIS_BROWSER_SYSTEM_DEPS:-}" ] && [ -n "$browser_lane" ]; then
     mv "$logs/browser-deps.tmp" "$logs/browser-deps.status"
   ) &
   deps_pid=$!
-  deps_identity=$(process_identity "$deps_pid")
-  deps_interrupt_identity=$(process_identity "$deps_pid" KILL)
+  record_identity "$deps_pid" TERM
+  deps_identity=$identity
+  record_identity "$deps_pid" KILL
+  deps_interrupt_identity=$identity
 fi
 browser_system_deps() {
   [ -n "${TRELLIS_BROWSER_SYSTEM_DEPS:-}" ] || return 0
@@ -375,7 +382,7 @@ for lane in $lanes; do
     exit "$code"
   ) >"$logs/$lane" 2>&1 &
   pid=$!
-  identity=$(process_identity "$pid" KILL)
+  record_identity "$pid" KILL
   eval "pid_$lane=\$pid identity_$lane=\$identity"
 done
 exec 3>&-
