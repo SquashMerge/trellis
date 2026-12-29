@@ -135,7 +135,8 @@ impl RejoinResult {
         )?;
         let captured_store = MemoryJoinStore::new(&raw_index, &coordinates, &r1, captured_sources);
         let destination_store =
-            MemoryJoinStore::new(&raw_index, &coordinates, &r2, destination_sources);
+            MemoryJoinStore::new(&raw_index, &coordinates, &r2, destination_sources)
+                .with_captured(captured_sources);
         rejoin_with_stores(
             inventory,
             captured_native,
@@ -869,11 +870,11 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
     }
     let references_by_id: BTreeMap<_, _> =
         references.iter().map(|row| (row.id.clone(), row)).collect();
-    let target_is_method = |syntax_id: &str, document: &native::DocumentKey| {
+    let target_is_text_bound = |syntax_id: &str, document: &native::DocumentKey| {
         Ok(r2
             .declarations_by_id(syntax_id)
             .iter()
-            .any(|d| *d.document == *document && d.kind == "method"))
+            .any(|d| *d.document == *document && crate::semantic_records::text_bound(&d.kind)))
     };
     let mut rejoin_failure = None;
     calls.retain_mut(|call| {
@@ -894,7 +895,9 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
             .map(|(dispatch, target)| (*dispatch, target.as_ref()));
         let original = captured_dispatch.get(call.provenance_id.as_str()).copied();
         // The reference for reader-visible evidence applies the #557 demotion itself (#1279).
-        match rejoined_dispatch(destination, original, call, target_is_method, |_| Ok(false)) {
+        match rejoined_dispatch(destination, original, call, target_is_text_bound, |_| {
+            Ok(false)
+        }) {
             Ok(dispatch) => call.dispatch = dispatch,
             Err(error) => rejoin_failure = Some(error),
         }
@@ -1359,9 +1362,15 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
     let languages: Vec<_> = language_counts
         .into_iter()
         .map(|(language, counts)| {
+            // Over the documents that are settled, as the staged join counts them.
+            let uncertain = serde_json::to_value(language)
+                .ok()
+                .and_then(|name| facts.uncertain_uses.get(name.as_str()?).copied())
+                .unwrap_or_default();
             serde_json::json!({
                 "language":language,"requested":counts[0],"matched":counts[1],"skipped":counts[2],
                 "ambiguous":counts[3],"unsupported":counts[4],
+                "uncertainUses":uncertain,
                 "partialReasons":reasons.remove(&language).unwrap_or_default().json()
             })
         })

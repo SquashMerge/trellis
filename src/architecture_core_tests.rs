@@ -1392,6 +1392,7 @@ fn semantic_input(store: &Store, direct: bool) -> ArchitectureInput {
                 call_id: Some(call.id.clone()),
                 type_role: false,
                 direct,
+                constructor: false,
                 outcome: SemanticOutcome::Internal(target, sid.clone()),
                 basis_site: true,
                 provenance_id: "semantic-proof".into(),

@@ -204,8 +204,9 @@ Every page of `callers` and `callees` says how the whole list of calls stands, e
 | `unmeasuredSource` (gaps) | `callees`: part of the declaration wasn't measured. Read its source. | `gapDocuments` |
 | `closureCallsLeftOut` (gaps) | `callees`: calls in closures that no named function links to the target aren't listed. Read the declaration and its closures. | `closureCallsLeftOut` |
 | `closureTarget` (gaps) | `callers`: the target is a closure, which has no name to search for. Ask about the function that contains it, if there is one. | |
+| `constructorCalls` (gaps) | `callers`: Trellis can't search for the calls that create an object, for example with a Java type or Python's `__init__`. Calls that it finds by name are still listed. Search the text for `new X(` or `X(`. | |
 | `basisNotPinned` (gaps) | This later page was read without `expectedBasis`. Its numbers cover the whole list, but it didn't check that it matches the earlier pages. Ask again with the first page's `basis`, or start again at offset 0. | |
-| `noFileSelected` (gaps) | `paths` left no file to search for native calls. That says nothing about the code. Other rows can still be listed, such as uses from another language. Change `paths`. | |
+| `noFileSelected` (gaps) | `paths` left no file to search for native calls. That says nothing about the code. JavaScript and TypeScript are searched as one language. Change `paths`. | |
 | `unprovenSites` (listed) | Some listed calls have no proved target. Check their bindings and their source. For `callers`, `unprovenBindings` splits them. | `unprovenSites` |
 | `gapCandidates` (listed) | `callers`: a string that a macro or an attribute receives may spell the name. Read the [candidate files](#files-to-check-yourself). | |
 | `included` (listed) | `callers`: a file includes another one that spells the name. Look at the [include](#files-to-check-yourself) and at the included source. | `included` |
@@ -239,7 +240,7 @@ The status and its numbers don't cover the `producerCalls`, `references` and `us
 - **`unprovenBindings`** in the `completeness` of `callers`: what is known of the `unprovenSites`. It is there only when there are some, and leaves out zero counts:
   - `pointsHere`: the type checker binds the call to this declaration, but another body, such as a subclass's override, may run.
   - `pointsElsewhere`: it binds the call to another declaration. This one may still run, so it isn't ruled out.
-  - `noTarget`: no binding, or a current one without a single target.
+  - `noTarget`: no binding, or a current one without a single target. For a constructor, it also means that a `new` call of a property such as `new this.constructor()` doesn't say which class it creates; its row can still show the property.
   - `stale`: the binding isn't current. The row's `bindingMatch` still says what it named.
 - **`semanticStatus`**: languages whose semantic evidence is catching up or needs a re-import, with the reason.
 
@@ -481,7 +482,7 @@ Some calls fail with the [errors above](#errors-and-what-to-do-next) instead: `i
 - **`partial`, `listed` and `gaps` are never proof of absence:** read `completeness` (`reasons`, `gapCandidates`) and `warnings` to see what wasn't measured, proved or shown.
 - **What `complete` still excludes:**
   - `callers` `limits`: `aliases`, `functionValues`, `reExports`, `dynamicDispatch`, `implicitCalls`, `procMacros`.
-    - Explore's `callers` also lists other uses that a type checker resolved to the function, as `use` rows: `call` (for example by another name, or from JavaScript to TypeScript), `import` or `reference`. Their counts are in `meta.uses` in a compact answer and in `meta.native.incoming.uses` in a full one. `notFresh` counts older uses that aren't listed, and `filesNotChecked` counts files without usable evidence for their current text. `notListed: "tooMany"` means that there were too many uses to list; the calls are still there, and narrower `paths` can bring the uses back. These rows never prove that a function has no other use.
+    - Explore's `callers` also lists other uses that a type checker resolved to the function, as `use` rows: `call` (for example by another name), `import` or `reference`. Their counts are in `meta.uses` in a compact answer and in `meta.native.incoming.uses` in a full one. `notFresh` counts older uses that aren't listed, and `filesNotChecked` counts files without usable evidence for their current text. `notListed: "tooMany"` means that there were too many uses to list; the calls are still there, and narrower `paths` can bring the uses back. These rows never prove that a function has no other use.
   - `callees` `limits`: `functionValues`, `dynamicDispatch`, `implicitCalls`, `procMacros`.
   - **Zero callers in a `complete` answer does not prove a function is unused.** Check repository text and see [What `complete` leaves out](known-limitations.md#what-complete-leaves-out).
 - **What `listed` leaves open:** `reasons` names it, for example calls without a proved target, macros that can hide a name, or an include that Trellis couldn't check. See [How a list of calls stands](#how-a-list-of-calls-stands).

@@ -556,7 +556,8 @@ fn append_uses(
             .zip(end.checked_sub(uses.offset))
             .and_then(|(start, end)| uses.rows.get(start..end))
             .context("store_unavailable: uses outside the read window")?;
-        let one_body = crate::semantic_import::runs_one_body(target, uses.container.as_ref());
+        let one_body = !uses.only_declared
+            && crate::semantic_import::runs_one_body(target, uses.container.as_ref());
         rows.extend(
             listed
                 .iter()

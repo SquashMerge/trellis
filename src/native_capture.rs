@@ -279,7 +279,7 @@ fn witness(
     );
     Ok(json!({"field":field, "witness":{"range":position(&range), "text":value}}))
 }
-fn declaration_witnesses(
+pub(crate) fn declaration_witnesses(
     row: &Declaration,
     source: &str,
     header_ranges: &[(String, Range)],
@@ -295,7 +295,17 @@ fn declaration_witnesses(
                         .map(|(_, range)| range)
                 })
                 .with_context(|| format!("missing measured header witness: {field}"))?;
-            entries.push(witness(&field, value, source, &row.range, Some(range))?);
+            // #2016: a `const` stands before the declarators it declares.
+            let within = if value == "const"
+                && field.starts_with("header.modifiers[")
+                && row.is_js_const()
+                && range.end <= row.range.start
+            {
+                range
+            } else {
+                &row.range
+            };
+            entries.push(witness(&field, value, source, within, Some(range))?);
         }
         Ok(())
     };

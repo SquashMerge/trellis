@@ -61,11 +61,14 @@ fn target_reason_vocabulary() {
     assert_eq!(target_reason(true, false, None), "structural_only");
     // No producer wins over any outcome.
     assert_eq!(
-        target_reason(true, false, Some(&External)),
+        target_reason(true, false, Some(&External(None))),
         "structural_only"
     );
-    assert_eq!(target_reason(true, true, Some(&External)), "external");
-    assert_eq!(target_reason(false, true, Some(&External)), "external");
+    assert_eq!(target_reason(true, true, Some(&External(None))), "external");
+    assert_eq!(
+        target_reason(false, true, Some(&External(None))),
+        "external"
+    );
     assert_eq!(target_reason(true, true, Some(&Ambiguous)), "ambiguous");
     assert_eq!(target_reason(true, true, None), "unresolved");
     assert_eq!(target_reason(true, true, Some(&Unresolved)), "unresolved");
@@ -109,6 +112,7 @@ fn underscore_imports_are_bound_where_their_path_ends() {
         call_id: None,
         type_role: false,
         direct: false,
+        constructor: false,
         outcome,
         basis_site: false,
         provenance_id: format!("proof-{at}"),
@@ -122,7 +126,7 @@ fn underscore_imports_are_bound_where_their_path_ends() {
     semantic.producer_id = Some("rust-analyzer".into());
     semantic.complete = true;
     semantic.anchors = vec![
-        anchor(write, 5, SemanticOutcome::External),
+        anchor(write, 5, SemanticOutcome::External(None)),
         anchor(
             local,
             5,
@@ -170,6 +174,7 @@ fn semantic_anchor(at: usize, len: usize, outcome: SemanticOutcome) -> SemanticA
         call_id: None,
         type_role: false,
         direct: false,
+        constructor: false,
         outcome,
         basis_site: false,
         provenance_id: format!("proof-{at}"),

@@ -26,6 +26,10 @@ and the producer rows.
 | Place | A full row has `document`, `range` and `lines`. A compact row has `line`, and `path` unless `callerLookupKey` already names the file. |
 | `callerLookupKey`, `callerRole`, `inClosure` | As for a call. A use at the top level of a file has no `callerLookupKey` (null in a full row). |
 
+*Amended by [#2005: calls between JavaScript and TypeScript, and `new` of a class](2005-callers-js-ts.md).*
+
+*Amended by [#2006: `callers` of a constructor](2006-callers-of-a-constructor.md).*
+
 - **Order:** calls and other references first, imports last. Within each group, production code
   comes before tests, then the order is path and position. It is the same on every page.
 - Only evidence that is `fresh` gives `use` rows. A native call listed above isn't repeated as a
@@ -70,6 +74,10 @@ Trellis doesn't follow what a member, a macro or a framework does when the progr
 | `limits` | always `["unresolvedUses"]`: a use that the type checker couldn't resolve isn't listed. So the list of uses is never said to be complete, even without `filesNotChecked`. |
 | `note` | in a full answer only: what a `use` row and `maybeCall` mean, and with `notListed` that there are too many uses to list |
 
+*Amended by [#1979: names that scip-typescript makes up](../producer-provisioning/1979-numbered-names.md): `filesNotChecked` also counts a JavaScript or TypeScript file whose selected evidence has a use that Trellis didn't measure, at a place where scip-typescript uses a made-up name.*
+
+*Amended by [#1995: names in several files](../producer-provisioning/1995-names-in-several-files.md): the same holds for the names it covers.*
+
 ## What stays the same
 
 - A `use` row is never counted in `boundSites`, `unprovenSites` or the graph, and never closes a
@@ -89,6 +97,7 @@ Trellis doesn't follow what a member, a macro or a framework does when the progr
   proves another target, don't count. Narrower `paths` can bring the `use` rows back. Trellis
   checks the limit first, before it reads the details of the uses or sorts them. The usual time
   limit of a read still applies.
+  *Amended by [#2006: `callers` of a constructor](2006-callers-of-a-constructor.md).*
 - Reading a property that a type checker resolved to its getter can be listed as a `reference`
   without `maybeCall`. The code there has no call of its own, even though the getter runs.
 

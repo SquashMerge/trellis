@@ -14,8 +14,8 @@
 //! Each pass runs in one stage transaction. No per-occurrence or per-fact corpus is persisted
 //! between documents.
 use super::{
-    CoordinateMap, DestinationMutations, MeasuredFacts, Position, RoleSites, ScopedKey,
-    TargetCallable, compose_join, document_coordinates,
+    CoordinateMap, DestinationMutations, FunctionConstants, MeasuredFacts, Position, RoleSites,
+    ScopedKey, TargetCallable, compose_join, document_coordinates,
     join_store::{
         BasisFor, Bytes, DocumentJoinState, GlobalJoinReads, JoinFacts, JoinSink, JoinStore,
         MethodSummary, OccurrenceRow, ProofIdentities, ProofRef, RelationshipRow,
@@ -57,6 +57,7 @@ pub(super) mod heap;
 mod live;
 mod settle;
 pub(super) mod sizes;
+mod split;
 mod streaming;
 
 mod witness;
@@ -141,6 +142,9 @@ pub(super) struct JoinCtx<'a> {
     unread: RefCell<BTreeMap<(u8, String), bool>>,
     /// This unit's proof identities by proof ID ([`JoinCtx::proof_row`]).
     proofs: RefCell<ProofMemo>,
+    /// Whether any name is in `lost_definitions` or `split_names` (#1995). Read at the first use,
+    /// which every join meets only after it has filled `split_names`.
+    incomplete_names: std::cell::OnceCell<bool>,
 }
 
 /// Proof identities one join unit has read, and the live reservation that owns their storage.
@@ -226,6 +230,7 @@ impl<'a> JoinCtx<'a> {
             cancel: cancel.clone(),
             unread: RefCell::default(),
             proofs: RefCell::default(),
+            incomplete_names: Default::default(),
         }
     }
 }
@@ -481,6 +486,11 @@ struct DocGroup {
     /// The declarations' ranges as a containment index, built on first use (only a producer
     /// reference's owner asks). Its bytes are prepaid in the group's retained charge.
     declaration_spans: std::cell::OnceCell<super::measured::ContainmentIndex>,
+    /// The TypeScript source's ambient parts, parsed on first use (#2005).
+    ambient: std::cell::OnceCell<std::rc::Rc<[std::ops::Range<usize>]>>,
+    /// The source's function `const`s, read on first use (#2016). Their bytes are prepaid in the
+    /// group's retained charge.
+    constants: std::cell::OnceCell<FunctionConstants>,
     declaration_names: BTreeSet<(usize, usize, String)>,
     call_ids: BTreeMap<String, Vec<usize>>,
     reference_ids: BTreeMap<String, Vec<usize>>,
@@ -559,6 +569,8 @@ impl DocGroup {
             reference_gaps: std::cell::OnceCell::new(),
             callee_gaps: std::cell::OnceCell::new(),
             declaration_spans: std::cell::OnceCell::new(),
+            ambient: std::cell::OnceCell::new(),
+            constants: std::cell::OnceCell::new(),
             declaration_names,
             call_ids,
             reference_ids,
@@ -579,6 +591,20 @@ impl DocGroup {
         // A cached group keeps its whole live reservation, so the cache counts exactly that.
         group.bytes = group.native_reservation.bytes();
         Ok(group)
+    }
+
+    fn function_constants(&self, live: &Rc<LiveBudget>) -> Result<FunctionConstants> {
+        if let Some(constants) = self.constants.get() {
+            return Ok(constants.clone());
+        }
+        let native = &self.native;
+        let _scratch = live.reserve(super::constants::scratch_bytes(native.declarations.len()))?;
+        let constants = super::function_constants(
+            &self.document.key,
+            native.declarations.iter().collect(),
+            self.text.as_bytes(),
+        )?;
+        Ok(self.constants.get_or_init(|| constants).clone())
     }
 
     fn declaration_keys(&self) -> Result<&BTreeMap<Vec<u8>, Vec<usize>>> {
@@ -1251,6 +1277,64 @@ impl JoinFacts for StagedSide<'_> {
         &self.header.source_set.id
     }
 
+    fn ambient_ranges(
+        &self,
+        document: &native::DocumentKey,
+    ) -> Result<std::rc::Rc<[std::ops::Range<usize>]>> {
+        let group = self.require_group(document)?;
+        if let Some(ranges) = group.ambient.get() {
+            return Ok(ranges.clone());
+        }
+        let ranges: std::rc::Rc<[_]> =
+            crate::indexer_ts::ambient_ranges(&document.path, group.text.as_bytes())?.into();
+        self.charge_reference_work(1 + ranges.len())?;
+        Ok(group.ambient.get_or_init(|| ranges).clone())
+    }
+
+    fn function_constants(&self, document: &native::DocumentKey) -> Result<FunctionConstants> {
+        let group = self.require_group(document)?;
+        if group.constants.get().is_none() {
+            self.charge_reference_work(1 + group.native.declarations.len())?;
+        }
+        group.function_constants(&self.ctx.live)
+    }
+
+    fn captured_constant(
+        &self,
+        document: &native::DocumentKey,
+        syntax_id: &str,
+    ) -> Result<Option<TargetCallable>> {
+        if self.rev == 0 {
+            return Ok(None);
+        }
+        self.ctx.charge(1)?;
+        let code: Option<i64> = self
+            .ctx
+            .conn
+            .prepare_cached(streaming::CAPTURED_CONSTANT_SQL)?
+            .query_row(
+                params![document.language, document.path, codec::sid(syntax_id)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        code.map(TargetCallable::from_code).transpose()
+    }
+
+    fn captured_with(&self, caller: &native::DocumentKey, path: &str) -> Result<bool> {
+        self.ctx.charge(1)?;
+        // A stage with inherited documents has its base's whole list: both admissions check it.
+        Ok(self
+            .ctx
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM sources WHERE language=?1 AND path=?2 UNION ALL \
+                 SELECT 1 FROM base_documents b WHERE b.language=?1 AND b.path=?2 \
+                 AND EXISTS(SELECT 1 FROM sources s JOIN coverage c ON c.source_ord=s.ord \
+                            WHERE s.language=?1 AND s.path=?3 AND c.inherited=1)",
+            )?
+            .exists(params![caller.language, path, caller.path])?)
+    }
+
     fn join(
         &self,
         document: &native::DocumentKey,
@@ -1714,6 +1798,29 @@ impl<'a> JoinStore for StagedSide<'a> {
             .conn
             .prepare_cached(crate::store::staging::SHARED_AT_DESTINATION)?
             .query_row([&claim.captured_proof_id], |row| row.get(0))?)
+    }
+
+    fn incomplete_name(&self, symbol: &str) -> Result<bool> {
+        let any = match self.ctx.incomplete_names.get() {
+            Some(any) => *any,
+            None => {
+                let any = exists(
+                    self.ctx.conn,
+                    "SELECT 1 FROM lost_definitions UNION ALL SELECT 1 FROM split_names LIMIT 1",
+                    &[],
+                )?;
+                *self.ctx.incomplete_names.get_or_init(|| any)
+            }
+        };
+        if !any || !symbol.starts_with("scip-typescript ") {
+            return Ok(false);
+        }
+        self.ctx.charge(1)?;
+        exists(
+            self.ctx.conn,
+            "SELECT 1 FROM lost_definitions WHERE symbol=?1 UNION ALL SELECT 1 FROM split_names WHERE symbol=?1",
+            &[&symbol],
+        )
     }
 
     fn symbol_kind(&self, language: &str, path: &str, symbol: &str) -> Result<Option<i64>> {
@@ -2249,7 +2356,7 @@ impl StagedJoin<'_> {
     ) -> Result<Vec<(bool, bool, bool)>> {
         self.ctx.charge(1)?;
         let mut statement = self.conn().prepare_cached(
-            "SELECT n.named, n.name_ok, n.method FROM nat_declarations n JOIN nat_docs d \
+            "SELECT n.named, n.name_ok, n.text_bound FROM nat_declarations n JOIN nat_docs d \
              ON d.rev=n.rev AND d.ord=n.doc_ord WHERE n.rev=?1 AND d.language=?2 AND d.path=?3 AND n.syntax_id=?4",
         )?;
         Ok(statement
@@ -2464,6 +2571,22 @@ impl StagedJoin<'_> {
         if self.copies_disqualified()? {
             return Ok(false);
         }
+        // A JavaScript file added or removed beside a TypeScript one changes what a JavaScript
+        // call into that one proves (#2005), and no claim names it. So the inherited
+        // JavaScript documents are settled.
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO delta_affected SELECT c.source_ord FROM coverage c \
+             JOIN sources s ON s.ord=c.source_ord WHERE c.inherited=1 AND s.language='javascript' \
+             AND EXISTS(SELECT 1 FROM ( \
+                 SELECT n.path FROM sources n WHERE n.language='javascript' AND NOT EXISTS( \
+                     SELECT 1 FROM base_documents b WHERE b.language=n.language AND b.path=n.path) \
+                 UNION ALL \
+                 SELECT b.path FROM base_documents b WHERE b.language='javascript' AND NOT EXISTS( \
+                     SELECT 1 FROM sources n WHERE n.language=b.language AND n.path=b.path) \
+             ) x JOIN sources t ON t.language='typescript' \
+               AND t.path IN (substr(x.path,1,length(x.path)-2)||'ts',substr(x.path,1,length(x.path)-2)||'tsx')); \
+             DELETE FROM scratch.delta_copy_candidates WHERE source_ord IN (SELECT source_ord FROM delta_affected);",
+        )?;
         // The set is optional work: it is held against the scan's own allowance, never the
         // batch's live budget, and a set past that allowance copies nothing.
         let allowance = crate::store::staging::scan_allowance();
@@ -2500,6 +2623,10 @@ impl StagedJoin<'_> {
     /// Whether the documents the delta does not inherit change a language-wide fact the
     /// settlement reads (`has_unclaimed_source`): a capped document, or a source read as a
     /// placeholder at either capture. A base copy whose claims were not read is unknown.
+    ///
+    /// These also cover the names that become or stop being uncertain (#1995). A definition is
+    /// lost only in such a document. A name is split by its documents' definitions, and those of a
+    /// document the delta doesn't inherit are among the scan's symbols.
     fn copies_disqualified(&self) -> Result<bool> {
         let conn = self.conn();
         if !exists(conn, "SELECT 1 FROM scratch.delta_scan_ready", &[])?
@@ -3176,6 +3303,7 @@ impl StagedJoin<'_> {
             ],
             counts,
             unsupported,
+            uncertain_uses: outcome.uncertain_uses,
             state: row.state,
             diagnostic: row.diagnostic.clone(),
             reasons: row.reasons.clone(),
@@ -3238,6 +3366,12 @@ impl StagedJoin<'_> {
             )
         })?;
         self.ctx.pass("captured discovery");
+        let mut split = split::SplitNames::default();
+        in_transaction(self.conn(), || {
+            while !split.advance(self.ctx)? {}
+            Ok(())
+        })?;
+        self.ctx.pass("split names");
         if copying {
             in_transaction(self.conn(), || self.finish_copies())?;
         }
@@ -3299,6 +3433,8 @@ pub(crate) struct SettlementRecord {
     w: [u64; 10],
     counts: [u64; 5],
     unsupported: bool,
+    /// [`settle::DocumentOutcome::uncertain_uses`].
+    uncertain_uses: u64,
     state: semantic::CoverageState,
     diagnostic: Option<String>,
     reasons: Option<semantic::CoverageReasons>,
@@ -3331,6 +3467,7 @@ fn add_tally(
         _ => {}
     }
     tally.unsupported_documents += u64::from(record.unsupported);
+    tally.uncertain_uses += record.uncertain_uses;
     tally
         .reasons
         .add_document(path, record.diagnostic.as_deref(), record.reasons.as_ref());
@@ -3346,6 +3483,7 @@ struct LanguageTally {
     failed: u64,
     omitted: u64,
     unsupported_documents: u64,
+    uncertain_uses: u64,
     reasons: super::LanguageReasons,
 }
 
@@ -3556,6 +3694,7 @@ impl StagedJoin<'_> {
                     "ambiguous": tally.counts[3], "unsupported": tally.counts[4],
                     "complete": tally.complete, "partial": tally.partial, "failed": tally.failed,
                     "omitted": tally.omitted, "unsupportedDocuments": tally.unsupported_documents,
+                    "uncertainUses": tally.uncertain_uses,
                     "partialReasons": tally.reasons.json(),
                 })
             })

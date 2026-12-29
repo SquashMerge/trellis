@@ -263,6 +263,7 @@ async fn git_reads_do_not_activate_or_renew_and_keep_the_final_identity_fence() 
     assert!(registry.lock().await.runtime(&identity.root_key).is_none());
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn production_git_routes_read_cold_checkout_and_enrich_discovered_rows() {
     let temp = TempDir::new().unwrap();
@@ -462,15 +463,7 @@ async fn production_git_routes_read_cold_checkout_and_enrich_discovered_rows() {
         assert!(!response.headers().contains_key("x-trellis-workspace"));
     }
     // Change-set failure must not erase independently readable branch data on the list.
-    let repo = git2::Repository::open(&cold).unwrap();
-    let mut index = repo.index().unwrap();
-    let mut entry = index.get_path(std::path::Path::new("core.js"), 0).unwrap();
-    index.remove_path(std::path::Path::new("core.js")).unwrap();
-    entry.flags = (entry.flags & !0x3000) | 0x1000;
-    index.add(&entry).unwrap();
-    entry.flags = (entry.flags & !0x3000) | 0x2000;
-    index.add(&entry).unwrap();
-    index.write().unwrap();
+    trellis::testing::git_conflict(&cold, "core.js");
     let listing: Value = client
         .get(format!("{base}/api/checkouts"))
         .bearer_auth(token)

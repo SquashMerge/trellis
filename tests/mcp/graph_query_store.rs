@@ -2348,14 +2348,11 @@ fn rejoined_binding_on_edited_workspace_is_a_stale_boundary_with_its_binding() {
     .unwrap();
     let store = open();
     // Native N completes the index request; the daemon's semantic S follows.
-    trellis::testing::wait_until("semantic catch-up", || {
-        !store.semantic_catch_up_pending_for_tests().unwrap()
-    });
+    let r2 = trellis::testing::wait_until_caught_up(&store);
     // The head is the semantic catch-up of the edited native revision. Whether the index
     // request or the watcher published that N first is scheduling: when the watcher's N and
     // S both land before the request runs, the request publishes nothing and reports the
     // caught-up head itself, so the head is not always the request's revision plus one.
-    let r2 = store.index_baseline().unwrap();
     assert!(r2.index_revision >= native.index_revision);
     let (r2_native, _) = store.retained_native_snapshot_at(r2).unwrap();
     assert_ne!(r2_native.revision.id, imported_native);

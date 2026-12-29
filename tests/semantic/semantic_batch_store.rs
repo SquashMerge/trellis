@@ -942,6 +942,10 @@ impl World {
             .iter()
             .flat_map(|inventory| inventory.artifact_hashes.clone())
             .collect();
+        merged.lost_definitions = inventories
+            .iter()
+            .flat_map(|inventory| inventory.lost_definitions.clone())
+            .collect();
         let mut seen = std::collections::BTreeSet::new();
         merged.exclusions = inventories
             .iter()
@@ -1071,7 +1075,7 @@ impl World {
 }
 
 /// The per-language claim tallies of a report, by language name.
-fn report_tallies(report: &Value) -> std::collections::BTreeMap<String, [u64; 5]> {
+pub(crate) fn report_tallies(report: &Value) -> std::collections::BTreeMap<String, [u64; 6]> {
     report["languages"]
         .as_array()
         .unwrap()
@@ -1086,13 +1090,18 @@ fn report_tallies(report: &Value) -> std::collections::BTreeMap<String, [u64; 5]
                     count("skipped"),
                     count("ambiguous"),
                     count("unsupported"),
+                    count("uncertainUses"),
                 ],
             )
         })
         .collect()
 }
 
-fn assert_same_publication(staged: &SemanticPublication, memory: &SemanticPublication, case: &str) {
+pub(crate) fn assert_same_publication(
+    staged: &SemanticPublication,
+    memory: &SemanticPublication,
+    case: &str,
+) {
     assert_eq!(staged.coverage, memory.coverage, "{case}: coverage");
     assert_eq!(staged.provenance, memory.provenance, "{case}: provenance");
     assert_eq!(staged.symbols, memory.symbols, "{case}: symbols");
@@ -3033,6 +3042,110 @@ fn lookup_staged_row_and_output_limits_are_typed() {
     assert_eq!(detail(&error), "lookup steps");
 }
 
+/// #1979: both join stores leave the uses of a made-up name without a target, also in the document
+/// that defines it, and agree on the count and on the gap of `box["solo"]()`. A file that was
+/// edited or deleted since the run counts no uses.
+#[test]
+fn both_joins_leave_a_made_up_name_without_a_target() {
+    let symbol = "scip-typescript npm p 1.0.0 src/`A.js`/x0:solo().";
+    for changed in [None, Some("edited"), Some("deleted")] {
+        let world = world(|root| {
+            write_files(
+                root,
+                &[
+                    ("src/A.js", "function solo(){ solo(); }\n"),
+                    ("src/B.js", "solo(); box[\"solo\"]();\n"),
+                ],
+            )
+        });
+        let docs = vec![
+            DocSpec::new("src/A.js")
+                .occurrence(&[0, 9, 13], &[], symbol, 1)
+                .occurrence(&[0, 17, 21], &[], symbol, 0)
+                .symbol(symbol, 17, &[]),
+            DocSpec::new("src/B.js")
+                .occurrence(&[0, 0, 4], &[], symbol, 0)
+                .occurrence(&[0, 12, 18], &[], symbol, 0),
+        ];
+        let descriptor = one_artifact_per_language(&world, vec![("javascript", docs)]);
+        if let Some(change) = changed {
+            let used = world.root.join("src/B.js");
+            if change == "edited" {
+                fs::write(used, "solo(); // edited\n").unwrap();
+            } else {
+                fs::remove_file(used).unwrap();
+            }
+            world.republish();
+        }
+        let mutations = DestinationMutations::default();
+        let (mut admitted, joined, _) = world
+            .join_with(&descriptor, &BatchLimits::PRODUCTION, mutations)
+            .unwrap();
+        let staged = testing::staged_publication(&mut admitted).unwrap();
+        let rejoined = world.memory_rejoin(&descriptor, mutations).unwrap();
+        let case = format!("{changed:?}");
+        assert_same_publication(&staged, &rejoined.publication, &case);
+        let tallies = report_tallies(&rejoined.report);
+        assert_eq!(report_tallies(joined.report()), tallies, "{case}");
+        let kept = changed.is_none();
+        assert_eq!(tallies["javascript"][5], if kept { 3 } else { 1 }, "{case}");
+        assert!(!staged.call_bindings.is_empty(), "{case}");
+        for call in &staged.call_bindings {
+            assert_eq!(call.resolution, Resolution::Unresolved, "{case}: {call:?}");
+        }
+        let gaps = staged
+            .coverage
+            .iter()
+            .filter(|row| {
+                row.reasons
+                    .as_ref()
+                    .is_some_and(|reasons| reasons.other == 1)
+            })
+            .count();
+        assert_eq!(gaps, usize::from(kept), "{case}");
+    }
+}
+
+/// #1979: each name at a place in a type asks whether it is the only one there. The answer copies
+/// no names, so twice as many names copy at most about twice as many, not four times.
+#[test]
+fn many_names_at_one_type_copy_linear_work() {
+    let copied = |names: usize| {
+        let world = world(|root| {
+            write_files(
+                root,
+                &[("src/T.js", "class Foo { }\nclass T extends Foo { }\n")],
+            )
+        });
+        let mut doc = DocSpec::new("src/T.js");
+        for name in 0..names {
+            let symbol = format!("scip-typescript npm p 1.0.0 src/`C.js`/F{name}#");
+            doc = doc.occurrence(&[1, 16, 19], &[], &symbol, 0);
+        }
+        let descriptor = one_artifact_per_language(&world, vec![("javascript", vec![doc])]);
+        trellis::semantic_import::take_copied_symbols_for_tests();
+        let (mut admitted, _, _) = world
+            .join_with(
+                &descriptor,
+                &BatchLimits::PRODUCTION,
+                DestinationMutations::default(),
+            )
+            .unwrap();
+        let copied = trellis::semantic_import::take_copied_symbols_for_tests();
+        let staged = testing::staged_publication(&mut admitted).unwrap();
+        let of_type = staged
+            .references
+            .iter()
+            .any(|row| row.roles.contains(&trellis::semantic_evidence::Role::Type));
+        (copied, of_type)
+    };
+    // The place is a type's: one name there gets the role, which several names don't.
+    assert!(copied(1).1);
+    let [(some, several), (twice, _)] = [200, 400].map(copied);
+    assert!(!several);
+    assert!(twice <= 3 * some, "{some} for 200 names, {twice} for 400");
+}
+
 #[test]
 fn a_new_destination_clears_the_destination_tables() {
     let world = definitions_world();
@@ -4388,30 +4501,16 @@ fn typescript_calls_dispatch_direct_constructor_and_dynamic() {
     assert_eq!(calls, expected);
 }
 
-/// The own-language guard is unchanged: a JavaScript document's call of a declaration in a
-/// TypeScript document of the same artifact stays unknown.
+/// #2005: JavaScript and TypeScript are one language for dispatch, so a JavaScript document's
+/// calls of a TypeScript document's declarations dispatch as TypeScript's own do.
 #[test]
-fn javascript_call_of_a_typescript_declaration_stays_unknown() {
-    use trellis::semantic_evidence::Dispatch::{Direct, Unknown};
-    let resolved = Resolution::Resolved;
-    let calls = issue444_calls(
-        "src/lib.ts",
-        "src/main.js",
-        &["javascript", "typescript"],
-        None,
+fn javascript_calls_of_typescript_declarations_dispatch_like_typescripts() {
+    let calls =
+        |main: &str, languages: &[&str]| issue444_calls("src/lib.ts", main, languages, None);
+    assert_eq!(
+        calls("src/main.js", &["javascript", "typescript"]),
+        calls("src/main.ts", &["typescript"])
     );
-    let by_callee = |name: &str| -> Vec<_> {
-        calls
-            .iter()
-            .filter(|(callee, _, _)| callee == name)
-            .map(|(_, resolution, dispatch)| (*resolution, *dispatch))
-            .collect()
-    };
-    for imported in ["helper", "Widget", "run"] {
-        assert_eq!(by_callee(imported), [(resolved, Unknown)], "{imported}");
-    }
-    assert_eq!(by_callee("plain"), [(resolved, Direct), (resolved, Direct)]);
-    assert_eq!(by_callee("register"), [(resolved, Direct)]);
 }
 
 /// #473 for TypeScript: the constructor's explicit kind `Constructor` (9) binds, `Method` (26)
@@ -8170,7 +8269,7 @@ const MODULE_ROOTS: &str = concat!(
 const PROJECT_MARKER: &str = "scip-typescript npm . . src/`a.js`/";
 const NESTED_MARKER: &str = "scip-typescript npm @fixture/x 2.0.0 lib/`c.js`/";
 
-fn copy_tree(from: &Path, to: &Path) {
+pub(crate) fn copy_tree(from: &Path, to: &Path) {
     for entry in fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
         let target = to.join(entry.file_name());
@@ -11055,6 +11154,7 @@ fn generated_delta_resettles_an_inherited_gap_with_no_selected_reference_evidenc
                 settings_sha256: Some("a".repeat(64)),
                 resident: None,
                 coverage: None,
+                package_projects: None,
                 build_output_omitted: None,
                 build_scripts_without_output: None,
                 build_scripts_scan: None,
@@ -13393,7 +13493,7 @@ const ISSUE_826_WITNESS_LIMITS: &str = r#"{"unit_expansion_bytes":24576}"#;
 
 /// Turns on `world`'s work counts at `counts` and its in-S oracle, with `limits` (or
 /// production limits) for every operation and no separate witnessed settlement limit.
-fn issue_826_env(world: &World, counts: &Path, limits: Option<&str>) {
+pub(crate) fn issue_826_env(world: &World, counts: &Path, limits: Option<&str>) {
     world.store.update_semantic_test_hooks_for_tests(|hooks| {
         hooks.work_counts_file = Some(counts.to_owned());
         hooks.full_oracle = true;
@@ -13409,7 +13509,7 @@ fn issue_826_witness_limit(world: &World) {
     });
 }
 
-fn assert_head_matches_full(world: &World, descriptor: &(PathBuf, String)) {
+pub(crate) fn assert_head_matches_full(world: &World, descriptor: &(PathBuf, String)) {
     assert_eq!(world.rejoin_failures(), 0);
     assert_delayed_import_matches_full(world, descriptor);
 }
@@ -13769,7 +13869,7 @@ fn issue_863_world(
 }
 
 /// Whether the S of `work` copied `path`'s payload.
-fn copied(work: &Value, path: &str) -> bool {
+pub(crate) fn copied(work: &Value, path: &str) -> bool {
     work["copiedDocuments"]
         .as_array()
         .unwrap()

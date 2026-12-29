@@ -96,7 +96,7 @@ Tests pass `{id, baseline, mutate, expectedAssertion, expectedCode, expectedFiel
 
 ## Production native capture (`native-capture`)
 
-`native-inventory.mjs` currently admits `trellis.native.syntax@native-v22` with `EXTRACTION_INPUTS = []` for Java, Rust, Python, JavaScript, and TypeScript (older descriptors are rejected, and a Rust test checks exact table parity).
+`native-inventory.mjs` currently admits `trellis.native.syntax@native-v23` with `EXTRACTION_INPUTS = []` for Java, Rust, Python, JavaScript, and TypeScript (older descriptors are rejected, and a Rust test checks exact table parity).
 
 Build once with `test-support` in an isolated target directory:
 

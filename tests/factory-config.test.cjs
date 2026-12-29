@@ -447,6 +447,8 @@ if [ "\${FAKE_VERIFY_FAIL_SEMANTIC:-0}" = 1 ] && [ "$1" = tools/semantic-contrac
         ["python3", "tools/rules-ratchet-test.py"],
         ["python3", "tools/amendments-test.py"],
         ["python3", "tools/amendments.py"],
+        ["python3", "tools/notices-test.py"],
+        ["python3", "tools/notices.py", "check", "trellis"],
         ["python3", "tools/test-selected-test.py"],
         ["python3", "tools/verify-heavy-lease-test.py"],
         ["python3", "tools/ci-verify-test.py"],
@@ -644,6 +646,19 @@ test("no pull-request workflow runs the ratchet lane", () => {
     assert.ok(!lines.some((line) => /\bratchet\b/.test(line)), `${name} names the ratchet lane`);
   }
   assert.deepEqual(triggered, ["pyrefly-driver.yml", "release-candidates.yml", "resident-driver-qualify.yml", "rust-analyzer-driver.yml", "rust.yml", "rustc-check.yml"]);
+});
+
+// Each driver release carries its license notices (#1991).
+test("a driver release needs its license notices", () => {
+  for (const driver of ["rust-analyzer", "pyrefly"]) {
+    const text = readFileSync(join(ROOT, `.github/workflows/${driver}-driver.yml`), "utf8");
+    const publish = text.slice(text.indexOf("\n  publish:\n")).replace(/^\s*#.*\n/gm, "");
+    assert.match(publish, /download-artifact@v\d+\n\s+with:\n\s+name: driver-notices\n\s+path: dist\n/, driver);
+    const guard = publish.indexOf("if [ ! -s dist/THIRD-PARTY-NOTICES ]; then");
+    const release = publish.indexOf("gh release create");
+    assert.ok(guard > 0 && guard < release, driver);
+    assert.match(publish.slice(guard, release), /\n\s+exit 1\n\s+fi\n/, driver);
+  }
 });
 
 // A tag publishes only after every other job of the release workflow has passed (#1905). GitHub skips

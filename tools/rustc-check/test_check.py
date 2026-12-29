@@ -38,7 +38,7 @@ def row(call, start, end, tag="boundHere"):
     here, callee, span = tag != "noTarget", {"start": start, "end": end}, {"start": start, "end": end + 2}
     says = ("resolved", "semantic", "fresh", 0, "s", "none") if here else ("unresolved", "syntax", None, None, None, "missingEvidence")
     return {"callId": call, "doc": 0, "calleeRange": callee, "calleeText": TEXT[start:end].decode(), "range": span, "lines": {"start": 1, "end": 1},
-            "callerDisplayKey": "a.rs#a", "callerRole": "production", "ownerSyntaxId": "s", "matchedBy": "name", "list": {"status": "partial"},
+            "callerDisplayKey": "a.rs#a", "callerRole": "production", "ownerSyntaxId": "s", "matchedBy": "name", "list": {"status": "gaps"},
             "bindingMatch": tag, "freshness": "fresh", "projection": None, "staleBecause": [],
             **dict(zip(("disposition", "evidenceTier", "historicalFreshness", "semanticBasisRef", "targetId", "boundaryReason"), says)),
             "binding": {
@@ -51,6 +51,15 @@ def row(call, start, end, tag="boundHere"):
 
 ROWS = [row("one", 9, 13), row("two", 17, 18), row("three", 22, 23, "noTarget")]
 REFERENCES = [{"document": KEY, "range": {"start": s, "end": s + 1}, "provenanceId": "p", "targetSyntaxId": "s"} for s in (9, 12)]
+
+
+def use(kind, start, end, **marks):
+    """Another place that means the function (#1966)."""
+    return {"document": KEY, "range": {"start": start, "end": end}, "lines": {"start": 1, "end": 1}, "ownerSyntaxId": "s", "callerLookupKey": "a.rs::a",
+            "callerRole": "production", "use": kind, "bindingMatch": "boundHere", "evidenceTier": "semantic", "freshness": "fresh", **marks}
+
+
+USES = [use("call", 3, 4), use("reference", 30, 31, maybeCall=True), use("import", 27, 28)]
 
 
 # A call that only rust-analyzer found, inside a macro (#1690).
@@ -85,6 +94,7 @@ class Fake:
 
     def __init__(self, change=lambda offset, answer: None, made=(), aspect="callers"):
         self.made, self.change, self.aspect, self.most = list(made), change, aspect, 50
+        self.rows, self.items, self.uses = ROWS, REFERENCES, []
         self.scopes = [scope("s", "a", 0, END), scope("d", "x", 9, 20, "variable")]
         self.module = scope("m", "module@0", 0, END, "module")
         self.module["stableLookupKey"] = None
@@ -102,7 +112,12 @@ class Fake:
                     raise Broken("not_found")
                 stream = [("declaration", {"document": KEY, "value": self.module})]
         else:
-            stream = [("incoming_call", r) for r in ROWS] + [("producerCalls", r) for r in self.made] + [("references", r) for r in REFERENCES]
+            bound = sum(r["bindingMatch"] == "boundHere" for r in self.rows)
+            stream = [("incoming_call", r) for r in self.rows]
+            stream[bound:bound] = [("producerCalls", r) for r in self.made]
+            stream += [("references", r) for r in self.items]
+            before_uses = len(stream)
+            stream += [("use", r) for r in self.uses]
         page = stream[offset:offset + limit]
         after = offset + limit if offset + limit < len(stream) else None
         meta = {"referenceProvenance": None, "native": {"documents": [DOCUMENT]}}
@@ -110,7 +125,9 @@ class Fake:
             calls, made, items = ([r for t, r in page if t == kind] for kind in ("incoming_call", "producerCalls", "references"))
             tags = collections.Counter(r["bindingMatch"] for r in calls)
             completeness = {
-                "status": "partial", "truncated": after is not None, "boundSites": 2, "unprovenSites": 1, "limits": ["aliases"],
+                "scope": "nativeCalls", "status": "gaps", "reasons": ["unprovenMentions", "unprovenSites", "unverifiedInclude"],
+                "truncated": after is not None and after < before_uses, "boundSites": 2, "unprovenSites": 1, "limits": ["aliases"],
+                "unprovenMentions": 1, "gapCandidateCount": 1, "unprovenBindings": {"noTarget": 1},
                 "gapDocuments": 2, "causes": [{"cause": "name", "count": 1}, {"cause": "unverifiedInclude", "count": 1}],
                 "unverifiedIncludes": 1, "gaps": [{"path": "a.rs", "line": 1, "cause": "unverifiedInclude"}],
                 "gapCandidates": [{"path": "a.rs", "line": 1, "cause": "name", "region": "macro"}]}
@@ -120,7 +137,8 @@ class Fake:
                 "root": {"symbolId": "s"}, "semanticBases": [BASE] if bound else [], "semanticDocuments": [],
                 "provenance": [proof(f"of {call}", 0) for call in bound], "incoming": {
                     "bindingMatches": {t: tags[t] for t in ("boundHere", "pointsHere", "noTarget")} | {"pointsElsewhere": 1},
-                    "pointsElsewhereOmitted": 1, "completeness": completeness}}
+                    "pointsElsewhereOmitted": 1, "completeness": completeness,
+                    "uses": {"total": len(self.uses), "limits": ["unresolvedUses"], "note": "", "filesNotChecked": 1}}}
             meta["referenceProvenance"] = [{**proof("p", None), "basis": IMPORTED}] if items or made else None
         answer = {"basis": BASIS, "catchingUp": False, "data": {"sections": [{
             "rows": [{"type": t, "row": r} for t, r in page], "page": {"offset": offset, "nextOffset": after, "total": len(stream)}, "meta": meta}]}}
@@ -156,13 +174,27 @@ def count(**change):
     return lambda here, answer: Page(answer).completeness.update(change)
 
 
+def stands(status, *reasons, numbers=(), **change):
+    """Every page says that the list stands so, for these reasons and with these numbers."""
+    def say(here, answer):
+        summary = Page(answer).completeness
+        for field in (*check.NUMBERED, "gapCandidateCount"):
+            summary.pop(field, None)
+        summary.update(status=status, reasons=list(reasons), **dict(numbers), **change)
+    return say
+
+
+def header(**change):
+    return lambda here, answer: Page(answer).counts["uses"].update(change)
+
+
 # way: [(what is wrong, the change, the message it must give)]
 WRONG = {
     "wrong page": [
         ("a caller cut", on(0, lambda d: d.rows.pop()), "a page counts"),
         ("a caller that proves nothing cut", on(2, lambda d: d.rows.pop(0)), "a page counts"),
         ("a caller and its count cut", on(2, lambda d: (d.rows.pop(0), d.counts["bindingMatches"].update(noTarget=0))), "a page of 1 rows"),
-        ("a reference cut", on(4, lambda d: d.rows.clear()), "counts 5 rows"),
+        ("a reference cut", on(4, lambda d: d.rows.clear()), "there are more calls"),
         ("a jump over a row", on(0, lambda d: d.page.update(nextOffset=3)), "a page of 2 rows"),
         ("a step back", on(2, lambda d: d.page.update(nextOffset=3)), "a page of 2 rows"),
         ("no progress", on(0, lambda d: d.page.update(nextOffset=0)), "a page of 2 rows"),
@@ -180,9 +212,30 @@ WRONG = {
         ("fewer unproven calls counted", count(unprovenSites=0), "unproven"),
         ("more than it leaves out", count(unprovenSites=3), "unproven"),
         ("causes that don't add up", count(gapDocuments=3), "documents with gaps"),
-        ("a better status than its counts", count(status="textual"), "make it partial"),
-        ("`complete` against its counts", count(status="complete"), "make it partial"),
-        ("a worse one", count(causes=[{"cause": "literal", "count": 2}]), "make it textual"),
+        ("a better status than its counts", count(status="listed"), "make it gaps"),
+        ("`complete` against its counts", count(status="complete"), "make it gaps"),
+        ("a worse one", count(causes=[{"cause": "literal", "count": 2}]), "make it listed"),
+        ("a word of before", count(status="partial"), "make it gaps"),
+        ("a reason left out", count(reasons=["unprovenMentions", "unprovenSites"]), "make it gaps for"),
+        ("a reason too many", count(reasons=["unprovenMentions", "unreadSource", "unprovenSites", "unverifiedInclude"]), "make it gaps for"),
+        ("reasons in another order", count(reasons=["unprovenSites", "unprovenMentions", "unverifiedInclude"]), "make it gaps for"),
+        ("a status of something else", count(scope="calls"), "of calls"),
+        ("a reason's number", count(unprovenMentions=2), "give the numbers"),
+        ("no number for a reason", lambda o, a: Page(a).completeness.pop("unprovenMentions"), "give the numbers"),
+        ("a number without its reason", count(macroText=1), "give the numbers"),
+        ("files with a candidate that it doesn't count", count(gapCandidateCount=2), "give the numbers"),
+        ("a cursor to an empty page", on(4, lambda d: d.page.update(nextOffset=5)), "after the last of 5 rows"),
+        ("two proven calls in another order", on(0, lambda d: d.rows.reverse()), "out of order"),
+        ("two references in another order", lambda o, a: Page(a).rows.__setitem__(*{2: (1, {"type": "references", "row": REFERENCES[1]}),
+                                                                                  4: (0, {"type": "references", "row": REFERENCES[0]})}.get(o, (0, Page(a).rows[0]))), "out of order"),
+        ("no word of what the unproven calls say", lambda o, a: Page(a).completeness.pop("unprovenBindings"), "it says nothing"),
+        ("another word of it", count(unprovenBindings={"pointsHere": 42}), "its unproven calls are"),
+        ("a count of zero", count(unprovenBindings={"noTarget": 1, "stale": 0}), "its unproven calls are"),
+        ("a call before one that is proven", lambda o, a: o == 0 and Page(a).rows.reverse() or o == 2 and Page(a).rows.reverse(), "out of order"),
+        ("other uses that aren't there", header(total=1), "0 other uses"),
+        ("uses too many to list", header(notListed="tooMany"), "0 other uses"),
+        ("uses with older evidence", header(notFresh=1), "0 other uses"),
+        ("uses that it says are all there are", header(limits=[]), "0 other uses"),
         ("an include it doesn't count", count(unverifiedIncludes=0), "unverified includes"),
         ("an include it doesn't name", count(gaps=[]), "unverified includes"),
         ("a cause nobody knows", count(causes=[{"cause": "tired", "count": 2}]), "documents with gaps"),
@@ -301,6 +354,13 @@ WRONG["missing evidence"] = [
 # As in test_compare.py: each step that folds several values into one.
 FOLDS = {
     "pages, as the last one's summary": [
+        ("the calls that are proven", on(0, lambda d: d.completeness.update(boundSites=1)), "two pages of one answer"),
+        ("the status", on(0, lambda d: d.completeness.update(status="listed")), "two pages of one answer"),
+        ("the reasons", on(0, lambda d: d.completeness.update(reasons=[])), "two pages of one answer"),
+        ("a reason's number", on(2, lambda d: d.completeness.update(unprovenMentions=2)), "two pages of one answer"),
+        ("the calls that are left out", on(0, lambda d: (d.counts.update(pointsElsewhereOmitted=2), d.counts["bindingMatches"].update(pointsElsewhere=2))),
+         "two pages of one answer"),
+        ("the other uses", on(0, lambda d: d.counts["uses"].update(total=1)), "two pages of one answer"),
         ("a gap that only the first page has", on(0, lambda d: d.completeness.update(gapDocuments=3)), "two pages of one answer"),
         ("a cause", on(0, lambda d: d.completeness.update(causes=[{"cause": "literal", "count": 2}])), "two pages of one answer"),
         ("a candidate", on(2, lambda d: d.completeness.update(gapCandidates=[])), "two pages of one answer"),
@@ -387,8 +447,8 @@ class ProducerCalls(unittest.TestCase):
 
     def test_the_page_around_it(self):
         for what, change, message in (
-                ("one missing", on(2, lambda d: d.rows.pop()), "a page of 1 rows"),
-                ("before a call of its own", on(2, lambda d: d.rows.reverse()), "out of order"),
+                ("one missing", on(2, lambda d: d.rows.pop(0)), "a page of 1 rows"),
+                ("after a call that isn't proven", on(2, lambda d: d.rows.reverse()), "out of order"),
                 ("without its proof", on(2, lambda d: d.meta.update(referenceProvenance=[])), "without its evidence"),
                 ("an older run's", on(2, lambda d: d.cited[0].update(revisionId="old")), "isn't the checked run's"),
                 ("another total", on(0, lambda d: d.page.update(total=7)), "two pages of one answer")):
@@ -470,6 +530,66 @@ class ProducerCalls(unittest.TestCase):
         for line, rows in ((2, [MADE]), (1, [])):
             with self.assertRaisesRegex(Broken, "marked as a producer call"):
                 asker(mark(line), rows).callers("s")
+
+
+class OtherUses(unittest.TestCase):
+    """#1966: a place that means the function and isn't one of the calls. It counts for nothing."""
+
+    def reader(self, change=lambda offset, answer: None, uses=USES):
+        reader = asker(change)
+        reader.mcp.uses = uses
+        return reader
+
+    def test_they_are_listed_apart(self):
+        good = self.reader().callers("s")
+        self.assertEqual(good["uses"], [{"place": Place("a.rs", *at), "use": kind, "binding": "boundHere"}
+                                        for at, kind in (((3, 4), "call"), ((27, 28), "import"), ((30, 31), "reference"))])
+        self.assertEqual({**good, "uses": []}, asker().callers("s"))
+
+    def test_each_field(self):
+        ways = {"document": {**KEY, "path": "b.rs"}, "range": {"start": 99, "end": 100}, "lines": {"start": 1, "end": 2}, "ownerSyntaxId": "t",
+                "callerLookupKey": "a.rs::b", "callerRole": "test", "use": "read", "bindingMatch": "noTarget", "evidenceTier": "producer", "freshness": "stale"}
+        self.assertEqual(ways.keys(), check.USE)
+        for field, value in {**ways, "inClosure": True, "maybeCall": False, "inMacro": True, "callId": "one"}.items():
+            with self.subTest(field=field), self.assertRaises((Broken, LookupError)):
+                self.reader(uses=[{**USES[1], field: value}]).callers("s")
+        for kind in ("call", "import"):
+            with self.subTest(kind), self.assertRaisesRegex(Broken, "not as such a row is"):
+                self.reader(uses=[use(kind, 30, 31, maybeCall=True)]).callers("s")
+
+    def test_the_list_around_it(self):
+        """Pages of two: the calls and references are five rows, so the fifth has one use beside it, and only uses follow."""
+        call, other, imported = USES
+        for what, change, uses, message in (
+                ("one twice", None, [call, call], "one use twice"),
+                ("an import that isn't last", None, [imported, call], "out of order"),
+                ("one before a reference", on(4, lambda d: d.rows.reverse()), USES, "out of order"),
+                ("two in another order", None, [other, call], "out of order"),
+                ("a cursor after the last one", on(6, lambda d: d.page.update(nextOffset=8)), USES, "after the last of 8 rows"),
+                ("a call that is listed", None, [use("call", 17, 18)], "listed above"),
+                ("a reference that is listed", None, [use("reference", 9, 10)], "listed above"),
+                ("one body and many", None, [call, {**other, "bindingMatch": "pointsHere"}], "one body"),
+                ("one that the header leaves out", header(total=2), USES, "3 other uses"),
+                ("one that isn't there", on(6, lambda d: d.rows.pop()), USES, "counts 8 rows"),
+                ("a page that says calls follow", on(4, lambda d: d.completeness.update(truncated=True)), USES, "there are more calls"),
+                ("the last one", on(6, lambda d: d.completeness.update(truncated=True)), USES, "there are more calls"),
+                ("a page that says none do", on(2, lambda d: d.completeness.update(truncated=False)), USES, "says nothing follows")):
+            with self.subTest(what), self.assertRaisesRegex(Broken, message):
+                self.reader(*filter(None, [change]), uses=uses).callers("s")
+
+    def test_at_the_top_level_of_a_file(self):
+        """Its caller is the file's own module, which has no key."""
+        row = {**use("import", 10, 11), "ownerSyntaxId": "m", "callerLookupKey": None}
+        for key, message in ((None, None), ("a.rs", "isn't None")):
+            reader, uses = asker(), {}
+            reader.mcp.scopes = [scope("s", "a", 14, END)]
+            read = lambda: reader.used([{**row, "callerLookupKey": key}], uses)
+            with self.subTest(key):
+                if message:
+                    self.assertRaisesRegex(Broken, message, read)
+                    continue
+                read()
+                self.assertEqual(list(uses), [Place("a.rs", 10, 11)])
 
 
 class Pages(unittest.TestCase):
@@ -644,29 +764,120 @@ class Pages(unittest.TestCase):
             asker(first(hint)).callers("s")
 
     def test_a_status_must_follow_from_the_counts(self):
-        none = dict(gapDocuments=0, causes=[], unverifiedIncludes=0, gaps=[])
-        for status, change in (("partial", {}), ("textual", dict(causes=[{"cause": "literal", "count": 2}])), ("textual", none)):
-            self.assertEqual(asker(count(status=status, **change)).callers("s")["status"], status)
-        with self.assertRaisesRegex(Broken, "make it textual"):
-            asker(count(status="complete", **none)).callers("s")
+        def causes(includes=0, **of):
+            shown = [{"path": "a.rs", "line": 1, "cause": "unverifiedInclude"}] * includes
+            return dict(causes=[{"cause": c, "count": n} for c, n in of.items()], gapDocuments=sum(of.values()), unverifiedIncludes=includes, gaps=shown)
+        # Each cause of a file, and the reason and the number that #1972 gives it.
+        ways = [("gaps", ("unprovenMentions", "unprovenSites"), dict(unprovenMentions=6, gapCandidateCount=6), causes(name=1, alias=2, bounds=3)),
+                ("gaps", ("unreadSource", "unprovenSites"), dict(unreadSource=3), causes(unread=1, include=2)),
+                ("listed", ("unprovenSites", "gapCandidates"), dict(gapCandidateCount=2), causes(literal=2)),
+                ("listed", ("unprovenSites", "included", "macroText"), dict(included=1, macroText=2), causes(included=1, macroText=2)),
+                ("listed", ("unprovenSites", "unverifiedInclude"), {}, causes(1, unverifiedInclude=1)),
+                # An include that Trellis couldn't check is told of beside another cause of its file, and lifts no gap.
+                ("gaps", ("unreadSource", "unprovenSites", "unverifiedInclude"), dict(unreadSource=1), causes(1, include=1)),
+                ("listed", ("unprovenSites",), {}, causes())]
+        self.assertEqual({r for _, reasons, _, _ in ways for r in reasons}, set(check.REASONS))
+        for status, reasons, numbers, change in ways:
+            with self.subTest(reasons):
+                self.assertEqual(asker(stands(status, *reasons, numbers=numbers, **change)).callers("s")["status"], status)
+                for other in {"complete", "listed", "gaps"} - {status}:
+                    with self.assertRaisesRegex(Broken, f"make it {status}"):
+                        asker(stands(other, *reasons, numbers=numbers, **change)).callers("s")
+        def complete(changed=lambda offset, answer: None):
+            reader = asker(lambda *page: (stands("complete", **causes(), unprovenSites=0)(*page), Page(page[1]).completeness.pop("unprovenBindings"), changed(*page)))
+            reader.mcp.rows, reader.mcp.items, reader.mcp.uses = ROWS[:2], [], USES
+            return reader.callers("s")
+        # Uses follow the first page and no call does, so it isn't truncated.
+        self.assertEqual((complete()["status"], len(complete()["uses"])), ("complete", 3))
+        with self.assertRaisesRegex(Broken, "says there are more calls"):
+            complete(on(0, lambda d: d.completeness.update(truncated=True)))
+        # Without an unproven call, nothing is said of them, not even as an empty count.
+        for empty in ({}, None):
+            with self.subTest(empty=empty), self.assertRaisesRegex(Broken, "its unproven calls are {}"):
+                complete(count(unprovenBindings=empty))
 
     def test_a_caller_of_another_function(self):
         """#1783: it is listed while its binding proves nothing, and left out once that is proven."""
-        def elsewhere(reason, dispatch):
-            def change(page):
-                r = page.rows[0]["row"]
-                r.update(bindingMatch="pointsElsewhere", boundaryReason=reason, targetId="t")
-                r["binding"].update(dispatch=dispatch)
-                r["binding"]["declaredTarget"].update(syntaxId="t")
-                page.counts["bindingMatches"].update(boundHere=1, pointsElsewhere=2)
-            return lambda offset, answer: (offset == 0 and change(Page(answer)), count(boundSites=1, unprovenSites=2)(offset, answer))
-        rows = asker(elsewhere("dispatch", "dynamic")).callers("s")["rows"]
+        def elsewhere(reason, dispatch, order=(1, 2, 0)):
+            r = copy.deepcopy(ROWS[0])
+            r.update(bindingMatch="pointsElsewhere", boundaryReason=reason, targetId="t")
+            r["binding"].update(dispatch=dispatch)
+            r["binding"]["declaredTarget"].update(syntaxId="t")
+            def omitted(offset, answer):
+                page = Page(answer)
+                page.counts["bindingMatches"]["pointsElsewhere"] += any(t["row"].get("bindingMatch") == "pointsElsewhere" for t in page.rows)
+                page.completeness.update(boundSites=1, unprovenSites=2, unprovenBindings={"noTarget": 1, "pointsElsewhere": 1})
+            reader = asker(omitted)
+            reader.mcp.rows = [(r, *ROWS[1:])[i] for i in order]
+            return reader
+        rows = elsewhere("dispatch", "dynamic").callers("s")["rows"]
         self.assertEqual(sorted(r["binding"] for r in rows), ["boundHere", "noTarget", "pointsElsewhere"])
         with self.assertRaisesRegex(Broken, "should be left out"):
-            asker(elsewhere("none", "direct")).callers("s")
+            elsewhere("none", "direct").callers("s")
+        with self.assertRaisesRegex(Broken, "out of order"):
+            elsewhere("dispatch", "dynamic", (1, 0, 2)).callers("s")
+
+    def test_the_group_of_a_call_that_proves_nothing(self):
+        """#1972: only a dispatch has a group of its own. Any other call keeps its label, among those without a target."""
+        for tag, reason, group in (("boundHere", "none", "boundHere"), ("pointsHere", "dispatch", "pointsHere"), ("pointsElsewhere", "dispatch", "pointsElsewhere"),
+                                   ("noTarget", "missingEvidence", "noTarget"), ("pointsHere", "ambiguous", "noTarget"), ("pointsElsewhere", "ambiguous", "noTarget")):
+            self.assertEqual(check.Asker.group("incoming_call", {"bindingMatch": tag, "boundaryReason": reason}), group)
+
+    def test_a_count_is_a_number(self):
+        """Every count of a page, with the value it has here: `true` is no 1, and a count that isn't there has no key."""
+        causes = [{"cause": "name", "count": True}, {"cause": "unverifiedInclude", "count": 1}]
+        ways = {
+            "unprovenSites": count(unprovenSites=True), "unverifiedIncludes": count(unverifiedIncludes=True), "a cause": count(causes=causes),
+            "unprovenMentions": count(unprovenMentions=True), "gapCandidateCount": count(gapCandidateCount=True), "noTarget": count(unprovenBindings={"noTarget": True}),
+            "a float": count(boundSites=2.0), "gapDocuments": count(gapDocuments=2.0), "macroText": count(macroText=None), "unreadSource": count(unreadSource=None),
+            "included": count(included=None), "a row's label": on(2, lambda d: d.counts["bindingMatches"].update(noTarget=True)),
+            "pointsElsewhereOmitted": lambda o, a: Page(a).counts.update(pointsElsewhereOmitted=True), "boundElsewhereOmitted": lambda o, a: Page(a).counts.update(boundElsewhereOmitted=None),
+            "the other uses": header(total=False), "filesNotChecked": header(filesNotChecked=True), "offset": on(0, lambda d: d.page.update(offset=False)),
+            "total": lambda o, a: Page(a).page.update(total=5.0), "nextOffset": on(0, lambda d: d.page.update(nextOffset=2.0))}
+        for what, change in ways.items():
+            with self.subTest(what), self.assertRaisesRegex(Broken, "not a count"):
+                asker(change).callers("s")
+
+    def test_the_order_in_a_group(self):
+        """#1972 for the calls, #1690 for the producer's rows and #1966 for the other uses: each list here is in order, and no two of its rows can change places."""
+        reader = asker()
+        reader.asked["s"] = "src/m/own.rs"
+        paths = ["src/m/own.rs", "src/m/a.rs", "src/a.rs", "src/m/n/a.rs", "z.rs"]
+        documents = [{"document": {"path": path}} for path in paths]
+        def call(doc, start=5, end=9, name="b", role="production"):
+            return {"doc": doc, "range": {"start": start, "end": end}, "callId": name, "callerRole": role, "bindingMatch": "boundHere", "boundaryReason": "none"}
+        def other(path, start=5, end=9, role="production", use="call"):
+            return {"document": {"path": path}, "range": {"start": start, "end": end}, "callerRole": role, "use": use}
+        spans = ((5, 8), (5, 9), (6, 7))
+        for kind, rows in {
+                "incoming_call": [call(0, *spans[0]), call(0, *spans[1], "a"), call(0, *spans[1], "b"), call(0, *spans[2]), *map(call, (1, 2, 3, 4)),
+                                  call(0, role="test"), call(4, role="test")],
+                "producerCalls": [other("a.rs", *span, role=role) for span, role in zip(spans, ("test", "production", "test"))] + [other("b.rs", 1, 2)],
+                "references": [other("a.rs", *span) for span in spans] + [other("b.rs", 1, 2)],
+                "use": [other("a.rs", *spans[0], use="reference"), *(other("a.rs", *span) for span in spans[1:]), other("b.rs", 1, 2), other("a.rs", role="test"),
+                        other("a.rs", use="import"), other("a.rs", role="test", use="import")]}.items():
+            places = [reader.position("s", kind, row, documents) for row in rows]
+            for i, (before, after) in enumerate(zip(places, places[1:])):
+                with self.subTest(kind=kind, row=i):
+                    self.assertLess(before, after)
+
+    def test_the_kinds_of_unproven_calls(self):
+        """#1946: they are counted by why they prove nothing, and only a dispatch counts under the label of its row."""
+        reader = asker()
+        page = Page(reader.mcp.call("trellis_explore", "", ["callers"], 50, 0))
+        said = [("boundHere", "boundHere"), ("noTarget", "noTarget"), ("pointsHere", "pointsHere"), ("pointsHere", "noTarget"),
+                ("pointsElsewhere", "pointsElsewhere"), ("pointsElsewhere", "noTarget")]
+        rows = {i: {"binding": tag, "group": group, "place": Place("a.rs", i, i + 1)} for i, (tag, group) in enumerate(said)}
+        right = {"noTarget": 1, "pointsHere": 1, "pointsElsewhere": 1, "stale": 2}
+        page.completeness.update(boundSites=1, unprovenSites=5, unprovenBindings=right)
+        reader.answer("s", rows, {}, {}, {}, page.counts, 6)
+        for wrong in ({**right, "stale": 1}, {**right, "noTarget": 3, "stale": 0}, {"noTarget": 5}):
+            page.completeness.update(unprovenBindings=wrong)
+            with self.subTest(wrong), self.assertRaisesRegex(Broken, "its unproven calls are"):
+                reader.answer("s", rows, {}, {}, {}, page.counts, 6)
 
     def test_a_section_that_hides_the_rows_that_follow(self):
-        """After the first page a call follows; after the second, only references do."""
+        """After the first page a call follows; after the second, only the producer's references do."""
         for offset in (0, 2):
             change = on(offset, lambda d: d.completeness.update(truncated=False))
             with self.subTest(offset), self.assertRaisesRegex(Broken, "says nothing follows"):
@@ -719,6 +930,7 @@ class Pages(unittest.TestCase):
         unused = {"provenance", "referenceProvenance", "basisRef", "status", "language", "sourceSetId"}
         self.assertEqual({field for offset, _, field in ignored if offset == 4}, unused - {"referenceProvenance", "status"})
         self.assertEqual({field for _, summary, field in ignored if not summary}, unused)
+        self.assertEqual({field for _, summary, field in ignored if summary}, set())
 
 
 class Declarations(unittest.TestCase):

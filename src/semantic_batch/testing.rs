@@ -28,7 +28,7 @@ use anyhow::{Context, Result, anyhow};
 use rusqlite::Connection;
 use std::{
     cell::Cell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -191,6 +191,28 @@ pub(crate) fn run_before_delta_copy() {
     if let Some(hook) = BEFORE_DELTA_COPY.with(|slot| slot.borrow_mut().take()) {
         hook();
     }
+}
+
+/// The rows of a unit, and what runs before it.
+pub type SplitUnit = (usize, Box<dyn FnMut()>);
+
+thread_local! {
+    static SPLIT_UNIT: std::cell::RefCell<Option<SplitUnit>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sets how many rows this thread's units of the split-name pass read, and a hook that runs before
+/// each unit (#1995); `None` restores production.
+pub fn set_split_unit(unit: Option<SplitUnit>) {
+    SPLIT_UNIT.with(|slot| *slot.borrow_mut() = unit);
+}
+
+pub(crate) fn begin_split_unit() -> Option<usize> {
+    SPLIT_UNIT.with(|slot| {
+        slot.borrow_mut().as_mut().map(|(rows, hook)| {
+            hook();
+            *rows
+        })
+    })
 }
 
 thread_local! {
@@ -423,6 +445,10 @@ fn read_inventories(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(statement);
+    let lost_definitions: BTreeSet<String> = conn
+        .prepare("SELECT symbol FROM lost_definitions")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
     for artifact in &descriptor.artifacts {
         let mut statement = conn.prepare(
             "SELECT c.canonical_bytes, c.fact_digest, c.proof_id, s.language FROM claims c \
@@ -485,6 +511,8 @@ fn read_inventories(
             completion: descriptor.completion,
             exclusions,
             capped_documents,
+            // Not kept by artifact; a name one artifact lost is uncertain in all of them.
+            lost_definitions: lost_definitions.clone(),
             claims: captured,
         });
     }

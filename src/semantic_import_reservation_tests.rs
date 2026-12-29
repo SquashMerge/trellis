@@ -71,6 +71,18 @@ impl JoinFacts for Metered<'_, '_> {
     fn source_set_id(&self) -> &str {
         self.inner.source_set_id()
     }
+    fn ambient_ranges(
+        &self,
+        document: &native::DocumentKey,
+    ) -> Result<std::rc::Rc<[std::ops::Range<usize>]>> {
+        self.inner.ambient_ranges(document)
+    }
+    fn function_constants(&self, document: &native::DocumentKey) -> Result<FunctionConstants> {
+        self.inner.function_constants(document)
+    }
+    fn captured_with(&self, caller: &native::DocumentKey, path: &str) -> Result<bool> {
+        self.inner.captured_with(caller, path)
+    }
     fn join(
         &self,
         document: &native::DocumentKey,
@@ -185,6 +197,9 @@ impl JoinStore for Metered<'_, '_> {
     fn shared_symbol_information(&self, claim: &CapturedClaim) -> Result<bool> {
         self.inner.shared_symbol_information(claim)
     }
+    fn incomplete_name(&self, symbol: &str) -> Result<bool> {
+        self.inner.incomplete_name(symbol)
+    }
     fn occurrence_range(
         &self,
         claim: &CapturedClaim,
@@ -213,6 +228,9 @@ impl<'a> IndexedJoinStore for Metered<'_, 'a> {
         self.inner.restrict(claims, shared)
     }
     type Index = MemoryJoinIndex;
+    fn record_split_names(&self, index: &MemoryJoinIndex) {
+        self.inner.record_split_names(index);
+    }
     fn new_index(&self) -> MemoryJoinIndex {
         self.inner.new_index()
     }
@@ -320,6 +338,7 @@ fn java_fixture() -> Fixture {
         completion: crate::scip_raw::Completion::Complete,
         exclusions: vec![],
         capped_documents: Default::default(),
+        lost_definitions: Default::default(),
         claims,
     };
     (root, native, sources, inventory)

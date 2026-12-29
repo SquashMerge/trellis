@@ -132,10 +132,17 @@ fn stage_base_documents(
     cancel: &crate::model::CancelFlag,
 ) -> Result<()> {
     conn.execute_batch(crate::store::staging::UNIT_BEGIN)?;
+    let mut manifest =
+        crate::batch_descriptor::SourceManifestHasher::new(&base.descriptor.source_set.id);
     store.with_native_reader(base.captured_pin, |reader| {
         let mut inventory = reader.inventory()?;
         while let Some(document) = inventory.next_document()? {
             check_cancel(cancel)?;
+            manifest.push(
+                &document.key.language,
+                &document.key.path,
+                &document.content_hash,
+            );
             if !producer.languages.contains(&document.key.language) {
                 continue;
             }
@@ -151,6 +158,10 @@ fn stage_base_documents(
         }
         Ok(())
     })?;
+    // A file missing from the list would count as absent at C (#2005).
+    if manifest.finish() != base.descriptor.source_manifest_hash {
+        return Err(delta_base());
+    }
     store.raw_batch_dispositions(base.batch_id, &mut |language, path, artifact, exclusion| {
         conn.prepare_cached(
             "UPDATE base_documents SET artifact=?3,exclusion=?4 WHERE language=?1 AND path=?2",

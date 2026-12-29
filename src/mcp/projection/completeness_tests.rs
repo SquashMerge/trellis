@@ -2433,7 +2433,9 @@ fn remaining_blockers_keep_their_scope_and_path_order() {
         true,
         true,
         &mut || Ok(()),
-        &mut |_, document| read.mcp_classify_unmeasured(document, "Target", &mut unmeasured),
+        &mut |_, document| {
+            read.mcp_classify_unmeasured(document, &["Target".into()], &mut unmeasured)
+        },
     )
     .unwrap();
     let textual = unmeasured.textual.unwrap();
@@ -3262,10 +3264,17 @@ fn the_textual_summary_is_bounded() {
         samples: Vec::new(),
         textual: Some(textual),
     };
-    for (more, offset, next) in [
-        (completeness::More::None, 0, None),
+    for (more, constructor_calls, offset, next) in [
+        (completeness::More::None, false, 0, None),
         (
             completeness::More::Unnamed,
+            false,
+            max as usize,
+            Some(max as usize),
+        ),
+        (
+            completeness::More::None,
+            true,
             max as usize,
             Some(max as usize),
         ),
@@ -3284,6 +3293,7 @@ fn the_textual_summary_is_bounded() {
             },
             unmeasured: &unmeasured,
             more,
+            constructor_calls,
             page: completeness::SectionPage {
                 offset,
                 next,
@@ -3328,6 +3338,8 @@ fn a_list_without_a_file_keeps_its_other_reasons() {
                 textual: (relation == completeness::Relation::Callers).then_some(textual),
             },
             more,
+            // #2006: this too is left out.
+            constructor_calls: relation == completeness::Relation::Callers,
             page: completeness::SectionPage {
                 offset,
                 next: None,
@@ -3384,6 +3396,7 @@ fn a_candidate_that_does_not_fit_is_still_counted() {
                 textual: Some(textual),
             },
             more: completeness::More::None,
+            constructor_calls: false,
             page: completeness::SectionPage {
                 offset: 0,
                 next: None,
@@ -3436,6 +3449,7 @@ fn the_producer_call_clause_fits_the_note_at_any_count() {
                 textual: Some(textual),
             },
             more: completeness::More::None,
+            constructor_calls: false,
             page: completeness::SectionPage {
                 offset: next.unwrap_or(0),
                 next,

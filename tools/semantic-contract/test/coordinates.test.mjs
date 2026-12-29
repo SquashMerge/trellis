@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   toByteRange,
   verifyWitness,
+  isPrecedingConst,
   verifyCallSpelling,
 } from "../coordinates.mjs";
 import { sourceWitness } from "./helpers.mjs";
@@ -133,4 +134,23 @@ test("COORD.CACHE mutated caller buffers and evicted sources convert afresh", ()
     const at = { encoding: "utf16", start: i, end: i + 1 };
     assert.deepEqual(toByteRange(source, at), expected(i), `source ${i}`);
   }
+});
+test("only the `const` of a variable may be before its declaration", () => {
+  const entry = (text, field = "header.modifiers[0]") => ({
+    field,
+    witness: { range: { encoding: "utf8", start: 0, end: 5 }, text },
+  });
+  const row = (kind, language) => ({ kind, document: { language } });
+  const word = { start: 0, end: 5 };
+  const within = { start: 6, end: 11 };
+  const variable = row("variable", "typescript");
+  assert.ok(isPrecedingConst(variable, entry("const"), word, within));
+  for (const [declaration, witness, range] of [
+    [variable, entry("async"), word],
+    [variable, entry("const", "header.bases[0]"), word],
+    [variable, entry("const"), { start: 12, end: 17 }],
+    [row("function", "typescript"), entry("const"), word],
+    [row("variable", "rust"), entry("const"), word],
+  ])
+    assert.ok(!isPrecedingConst(declaration, witness, range, within));
 });

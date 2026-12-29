@@ -93,6 +93,7 @@ fn anchor(snapshot: &Snapshot, outcome: SemanticOutcome) -> SemanticAnchor {
         call_id: Some(call.id.clone()),
         type_role: false,
         direct: true,
+        constructor: false,
         outcome,
         basis_site: true,
         provenance_id: "proof".into(),
@@ -332,7 +333,7 @@ fn full_source_facts_match_actual_work_sites_and_raw_requests() {
 fn charge_plan_shapes() {
     for outcome in [
         SemanticOutcome::Boundary,
-        SemanticOutcome::External,
+        SemanticOutcome::External(None),
         SemanticOutcome::Ambiguous,
         SemanticOutcome::Unresolved,
     ] {
@@ -354,7 +355,7 @@ fn charge_plan_shapes() {
             assert!(matches!(plan[0].structural, StructuralCharge::Resolve(_)));
             let expected = match outcome {
                 SemanticOutcome::Boundary => json!("Boundary"),
-                SemanticOutcome::External => json!("External"),
+                SemanticOutcome::External(_) => json!("External"),
                 SemanticOutcome::Ambiguous => json!("Ambiguous"),
                 SemanticOutcome::Unresolved => json!("Unresolved"),
                 _ => unreachable!(),
@@ -364,7 +365,7 @@ fn charge_plan_shapes() {
             let accepted = historical
                 || matches!(
                     outcome,
-                    SemanticOutcome::Boundary | SemanticOutcome::External
+                    SemanticOutcome::Boundary | SemanticOutcome::External(_)
                 );
             assert_eq!(semantic_only.facts.sites, usize::from(accepted));
             assert_eq!(semantic_only.facts.work, 0);
@@ -445,7 +446,7 @@ fn charge_plan_shapes() {
         StructuralCharge::OwnerAmbiguous
     ));
     assert_eq!(ambiguous.found.unresolved[0].1, "reference_owner_ambiguous");
-    let mut historical = anchor(&snapshot, SemanticOutcome::External);
+    let mut historical = anchor(&snapshot, SemanticOutcome::External(None));
     historical.metadata.insert("projection".into(), json!({}));
     snapshot.documents[source].semantic.anchors = vec![historical];
     snapshot.documents[source].semantic.projection = Some(crate::model::SemanticProjection {
@@ -1232,6 +1233,7 @@ fn a_nested_group_glob_builds_incrementally_as_in_full() {
             call_id: None,
             type_role: false,
             direct: false,
+            constructor: false,
             outcome,
             basis_site: false,
             provenance_id: format!("proof-{needle}"),

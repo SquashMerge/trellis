@@ -22,10 +22,15 @@
 
 use super::TrustProfile;
 use super::profiles::{Generated, Rules};
-use super::tsconfig::CONFIG_UNRESOLVED;
 use super::worktree::{RetainedInputs, RootInput};
+/// The check of a Python project name, at its old path.
+pub use crate::root_inputs::valid_python_name;
+use crate::root_inputs::{
+    MAX_PYTHON_VALUE_BYTES, PYPROJECT, SETUP_CFG, parse_toml, pyproject_value, setup_cfg_metadata,
+    setup_cfg_value, table, unresolved,
+};
 use crate::scip_raw::python_identifier as identifier;
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Digest;
@@ -51,9 +56,6 @@ pub const PYREFLY_SEARCH_PATH: &str = "--search-path";
 /// The Pyrefly flags the two Python settings are passed as.
 pub const PYTHON_PROJECT_NAME_FLAG: &str = "--report-scip-project-name";
 pub const PYTHON_PROJECT_VERSION_FLAG: &str = "--report-scip-project-version";
-const PYPROJECT: &str = "pyproject.toml";
-const SETUP_CFG: &str = "setup.cfg";
-const MAX_PYTHON_VALUE_BYTES: usize = 256;
 /// The root files by which scip-java detects Maven. It detects Gradle by
 /// `build.gradle`, `build.gradle.kts` or `settings.gradle`; neither `settings.gradle.kts` nor
 /// `gradle.properties` alone selects Gradle (probed against the pinned launcher).
@@ -227,11 +229,6 @@ pub struct Setting {
     pub detail: String,
 }
 
-fn unresolved(reason: impl std::fmt::Display) -> anyhow::Error {
-    let reason: String = reason.to_string().chars().take(400).collect();
-    anyhow!("{CONFIG_UNRESOLVED}: {reason}")
-}
-
 /// A Cargo feature name, optionally `dep/feature` or `dep?/feature`, by Cargo's own rule
 /// (`validate_feature_name`, Cargo 1.99): the first character is a Unicode XID start
 /// character, `_` or an ASCII digit, and each other one is a Unicode XID continue character,
@@ -257,26 +254,6 @@ fn manifest_dir(path: &str) -> Option<&str> {
     match path.strip_suffix(ROOT_MANIFEST)? {
         "" => Some(""),
         dir => dir.strip_suffix('/'),
-    }
-}
-
-fn parse_toml(input: &RootInput) -> Result<toml::Table> {
-    let path = &input.path;
-    if input.bytes == crate::skipped_config::PLACEHOLDER {
-        return Err(unresolved(format!(
-            "{path} is over the config input cap and was not read"
-        )));
-    }
-    let text = std::str::from_utf8(&input.bytes)
-        .map_err(|_| unresolved(format!("{path} is not UTF-8")))?;
-    toml::from_str(text).map_err(|_| unresolved(format!("{path} is not valid TOML")))
-}
-
-fn table<'a>(parent: &'a toml::Table, key: &str, path: &str) -> Result<Option<&'a toml::Table>> {
-    match parent.get(key) {
-        None => Ok(None),
-        Some(toml::Value::Table(table)) => Ok(Some(table)),
-        Some(_) => Err(unresolved(format!("{path}: {key} is not a table"))),
     }
 }
 
@@ -582,19 +559,6 @@ pub fn rust(
     Ok(settings)
 }
 
-/// A Python project name by the core metadata rule (PEP 508): ASCII letters, digits, `.`, `_`
-/// and `-`, starting and ending with a letter or digit, at most 256 bytes.
-pub fn valid_python_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    let edge = |byte: Option<&u8>| byte.is_some_and(u8::is_ascii_alphanumeric);
-    name.len() <= MAX_PYTHON_VALUE_BYTES
-        && edge(bytes.first())
-        && edge(bytes.last())
-        && bytes
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-}
-
 /// One part of a PEP 440 version: every offset it can end at when it starts at `at`.
 type VersionPart = fn(&[u8], usize) -> Vec<usize>;
 
@@ -715,158 +679,6 @@ pub fn valid_python_version(version: &str) -> bool {
     version.len() <= MAX_PYTHON_VALUE_BYTES
         && version.is_ascii()
         && matches(version.to_ascii_lowercase().as_bytes(), 0, &VERSION_PARTS)
-}
-
-/// `key` of the root `pyproject.toml` as Pyrefly infers it: `[project]`'s, else
-/// `[tool.poetry]`'s when `[project]` has no such key, with the section it came from. Where
-/// Pyrefly silently drops a value that is not a string, this refuses it.
-fn pyproject_value(
-    manifest: &toml::Table,
-    key: &str,
-    valid: fn(&str) -> bool,
-    what: &str,
-) -> Result<Option<(String, &'static str)>> {
-    for (label, path) in [
-        ("[project]", &["project"][..]),
-        ("[tool.poetry]", &["tool", "poetry"][..]),
-    ] {
-        let mut section = Some(manifest);
-        for part in path {
-            section = match section {
-                Some(parent) => table(parent, part, PYPROJECT)?,
-                None => None,
-            };
-        }
-        match section.and_then(|section| section.get(key)) {
-            None => {}
-            Some(toml::Value::String(value)) if valid(value) => {
-                return Ok(Some((value.clone(), label)));
-            }
-            Some(toml::Value::String(value)) => {
-                return Err(unresolved(format!(
-                    "{PYPROJECT}: {label} {key} {:?} is not {what}",
-                    value.chars().take(64).collect::<String>()
-                )));
-            }
-            Some(_) => {
-                return Err(unresolved(format!(
-                    "{PYPROJECT}: {label} {key} is not a string"
-                )));
-            }
-        }
-    }
-    Ok(None)
-}
-
-/// The `[metadata]` keys of a `setup.cfg` as setuptools' `configparser` reads them: `=` or `:`
-/// delimits a key, keys are lower-cased, full-line `#` and `;` comments are skipped, and a
-/// line indented deeper than its key continues the value. A line that is neither, a key
-/// before any section, and (as `configparser`'s strict mode refuses them) a repeated section
-/// or `[metadata]` key are the typed refusal.
-fn setup_cfg_metadata(input: &RootInput) -> Result<BTreeMap<String, String>> {
-    if input.bytes == crate::skipped_config::PLACEHOLDER {
-        return Err(unresolved(format!(
-            "{SETUP_CFG} is over the config input cap and was not read"
-        )));
-    }
-    let text = std::str::from_utf8(&input.bytes)
-        .map_err(|_| unresolved(format!("{SETUP_CFG} is not UTF-8")))?;
-    let mut sections = BTreeSet::new();
-    let mut section: Option<&str> = None;
-    let mut metadata: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-    // The key a deeper-indented line continues, with its line's indent: a `[metadata]` key
-    // (`Some`), or a key of another section, whose value is skipped (`None`).
-    let mut open: Option<(Option<String>, usize)> = None;
-    for (number, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        let indent = line.len() - line.trim_start().len();
-        if trimmed.starts_with('#') || trimmed.starts_with(';') {
-            continue;
-        }
-        if trimmed.is_empty() {
-            if let Some((Some(key), _)) = &open {
-                metadata.entry(key.clone()).or_default().push("");
-            }
-            continue;
-        }
-        if let Some((key, key_indent)) = &open
-            && indent > *key_indent
-        {
-            if let Some(key) = key {
-                metadata.entry(key.clone()).or_default().push(trimmed);
-            }
-            continue;
-        }
-        open = None;
-        if let Some(name) = trimmed
-            .strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
-        {
-            if !sections.insert(name) {
-                return Err(unresolved(format!(
-                    "{SETUP_CFG}: [{}] appears twice",
-                    name.chars().take(64).collect::<String>()
-                )));
-            }
-            section = Some(name);
-            continue;
-        }
-        let Some(at) = trimmed.find(['=', ':']) else {
-            return Err(unresolved(format!(
-                "{SETUP_CFG}: line {} is not a section, key or comment",
-                number + 1
-            )));
-        };
-        let key = trimmed[..at].trim().to_lowercase();
-        let Some(section) = section else {
-            return Err(unresolved(format!(
-                "{SETUP_CFG}: line {} is a key before any section",
-                number + 1
-            )));
-        };
-        if key.is_empty() {
-            return Err(unresolved(format!(
-                "{SETUP_CFG}: line {} has an empty key",
-                number + 1
-            )));
-        }
-        if section != "metadata" {
-            open = Some((None, indent));
-            continue;
-        }
-        if metadata.contains_key(&key) {
-            return Err(unresolved(format!(
-                "{SETUP_CFG}: [metadata] {} appears twice",
-                key.chars().take(64).collect::<String>()
-            )));
-        }
-        metadata.insert(key.clone(), vec![trimmed[at + 1..].trim()]);
-        open = Some((Some(key), indent));
-    }
-    Ok(metadata
-        .into_iter()
-        .map(|(key, lines)| (key, lines.join("\n").trim().to_owned()))
-        .collect())
-}
-
-/// `key` of `setup.cfg`'s `[metadata]`, when it is a literal value. A setuptools `attr:` or
-/// `file:` directive is not evaluated, so it sets nothing; a literal that is not `what` is the
-/// typed refusal.
-fn setup_cfg_value(
-    metadata: &BTreeMap<String, String>,
-    key: &str,
-    valid: fn(&str) -> bool,
-    what: &str,
-) -> Result<Option<String>> {
-    match metadata.get(key) {
-        None => Ok(None),
-        Some(value) if value.starts_with("attr:") || value.starts_with("file:") => Ok(None),
-        Some(value) if valid(value) => Ok(Some(value.clone())),
-        Some(value) => Err(unresolved(format!(
-            "{SETUP_CFG}: [metadata] {key} {:?} is not {what}",
-            value.chars().take(64).collect::<String>()
-        ))),
-    }
 }
 
 /// One Pyrefly SCIP setting read from `pyproject.toml`, else `setup.cfg`.

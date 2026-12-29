@@ -41,6 +41,8 @@ pub struct McpUses {
     pub unchecked_files: usize,
     /// The `impl` block of a Rust method.
     pub container: Option<Declaration>,
+    /// The function's file only declares it, and its body is elsewhere (#2005).
+    pub only_declared: bool,
 }
 
 /// The places of the settled uses of the declaration `?3` of language `?5` at path `?6` by the
@@ -105,19 +107,9 @@ struct Place {
     range: (i64, i64),
 }
 
-/// The languages whose code can use a function written in `language` by name.
-fn using_languages(language: &str) -> &'static [&'static str] {
-    match language {
-        "javascript" | "typescript" => &["javascript", "typescript"],
-        "java" => &["java"],
-        "python" => &["python"],
-        "rust" => &["rust"],
-        _ => &[],
-    }
-}
-
 /// The files of the languages `?3` whose selected evidence is about their current text and
-/// was not cut short.
+/// was not cut short. In JavaScript and TypeScript it also has no `other` gap: such a gap is a
+/// use that Trellis has no place for, whose target nobody knows (#1979).
 fn checked_files_sql() -> String {
     format!(
         "{REFERENCE_PAYLOADS}
@@ -126,6 +118,7 @@ fn checked_files_sql() -> String {
         LEFT JOIN semantic_coverage_reasons rt ON rt.tuple_id=m.tuple_id
         WHERE m.language IN (SELECT value FROM json_each(?3))
           AND coalesce(rp.capped,rt.capped,0)=0 AND coalesce(rp.omitted,rt.omitted,0)=0
+          AND (m.language NOT IN ('javascript','typescript') OR coalesce(rp.other,rt.other,0)=0)
           AND NOT EXISTS (SELECT 1 FROM semantic_coverage_freshness f
             WHERE f.revision_id=m.reading AND f.tuple_id=m.tuple_id AND f.freshness='stale')"
     )
@@ -151,6 +144,12 @@ impl EvidenceResponse {
         let mut uses = self.search_read(check, |check| {
             self.selected_uses(&selected, subject, documents, native, window, check)
         })?;
+        if !uses.rows.is_empty() && &*subject.document.language == "typescript" {
+            let (_, source) = self.producer_call_source(&selected, &subject.document)?;
+            let ambient = crate::indexer_ts::ambient_ranges(&subject.document.path, &source.bytes)?;
+            uses.only_declared =
+                crate::semantic_import::declares_only(subject, &source.bytes, &ambient);
+        }
         for rows in uses.rows.chunk_by_mut(|a, b| a.document == b.document) {
             check()?;
             let document = rows[0].document.clone();
@@ -178,7 +177,7 @@ impl EvidenceResponse {
         window: ReferenceWindow,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<McpUses> {
-        let languages = using_languages(&subject.document.language);
+        let languages = crate::semantic_records::language_group(&subject.document.language);
         let documents: BTreeSet<&DocumentKey> = documents
             .iter()
             .filter(|document| {

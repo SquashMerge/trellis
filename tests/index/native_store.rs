@@ -253,7 +253,7 @@ fn four_languages_normalized_rows_and_pinned_bytes_are_coherent() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        65
+        67
     );
     let count: i64 = db
         .query_row(
@@ -689,6 +689,8 @@ fn index_from_another_native_producer_version_is_rebuilt_not_served() {
         "native-v8.1",
         "native-v9",
         "native-v21",
+        // Before #2016, a `const` was not in its variable's modifiers.
+        "native-v22",
     ] {
         let (state, root, store, cancel) = fixture();
         fs::write(
@@ -765,7 +767,7 @@ fn index_from_another_native_producer_version_is_rebuilt_not_served() {
         let version: String = db
             .query_row("SELECT version FROM native_producers", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, "native-v22");
+        assert_eq!(version, "native-v23");
         // The refusals above and the new generation prove the rebuild. This only shows that the
         // rebuilt index has the declaration, which a v21 index lacks (#1886).
         let unnamed: u32 = db
@@ -872,7 +874,7 @@ fn physical_v8_native_v4_index_recreates_before_role_column_read() {
         rebuilt
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        65
+        67
     );
     let stamp: String = rebuilt
         .query_row("SELECT extractor_version FROM index_metadata", [], |row| {
@@ -883,7 +885,7 @@ fn physical_v8_native_v4_index_recreates_before_role_column_read() {
     let version: String = rebuilt
         .query_row("SELECT version FROM native_producers", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, "native-v22");
+    assert_eq!(version, "native-v23");
     let roles = store
         .native_declarations_at(pin, "javascript", "hello")
         .unwrap();
@@ -3619,7 +3621,7 @@ fn compatible_pending_debt_replays_after_verified_leader_restart_in_same_generat
 fn obsolete_schemas_recreate_exclusively_without_migration_and_preserve_queue() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     for old_version in [
-        16, 19, 23, 24, 26, 27, 28, 29, 30, 31, 38, 39, 54, 55, 56, 57, 58,
+        16, 19, 23, 24, 26, 27, 28, 29, 30, 31, 38, 39, 54, 55, 56, 57, 58, 66,
     ] {
         let (state, root, prior, cancel) = fixture();
         let queued = prior
@@ -3693,7 +3695,7 @@ fn obsolete_schemas_recreate_exclusively_without_migration_and_preserve_queue() 
             rebuilt
                 .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            65
+            67
         );
         assert_eq!(
             rebuilt
@@ -3702,7 +3704,7 @@ fn obsolete_schemas_recreate_exclusively_without_migration_and_preserve_queue() 
                     0
                 ))
                 .unwrap(),
-            65
+            67
         );
         for table in [
             "native_version_references",
@@ -3849,7 +3851,7 @@ fn newer_disposable_schema_is_refused_without_rebuild_or_deletion() {
         .join(identity.root_key)
         .join("index.db");
     let db = Connection::open(&path).unwrap();
-    db.execute_batch("PRAGMA user_version=66").unwrap();
+    db.execute_batch("PRAGMA user_version=68").unwrap();
     drop(db);
     let inode = fs::metadata(&path).unwrap().ino();
     let error = Store::open_for_tests(state.path(), root.path()).unwrap_err();
@@ -3869,13 +3871,13 @@ fn newer_disposable_schema_is_refused_without_rebuild_or_deletion() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, 66);
+    assert_eq!(version, 68);
     let metadata_version: i64 = db
         .query_row("SELECT schema_version FROM index_metadata", [], |r| {
             r.get(0)
         })
         .unwrap();
-    assert_eq!(metadata_version, 65);
+    assert_eq!(metadata_version, 67);
     assert_eq!(generation, old.index_generation.to_string());
 }
 

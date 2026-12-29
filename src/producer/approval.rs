@@ -141,7 +141,19 @@ pub fn run_request(
         "environment": approval.request.environment,
     }))
     .map_err(failed)?;
-    let prepared = plan::prepare(store, &request, stub).map_err(failed)?;
+    let mut cancelled = false;
+    let prepared = plan::prepare_with_check(store, &request, stub, &mut || {
+        cancelled = token.is_requested();
+        anyhow::ensure!(!cancelled, "cancelled: superseded");
+        Ok(())
+    })
+    .map_err(|error| {
+        if cancelled {
+            Refusal::HeadMoved
+        } else {
+            failed(error)
+        }
+    })?;
     if prepared.basis.source_revision != expected_revision {
         return Err(Refusal::HeadMoved);
     }

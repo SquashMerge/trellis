@@ -57,7 +57,8 @@ pub const STALE_DURING: &str = "stale_basis: the checkout changed during the run
 
 /// Asks one automatic run to end because the head moved on (#660). The owner raises it before
 /// it looks at the slot, so a run that installs later still finds it. The run marks it started
-/// once its `run.json` is written, so the owner can tell a run that ran from a refusal (#1216).
+/// once its `run.json` is written, so the owner can tell a run that ran from a refusal (#1216),
+/// and leaves its choice between the resident server and the batch command there (#2001).
 #[derive(Clone, Debug, Default)]
 pub struct SupersedeToken(Arc<TokenFlags>);
 
@@ -65,6 +66,7 @@ pub struct SupersedeToken(Arc<TokenFlags>);
 struct TokenFlags {
     requested: AtomicBool,
     started: AtomicBool,
+    fell_back: Mutex<Option<bool>>,
 }
 
 impl SupersedeToken {
@@ -83,6 +85,24 @@ impl SupersedeToken {
 
     pub(super) fn started(&self) -> bool {
         self.0.started.load(Ordering::SeqCst)
+    }
+
+    /// The token's run recorded the `resident` note `note`.
+    pub(super) fn note_resident(&self, note: &str) {
+        *self
+            .0
+            .fell_back
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(!resident_use::served(note));
+    }
+
+    /// Whether the token's run fell back to the batch command; `None` until it recorded that.
+    pub(super) fn fell_back(&self) -> Option<bool> {
+        *self
+            .0
+            .fell_back
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(super) fn same(&self, other: &Self) -> bool {
@@ -562,15 +582,22 @@ enum Exchanged {
 }
 
 /// The in-memory copy of `run.json`, written whole at every transition.
-struct Recorder<'a> {
-    state: &'a StateDir,
-    record: RunRecord,
+pub(super) struct Recorder<'a> {
+    pub(super) state: &'a StateDir,
+    pub(super) record: RunRecord,
+    /// The automatic run's token: whatever `resident` note a write put on disk, it has too, so
+    /// the scheduler and a restarted one agree (#2001).
+    pub(super) token: Option<SupersedeToken>,
 }
 
 impl Recorder<'_> {
-    fn update(&mut self, change: impl FnOnce(&mut RunRecord)) -> Result<()> {
+    pub(super) fn update(&mut self, change: impl FnOnce(&mut RunRecord)) -> Result<()> {
         change(&mut self.record);
-        self.state.write_run_record(&self.record)
+        self.state.write_run_record(&self.record)?;
+        if let (Some(token), Some(note)) = (&self.token, &self.record.resident) {
+            token.note_resident(note);
+        }
+        Ok(())
     }
 }
 
@@ -742,15 +769,19 @@ impl Run<'_> {
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("invalid_request: non-UTF8 run directory"))?
             .to_owned();
-        let command = profiles::command(
-            &row,
-            &prepared.resolution,
-            &prepared.declared,
-            self.ctx.stub,
-            &prepared.pin,
-            &prepared.rules,
+        let command = profiles::package_command(
+            profiles::command(
+                &row,
+                &prepared.resolution,
+                &prepared.declared,
+                self.ctx.stub,
+                &prepared.pin,
+                &prepared.rules,
+                &dir_text,
+                prepared.limits.memory_mib,
+            ),
             &dir_text,
-            prepared.limits.memory_mib,
+            prepared.package_projects.as_ref(),
         );
         let rules = &prepared.rules;
 
@@ -843,7 +874,11 @@ impl Run<'_> {
             if in_checkout {
                 worktree::Binding::capture(reader, &self.active.cancel).map(Some)
             } else {
-                worktree::materialize(reader, rules, &self.dir, &self.active.cancel).map(|_| None)
+                worktree::materialize(reader, rules, &self.dir, &self.active.cancel)?;
+                if let Some(packages) = &prepared.package_projects {
+                    packages.materialize(&self.dir, &self.active.cancel)?;
+                }
+                Ok(None)
             }
         });
         let binding = match prepared_tree {
@@ -1015,7 +1050,25 @@ impl Run<'_> {
             Ending::Exited => {}
         }
         let exit = diagnostics.exit.code;
-        if !exit.is_some_and(|code| profiles::exit_writes_index(&row, code)) {
+        let packages = prepared
+            .package_projects
+            .as_ref()
+            .filter(|packages| packages.has_candidates());
+        // Only a normal exit 1 can describe a completed empty wrapper run. Its bounded,
+        // failure-specific report updates diagnostics, never admission or the failure code.
+        if exit == Some(1)
+            && let Some(packages) = packages
+            && let Ok(report) = packages.read_empty_failure_report(&self.dir.join("out"))
+        {
+            let summary = packages.summary(Some(&report));
+            self.recorder
+                .update(|record| record.package_projects = Some(summary))?;
+        }
+        // A package wrapper is never a permissive stock run: even a document-bearing
+        // partial artifact is unusable after a failure or without the final complete report.
+        if !exit.is_some_and(|code| profiles::exit_writes_index(&row, code))
+            || (packages.is_some() && exit != Some(0))
+        {
             let code = if failure::node_heap_exhausted(&self.active.producer, &diagnostics) {
                 format!("producer_failed: {}", failure::NODE_HEAP_EXHAUSTED)
             } else if failure::build_tool_busy(&self.active.producer, &diagnostics) {
@@ -1024,6 +1077,19 @@ impl Run<'_> {
                 "producer_failed".to_owned()
             };
             return Ok(Finish::failed("producer_failed", code).with(&diagnostics));
+        }
+        if let Some(packages) = packages {
+            let report = match packages.read_report(&self.dir.join("out")) {
+                Ok(report) => report,
+                Err(error) => {
+                    return Ok(Finish::failed(
+                        "producer_output_invalid",
+                        format!("producer_output_invalid: package report: {error}"),
+                    )
+                    .with(&diagnostics));
+                }
+            };
+            self.recorder.record.package_projects = Some(packages.summary(Some(&report)));
         }
         let artifact = self.dir.join(ARTIFACT_PATH);
         let artifact_present = fs::symlink_metadata(&artifact).is_ok_and(|meta| meta.is_file());
@@ -1038,6 +1104,13 @@ impl Run<'_> {
                 Finish::failed("producer_output_missing", "producer_output_missing")
                     .with(&diagnostics),
             );
+        }
+        if packages.is_some() && !batch::names_a_document(&artifact) {
+            return Ok(Finish::failed(
+                "producer_output_invalid",
+                "producer_output_invalid: package artifact has no documents",
+            )
+            .with(&diagnostics));
         }
 
         // The checkout must still hold the captured tree after the producer read it (#1528):
@@ -1285,6 +1358,11 @@ impl Run<'_> {
         let mut lease = match owner.acquire_server(request, &self.active.cancel) {
             Ok(lease) => lease,
             Err(Refusal::NotRetained(_)) => return Used::NotRetained,
+            // The runtime is closing, and this run ends with it: no `resident` note (#2001).
+            Err(refusal @ Refusal::Closed) => {
+                self.fell_back(refusal.fallback());
+                return Used::NotRetained;
+            }
             Err(Refusal::Cancelled) => return Used::Cancelled,
             // The run's own state failed while it prepared a server that never started: its
             // typed error, with no fallback and no failure counted.
@@ -2289,7 +2367,28 @@ impl ProducerOwner {
     /// `producer_busy` while another run of this checkout is active.
     pub fn start_run(&self, ctx: &RunContext<'_>, request: &RunRequest) -> Result<Value> {
         let store = ctx.store;
-        let prepared = plan::prepare(store, &request.plan, ctx.stub)?;
+        let prepared = match plan::prepare_with_check(store, &request.plan, ctx.stub, &mut || {
+            ensure!(
+                !request
+                    .supersede
+                    .as_ref()
+                    .is_some_and(SupersedeToken::is_requested),
+                "cancelled: superseded"
+            );
+            Ok(())
+        }) {
+            Ok(prepared) => prepared,
+            Err(error) if error.to_string() == "cancelled: superseded" => {
+                // No slot or run record exists yet. Use the same automatic cancellation
+                // disposition, without marking the operation started or failed.
+                return Ok(json!({
+                    "state": RunState::Cancelled,
+                    "outcome": "cancelled",
+                    "errorCode": "cancelled: superseded",
+                }));
+            }
+            Err(error) => return Err(error),
+        };
         let template = plan::run_dir_template(store);
         let planned = plan::with_hash(prepared.build(store, ctx.stub, &template));
         ensure!(
@@ -2366,6 +2465,10 @@ impl ProducerOwner {
             settings_sha256: Some(plan::settings_sha256(&prepared.settings)),
             resident: None,
             coverage: None,
+            package_projects: prepared
+                .package_projects
+                .as_ref()
+                .map(|packages| packages.summary(None)),
             build_output_omitted: None,
             build_scripts_without_output: None,
             build_scripts_scan: None,
@@ -2392,6 +2495,7 @@ impl ProducerOwner {
             recorder: Recorder {
                 state: &state,
                 record,
+                token: request.supersede.clone(),
             },
             nested: None,
             nested_build_scripts: Default::default(),
@@ -2478,6 +2582,7 @@ impl ProducerOwner {
             "diagnostics": finish.diagnostics,
             "failure": failure,
             "coverage": finish.coverage,
+            "packageProjects": run.recorder.record.package_projects,
             "buildOutputOmitted": run.recorder.record.build_output_omitted,
         }))
     }

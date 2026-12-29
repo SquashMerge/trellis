@@ -148,7 +148,7 @@ fn borrowed_witness_matches_original_bytes_and_checksum() {
     let expected = digest(b"trellis.native-version-witness.v1\0", &bytes);
     assert_eq!(
         expected,
-        "ea6ba4468cdff55ec2c5f9b52f24adabc79790b012fa87bd592620751c53f641"
+        "47dfa6f01f9978d75d3b663f5c5b80633d4192df82b360cdb02baacca19043af"
     );
     assert_eq!(witness(&f).unwrap(), expected);
     let declarations: Vec<_> = f.declarations.iter().collect();

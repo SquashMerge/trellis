@@ -27,7 +27,7 @@ pub(crate) const LANGUAGES: [&str; 5] = ["java", "rust", "python", "javascript",
 pub(crate) const PRODUCER: &str = "trellis.native.syntax";
 /// Native producer descriptor version. Any change that can alter a native measured field or
 /// projection, or that starts reading another input, must change it (Decision 0003).
-pub(crate) const NATIVE_VERSION: &str = "native-v22";
+pub(crate) const NATIVE_VERSION: &str = "native-v23";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -283,6 +283,28 @@ pub struct Call {
     pub provenance_id: Arc<str>,
 }
 impl Declaration {
+    /// Whether this is what `new` runs in JavaScript or TypeScript: a method named
+    /// `constructor`, unless it is static. The name can be written with escapes.
+    pub(crate) fn is_js_constructor(&self) -> bool {
+        self.kind == "method"
+            && self.lookup_key.as_deref() == Some("constructor")
+            && !self.header.modifiers.iter().any(|word| word == "static")
+            && matches!(&*self.document.language, "javascript" | "typescript")
+    }
+
+    /// Whether this is a JavaScript or TypeScript variable declared with `const` (#2016).
+    pub(crate) fn is_js_const(&self) -> bool {
+        self.kind == "variable"
+            && matches!(&*self.document.language, "javascript" | "typescript")
+            && self.header.modifiers.iter().any(|word| word == "const")
+    }
+
+    /// Whether this is a constructor written directly in `class`, of the same file.
+    pub(crate) fn is_constructor_of(&self, class: &Declaration) -> bool {
+        self.is_js_constructor()
+            && self.ancestors.split_last() == Some((&class.key, class.ancestors.as_slice()))
+    }
+
     /// Gives each of the row's lists its length as capacity (#1406). A decoded list grows
     /// from four slots, and most hold one or two.
     pub(crate) fn shrink_to_fit(&mut self) {

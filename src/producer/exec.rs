@@ -587,6 +587,43 @@ pub fn spawn_producer(
     cancel: &AtomicBool,
     hooks: &mut Hooks<'_>,
 ) -> Result<ProcessOutcome> {
+    // Exercise the real TypeScript command/acceptance path without a producer installation.
+    // Only a test-support daemon may substitute this process, and it receives the original
+    // argv after the native Node/heap prefix, so command and staged-input assertions remain
+    // independent of the stand-in.
+    #[cfg(feature = "test-support")]
+    let stand_in = std::env::var_os("TRELLIS_TEST_PACKAGE_PROCESS");
+    #[cfg(feature = "test-support")]
+    let preload = std::env::var_os("TRELLIS_TEST_PACKAGE_PRELOAD");
+    #[cfg(feature = "test-support")]
+    let test_spec = stand_in
+        .as_ref()
+        .or(preload.as_ref())
+        .filter(|_| {
+            spec.argv
+                .get(1)
+                .and_then(|arg| arg.to_str())
+                .is_some_and(|arg| arg.starts_with("--max-old-space-size="))
+                && spec.argv.len() >= 3
+        })
+        .map(|script| {
+            let mut test = spec.clone();
+            if stand_in.is_some() {
+                test.argv.insert(2, script.clone());
+            } else {
+                test.argv.insert(2, OsString::from("--require"));
+                test.argv.insert(3, script.clone());
+            }
+            if let Some(mode) = std::env::var_os("TRELLIS_TEST_PACKAGE_PROCESS_MODE") {
+                test.env.insert(
+                    "TRELLIS_TEST_PACKAGE_PROCESS_MODE".into(),
+                    mode.to_string_lossy().into_owned(),
+                );
+            }
+            test
+        });
+    #[cfg(feature = "test-support")]
+    let spec = test_spec.as_ref().unwrap_or(spec);
     let stdout_log = open_log(spec, "stdout")?;
     let stderr_log = open_log(spec, "stderr")?;
     let started = Instant::now();
@@ -643,6 +680,12 @@ pub fn spawn_producer(
         if now >= next_sample {
             next_sample = now + limits.sample;
             let rss = process_info::group_resident_bytes(pgid);
+            #[cfg(feature = "test-support")]
+            let rss = std::env::var_os("TRELLIS_TEST_PACKAGE_PROCESS_MODE")
+                .and_then(|path| fs::read(path).ok())
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|mode| mode["observedRssBytes"].as_u64())
+                .unwrap_or(rss);
             peak_rss = peak_rss.max(rss);
             if rss > limits.memory_bytes {
                 ending = Ending::LimitExceeded(LimitKind::Memory);

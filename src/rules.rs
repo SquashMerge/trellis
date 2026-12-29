@@ -24,6 +24,7 @@ mod explanation_groups;
 mod glob_language;
 pub(crate) mod inheritance;
 pub mod output;
+mod own_declarations;
 mod parse;
 mod patch;
 mod places;
@@ -1024,6 +1025,8 @@ type Targets<'a> = BTreeMap<(usize, &'a str), &'a Declaration>;
 struct DocumentEvaluation<'a> {
     config: &'a Config,
     targets: &'a Targets<'a>,
+    /// The calls whose external target may be the checkout's own (#1982).
+    uncertain: &'a std::collections::HashSet<&'a str>,
     inheritance: bool,
     source_set: Option<&'a str>,
     #[cfg(test)]

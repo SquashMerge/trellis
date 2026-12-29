@@ -7,13 +7,17 @@ use protobuf::Message;
 use serde_json::{Value, json};
 use std::{
     fs,
+    path::Path,
     sync::{Arc, atomic::AtomicBool},
 };
 use trellis::{
     index_coordinator::IndexJobCoordinator,
     indexer::IndexOptions,
     semantic_batch::{BatchLimits, testing},
-    store::{Store, topology::WorkspaceIdentity},
+    store::{
+        Store,
+        topology::{TopologyRoots, WorkspaceIdentity},
+    },
 };
 
 macro_rules! workspace {
@@ -54,8 +58,32 @@ fn captured(producer: &str) -> (&'static [&'static str], &'static [u8]) {
 /// The workspace with `producer`'s captured output imported, then `edit` written and indexed
 /// without a new producer run.
 async fn imported(producer: &str, edit: Option<(&str, &str)>) -> Checkout {
+    imported_files(FILES, producer, captured(producer), edit).await
+}
+
+/// `files` with `producer`'s captured output for its languages imported, then `edit` written and
+/// indexed without a new producer run.
+pub(crate) async fn imported_files(
+    files: &[(&str, &str)],
+    producer: &str,
+    (languages, documents): (&'static [&'static str], &[u8]),
+    edit: Option<(&str, &str)>,
+) -> Checkout {
+    let (temp, identity, topology, store) =
+        imported_store(files, producer, (languages, documents), edit);
+    drop(store);
+    Checkout::published(temp, identity, topology).await
+}
+
+/// The store of such a checkout, before a daemon serves it.
+pub(crate) fn imported_store(
+    files: &[(&str, &str)],
+    producer: &str,
+    (languages, documents): (&'static [&'static str], &[u8]),
+    edit: Option<(&str, &str)>,
+) -> (tempfile::TempDir, WorkspaceIdentity, TopologyRoots, Store) {
     let temp = tempfile::tempdir().unwrap();
-    let (identity, topology) = crate::mcp_protocol::published_inactive_checkout(temp.path(), FILES);
+    let (identity, topology) = crate::mcp_protocol::published_inactive_checkout(temp.path(), files);
     let root = &identity.root;
     let store = trellis::testing::retry_admission(|| {
         Store::open(
@@ -66,16 +94,24 @@ async fn imported(producer: &str, edit: Option<(&str, &str)>) -> Checkout {
     let native = store.index_baseline().unwrap();
     let mut batch =
         BatchFixture::from_published(&topology.index_db(&identity), root).reference(producer);
-    let (languages, documents) = captured(producer);
-    let docs: Vec<_> = languages
-        .iter()
-        .flat_map(|language| batch.paths(language))
-        .collect();
-    let mut index =
-        scip::types::Index::parse_from_bytes(&batch.scip_bytes(languages[0], &docs)).unwrap();
-    index.documents = scip::types::Index::parse_from_bytes(documents)
+    let captured = scip::types::Index::parse_from_bytes(documents)
         .unwrap()
         .documents;
+    let mut docs = Vec::new();
+    for language in languages {
+        for doc in batch.paths(language) {
+            // As a run records a file that its producer left out: TypeScript reads no `twin.js`
+            // beside `twin.ts`.
+            if captured.iter().any(|found| found.relative_path == doc.path) {
+                docs.push(doc);
+            } else {
+                batch.exclude(language, &doc.path, "failed");
+            }
+        }
+    }
+    let mut index =
+        scip::types::Index::parse_from_bytes(&batch.scip_bytes(languages[0], &docs)).unwrap();
+    index.documents = captured;
     let ordinal = batch.artifact_languages(languages, docs);
     batch.override_artifact_raw(ordinal, index.write_to_bytes().unwrap());
     let (descriptor, digest) = batch.write(&root.join(".trellis-semantic-batch"));
@@ -91,25 +127,31 @@ async fn imported(producer: &str, edit: Option<(&str, &str)>) -> Checkout {
     )
     .unwrap();
     let writer = store.publication_for_tests().unwrap();
-    let pin = store
+    store
         .publish_semantic_batch(&joined, admitted.stage_mut(), native, &writer, &cancel)
         .unwrap();
     drop(writer);
     drop(admitted);
-    if let Some((path, text)) = edit {
-        fs::write(root.join(path), text).unwrap();
-        let writer = store.writer_session_for_tests().unwrap();
-        let head = IndexJobCoordinator::prepare_with_session(&store, Some(pin), writer)
-            .unwrap()
-            .run_serving(&IndexOptions::new(root.clone()), &cancel, |_| {})
-            .unwrap();
-        assert_ne!(head, pin);
+    if let Some(edit) = edit {
+        index_edit(&store, root, edit);
     }
-    drop(store);
-    Checkout::published(temp, identity, topology).await
+    (temp, identity, topology, store)
 }
 
-fn callers(session: &mut Session, target: &str, extra: Value) -> Value {
+/// Write one file and index it, without a new producer run.
+pub(crate) fn index_edit(store: &Store, root: &Path, (path, text): (&str, &str)) {
+    fs::write(root.join(path), text).unwrap();
+    let pin = store.index_baseline().unwrap();
+    let writer = store.writer_session_for_tests().unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let head = IndexJobCoordinator::prepare_with_session(store, Some(pin), writer)
+        .unwrap()
+        .run_serving(&IndexOptions::new(root.to_path_buf()), &cancel, |_| {})
+        .unwrap();
+    assert_ne!(head, pin);
+}
+
+pub(crate) fn callers(session: &mut Session, target: &str, extra: Value) -> Value {
     let mut arguments = json!({"schemaVersion":1,"kind":"symbol","target":target,
         "aspects":["callers"],"limit":50});
     arguments
@@ -123,7 +165,7 @@ fn callers(session: &mut Session, target: &str, extra: Value) -> Value {
 
 /// Each row as `file:line`, with `native` for a call by name or else the use's label, and `?`
 /// for a use that may be a call.
-fn lines(section: &Value) -> Vec<String> {
+pub(crate) fn lines(section: &Value) -> Vec<String> {
     let defaults = &section["meta"]["defaults"];
     section["rows"]
         .as_array()
@@ -206,15 +248,15 @@ async fn python_callers_list_the_other_uses() {
     .await;
 }
 
-/// A JavaScript file's call of the TypeScript function is no native caller of it.
+/// A JavaScript file's call of the TypeScript function is one of its calls by name (#2005).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn typescript_callers_list_the_other_uses() {
     assert_uses(
         "scip-typescript",
         "ts/rates.ts::flat",
         &[
+            "ts/plain.js:12 native",
             "ts/table.tsx:9 native",
-            "ts/plain.js:12 call",
             "ts/table.tsx:2 reference",
             "ts/table.tsx:2 reference",
             "ts/table.tsx:5 reference",
@@ -336,10 +378,10 @@ async fn uses_page_in_one_order_and_leave_the_calls_status_alone() {
     assert_eq!(whole["page"]["total"], total);
     assert_eq!(
         whole["meta"]["uses"],
-        json!({"total":total - 1,"limits":["unresolvedUses"]})
+        json!({"total":total - 2,"limits":["unresolvedUses"]})
     );
     let status = whole["meta"]["completeness"].clone();
-    assert_eq!(status["boundSites"], 1, "{status}");
+    assert_eq!(status["boundSites"], 2, "{status}");
     let limits = status["limits"].as_array().unwrap();
     assert!(limits.contains(&json!("functionValues")));
     for limit in [1, 2, 4] {
@@ -362,24 +404,14 @@ async fn uses_page_in_one_order_and_leave_the_calls_status_alone() {
     crate::explore_restore::same_section(&whole, &full);
     // A selection of files applies to the rows and to the count.
     let one = callers(&mut session, target, json!({"paths":["ts/plain.js"]}));
-    assert_eq!(one["meta"]["uses"]["total"], 2, "{one:#}");
+    assert_eq!(one["meta"]["uses"]["total"], 1, "{one:#}");
     assert_eq!(
         lines(&one),
-        ["ts/plain.js:12 call", "ts/plain.js:10 import"]
+        ["ts/plain.js:12 native", "ts/plain.js:10 import"]
     );
-    // #1972: a search for native calls needs a file in the function's own language. That there
-    // was none says nothing of the uses, which are still listed.
-    let one_full = callers(
-        &mut session,
-        target,
-        json!({"paths":["ts/plain.js"],"detail":"full"}),
-    );
-    for section in [&one, &one_full] {
-        let status = crate::explore_catalog::completeness(section);
-        assert_eq!(status["status"], "gaps", "{section:#}");
-        assert_eq!(status["reasons"], json!(["noFileSelected"]), "{section:#}");
-        assert_eq!(section["rows"].as_array().unwrap().len(), 2, "{section:#}");
-    }
+    // #2005: the function is TypeScript, and a JavaScript file is a file to search for its calls.
+    let status = crate::explore_catalog::completeness(&one);
+    assert_eq!(status["status"], "complete", "{one:#}");
 }
 
 /// Uses by evidence older than the index are counted and not listed, and so are the files that

@@ -139,8 +139,16 @@ const NON_NATIVE_SOURCE_PARSERS: &[(&str, &str)] = &[
     ),
     ("src/metrics.rs", "read-time code metrics"),
     (
+        "src/own_names.rs",
+        "read-time comparison of external names (#1982): Rust items and a Java file's package line",
+    ),
+    (
         "src/semantic_import.rs",
         "post-native semantic relationships from authenticated source",
+    ),
+    (
+        "src/semantic_import/constants.rs",
+        "post-native semantic join: the `export` statements of a file with a function `const` (#2016)",
     ),
     (
         "src/semantic_import/relationships.rs",

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { canonicalBytes } from "../json.mjs";
 import { validate } from "../formats.mjs";
-import { toByteRange } from "../coordinates.mjs";
+import { isPrecedingConst, toByteRange } from "../coordinates.mjs";
 import { lookupKey } from "../lookup.mjs";
 import { inventoryMismatch } from "../native-inventory.mjs";
 
@@ -98,7 +98,8 @@ function witnesses(row, source, within, encoding) {
   if (expected.size !== leaves(row).length)
     reject("MEASUREMENT.WITNESS", "field", "duplicate leaf");
   const seen = new Set();
-  for (const { field, witness } of row.witnesses) {
+  for (const entry of row.witnesses) {
+    const { field, witness } = entry;
     const leaf = expected.get(field);
     if (!leaf || seen.has(field))
       reject("MEASUREMENT.WITNESS", "field", "extra or duplicate witness");
@@ -111,7 +112,9 @@ function witnesses(row, source, within, encoding) {
       );
     const actual = coordinate(source, witness.range);
     if (
-      !contains(within, actual) ||
+      !(
+        contains(within, actual) || isPrecedingConst(row, entry, actual, within)
+      ) ||
       witness.text !== leaf.text ||
       source.subarray(actual.start, actual.end).toString("utf8") !==
         leaf.text ||

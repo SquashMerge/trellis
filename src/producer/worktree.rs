@@ -10,11 +10,14 @@
 //! retained revision as a [`Binding`] and checks the checkout against it before and after the
 //! producer runs.
 
+use super::package_projects::{self, AuthoredOutcome, Plan, Report, SkipReason};
 use super::profiles::{BinLink, Rules};
 /// The controlled-profile input digest, at its old path for the tests that name it there.
 #[cfg(test)]
 pub(crate) use crate::producer_profiles::context_hash;
 use crate::producer_profiles::{check_cancel, omission, replaced, supplied};
+/// A root input, at its old path.
+pub use crate::root_inputs::RootInput;
 use crate::store::NativeReader;
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -52,19 +55,6 @@ impl RetainedSource for NativeReader<'_> {
     }
 }
 
-/// One present root input with its retained bytes.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RootInput {
-    pub path: String,
-    pub bytes: Vec<u8>,
-}
-
-impl RootInput {
-    pub fn sha256(&self) -> String {
-        hex::encode(Sha256::digest(&self.bytes))
-    }
-}
-
 /// The present entries of a retained component. Absent entries and entries
 /// without a path (`nativeAdmission`) are skipped.
 pub fn present_entries(entries: &[Value]) -> Result<Vec<RootInput>> {
@@ -89,6 +79,216 @@ pub fn present_entries(entries: &[Value]) -> Result<Vec<RootInput>> {
 pub struct RetainedInputs {
     pub config: Vec<RootInput>,
     pub dependencies: Vec<RootInput>,
+}
+
+/// Package-only inputs are not part of the authored rules. Their destinations are installed
+/// by the batch wrapper only after stock indexing has finished.
+#[derive(Clone, Debug)]
+pub struct PackageInputs {
+    pub(crate) plan: Plan,
+    table: Vec<u8>,
+}
+
+pub(crate) const PACKAGE_INPUT_DIR: &str = "producer-config/package-projects";
+pub(crate) const PACKAGE_REPORT: &str = "package-projects-report.json";
+pub(crate) const PACKAGE_SETTING: &str = "typescript.packageProjects";
+pub(crate) const PACKAGE_BATCH_REASON: &str = "package_projects_require_batch";
+pub(crate) const PACKAGE_DRIVER: &[u8] = include_bytes!("drivers/scip-typescript-packages.cjs");
+const PACKAGE_DRIVER_SHA256: &str = env!("TRELLIS_TS_PACKAGES_DRIVER_SHA256");
+
+impl PackageInputs {
+    pub(crate) fn new(plan: Plan) -> Result<Self> {
+        let table = serde_json::to_vec(&plan.table())?;
+        Ok(Self { plan, table })
+    }
+
+    pub(crate) fn has_candidates(&self) -> bool {
+        !self.plan.candidates.is_empty()
+    }
+
+    /// Everything package planning froze, in the full plan only. Content hashes bind the
+    /// separately held bytes just as the authored generated-file listing does.
+    pub(crate) fn binding(&self) -> Value {
+        serde_json::json!({
+            "members": self.plan.members,
+            "slots": self.plan.slots,
+            "configs": self.plan.configs,
+            "chargedConfigs": self.plan.charged_configs,
+            "skippedConfigs": self.plan.skipped_configs,
+            "table": self.plan.table(),
+            "tableSha256": hex::encode(Sha256::digest(&self.table)),
+            "driverSha256": PACKAGE_DRIVER_SHA256,
+        })
+    }
+
+    pub(crate) fn materialize(&self, run_dir: &Path, cancel: &AtomicBool) -> Result<()> {
+        if !self.has_candidates() {
+            return Ok(());
+        }
+        let dir = run_dir.join(PACKAGE_INPUT_DIR);
+        check_cancel(cancel)?;
+        write_new(&dir.join("table.json"), &self.table)?;
+        write_new(&dir.join("driver.cjs"), PACKAGE_DRIVER)?;
+        let mut sources = std::collections::BTreeSet::new();
+        for file in &self.plan.overlay {
+            check_cancel(cancel)?;
+            if sources.insert(&file.entry.from) {
+                write_new(&dir.join(&file.entry.from), &file.bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn summary(
+        &self,
+        report: Option<&Report>,
+    ) -> crate::producer_records::PackageProjectsSummary {
+        use crate::producer_records::{
+            PackageProjectSkipReason as Reason, PackageProjectsAuthored,
+        };
+        let summary = self.plan.summary(report);
+        let reason = |reason: SkipReason| match reason {
+            SkipReason::Config => Reason::Config,
+            SkipReason::Reference => Reason::Reference,
+            SkipReason::Preset => Reason::Preset,
+            SkipReason::Identity => Reason::Identity,
+            SkipReason::Limit => Reason::Limit,
+            SkipReason::Failed => Reason::Failed,
+        };
+        crate::producer_records::PackageProjectsSummary {
+            tried: summary.tried,
+            configs: summary.configs,
+            nothing_to_add: summary.nothing_to_add,
+            ran: summary.ran,
+            authored: summary.authored.map(|outcome| match outcome {
+                AuthoredOutcome::Documents => PackageProjectsAuthored::Documents,
+                AuthoredOutcome::Empty => PackageProjectsAuthored::Empty,
+                AuthoredOutcome::Invalid => PackageProjectsAuthored::Invalid,
+            }),
+            skip_totals: summary
+                .skip_totals
+                .into_iter()
+                .map(|(key, count)| (reason(key), count))
+                .collect(),
+            skipped: summary
+                .skipped
+                .into_iter()
+                .map(|skip| crate::producer_records::PackageProjectSkip {
+                    path: skip.path,
+                    reason: reason(skip.reason),
+                    detail: skip.detail,
+                })
+                .collect(),
+            reason: summary.reason,
+            batch_reason: self
+                .has_candidates()
+                .then(|| PACKAGE_BATCH_REASON.to_owned()),
+        }
+    }
+
+    /// Read only a completed, bounded driver report. It is retained under `out/`, not in the
+    /// input area removed at the end of the producer phase.
+    pub(crate) fn read_report(&self, output_dir: &Path) -> Result<Report> {
+        self.read_report_for(output_dir, false)
+    }
+
+    pub(crate) fn read_empty_failure_report(&self, output_dir: &Path) -> Result<Report> {
+        self.read_report_for(output_dir, true)
+    }
+
+    fn read_report_for(&self, output_dir: &Path, empty_failure: bool) -> Result<Report> {
+        use std::io::Read;
+        let path = output_dir.join(PACKAGE_REPORT);
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .context("producer_output_invalid: package report missing")?;
+        anyhow::ensure!(
+            file.metadata()?.is_file(),
+            "producer_output_invalid: package report is not a file"
+        );
+        // At most one result per candidate, its captured path, 200 Unicode characters of
+        // detail and the fixed JSON/accounting fields. No repository-sized read is needed.
+        let max = serde_json::to_vec(&self.plan.candidates)?.len()
+            + package_projects::MAX_CANDIDATES
+                * (package_projects::MAX_SKIP_DETAIL_CHARS * 12 + 128)
+            + 4096;
+        let mut bytes = Vec::new();
+        file.take(max as u64 + 1).read_to_end(&mut bytes)?;
+        anyhow::ensure!(
+            bytes.len() <= max,
+            "producer_output_invalid: package report bound"
+        );
+        let report: Report = serde_json::from_slice(&bytes)
+            .context("producer_output_invalid: malformed package report")?;
+        if empty_failure {
+            self.validate_report_for(&report, true)?;
+        } else {
+            self.validate_report(&report)?;
+        }
+        Ok(report)
+    }
+
+    pub(crate) fn validate_report(&self, report: &Report) -> Result<()> {
+        self.validate_report_for(report, false)
+    }
+
+    fn validate_report_for(&self, report: &Report, empty_failure: bool) -> Result<()> {
+        use std::collections::BTreeSet;
+        let invalid = || anyhow::anyhow!("producer_output_invalid: inconsistent package report");
+        anyhow::ensure!(report.version == 1, invalid());
+        anyhow::ensure!(report.authored != AuthoredOutcome::Invalid, invalid());
+        anyhow::ensure!(
+            report.tried == self.plan.candidates.len() as u64
+                && report.configs <= self.plan.table().configs_left as u64
+                && report.configs
+                    <= (self.plan.charged_configs.len() - self.plan.skipped_configs.len()) as u64
+                && report.nothing_to_add <= report.tried
+                && report.configs
+                    >= report.ran.len() as u64
+                        + report.nothing_to_add
+                        + report
+                            .skipped
+                            .iter()
+                            .filter(|(_, reason, _)| *reason != SkipReason::Limit)
+                            .count() as u64
+                && report.tried
+                    == report.ran.len() as u64
+                        + report.skipped.len() as u64
+                        + report.nothing_to_add,
+            invalid()
+        );
+        let mut seen = BTreeSet::new();
+        for (path, documents) in &report.ran {
+            anyhow::ensure!(
+                *documents > 0
+                    && self.plan.candidates.binary_search(path).is_ok()
+                    && seen.insert(path),
+                invalid()
+            );
+        }
+        for (path, _, detail) in &report.skipped {
+            anyhow::ensure!(
+                detail.chars().count() <= package_projects::MAX_SKIP_DETAIL_CHARS
+                    && self.plan.candidates.binary_search(path).is_ok()
+                    && seen.insert(path),
+                invalid()
+            );
+        }
+        if empty_failure {
+            anyhow::ensure!(
+                report.authored == AuthoredOutcome::Empty && report.ran.is_empty(),
+                invalid()
+            );
+        } else {
+            anyhow::ensure!(
+                report.authored != AuthoredOutcome::Empty || !report.ran.is_empty(),
+                invalid()
+            );
+        }
+        Ok(())
+    }
 }
 
 impl RetainedInputs {

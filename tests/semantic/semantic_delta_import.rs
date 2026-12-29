@@ -39,7 +39,7 @@ pub(crate) const SETTINGS: &str =
     "5e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e77";
 
 /// The stub's SCIP for one JavaScript document: each `NAME(...){` (a function or a class
-/// method) defines `pkg NAME.`, and each other `NAME(` uses it. A `// shares NAME` line gives
+/// method) or `NAME = () =>` defines `pkg NAME.`, and each other `NAME(` uses it. A `// shares NAME` line gives
 /// only symbol information for `pkg NAME.`, as a producer claiming another document's key does
 /// (#1611). Output depends only on the document's own text, so an unchanged document has the
 /// same output in every run.
@@ -66,6 +66,13 @@ fn doc_spec(path: &str, text: &str) -> DocSpec {
                 at += 1;
             }
             let name = &content[start..at];
+            if content[at..].starts_with(" = () =>") {
+                let symbol = format!("pkg {name}.");
+                doc = doc
+                    .occurrence(&[line, start as i32, at as i32], &[], &symbol, 1)
+                    .symbol(&symbol, 0, &[]);
+                continue;
+            }
             if name == "function" || bytes.get(at) != Some(&b'(') {
                 continue;
             }
@@ -94,7 +101,7 @@ struct World {
     store: Store,
     cancel: Arc<AtomicBool>,
     runs: std::cell::Cell<u32>,
-    /// The one language the stub's runs cover here.
+    /// The language the stub's runs cover here; for `typescript`, JavaScript too.
     language: &'static str,
 }
 
@@ -148,6 +155,19 @@ fn write(root: &Path, path: &str, text: &str) {
 }
 
 impl World {
+    /// The producer whose runs these are: the stub covers no TypeScript, so such a world's
+    /// batches are written as scip-typescript's.
+    fn target(&self) -> Target {
+        match self.language {
+            "typescript" => Target::Real(trellis::producer::ProducerName::ScipTypescript),
+            _ => Target::Stub,
+        }
+    }
+
+    fn producer(&self) -> String {
+        self.target().pin().unwrap().name
+    }
+
     fn publish_native(&self) {
         let (graph, native, capture) = index_workspace_bundle(
             &IndexOptions::new(self.root.clone()),
@@ -206,8 +226,14 @@ impl World {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     stack.push(path);
-                } else if path.extension().and_then(|e| e.to_str())
-                    == Some(if self.language == "rust" { "rs" } else { "js" })
+                } else if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|extension| match self.language {
+                        "rust" => extension == "rs",
+                        "typescript" => ["js", "ts"].contains(&extension),
+                        _ => extension == "js",
+                    })
                 {
                     let relative = path.strip_prefix(&self.root).unwrap();
                     out.push(relative.to_str().unwrap().to_owned());
@@ -234,11 +260,20 @@ impl World {
         let fixture = crate::semantic_batch_support::BatchFixture::from_published(
             &self.index_db(),
             &self.root,
-        )
-        .synthetic();
+        );
+        let fixture = match self.target() {
+            Target::Stub => fixture.synthetic(),
+            Target::Real(_) => fixture.reference(&self.producer()),
+        };
         let mut index =
             scip::types::Index::parse_from_bytes(&fixture.scip_bytes(self.language, docs)).unwrap();
         index.metadata.as_mut().unwrap().project_root = String::new();
+        if self.language == "typescript" {
+            // As scip-typescript writes them: each document takes its source's language.
+            for document in &mut index.documents {
+                document.language.clear();
+            }
+        }
         index.write_to_bytes().unwrap()
     }
 
@@ -265,13 +300,16 @@ impl World {
     ) -> Run {
         self.runs.set(self.runs.get() + 1);
         let id = format!("{:032x}", self.runs.get());
-        let row = profiles::row(Target::Stub, trust).unwrap();
+        let row = profiles::row(self.target(), trust).unwrap();
         let state = self.state();
         let dir = fs::canonicalize(state.create_run_dir(&id).unwrap()).unwrap();
         fs::create_dir(dir.join("out")).unwrap();
         fs::write(dir.join(batch::ARTIFACT_PATH), artifact).unwrap();
         state
-            .write_run_record(&record(&id, trust, settings))
+            .write_run_record(&RunRecord {
+                producer: self.producer(),
+                ..record(&id, trust, settings)
+            })
             .unwrap();
         let resolution = Resolution {
             launcher: "/stub".into(),
@@ -291,7 +329,7 @@ impl World {
         let delta = delta.map(|reemitted| {
             let (sha, revision) = self
                 .store
-                .head_selection_base_identity(STUB)
+                .head_selection_base_identity(&self.producer())
                 .unwrap()
                 .expect("a selected base");
             DeltaSpec {
@@ -310,7 +348,10 @@ impl World {
                     reader,
                     &BatchSpec {
                         pin: &pin,
-                        languages: &[self.language],
+                        languages: match self.language {
+                            "typescript" => &["javascript", "typescript"],
+                            _ => std::slice::from_ref(&self.language),
+                        },
                         workspace: &self.root,
                         dir: &dir,
                         generation: batch::run_generation(
@@ -481,6 +522,7 @@ pub(crate) fn record(id: &str, trust: TrustProfile, settings: Option<&str>) -> R
         settings_sha256: settings.map(str::to_owned),
         resident: None,
         coverage: None,
+        package_projects: None,
         build_output_omitted: None,
         build_scripts_without_output: None,
         build_scripts_scan: None,
@@ -713,6 +755,436 @@ fn keys(paths: &[&str]) -> BTreeSet<(String, String)> {
         .iter()
         .map(|path| ("javascript".to_owned(), (*path).to_owned()))
         .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Names scip-typescript makes up (#1979).
+// ---------------------------------------------------------------------------------------------
+
+const MADE_UP: &str = "scip-typescript npm p 1.0.0 src/`d.js`/x0:open().";
+const PLAIN: &str = "scip-typescript npm p 1.0.0 src/`p.js`/plain().";
+
+const MADE_UP_FILES: [(&str, &str); 3] = [
+    (
+        "src/d.js",
+        "function one(){ }\nfunction two(){ }\nfunction own(){ one(); }\n",
+    ),
+    ("src/p.js", "function plain(){ }\nclass Base { }\n"),
+    (
+        "src/u.js",
+        "function use(){ one(); plain(); }\nclass Sub extends Base { }\n",
+    ),
+];
+
+/// `src/d.js`, which defines [`MADE_UP`] and uses it.
+fn made_up_definition() -> DocSpec {
+    DocSpec::new("src/d.js")
+        .occurrence(&[0, 9, 12], &[], MADE_UP, 1)
+        .symbol(MADE_UP, 17, &[])
+        .occurrence(&[2, 16, 19], &[], MADE_UP, 0)
+}
+
+/// `src/p.js` and `src/u.js`; `base` is the symbol of the class `Base`, and `beside` one more
+/// use at the place of the call of `plain`.
+fn made_up_uses(base: &str, beside: Option<&str>) -> [DocSpec; 2] {
+    let sub = "scip-typescript npm p 1.0.0 src/`u.js`/Sub#";
+    let mut uses = DocSpec::new("src/u.js")
+        .occurrence(&[0, 16, 19], &[], MADE_UP, 0)
+        .occurrence(&[0, 23, 28], &[], PLAIN, 0)
+        .occurrence(&[1, 6, 9], &[], sub, 1)
+        .occurrence(&[1, 18, 22], &[], base, 0)
+        .symbol(sub, 7, &[base]);
+    if let Some(symbol) = beside {
+        uses = uses.occurrence(&[0, 23, 28], &[], symbol, 0);
+    }
+    let plain = DocSpec::new("src/p.js")
+        .occurrence(&[0, 9, 14], &[], PLAIN, 1)
+        .symbol(PLAIN, 17, &[])
+        .occurrence(&[1, 6, 10], &[], base, 1)
+        .symbol(base, 7, &[]);
+    [plain, uses]
+}
+
+fn made_up_run(world: &World, docs: &[DocSpec], delta: Option<BTreeSet<String>>) -> Run {
+    world.run_artifact(
+        TrustProfile::Restricted,
+        world.artifact_of(docs),
+        delta,
+        Some(SETTINGS),
+    )
+}
+
+/// The resolutions of the reference and the call `spelling` in `path`, which agree.
+fn use_resolution(world: &World, pin: IndexPin, path: &str, spelling: &str) -> SemanticResolution {
+    let snapshot = world.store.semantic_at(pin).unwrap();
+    let reference = snapshot
+        .references
+        .iter()
+        .find(|row| {
+            row.document.path == path
+                && row.spelling == spelling
+                && row.site == trellis::semantic_evidence::ReferenceSite::Use
+        })
+        .unwrap();
+    let calls: Vec<_> = snapshot
+        .call_bindings
+        .iter()
+        .filter(|row| {
+            row.join.anchor.document == reference.document
+                && row.join.anchor.range == reference.range
+        })
+        .collect();
+    assert!(!calls.is_empty());
+    for call in calls {
+        assert_eq!(call.resolution, reference.resolution, "{call:?}");
+        let named = call.declared_target.is_some() || !call.candidates.is_empty();
+        assert_eq!(
+            named,
+            reference.resolution != SemanticResolution::Unresolved,
+            "{call:?}"
+        );
+    }
+    reference.resolution
+}
+
+/// A made-up name neither proves a target nor rules one out, whether the evidence defines it or
+/// not, also in the document that defines it: its use keeps its place. A target from another
+/// claim at the place is lost with it, and so is a relationship. An ordinary name next to it keeps
+/// its target. The run's report counts the uses.
+#[test]
+fn a_made_up_name_has_no_target() {
+    use SemanticResolution::{Resolved, Unresolved};
+    let plain_base = "scip-typescript npm p 1.0.0 src/`p.js`/Base#";
+    let made_up_base = "scip-typescript npm p 1.0.0 src/`p.js`/y0:Base#";
+    // Whether the name is defined, whether it is also used at the call of `plain`, the name of
+    // `Base`, and then the resolution of that call, the counted uses and the relationships.
+    for (defined, beside, base, plain, uncertain, related) in [
+        (true, false, plain_base, Resolved, 2, 1),
+        (true, true, plain_base, Unresolved, 3, 1),
+        (true, false, made_up_base, Resolved, 3, 0),
+        // `External` would rule the calls out.
+        (false, false, plain_base, Resolved, 2, 1),
+    ] {
+        let case = format!("defined: {defined}, beside: {beside}, {base}");
+        let mut own = made_up_definition();
+        if !defined {
+            own.occurrences.retain(|occurrence| occurrence.roles == 0);
+            own.symbols.clear();
+        }
+        let mut docs = vec![own];
+        docs.extend(made_up_uses(base, beside.then_some(MADE_UP)));
+        let world = world_of(&MADE_UP_FILES, "javascript");
+        let run = made_up_run(&world, &docs, None);
+        let pin = world.import(&run).unwrap();
+        for (path, spelling, expected) in [
+            ("src/d.js", "one", Unresolved),
+            ("src/u.js", "one", Unresolved),
+            ("src/u.js", "plain", plain),
+        ] {
+            let found = use_resolution(&world, pin, path, spelling);
+            assert_eq!(found, expected, "{case}: {path} {spelling}");
+        }
+        let report = report_languages(&world, pin, &run);
+        assert_eq!(report[0]["uncertainUses"], uncertain, "{case}: {report}");
+        let relationships = &world.store.semantic_at(pin).unwrap().type_relationships;
+        assert_eq!(relationships.len(), related, "{case}");
+    }
+}
+
+/// A token that the producer calls a definition is stored as a use where Trellis has no
+/// declaration, as the key of `{ open: 2 }` and the shorthand `{ open }`. Its made-up name is no
+/// use, so it gives the token no target, also when it is a declaration's name too, and it doesn't
+/// take the target of the variable that the shorthand reads. A made-up name that is used there
+/// does.
+#[test]
+fn a_made_up_definition_leaves_the_variable_of_a_shorthand_its_target() {
+    use SemanticResolution::{Resolved, Unresolved};
+    let variable = "scip-typescript npm p 1.0.0 src/`p.js`/open().";
+    for (second, role, expected) in [
+        ("open: 2", 1, Unresolved),
+        ("open", 1, Resolved),
+        ("open", 0, Unresolved),
+    ] {
+        let text = format!("const k1 = {{ open(){{ return 1; }} }};\nconst k2 = {{ {second} }};\n");
+        let files = [("src/d.js", &*text), ("src/p.js", "function open(){ }\n")];
+        let world = world_of(&files, "javascript");
+        let mut own = DocSpec::new("src/d.js")
+            .occurrence(&[0, 13, 17], &[], MADE_UP, 1)
+            .occurrence(&[1, 13, 17], &[], MADE_UP, role);
+        if second == "open" {
+            own = own.occurrence(&[1, 13, 17], &[], variable, 0);
+        }
+        let docs = [
+            own,
+            DocSpec::new("src/p.js")
+                .occurrence(&[0, 9, 13], &[], variable, 1)
+                .symbol(variable, 17, &[]),
+        ];
+        let run = made_up_run(&world, &docs, None);
+        let pin = world.import(&run).unwrap();
+        let snapshot = world.store.semantic_at(pin).unwrap();
+        let start = text.rfind("open").unwrap();
+        let found: Vec<_> = snapshot
+            .references
+            .iter()
+            .filter(|row| row.document.path == "src/d.js" && row.range.start == start)
+            .collect();
+        let case = format!("{second}, role {role}: {found:?}");
+        assert_eq!(found.len(), 1, "{case}");
+        assert_eq!(found[0].resolution, expected, "{case}");
+        match &found[0].declared_target {
+            Some(trellis::semantic_evidence::Target::Internal { document, .. }) => {
+                assert_eq!(
+                    (expected, &*document.path),
+                    (Resolved, "src/p.js"),
+                    "{case}"
+                )
+            }
+            target => assert_eq!((expected, target), (Unresolved, &None), "{case}"),
+        }
+        let report = report_languages(&world, pin, &run);
+        assert_eq!(report[0]["uncertainUses"], 1 - role, "{case}: {report}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Names in several files (#1995).
+// ---------------------------------------------------------------------------------------------
+
+const SHARED: &str = "scip-typescript npm p 1.0.0 src/`index.js`/run().";
+
+/// A run over `docs`. Its artifact names the run, since one that an earlier run wrote too is refused.
+fn shared_run(world: &World, docs: &[DocSpec], delta: Option<BTreeSet<String>>) -> Run {
+    use protobuf::Message;
+    let mut index = scip::types::Index::parse_from_bytes(&world.artifact_of(docs)).unwrap();
+    let tool = index.metadata.as_mut().unwrap().tool_info.as_mut().unwrap();
+    tool.arguments.push(world.runs.get().to_string());
+    let artifact = index.write_to_bytes().unwrap();
+    world.run_artifact(TrustProfile::Restricted, artifact, delta, Some(SETTINGS))
+}
+
+/// What the producer writes for the files of `a_delta_follows_a_name_in_several_files`. `b.js`
+/// defines [`SHARED`] where Trellis measures no declaration if it starts with `let`, and has an
+/// invalid range, which leaves it out, if it says `left out`.
+fn shared_docs(world: &World, paths: &[String]) -> Vec<DocSpec> {
+    let mut docs = Vec::new();
+    for path in paths {
+        let text = fs::read_to_string(world.root.join(path)).unwrap();
+        let mut doc = DocSpec::new(path);
+        doc = match path.as_str() {
+            "src/u.js" => doc.occurrence(&[0, 16, 19], &[], SHARED, 0),
+            "src/z.js" => doc.occurrence(&[0, 9, 14], &[], PLAIN, 1),
+            _ => {
+                if text.starts_with("let") {
+                    doc.occurrence(&[0, 8, 11], &[], SHARED, 1)
+                } else {
+                    doc.occurrence(&[0, 9, 12], &[], SHARED, 1)
+                        .symbol(SHARED, 17, &[])
+                }
+            }
+        };
+        if text.contains("left out") {
+            doc = doc.occurrence(&[0, 10, 0, 9], &[], "local 1", 0);
+        }
+        docs.push(doc);
+    }
+    docs
+}
+
+/// Each step edits one file and imports a delta that emits only that file. It emits both files that
+/// define the name if both are measured: a document whose symbol record another one of the same
+/// artifact repeats says so (#1602). The caller in `u.js` isn't emitted again, and still loses or
+/// gets back its target with the definitions of the name, as in a full run of the same files. The
+/// evidence that follows a native edit agrees.
+#[test]
+fn a_delta_follows_a_name_in_several_files() {
+    use SemanticResolution::{Ambiguous, Resolved, Unresolved};
+    let measured = "function run(){ }\n";
+    let other = "function run(){ } // again\n";
+    let split = "let x = run;\n";
+    let left_out = "function run(){ } // left out\n";
+    let world = world_of(
+        &[
+            ("src/a.js", measured),
+            ("src/b.js", measured),
+            ("src/u.js", "function use(){ run(); }\n"),
+            ("src/z.js", "function plain(){ }\n"),
+        ],
+        "javascript",
+    );
+    let full = |world: &World| shared_run(world, &shared_docs(world, &world.sources()), None);
+    let pin = world.import(&full(&world)).unwrap();
+    assert_eq!(use_resolution(&world, pin, "src/u.js", "run"), Ambiguous);
+    for (step, path, text, expected) in [
+        ("left out", "src/b.js", Some(left_out), Unresolved),
+        (
+            "an unrelated file",
+            "src/z.js",
+            Some("function plain(){ return 1; }\n"),
+            Unresolved,
+        ),
+        (
+            "the file that supplies it",
+            "src/a.js",
+            Some(other),
+            Unresolved,
+        ),
+        ("comes back", "src/b.js", Some(other), Ambiguous),
+        ("not measured", "src/b.js", Some(split), Unresolved),
+        (
+            "an unrelated file again",
+            "src/z.js",
+            Some("function plain(){ return 2; }\n"),
+            Unresolved,
+        ),
+        ("measured again", "src/b.js", Some(measured), Ambiguous),
+        ("left out again", "src/b.js", Some(left_out), Unresolved),
+        ("removed", "src/b.js", None, Resolved),
+        ("added, not measured", "src/b.js", Some(split), Unresolved),
+        ("removed again", "src/b.js", None, Resolved),
+    ] {
+        world.edit(&[(path, text)]);
+        let emitted: BTreeSet<String> = match text {
+            Some(_) if expected == Ambiguous => ["src/a.js", "src/b.js"].map(String::from).into(),
+            Some(_) => [path.to_owned()].into(),
+            None => BTreeSet::new(),
+        };
+        let mut covered = emitted.clone();
+        covered.insert(path.to_owned());
+        let run = shared_run(
+            &world,
+            &shared_docs(&world, &emitted.into_iter().collect::<Vec<_>>()),
+            Some(covered),
+        );
+        let delta = world.import(&run).unwrap();
+        assert_eq!(
+            use_resolution(&world, delta, "src/u.js", "run"),
+            expected,
+            "{step}"
+        );
+        let counted = report_languages(&world, delta, &run);
+        // A native edit of a file without the name joins the delta's evidence again.
+        world.edit(&[("src/w.js", Some(&format!("function w(){{ }} // {step}\n")))]);
+        let head = world.head();
+        assert_eq!(
+            use_resolution(&world, head, "src/u.js", "run"),
+            expected,
+            "{step}, edited"
+        );
+        world.edit(&[("src/w.js", None)]);
+        let run = full(&world);
+        let pin = world.import(&run).unwrap();
+        testing::delta_equals_full((&world.store, delta), (&world.store, pin), STUB)
+            .unwrap_or_else(|error| panic!("{step}: {error:#}"));
+        assert_eq!(report_languages(&world, pin, &run), counted, "{step}");
+    }
+}
+
+/// The coverage state of `path` and its count of uses that Trellis has no place for.
+fn other_gaps(world: &World, pin: IndexPin, path: &str) -> (CoverageState, u64) {
+    let snapshot = world.store.semantic_at(pin).unwrap();
+    let row = snapshot
+        .coverage
+        .iter()
+        .find(|row| row.document_path == path)
+        .unwrap();
+    (row.state, row.reasons.as_ref().map_or(0, |r| r.other))
+}
+
+/// The gaps of the file-level references of `path` at `pin`, by cause.
+fn file_reference_gaps(world: &World, pin: IndexPin, path: &str) -> Vec<(&'static str, u64)> {
+    let (native, _) = world.store.retained_native_snapshot_at(pin).unwrap();
+    let key = trellis::native_evidence::DocumentKey {
+        source_set_id: native.revision.source_set_id,
+        language: "javascript".into(),
+        path: path.into(),
+    };
+    let response = world.store.evidence_response().unwrap();
+    let gaps = response
+        .architecture_reference_gaps(pin, &[key], &mut || Ok(()))
+        .unwrap();
+    assert_eq!(gaps.documents, gaps.samples.len() as u64);
+    assert!(
+        gaps.samples
+            .iter()
+            .all(|gap| gap.path == path && gap.line == 1)
+    );
+    gaps.causes()
+}
+
+/// Publishes an edit without the semantic work that follows it, so the evidence at the returned
+/// head is still pending.
+fn edit_without_catch_up(world: &World, path: &str, text: &str) -> IndexPin {
+    write(&world.root, path, text);
+    world.publish_native();
+    let head = world.head();
+    let db =
+        Connection::open_with_flags(world.index_db(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let pending: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM semantic_projection_origins WHERE revision_id=?1)",
+            [format!(
+                "pin:v1:{}:{}",
+                head.index_generation, head.index_revision
+            )],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(pending);
+    head
+}
+
+/// Trellis measures no reference and no call at the string in `box["open"]()`. A use of a made-up
+/// name there is a gap of its file: after the run, after a native edit of another file, and when a
+/// delta inherits the file. A use of an ordinary name is none. The file-level references of the
+/// file have the same gap, also while the evidence of an edit is pending. An edit of the file
+/// itself leaves the old use behind.
+#[test]
+fn an_uncertain_use_without_a_measured_place_is_a_gap_of_its_file() {
+    let uses = "function use(box){ box[\"open\"](); }\n";
+    for (symbol, expected) in [
+        (MADE_UP, (CoverageState::Partial, 1)),
+        (PLAIN, (CoverageState::Complete, 0)),
+    ] {
+        let file_gaps = if expected.1 == 0 {
+            vec![]
+        } else {
+            vec![("other", 1)]
+        };
+        let files = [MADE_UP_FILES[0], MADE_UP_FILES[1], ("src/u.js", uses)];
+        let world = world_of(&files, "javascript");
+        let docs = [
+            made_up_definition(),
+            DocSpec::new("src/p.js")
+                .occurrence(&[0, 9, 14], &[], PLAIN, 1)
+                .symbol(PLAIN, 17, &[]),
+            DocSpec::new("src/u.js").occurrence(&[0, 23, 29], &[], symbol, 0),
+        ];
+        let run = made_up_run(&world, &docs, None);
+        let pin = world.import(&run).unwrap();
+        assert_eq!(other_gaps(&world, pin, "src/u.js"), expected, "{symbol}");
+        assert_eq!(file_reference_gaps(&world, pin, "src/u.js"), file_gaps);
+        let report = report_languages(&world, pin, &run);
+        // `src/d.js` uses the made-up name too, at a measured place.
+        assert_eq!(report[0]["uncertainUses"], 1 + expected.1, "{report}");
+        let plain = format!("{}// edited\n", MADE_UP_FILES[1].1);
+        let pending = edit_without_catch_up(&world, "src/p.js", &plain);
+        assert_eq!(file_reference_gaps(&world, pending, "src/u.js"), file_gaps);
+        world
+            .store
+            .catch_up_semantic_for_tests(&world.cancel)
+            .unwrap();
+        let head = world.head();
+        assert_eq!(other_gaps(&world, head, "src/u.js"), expected, "{symbol}");
+        assert_eq!(file_reference_gaps(&world, head, "src/u.js"), file_gaps);
+        let reemitted = BTreeSet::from(["src/p.js".to_owned()]);
+        let delta = made_up_run(&world, &docs[1..2], Some(reemitted));
+        let pin = world.import(&delta).unwrap();
+        assert_eq!(other_gaps(&world, pin, "src/u.js"), expected, "{symbol}");
+        assert_eq!(file_reference_gaps(&world, pin, "src/u.js"), file_gaps);
+        let pending = edit_without_catch_up(&world, "src/u.js", "function use(){ }\n");
+        assert_eq!(file_reference_gaps(&world, pending, "src/u.js"), []);
+    }
 }
 
 /// The `languages` tallies of the report `pin` holds for `run`.
@@ -1087,6 +1559,267 @@ fn a_capture_bound_call_into_a_reemitted_document_equals_a_full_import() {
     let full = world.import(&world.full()).unwrap();
     assert_eq!(direct(delta), direct(full));
     testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB).unwrap();
+}
+
+/// #2016: a delta that re-emits a `const`'s file, now with a `let`, settles its unchanged caller
+/// again without the proof, and one with another `const` proves it again. Before each delta, the
+/// changed file alone has no proof.
+#[test]
+fn a_delta_proves_a_function_constant_by_its_new_text() {
+    const LET: &str = "export let run = () => 1;\n";
+    const CONST: &str = "export const run = () => 1;\n";
+    const OTHER: &str = "export const run = () => 2;\n";
+    let world = world_of(
+        &[
+            ("src/user.ts", "function use(){ run(); }\n"),
+            ("src/lib.ts", CONST),
+        ],
+        "typescript",
+    );
+    let dispatch = |pin: IndexPin| {
+        let semantic = world.store.semantic_at(pin).unwrap();
+        let mut calls = semantic
+            .call_bindings
+            .iter()
+            .filter(|call| call.join.anchor.document.path == "src/user.ts");
+        let call = calls.next().unwrap();
+        assert!(calls.next().is_none());
+        assert_eq!(call.resolution, SemanticResolution::Resolved);
+        format!("{:?}", call.dispatch)
+    };
+    let base = world.import(&world.full()).unwrap();
+    assert_eq!(dispatch(base), "Direct");
+    for (text, expected) in [(LET, "Unknown"), (OTHER, "Direct")] {
+        world.edit(&[("src/lib.ts", Some(text))]);
+        assert_eq!(dispatch(world.head()), "Unknown");
+        let delta = world.import(&world.delta(&["src/lib.ts"])).unwrap();
+        assert_eq!(dispatch(delta), expected);
+        let full = world.import(&world.full()).unwrap();
+        assert_eq!(dispatch(full), expected);
+        testing::delta_equals_full(
+            (&world.store, delta),
+            (&world.store, full),
+            &world.producer(),
+        )
+        .unwrap();
+    }
+}
+
+/// #2005: a JavaScript call into `twin.ts` is direct only if neither the capture of its own
+/// evidence nor the delta's has `twin.js`. A delta that adds or removes that file settles the
+/// inherited JavaScript caller, and still copies the TypeScript one, whose call stays direct.
+#[test]
+fn a_javascript_twin_added_or_removed_by_a_delta_leaves_no_old_proof() {
+    let world = world_of(
+        &[
+            ("src/js.js", "function fromJs(){ run(); }\n"),
+            ("src/ts.ts", "function fromTs(){ run(); }\n"),
+            ("src/twin.ts", "function run(){ }\n"),
+        ],
+        "typescript",
+    );
+    let calls = |pin: IndexPin| {
+        let semantic = world.store.semantic_at(pin).unwrap();
+        ["src/js.js", "src/ts.ts"].map(|path| {
+            let call = semantic
+                .call_bindings
+                .iter()
+                .find(|call| call.join.anchor.document.path == path)
+                .unwrap();
+            assert_eq!(call.resolution, SemanticResolution::Resolved, "{call:?}");
+            let proof = semantic
+                .provenance
+                .iter()
+                .find(|proof| proof.id == call.provenance_id)
+                .unwrap();
+            (format!("{:?}", call.dispatch), proof.freshness)
+        })
+    };
+    let fresh =
+        |[js, ts]: [&str; 2]| [js, ts].map(|dispatch| (dispatch.to_owned(), Freshness::Fresh));
+    let base = world.import(&world.full()).unwrap();
+    assert_eq!(calls(base), fresh(["Direct", "Direct"]));
+    let delta = |edit: Option<&str>, reemitted: &[&str]| {
+        world.edit(&[("src/twin.js", edit)]);
+        assert_ne!(calls(world.head())[0].1, Freshness::Fresh);
+        let _ = testing::take_settled_documents();
+        let pin = world.import(&world.delta(reemitted)).unwrap();
+        let work = testing::take_settled_documents();
+        let copied = |language: &str, path: &str| {
+            work.copied
+                .contains(&(language.to_owned(), path.to_owned()))
+        };
+        assert!(!copied("javascript", "src/js.js"), "{work:?}");
+        assert!(copied("typescript", "src/ts.ts"), "{work:?}");
+        pin
+    };
+    let added = delta(Some("function other(){ }\n"), &["src/twin.js"]);
+    assert_eq!(calls(added), fresh(["Unknown", "Direct"]));
+    let full = world.import(&world.full()).unwrap();
+    testing::delta_equals_full(
+        (&world.store, added),
+        (&world.store, full),
+        &world.producer(),
+    )
+    .unwrap();
+    // The caller's evidence is still that of the capture with `twin.js`.
+    let removed = delta(None, &[]);
+    assert_eq!(calls(removed), fresh(["Unknown", "Direct"]));
+    // Catching up replays the stored batches, and each settled result equals a new one.
+    world
+        .store
+        .update_semantic_test_hooks_for_tests(|hooks| hooks.full_oracle = true);
+    let followed = |name: &str| {
+        let graph = world.store.graph().unwrap();
+        let seed = &graph
+            .nodes
+            .iter()
+            .find(|node| node.name == name)
+            .unwrap()
+            .id;
+        let query = serde_json::json!({"seed":seed,"depth":2,"maxNodes":9});
+        let query = serde_json::from_value(query).unwrap();
+        world.store.query_view(&query).unwrap().unwrap().nodes.len() - 1
+    };
+    write(&world.root, "src/later.ts", "function later(){ }\n");
+    world.publish_native();
+    assert_eq!(["fromJs", "fromTs"].map(followed), [0, 1]);
+    let edited = [
+        "function run(){ return 1; }\n",
+        "function run(){ return 2; }\n",
+    ];
+    for run in edited {
+        world.edit(&[("src/twin.ts", Some(run))]);
+        assert_eq!(
+            calls(world.head()).map(|(dispatch, _)| dispatch),
+            ["Unknown", "Direct"]
+        );
+        write(&world.root, "src/later.ts", &run.replace("run", "later"));
+        world.publish_native();
+        assert_eq!(followed("fromJs"), 0);
+        world
+            .store
+            .catch_up_semantic_for_tests(&world.cancel)
+            .unwrap();
+    }
+    let full = world.import(&world.full()).unwrap();
+    assert_eq!(calls(full), fresh(["Direct", "Direct"]));
+}
+
+/// #2005: a base whose source list lost a file can't show that a JavaScript twin was absent. A
+/// new delta on it is refused, and catching up on the selected one makes the evidence
+/// unavailable, rather than reusing the stored `direct`. A full run gives it back.
+#[test]
+fn a_delta_whose_base_list_is_incomplete_proves_nothing() {
+    let world = world_of(
+        &[
+            ("src/js.js", "function fromJs(){ run(); }\n"),
+            ("src/other.js", "function other(){ }\n"),
+            ("src/target.ts", "function run(){ }\n"),
+            ("src/ts.ts", "function fromTs(){ run(); }\n"),
+        ],
+        "typescript",
+    );
+    world.import(&world.full()).unwrap();
+    let other = |text: &str| world.edit(&[("src/other.js", Some(text))]);
+    other("function other(){ return 1; }\n");
+    let direct = |pin: IndexPin| {
+        let semantic = world.store.semantic_at(pin).unwrap();
+        let calls = semantic.call_bindings.iter();
+        calls
+            .filter(|call| format!("{:?}", call.dispatch) == "Direct")
+            .count()
+    };
+    let delta = world.import(&world.delta(&["src/other.js"])).unwrap();
+    assert_eq!(direct(delta), 2);
+    other("function other(){ return 2; }\n");
+    // The list is stored twice: a new delta reads the revision's inventory, and catching up
+    // reads its rows.
+    let db = Connection::open(world.index_db()).unwrap();
+    let base = "(SELECT base_captured_pin FROM semantic_revision_raw_selections \
+                WHERE base_captured_pin IS NOT NULL)";
+    let whole: String = db
+        .query_row(
+            &format!("SELECT source_inventory FROM native_revisions WHERE id IN {base}"),
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    // The import made a second revision with the same sources, and admission may read either.
+    let store_inventory = |from: &str, to: &str| {
+        let sql = "UPDATE native_revisions SET source_inventory=?2 WHERE source_inventory=?1";
+        assert!(db.execute(sql, [from, to]).unwrap() >= 1);
+    };
+    let mut documents: Vec<serde_json::Value> = serde_json::from_str(&whole).unwrap();
+    documents.retain(|document| !document.to_string().contains("src/other.js"));
+    assert_eq!(documents.len(), 3);
+    let short = serde_json::to_string(&documents).unwrap();
+    store_inventory(&whole, &short);
+    assert_delta_base(world.import(&world.delta(&["src/other.js"])));
+    store_inventory(&short, &whole);
+    let removed = db
+        .execute(
+            &format!(
+                "DELETE FROM revision_documents WHERE path='src/other.js' AND revision_id IN {base}"
+            ),
+            [],
+        )
+        .unwrap();
+    assert_eq!(removed, 1);
+    for text in [
+        "function other(){ return 3; }\n",
+        "function other(){ return 4; }\n",
+    ] {
+        other(text);
+        assert_eq!(direct(world.head()), 0);
+        let semantic = world.store.semantic_at(world.head()).unwrap();
+        for path in ["src/js.js", "src/other.js", "src/target.ts", "src/ts.ts"] {
+            let row = semantic
+                .coverage
+                .iter()
+                .find(|row| row.document_path == path && row.requested)
+                .unwrap();
+            assert_eq!(row.state, CoverageState::Failed, "{row:?}");
+            let reason = row.diagnostic.as_deref().unwrap();
+            assert!(
+                reason.starts_with("selected raw capture unavailable")
+                    && reason.contains("delta base source manifest hash"),
+                "{reason}"
+            );
+        }
+        // Nothing tries again until the source changes.
+        let settled = world.head();
+        assert!(!world.store.semantic_catch_up_pending_for_tests().unwrap());
+        world
+            .store
+            .catch_up_semantic_for_tests(&world.cancel)
+            .unwrap();
+        assert_eq!(world.head(), settled);
+    }
+    let full = world.import(&world.full()).unwrap();
+    assert_eq!(direct(full), 2);
+}
+
+/// #2005: a part that the parser can't read makes a declaration unproved if it reaches out of
+/// it, but not from within its body.
+#[test]
+fn an_unreadable_part_of_a_body_leaves_the_call_proved() {
+    let world = world_of(
+        &[
+            ("src/js.js", "function fromJs(){ cut(); }\n"),
+            (
+                "src/cut.ts",
+                "declare const a: string;\nfunction cut(){ const b = @@; }\n",
+            ),
+        ],
+        "typescript",
+    );
+    let pin = world.import(&world.full()).unwrap();
+    let semantic = world.store.semantic_at(pin).unwrap();
+    let [call] = &semantic.call_bindings[..] else {
+        panic!("one call: {:?}", semantic.call_bindings);
+    };
+    assert_eq!(format!("{:?}", call.dispatch), "Direct", "{call:?}");
 }
 
 /// #1817: an undefined Rust name is external only while its package has no crate root in the

@@ -48,6 +48,17 @@ export function toByteRange(source, range) {
     );
   return { start: table.get(range.start), end: table.get(range.end) };
 }
+// #2016: a JavaScript or TypeScript `const` stands before the declarators it declares. It is the
+// only witness that may be outside its declaration, whose range is `within`.
+export function isPrecedingConst(row, { field, witness }, range, within) {
+  return (
+    row.kind === "variable" &&
+    ["javascript", "typescript"].includes(row.document.language) &&
+    /^header\.modifiers\[\d+\]$/.test(field) &&
+    witness.text === "const" &&
+    range.end <= within.start
+  );
+}
 export function verifyWitness(source, witness, { within = null } = {}) {
   validate("SourceWitness", witness);
   const bytes = Buffer.isBuffer(source) ? source : Buffer.from(source);

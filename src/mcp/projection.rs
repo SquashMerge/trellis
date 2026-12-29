@@ -950,6 +950,7 @@ fn project_outgoing(
             0 => completeness::More::None,
             calls => completeness::More::LeftOut(calls as u64),
         },
+        constructor_calls: false,
         page: section.page,
         producer_calls: section.producer_calls,
     };
@@ -1040,15 +1041,15 @@ pub(super) fn tally_callers(
     use crate::store::BindingMatch;
     #[cfg(test)]
     TALLIED.with(|calls| calls.set(calls.get() + result.calls.len()));
-    let selected = &result.selected.selected.declaration.syntax_id;
     let mut tally = completeness::Tally::default();
-    for index in 0..result.calls.len() {
+    for (index, call) in result.calls.iter().enumerate() {
         let binding = semantic.call(index);
-        match BindingMatch::site(binding, selected) {
+        let call = result.targets.of(call.site);
+        match BindingMatch::site(binding, call) {
             Some(true) => tally.bound += 1,
             Some(false) => tally
                 .unproven_bindings
-                .add(BindingMatch::unproven(binding, selected)),
+                .add(BindingMatch::unproven(binding, call)),
             None => {}
         }
     }
@@ -1160,7 +1161,7 @@ fn project_incoming(
                 provenance.insert(proof.id.clone(), wire_row(proof)?);
             }
         }
-        let tag = BindingMatch::of(bound, &owner.declaration.syntax_id);
+        let tag = BindingMatch::of(bound, result.targets.of(item.site));
         matches[tag as usize] += 1;
         let evidence = call_evidence(bound, call_projection(semantic, &call.document))?;
         let mut row = json!({"callId":call.id,"ownerSyntaxId":call.owner_syntax_id,
@@ -1212,6 +1213,7 @@ fn project_incoming(
         } else {
             completeness::More::None
         },
+        constructor_calls: result.targets.unsearched,
         page: section.page,
         producer_calls: section.producer_calls,
     };
@@ -1224,9 +1226,12 @@ fn project_incoming(
     let semantic_status = semantic_status(
         tiers,
         std::iter::once(owner.declaration.document.language.as_str()).chain(
-            documents
-                .iter()
-                .filter_map(|document| document["document"]["language"].as_str()),
+            // #2005: the languages searched, whether or not the page has a call of each.
+            LANGUAGES
+                .into_iter()
+                .zip(&result.scope)
+                .filter(|(_, counts)| counts.iter().any(|count| *count > 0))
+                .map(|(language, _)| language),
         ),
     );
     let binding_matches: serde_json::Map<String, Value> = BindingMatch::ALL

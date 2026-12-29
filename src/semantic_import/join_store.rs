@@ -4,7 +4,7 @@
 //! these traits. A backend decides where claims, coordinate maps, measured native facts,
 //! role sites, global indexes and output rows live; the algorithm never touches those
 //! structures directly.
-use super::{RoleSites, ScopedKey, TargetCallable, measured::ReferenceGap};
+use super::{FunctionConstants, RoleSites, ScopedKey, TargetCallable, measured::ReferenceGap};
 use crate::{
     native_evidence as native,
     scip_raw::{CapturedClaim, CapturedScipInventory},
@@ -122,6 +122,27 @@ pub(super) trait JoinFacts {
     fn charge_reference_work(&self, _units: usize) -> Result<()> {
         Ok(())
     }
+    /// [`crate::indexer_ts::ambient_ranges`] of a TypeScript document, parsed once.
+    fn ambient_ranges(
+        &self,
+        document: &native::DocumentKey,
+    ) -> Result<std::rc::Rc<[std::ops::Range<usize>]>>;
+    /// The `const`s of a JavaScript or TypeScript document that hold a function, and which calls
+    /// to each can be `direct` (#2016), read once.
+    fn function_constants(&self, document: &native::DocumentKey) -> Result<FunctionConstants>;
+    /// What the captured side found for a `const` of a file that has the same bytes here, so
+    /// that the file isn't parsed for it again (#2016).
+    fn captured_constant(
+        &self,
+        _document: &native::DocumentKey,
+        _syntax_id: &str,
+    ) -> Result<Option<TargetCallable>> {
+        Ok(None)
+    }
+    /// Whether the captured revision has a document of `caller`'s language at `path`, on
+    /// whichever side of a rejoin this store is. For a document that a delta inherits, its
+    /// base's capture counts too (#2005).
+    fn captured_with(&self, caller: &native::DocumentKey, path: &str) -> Result<bool>;
     /// Source bytes of one document.
     fn bytes_of(&self, document: &native::DocumentKey) -> Result<Option<Bytes<'_>>>;
     /// Documents of the revision that have source bytes, in key order.
@@ -339,6 +360,29 @@ pub(super) trait DocumentJoinState: GlobalJoinReads {
         start: usize,
         end: usize,
     ) -> Result<BTreeSet<String>>;
+    /// Whether `symbol` is the only one used at the place. Copies nothing: every use at the place
+    /// asks (#1979).
+    fn only_type_use(
+        &self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
+        symbol: &str,
+    ) -> Result<bool>;
+    /// Marks a place where a made-up name is used (#1979): no name used there proves a target or
+    /// rules one out.
+    fn put_uncertain_place(
+        &mut self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
+    ) -> Result<()>;
+    fn uncertain_place(
+        &self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
+    ) -> Result<bool>;
     fn put_occurrence(&mut self, row: OccurrenceRow) -> Result<()>;
     fn occurrence_count(&self) -> usize;
     /// Logical clone bytes. Memory is unmetered; decoded staged rows override this.
@@ -410,6 +454,8 @@ pub(super) type LibraryPackage = (String, Option<String>);
 
 /// Global information learned from authenticated claims, independent of occurrence storage.
 pub(super) trait GlobalDiscoverySink {
+    /// Whether [`Self::exact_definition`] uses the callable kind, which is then measured.
+    const RECORDS_CALLABLES: bool = true;
     fn symbol_presence(
         &mut self,
         symbol: &str,
@@ -482,6 +528,8 @@ pub(super) trait JoinSink {
     ) -> Result<usize>;
     fn type_relationship(&mut self, row: semantic::TypeRelationship) -> Result<()>;
     fn diagnostic(&mut self, document: &native::DocumentKey, code: &str) -> Result<()>;
+    /// Counts a use of a made-up name (#1979).
+    fn uncertain_use(&mut self, language: &str);
 }
 
 /// The final rows of a rejoin, emitted once every closure decision is made.
@@ -514,6 +562,21 @@ pub(super) trait JoinStore: JoinFacts + ProofIdentities {
     /// symbol both a global key and another key. Decided over every captured claim, on every
     /// side, so a key shared once stays suppressed in each rejoin.
     fn shared_symbol_information(&self, claim: &CapturedClaim) -> Result<bool>;
+    /// Whether `symbol`, at a place in `document`, doesn't say which code it means: it is a name
+    /// scip-typescript made up ([`made_up_name`], #1979), or one [`Self::incomplete_name`] is about.
+    /// Such a name proves no target and rules none out.
+    ///
+    /// [`made_up_name`]: super::keys::made_up_name
+    fn uncertain_name(&self, document: &native::DocumentKey, symbol: &str) -> Result<bool> {
+        Ok(
+            matches!(document.language.as_str(), "javascript" | "typescript")
+                && (super::keys::made_up_name(symbol) || self.incomplete_name(symbol)?),
+        )
+    }
+    /// Whether the targets of scip-typescript's `symbol` may lack one (#1995): the import dropped
+    /// a definition of it, or several documents define it and only some have a measured declaration
+    /// that fits. The captured side decides for both sides.
+    fn incomplete_name(&self, symbol: &str) -> Result<bool>;
     fn occurrence_range(
         &self,
         claim: &CapturedClaim,
@@ -549,6 +612,9 @@ pub(super) trait JoinStore: JoinFacts + ProofIdentities {
 
 /// Whole-corpus aggregation retained only by the independent in-memory driver.
 pub(super) trait IndexedJoinStore: JoinStore {
+    /// Records the names that several documents define and only some supply (#1995), from the first
+    /// join's complete discovery. A later join keeps them.
+    fn record_split_names(&self, index: &Self::Index);
     /// The same coordinates and measured facts, served for a different claim set. `shared` is
     /// the proof IDs of the symbol informations whose key that set's destination shares
     /// (#1602, #1611).

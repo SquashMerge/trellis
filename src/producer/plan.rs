@@ -7,7 +7,7 @@ use super::exec::Limits;
 use super::profiles::{self, GenerationTable, Row, Rules, Stub, Target};
 use super::settings::{Overrides, Setting};
 use super::state::{RunRecord, StateDir};
-use super::worktree::{self, RetainedInputs};
+use super::worktree::{self, PackageInputs, RetainedInputs};
 use super::{PLAN_CHANGED, PRODUCER_UNAVAILABLE, ProducerName, TrustProfile};
 use crate::model::IndexPin;
 use crate::native_ids::canonical;
@@ -383,6 +383,8 @@ pub struct Prepared {
     /// The row's rules, with a root `tsconfig.json` package `extends` resolved (#799) and the
     /// project's settings applied (#717).
     pub rules: Rules,
+    /// Frozen package-only state, never installed in the authored rules or approval template.
+    pub package_projects: Option<PackageInputs>,
     pub settings: Vec<Setting>,
     pub limits: LimitsRequest,
 }
@@ -390,7 +392,7 @@ pub struct Prepared {
 impl Prepared {
     /// The plan without its hash, with `run_dir` standing for the run directory.
     pub fn build(&self, store: &Store, stub: Option<&Stub>, run_dir: &str) -> Value {
-        build(&Parts {
+        let mut value = build(&Parts {
             workspace: store.workspace_root(),
             row: self.row,
             pin: &self.pin,
@@ -402,7 +404,26 @@ impl Prepared {
             settings: &self.settings,
             limits: self.limits,
             run_dir,
-        })
+        });
+        if let Some(packages) = &self.package_projects {
+            value["inputs"]["packageProjects"] = packages.binding();
+            let command = profiles::package_command(
+                profiles::command(
+                    &self.row,
+                    &self.resolution,
+                    &self.declared,
+                    stub,
+                    &self.pin,
+                    &self.rules,
+                    run_dir,
+                    self.limits.memory_mib,
+                ),
+                run_dir,
+                Some(packages),
+            );
+            value["command"]["argv"] = json!(command.argv);
+        }
+        value
     }
 }
 
@@ -428,6 +449,10 @@ pub fn template_sha256(prepared: &Prepared, environment: &Environment) -> String
 pub(crate) fn settings_sha256(settings: &[Setting]) -> String {
     let effective: Vec<Value> = settings
         .iter()
+        // This is a planning/report setting, not a compiler setting or an approval input.
+        // In particular, an installed preset edit cannot turn derived settings into an
+        // operator override or make the automatic owner due.
+        .filter(|setting| setting.name != worktree::PACKAGE_SETTING)
         .map(|setting| json!({"name": setting.name, "value": setting.value}))
         .collect();
     hex::encode(Sha256::digest(canonical(&Value::Array(effective))))
@@ -607,6 +632,16 @@ pub(crate) fn recheck_launcher(
 /// checkout's `node_modules` (#799). Refusals and unavailable producers are typed errors;
 /// nothing is created or executed.
 pub fn prepare(store: &Store, request: &PlanRequest, stub: Option<&Stub>) -> Result<Prepared> {
+    prepare_with_check(store, request, stub, &mut || Ok(()))
+}
+
+pub(crate) fn prepare_with_check(
+    store: &Store,
+    request: &PlanRequest,
+    stub: Option<&Stub>,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Prepared> {
+    check()?;
     let target = Target::parse(&request.producer, stub.is_some())
         .ok_or_else(|| anyhow::anyhow!("invalid_request: unknown producer"))?;
     let row = profiles::row(target, request.trust_profile)?;
@@ -617,7 +652,7 @@ pub fn prepare(store: &Store, request: &PlanRequest, stub: Option<&Stub>) -> Res
     let basis =
         store.with_native_reader(baseline, |reader| read_basis(reader, target.languages()))?;
     let mut rules = profiles::rules(&row);
-    let settings = settings_for(
+    let mut settings = settings_for(
         row,
         &mut rules,
         &basis.inputs,
@@ -625,6 +660,30 @@ pub fn prepare(store: &Store, request: &PlanRequest, stub: Option<&Stub>) -> Res
         Path::new(store.workspace_root()),
         &request.settings,
     )?;
+    let package_projects = if target == Target::Real(ProducerName::ScipTypescript) {
+        let packages = PackageInputs::new(super::package_projects::prepare(
+            &basis.inputs,
+            &rules,
+            &settings[0],
+            &settings[1],
+            Path::new(store.workspace_root()),
+            &resolution.verification.observed,
+            &mut super::package_projects::Preparation {
+                scripts: &basis.requested_paths,
+                check,
+            },
+        )?)?;
+        settings.push(Setting {
+            name: worktree::PACKAGE_SETTING,
+            value: packages.plan.setting_value(),
+            source: super::settings::Source::Project,
+            from: Vec::new(),
+            detail: "captured workspace declarations and package configs".into(),
+        });
+        Some(packages)
+    } else {
+        None
+    };
     let mut resolution = resolution;
     java_runtime(&settings, &declared, &mut resolution).map_err(detect::Unavailable::into_error)?;
     // A Maven build passes its home to Java, which needs a home it can quote (#1510).
@@ -641,6 +700,7 @@ pub fn prepare(store: &Store, request: &PlanRequest, stub: Option<&Stub>) -> Res
         declared,
         basis,
         rules,
+        package_projects,
         settings,
         limits: request.limits,
     })

@@ -546,9 +546,9 @@ fn filtered(args: &serde_json::Map<String, Value>) -> bool {
 /// #1856: each of a section's relations that had no document to search, as its message and its
 /// completeness's pointer. An index without `documents` has none for any (#1863). Otherwise
 /// `sources`, which the caller's `paths` selected when `filtered`, may leave none: callers are
-/// searched in the declaration's language, callees in its own document, outbound references in
-/// the target's files (`members`) and inbound ones in every source. A target without files has
-/// an empty relation, whatever the filter.
+/// searched in the declaration's language (JavaScript and TypeScript are one, #2005), callees in
+/// its own document, outbound references in the target's files (`members`) and inbound ones in
+/// every source. A target without files has an empty relation, whatever the filter.
 fn unsearched(
     rows: &Rows,
     meta: &Value,
@@ -597,7 +597,9 @@ fn unsearched(
         Rows::Incoming { facts, .. } => {
             let owner = &facts.relation.selected.selected.declaration.document;
             if !sources.iter().any(|source| {
-                source.source_set_id == owner.source_set_id && source.language == owner.language
+                source.source_set_id == owner.source_set_id
+                    && crate::semantic_records::language_group(&owner.language)
+                        .contains(&source.language.as_str())
             }) {
                 unsearched.push(("callers", "/native/incoming/completeness"));
             }
@@ -1076,6 +1078,7 @@ pub(super) fn attempt(
                         candidates: &candidates,
                         window: reference_window(offset, effective_limit, proven),
                         between: native - proven,
+                        other_name: facts.relation.targets.other_name(),
                         ..Default::default()
                     },
                     check,

@@ -28,12 +28,12 @@ two-modules/shared: unbound: modules/src/lib.rs:5:43 `same`
 
 # Every call is listed and proven, but not `complete`: the unproven call above, in another package, has
 # the same name, and an unproven call counts against every function of its name (#1819).
-library-and-binary/shared: textual, where it was complete
+library-and-binary/shared: listed, where it was complete
 
 # Limits that Trellis states: `aliases` and `reExports`, a function held by a variable, and calls
 # through a trait that could run the function. A call that is listed as one that points elsewhere, without
 # proof, is told of, so it is no finding here.
-implicit/operator: textual but for dynamicDispatch: relations/src/lib.rs:22 `add`
+implicit/operator: listed but for dynamicDispatch: relations/src/lib.rs:22 `add`
 relations/function: complete but for functionValues: relations/src/lib.rs:34 `f`
 relations/function: missing: relations/src/lib.rs:34 `f`
 names/function: missing: names/src/lib.rs:27 `renamed`

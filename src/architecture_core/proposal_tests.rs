@@ -358,6 +358,22 @@ fn a_modified_manifest_is_overlaid() {
     assert_eq!(changes(&diff), changes(&applied_diff(&base, &applied)));
 }
 
+/// #1982: `setup.cfg` can name the Python project.
+#[test]
+fn a_modified_setup_cfg_is_overlaid() {
+    let base = checkout(&[
+        ("setup.cfg", "[metadata]\nname = a\n"),
+        ("a.py", "def run():\n    pass\n"),
+        (".trellis/rules.toml", DENY),
+    ]);
+    let patch = "diff --git a/setup.cfg b/setup.cfg\n--- a/setup.cfg\n+++ b/setup.cfg\n@@ -2 +2 @@\n-name = a\n+name = b\n";
+    let diff = proposal_diff(&base, patch).unwrap();
+    assert_eq!(
+        diff["proposal"]["files"],
+        json!([{"path":"setup.cfg","language":null,"change":"modified","evaluated":"manifest"}])
+    );
+}
+
 /// Adding or deleting a build manifest is refused in v1; a path indexing ignores is reported
 /// and changes nothing.
 #[test]
@@ -505,6 +521,7 @@ fn semantic_evidence_is_dropped_into_changed_documents_and_kept_bindings_are_pos
             call_id: None,
             type_role: false,
             direct: true,
+            constructor: false,
             outcome: SemanticOutcome::Internal(target, sid(input, target)),
             basis_site: true,
             provenance_id: id.into(),

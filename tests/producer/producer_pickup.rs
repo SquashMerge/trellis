@@ -40,7 +40,7 @@ fn fast() -> Vec<(String, String)> {
     intervals(json!({"debounceMs": 100, "stableMs": 100}))
 }
 
-fn index_db(checkout: &Checkout) -> PathBuf {
+pub(crate) fn index_db(checkout: &Checkout) -> PathBuf {
     use trellis::store::topology::{TopologyRoots, WorkspaceIdentity};
     let roots =
         TopologyRoots::isolated_for_tests(cache_dir(&checkout.home), data_dir(&checkout.home));

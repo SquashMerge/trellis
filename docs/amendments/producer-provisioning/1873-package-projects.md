@@ -1,9 +1,9 @@
 # Amendment (#1873): evidence for workspace packages
 
 - **Issue:** [#1873](https://github.com/SquashMerge/trellis/issues/1873)
-- **Owner ruling:** none yet; proposed for [#1873](https://github.com/SquashMerge/trellis/issues/1873)
+- **Owner ruling:** "yes" to this text (owner, 2026-12-27). It replaces the ruling of 2026-11-10 that Trellis doesn't work out workspaces itself.
 - **Date:** 2026-12-27
-- **Ratification:** proposed, pending the owner's approval
+- **Ratification:** ratified under the owner's ruling above, after both reviewers approved this text
 - **Amends:** [Project settings](../../semantic-evidence/producer-provisioning.md#project-settings)
 
 > **Workspace packages (#1873).** If a checkout has a root `tsconfig.json` or `jsconfig.json` and that is the chosen project, a scip-typescript run also tries the workspace packages whose own captured `tsconfig.json` isn't an authored project already. "Authored" means the root project and everything its references reach. A folder is a workspace package if it matches the captured workspace declaration (`workspaces` in `package.json`, or `pnpm-workspace.yaml`) and its `package.json` is captured. If the declaration can't be read, no package is tried, and the report says so. With the generated config, no package is tried. scip-typescript's workspace flags are still not used, and names of other packages aren't linked.

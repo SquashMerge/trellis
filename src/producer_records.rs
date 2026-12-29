@@ -86,7 +86,60 @@ pub struct Failure {
 pub struct Coverage {
     pub documents: u64,
     pub sources: u64,
+    /// Uses of names that scip-typescript made up, which Trellis doesn't use to prove a target or
+    /// to rule one out (#1979). Documents that Trellis settled again since their last run count 0.
+    #[serde(default)]
+    pub uncertain_uses: u64,
     pub warning: Option<String>,
+}
+
+/// The bounded package-project result of a TypeScript run, independent of import coverage.
+/// The producer merges planning and execution skips before writing this ordinary run record.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PackageProjectsSummary {
+    pub tried: u64,
+    pub configs: u64,
+    pub nothing_to_add: u64,
+    pub ran: Vec<(String, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authored: Option<PackageProjectsAuthored>,
+    pub skip_totals: std::collections::BTreeMap<PackageProjectSkipReason, u64>,
+    pub skipped: Vec<PackageProjectSkip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_reason: Option<String>,
+}
+
+/// One of the first twenty package skips, sorted by path; detail is at most 200 characters.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PackageProjectSkip {
+    pub path: String,
+    pub reason: PackageProjectSkipReason,
+    pub detail: String,
+}
+
+/// The authored phase's completed outcome, in the persisted package result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PackageProjectsAuthored {
+    Documents,
+    Empty,
+    Invalid,
+}
+
+/// Closed package skip vocabulary; malformed persisted values are corrupt state.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PackageProjectSkipReason {
+    Config,
+    Reference,
+    Preset,
+    Identity,
+    Limit,
+    Failed,
 }
 
 /// A TypeScript run that covers under this share of the checkout's admitted JavaScript and
@@ -113,7 +166,7 @@ impl Coverage {
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0)
         };
-        let (mut documents, mut sources) = (0_u64, 0_u64);
+        let (mut documents, mut sources, mut uncertain_uses) = (0_u64, 0_u64, 0_u64);
         let mut seen = false;
         for row in rows {
             if !row
@@ -126,9 +179,13 @@ impl Coverage {
             seen = true;
             let evidence = count(row, "complete") + count(row, "partial");
             documents += evidence;
+            uncertain_uses += count(row, "uncertainUses");
             sources += evidence + count(row, "failed") + count(row, "omitted");
         }
-        seen.then(|| Self::of(documents, sources, config))
+        seen.then(|| Self {
+            uncertain_uses,
+            ..Self::of(documents, sources, config)
+        })
     }
 
     /// The coverage of `documents` among `sources`, warning when it is low. `config` names
@@ -143,6 +200,7 @@ impl Coverage {
         Self {
             documents,
             sources,
+            uncertain_uses: 0,
             warning,
         }
     }

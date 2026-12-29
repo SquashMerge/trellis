@@ -62,9 +62,37 @@ Sequence still treats **every** Rust macro as a boundary (even macros measured f
 
 When a Rust file belongs to more than one module (for example via `#[path]`), `rust-analyzer` resolves calls in that file for one module only. Callers of a function reached through another module can therefore miss that call and still report `complete` ([#1819](https://github.com/SquashMerge/trellis/issues/1819)).
 
+### JavaScript calls that run another file than the type checker picks
+
+Trellis checks only for the indexed JavaScript file in the same directory, with the same base name and the matching suffix: `.js` for `.ts` or `.tsx`, `.mjs` for `.mts`, `.cjs` for `.cts`. If the type checker picks a TypeScript target and the program runs JavaScript elsewhere, Trellis can count the call as proved to go to the TypeScript target. Examples: `foo.js` beside `foo/index.ts`, or a package whose `types` name `src/index.ts` and whose `main` names `lib/index.js`. The call can then be missing from the callers of the JavaScript function, although the status is `complete`, and a rule about either function can give the wrong answer ([#2005](https://github.com/SquashMerge/trellis/issues/2005)).
+
+### Constructors with a quoted name
+
+Trellis doesn't recognize a JavaScript or TypeScript constructor whose name is in quotes, `"constructor"() {}`. A call that creates such an object can be missing from a `complete` list of callers, and a rule that forbids calls of the class can say `conforms` ([#2005](https://github.com/SquashMerge/trellis/issues/2005)).
+
 ### Named function expressions in JavaScript and TypeScript
 
 In `const load = function inner() { … }`, the calls belong to `inner`, and nothing links it to `load`. Callees of `load` are empty and callers stop at `inner`, and both answers can still say `complete` ([#1886](https://github.com/SquashMerge/trellis/issues/1886)).
+
+### TypeScript without installed packages
+
+Trellis runs `scip-typescript` in a copy of the checkout without the installed packages from `node_modules`. When a missing package provides an argument's type, TypeScript can treat the argument as `any` and select a different overload. Trellis can then show a wrong target as proven ([#2004](https://github.com/SquashMerge/trellis/issues/2004)):
+
+```ts
+import { limit } from "relay"; // a number in the installed package
+class TextRange { open() {} }
+class NumberRange { open() {} }
+declare function range(from: string): TextRange;
+declare function range(from: number): NumberRange;
+range(limit).open(); // points to NumberRange.open with the package, to TextRange.open without it
+```
+
+Missing packages can also change what an import leads to:
+
+- **Fallback lists:** with `"imports": { "#t": ["some-package", "./src/local.ts"] }` in `package.json`, `#t` can lead to `./src/local.ts` in Trellis, although it leads to `some-package` when that package is installed.
+- **`declare module` patterns:** if the checkout and a package both declare a pattern such as `*.svg`, a use can point to the checkout's declaration in Trellis, and to the package's declaration when TypeScript also reads that package's types.
+
+In JavaScript, `scip-typescript` can point a call through `const f = require("./f")` to the variable `f` instead of the function. This can happen with or without installed packages.
 
 ### Nested Cargo workspaces
 
@@ -73,6 +101,10 @@ A Cargo workspace inside the repository outside the root workspace is analyzed a
 ### Large files
 
 Source files over 2 MiB (the default `--max-file-bytes`) are not read, and producers see only a placeholder. Their declarations, calls, and references are missing from both syntax and semantic evidence ([#1746](https://github.com/SquashMerge/trellis/issues/1746)).
+
+### Files that the evidence leaves out
+
+A call into a file that the producer left out, for example because `tsconfig.json` doesn't include it, may have no proven target. `callers` can then list it as unproven, and a rule that forbids it can say `unknown` ([#1982](amendments/mcp-readonly-pilot-contract/1982-external-may-be-ours.md), with its limits). To get the target, let the producer's project include the file.
 
 ### Python calls with more than one target
 
@@ -142,19 +174,39 @@ Trellis accepts only one exact version of each [producer](quickstart.md#install-
 - **Freshness gaps:** only indexed sources, root `pom.xml`/`build.gradle(.kts)`/`settings.gradle(.kts)`/`gradle.properties`, and module build files above Java sources are freshness inputs. **Edits confined to `buildSrc`, root `gradle/`, `.mvn`, wrapper scripts, resources, or code-generator inputs do not mark Java evidence stale or trigger automatic re-runs; re-run `trellis producer plan` and `run` manually.**
 - **Groovy `build.gradle` parsing limit:** Gradle toolchain and custom `buildDir` are read as text; any `/` in Groovy code outside comments and ordinary strings (including slashy strings and division) disables both, falling back to `JAVA_HOME` or the first JDK on your `PATH`, and to `build/` and `target/` as the only build outputs.
 
+### TypeScript workspace packages
+
+With a captured root `tsconfig.json` or `jsconfig.json` selected, Trellis also tries declared workspace packages whose own captured `tsconfig.json` is not already an authored project. **Authored projects** are the chosen root and the projects its `references` reach. A generated config does not try additional packages. Trellis still does not pass scip-typescript's workspace flags; these trials do not add semantic linking by workspace package name. Structural import resolution still resolves workspace packages ([#773](https://github.com/SquashMerge/trellis/issues/773)). See the [workspace-package contract (#1873)](amendments/producer-provisioning/1873-package-projects.md).
+
+Any captured config or manifest over 16 MiB anywhere in the checkout stops scip-typescript with `capture_unavailable`.
+
+- **Declared members only:** Trellis reads `workspaces` in root `package.json` (an array, or an object with a `packages` array) and `packages` in `pnpm-workspace.yaml`, matching captured folders with a captured `package.json`. Undeclared folders are not tried as additional projects, though authored projects can still cover them. The pnpm reader supports a bounded YAML subset, not anchors, aliases or arbitrary YAML. If the declaration cannot be read, no additional package is tried and the plan explains why.
+- **Overlap and ownership:** authored projects run first, with the same documents and order as without package projects. Among authored projects, the first document scip-typescript emits in depth-first `references` order wins. Additional packages use their own compiler options and add only their own files, excluding nested workspace members, authored root files (even ones that produced no document), and files already added by that package. An unusable manifest or config does not give a member's files to its parent or another package. Package presets are added only after the authored phase, so they cannot retarget authored calls.
+- **Package references:** captured `tsconfig.json` or `tsconfig.<name>.json` references within the same member run first, once each. References to other members are ignored, even when those members have no config. An outside, nonmember or uncaptured reference skips the whole package with `reference`.
+- **Identity skips:** scip-typescript identifies code by package name, version and path. Trellis skips an additional package with `identity` if its definitions, uses or relationships mention a name/version pair shared by two package folders of captured JS/TS files, or by one of those and an outside file a project has read, such as TypeScript's library. Files without documents count too. Missing names and versions follow scip-typescript's rules; empty values are not missing. Outside files affect the current and later packages from their first read. Calls into skipped packages can remain unproven, so missing targets or callers do not prove absence of uses, and rules can answer `unknown`.
+- **Bounded trials:** only the first 256 eligible package paths are reserved; a planning skip does not free a slot for a later package. Planning and execution together try at most 256 distinct package configs, including failed reads. Exceeding a package bound skips the whole package with `limit`.
+- **Skipped output and reports:** a skipped package contributes none of its additional documents. Plan and run reports give all skip totals but detail only the first 20 skipped paths, with at most 200 characters each. Reasons are `config`, `reference`, `preset`, `identity`, `limit` and `failed`. Fatal output, time, memory or size failures reject the run rather than admitting partial evidence; earlier evidence stays selected.
+- **Batch only:** a run that tries any package uses a full batch, not resident deltas, even if no package adds documents. This also applies to automatic runs and is reported as `package_projects_require_batch`. Root project references still require batch mode (`resident: project references unsupported`). With no package candidates, the existing root-project behavior is unchanged.
+
 ### TypeScript configs shared through npm
 
-Producer worktrees contain no `node_modules`. When root `tsconfig.json` `extends` an npm package (such as `@sindresorhus/tsconfig`), Trellis supplies that config from the checkout's `node_modules` ([#799](https://github.com/SquashMerge/trellis/issues/799)). If dependencies are not installed, Trellis falls back to its generated tsconfig (listed under `omitted`), so repository compiler options do not apply. Types from other installed npm packages are still unavailable to the run. See [scip-typescript project config](semantic-evidence/producer-provisioning.md#scip-typescript-project-config).
+Producer worktrees do not copy the checkout's installed `node_modules`. When root `tsconfig.json` `extends` an npm package (such as `@sindresorhus/tsconfig`), Trellis supplies that config from the checkout's `node_modules` ([#799](https://github.com/SquashMerge/trellis/issues/799)). If dependencies are not installed, Trellis falls back to its generated tsconfig (listed under `omitted`), so repository compiler options do not apply. Supplying config presets does not supply other installed packages' types. See [scip-typescript project config](semantic-evidence/producer-provisioning.md#scip-typescript-project-config).
+
+For additional workspace packages:
+
+- **Presets must be usable:** npm presets are resolved from the config that names them, including captured base configs outside the member. npm lookup uses the real config location; relative paths keep their lexical location. A missing, invalid or conflicting preset, or a preset that is itself a workspace package, skips that package with `preset` instead of falling back to a generated project. Identical supplied files at the same destination coalesce; conflicting bytes skip the later package without changing earlier packages.
+- **Preset limits:** each package can read at most 16 preset files and inspect 256 paths, with at most 256 KiB per preset file. Captured base configs do not count against the preset-file limit. All supplied package files, generated configs included, must fit within 16 MiB in total; exceeding these limits skips a whole package with `limit`.
+- **Preset-only edits do not refresh evidence:** a preset change before manual plan acceptance requires a new plan; after acceptance the run uses its prepared files. A change confined to an installed preset neither marks evidence stale nor triggers an automatic run. Re-run manually to pick it up.
 
 ### Project settings a producer plan does not read
 
 A producer plan reads settings from repository files ([#717](https://github.com/SquashMerge/trellis/issues/717)), with these limits (see [Project settings](semantic-evidence/producer-provisioning.md#project-settings)):
 
-- **TypeScript workspaces:** the plan does not pass `--yarn-workspaces` or `--pnpm-workspaces`; monorepo packages are indexed only through root `tsconfig.json` and its `references`. (Structural import resolution does resolve workspace packages, [#773](https://github.com/SquashMerge/trellis/issues/773).)
-- **Non-standard `references` names:** a `references` entry must point to a directory containing `tsconfig.json`, that file, or `tsconfig.<name>.json`. Other file names — and referenced projects whose `extends` names an npm package — refuse the plan (use `--ts-project generated` to bypass).
+- **Non-standard authored `references` names:** a `references` entry must point to a directory containing `tsconfig.json`, that file, or `tsconfig.<name>.json`. Other file names — and referenced projects whose `extends` names an npm package — refuse the plan (use `--ts-project generated` to bypass).
 - **Entry-only `files` widening:** a project listing entry files in `files` is widened to every source under its directory rather than its import closure (files imported from outside its directory are missed; unimported files under its directory are included). `files` inherited through `extends` is not widened. A low share of indexed files shows as the [coverage warning](semantic-evidence/producer-provisioning.md#project-settings).
-- **Overlapping projects:** a file in multiple projects is indexed once, with the options of the first project `scip-typescript` emits depth-first in `references` order.
-- **No resident deltas for multi-project TypeScript checkouts:** a root `tsconfig.json` with `references` always runs in batch mode (`resident: project references unsupported`).
+- **Members of object literals and unnamed types:** scip-typescript makes up names for them, and one name can mean different code. Trellis doesn't use such a name to prove a target or to rule one out, with or without additional workspace packages ([#1979](amendments/producer-provisioning/1979-numbered-names.md)). So a call of a member of an unnamed type, such as `size` in `type Shape = { area: { size(): number } }`, stays listed as unproven. If Trellis didn't measure a use of such a name, the use counts as a gap of its file. `coverage.uncertainUses` counts scip-typescript's records of such uses. In got, 460 of 7,908 calls with a target in the checkout lose it this way, in hono 17 of 13,456, and in express none.
+- **Authored projects with shared package identities:** the additional-package identity check does not make authored output unique. scip-typescript names code by package and path, so two packages with the same name and version, or without a name, can share names. A use can have candidates in both packages. It has no target if Trellis dropped a definition of the name, or if the kept output defines it in both packages and only one has a measured declaration that fits ([#1995](amendments/producer-provisioning/1995-names-in-several-files.md)). It can still point at the wrong package if scip-typescript didn't write a definition, or if only a later copy of a file has it.
+- **Module augmentation:** when only one of several projects adds declarations to a module, the documents of the other projects don't know them, and a use can miss a target or point at only some of the declarations.
 - **Per-command tsconfig override:** `--ts-project` applies only to manual `plan`/`run`; `.trellis/producers.toml` cannot specify a tsconfig for automatic runs.
 - **`rust-analyzer.toml`:** `rust-analyzer scip` 1.99.1 ignores it (probed 2026-11-10 on 1.98.1 and 2026-11-28 on 1.99.1), so Trellis does not capture or hash it. Cargo features come from the manifests or from `--cargo-features`.
 - **Python virtual environments:** plans do not detect or activate `.venv`.

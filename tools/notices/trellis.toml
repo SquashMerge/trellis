@@ -1,0 +1,161 @@
+# What tools/notices.py adds to cargo-about's list for `trellis`.
+#
+# [crate.NAME]   c         the folders with C, assembly or Metal code, each with what it is.
+#                          "folder" is only the folder itself, "folder/**" also all below it
+#                include   license files inside the package that go into the notices
+#                licenses  the licenses that the included files contain
+#                ignore    license files that aren't included, each with the reason
+# [[text]]       a text from this repository; `packages` names the ones it is for, if any, and
+#                `licenses` the licenses that it contains
+# [same]         a package without a license file, and the one from the same repository that has it
+
+[crate.candle-metal-kernels.c]
+"src/metal_src" = "Metal programs, partly from Apple's MLX: texts/mlx.txt"
+
+[crate.esaxx-rs.c]
+"src" = "not built: its `cpp` feature is off"
+
+[crate.faster-hex]
+licenses = ["MIT"]
+include = [
+    "LICENSE-THIRD-PARTY/Rust Project Developers",
+    "LICENSE-THIRD-PARTY/const-hex",
+    "LICENSE-THIRD-PARTY/fast-hex",
+    "LICENSE-THIRD-PARTY/vsimd",
+]
+
+[crate.libm]
+licenses = ["MIT"]
+include = ["LICENSE.txt"]
+
+[crate.libsqlite3-sys.c]
+"." = "the package's own"
+"sqlite3" = "SQLite, in the public domain"
+
+[crate.onig_sys]
+licenses = ["BSD-2-Clause"]
+include = ["oniguruma/COPYING"]
+
+[crate.onig_sys.c]
+"oniguruma/src" = "Oniguruma"
+"oniguruma/harnesses" = "not built"
+"oniguruma/sample" = "not built"
+"oniguruma/tis-ci" = "not built"
+"oniguruma/windows" = "Windows only"
+
+[crate.opentelemetry-proto]
+licenses = ["Apache-2.0"]
+include = ["src/proto/opentelemetry-proto/LICENSE"]
+
+[crate.regex-syntax]
+licenses = ["Unicode-DFS-2016"]
+include = ["src/unicode_tables/LICENSE-UNICODE"]
+
+[crate.ring]
+licenses = ["Apache-2.0", "MIT"]
+include = [
+    "src/polyfill/once_cell/LICENSE-APACHE",
+    "src/polyfill/once_cell/LICENSE-MIT",
+    "third_party/fiat/LICENSE",
+]
+
+[crate.ring.c]
+"crypto/**" = "BoringSSL"
+"include/ring-core" = "BoringSSL"
+"pregenerated/**" = "BoringSSL's assembly code"
+"third_party/fiat/**" = "fiat-crypto"
+
+[crate.tracing-core]
+licenses = ["MIT"]
+include = ["src/spin/LICENSE"]
+
+[crate.tree-sitter]
+licenses = ["Unicode-DFS-2016"]
+include = ["src/unicode/LICENSE"]
+
+[crate.tree-sitter.c]
+"include/tree_sitter" = "the library's own"
+"src" = "the library's own"
+"src/portable" = "the library's own"
+"src/unicode" = "ICU"
+"src/wasm-stdlib/**" = "not built: for WebAssembly only"
+
+[crate.tree-sitter.ignore]
+"src/wasm-stdlib/libc/LICENSE" = "not built: for WebAssembly only"
+
+[crate.tree-sitter-go.c]
+"src" = "the generated parser"
+"src/tree_sitter" = "the generated parser"
+
+[crate.tree-sitter-java.c]
+"src" = "the generated parser"
+"src/tree_sitter" = "the generated parser"
+
+[crate.tree-sitter-javascript.c]
+"src" = "the generated parser"
+"src/tree_sitter" = "the generated parser"
+
+[crate.tree-sitter-language.c]
+"wasm/**" = "not built: for WebAssembly only"
+
+[crate.tree-sitter-python.c]
+"src" = "the generated parser"
+"src/tree_sitter" = "the generated parser"
+
+[crate.tree-sitter-rust.c]
+"src" = "the generated parser"
+"src/tree_sitter" = "the generated parser"
+
+[crate.tree-sitter-typescript.c]
+"common" = "the generated parser"
+"tsx/src/**" = "the generated parser"
+"typescript/src/**" = "the generated parser"
+
+[crate.walkdir.c]
+"compare" = "not built: for a comparison only"
+
+[same]
+pulp-wasm-simd-flag = "pulp"
+
+[[text]]
+title = "objc2, objc2-encode, objc2-foundation, block2"
+file = "tools/notices/texts/objc2.txt"
+packages = ["block2", "objc2", "objc2-encode", "objc2-foundation"]
+licenses = ["MIT"]
+
+[[text]]
+title = "tree-sitter-java"
+file = "tools/notices/texts/tree-sitter-java.txt"
+packages = ["tree-sitter-java"]
+licenses = ["MIT"]
+
+[[text]]
+title = "tree-sitter-typescript"
+file = "tools/notices/texts/tree-sitter-typescript.txt"
+packages = ["tree-sitter-typescript"]
+licenses = ["MIT"]
+
+[[text]]
+title = "Metal programs in candle-metal-kernels"
+file = "tools/notices/texts/mlx.txt"
+packages = ["candle-metal-kernels"]
+licenses = ["MIT"]
+
+[[text]]
+title = "Pele, with an icon from Lucide (web/vendor)"
+file = "web/vendor/pele-1.10.0-trellis.2.LICENSE"
+licenses = ["MIT", "ISC"]
+
+[[text]]
+title = "code adapted from Candle (src/search_embed/qwen3.rs)"
+file = "src/search_embed/licenses/CANDLE-LICENSE"
+licenses = ["Apache-2.0"]
+
+[[text]]
+title = "the Voyage model design (src/search_embed/qwen3.rs), license"
+file = "src/search_embed/licenses/VOYAGE-LICENSE.txt"
+licenses = ["Apache-2.0"]
+
+[[text]]
+title = "the Voyage model design (src/search_embed/qwen3.rs), notice"
+file = "src/search_embed/licenses/VOYAGE-NOTICE.txt"

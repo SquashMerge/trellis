@@ -121,6 +121,8 @@ note counts them, so the answer is never `complete`.
   closure, its own calls don't, and those of closures nested in it do. This replaces W4's rule
   that a nested callable's call is excluded. A **named** nested function's calls stay its own: a
   call of it is an edge to it.
+
+  *Amended by [#2016: a call to a `const` that holds a function](../contract-v1/2016-const-functions.md): a plain call can have such a `const` as its proved target, and `callees` for the variable lists the calls in its closure.*
 - The producer references of a declaration's outgoing relation include those its closures own.
   When a graph's root closure leads back to its function, the references of that closure count
   for the closure only, and the function's `producerHandoff` entry has offset 0: rows may

@@ -7,6 +7,7 @@ use anyhow::Result;
 #[cfg(test)]
 use std::collections::{BTreeMap, BTreeSet};
 
+mod constants;
 mod coordinates;
 mod dispatch;
 mod join;
@@ -20,6 +21,7 @@ mod report;
 mod role_sites;
 mod staged;
 mod work;
+use constants::{FunctionConstants, function_constants};
 pub use coordinates::occurrence_range;
 use coordinates::{
     CoordinateMap, CoordinateMaps, InventoryIndex, document_coordinates, mapped_range,
@@ -65,8 +67,6 @@ pub(crate) use staged::cursor_sql as staged_cursor_sql;
 pub use staged::join_staged;
 #[cfg(feature = "test-support")]
 pub(crate) use staged::target_callable_sql as staged_target_callable_sql;
-#[cfg(feature = "test-support")]
-pub use work::take_gap_ranges_read_for_tests;
 #[cfg(test)]
 use work::{COMPLEXITY_WORK, ComplexityWork};
 #[cfg(feature = "test-support")]
@@ -78,6 +78,10 @@ pub(crate) use work::{
     note_selected_original_native_row, note_selected_original_source_bytes,
     note_witness_proof_read, publication_work, publication_work_checkpoint, reset_publication_work,
     restore_publication_work,
+};
+#[cfg(feature = "test-support")]
+pub use work::{
+    take_copied_symbols_for_tests, take_export_parses_for_tests, take_gap_ranges_read_for_tests,
 };
 
 /// How a call's exact bound target declaration can be called, measured from its native
@@ -99,6 +103,10 @@ pub(super) enum TargetCallable {
     /// A declaration, not the runtime body: a Rust `trait` method, a JavaScript method other
     /// than `constructor`, any other Java method, or a Python `def` directly in a class body.
     DynamicMethod = 4,
+    /// A JavaScript or TypeScript `const` whose whole value is a function (#2016).
+    FunctionConstant = 5,
+    /// One that only a plain call in its own file is proved to run.
+    OwnFileConstant = 6,
 }
 
 impl TargetCallable {
@@ -119,8 +127,13 @@ impl TargetCallable {
             }
             ("javascript" | "typescript" | "rust" | "python", "function") => Self::FreeFunction,
             ("javascript" | "typescript" | "python", "type") => Self::Constructor,
+            // Not a static method or an object's method of that name (#2005).
             ("javascript" | "typescript", "method")
-                if declaration.name.as_deref() == Some("constructor") =>
+                if declaration.is_js_constructor()
+                    && declaration
+                        .ancestors
+                        .last()
+                        .is_some_and(|parent| parent.kind == "type") =>
             {
                 Self::Constructor
             }
@@ -152,6 +165,15 @@ impl TargetCallable {
             ("java", "method") => Self::DynamicMethod,
             ("java", "constructor") => Self::Constructor,
             _ => Self::Other,
+        }
+    }
+
+    /// What a call from the target's own file, or from another one, can take it for (#2016).
+    fn called_from(self, own: bool) -> Self {
+        match self {
+            Self::OwnFileConstant if own => Self::FunctionConstant,
+            Self::OwnFileConstant => Self::Other,
+            other => other,
         }
     }
 
@@ -188,7 +210,47 @@ impl TargetCallable {
             2 => Self::Constructor,
             3 => Self::FixedMethod,
             4 => Self::DynamicMethod,
+            5 => Self::FunctionConstant,
+            6 => Self::OwnFileConstant,
             _ => anyhow::bail!("corrupt staged target callable"),
+        })
+    }
+}
+
+/// #2005: whether `declaration` is TypeScript without a body: in a declaration file, a signature,
+/// or in, or cut by, one of its file's [`crate::indexer_ts::ambient_ranges`]. Its code is elsewhere, if there
+/// is any.
+pub(crate) fn declares_only(
+    declaration: &native::Declaration,
+    text: &[u8],
+    ambient: &[std::ops::Range<usize>],
+) -> bool {
+    if &*declaration.document.language != "typescript" {
+        return false;
+    }
+    let native::Range { start, end } = declaration.range;
+    let signature = || {
+        // A signature can end with a brace too, that of its result type.
+        matches!(declaration.kind.as_str(), "function" | "method")
+            && text.get(start..end).is_none_or(|own| {
+                !own.ends_with(b"}")
+                    || declaration
+                        .header
+                        .result_type
+                        .as_ref()
+                        .is_some_and(|result| own.ends_with(result.as_bytes()))
+            })
+    };
+    crate::indexer_ts::declaration_only(&declaration.document.path) || signature() || {
+        // The ranges are ordered and apart, so only the first and the last that touch this
+        // one can reach out of it.
+        let first = ambient.partition_point(|range| range.end <= start);
+        let last = ambient.partition_point(|range| range.start < end);
+        let reaches_out = |range: &std::ops::Range<usize>| {
+            *range == (start..end) || range.start < start || end < range.end
+        };
+        ambient.get(first..last).is_some_and(|touching| {
+            touching.iter().take(1).any(reaches_out) || touching.last().is_some_and(reaches_out)
         })
     }
 }
@@ -224,12 +286,13 @@ pub(super) fn settled_dispatch(
 /// captured, was made against the settled target. A rejoin can settle a call on a captured
 /// target retargeted to the destination (its syntax ID verified unchanged) that the
 /// destination join alone did not resolve; the call's document bytes are unchanged, so the
-/// captured shape and target kind still hold. A method's `direct` is the exception: the facts
-/// behind it, its `impl`'s bases and its modifiers, are outside its syntax ID, so it does not
-/// survive without a destination classification (#557). `target_is_method` reads the
-/// destination's declaration of the settled target.
+/// captured shape and target kind still hold. The `direct` of a method or a variable is the
+/// exception ([`crate::semantic_records::text_bound`]): the facts behind it, such as a method's
+/// `impl` bases or a `const`'s value, are outside its syntax ID, so it does not survive without a
+/// destination classification (#557, #2016). `target_is_text_bound` reads the destination's
+/// declaration of the settled target.
 ///
-/// `kept_for_read` says whether that method's document changed since the capture and the
+/// `kept_for_read` says whether that target's document changed since the capture and the
 /// caller writes a payload (#1279, Decision 0021 D1/D4 as amended 2026-11-21). The destination
 /// classification is then missing only because of the change: once the document returns to its
 /// captured bytes the destination branch gives the captured `direct` again. So the payload keeps
@@ -240,7 +303,7 @@ pub(super) fn rejoined_dispatch(
     destination: Option<(semantic::Dispatch, Option<&semantic::Target>)>,
     captured: Option<(semantic::Dispatch, Option<&semantic::Target>)>,
     settled: &semantic::CallBinding,
-    target_is_method: impl FnOnce(&str, &native::DocumentKey) -> Result<bool>,
+    target_is_text_bound: impl FnOnce(&str, &native::DocumentKey) -> Result<bool>,
     kept_for_read: impl FnOnce(&native::DocumentKey) -> Result<bool>,
 ) -> Result<semantic::Dispatch> {
     if let Some((dispatch, target)) = destination
@@ -258,7 +321,7 @@ pub(super) fn rejoined_dispatch(
             document,
             ..
         }) = target
-        && target_is_method(syntax_id, document)?
+        && target_is_text_bound(syntax_id, document)?
         && !kept_for_read(document)?
     {
         return Ok(semantic::Dispatch::Unknown);

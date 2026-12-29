@@ -44,6 +44,11 @@ const STAGE_DB: &str = "stage.db";
 /// symbol, its global claims and all of them. Staging maintains both as it admits each distinct
 /// claim, so a join decides a shared key (#1602) with two keyed reads.
 ///
+/// `lost_definitions` are the names of definitions the import dropped
+/// ([`ClaimSink::lost_definition`]). It is evidence, like `claims`: a join doesn't clear it.
+/// `split_names` are the names that several documents define and only some of them supply with a
+/// measured target (#1995); each join attempt fills it after captured discovery.
+///
 /// Compact join tables. Documents are integers: `sources.ord` for `g_*` owners and local
 /// symbol scopes (`-1` for none), `nat_docs.ord` for native declarations, and the document's
 /// `out_coverage.ord` (`doc`) for every output row. Native syntax IDs and 64-hex provenance IDs
@@ -73,6 +78,7 @@ CREATE TABLE claims(claim_id INTEGER PRIMARY KEY, artifact INTEGER NOT NULL, sou
 CREATE INDEX claims_order ON claims(source_ord, canonical_bytes);
 CREATE UNIQUE INDEX claims_proof ON claims(proof_id);
 CREATE INDEX claims_symbol ON claims(symbol, presence, target_root) WHERE symbol IS NOT NULL;
+CREATE TABLE lost_definitions(symbol TEXT PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE info_keys(artifact INTEGER NOT NULL, symbol TEXT NOT NULL, scope INTEGER NOT NULL, claims INTEGER NOT NULL, PRIMARY KEY(artifact, symbol, scope)) WITHOUT ROWID;
 CREATE TABLE info_symbols(artifact INTEGER NOT NULL, symbol TEXT NOT NULL, global INTEGER NOT NULL, total INTEGER NOT NULL, PRIMARY KEY(artifact, symbol)) WITHOUT ROWID;
 CREATE TABLE witness_proofs(identity_id INTEGER PRIMARY KEY CHECK(identity_id<0), artifact INTEGER NOT NULL, source_ord INTEGER NOT NULL, record_kind TEXT NOT NULL, fact_digest TEXT NOT NULL, proof_id TEXT NOT NULL UNIQUE, capture_id INTEGER NOT NULL, UNIQUE(artifact,fact_digest));
@@ -86,9 +92,11 @@ CREATE INDEX witness_internal_symbols_symbol ON witness_internal_symbols(symbol)
 CREATE TABLE join_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation TEXT NOT NULL, revision INTEGER NOT NULL, attempt INTEGER NOT NULL);
 CREATE TABLE nat_done(rev INTEGER PRIMARY KEY);
 CREATE TABLE nat_docs(rev INTEGER NOT NULL, ord INTEGER NOT NULL, language TEXT NOT NULL, path TEXT NOT NULL, content_hash TEXT NOT NULL, byte_length INTEGER NOT NULL, reserve INTEGER, PRIMARY KEY(rev, ord), UNIQUE(rev, language, path)) WITHOUT ROWID;
-CREATE TABLE nat_declarations(rev INTEGER NOT NULL, doc_ord INTEGER NOT NULL, syntax_id BLOB NOT NULL, n INTEGER NOT NULL, named INTEGER NOT NULL, name_ok INTEGER NOT NULL, method INTEGER NOT NULL, PRIMARY KEY(rev, doc_ord, syntax_id, n)) WITHOUT ROWID;
-CREATE TABLE g_definitions(side INTEGER NOT NULL, symbol TEXT NOT NULL, local_doc INTEGER NOT NULL, owner_doc INTEGER NOT NULL, syntax_id BLOB NOT NULL, common_compatible INTEGER NOT NULL, callable INTEGER NOT NULL CHECK(callable IN (0,1,2,3,4)), PRIMARY KEY(side,symbol,local_doc,owner_doc,syntax_id)) WITHOUT ROWID;
+CREATE TABLE nat_declarations(rev INTEGER NOT NULL, doc_ord INTEGER NOT NULL, syntax_id BLOB NOT NULL, n INTEGER NOT NULL, named INTEGER NOT NULL, name_ok INTEGER NOT NULL, text_bound INTEGER NOT NULL, PRIMARY KEY(rev, doc_ord, syntax_id, n)) WITHOUT ROWID;
+CREATE TABLE g_definitions(side INTEGER NOT NULL, symbol TEXT NOT NULL, local_doc INTEGER NOT NULL, owner_doc INTEGER NOT NULL, syntax_id BLOB NOT NULL, common_compatible INTEGER NOT NULL, callable INTEGER NOT NULL CHECK(callable IN (0,1,2,3,4,5,6)), PRIMARY KEY(side,symbol,local_doc,owner_doc,syntax_id)) WITHOUT ROWID;
 CREATE INDEX g_definitions_owner ON g_definitions(side,owner_doc,syntax_id,callable);
+CREATE INDEX g_definitions_fitting ON g_definitions(side,symbol,local_doc,owner_doc) WHERE common_compatible=1;
+CREATE TABLE split_names(symbol TEXT PRIMARY KEY);
 CREATE TABLE g_methods(ord INTEGER PRIMARY KEY, side INTEGER NOT NULL, symbol TEXT NOT NULL, local_doc INTEGER NOT NULL, owner_doc INTEGER NOT NULL, body TEXT NOT NULL, body_bytes INTEGER NOT NULL, decoded_bytes INTEGER NOT NULL);
 CREATE INDEX g_methods_source ON g_methods(side,symbol,owner_doc);
 CREATE INDEX g_methods_target ON g_methods(side,symbol,local_doc);
@@ -214,6 +222,7 @@ pub(crate) fn scratch_write(
 pub const JOIN_TABLES: &[&str] = &[
     "nat_declarations",
     "g_definitions",
+    "split_names",
     "g_methods",
     "w_docs",
     "out_coverage",
@@ -1310,6 +1319,15 @@ impl ClaimSink for StageClaimSink<'_> {
                 self.record(counted)?;
             }
         }
+        Ok(())
+    }
+
+    fn lost_definition(&mut self, symbol: &str) -> std::result::Result<(), ScipCaptureError> {
+        let inserted = self
+            .conn
+            .prepare_cached("INSERT OR IGNORE INTO lost_definitions VALUES(?1)")
+            .and_then(|mut statement| statement.execute([symbol]));
+        self.rows_since_check += self.record(inserted)? as u64;
         Ok(())
     }
 

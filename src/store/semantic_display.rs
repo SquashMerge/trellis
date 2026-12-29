@@ -219,11 +219,30 @@ impl CallSemantic {
     }
 
     /// #724: a fresh binding the graph would traverse directly (`boundaryReason:"none"`)
-    /// whose located target is not `selected`. A dispatch boundary, a stale or possibly
+    /// whose located target is none of `selected`. A dispatch boundary, a stale or possibly
     /// stale binding and a binding without a located target never qualify.
-    pub fn bound_elsewhere(&self, selected: &str) -> bool {
+    pub fn bound_elsewhere(&self, selected: &[String]) -> bool {
         self.fresh_direct_target()
-            .is_some_and(|target| target != selected)
+            .is_some_and(|target| !selected.iter().any(|own| own == target))
+    }
+
+    /// The name that the evidence uses for an external target.
+    pub(super) fn external_name(&self) -> Option<&str> {
+        match &self.binding.declared_target {
+            Some(sem::Target::External { symbol }) => Some(&symbol.symbol),
+            _ => None,
+        }
+    }
+
+    /// #1982: this binding when its external name may mean a declaration of the checkout: it
+    /// has no target. Whether it is current doesn't change.
+    pub(crate) fn without_external(mut self) -> Self {
+        self.binding.resolution = sem::Resolution::Unresolved;
+        self.binding.declared_target = None;
+        if self.boundary_reason == BoundaryReason::External {
+            self.boundary_reason = BoundaryReason::Unresolved;
+        }
+        self
     }
 
     /// #1674: a fresh binding whose target is certain, direct or external: the call is proven
@@ -269,6 +288,40 @@ pub enum UnprovenBinding {
     Stale,
 }
 
+/// #2006: what the text before a listed call's name, and a binding that only names a property, say
+/// of it when a constructor is selected. Every other call is `Plain`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CalledAs {
+    #[default]
+    Plain,
+    /// It may not be a `new` call, so no binding to the constructor proves it.
+    MaybeNew,
+    /// A `new` call, or what may be one, of a property named `constructor`. The binding doesn't
+    /// say which class the property holds.
+    Property,
+}
+
+/// The declarations that one call of the selected one can be bound to.
+#[derive(Clone, Copy, Debug)]
+pub struct CallOf<'a> {
+    /// A proved call names one of these.
+    pub own: &'a [String],
+    /// #2006: for a selected constructor, its class and the class's other constructors.
+    pub siblings: &'a [String],
+    pub site: CalledAs,
+}
+
+impl<'a> CallOf<'a> {
+    #[cfg(test)]
+    pub(crate) fn only(id: &'a String) -> Self {
+        Self {
+            own: std::slice::from_ref(id),
+            siblings: &[],
+            site: CalledAs::Plain,
+        }
+    }
+}
+
 impl BindingMatch {
     pub const ALL: [Self; 4] = [
         Self::BoundHere,
@@ -277,15 +330,21 @@ impl BindingMatch {
         Self::NoTarget,
     ];
 
-    pub fn of(bound: Option<&CallSemantic>, selected: &str) -> Self {
-        let Some(bound) = bound else {
+    pub fn of(bound: Option<&CallSemantic>, call: CallOf<'_>) -> Self {
+        let Some(bound) = bound.filter(|_| call.site != CalledAs::Property) else {
             return Self::NoTarget;
         };
-        if bound.fresh_direct_target() == Some(selected) {
+        if call.site == CalledAs::Plain
+            && bound
+                .fresh_direct_target()
+                .is_some_and(|target| call.own.iter().any(|own| own == target))
+        {
             return Self::BoundHere;
         }
         match &bound.binding.declared_target {
-            Some(sem::Target::Internal { syntax_id, .. }) if syntax_id == selected => {
+            Some(sem::Target::Internal { syntax_id, .. })
+                if call.own.contains(syntax_id) || call.siblings.contains(syntax_id) =>
+            {
                 Self::PointsHere
             }
             Some(_) => Self::PointsElsewhere,
@@ -295,8 +354,8 @@ impl BindingMatch {
 
     /// #1674: how a listed caller counts in an answer's completeness: a bound site (`true`),
     /// an unproven one (`false`), or neither, when its fresh binding proves another target.
-    pub fn site(bound: Option<&CallSemantic>, selected: &str) -> Option<bool> {
-        match Self::of(bound, selected) {
+    pub fn site(bound: Option<&CallSemantic>, call: CallOf<'_>) -> Option<bool> {
+        match Self::of(bound, call) {
             Self::BoundHere => Some(true),
             Self::PointsElsewhere if bound.is_some_and(CallSemantic::proves_target) => None,
             _ => Some(false),
@@ -305,8 +364,10 @@ impl BindingMatch {
 
     /// #1946: what is known of an unproven site's binding. One that isn't current is `Stale`
     /// whatever its tag. A tag that names a declaration holds only with a dispatch boundary
-    /// and a located target: the checker sees that declaration, and another body may run.
-    pub fn unproven(bound: Option<&CallSemantic>, selected: &str) -> UnprovenBinding {
+    /// and a located target: the checker sees that declaration, and another body may run. A
+    /// direct binding to one that `call` accepts leaves open which constructor runs, or whether
+    /// one does (#2006).
+    pub fn unproven(bound: Option<&CallSemantic>, call: CallOf<'_>) -> UnprovenBinding {
         let Some(binding) = bound else {
             return UnprovenBinding::NoTarget;
         };
@@ -315,9 +376,11 @@ impl BindingMatch {
         }
         let dispatches =
             binding.boundary_reason == BoundaryReason::Dispatch && binding.target_id.is_some();
-        match Self::of(bound, selected) {
+        match Self::of(bound, call) {
             Self::NoTarget => UnprovenBinding::NoTarget,
-            Self::PointsHere if dispatches => UnprovenBinding::PointsHere,
+            Self::PointsHere if dispatches || binding.fresh_direct_target().is_some() => {
+                UnprovenBinding::PointsHere
+            }
             Self::PointsElsewhere if dispatches => UnprovenBinding::PointsElsewhere,
             _ => UnprovenBinding::Stale,
         }
@@ -325,10 +388,10 @@ impl BindingMatch {
 
     /// #1972: a listed caller's group in the list: proven here, a fresh binding here that
     /// another body may answer, nothing current or no target, and a fresh binding elsewhere.
-    pub fn rank(bound: Option<&CallSemantic>, selected: &str) -> u8 {
-        match Self::site(bound, selected) {
+    pub fn rank(bound: Option<&CallSemantic>, call: CallOf<'_>) -> u8 {
+        match Self::site(bound, call) {
             Some(true) => 0,
-            Some(false) => match Self::unproven(bound, selected) {
+            Some(false) => match Self::unproven(bound, call) {
                 UnprovenBinding::PointsHere => 1,
                 UnprovenBinding::NoTarget | UnprovenBinding::Stale => 2,
                 UnprovenBinding::PointsElsewhere => 3,
@@ -522,14 +585,14 @@ impl<'a> SemanticCalls<'a> {
     /// [`Self::call`] too, so no basis is trusted before the reader accepts it. Corruption fails typed
     /// (`SelectedIntegrity`) and is never read as an omission.
     ///
-    /// #1674: `Some(fresh)` when the call certainly names an external target, with `fresh`
+    /// #1674: `Some((fresh, name))` when the call certainly names an external target, with `fresh`
     /// true only when every proof the decision used is fresh at the reading revision and the
     /// document is read at its own basis; such a caller is proven not to call the selected
     /// declaration. `None` otherwise.
     pub(super) fn certainly_external(
         &mut self,
         call: &crate::native_records::Call,
-    ) -> Result<Option<bool>> {
+    ) -> Result<Option<(bool, String)>> {
         let (language, path) = (&call.document.language, &call.document.path);
         let Some(tuple) = self.tuple(language, path)? else {
             return Ok(None);
@@ -659,7 +722,10 @@ impl<'a> SemanticCalls<'a> {
             self.validated_bases
                 .insert((language.to_owned(), path.to_owned(), basis));
         }
-        Ok((external && target.is_some()).then_some(fresh))
+        Ok(match target {
+            Some(sem::Target::External { symbol }) if external => Some((fresh, symbol.symbol)),
+            _ => None,
+        })
     }
 
     /// A document's selected tuple, read as [`Self::call`] reads it, when that tuple can select
@@ -2878,7 +2944,7 @@ pub(crate) fn architecture_semantic_for_sources(
         "SELECT b.call_id,b.join_start,b.join_end,b.resolution,b.declared_kind,
                 b.declared_internal_syntax_id,b.declared_internal_language,b.declared_internal_path,
                 b.dispatch,b.stale_target,b.provenance_ordinal,b.binding_id,b.join_status,b.join_kind,b.join_document_language,b.join_document_path,COALESCE(b.join_native_revision_id,?6),p.basis_id,r.fact_digest,b.capture_bound,
-                p.capture_id IS NOT NULL AND r.capture_id IS NULL
+                p.capture_id IS NOT NULL AND r.capture_id IS NULL,b.declared_external_symbol
          FROM semantic_call_bindings b
          JOIN semantic_provenance p ON p.payload_id=b.payload_id AND p.ordinal=b.provenance_ordinal
          LEFT JOIN semantic_raw_proofs r ON r.capture_id=p.capture_id AND r.proof_id=p.derived_from_provenance_id
@@ -3044,6 +3110,7 @@ pub(crate) fn architecture_semantic_for_sources(
                 "unknown"
             };
             let is_direct = direct(dispatch)?;
+            let is_constructor = dispatch == "constructor";
             // The raw proof's fact digest, decoded strictly (#1248 PR 2).
             let fact_digest = row
                 .get::<_, Option<Vec<u8>>>(18)?
@@ -3130,7 +3197,10 @@ pub(crate) fn architecture_semantic_for_sources(
                         }
                     }
                 }
-                ("external", ..) => SemanticOutcome::External,
+                ("external", ..) => {
+                    let name = row.get_ref(21)?.as_str_or_null()?;
+                    SemanticOutcome::External(name.map(Arc::from))
+                }
                 ("ambiguous", ..) => SemanticOutcome::Ambiguous,
                 ("unresolved", ..) => SemanticOutcome::Unresolved,
                 _ => {
@@ -3142,6 +3212,7 @@ pub(crate) fn architecture_semantic_for_sources(
                 call_id: Some(call_id.clone()),
                 type_role: false,
                 direct: is_direct,
+                constructor: is_constructor,
                 outcome: if eligible_endpoints {
                     outcome
                 } else {
@@ -3213,7 +3284,7 @@ pub(crate) fn architecture_semantic_for_sources(
                 },
                 ("ambiguous", _) if historical => SemanticOutcome::Ambiguous,
                 ("unresolved", _) if historical => SemanticOutcome::Unresolved,
-                ("external", _) => SemanticOutcome::External,
+                ("external", _) => SemanticOutcome::External(None),
                 _ => return Err(SelectedIntegrity("corrupt semantic reference".into()).into()),
             };
             let reference_ordinal: i64 = row.get(6)?;
@@ -3260,6 +3331,7 @@ pub(crate) fn architecture_semantic_for_sources(
                 call_id: None,
                 type_role: row.get(7)?,
                 direct: false,
+                constructor: false,
                 outcome: if eligible_endpoints {
                     outcome
                 } else {
@@ -3471,6 +3543,7 @@ mod reimport_tests {
             call_id: call.then(|| "call".to_owned()),
             type_role: false,
             direct: call,
+            constructor: false,
             outcome: SemanticOutcome::Unresolved,
             basis_site: false,
             provenance_id: proof.provenance_id(native),
@@ -3881,7 +3954,7 @@ mod site_tests {
     #[test]
     fn site_counts_sum_the_selected_tuples() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V65).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V67).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for (tuple, path, selected, state, bound, unresolved) in [
             (1, "a.rs", 1, "complete", 3, 1),
@@ -4019,7 +4092,7 @@ mod site_tests {
         const MAX: i64 = 9_007_199_254_740_991;
         const ROWS: i64 = 1_025;
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V65).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V67).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for row in 1..=ROWS {
             let path = format!("f{row}.rs");
@@ -4096,7 +4169,7 @@ mod site_tests {
     #[test]
     fn measured_calls_sum_each_language_at_the_revision() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V65).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V67).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for (ordinal, (revision, language, path, vid, calls)) in [
             ("r", "rust", "a.rs", 1, 2),

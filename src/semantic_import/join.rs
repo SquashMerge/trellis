@@ -6,6 +6,7 @@ use super::work::count_publication_work;
 use super::{
     TargetCallable,
     coordinates::{CoordinateMaps, InventoryIndex},
+    declares_only,
     dispatch::{CallShape, MeasuredOccurrence, call_dispatch, call_shape},
     join_store::{
         DocumentJoinState, GlobalDiscoverySink, GlobalJoinReads, IndexedJoinStore, JoinSink,
@@ -13,7 +14,7 @@ use super::{
     },
     keys::{
         claim_target, defining_key, may_be_declared, scoped_declaration_targets, scoped_symbol_key,
-        using_key,
+        symbol_key, using_key,
     },
     measured::{MeasuredFacts, ReferenceGap, ScopedKey},
     memory::{MemoryJoinSink, MemoryJoinStore},
@@ -50,6 +51,8 @@ pub struct JoinedFacts {
 pub(super) struct SettledFacts {
     pub(super) native: JoinedFacts,
     pub(super) producer_uses: BTreeMap<String, ProducerUse>,
+    /// Uses of made-up names (#1979), by language.
+    pub(super) uncertain_uses: BTreeMap<String, u64>,
 }
 
 impl std::ops::Deref for SettledFacts {
@@ -214,6 +217,26 @@ fn join_inventory_indexed<S: IndexedJoinStore, K: JoinSink>(
     join_type_relationships(store, &mut index, out)
 }
 
+/// Whether the evidence of `caller` was captured with the JavaScript file that the TypeScript
+/// file at `path` compiles to (#2005). A JavaScript call that TypeScript resolves to `path` then
+/// probably runs that file.
+fn has_javascript_twin<S: JoinStore>(
+    store: &S,
+    caller: &native::DocumentKey,
+    path: &str,
+) -> Result<bool> {
+    let twin = [
+        (".mts", ".mjs"),
+        (".cts", ".cjs"),
+        (".tsx", ".js"),
+        (".ts", ".js"),
+    ]
+    .into_iter()
+    .find_map(|(from, to)| Some(format!("{}{to}", path.strip_suffix(from)?)));
+    twin.map_or(Ok(false), |twin| store.captured_with(caller, &twin))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn measure_occurrence<S: JoinStore>(
     store: &S,
     claim: &CapturedClaim,
@@ -221,6 +244,7 @@ fn measure_occurrence<S: JoinStore>(
     symbol: &str,
     roles: u64,
     range: native::Range,
+    records_callable: bool,
     operation: &mut S::Operation,
 ) -> Result<Option<MeasuredOccurrence>> {
     // Valid empty module markers retain their raw proof and declared symbol,
@@ -243,7 +267,30 @@ fn measure_occurrence<S: JoinStore>(
             .declaration_of(doc, &binding.candidate_ids[0])?
             .context("missing exact native declaration")?;
         let parent = TargetCallable::parent(store, &candidate)?;
-        callable = TargetCallable::of(&candidate, parent.as_deref());
+        callable = if !candidate.is_js_const() {
+            TargetCallable::of(&candidate, parent.as_deref())
+        } else if !records_callable {
+            TargetCallable::Other
+        } else if let Some(captured) = store.captured_constant(doc, &candidate.syntax_id)? {
+            captured
+        } else {
+            super::constants::callable_of(&store.function_constants(doc)?, &candidate)
+        };
+        if matches!(
+            callable,
+            TargetCallable::FreeFunction
+                | TargetCallable::Constructor
+                | TargetCallable::FunctionConstant
+                | TargetCallable::OwnFileConstant
+        ) && doc.language == "typescript"
+            && declares_only(
+                &candidate,
+                &store.bytes_of(doc)?.context("missing declaration source")?,
+                &store.ambient_ranges(doc)?,
+            )
+        {
+            callable = TargetCallable::Other;
+        }
         // A stated SCIP kind must agree with the measured native kind. An unspecified kind
         // (`0`, as scip-typescript 0.4.0 emits for every symbol) states nothing to conflict,
         // so it defers to the measured native kind of this exact, authenticated target (#473).
@@ -263,7 +310,7 @@ fn measure_occurrence<S: JoinStore>(
                     if matches!(
                         candidate.document.language.as_str(),
                         "javascript" | "typescript"
-                    ) && candidate.name.as_deref() == Some("constructor") =>
+                    ) && candidate.lookup_key.as_deref() == Some("constructor") =>
                 {
                     matches!(kind, 9 | 26)
                 }
@@ -368,8 +415,16 @@ pub(super) fn discover_join_claim<S: JoinStore, G: GlobalDiscoverySink>(
         if declaration {
             global.symbol_presence(symbol, target.as_ref(), true, false)?;
         }
-        let Some(measured) =
-            measure_occurrence(store, claim, &doc, symbol, roles, range.clone(), operation)?
+        let Some(measured) = measure_occurrence(
+            store,
+            claim,
+            &doc,
+            symbol,
+            roles,
+            range.clone(),
+            G::RECORDS_CALLABLES,
+            operation,
+        )?
         else {
             return Ok(None);
         };
@@ -404,15 +459,24 @@ pub(super) fn build_join_index<S: IndexedJoinStore>(
     store: &S,
 ) -> Result<S::Index> {
     let mut index = store.new_index();
+    let mut rows = Vec::new();
     for claim in store.claims() {
         let claim = claim?;
         let mut operation = store.operation()?;
-        if let Some((range, row)) =
-            discover_join_claim(admitted_encoding, store, &mut index, &claim, &mut operation)?
-        {
-            index.put_type_use(&row.document, range.start, range.end, &row.symbol)?;
-            index.put_occurrence(row)?;
-        }
+        rows.extend(discover_join_claim(
+            admitted_encoding,
+            store,
+            &mut index,
+            &claim,
+            &mut operation,
+        )?);
+    }
+    // Which names are uncertain depends on every definition.
+    store.record_split_names(&index);
+    for (range, row) in rows {
+        index.put_type_use(&row.document, range.start, range.end, &row.symbol)?;
+        mark_uncertain_place(store, &mut index, &row, &range)?;
+        index.put_occurrence(row)?;
     }
     Ok(index)
 }
@@ -547,6 +611,29 @@ struct Targets {
     candidates: Vec<semantic::Target>,
 }
 
+impl Targets {
+    const NONE: Self = Self {
+        resolution: semantic::Resolution::Unresolved,
+        resolved: None,
+        candidates: Vec::new(),
+    };
+}
+
+/// Marks the place of an occurrence that uses a made-up name (#1979). The other names used there
+/// lose their target too: alone, they would look like the only target. A made-up name that is only
+/// defined at the place, as by the shorthand `{ cache }`, says nothing about them.
+pub(super) fn mark_uncertain_place<S: JoinStore, I: DocumentJoinState>(
+    store: &S,
+    index: &mut I,
+    row: &OccurrenceRow,
+    range: &native::Range,
+) -> Result<()> {
+    if row.roles & 1 == 0 && store.uncertain_name(&row.document, &row.symbol)? {
+        index.put_uncertain_place(&row.document, range.start, range.end)?;
+    }
+    Ok(())
+}
+
 pub(super) fn join_occurrence<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
     admitted_encoding: u8,
     store: &S,
@@ -568,7 +655,22 @@ pub(super) fn join_occurrence<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
         call,
     } = measured;
     let claim = store.claim(&proof_id, "occurrence", &fact_digest)?;
-    let (key, targets) = resolve_targets(store, index, &claim, &symbol, &doc, operation)?;
+    // A definition that Trellis doesn't measure as a declaration (`{ open: 2 }`, `{ open }`) is
+    // stored as a use, so it is one here (#1979).
+    let declared = roles & 1 != 0
+        && matches!(
+            binding.status,
+            semantic::JoinStatus::Exact | semantic::JoinStatus::Ambiguous
+        );
+    let made_up = !declared && store.uncertain_name(&doc, &symbol)?;
+    let place = &reference.anchor.range;
+    let uncertain =
+        made_up || (!declared && index.uncertain_place(&doc, place.start, place.end)?);
+    let (key, targets) = if uncertain {
+        (symbol_key(&symbol, &doc), Targets::NONE)
+    } else {
+        resolve_targets(store, index, &claim, &symbol, &doc, operation)?
+    };
     if roles & 1 != 0 {
         emit_declaration_binding(store, out, &claim, &binding, &key, operation)?;
     }
@@ -606,10 +708,16 @@ pub(super) fn join_occurrence<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
     } else {
         false
     };
+    if made_up && roles & 1 == 0 {
+        out.uncertain_use(&doc.language);
+    }
     if roles & 1 == 0 {
+        let measured = [reference.status, call.status].contains(&semantic::JoinStatus::Exact);
         if !native_accepted {
             let gap = store.reference_gap(&reference.anchor)?;
-            if gap != ReferenceGap::None {
+            // An uncertain use where Trellis measured nothing (`box["open"]()`) has no place in
+            // the index, so it is a gap of its document (#1979).
+            if gap != ReferenceGap::None || (uncertain && !measured) {
                 out.producer_reference(classify_producer_use(
                     store, index, occurrence, &targets, gap, role_sites, operation,
                 )?)?;
@@ -1162,13 +1270,10 @@ fn assign_roles<S: JoinStore, I: DocumentJoinState>(
     if roles & 2 != 0 && sites.imports.contains(&site) {
         assigned.insert(semantic::Role::Import);
     }
-    if !declaration_site && sites.types.contains(&site) && {
-        store.reserve_operation(operation, || {
-            index.type_uses_clone_bytes(doc, site.0, site.1)
-        })?;
-        let keys = index.type_uses(doc, site.0, site.1)?;
-        keys.len() == 1 && keys.contains(symbol)
-    } {
+    if !declaration_site
+        && sites.types.contains(&site)
+        && index.only_type_use(doc, site.0, site.1, symbol)?
+    {
         assigned.insert(semantic::Role::Type);
     }
     if roles & 4 != 0 {
@@ -1339,7 +1444,8 @@ fn join_call<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
                         && r.range == *primary
                 })
         }) {
-            let dispatch = classify_dispatch(index, doc, actual, &source, &resolved, resolution)?;
+            let dispatch =
+                classify_dispatch(store, index, doc, actual, &source, &resolved, resolution)?;
             index.put_call_reference(&claim.captured_proof_id, &reference.candidate_ids[0])?;
             store.reserve_operation(operation, || {
                 staged::sizes::sum(&[
@@ -1372,7 +1478,8 @@ fn join_call<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
 }
 
 /// How the measured call `actual` dispatches to its resolved target.
-fn classify_dispatch<I: DocumentJoinState>(
+fn classify_dispatch<S: JoinStore, I: DocumentJoinState>(
+    store: &S,
     index: &I,
     doc: &native::DocumentKey,
     actual: &native::Call,
@@ -1380,19 +1487,28 @@ fn classify_dispatch<I: DocumentJoinState>(
     resolved: &Option<semantic::Target>,
     resolution: semantic::Resolution,
 ) -> Result<semantic::Dispatch> {
-    // #470: only an exact, resolved internal target of this language is classified.
+    // #470: only an exact, resolved internal target of this language is classified. JavaScript
+    // and TypeScript are one language (#2005), unless a JavaScript file stands beside the target's.
     let dispatch = match resolved {
         Some(semantic::Target::Internal {
             syntax_id,
             document,
             ..
-        }) if resolution == semantic::Resolution::Resolved && document.language == doc.language => {
+        }) if resolution == semantic::Resolution::Resolved
+            && crate::semantic_records::language_group(&doc.language)
+                .contains(&document.language.as_str())
+            && !(doc.language == "javascript"
+                && document.language == "typescript"
+                && has_javascript_twin(store, doc, &document.path)?) =>
+        {
             match call_shape(&doc.language, actual, source) {
                 CallShape::Other => semantic::Dispatch::Unknown,
                 shape => call_dispatch(
                     &doc.language,
                     shape,
-                    index.target_callable(document, syntax_id)?,
+                    index
+                        .target_callable(document, syntax_id)?
+                        .called_from(document == doc),
                 ),
             }
         }

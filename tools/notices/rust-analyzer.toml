@@ -1,0 +1,15 @@
+# What tools/notices.py adds to cargo-about's list for trellis-rust-analyzer-driver. The keys are
+# explained in trellis.toml.
+
+[crate.perf-event-open-sys.c]
+"." = "not built: the input of bindgen"
+
+[crate.petgraph.ignore]
+"assets/images/LICENSE.md" = "an image that isn't in the executable"
+
+[crate.tracing-core]
+licenses = ["MIT"]
+include = ["src/spin/LICENSE"]
+
+[crate.walkdir.c]
+"compare" = "not built: for a comparison only"

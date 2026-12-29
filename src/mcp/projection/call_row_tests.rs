@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::mcp_read::{
-    McpDeclaration, McpDeclarationWithLines, McpDocumentVersion, McpIncomingCallWithLines,
-    McpIncomingWithLines, McpItemSource, McpLines,
+    CallTargets, McpDeclaration, McpDeclarationWithLines, McpDocumentVersion,
+    McpIncomingCallWithLines, McpIncomingWithLines, McpItemSource, McpLines,
 };
 
 const SOURCE_SET: &str = "source-set:v1:0d7bc85f-6ff5-4e8f-b71a-8a2a5a60a4ab";
@@ -157,10 +157,12 @@ fn incoming(callers: usize) -> (McpIncomingWithLines, crate::store::McpSemantic)
             callee_text: "index_workspace".into(),
             coverage: native_coverage(&path),
             provenance: native_proof(&path, file),
+            site: Default::default(),
         });
     }
     (
         McpIncomingWithLines {
+            targets: CallTargets::plain(&selected.selected.declaration),
             selected,
             calls,
             same_name_declarations: 1,
@@ -194,7 +196,7 @@ fn unproven_bindings_count_only_current_bindings_outside_stale() {
             Freshness::{Fresh, PossiblyStale, Stale},
             Resolution::{Ambiguous, Resolved, Unresolved},
         },
-        store::{BindingMatch, UnprovenBinding},
+        store::{BindingMatch, CallOf, UnprovenBinding},
     };
     let (facts, semantic) = incoming(1);
     let selected = &facts.selected.selected.declaration.syntax_id;
@@ -210,7 +212,8 @@ fn unproven_bindings_count_only_current_bindings_outside_stale() {
             bound.target_id = None;
         }
         // `selected`, then a declaration the binding doesn't name.
-        [selected.as_str(), "sid:v1:other"].map(|id| BindingMatch::unproven(Some(&bound), id))
+        [selected.as_str(), "sid:v1:other"]
+            .map(|id| BindingMatch::unproven(Some(&bound), CallOf::only(&id.to_owned())))
     };
     let none = [UnprovenBinding::NoTarget; 2];
     let stale = [UnprovenBinding::Stale; 2];
@@ -246,9 +249,126 @@ fn unproven_bindings_count_only_current_bindings_outside_stale() {
         );
     }
     assert_eq!(
-        BindingMatch::unproven(None, selected),
+        BindingMatch::unproven(None, CallOf::only(selected)),
         UnprovenBinding::NoTarget
     );
+}
+
+/// #1982: a binding whose external name may be the checkout's own names no target. One that
+/// isn't current still counts as stale.
+#[test]
+fn an_external_name_that_may_be_own_is_no_target() {
+    use crate::{
+        graph_query::BoundaryReason as Boundary,
+        semantic_evidence::Freshness::{Fresh, Stale},
+        semantic_records as sem,
+        store::{BindingMatch, CallOf, UnprovenBinding},
+    };
+    let (facts, semantic) = incoming(1);
+    let id = &facts.selected.selected.declaration.syntax_id;
+    for (boundary, freshness, after, unproven) in [
+        (
+            Boundary::External,
+            Fresh,
+            Boundary::Unresolved,
+            UnprovenBinding::NoTarget,
+        ),
+        (
+            Boundary::Stale,
+            Stale,
+            Boundary::Stale,
+            UnprovenBinding::Stale,
+        ),
+    ] {
+        let mut bound = semantic.calls[0].clone().unwrap();
+        bound.boundary_reason = boundary;
+        bound.effective_freshness = freshness;
+        bound.target_id = None;
+        bound.binding.resolution = sem::Resolution::External;
+        bound.binding.declared_target = Some(sem::Target::External {
+            symbol: sem::SymbolKey {
+                scheme: sem::SymbolScheme::Scip,
+                symbol: "scip-typescript npm p 1.0.0 `a.ts`/run().".into(),
+                scope: sem::SymbolScope::Global,
+                document: None,
+            },
+        });
+        let call = CallOf::only(id);
+        assert_eq!(
+            BindingMatch::of(Some(&bound), call),
+            BindingMatch::PointsElsewhere
+        );
+        let bound = bound.without_external();
+        assert_eq!(bound.binding.resolution, sem::Resolution::Unresolved);
+        assert_eq!(bound.boundary_reason, after);
+        assert_eq!(BindingMatch::of(Some(&bound), call), BindingMatch::NoTarget);
+        assert_eq!(BindingMatch::unproven(Some(&bound), call), unproven);
+        assert_eq!(BindingMatch::rank(Some(&bound), call), 2);
+    }
+}
+
+/// #2006: a current binding to the selected constructor's class or to another constructor of it
+/// points here, whether or not a graph would follow it. A call that may not be a `new` call is
+/// never proved, and one of a property names no class.
+#[test]
+fn a_binding_beside_a_constructor_points_here() {
+    use crate::{
+        graph_query::BoundaryReason as Boundary,
+        semantic_evidence::Freshness::{Fresh, Stale},
+        store::{BindingMatch, CallOf, CalledAs, UnprovenBinding},
+    };
+    let (facts, semantic) = incoming(1);
+    let named = std::slice::from_ref(&facts.selected.selected.declaration.syntax_id);
+    let other = ["sid:v1:other".to_owned()];
+    let says = |own, siblings, site, boundary, freshness| {
+        let mut bound = semantic.calls[0].clone().unwrap();
+        bound.boundary_reason = boundary;
+        bound.effective_freshness = freshness;
+        let call = CallOf {
+            own,
+            siblings,
+            site,
+        };
+        let bound = Some(&bound);
+        (
+            BindingMatch::of(bound, call),
+            BindingMatch::site(bound, call),
+            BindingMatch::unproven(bound, call),
+            BindingMatch::rank(bound, call),
+        )
+    };
+    let here = (
+        BindingMatch::PointsHere,
+        Some(false),
+        UnprovenBinding::PointsHere,
+        1,
+    );
+    let stale = (
+        BindingMatch::PointsHere,
+        Some(false),
+        UnprovenBinding::Stale,
+        2,
+    );
+    for boundary in [Boundary::None, Boundary::Dispatch] {
+        let beside = |freshness| says(&other, named, CalledAs::Plain, boundary, freshness);
+        assert_eq!(beside(Fresh), here);
+        assert_eq!(beside(Stale), stale);
+        assert_eq!(
+            says(named, &other, CalledAs::MaybeNew, boundary, Fresh),
+            here
+        );
+        assert_eq!(
+            says(named, &other, CalledAs::Property, boundary, Fresh),
+            (
+                BindingMatch::NoTarget,
+                Some(false),
+                UnprovenBinding::NoTarget,
+                2
+            )
+        );
+    }
+    let (of, site, _, rank) = says(named, &other, CalledAs::Plain, Boundary::None, Fresh);
+    assert_eq!((of, site, rank), (BindingMatch::BoundHere, Some(true), 0));
 }
 
 #[test]
@@ -445,7 +565,7 @@ fn only_a_fresh_direct_binding_elsewhere_excludes_a_caller() {
         bound.target_id = target;
         bound.boundary_reason = boundary;
         bound.effective_freshness = freshness;
-        bound.bound_elsewhere(&selected)
+        bound.bound_elsewhere(std::slice::from_ref(&selected))
     };
     assert!(case(
         elsewhere.clone(),
@@ -555,7 +675,7 @@ fn incoming_tags_each_caller_with_what_its_binding_says() {
                 .calls
                 .iter()
                 .flatten()
-                .all(|bound| !bound.bound_elsewhere(&selected))
+                .all(|bound| !bound.bound_elsewhere(std::slice::from_ref(&selected)))
         );
         section(&result, &semantic)
     };
