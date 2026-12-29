@@ -769,20 +769,6 @@ impl Run<'_> {
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("invalid_request: non-UTF8 run directory"))?
             .to_owned();
-        let command = profiles::package_command(
-            profiles::command(
-                &row,
-                &prepared.resolution,
-                &prepared.declared,
-                self.ctx.stub,
-                &prepared.pin,
-                &prepared.rules,
-                &dir_text,
-                prepared.limits.memory_mib,
-            ),
-            &dir_text,
-            prepared.package_projects.as_ref(),
-        );
         let rules = &prepared.rules;
 
         if self.cancelled() {
@@ -861,236 +847,325 @@ impl Run<'_> {
                 return Ok(self.cancel_finish(None));
             }
         }
-        let baseline = store.index_baseline()?;
         // A run in the checkout (#1528) binds the captured tree instead of writing a worktree
         // from it, and the checkout must still hold that tree before the producer starts.
         let in_checkout = profiles::runs_in_checkout(&row);
         let workspace = PathBuf::from(store.workspace_root());
-        let prepared_tree = store.with_native_reader(baseline, |reader| {
-            ensure!(
-                reader.header()?.revision.id == revision,
-                "stale_basis: head revision changed"
+        let baseline = store.index_baseline()?;
+        let mut selected_packages = prepared.package_projects.clone();
+        let mut repeat_reason = None;
+        let mut producer_time = Duration::ZERO;
+        let (diagnostics, binding, group_status, exit) = loop {
+            let command = profiles::package_command(
+                profiles::command(
+                    &row,
+                    &prepared.resolution,
+                    &prepared.declared,
+                    self.ctx.stub,
+                    &prepared.pin,
+                    rules,
+                    &dir_text,
+                    prepared.limits.memory_mib,
+                ),
+                &dir_text,
+                selected_packages.as_ref(),
             );
-            if in_checkout {
-                worktree::Binding::capture(reader, &self.active.cancel).map(Some)
-            } else {
-                worktree::materialize(reader, rules, &self.dir, &self.active.cancel)?;
-                if let Some(packages) = &prepared.package_projects {
-                    packages.materialize(&self.dir, &self.active.cancel)?;
+            let prepared_tree = store.with_native_reader(baseline, |reader| {
+                ensure!(
+                    reader.header()?.revision.id == revision,
+                    "stale_basis: head revision changed"
+                );
+                if in_checkout {
+                    worktree::Binding::capture(reader, &self.active.cancel).map(Some)
+                } else {
+                    worktree::materialize(reader, rules, &self.dir, &self.active.cancel)?;
+                    if let Some(packages) = &selected_packages {
+                        packages.materialize(&self.dir, &self.active.cancel)?;
+                    }
+                    Ok(None)
                 }
-                Ok(None)
-            }
-        });
-        let binding = match prepared_tree {
-            Ok(binding) => binding,
-            Err(error) => return Ok(self.finish_from_error(&error, None)),
-        };
-        if let Some(binding) = &binding
-            && let Some(finish) = self.check_binding(binding, &workspace, STALE_BEFORE, None)
-        {
-            return Ok(finish);
-        }
-        for name in ["home", "tmp", "out", "logs"] {
-            private_dir(&self.dir.join(name))?;
-        }
-        // The Trellis-owned build tool homes a trusted scip-java run shares (#1510).
-        for dir in profiles::created_caches(&row, &prepared.declared) {
-            if let Err(error) = fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&dir)
+            });
+            let binding = match prepared_tree {
+                Ok(binding) => binding,
+                Err(error) => return Ok(self.finish_from_error(&error, None)),
+            };
+            if let Some(binding) = &binding
+                && let Some(finish) = self.check_binding(binding, &workspace, STALE_BEFORE, None)
             {
-                let error = anyhow::Error::new(error).context(format!("create {}", dir.display()));
+                return Ok(finish);
+            }
+            for name in ["home", "tmp", "out", "logs"] {
+                private_dir(&self.dir.join(name))?;
+            }
+            // The Trellis-owned build tool homes a trusted scip-java run shares (#1510).
+            for dir in profiles::created_caches(&row, &prepared.declared) {
+                if let Err(error) = fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&dir)
+                {
+                    let error =
+                        anyhow::Error::new(error).context(format!("create {}", dir.display()));
+                    return Ok(self.finish_from_error(&error, None));
+                }
+            }
+            if !command.bin_links.is_empty() {
+                worktree::write_bin_links(&self.dir, &command.bin_links)?;
+            }
+            // The build data an earlier run kept, as this run's `target/` (#1414). Any fault
+            // leaves the run cold: a failed take creates no `target/`, and the producer never
+            // starts on one that a failed take may have left.
+            let build_data = plan::build_data_key(prepared);
+            if let Some(key) = &build_data
+                && let Err(error) = self.recorder.state.take_build_data(
+                    row.target.name(),
+                    key,
+                    &self.dir.join("target"),
+                    &build_data_fault,
+                )
+            {
+                let _ = writeln_stderr(&format!("producer build data not reused: {error:#}"));
+                let target = self.dir.join("target");
+                if fs::symlink_metadata(&target).is_ok()
+                    && let Err(error) = fs::remove_dir_all(&target)
+                {
+                    return Ok(self.finish_from_error(
+                        &anyhow::Error::new(error).context("remove an uncertain build-data target"),
+                        None,
+                    ));
+                }
+            }
+
+            // The launcher the plan approved must still be the one that would run (#1528).
+            if let Err(error) = plan::recheck_launcher(
+                &prepared.settings,
+                &prepared.resolution,
+                &prepared.declared,
+                &workspace,
+            ) {
                 return Ok(self.finish_from_error(&error, None));
             }
-        }
-        if !command.bin_links.is_empty() {
-            worktree::write_bin_links(&self.dir, &command.bin_links)?;
-        }
-        // The build data an earlier run kept, as this run's `target/` (#1414). Any fault
-        // leaves the run cold: a failed take creates no `target/`, and the producer never
-        // starts on one that a failed take may have left.
-        let build_data = plan::build_data_key(prepared);
-        if let Some(key) = &build_data
-            && let Err(error) = self.recorder.state.take_build_data(
-                row.target.name(),
-                key,
-                &self.dir.join("target"),
-                &build_data_fault,
-            )
-        {
-            let _ = writeln_stderr(&format!("producer build data not reused: {error:#}"));
-            let target = self.dir.join("target");
-            if fs::symlink_metadata(&target).is_ok()
-                && let Err(error) = fs::remove_dir_all(&target)
-            {
-                return Ok(self.finish_from_error(
-                    &anyhow::Error::new(error).context("remove an uncertain build-data target"),
-                    None,
-                ));
+            if !self.transition(RunState::Running)? {
+                return Ok(self.cancel_finish(None));
             }
-        }
-
-        // The launcher the plan approved must still be the one that would run (#1528).
-        if let Err(error) = plan::recheck_launcher(
-            &prepared.settings,
-            &prepared.resolution,
-            &prepared.declared,
-            &workspace,
-        ) {
-            return Ok(self.finish_from_error(&error, None));
-        }
-        if !self.transition(RunState::Running)? {
-            return Ok(self.cancel_finish(None));
-        }
-        let spec = ProducerSpec {
-            argv: command.argv.iter().map(OsString::from).collect(),
-            cwd: if in_checkout {
-                workspace.clone()
-            } else {
-                self.dir.join("worktree")
-            },
-            env: command.env.clone(),
-            artifact: self.dir.join(ARTIFACT_PATH),
-            log_dir: Some(self.dir.join("logs")),
-        };
-        let limits = plan::effective_limits(prepared.limits);
-        let outcome = {
-            let active = self.active;
-            let recorder = &mut self.recorder;
-            let mut on_spawn = |process: &ProcessIdentity| {
-                active.control().process = Some(*process);
-                let _ = recorder.update(|record| record.process = Some(*process));
-                test_hook("TRELLIS_TEST_PRODUCER_SPAWNED_SOCKET");
+            let spec = ProducerSpec {
+                argv: command.argv.iter().map(OsString::from).collect(),
+                cwd: if in_checkout {
+                    workspace.clone()
+                } else {
+                    self.dir.join("worktree")
+                },
+                env: command.env.clone(),
+                artifact: self.dir.join(ARTIFACT_PATH),
+                log_dir: Some(self.dir.join("logs")),
             };
-            let mut hooks = Hooks {
-                spawned: Some(&mut on_spawn),
-                ..Hooks::default()
+            let mut limits = plan::effective_limits(prepared.limits);
+            limits.timeout = limits.timeout.saturating_sub(producer_time);
+            if limits.timeout.is_zero() {
+                let _ = self.recorder.state.end_producer_phase(&run_id);
+                return Ok(Finish::failed("timed_out", "timed_out"));
+            }
+            let attempt_started = Instant::now();
+            let outcome = {
+                let active = self.active;
+                let recorder = &mut self.recorder;
+                let mut on_spawn = |process: &ProcessIdentity| {
+                    active.control().process = Some(*process);
+                    let _ = recorder.update(|record| record.process = Some(*process));
+                    test_hook("TRELLIS_TEST_PRODUCER_SPAWNED_SOCKET");
+                };
+                let mut hooks = Hooks {
+                    spawned: Some(&mut on_spawn),
+                    ..Hooks::default()
+                };
+                exec::spawn_producer(&spec, &limits, &active.cancel, &mut hooks)
             };
-            exec::spawn_producer(&spec, &limits, &active.cancel, &mut hooks)
-        };
-        let started = self.active.control().process.take().is_some();
-        let outcome = match outcome {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                // A started producer whose leader could no longer be observed was not signalled.
-                if started {
-                    self.active.control().group_status = Some(GroupStatus::Unknown);
-                    let _ = self
-                        .recorder
-                        .update(|record| record.group_status = Some(GroupStatus::Unknown));
+            producer_time += attempt_started.elapsed();
+            let started = self.active.control().process.take().is_some();
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    // A started producer whose leader could no longer be observed was not signalled.
+                    if started {
+                        self.active.control().group_status = Some(GroupStatus::Unknown);
+                        let _ = self
+                            .recorder
+                            .update(|record| record.group_status = Some(GroupStatus::Unknown));
+                    }
+                    let _ = writeln_stderr(&format!("producer did not start: {error:#}"));
+                    return Ok(Finish::failed("producer_failed", "producer_failed"));
                 }
-                let _ = writeln_stderr(&format!("producer did not start: {error:#}"));
-                return Ok(Finish::failed("producer_failed", "producer_failed"));
+            };
+            let mut diagnostics = outcome.diagnostics;
+            if test_flag("TRELLIS_TEST_PRODUCER_GROUP_UNKNOWN") {
+                diagnostics.group_status = GroupStatus::Unknown;
             }
-        };
-        let mut diagnostics = outcome.diagnostics;
-        if test_flag("TRELLIS_TEST_PRODUCER_GROUP_UNKNOWN") {
-            diagnostics.group_status = GroupStatus::Unknown;
-        }
-        if test_flag("TRELLIS_TEST_PRODUCER_GROUP_EMPTY") {
-            diagnostics.group_status = GroupStatus::Empty;
-        }
-        let group_status = diagnostics.group_status;
-        self.active.control().group_status = Some(group_status);
-        let _ = self
-            .recorder
-            .update(|record| record.group_status = Some(group_status));
-        // Build data is kept for the next run when no process of the producer's group is left
-        // to write to it, and the producer either exited 0 or was cancelled (#1414, #1445):
-        // Cargo rebuilds what an interrupted build left unfinished. A failure, a timeout or a
-        // limit discards it. Whatever happens to the run afterwards, only the stage, its syncs
-        // and the commit make it reusable.
-        let ended_cleanly = match outcome.ending {
-            Ending::Cancelled => true,
-            Ending::Exited => diagnostics.exit.code == Some(0),
-            Ending::TimedOut | Ending::LimitExceeded(_) => false,
-        };
-        if let Some(key) = &build_data
-            && ended_cleanly
-            && group_status == GroupStatus::Empty
-        {
-            match self.recorder.state.stage_build_data(
-                row.target.name(),
-                key,
-                &self.dir.join("target"),
-                BUILD_DATA_MAX_BYTES,
-                &build_data_fault,
-            ) {
-                Ok(BuildDataStage::Staged(mut staged)) => {
-                    test_hook("TRELLIS_TEST_PRODUCER_BUILD_DATA_KEEP_SOCKET");
-                    if let Err(error) = staged.commit(&build_data_fault) {
+            if test_flag("TRELLIS_TEST_PRODUCER_GROUP_EMPTY") {
+                diagnostics.group_status = GroupStatus::Empty;
+            }
+            let group_status = diagnostics.group_status;
+            self.active.control().group_status = Some(group_status);
+            let _ = self
+                .recorder
+                .update(|record| record.group_status = Some(group_status));
+            // Build data is kept for the next run when no process of the producer's group is left
+            // to write to it, and the producer either exited 0 or was cancelled (#1414, #1445):
+            // Cargo rebuilds what an interrupted build left unfinished. A failure, a timeout or a
+            // limit discards it. Whatever happens to the run afterwards, only the stage, its syncs
+            // and the commit make it reusable.
+            let ended_cleanly = match outcome.ending {
+                Ending::Cancelled => true,
+                Ending::Exited => diagnostics.exit.code == Some(0),
+                Ending::TimedOut | Ending::LimitExceeded(_) => false,
+            };
+            if let Some(key) = &build_data
+                && ended_cleanly
+                && group_status == GroupStatus::Empty
+            {
+                match self.recorder.state.stage_build_data(
+                    row.target.name(),
+                    key,
+                    &self.dir.join("target"),
+                    BUILD_DATA_MAX_BYTES,
+                    &build_data_fault,
+                ) {
+                    Ok(BuildDataStage::Staged(mut staged)) => {
+                        test_hook("TRELLIS_TEST_PRODUCER_BUILD_DATA_KEEP_SOCKET");
+                        if let Err(error) = staged.commit(&build_data_fault) {
+                            let _ =
+                                writeln_stderr(&format!("producer build data not kept: {error:#}"));
+                        }
+                        // A stage that did not commit is discarded here.
+                        drop(staged);
+                    }
+                    Ok(BuildDataStage::Absent | BuildDataStage::TooLarge) => {}
+                    Err(error) => {
                         let _ = writeln_stderr(&format!("producer build data not kept: {error:#}"));
                     }
-                    // A stage that did not commit is discarded here.
-                    drop(staged);
-                }
-                Ok(BuildDataStage::Absent | BuildDataStage::TooLarge) => {}
-                Err(error) => {
-                    let _ = writeln_stderr(&format!("producer build data not kept: {error:#}"));
                 }
             }
-        }
-        // The producer phase is over, so what only it needed goes now. The log tails are in
-        // the diagnostics.
-        let _ = self.recorder.state.end_producer_phase(&run_id);
-        test_hook("TRELLIS_TEST_PRODUCER_EXITED_SOCKET");
-        match outcome.ending {
-            Ending::Cancelled => return Ok(self.cancel_finish(Some(&diagnostics))),
-            Ending::TimedOut => {
-                return Ok(Finish::failed("timed_out", "timed_out").with(&diagnostics));
+            // One owner selects the retained effort before cleanup or import. Only a successful
+            // complete v2 report can request a no-link repeat; a fatal or partial invocation
+            // cannot turn its prefix into either a successful import or a second invocation.
+            if matches!(outcome.ending, Ending::Exited)
+                && diagnostics.exit.code == Some(0)
+                && let Some(packages) = selected_packages.as_ref().filter(|p| p.active_links())
+            {
+                let report = match packages.read_link_report(&self.dir.join("out")) {
+                    Ok(report) => report,
+                    Err(error) => {
+                        let _ = self.recorder.state.end_producer_phase(&run_id);
+                        return Ok(self.finish_from_error(&error, Some(&diagnostics)));
+                    }
+                };
+                let reason = match report.links.rejected {
+                    Some(super::package_projects::v2::Rejection::Identity) => Some("identity"),
+                    Some(super::package_projects::v2::Rejection::Limit) => Some("limit"),
+                    None if !self.linked_capture_proves(&report.links.relied_on) => {
+                        Some("reliedOn")
+                    }
+                    None => None,
+                };
+                if let Some(reason) = reason {
+                    ensure!(
+                        repeat_reason.is_none(),
+                        "producer_output_invalid: repeated linked effort"
+                    );
+                    if group_status != GroupStatus::Empty {
+                        let _ = self.recorder.state.end_producer_phase(&run_id);
+                        return Ok(Finish::failed(
+                            "producer_failed",
+                            "producer_failed: link repeat requires an empty process group",
+                        )
+                        .with(&diagnostics));
+                    }
+                    if self.cancelled() {
+                        let _ = self.recorder.state.end_producer_phase(&run_id);
+                        return Ok(self.cancel_finish(Some(&diagnostics)));
+                    }
+                    let ordinary = packages.without_links()?;
+                    let summary = ordinary.summary_with_repeat(None, Some(reason));
+                    self.recorder
+                        .update(|record| record.package_projects = Some(summary))?;
+                    // The next loop rematerializes from the same bound revision and frozen
+                    // package plan. No overlay, reads, counters, report or artifact survives.
+                    for name in ["worktree", "producer-config", "out", "home", "tmp", "logs"] {
+                        let path = self.dir.join(name);
+                        match fs::remove_dir_all(&path) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    selected_packages = Some(ordinary);
+                    repeat_reason = Some(reason);
+                    continue;
+                }
+                self.recorder.record.package_projects = Some(packages.linked_summary(&report));
             }
-            Ending::LimitExceeded(kind) => {
-                return Ok(Finish::failed(
-                    "limit_exceeded",
-                    format!("limit_exceeded: {}", kind.reason()),
-                )
-                .with(&diagnostics));
-            }
-            Ending::Exited => {}
-        }
-        let exit = diagnostics.exit.code;
-        let packages = prepared
-            .package_projects
-            .as_ref()
-            .filter(|packages| packages.has_candidates());
-        // Only a normal exit 1 can describe a completed empty wrapper run. Its bounded,
-        // failure-specific report updates diagnostics, never admission or the failure code.
-        if exit == Some(1)
-            && let Some(packages) = packages
-            && let Ok(report) = packages.read_empty_failure_report(&self.dir.join("out"))
-        {
-            let summary = packages.summary(Some(&report));
-            self.recorder
-                .update(|record| record.package_projects = Some(summary))?;
-        }
-        // A package wrapper is never a permissive stock run: even a document-bearing
-        // partial artifact is unusable after a failure or without the final complete report.
-        if !exit.is_some_and(|code| profiles::exit_writes_index(&row, code))
-            || (packages.is_some() && exit != Some(0))
-        {
-            let code = if failure::node_heap_exhausted(&self.active.producer, &diagnostics) {
-                format!("producer_failed: {}", failure::NODE_HEAP_EXHAUSTED)
-            } else if failure::build_tool_busy(&self.active.producer, &diagnostics) {
-                format!("producer_failed: {}", failure::BUILD_TOOL_BUSY)
-            } else {
-                "producer_failed".to_owned()
-            };
-            return Ok(Finish::failed("producer_failed", code).with(&diagnostics));
-        }
-        if let Some(packages) = packages {
-            let report = match packages.read_report(&self.dir.join("out")) {
-                Ok(report) => report,
-                Err(error) => {
+            // The producer phase is over, so what only it needed goes now. The log tails are in
+            // the diagnostics.
+            let _ = self.recorder.state.end_producer_phase(&run_id);
+            test_hook("TRELLIS_TEST_PRODUCER_EXITED_SOCKET");
+            match outcome.ending {
+                Ending::Cancelled => return Ok(self.cancel_finish(Some(&diagnostics))),
+                Ending::TimedOut => {
+                    return Ok(Finish::failed("timed_out", "timed_out").with(&diagnostics));
+                }
+                Ending::LimitExceeded(kind) => {
                     return Ok(Finish::failed(
-                        "producer_output_invalid",
-                        format!("producer_output_invalid: package report: {error}"),
+                        "limit_exceeded",
+                        format!("limit_exceeded: {}", kind.reason()),
                     )
                     .with(&diagnostics));
                 }
-            };
-            self.recorder.record.package_projects = Some(packages.summary(Some(&report)));
-        }
+                Ending::Exited => {}
+            }
+            let exit = diagnostics.exit.code;
+            let packages = selected_packages
+                .as_ref()
+                .filter(|packages| packages.uses_wrapper());
+            // Only a normal exit 1 can describe a completed empty wrapper run. Its bounded,
+            // failure-specific report updates diagnostics, never admission or the failure code.
+            if exit == Some(1)
+                && let Some(packages) = packages.filter(|p| !p.active_links())
+                && let Ok(report) = packages.read_empty_failure_report(&self.dir.join("out"))
+            {
+                let summary = packages.summary_with_repeat(Some(&report), repeat_reason);
+                self.recorder
+                    .update(|record| record.package_projects = Some(summary))?;
+            }
+            // A package wrapper is never a permissive stock run: even a document-bearing
+            // partial artifact is unusable after a failure or without the final complete report.
+            if !exit.is_some_and(|code| profiles::exit_writes_index(&row, code))
+                || (packages.is_some() && exit != Some(0))
+            {
+                let code = if failure::node_heap_exhausted(&self.active.producer, &diagnostics) {
+                    format!("producer_failed: {}", failure::NODE_HEAP_EXHAUSTED)
+                } else if failure::build_tool_busy(&self.active.producer, &diagnostics) {
+                    format!("producer_failed: {}", failure::BUILD_TOOL_BUSY)
+                } else {
+                    "producer_failed".to_owned()
+                };
+                return Ok(Finish::failed("producer_failed", code).with(&diagnostics));
+            }
+            if let Some(packages) = packages.filter(|p| !p.active_links()) {
+                let report = match packages.read_report(&self.dir.join("out")) {
+                    Ok(report) => report,
+                    Err(error) => {
+                        return Ok(Finish::failed(
+                            "producer_output_invalid",
+                            format!("producer_output_invalid: package report: {error}"),
+                        )
+                        .with(&diagnostics));
+                    }
+                };
+                self.recorder.record.package_projects =
+                    Some(packages.summary_with_repeat(Some(&report), repeat_reason));
+            }
+            break (diagnostics, binding, group_status, exit);
+        };
+        let packages = selected_packages.as_ref().filter(|p| p.uses_wrapper());
         let artifact = self.dir.join(ARTIFACT_PATH);
         let artifact_present = fs::symlink_metadata(&artifact).is_ok_and(|meta| meta.is_file());
         // A non-zero exit that writes an index (Pyrefly's type errors, #1506) is a success
@@ -1148,6 +1223,32 @@ impl Run<'_> {
             return Ok(self.finish_from_error(&error, produced.diagnostics.as_ref()));
         }
         self.publish(produced)
+    }
+
+    /// A new capture is proof only when its full header matches the frozen native revision.
+    /// Failure to admit or match it is an unproved miss, never authority to import links.
+    fn linked_capture_proves(
+        &self,
+        relied_on: &[(String, super::package_projects::v2::PathKind)],
+    ) -> bool {
+        if relied_on.is_empty() {
+            return true;
+        }
+        let proof = (|| -> Result<bool> {
+            let store = self.ctx.store;
+            let Some(options) = store.recorded_index_options()? else {
+                return Ok(false);
+            };
+            let capture = crate::capture::Capture::admit(&options, &self.active.cancel, &|_| {})?;
+            super::yarn_links::check_relied_on_for_basis(
+                &capture,
+                Path::new(store.workspace_root()),
+                &self.prepared.basis.root_id,
+                &self.prepared.basis.source_revision,
+                relied_on,
+            )
+        })();
+        proof.unwrap_or(false)
     }
 
     /// `None` while `workspace` still holds the captured tree `binding`; otherwise the run

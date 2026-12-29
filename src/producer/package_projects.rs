@@ -266,6 +266,7 @@ fn skipped(path: &str, reason: SkipReason, detail: impl AsRef<str>) -> SkippedPa
 
 /// Prepare only package inputs. The caller retains the authored rules unchanged and stages
 /// these frozen additions separately for installation after the authored phase.
+#[cfg(test)]
 pub(crate) fn prepare(
     inputs: &RetainedInputs,
     authored_rules: &Rules,
@@ -275,8 +276,76 @@ pub(crate) fn prepare(
     producer_version: &str,
     preparation: &mut Preparation<'_>,
 ) -> Result<Plan> {
-    (preparation.check)()?;
+    let members = membership(inputs, preparation.check)?;
+    prepare_with_members(
+        inputs,
+        authored_rules,
+        project,
+        references,
+        workspace,
+        producer_version,
+        preparation,
+        members,
+    )
+}
+
+/// The common, version-independent ownership inventory. Link settings do not prepare overlays
+/// or depend on the producer's requested languages.
+pub(crate) fn membership(
+    inputs: &RetainedInputs,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Plan> {
     let mut plan = Plan::default();
+    let manifests: Vec<_> = inputs
+        .config
+        .iter()
+        .chain(&inputs.dependencies)
+        .map(|file| Manifest {
+            path: &file.path,
+            bytes: Some(&file.bytes),
+        })
+        .collect();
+    let mut work = Work::new(REFERENCE_CEILING);
+    let mut inventory = match inventory::members(&manifests, &mut work, &mut || check()) {
+        Ok(None) => return Ok(plan),
+        Ok(Some(Declaration::Members(inventory))) => inventory,
+        Err(error) if !error.to_string().starts_with("bounded_work:") => return Err(error),
+        Ok(Some(Declaration::Unreadable)) | Err(_) => {
+            plan.reason = Some("workspace declaration cannot be read".into());
+            return Ok(plan);
+        }
+    };
+    let mut members = BTreeSet::new();
+    loop {
+        match inventory.next(&mut work, &mut || check()) {
+            Ok(Some(member)) => {
+                members.insert(member.dir.to_owned());
+            }
+            Ok(None) => break,
+            Err(error) if !error.to_string().starts_with("bounded_work:") => return Err(error),
+            Err(_) => {
+                plan.reason =
+                    Some("workspace declaration cannot be read within its work bound".into());
+                return Ok(plan);
+            }
+        }
+    }
+    plan.members = members.into_iter().collect();
+    Ok(plan)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_with_members(
+    inputs: &RetainedInputs,
+    authored_rules: &Rules,
+    project: &Setting,
+    references: &Setting,
+    workspace: &Path,
+    producer_version: &str,
+    preparation: &mut Preparation<'_>,
+    mut plan: Plan,
+) -> Result<Plan> {
+    (preparation.check)()?;
     let selected = project
         .value
         .as_str()
@@ -284,9 +353,10 @@ pub(crate) fn prepare(
     if project.name != "typescript.project"
         || !selected.is_some_and(|path| inputs.config.iter().any(|file| file.path == path))
     {
-        return Ok(plan);
+        return Ok(Plan::default());
     }
     if producer_version != "0.4.0" {
+        plan = Plan::default();
         plan.reason = Some("package projects require scip-typescript 0.4.0".into());
         return Ok(plan);
     }
@@ -302,41 +372,6 @@ pub(crate) fn prepare(
         plan.reason = Some("workspace declaration cannot be read".into());
         return Ok(plan);
     }
-    let manifests: Vec<_> = inputs
-        .config
-        .iter()
-        .chain(&inputs.dependencies)
-        .map(|file| Manifest {
-            path: &file.path,
-            bytes: Some(&file.bytes),
-        })
-        .collect();
-    let mut work = Work::new(REFERENCE_CEILING);
-    let mut inventory = match inventory::members(&manifests, &mut work, &mut preparation.check) {
-        Ok(None) => return Ok(plan),
-        Ok(Some(Declaration::Members(inventory))) => inventory,
-        Err(error) if !error.to_string().starts_with("bounded_work:") => return Err(error),
-        Ok(Some(Declaration::Unreadable)) | Err(_) => {
-            plan.reason = Some("workspace declaration cannot be read".into());
-            return Ok(plan);
-        }
-    };
-    let mut members = BTreeSet::new();
-    loop {
-        match inventory.next(&mut work, &mut preparation.check) {
-            Ok(Some(member)) => {
-                members.insert(member.dir.to_owned());
-            }
-            Ok(None) => break,
-            Err(error) if !error.to_string().starts_with("bounded_work:") => return Err(error),
-            Err(_) => {
-                plan.reason =
-                    Some("workspace declaration cannot be read within its work bound".into());
-                return Ok(plan);
-            }
-        }
-    }
-    plan.members = members.into_iter().collect();
     plan.configs = inputs
         .config
         .iter()

@@ -452,7 +452,12 @@ pub(crate) fn settings_sha256(settings: &[Setting]) -> String {
         // This is a planning/report setting, not a compiler setting or an approval input.
         // In particular, an installed preset edit cannot turn derived settings into an
         // operator override or make the automatic owner due.
-        .filter(|setting| setting.name != worktree::PACKAGE_SETTING)
+        .filter(|setting| {
+            !matches!(
+                setting.name,
+                worktree::PACKAGE_SETTING | worktree::LINK_SETTING
+            )
+        })
         .map(|setting| json!({"name": setting.name, "value": setting.value}))
         .collect();
     hex::encode(Sha256::digest(canonical(&Value::Array(effective))))
@@ -463,7 +468,7 @@ pub(crate) fn settings_sha256(settings: &[Setting]) -> String {
 /// inventory: the document paths shape a run's generated files, never its settings.
 pub(crate) fn derived_settings_sha256(store: &Store, pin: IndexPin, row: Row) -> Result<String> {
     let inputs = store.with_native_reader(pin, |reader| RetainedInputs::read(reader))?;
-    let settings = settings_for(
+    let mut settings = settings_for(
         row,
         &mut profiles::rules(&row),
         &inputs,
@@ -471,7 +476,24 @@ pub(crate) fn derived_settings_sha256(store: &Store, pin: IndexPin, row: Row) ->
         Path::new(store.workspace_root()),
         &Overrides::default(),
     )?;
+    if row.target == Target::Real(ProducerName::ScipTypescript) {
+        let basis = store.with_native_reader(pin, super::yarn_links::Basis::read)?;
+        let members = super::package_projects::membership(&inputs, &mut || Ok(()))?;
+        settings.push(link_setting(super::yarn_links::workspace_link_settings(
+            &basis.inputs(Path::new(store.workspace_root()), &members),
+        ))?);
+    }
     Ok(settings_sha256(&settings))
+}
+
+fn link_setting(value: super::yarn_links::WorkspaceLinkSettings) -> Result<Setting> {
+    Ok(Setting {
+        name: worktree::LINK_SETTING,
+        value: serde_json::to_value(value)?,
+        source: super::settings::Source::Project,
+        from: Vec::new(),
+        detail: "captured workspace inputs and allowed Yarn settings".into(),
+    })
 }
 
 /// The key of a run's kept build data (#1414), or `None` for a producer that keeps none: the
@@ -661,7 +683,13 @@ pub(crate) fn prepare_with_check(
         &request.settings,
     )?;
     let package_projects = if target == Target::Real(ProducerName::ScipTypescript) {
-        let packages = PackageInputs::new(super::package_projects::prepare(
+        let members = super::package_projects::membership(&basis.inputs, check)?;
+        let link_basis = store.with_native_reader(baseline, super::yarn_links::Basis::read)?;
+        let built = super::yarn_links::build_workspace_links(
+            &link_basis.inputs(Path::new(store.workspace_root()), &members),
+        );
+        let link_members = members.members.clone();
+        let mut packages = PackageInputs::new(super::package_projects::prepare_with_members(
             &basis.inputs,
             &rules,
             &settings[0],
@@ -672,10 +700,31 @@ pub(crate) fn prepare_with_check(
                 scripts: &basis.requested_paths,
                 check,
             },
+            members,
         )?)?;
+        let reason = if built.links.is_none() {
+            None
+        } else if resolution.verification.observed != "0.4.0" {
+            Some("producerVersion")
+        } else if detect::scip_typescript_compiler(&resolution.launcher).as_deref() != Some("5.9.3")
+        {
+            Some("typescriptVersion")
+        } else {
+            None
+        };
+        packages.select_links(
+            built.links.filter(|_| reason.is_none()),
+            reason,
+            link_members,
+        )?;
+        settings.push(link_setting(built.settings)?);
+        let mut package_setting = packages.plan.setting_value();
+        if packages.active_links() {
+            package_setting["workspaceLinksActive"] = json!(true);
+        }
         settings.push(Setting {
             name: worktree::PACKAGE_SETTING,
-            value: packages.plan.setting_value(),
+            value: package_setting,
             source: super::settings::Source::Project,
             from: Vec::new(),
             detail: "captured workspace declarations and package configs".into(),
@@ -735,6 +784,135 @@ fn last_run(record: &RunRecord) -> Value {
         "groupStatus": record.group_status,
         "failure": record.failure,
     })
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod workspace_link_settings_tests {
+    use super::*;
+    use crate::{
+        capture::Capture,
+        indexer::{IndexOptions, index_workspace_bundle},
+        model::CancelFlag,
+    };
+    use std::fs;
+
+    fn indexed() -> (tempfile::TempDir, tempfile::TempDir, Store) {
+        let state = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        for (path, text) in [
+            ("package.json", r#"{"name":"root","workspaces":["a","b"]}"#),
+            ("tsconfig.json", r#"{"files":["a/use.ts"]}"#),
+            (
+                "a/package.json",
+                r#"{"name":"a","dependencies":{"b":"workspace:*"}}"#,
+            ),
+            (
+                "a/use.ts",
+                "import {who} from 'b'; export function use(){ return who(); }\n",
+            ),
+            (
+                "b/package.json",
+                r#"{"name":"b","version":"1.0.0","main":"index.ts"}"#,
+            ),
+            ("b/index.ts", "export function who(){ return 1; }\n"),
+            (".yarnrc.yml", "nodeLinker: node-modules\n"),
+            (
+                "yarn.lock",
+                "__metadata:\n  version: 10\n\n\"a@workspace:a\":\n  resolution: \"a@workspace:a\"\n  dependencies:\n    b: \"workspace:*\"\n\n\"b@workspace:*, b@workspace:b\":\n  resolution: \"b@workspace:b\"\n",
+            ),
+        ] {
+            let path = workspace.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let root = fs::canonicalize(workspace.path()).unwrap();
+        let store = crate::testing::retry_admission(|| Store::open_for_tests(state.path(), &root));
+        let cancel = CancelFlag::default();
+        let (graph, native, capture) =
+            index_workspace_bundle(&IndexOptions::new(root), store.root_id(), &cancel, |_| {})
+                .unwrap();
+        let leader = store.publication_for_tests().unwrap();
+        let expected = store.index_baseline().unwrap();
+        store
+            .publish_native(&graph, &capture, &native, &leader, expected, &cancel)
+            .unwrap();
+        (state, workspace, store)
+    }
+
+    #[test]
+    fn manual_and_automatic_workspace_settings_share_inputs() {
+        let (_state, _workspace, store) = indexed();
+        let pin = store.index_baseline().unwrap();
+        let row = profiles::row(
+            Target::Real(ProducerName::ScipTypescript),
+            TrustProfile::Restricted,
+        )
+        .unwrap();
+        let digest = derived_settings_sha256(&store, pin, row).unwrap();
+        let common = store
+            .with_native_reader(pin, super::super::yarn_links::Basis::read)
+            .unwrap();
+        for languages in [&["typescript"][..], &["rust"][..], &[][..]] {
+            let basis = store
+                .with_native_reader(pin, |reader| read_basis(reader, languages))
+                .unwrap();
+            let members =
+                super::super::package_projects::membership(&basis.inputs, &mut || Ok(())).unwrap();
+            let inputs = common.inputs(Path::new(store.workspace_root()), &members);
+            let built = super::super::yarn_links::build_workspace_links(&inputs);
+            assert!(built.links.is_some());
+            assert_eq!(
+                built.settings,
+                super::super::yarn_links::workspace_link_settings(&inputs)
+            );
+            let mut settings = settings_for(
+                row,
+                &mut profiles::rules(&row),
+                &basis.inputs,
+                &basis.requested_paths,
+                Path::new(store.workspace_root()),
+                &Overrides::default(),
+            )
+            .unwrap();
+            settings.push(link_setting(built.settings).unwrap());
+            assert_eq!(settings_sha256(&settings), digest);
+        }
+    }
+
+    #[test]
+    fn a_capture_from_another_revision_cannot_prove_a_relied_on_miss() {
+        let (_state, _workspace, store) = indexed();
+        let pin = store.index_baseline().unwrap();
+        let basis = store
+            .with_native_reader(pin, |reader| read_basis(reader, &["typescript"]))
+            .unwrap();
+        let options = store.recorded_index_options().unwrap().unwrap();
+        let prove = |capture: &Capture| {
+            super::super::yarn_links::check_relied_on_for_basis(
+                capture,
+                Path::new(store.workspace_root()),
+                &basis.root_id,
+                &basis.source_revision,
+                &[(
+                    "generated/missing".into(),
+                    super::super::package_projects::v2::PathKind::Folder,
+                )],
+            )
+            .unwrap()
+        };
+        let capture = Capture::admit(&options, &CancelFlag::default(), &|_| {}).unwrap();
+        assert!(prove(&capture));
+        fs::write(
+            Path::new(store.workspace_root()).join("b/index.ts"),
+            "export function who(){ return 2; }\n",
+        )
+        .unwrap();
+        let changed = Capture::admit(&options, &CancelFlag::default(), &|_| {}).unwrap();
+        assert!(
+            !prove(&changed),
+            "an unrelated source edit must invalidate the capture proof"
+        );
+    }
 }
 
 /// `restricted` or `trusted` when the newest run of the producer imported

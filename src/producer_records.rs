@@ -110,6 +110,43 @@ pub struct PackageProjectsSummary {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_links: Option<WorkspaceLinksSummary>,
+}
+
+/// Link counts belong to the retained effort. Whole-run repeats and package retries are
+/// deliberately separate; only the first twenty refused decisions are projected.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkspaceLinksSummary {
+    pub bound: u64,
+    pub projects_without: u64,
+    pub refused_totals: std::collections::BTreeMap<WorkspaceLinkRefusalReason, u64>,
+    pub refused: Vec<(WorkspaceLinkRefusalReason, String, String, u64)>,
+    pub without_links: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkspaceLinkRefusalReason {
+    BaseUrl,
+    Boundary,
+    Ignored,
+    ImportText,
+    Imports,
+    NotSingle,
+    NotThroughMember,
+    OtherPackageMiss,
+    OutsideMember,
+    Paths,
+    PreserveSymlinks,
+    Symlink,
+    Uncaptured,
+    Undeclared,
 }
 
 /// One of the first twenty package skips, sorted by path; detail is at most 200 characters.

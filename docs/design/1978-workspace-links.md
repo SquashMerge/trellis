@@ -108,7 +108,7 @@ Plugins don't stop the table.
 4. A plugin with `afterAllInstalled` doesn't stop the table; the limit is documented.
 5. `packageExtensions`: entries for other packages keep the table; one that names a member, as target or as added dependency, and one that can't be read, stop it. Each reason in L1–L7 has a fixture without a pair, and the report names the reason. Among them: an `@types` package for a member in TypeScript, an alias under the name and under its `@types` name, and a name that is only a peer. An unreadable manifest of a member without JavaScript doesn't stop the table.
 6. A mapping whose first target is an unignored, missing folder still binds; an ignored one doesn't.
-7. **A run without a table has today's argv, generated files and output, byte for byte.** With a table that names nothing imported, the output is also the same bytes (shown on another public Yarn workspace with an earlier guard).
+7. Without a workspace-link table, argv, generated settings, any v1 table, output, and package report stay byte-for-byte the same as under #1873; the Trellis-owned driver may change with Trellis, and `planSha256` binds its bytes. With a table that names nothing imported, the output is also the same bytes (shown on another public Yarn workspace with an earlier guard).
 8. Another TypeScript or scip-typescript version: as 7, with the reason.
 9. With a supplied preset in the root's `node_modules`, a `.js` file of a declared member binds; with another package of that name in the lockfile it doesn't. A member that shares name and version with another captured folder gets no link, also for imports in the root project.
     `x_types.gen` and `index.web` bind to their `.ts` and `.tsx` files; an ignored folder of that name blocks them. `@scope/pkg/` binds like `@scope/pkg` where TypeScript itself resolves it. An existing file doesn't fail the check of a folder. A relied-on path that fails the check leads to one repeat without the table.
@@ -125,6 +125,13 @@ Plugins don't stop the table.
 18. A project with links that nothing imports is still a full batch run (documented cost).
 19. A `tsconfig.json` that belongs to no member isn't in the table. Its presence doesn't make the driver refuse the table, and authored projects still use it if their own configuration references it.
 20. `#target` with a list in `imports` gets no link: another member first, an outside package first, and the linked member first. A miss of any other name below a `node_modules` folder refuses the link, also in a checkout without that folder.
+
+## Semantic answer version
+
+Slice 4 uses MCP `toolVersion` **97**, assigned for this merge batch. Workspace links can
+change imported call targets, without changing the semantic join, database schema **67**,
+or native producer version **native-v23**. This version statement does not amend the
+ratified workspace-link contract.
 
 ## Slice 0: the table's second version
 

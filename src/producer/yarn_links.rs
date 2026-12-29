@@ -126,21 +126,84 @@ pub(crate) struct WorkspaceLinkSettings {
 }
 
 pub(crate) struct BuiltLinks {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the link table is consumed in slice 4")
-    )]
     pub links: Option<Links>,
     pub settings: WorkspaceLinkSettings,
 }
 
 /// Version admission is deliberately separate: automatic settings have no resolved TS version.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "workspace link settings are wired in slice 4")
-)]
 pub(crate) fn workspace_link_settings(inputs: &Inputs<'_>) -> WorkspaceLinkSettings {
     build_workspace_links(inputs).settings
+}
+
+/// Common retained inputs for manual and automatic planning. In particular, absent component
+/// entries are not confused with present files omitted from a producer's controlled copy.
+pub(crate) struct Basis {
+    captured: BTreeMap<String, Option<Vec<u8>>>,
+    paths: BTreeSet<String>,
+    ignore: Vec<(String, Vec<String>)>,
+    not_captured: Vec<String>,
+}
+
+impl Basis {
+    pub(crate) fn read(reader: &crate::store::NativeReader<'_>) -> anyhow::Result<Self> {
+        use super::worktree::RetainedSource;
+        let mut basis = Self {
+            captured: BTreeMap::new(),
+            paths: BTreeSet::new(),
+            ignore: Vec::new(),
+            not_captured: Vec::new(),
+        };
+        let (config, dependencies) = reader.components()?;
+        for entry in config.iter().chain(&dependencies) {
+            let Some(path) = entry["path"].as_str() else {
+                continue;
+            };
+            let bytes = entry["bytes"].as_str().map(hex::decode).transpose()?;
+            if entry["type"] == "present" && bytes.is_none() {
+                basis.not_captured.push(path.to_owned());
+            }
+            basis.captured.entry(path.to_owned()).or_insert(bytes);
+        }
+        for (path, bytes) in &basis.captured {
+            if matches!(path.rsplit('/').next(), Some(".gitignore" | ".ignore"))
+                && let Some(bytes) = bytes
+            {
+                if let Ok(text) = std::str::from_utf8(bytes) {
+                    let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+                    basis
+                        .ignore
+                        .push((folder.to_owned(), text.lines().map(str::to_owned).collect()));
+                } else {
+                    basis.not_captured.push(path.clone());
+                }
+            }
+        }
+        // Merge both ignore files per directory without dropping line order or duplicates.
+        let mut ignore: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (folder, lines) in basis.ignore {
+            ignore.entry(folder).or_default().extend(lines);
+        }
+        basis.ignore = ignore.into_iter().collect();
+        let mut inventory = reader.inventory()?;
+        while let Some(document) = inventory.next_document()? {
+            basis.paths.insert(document.key.path);
+        }
+        basis.not_captured.sort();
+        basis.not_captured.dedup();
+        Ok(basis)
+    }
+
+    pub(crate) fn inputs<'a>(&'a self, checkout: &'a Path, packages: &'a Plan) -> Inputs<'a> {
+        Inputs {
+            checkout,
+            packages,
+            captured: &self.captured,
+            paths: &self.paths,
+            ignore: &self.ignore,
+            symlinks: &[],
+            not_captured: &self.not_captured,
+        }
+    }
 }
 
 pub(crate) fn build_workspace_links(inputs: &Inputs<'_>) -> BuiltLinks {
@@ -230,12 +293,19 @@ fn relative_path(path: &str, root: bool) -> bool {
 
 /// L8 checks only checkout-local misses. L7a's installed-package slots are never
 /// proved by checkout absence, even when no node_modules directory exists.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "relied-on verification is wired in slice 4")
-)]
 pub(crate) fn check_relied_on(capture: &Capture, relied_on: &[(String, PathKind)]) -> bool {
     check_relied_on_with_limit(capture, relied_on, MAX_RELIED_ON)
+}
+
+pub(crate) fn check_relied_on_for_basis(
+    capture: &Capture,
+    root: &Path,
+    root_id: &str,
+    source_revision: &str,
+    relied_on: &[(String, PathKind)],
+) -> anyhow::Result<bool> {
+    let (_, revision) = crate::native_evidence::captured_revision_header(capture, root, root_id)?;
+    Ok(revision.id == source_revision && check_relied_on(capture, relied_on))
 }
 
 fn check_relied_on_with_limit(
@@ -952,6 +1022,56 @@ fn entry_count(links: &Links) -> usize {
             .sum::<usize>()
 }
 
+/// The lock names workspace folders even when capture had no script below them. Apply the
+/// existing declaration matcher to those names, solely to read their plan-time settings;
+/// they are never added to package ownership, candidates, importers or link targets.
+fn source_free_members(inputs: &Inputs<'_>, lock: &Lock) -> Result<Vec<String>, ReasonCode> {
+    use crate::js_workspace_inventory::{self as inventory, Declaration, Manifest};
+    use crate::references::work::{REFERENCE_CEILING, Work};
+    let paths: Vec<_> = lock
+        .importers
+        .keys()
+        .filter(|dir| {
+            !dir.is_empty()
+                && inputs.packages.members.binary_search(dir).is_err()
+                && !inputs.captured.contains_key(&format!("{dir}/package.json"))
+        })
+        .map(|dir| format!("{dir}/package.json"))
+        .collect();
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut manifests: Vec<_> = inputs
+        .captured
+        .iter()
+        .filter(|(path, _)| matches!(path.as_str(), "package.json" | "pnpm-workspace.yaml"))
+        .map(|(path, bytes)| Manifest {
+            path,
+            bytes: bytes.as_deref(),
+        })
+        .collect();
+    manifests.extend(paths.iter().map(|path| Manifest { path, bytes: None }));
+    let mut work = Work::new(REFERENCE_CEILING);
+    let Some(declaration) = inventory::members(&manifests, &mut work, &mut || Ok(()))
+        .map_err(|_| ReasonCode::MemberManifestUnreadable)?
+    else {
+        return Ok(Vec::new());
+    };
+    let Declaration::Members(mut members) = declaration else {
+        return Err(ReasonCode::MemberManifestUnreadable);
+    };
+    let mut result = Vec::new();
+    while let Some(member) = members
+        .next(&mut work, &mut || Ok(()))
+        .map_err(|_| ReasonCode::MemberManifestUnreadable)?
+    {
+        if member.bytes.is_none() {
+            result.push(member.dir.to_owned());
+        }
+    }
+    Ok(result)
+}
+
 fn build(inputs: &Inputs<'_>, settings: &mut WorkspaceLinkSettings) -> Result<Links, ReasonCode> {
     use ReasonCode::*;
     let root = captured(inputs, "package.json")
@@ -1007,6 +1127,22 @@ fn build(inputs: &Inputs<'_>, settings: &mut WorkspaceLinkSettings) -> Result<Li
                 }
                 None => hoisting = true,
             }
+        }
+    }
+    for member in source_free_members(inputs, &lock)? {
+        let path = format!("{member}/package.json");
+        let bytes = checkout_file(inputs.checkout, &path, MAX_MANIFEST_BYTES.min(budget));
+        if let Some(bytes) = &bytes {
+            budget -= bytes.len();
+        }
+        match bytes.as_deref().and_then(manifest) {
+            Some(value) => {
+                hoisting |= has_hoisting(&value);
+                if let Some(name) = text(&value, "name") {
+                    settings_names.insert(name.to_ascii_lowercase());
+                }
+            }
+            None => hoisting = true,
         }
     }
     let boundary_files = [
@@ -1294,6 +1430,116 @@ fn types_name(name: &str) -> String {
         "@types/{}",
         name.strip_prefix('@').unwrap_or(name).replace('/', "__")
     )
+}
+
+#[cfg(test)]
+mod planning_tests {
+    use super::*;
+    use crate::producer::{
+        ProducerName, TrustProfile,
+        package_projects::{self, Preparation},
+        profiles::{self, Target},
+        settings::{Setting, Source},
+        worktree::{PackageInputs, RetainedInputs, RootInput},
+    };
+    use serde_json::json;
+    use std::{fs, time::Instant};
+
+    #[test]
+    #[ignore = "observed debug timing: setup excluded, no scheduling-sensitive duration assertion"]
+    fn plan_256_candidates_10000_scripts_with_workspace_table() {
+        let checkout = tempfile::tempdir().unwrap();
+        fs::write(
+            checkout.path().join(".yarnrc.yml"),
+            "nodeLinker: node-modules\n",
+        )
+        .unwrap();
+        let mut inputs = RetainedInputs::default();
+        let mut captured = BTreeMap::new();
+        let mut add = |path: String, value: Value| {
+            let bytes = serde_json::to_vec(&value).unwrap();
+            captured.insert(path.clone(), Some(bytes.clone()));
+            inputs.config.push(RootInput { path, bytes });
+        };
+        add(
+            "package.json".into(),
+            json!({"name":"root","workspaces":["packages/*"]}),
+        );
+        add("tsconfig.json".into(), json!({"files":["root.ts"]}));
+        let mut lock = String::from("__metadata:\n  version: 10\n\n");
+        let mut scripts = vec!["root.ts".to_owned()];
+        for n in 0..256 {
+            let dir = format!("packages/p{n:03}");
+            fs::create_dir_all(checkout.path().join(&dir)).unwrap();
+            add(
+                format!("{dir}/package.json"),
+                json!({"name":format!("@test/p{n:03}"),"version":"1.0.0"}),
+            );
+            add(format!("{dir}/tsconfig.json"), json!({"include":["src"]}));
+            lock.push_str(&format!("\"@test/p{n:03}@workspace:{dir}\":\n  resolution: \"@test/p{n:03}@workspace:{dir}\"\n\n"));
+        }
+        for n in 0..9999 {
+            scripts.push(format!("packages/p{:03}/src/f{n:05}.ts", n % 256));
+        }
+        scripts.sort();
+        captured.insert("yarn.lock".into(), Some(lock.into_bytes()));
+        let paths = scripts.iter().cloned().collect();
+        let row = profiles::row(
+            Target::Real(ProducerName::ScipTypescript),
+            TrustProfile::Restricted,
+        )
+        .unwrap();
+        let rules = profiles::rules(&row);
+        let project = Setting {
+            name: "typescript.project",
+            value: json!("tsconfig.json"),
+            source: Source::Project,
+            from: Vec::new(),
+            detail: String::new(),
+        };
+        let references = Setting {
+            name: "typescript.projectReferences",
+            value: json!([]),
+            source: Source::Project,
+            from: Vec::new(),
+            detail: String::new(),
+        };
+        let started = Instant::now();
+        let members = package_projects::membership(&inputs, &mut || Ok(())).unwrap();
+        let built = build_workspace_links(&Inputs {
+            checkout: checkout.path(),
+            packages: &members,
+            captured: &captured,
+            paths: &paths,
+            ignore: &[],
+            symlinks: &[],
+            not_captured: &[],
+        });
+        let plan = package_projects::prepare_with_members(
+            &inputs,
+            &rules,
+            &project,
+            &references,
+            checkout.path(),
+            "0.4.0",
+            &mut Preparation {
+                scripts: &scripts,
+                check: &mut || Ok(()),
+            },
+            members,
+        )
+        .unwrap();
+        let mut packages = PackageInputs::new(plan).unwrap();
+        let members = packages.plan.members.clone();
+        packages.select_links(built.links, None, members).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(packages.plan.candidates.len(), 256);
+        assert_eq!(scripts.len(), 10_000);
+        assert!(packages.active_links());
+        println!(
+            "workspace-link planning: 256 candidate packages, 10000 scripts, table and serialization included, setup excluded: {elapsed:?}"
+        );
+    }
 }
 
 #[cfg(test)]

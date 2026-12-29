@@ -413,9 +413,17 @@ struct Package {
 /// `package.json` of `dir`: no-follow, at most 1 MiB, closed parse of `name`
 /// and `version`. Anything else is not a package manifest.
 fn read_package(dir: &Path) -> Option<Package> {
+    let value = package_manifest(dir)?;
+    Some(Package {
+        name: value.get("name")?.as_str()?.to_owned(),
+        version: value.get("version")?.as_str()?.to_owned(),
+    })
+}
+
+fn package_manifest(dir: &Path) -> Option<serde_json::Value> {
     let file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(dir.join("package.json"))
         .ok()?;
     if !file.metadata().ok()?.is_file() {
@@ -428,11 +436,7 @@ fn read_package(dir: &Path) -> Option<Package> {
     if bytes.len() as u64 > MAX_PACKAGE_JSON_BYTES {
         return None;
     }
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    Some(Package {
-        name: value.get("name")?.as_str()?.to_owned(),
-        version: value.get("version")?.as_str()?.to_owned(),
-    })
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// The installed scip-typescript package directory a verified launcher belongs to: the nearest
@@ -451,6 +455,41 @@ pub fn scip_typescript_package(launcher: &Path) -> Option<PathBuf> {
                 && read_package(dir).is_some_and(|package| package.name == wanted)
         })
         .map(Path::to_path_buf)
+}
+
+/// Resolve the producer's own TypeScript manifest without executing either package. This is
+/// Node's package-local ancestor search for the published layout used by the batch driver.
+/// A nearer unreadable package shadows all outer copies, just as it does at execution.
+pub(crate) fn scip_typescript_compiler(launcher: &Path) -> Option<String> {
+    scip_typescript_package(launcher)?;
+    for dir in launcher.parent()?.ancestors().take(PACKAGE_ANCESTORS) {
+        if dir.file_name().is_some_and(|name| name == "node_modules") {
+            continue;
+        }
+        let candidate = dir.join("node_modules/typescript");
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => {
+                let directory = fs::canonicalize(candidate).ok()?;
+                if !directory.join("lib/typescript.js").is_file() {
+                    return None;
+                }
+                let installed = package_manifest(&directory)?;
+                if installed.get("exports").is_some()
+                    || !matches!(
+                        installed["main"].as_str(),
+                        Some("./lib/typescript.js" | "lib/typescript.js")
+                    )
+                    || installed["name"] != "typescript"
+                {
+                    return None;
+                }
+                return installed["version"].as_str().map(str::to_owned);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 fn is_native_executable(path: &Path) -> bool {
