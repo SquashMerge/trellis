@@ -2,7 +2,9 @@ const assert = require("node:assert/strict");
 const { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { delimiter, dirname, join, resolve: resolvePath } = require("node:path");
-const { spawnSync } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
+const { once } = require("node:events");
+const { setTimeout: delay } = require("node:timers/promises");
 const test = require("node:test");
 
 const ROOT = join(__dirname, "..");
@@ -371,6 +373,7 @@ if [ "$1" = tools/verify-env.mjs ]; then
   printf '%s\n' "$FAKE_BROWSER_ROOT"
   exit 0
 fi
+if [ "$1" = tools/flaky-patterns-test.py ]; then echo "captured check output"; fi
 # verify hands the browser suite the binary it built (#192).
 for arg in "$@"; do
   if [ "$arg" = tests/browser/sequence-harness.test.cjs ] && [ -z "\${TRELLIS_SUITE_BINARY:-}" ]; then exit 37; fi
@@ -519,6 +522,11 @@ if [ "\${FAKE_VERIFY_FAIL_SEMANTIC:-0}" = 1 ] && [ "$1" = tools/semantic-contrac
     assert.equal(success.result.status, 0, success.output);
     assertRan(success.commands, lanes);
     assert.doesNotMatch(success.output, /verify lane ratchet/);
+    assert.deepEqual(
+      success.result.stdout.split("\n").filter((line) => line.startsWith("verify: starting check: ")),
+      lanes.checks.map((command) => `verify: starting check: ${command.join(" ")}`),
+    );
+    assert.equal(success.result.stdout.match(/^captured check output$/gm)?.length, 1);
     rmSync(log);
     const ratchetOnly = runVerify({}, undefined, ["--lane", "ratchet"]);
     assert.equal(ratchetOnly.result.status, 0, ratchetOnly.output);
@@ -633,6 +641,91 @@ if [ "\${FAKE_VERIFY_FAIL_SEMANTIC:-0}" = 1 ] && [ "$1" = tools/semantic-contrac
     rmSync(fakeDir, { recursive: true, force: true });
   }
 });
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  test(`verify reports the running check and prints unfinished output on ${signal}`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "trellis-verify-interrupt-"));
+    const fakeTool = `#!/bin/sh
+case "$1" in
+  tools/verify-env.mjs) echo /fake-browser-cache ;;
+  tools/flaky-patterns-test.py) echo "earlier checks output" ;;
+  tools/flaky-patterns.py)
+    exec "$REAL_NODE" -e '
+      const { writeFileSync } = require("node:fs");
+      const dir = process.env.TMPDIR;
+      process.on("SIGTERM", () => {
+        writeFileSync(dir + "/checks.terminated", "");
+        process.exit(0);
+      });
+      setInterval(() => {}, 60_000);
+      console.error("running check stderr");
+      writeFileSync(dir + "/checks.ready", process.pid + "\\n");
+    ' ;;
+  --version) echo "fake rustc" ;;
+  *) exit 39 ;;
+esac
+`;
+    for (const name of ["rustc", "node", "python3"]) {
+      writeFileSync(join(dir, name), fakeTool, { mode: 0o755 });
+    }
+    const verify = spawn("./tools/verify", ["--lane", "checks"], {
+      cwd: ROOT,
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        PATH: `${dir}${delimiter}${process.env.PATH ?? ""}`,
+        TMPDIR: dir,
+        REAL_NODE: process.execPath,
+        MIMIR_HEAVY_LOCK_FILE: "",
+      },
+    });
+    const closed = once(verify, "close");
+    let output = "";
+    for (const stream of [verify.stdout, verify.stderr]) {
+      stream.setEncoding("utf8").on("data", (chunk) => { output += chunk; });
+    }
+    const backstop = AbortSignal.timeout(30_000);
+    const finished = Promise.race([
+      closed,
+      once(backstop, "abort").then(() => [null, null]),
+    ]);
+    try {
+      const ready = join(dir, "checks.ready");
+      const progress = /^verify: starting check: python3 tools\/flaky-patterns\.py$/m;
+      while (!progress.test(output) || !existsSync(ready) || !readFileSync(ready, "utf8").endsWith("\n")) {
+        assert.equal(verify.exitCode, null, output);
+        assert.equal(verify.signalCode, null, output);
+        assert.ok(!backstop.aborted, `running check never became visible:\n${output}`);
+        await delay(10);
+      }
+      assert.doesNotMatch(output, /earlier checks output/);
+      const pid = readFileSync(ready, "utf8").trim();
+      assert.equal(verify.kill(signal), true);
+      const [code, endedBy] = await finished;
+      assert.deepEqual([code, endedBy], [null, signal], output);
+      assert.match(output, /^==> verify lane checks \(output at interruption\)\nearlier checks output$/m);
+      assert.match(output, /^running check stderr$/m);
+      assert.ok(!readdirSync(dir).some((name) => name.startsWith("trellis-verify.")));
+      while (true) {
+        const state = spawnSync("ps", ["-o", "stat=", "-p", pid], { encoding: "utf8" }).stdout.trim();
+        // Orphaned grandchildren may be zombies until the system reaps them.
+        if (state === "" || state.startsWith("Z")) break;
+        assert.ok(!backstop.aborted, `lane process ${pid} is still running (${state})`);
+        await delay(10);
+      }
+      assert.ok(existsSync(join(dir, "checks.terminated")), "the running check did not receive TERM");
+    } finally {
+      try {
+        process.kill(-verify.pid, "SIGKILL");
+      } catch (error) {
+        if (error.code !== "ESRCH") throw error;
+      }
+      await closed;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
 
 // Owner ruling 8 on #1008: the rules-check ratchet is not in PR CI. It is not a
 // default verify lane, so a pull-request workflow runs it only by naming it.
