@@ -11154,6 +11154,7 @@ fn generated_delta_resettles_an_inherited_gap_with_no_selected_reference_evidenc
                 settings_sha256: Some("a".repeat(64)),
                 resident: None,
                 coverage: None,
+                package_projects: None,
                 build_output_omitted: None,
                 build_scripts_without_output: None,
                 build_scripts_scan: None,

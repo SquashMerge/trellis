@@ -24,6 +24,10 @@ mod semantic_batch_support;
 #[path = "../support/producer.rs"]
 mod support;
 
+#[cfg(feature = "test-support")]
+mod package_projects_e2e;
+#[cfg(feature = "test-support")]
+mod package_projects_raw;
 mod producer_auto;
 mod producer_build_data;
 mod producer_delta;

@@ -84,6 +84,24 @@ pub struct CommandSpec {
     pub bin_links: Vec<BinLink>,
 }
 
+/// Wrap only a candidate-bearing batch command. Both trust rows keep their stock heap,
+/// environment and index arguments. Candidate-free runs do not materialize or name a driver.
+pub(crate) fn package_command(
+    mut command: CommandSpec,
+    run: &str,
+    packages: Option<&super::worktree::PackageInputs>,
+) -> CommandSpec {
+    if packages.is_some_and(super::worktree::PackageInputs::has_candidates) {
+        let input = format!("{run}/{}", super::worktree::PACKAGE_INPUT_DIR);
+        command.argv.insert(2, format!("{input}/driver.cjs"));
+        command.argv.insert(4, format!("{input}/table.json"));
+        command
+            .argv
+            .insert(5, format!("{run}/out/{}", super::worktree::PACKAGE_REPORT));
+    }
+    command
+}
+
 fn text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }

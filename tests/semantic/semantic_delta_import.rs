@@ -522,6 +522,7 @@ pub(crate) fn record(id: &str, trust: TrustProfile, settings: Option<&str>) -> R
         settings_sha256: settings.map(str::to_owned),
         resident: None,
         coverage: None,
+        package_projects: None,
         build_output_omitted: None,
         build_scripts_without_output: None,
         build_scripts_scan: None,

@@ -54,6 +54,7 @@ mod indexer_python;
 mod indexer_rust;
 mod indexer_ts;
 pub(crate) mod interfaces;
+pub(crate) mod js_workspace_inventory;
 pub mod json_integer;
 pub(crate) mod jsonc;
 #[cfg(test)]

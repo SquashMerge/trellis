@@ -278,7 +278,7 @@ pub fn with_driver(mut runtime: Vec<GenerationRuntime>, driver: &Driver) -> Vec<
 }
 
 /// Why `row`'s resident mode does not serve this run, if it does not: a checkout whose
-/// scip-typescript project has references runs the batch command
+/// scip-typescript plan tries package projects or has references runs the batch command
 /// (`typescript.projectReferences` is not `[]`), and scip-java's resident row serves only a
 /// trusted Gradle build (#1547).
 pub fn unserved(row: &Row, settings: &[super::settings::Setting]) -> Option<&'static str> {
@@ -289,9 +289,19 @@ pub fn unserved(row: &Row, settings: &[super::settings::Setting]) -> Option<&'st
             .map(|setting| &setting.value)
     };
     match row.target {
-        Target::Real(ProducerName::ScipTypescript) => value("typescript.projectReferences")
-            .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
-            .then_some(PROJECT_REFERENCES),
+        Target::Real(ProducerName::ScipTypescript) => {
+            if value(super::worktree::PACKAGE_SETTING)
+                .and_then(|value| value.get("candidates"))
+                .and_then(Value::as_array)
+                .is_some_and(|candidates| !candidates.is_empty())
+            {
+                Some(super::worktree::PACKAGE_BATCH_REASON)
+            } else {
+                value("typescript.projectReferences")
+                    .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
+                    .then_some(PROJECT_REFERENCES)
+            }
+        }
         Target::Real(ProducerName::ScipJava) if row.trust == TrustProfile::Restricted => {
             Some(JAVA_RESTRICTED)
         }
