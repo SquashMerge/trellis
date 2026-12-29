@@ -26,6 +26,8 @@ A scip-typescript run first does what it does today. After that, the same proces
 
 **R1. Members.** A member is a folder that the workspace declaration names (#773's patterns) and for which capture holds a `package.json`, readable or not. A pattern match without a captured manifest isn't a member. A file belongs to the nearest member above it, else to the root. This boundary stays when the member's manifest or config can't be used. The name lookup of #773 doesn't change. If the workspace declaration can't be read, no package is tried, and the report says so. Paths are compared as real files, not as text.
 
+If a captured config or manifest exceeds the capture limit anywhere in the checkout, Trellis keeps the existing `capture_unavailable` refusal.
+
 **R2. Which packages are eligible.** Every member whose own captured `tsconfig.json` isn't an authored project. The check is for that config, not for the folder: if the root references only `packages/a/tsconfig.build.json`, `packages/a` is still eligible. No package is eligible if the root project is the generated one: by default, by `--ts-project generated`, or because the root's preset is missing (#799). A root `jsconfig.json` counts as an authored project. There is no shortcut for a root config that looks complete.
 
 **R3. The trigger is the real file set.** TypeScript reads the package's config. It adds a file if the file belongs to the package, no authored project had it as a root file, and the package hasn't added it already through another of its projects. A file that a *different package* includes isn't taken by that: only its owner adds it. A root file of an authored project stays with that project, even if it gave no document there.

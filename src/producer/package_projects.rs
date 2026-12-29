@@ -112,6 +112,11 @@ pub(crate) struct Plan {
     pub reason: Option<String>,
 }
 
+pub(crate) struct Preparation<'a> {
+    pub scripts: &'a [String],
+    pub check: &'a mut dyn FnMut() -> Result<()>,
+}
+
 /// The bounded CLI/daemon run summary, separate from import coverage.
 /// Consumers retain full reason totals but only the first [`MAX_REPORTED_SKIPS`] details,
 /// in path order, with each detail at most [`MAX_SKIP_DETAIL_CHARS`] characters.
@@ -173,7 +178,9 @@ pub(crate) fn prepare(
     references: &Setting,
     workspace: &Path,
     producer_version: &str,
+    preparation: &mut Preparation<'_>,
 ) -> Result<Plan> {
+    (preparation.check)()?;
     let mut plan = Plan::default();
     let selected = project
         .value
@@ -210,9 +217,10 @@ pub(crate) fn prepare(
         })
         .collect();
     let mut work = Work::new(REFERENCE_CEILING);
-    let mut inventory = match inventory::members(&manifests, &mut work, &mut || Ok(())) {
+    let mut inventory = match inventory::members(&manifests, &mut work, &mut preparation.check) {
         Ok(None) => return Ok(plan),
         Ok(Some(Declaration::Members(inventory))) => inventory,
+        Err(error) if !error.to_string().starts_with("bounded_work:") => return Err(error),
         Ok(Some(Declaration::Unreadable)) | Err(_) => {
             plan.reason = Some("workspace declaration cannot be read".into());
             return Ok(plan);
@@ -220,11 +228,12 @@ pub(crate) fn prepare(
     };
     let mut members = BTreeSet::new();
     loop {
-        match inventory.next(&mut work, &mut || Ok(())) {
+        match inventory.next(&mut work, &mut preparation.check) {
             Ok(Some(member)) => {
                 members.insert(member.dir.to_owned());
             }
             Ok(None) => break,
+            Err(error) if !error.to_string().starts_with("bounded_work:") => return Err(error),
             Err(_) => {
                 plan.reason =
                     Some("workspace declaration cannot be read within its work bound".into());
@@ -261,24 +270,47 @@ pub(crate) fn prepare(
         .collect();
     plan.slots = eligible.iter().take(MAX_CANDIDATES).cloned().collect();
     for member in eligible.iter().skip(MAX_CANDIDATES) {
+        (preparation.check)()?;
         plan.skipped.push(skipped(
             member,
             SkipReason::Limit,
             "more than 256 eligible package projects",
         ));
     }
+    let mut scripts_by_member: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if !plan.slots.is_empty() {
+        for source in preparation.scripts {
+            (preparation.check)()?;
+            if let Some(member) = owner(&plan.members, source) {
+                scripts_by_member
+                    .entry(member.to_owned())
+                    .or_default()
+                    .push(source.clone());
+            }
+        }
+    }
     let mut accepted = BTreeMap::new();
-    let mut accepted_projects = Vec::new();
+    let mut accepted_inheritors = Vec::new();
     for member in plan.slots.clone() {
+        (preparation.check)()?;
         let mut attempted = BTreeSet::new();
-        let prepared = prepare_member(
+        let prepared = match prepare_member(
             &member,
             inputs,
             authored_rules,
             workspace,
             &mut plan,
             &mut attempted,
-        );
+            &mut Preparation {
+                scripts: scripts_by_member
+                    .get(&member)
+                    .map_or(&[][..], Vec::as_slice),
+                check: preparation.check,
+            },
+        ) {
+            Err(error) if !error.is::<PackageConfigError>() => return Err(error),
+            prepared => prepared,
+        };
         let result = prepared.and_then(|prepared| {
             let mut transaction = accepted.clone();
             adopt_overlay(&mut transaction, &prepared.files, MAX_OVERLAY_BYTES)?;
@@ -286,20 +318,22 @@ pub(crate) fn prepare(
                 inputs,
                 authored_rules,
                 &mut transaction,
-                accepted_projects
+                accepted_inheritors
                     .iter()
-                    .chain(&prepared.projects)
+                    .chain(&prepared.inheritors)
                     .map(String::as_str),
+                preparation.check,
             )?;
-            Ok((transaction, prepared.projects))
+            Ok((transaction, prepared.inheritors))
         });
         match result {
-            Ok((transaction, projects)) => {
+            Ok((transaction, inheritors)) => {
                 accepted = transaction;
-                accepted_projects.extend(projects);
+                accepted_inheritors.extend(inheritors);
                 plan.candidates.push(member);
             }
             Err(error) => {
+                let error = error.downcast::<PackageConfigError>()?;
                 plan.skipped_configs.extend(attempted);
                 plan.skipped
                     .push(skipped(&member, error.reason, error.detail));
@@ -336,9 +370,103 @@ fn failure(reason: SkipReason, detail: impl Into<String>) -> PackageConfigError 
     }
 }
 
+fn nearest_manifest<'a>(inputs: &'a RetainedInputs, source: &str) -> Option<&'a RootInput> {
+    let mut dir = source.rsplit_once('/').map_or("", |(dir, _)| dir);
+    loop {
+        let path = if dir.is_empty() {
+            "package.json".to_owned()
+        } else {
+            format!("{dir}/package.json")
+        };
+        if let Some(file) = inputs
+            .config
+            .iter()
+            .chain(&inputs.dependencies)
+            .find(|file| file.path == path)
+        {
+            return Some(file);
+        }
+        if dir.is_empty() {
+            return None;
+        }
+        dir = dir.rsplit_once('/').map_or("", |(dir, _)| dir);
+    }
+}
+
+/// Node replaces invalid UTF-8 and accepts unpaired JSON surrogates; serde_json does neither.
+/// A malformed manifest that both parsers reject still supplies the stock anonymous identity.
+fn incompatible_manifest(bytes: &[u8]) -> bool {
+    // The pinned parser exposes its recursion bound as Syntax, without a separate public code.
+    fn recursion_limit(error: &serde_json::Error) -> bool {
+        error.is_syntax()
+            && error
+                .to_string()
+                .starts_with("recursion limit exceeded at line ")
+    }
+    if bytes == crate::skipped_config::PLACEHOLDER {
+        return true;
+    }
+    let manifest = match serde_json::from_slice::<Value>(bytes) {
+        Ok(value) => value,
+        Err(error) if recursion_limit(&error) => return true,
+        Err(_) => {
+            let mut node_text = String::from_utf8_lossy(bytes).into_owned().into_bytes();
+            let mut at = 0;
+            while at + 1 < node_text.len() {
+                if node_text[at] != b'\\' {
+                    at += 1;
+                    continue;
+                }
+                if node_text[at + 1] == b'u' && at + 6 <= node_text.len() {
+                    let code = std::str::from_utf8(&node_text[at + 2..at + 6])
+                        .ok()
+                        .and_then(|code| u16::from_str_radix(code, 16).ok());
+                    if code.is_some_and(|code| (0xd800..=0xdfff).contains(&code)) {
+                        node_text[at + 2..at + 6].copy_from_slice(b"fffd");
+                    }
+                    at += 6;
+                } else {
+                    at += 2;
+                }
+            }
+            return match serde_json::from_slice::<Value>(&node_text) {
+                Ok(_) => true,
+                Err(error) => recursion_limit(&error),
+            };
+        }
+    };
+    let Some(name) = manifest.get("name").and_then(Value::as_str) else {
+        return false;
+    };
+    let version = manifest
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or("HEAD");
+    // Compare 0.4.0's interpolated identity with the same SCIP field parser admission uses.
+    // Empty and "." fields remain equivalent; do not reject compatible whitespace by guesswork.
+    fn spelling(text: &str) -> &str {
+        if text.is_empty() { "." } else { text }
+    }
+    fn expected(text: &str) -> &str {
+        if text == "." { "" } else { text }
+    }
+    let symbol = format!(
+        "scip-typescript npm {} {} marker/",
+        spelling(name),
+        spelling(version)
+    );
+    !scip::symbol::parse_symbol(&symbol).is_ok_and(|symbol| {
+        symbol.package.as_ref().is_some_and(|package| {
+            package.manager == "npm"
+                && package.name == expected(name)
+                && package.version == expected(version)
+        })
+    })
+}
+
 struct PreparedMember {
     files: Vec<RootInput>,
-    projects: Vec<String>,
+    inheritors: Vec<String>,
 }
 
 fn prepare_member(
@@ -348,7 +476,8 @@ fn prepare_member(
     workspace: &Path,
     plan: &mut Plan,
     attempted: &mut BTreeSet<String>,
-) -> Result<PreparedMember, PackageConfigError> {
+    preparation: &mut Preparation<'_>,
+) -> Result<PreparedMember> {
     let members = &plan.members;
     let configs = &plan.configs;
     let charged = &mut plan.charged_configs;
@@ -358,7 +487,9 @@ fn prepare_member(
     }
     let mut pending = vec![Task::Project(format!("{member}/tsconfig.json"))];
     let mut projects = Vec::new();
+    let mut inheritors = Vec::new();
     while let Some(task) = pending.pop() {
+        (preparation.check)()?;
         let path = match task {
             Task::Project(path) => path,
             Task::Reference(from, reference) => {
@@ -384,7 +515,8 @@ fn prepare_member(
                         return Err(failure(
                             SkipReason::Reference,
                             format!("{from} references unlisted or nonmember {target}"),
-                        ));
+                        )
+                        .into());
                     }
                 }
             }
@@ -396,7 +528,8 @@ fn prepare_member(
             return Err(failure(
                 SkipReason::Limit,
                 "more than 256 distinct package project configs",
-            ));
+            )
+            .into());
         }
         charged.insert(path.clone());
         attempted.insert(path.clone());
@@ -409,6 +542,11 @@ fn prepare_member(
             .filter(Value::is_object)
             .ok_or_else(|| failure(SkipReason::Config, format!("{path} is not a JSON object")))?;
         projects.push(path.clone());
+        // A project without extends cannot inherit a later include overlay. Keep every
+        // potential inheritor, regardless of lookup kind, base location or ownership.
+        if config.get("extends").is_some_and(|value| !value.is_null()) {
+            inheritors.push(path.clone());
+        }
         let references = match config.get("references") {
             None | Some(Value::Null) => continue,
             Some(Value::Array(references)) => references,
@@ -416,7 +554,8 @@ fn prepare_member(
                 return Err(failure(
                     SkipReason::Reference,
                     format!("{path}: references is not an array"),
-                ));
+                )
+                .into());
             }
         };
         pending.extend(
@@ -427,13 +566,31 @@ fn prepare_member(
                 .map(|reference| Task::Reference(path.clone(), reference)),
         );
     }
-    let files = tsconfig::package_presets(inputs, workspace, &projects)?;
+    let mut checked_manifests = BTreeSet::new();
+    for source in preparation.scripts {
+        (preparation.check)()?;
+        if let Some(manifest) = nearest_manifest(inputs, source)
+            && checked_manifests.insert(&manifest.path)
+            && incompatible_manifest(&manifest.bytes)
+        {
+            return Err(failure(
+                SkipReason::Config,
+                format!(
+                    "{} cannot supply a compatible package identity",
+                    manifest.path
+                ),
+            )
+            .into());
+        }
+    }
+    let files = tsconfig::package_presets(inputs, workspace, &projects, preparation.check)?;
     let mut staged = BTreeMap::new();
     adopt_overlay(&mut staged, &files, MAX_OVERLAY_BYTES)?;
     let mut rules = authored_rules.clone();
     install_view(&mut rules, &files);
     let mut replacements = Vec::new();
     for project in &projects {
+        (preparation.check)()?;
         match tsconfig::prepare_package_config_overlay(inputs, &rules, project) {
             Ok(Some(file)) => {
                 adopt_overlay(&mut staged, std::slice::from_ref(&file), MAX_OVERLAY_BYTES)?;
@@ -441,9 +598,7 @@ fn prepare_member(
             }
             Ok(None) => {}
             Err(error) => {
-                return Err(error
-                    .downcast::<PackageConfigError>()
-                    .unwrap_or_else(|error| failure(SkipReason::Config, error.to_string())));
+                return Err(error);
             }
         }
     }
@@ -451,15 +606,14 @@ fn prepare_member(
     // The package's own entry widening must be local too, including through same-package
     // references. With all widenings visible, preserve each inheritor's original include.
     for project in &projects {
+        (preparation.check)()?;
         match tsconfig::prepare_package_config_overlay(inputs, &rules, project) {
             Ok(Some(file)) => {
                 adopt_overlay(&mut staged, std::slice::from_ref(&file), MAX_OVERLAY_BYTES)?
             }
             Ok(None) => {}
             Err(error) => {
-                return Err(error
-                    .downcast::<PackageConfigError>()
-                    .unwrap_or_else(|error| failure(SkipReason::Config, error.to_string())));
+                return Err(error);
             }
         }
     }
@@ -468,14 +622,16 @@ fn prepare_member(
             .into_iter()
             .map(|(path, bytes)| RootInput { path, bytes })
             .collect(),
-        projects,
+        inheritors,
     })
 }
 
 /// All overlays are installed together. When a base arrives, protect earlier inheritors;
 /// when an inheritor arrives, its accepted bases are already visible in the proposed view.
-/// Every project below was already charged and prepared successfully; this is a pure include
+/// Every inheritor below was already charged and prepared successfully; this is a pure include
 /// check over retained/frozen bytes, not another reference walk or installed-preset lookup.
+/// Projects without extends were widened locally and cannot inherit a later overlay, so
+/// they never need this global recheck. Package overlays do not add extends to such projects.
 ///
 /// Each check sees the same complete snapshot. Entry widenings are already present, and the
 /// only new copies restore original includes, so they cannot introduce further widening.
@@ -487,9 +643,15 @@ fn preserve_package_includes<'a>(
     authored_rules: &Rules,
     transaction: &mut BTreeMap<String, Vec<u8>>,
     projects: impl Iterator<Item = &'a str>,
-) -> Result<(), PackageConfigError> {
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    let mut projects = projects.peekable();
+    if projects.peek().is_none() {
+        return Ok(());
+    }
     let mut view = authored_rules.clone();
     for (path, bytes) in transaction.iter() {
+        check()?;
         let path = format!("worktree/{path}");
         view.generated.retain(|generated| generated.path != path);
         view.generated.push(Generated {
@@ -500,6 +662,7 @@ fn preserve_package_includes<'a>(
         });
     }
     for project in projects {
+        check()?;
         let replacement = tsconfig::prepare_package_config_overlay(inputs, &view, project)
             .map_err(|error| {
                 error

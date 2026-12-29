@@ -121,6 +121,15 @@ struct Run {
 
 impl World {
     fn new(tree: &Tree, fake: bool, extra: &[(String, String)]) -> Self {
+        Self::new_with_bytes(tree, fake, extra, &[])
+    }
+
+    fn new_with_bytes(
+        tree: &Tree,
+        fake: bool,
+        extra: &[(String, String)],
+        bytes: &[(&str, &[u8])],
+    ) -> Self {
         let scratch = tempfile::Builder::new()
             .prefix("pp-")
             .tempdir_in("/tmp")
@@ -168,6 +177,9 @@ impl World {
                 for (path, text) in tree {
                     write(root, path, text);
                 }
+                for (path, bytes) in bytes {
+                    write(root, path, bytes);
+                }
             },
             &daemon,
         );
@@ -209,13 +221,15 @@ impl World {
     }
 
     fn store(&self) -> Store {
-        let roots = TopologyRoots::isolated_for_tests(
-            support::cache_dir(&self.checkout.home),
-            support::data_dir(&self.checkout.home),
-        );
-        let identity =
-            WorkspaceIdentity::discover(Some(&self.checkout.root), &self.checkout.root).unwrap();
-        Store::open(roots, identity).unwrap()
+        trellis::testing::retry_admission(|| {
+            let roots = TopologyRoots::isolated_for_tests(
+                support::cache_dir(&self.checkout.home),
+                support::data_dir(&self.checkout.home),
+            );
+            let identity =
+                WorkspaceIdentity::discover(Some(&self.checkout.root), &self.checkout.root)?;
+            Store::open(roots, identity)
+        })
     }
 
     fn db(&self) -> Connection {
@@ -449,6 +463,15 @@ fn real_world_extra(
     availability: Availability,
     extra: &[(String, String)],
 ) -> Option<World> {
+    real_world_bytes(tree, availability, extra, &[])
+}
+
+fn real_world_bytes(
+    tree: &Tree,
+    availability: Availability,
+    extra: &[(String, String)],
+    bytes: &[(&str, &[u8])],
+) -> Option<World> {
     // Resolve before assigning the fixture HOME. Wrong versions, unverifiable installs and
     // absent runtime prerequisites fail even the hosted case.
     let mut environment = detect::Environment::from_process().unwrap();
@@ -480,7 +503,7 @@ fn real_world_extra(
         .current_dir(home.path()).output().unwrap();
     assert!(output.status.success());
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "5.9.3");
-    Some(World::new(tree, false, extra))
+    Some(World::new_with_bytes(tree, false, extra, bytes))
 }
 
 fn paths(run: &Run) -> Vec<String> {
@@ -644,6 +667,211 @@ real_case!(
     c02_unusable_member_retains_ownership,
     c02_unusable_member_retains_ownership_strict,
     unusable_member
+);
+
+fn over_cap_inputs_refusal(availability: Availability) -> Option<()> {
+    use trellis::skipped_config::{CONFIG_INPUT_MAX_BYTES, DIAGNOSTIC_CODE};
+    let padding = " ".repeat(usize::try_from(CONFIG_INPUT_MAX_BYTES).unwrap());
+    for input in ["b/tsconfig.json", "b/package.json"] {
+        let mut tree = base();
+        put(
+            &mut tree,
+            "root.ts",
+            "export function root() { return 1; }\nexport function caller() { return root(); }\n",
+        );
+        let contents = tree[input].clone();
+        put(&mut tree, input, format!("{contents}{padding}"));
+        let world = real_world(&tree, availability)?;
+        assert!(
+            fs::metadata(world.checkout.root.join(input)).unwrap().len() > CONFIG_INPUT_MAX_BYTES
+        );
+        let mut prepared = world.prepared(TrustProfile::Restricted);
+        assert!(
+            prepared
+                .basis
+                .inputs
+                .config
+                .iter()
+                .chain(&prepared.basis.inputs.dependencies)
+                .any(|file| file.path == input),
+            "the real over-cap input is captured, not absent"
+        );
+        let captured = world.store().status().unwrap();
+        let unread: Vec<_> = captured
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == DIAGNOSTIC_CODE)
+            .collect();
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].path.as_deref(), Some(input));
+        assert!(unread[0].message.contains("was not read"));
+
+        // Publish real stock root evidence through ordinary pickup on this same captured tree.
+        // The controlled worktree cannot run with the unread input; stock can read the live
+        // checkout, whose authored root needs no generated files and emits only root.ts.
+        assert!(prepared.package_projects.take().is_some());
+        assert!(
+            worktree::layout(&prepared.basis.inputs, &prepared.rules)
+                .generated
+                .is_empty()
+        );
+        let dir = world.scratch.path().join("stock-control");
+        for name in ["out", "home", "tmp"] {
+            fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        let stock = prepared.build(&world.store(), None, dir.to_str().unwrap());
+        assert!(!stock["command"]["argv"].to_string().contains("driver.cjs"));
+        let argv: Vec<_> = stock["command"]["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        let environment: BTreeMap<String, String> =
+            serde_json::from_value(stock["command"]["env"].clone()).unwrap();
+        let output = Command::new(argv[0])
+            .args(&argv[1..])
+            .current_dir(&world.checkout.root)
+            .env_clear()
+            .envs(environment)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stock control failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let artifact = dir.join("out/index.scip");
+        let index = scip::types::Index::parse_from_bytes(&fs::read(&artifact).unwrap()).unwrap();
+        assert_eq!(
+            index
+                .documents
+                .iter()
+                .map(|document| document.relative_path.as_str())
+                .collect::<Vec<_>>(),
+            ["root.ts"]
+        );
+        let output = world
+            .command("pickup", &["--artifact", artifact.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let pickup = crate::child::cli_json(&output, "stock root pickup");
+        assert_eq!(pickup["state"], "done", "{pickup}");
+        assert!(pickup["requestId"].is_string());
+        assert!(pickup["publishedRevision"].is_object());
+        assert_eq!(world.covered(), ["root.ts"]);
+        let selected = world.selected();
+        let head = world.status(None)["head"].clone();
+        let coverage = producer_coverage(&world);
+        let binding = world.binding("root.ts", "root");
+        assert_eq!(binding, ("resolved".into(), Some("root.ts".into())));
+        let mut mcp = world.mcp();
+        let answer = section(&mut mcp, "root.ts::root", "callers");
+        assert_eq!(
+            answer["meta"]["native"]["incoming"]["completeness"]["boundSites"], 1,
+            "{answer}"
+        );
+        assert!(records(&world).is_empty(), "pickup is not a producer run");
+
+        let planned = world.plan("restricted", &[]);
+        assert_eq!(
+            planned["inputs"]["packageProjects"]["table"]["candidates"],
+            json!(["a"])
+        );
+        let output = world
+            .command(
+                "run",
+                &[
+                    "--trust",
+                    "restricted",
+                    "--plan-sha256",
+                    planned["planSha256"].as_str().unwrap(),
+                ],
+            )
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let expected = format!(
+            "capture_unavailable: config input {input} is over the config input cap and was not read"
+        );
+        assert_eq!(reply["state"], "failed", "{reply}");
+        assert_eq!(reply["errorCode"], expected);
+        assert!(reply["diagnostics"].is_null());
+        assert!(reply["import"].is_null());
+        assert!(
+            !world.exited.with_extension("ready").exists(),
+            "no producer started"
+        );
+        let status = world.status(Some(reply["runId"].as_str().unwrap()));
+        assert_eq!(status["run"]["state"], "failed");
+        assert_eq!(status["run"]["errorCode"], expected);
+        assert!(status["run"]["process"].is_null());
+        assert!(status["run"]["diagnostics"].is_null());
+        assert_eq!(world.selected(), selected);
+        assert_eq!(world.status(None)["head"], head);
+        assert_eq!(producer_coverage(&world), coverage);
+        assert_eq!(world.binding("root.ts", "root"), binding);
+        assert_eq!(section(&mut mcp, "root.ts::root", "callers"), answer);
+    }
+    Some(())
+}
+real_case!(
+    prime01_over_cap_inputs_refusal_preserves_published_evidence,
+    prime01_over_cap_inputs_refusal_preserves_published_evidence_strict,
+    over_cap_inputs_refusal
+);
+
+fn package_emission_and_identity_compatibility(availability: Availability) -> Option<()> {
+    let mut tree = base();
+    put(
+        &mut tree,
+        "b/tsconfig.json",
+        json!({
+            "compilerOptions":{"module":"esnext","moduleResolution":"bundler","allowJs":true,"jsx":"preserve",
+                "baseUrl":"..","paths":{"selector":["b/two.ts"]}},
+            "include":[".","package.json","tsconfig.json","view.jsx"]
+        }),
+    );
+    put(&mut tree, "b/view.jsx", "export const view = <div />;\n");
+    let world = real_world(&tree, availability)?;
+    let run = world.imported("restricted");
+    assert_eq!(
+        world.binding("b/use.ts", "who"),
+        ("resolved".into(), Some("b/two.ts".into()))
+    );
+    assert_eq!(
+        world.covered(),
+        vec!["a/one.ts", "b/two.ts", "b/use.ts", "root.ts"]
+    );
+    assert!(
+        !paths(&run)
+            .iter()
+            .any(|path| path.ends_with(".json") || path.ends_with(".jsx"))
+    );
+    assert_eq!(
+        run.reply["packageProjects"]["ran"],
+        json!([["a", 1], ["b", 2]])
+    );
+
+    // A Latin-1 byte survives capture exactly; Node accepts a replacement character but Rust
+    // cannot read the manifest. Only b is skipped, with healthy authored and a evidence admitted.
+    let latin1 = b"{\"name\":\"legacy\",\"version\":\"2.0.0\",\"author\":\"Jos\xe9\"}";
+    let world = real_world_bytes(&base(), availability, &[], &[("b/package.json", latin1)])?;
+    let run = world.imported("restricted");
+    assert_eq!(world.covered(), vec!["a/one.ts", "root.ts"]);
+    assert_eq!(
+        run.reply["packageProjects"]["skipTotals"],
+        json!({"config":1})
+    );
+    assert_eq!(run.reply["packageProjects"]["skipped"][0]["path"], "b");
+    assert!(!paths(&run).iter().any(|path| path.starts_with("b/")));
+    Some(())
+}
+real_case!(
+    b01_b02_emission_and_manifest_compatibility,
+    b01_b02_emission_and_manifest_compatibility_strict,
+    package_emission_and_identity_compatibility
 );
 
 fn reference_targets(availability: Availability) -> Option<()> {
@@ -1015,6 +1243,46 @@ fn authored_outcomes(availability: Availability) -> Option<()> {
     put(&mut tree, "b/tsconfig.json", "{");
     let world = real_world(&tree, availability)?;
     assert_eq!(world.run("restricted").reply["state"], "failed");
+    // Unlike a planning skip, this candidate is attempted by the compiler and writes a
+    // complete exit-1 report. The terminal reply and retained record must keep that result.
+    let mut tree = base();
+    put(&mut tree, "tsconfig.json", json!({"files":[]}));
+    tree.remove("a/tsconfig.json");
+    put(
+        &mut tree,
+        "b/tsconfig.json",
+        json!({"compilerOptions":{"module":"not-a-module"},"include":["."]}),
+    );
+    let world = real_world(&tree, availability)?;
+    let seed_plan = world.plan("restricted", &["--ts-project", "generated"]);
+    let seed = world.run_hash_options(
+        "restricted",
+        &["--ts-project", "generated"],
+        seed_plan["planSha256"].as_str().unwrap(),
+        || {},
+    );
+    assert_eq!(seed.reply["outcome"], "imported", "{}", seed.reply);
+    let selected = world.selected();
+    let head = world.status(None)["head"].clone();
+    let coverage = producer_coverage(&world);
+    let run = world.run("restricted");
+    assert_eq!(run.reply["state"], "failed");
+    assert_eq!(run.reply["errorCode"], "producer_failed");
+    assert!(run.reply["import"].is_null());
+    let summary = &run.reply["packageProjects"];
+    assert_eq!(summary["authored"], "empty");
+    assert_eq!(summary["tried"], 1);
+    assert_eq!(summary["configs"], 1);
+    assert_eq!(summary["ran"], json!([]));
+    assert_eq!(summary["skipTotals"], json!({"config":1}));
+    assert_eq!(summary["skipped"][0]["path"], "b");
+    assert_eq!(
+        world.status(Some(run.reply["runId"].as_str().unwrap()))["run"]["packageProjects"],
+        *summary
+    );
+    assert_eq!(world.selected(), selected);
+    assert_eq!(world.status(None)["head"], head);
+    assert_eq!(producer_coverage(&world), coverage);
     Some(())
 }
 real_case!(
@@ -3027,6 +3295,34 @@ fn c12_fatal_bounds_and_writes_preserve_selected_evidence() {
             "producer_output_invalid",
         ),
         ("nonzero", json!({"exit":1}), "producer_failed"),
+        (
+            "exit1-missing",
+            json!({"exit":1,"fault":"missingReport"}),
+            "producer_failed",
+        ),
+        (
+            "exit1-malformed",
+            json!({"exit":1,"fault":"malformedReport"}),
+            "producer_failed",
+        ),
+        (
+            "exit1-invalid",
+            json!({"exit":1,"report":{"version":1,"authored":"empty","tried":1,
+            "configs":2,"nothingToAdd":0,"ran":[],"skipped":[]}}),
+            "producer_failed",
+        ),
+        (
+            "exit2-complete",
+            json!({"exit":2,"report":{"version":1,"authored":"empty","tried":2,
+            "configs":2,"nothingToAdd":0,"ran":[],"skipped":[["a","config","invalid module"],["b","config","invalid module"]]}}),
+            "producer_failed",
+        ),
+        (
+            "completed-empty",
+            json!({"exit":1,"report":{"version":1,"authored":"empty","tried":2,
+            "configs":2,"nothingToAdd":0,"ran":[],"skipped":[["a","config","invalid module"],["b","config","invalid module"]]}}),
+            "producer_failed",
+        ),
         ("artifact", json!({"grow":65537}), "limit_exceeded"),
         (
             "memory",
@@ -3058,6 +3354,20 @@ fn c12_fatal_bounds_and_writes_preserve_selected_evidence() {
             run.reply
         );
         assert!(run.reply["import"].is_null(), "{name}: {}", run.reply);
+        if name == "completed-empty" {
+            let summary = &run.reply["packageProjects"];
+            assert_eq!(summary["tried"], 2);
+            assert_eq!(summary["configs"], 2);
+            assert_eq!(summary["authored"], "empty");
+            assert_eq!(summary["skipTotals"], json!({"config":2}));
+            assert_eq!(
+                world.status(Some(run.reply["runId"].as_str().unwrap()))["run"]["packageProjects"],
+                *summary
+            );
+        } else if name.starts_with("exit1-") || name == "exit2-complete" || name == "nonzero" {
+            assert_eq!(run.reply["packageProjects"]["tried"], 0, "{name}");
+            assert!(run.reply["packageProjects"]["authored"].is_null(), "{name}");
+        }
         assert_eq!(
             world.selected(),
             selected,
@@ -3277,30 +3587,17 @@ fn c19_plan_acceptance_freezes_presets_without_expanding_approval() {
     let before_head = world.status(None)["head"].clone();
     let selected = world.selected();
     fs::write(&preset, r#"{"compilerOptions":{"target":"es2023"}}"#).unwrap();
-    let output = world
-        .checkout
-        .cli()
-        .args(["test-settled", "--workspace"])
-        .arg(&world.checkout.root)
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    // This is an absence check after owner/FIFO completion, observed across two ordinary
-    // reconciliation backstops, not a sleep used to establish task completion.
-    let until = std::time::Instant::now() + std::time::Duration::from_millis(450);
-    while std::time::Instant::now() < until {
-        let status = world.status(None);
-        assert_eq!(status["head"], before_head);
-        assert_eq!(auto_status(&status)["state"], "idle", "{status}");
-        assert!(auto_status(&status)["dueSince"].is_null());
-        assert!(status["activeRun"].is_null());
-        assert_eq!(
-            records(&world),
-            before_records,
-            "preset-only edit launched a run"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    settle_auto(&world, 0);
+    let status = world.status(None);
+    assert_eq!(status["head"], before_head);
+    assert_eq!(auto_status(&status)["state"], "idle", "{status}");
+    assert!(auto_status(&status)["dueSince"].is_null());
+    assert!(status["activeRun"].is_null());
+    assert_eq!(
+        records(&world),
+        before_records,
+        "preset-only edit launched a run"
+    );
     assert_eq!(world.selected(), selected);
 }
 

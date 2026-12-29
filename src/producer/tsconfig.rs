@@ -1501,7 +1501,8 @@ pub(super) fn package_presets(
     inputs: &RetainedInputs,
     workspace: &Path,
     projects: &[String],
-) -> Result<Vec<RootInput>, PackageConfigError> {
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<RootInput>> {
     enum Task {
         Config(String),
         Leave(String),
@@ -1519,6 +1520,7 @@ pub(super) fn package_presets(
     let mut done = BTreeSet::new();
     let mut named = Vec::new();
     while let Some(task) = pending.pop() {
+        check()?;
         match task {
             Task::Leave(path) => {
                 active.remove(&path);
@@ -1529,7 +1531,7 @@ pub(super) fn package_presets(
                     continue;
                 }
                 if !active.insert(path.clone()) {
-                    return Err(PackageConfigError::config(format!("{path} extends itself")));
+                    return Err(PackageConfigError::config(format!("{path} extends itself")).into());
                 }
                 let file = inputs
                     .config
@@ -1580,7 +1582,8 @@ pub(super) fn package_presets(
                     } else {
                         return Err(PackageConfigError::config(format!(
                             "{from} extends {specifier}, which is not captured"
-                        )));
+                        ))
+                        .into());
                     }
                 } else {
                     let supplied =
@@ -1628,7 +1631,8 @@ pub(super) fn package_presets(
                 detail: format!(
                     "{from} extends {specifier}, which cannot be supplied at its lookup path"
                 ),
-            });
+            }
+            .into());
         }
     }
     let mut files = BTreeMap::new();
@@ -1638,7 +1642,8 @@ pub(super) fn package_presets(
             return Err(PackageConfigError {
                 reason: SkipReason::Preset,
                 detail: format!("conflicting preset at {path}"),
-            });
+            }
+            .into());
         }
         files.insert(path, bytes.clone());
     }
@@ -1753,10 +1758,11 @@ pub(super) fn prepare_package_config_overlay(
             reading: vec![package_config_path.to_owned()],
             reads: 0,
             packages: true,
+            completed: BTreeMap::new(),
         };
         walk.inherited(package_config_path, &config, "include")
             .map_err(|detail| PackageConfigError {
-                reason: if walk.reads > MAX_CHAIN_FILES {
+                reason: if walk.reads > MAX_PROBES {
                     SkipReason::Limit
                 } else {
                     SkipReason::Config
@@ -1897,6 +1903,7 @@ pub fn cover_entry_projects(
                 reading: vec![project.path.clone()],
                 reads: 0,
                 packages: false,
+                completed: BTreeMap::new(),
             }
             .inherited(&project.path, &project.config, "include")
             .map_err(|reason| refuse(format!("{}: {reason}", project.path)))?;
@@ -1933,6 +1940,7 @@ pub fn cover_entry_projects(
                 reading: vec![project.path.clone()],
                 reads: 0,
                 packages: false,
+                completed: BTreeMap::new(),
             }
             .inherited(&project.path, &project.config, "include")
             .map_err(|reason| refuse(format!("{}: {reason}", project.path)))?;
@@ -2056,7 +2064,9 @@ fn strings(value: &Value) -> Option<Vec<String>> {
 }
 
 /// The `include` a config inherits through relative `extends`, read from the retained configs
-/// and `generated`, at most [`MAX_CHAIN_FILES`] of them.
+/// and `generated`. Authored walks retain their file bound. Package presets have already
+/// charged distinct installed files in `package_presets`; captured bases and repeats do not
+/// charge that allowance. Memoization and a separate work bound keep the include walk bounded.
 struct IncludeWalk<'a> {
     inputs: &'a RetainedInputs,
     generated: &'a [Generated],
@@ -2064,6 +2074,7 @@ struct IncludeWalk<'a> {
     reading: Vec<String>,
     reads: usize,
     packages: bool,
+    completed: BTreeMap<(String, String), Option<Vec<String>>>,
 }
 
 impl IncludeWalk<'_> {
@@ -2110,11 +2121,28 @@ impl IncludeWalk<'_> {
             if self.reading.contains(&base) {
                 return Err(format!("{base} extends itself"));
             }
+            let cache_key = (base.clone(), key.to_owned());
+            if self.packages
+                && let Some(found) = self.completed.get(&cache_key)
+            {
+                if let Some(patterns) = found {
+                    return Ok(Some(
+                        patterns
+                            .iter()
+                            .map(|pattern| rebase(pattern, parent(path), parent(&base)))
+                            .collect(),
+                    ));
+                }
+                continue;
+            }
             self.reads += 1;
-            if self.reads > MAX_CHAIN_FILES {
-                return Err(format!(
-                    "the extends chain reads more than {MAX_CHAIN_FILES} files"
-                ));
+            let maximum = if self.packages {
+                MAX_PROBES
+            } else {
+                MAX_CHAIN_FILES
+            };
+            if self.reads > maximum {
+                return Err(format!("the extends chain reads more than {maximum} files"));
             }
             let base_config = parse_jsonc(&bytes)
                 .filter(Value::is_object)
@@ -2131,6 +2159,9 @@ impl IncludeWalk<'_> {
                         .ok_or_else(|| format!("{base}: {key} is not an array of strings"))?,
                 ),
             };
+            if self.packages {
+                self.completed.insert(cache_key, found.clone());
+            }
             if let Some(patterns) = found {
                 return Ok(Some(
                     patterns

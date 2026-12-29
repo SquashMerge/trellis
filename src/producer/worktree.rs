@@ -189,6 +189,14 @@ impl PackageInputs {
     /// Read only a completed, bounded driver report. It is retained under `out/`, not in the
     /// input area removed at the end of the producer phase.
     pub(crate) fn read_report(&self, output_dir: &Path) -> Result<Report> {
+        self.read_report_for(output_dir, false)
+    }
+
+    pub(crate) fn read_empty_failure_report(&self, output_dir: &Path) -> Result<Report> {
+        self.read_report_for(output_dir, true)
+    }
+
+    fn read_report_for(&self, output_dir: &Path, empty_failure: bool) -> Result<Report> {
         use std::io::Read;
         let path = output_dir.join(PACKAGE_REPORT);
         let file = fs::OpenOptions::new()
@@ -214,11 +222,19 @@ impl PackageInputs {
         );
         let report: Report = serde_json::from_slice(&bytes)
             .context("producer_output_invalid: malformed package report")?;
-        self.validate_report(&report)?;
+        if empty_failure {
+            self.validate_report_for(&report, true)?;
+        } else {
+            self.validate_report(&report)?;
+        }
         Ok(report)
     }
 
     pub(crate) fn validate_report(&self, report: &Report) -> Result<()> {
+        self.validate_report_for(report, false)
+    }
+
+    fn validate_report_for(&self, report: &Report, empty_failure: bool) -> Result<()> {
         use std::collections::BTreeSet;
         let invalid = || anyhow::anyhow!("producer_output_invalid: inconsistent package report");
         anyhow::ensure!(report.version == 1, invalid());
@@ -260,10 +276,17 @@ impl PackageInputs {
                 invalid()
             );
         }
-        anyhow::ensure!(
-            report.authored != AuthoredOutcome::Empty || !report.ran.is_empty(),
-            invalid()
-        );
+        if empty_failure {
+            anyhow::ensure!(
+                report.authored == AuthoredOutcome::Empty && report.ran.is_empty(),
+                invalid()
+            );
+        } else {
+            anyhow::ensure!(
+                report.authored != AuthoredOutcome::Empty || !report.ran.is_empty(),
+                invalid()
+            );
+        }
         Ok(())
     }
 }
