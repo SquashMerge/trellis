@@ -220,7 +220,7 @@ function run(prepared, label = 'linked', changes = {}, preload, tableBytes) {
       + (preload || ''));
     preloads.push('--require', file);
   }
-  const child = spawnSync(process.execPath, [...preloads, driver, launcher, table, report,
+  const child = spawnSync(process.execPath, [...preloads, recipe.driver || driver, launcher, table, report,
     'index', '--output', output, '--no-progress-bar'], {
     cwd: root, env: process.env, encoding: 'utf8', timeout: 120000, maxBuffer: 4 * 1024 * 1024,
   });
@@ -247,7 +247,8 @@ function protocol(result) {
   assert.equal(report.version, 2);
   assert.ok(['documents', 'empty', 'invalid'].includes(report.authored));
   const link = report.links;
-  assert.deepEqual(Object.keys(link).sort(), ['bound', 'projectsWithout', 'refused', 'rejected', 'reliedOn', 'withoutLinks']);
+  assert.deepEqual(Object.keys(link).sort(), ['bound', 'projectsWithout', 'refused', 'refusedTotals',
+    'rejected', 'reliedOn', 'withoutLinks']);
   assert.ok(Number.isSafeInteger(link.bound) && link.bound >= 0);
   assert.ok(Number.isSafeInteger(link.projectsWithout) && link.projectsWithout >= 0);
   assert.ok([null, 'identity', 'limit'].includes(link.rejected));
@@ -260,12 +261,20 @@ function protocol(result) {
   }
   const reasons = ['preserveSymlinks', 'baseUrl', 'paths', 'importText', 'imports', 'boundary', 'notSingle',
     'undeclared', 'outsideMember', 'notThroughMember', 'uncaptured', 'symlink', 'ignored', 'otherPackageMiss'];
+  assert.ok(link.refused.length <= 20);
+  for (const [reason, count] of Object.entries(link.refusedTotals)) {
+    assert.ok(reasons.includes(reason), reason);
+    assert.ok(Number.isSafeInteger(count) && count > 0);
+  }
   assert.deepEqual(link.refused, [...link.refused].sort((a, b) => ordered(a, b) || byteOrder(a[2], b[2])));
   for (const [reason, text, folder, count] of link.refused) {
     assert.ok(reasons.includes(reason), reason);
     assert.equal(typeof text, 'string');
+    assert.equal(Buffer.from(text, 'utf8').toString('utf8'), text);
+    assert.ok(!text.includes('\0'));
     assert.equal(typeof folder, 'string');
     assert.ok(Number.isSafeInteger(count) && count > 0);
+    assert.ok(link.refusedTotals[reason] >= count);
   }
   assert.deepEqual(link.withoutLinks, [...new Set(link.withoutLinks)].sort(byteOrder));
   if (link.rejected === 'limit') assert.deepEqual(link.reliedOn, []);
@@ -465,6 +474,19 @@ function counts() {
     ['preserveSymlinks', '@acme/b', 'a/other', 1],
     ['preserveSymlinks', '@acme/b', 'a/src', 2],
   ]);
+  assert.deepEqual(refused.report.links.refusedTotals, { preserveSymlinks: 3 });
+  const many = combinedRecipe(combinedRows[0]);
+  const imports = Array.from({ length: 25 }, (_, n) =>
+    `import {who as who${n}} from "@acme/b/${String(n).padStart(2, '0')}";`).join('\n');
+  many.tree['root.ts'] = `${imports}\nexport const value = 1;\n`;
+  many.tree['tsconfig.json'] = { compilerOptions: { ...co, preserveSymlinks: true }, files: ['root.ts'] };
+  many.candidates = [];
+  const sampled = run(prepare('bounded-refusal-samples', many));
+  protocol(sampled);
+  assert.deepEqual(sampled.report.links.refusedTotals, { preserveSymlinks: 25 });
+  assert.equal(sampled.report.links.refused.length, 20);
+  assert.deepEqual(sampled.report.links.refused.map((row) => row[1]),
+    Array.from({ length: 20 }, (_, n) => `@acme/b/${String(n).padStart(2, '0')}`));
 }
 
 function nullAndV1() {
@@ -480,7 +502,8 @@ function nullAndV1() {
   delete report.links;
   assert.deepEqual(report, v1.report, 'unchanged v1 fields and accounting');
   assert.deepEqual(v2.report.links, {
-    bound: 0, refused: [], projectsWithout: 0, reliedOn: [], withoutLinks: [], rejected: null,
+    bound: 0, refusedTotals: {}, refused: [], projectsWithout: 0,
+    reliedOn: [], withoutLinks: [], rejected: null,
   });
 }
 
@@ -722,6 +745,38 @@ function discardedOverflow() {
   assert.deepEqual(result.report.links.reliedOn, []);
   assert.deepEqual(result.report.links.refused, []);
   assert.equal(result.report.ran.map(([member]) => member).join(), 'a,b');
+  const failed = combinedRecipe(combinedRows[0]);
+  failed.limit = 1;
+  failed.tree['a/tsconfig.json'] = {
+    compilerOptions: { ...co, baseUrl: '..', paths: { '@acme/b': ['./gen/x', './made/x'] } },
+    include: ['src'],
+  };
+  const fileFailure = `
+    const { createRequire } = require('node:module');
+    const load = createRequire(${JSON.stringify(launcher)});
+    const { FileIndexer } = load('./FileIndexer');
+    const index = FileIndexer.prototype.index;
+    FileIndexer.prototype.index = function (...args) {
+      if (this.input.path.endsWith('/a/src/use.ts')) throw new Error('injected file failure after binding');
+      return index.apply(this, args);
+    };
+  `;
+  const failedPrepared = prepare('bound-then-failed-package', failed);
+  const bindingControl = run(failedPrepared, 'binding-control');
+  protocol(bindingControl);
+  assert.ok(bindingControl.report.links.bound > 0, 'the failed-index fixture first resolves through a link');
+  assert.equal(bindingControl.report.links.rejected, 'limit', 'the failed-index fixture exceeds the proof cap');
+  const failedResult = run(failedPrepared, 'linked', {}, fileFailure);
+  protocol(failedResult);
+  assert.equal(failedResult.report.links.bound, 0, 'failed package contributes no link decisions');
+  assert.deepEqual(failedResult.report.links.reliedOn, [], 'failed package contributes no proof paths');
+  assert.equal(failedResult.report.links.rejected, null, 'failed package overflow cannot select a repeat');
+  assert.ok(failedResult.report.skipped.some(([member, reason, detail]) =>
+    member === 'a' && reason === 'failed' && detail.includes('injected file failure after binding')));
+  const failedOrdinary = run(failedPrepared, 'ordinary', { links: null }, fileFailure);
+  protocol(failedOrdinary);
+  assert.deepEqual(failedResult.bytes, failedOrdinary.bytes, 'failed attempts contribute no artifact bytes');
+  assert.deepEqual(failedResult.report.skipped, failedOrdinary.report.skipped, 'legacy failure diagnostic');
 }
 
 function nonmemberConfig() {
@@ -742,9 +797,281 @@ function projectRules() {
     ['base-url', { baseUrl: './node_modules' }, '@acme/foo', 'baseUrl'],
     ['parent-text', {}, '@acme/foo/../foo', 'importText'],
     ['modules-text', {}, '@acme/foo/node_modules/x', 'importText'],
+    ['modules-case-text', {}, '@acme/foo/NoDe_MoDuLeS/x', 'importText'],
+    ['base-url-case', { baseUrl: './NODE_MODULES' }, '@acme/foo', 'baseUrl'],
+    ['paths-case', { paths: { '@acme/foo': ['NODE_MODULES/@acme/other/index.ts'] } }, '@acme/foo', 'paths'],
+    ['modules-long-s-text', {}, '@acme/foo/node_moduleſ/x', 'importText'],
+    ['base-url-long-s', { baseUrl: './node_moduleſ' }, '@acme/foo', 'baseUrl'],
+    // TypeScript reports these values, but leaves them in the options.
+    ['paths-null', { paths: { x: null } }, '@acme/foo', 'paths'],
+    ['paths-string', { paths: { x: 'a' } }, '@acme/foo', 'paths'],
+    ['paths-number', { paths: { x: [123] } }, '@acme/foo', 'paths'],
+    ['dot-text', {}, '@acme/foo/./src', 'importText'],
+    ['colon-text', {}, '@acme/foo/c:/src', 'importText'],
+    ['empty-part-text', {}, '@acme/foo//src/index', 'importText'],
+    ['paths-long-s', { paths: { '@acme/foo': ['node_moduleſ/@acme/other/index.ts'] } }, '@acme/foo', 'paths'],
   ]) {
     guard({ ...guardRows[0], id, compilerOptions, spec, want: null, reason });
   }
+  for (const escape of ['\\ud800x', '\\u0000x']) {
+    const recipe = guardRecipe(guardRows[0]);
+    recipe.tree['app/use.ts'] = `import {who} from "@acme/foo/${escape}";\nexport function witness(){return who();}\n`;
+    const result = run(prepare(`malformed-import-${escape.slice(1)}`, recipe));
+    protocol(result);
+    assert.equal(result.report.links.bound, 0);
+    assert.ok(result.report.links.refused.some(([reason]) => reason === 'importText'));
+  }
+  for (const suffix of ['\ud800x', '\0x']) {
+    guard({ ...guardRows[0], id: `malformed-main-${suffix.charCodeAt(0)}`,
+      manifest: { main: `./a${suffix}` }, files: { 'packages/foo/index.ts': '$WHO' },
+      want: null, reason: 'uncaptured' });
+  }
+}
+
+// Each refused manifest names a file outside the member first and one inside it second. An
+// install finds the first at another place than the run's copy, which would link the second.
+function memberPaths() {
+  const outside = { 'lib/foo.ts': '$WHO', 'types/foo.d.ts': 'export declare function who(): string;\n',
+    'gen/who.ts': '$WHO', 'outside/index.ts': '$WHO' };
+  const source = { ...outside, 'packages/foo/index.ts': '$WHO' };
+  const nested = '@acme/foo/sub';
+  const versions = (paths) => ({ typesVersions: { '*': paths } });
+  const manifest = (text) => ({ ...outside, 'packages/foo/sub/package.json': text, 'packages/foo/sub/index.ts': '$WHO' });
+  for (const row of [
+    { id: 'backslash-main', manifest: { main: '..\\..\\..\\lib\\foo.ts' }, files: source },
+    { id: 'backslash-types', manifest: { types: '..\\..\\..\\types\\foo.d.ts' }, files: source },
+    { id: 'nested-comment', spec: nested,
+      files: manifest('{ // entry\n "types": "../../../../types/foo.d.ts" }') },
+    { id: 'nested-trailing-comma', spec: nested,
+      files: manifest('{ "types": "../../../../types/foo.d.ts", }') },
+  ]) guard({ ...guardRows[0], manifest: {}, ...row, want: null, reason: 'outsideMember' });
+  // `*` becomes `.`, so `*.` is another step up. Only a name without a scope reaches a folder
+  // that isn't `node_modules` that way.
+  const wildcard = JSON.parse(JSON.stringify(guardRecipe({ ...guardRows[0], spec: '@acme/foo/sub.',
+    manifest: versions({ 'sub*': ['*./../types/foo.d.ts', './sub/index.ts'] }),
+    files: { ...outside, 'packages/foo/sub/index.ts': '$WHO' } })).replaceAll('@acme/foo', 'foo'));
+  // A wildcard that takes or fills less than whole components can build `..` or an absolute path.
+  for (const [id, sub, from, to] of [
+    ['wildcard-key-parent', 'a../@types/foo/index', 'a*', '*.ts'],
+    ['wildcard-dot-before', 'a./b', 'a*', '.*.ts'],
+    ['wildcard-dots-before', 'a/lib/foo', 'a*', '..*x'],
+    ['wildcard-absolute-text', 'a/lib/x', 'a*', '*.ts'],
+    ['wildcard-absolute-target', 'sub', '*', '/lib/*'],
+    ['wildcard-two-stars', 'sub', '*', 'lib/*/*'],
+  ]) {
+    guard({ ...guardRows[0], id, spec: `@acme/foo/${sub}`, files: source,
+      manifest: versions({ [from]: [to, './index.ts'] }), want: null, reason: 'outsideMember' });
+  }
+  // TypeScript itself rejects the `..` that `./*.js` cuts from `...js`, and looks at no file.
+  const suffix = { ...guardRows[0], bundler: true, manifest: { exports: { './*.js': './src/*/x.ts' } } };
+  for (const [id, sub] of [['exports-suffix-parent', '...js'], ['exports-suffix-nested-parent', 'a/...js']]) {
+    const { result } = guard({ ...suffix, id, spec: `@acme/foo/${sub}`,
+      files: { 'packages/foo/x.ts': '$WHO', 'packages/foo/src/x.ts': '$WHO' }, want: null });
+    assert.equal(result.report.links.bound, 0);
+    assert.deepEqual(result.report.links.reliedOn, []);
+  }
+  for (const [id, from, to] of [['exports-two-stars', './*/*.js', './src/*.ts'],
+    ['exports-dots-beside-star', './s*.js', './..*'], ['exports-parent', './x/*', './src/*/../../../x.ts']]) {
+    guard({ ...suffix, id, spec: '@acme/foo/sub.js', manifest: { exports: { './sub.js': './src/index.ts',
+      [from]: to } }, want: null, reason: 'outsideMember' });
+  }
+  // `String.replace` turns "$`" and "$'" into the text before and after the star.
+  const dollar = '$`.$`.$`.$`gen/who';
+  for (const row of [
+    { id: 'dollar-main', manifest: { main: dollar, ...versions({ '*': ['./*', './src/index'] }) },
+      files: { ...outside, [`packages/foo/${path.dirname(dollar)}/keep.ts`]: 'export {};\n' } },
+    { id: 'dollar-main-after', manifest: { main: "a$'..$'..$'..$'..$'/outside", ...versions({ '*': ['*/', './src/index'] }) },
+      files: { ...outside, "packages/foo/a$'..$'..$'..$'..$'/keep.ts": 'export {};\n' } },
+    { id: 'dollar-import', spec: `@acme/foo/${dollar}`, reason: 'importText',
+      manifest: versions({ '*': ['./*', './src/index'] }), files: outside },
+    { id: 'dollar-exports-import', bundler: true, spec: "@acme/foo/$'$'/$'$'/$'$'/outside.js", reason: 'importText',
+      manifest: { exports: { './*.js': ['./*.', './src/index.ts'] } }, files: { 'outside.d..ts': '$WHO' } },
+    { id: 'main-out-and-back', manifest: { main: '../foo/src/index.ts' } },
+    { id: 'main-back-into-slot', manifest: { main: '../../../../app/node_modules/@acme/foo/src/index.ts' }, files: source },
+  ]) guard({ ...guardRows[0], manifest: {}, reason: 'outsideMember', ...row, want: null });
+  guard({ ...guardRows[0], id: 'main-parent-through-wildcard', spec: nested,
+    files: { ...manifest({ main: '../lib/api', typesVersions: { '*': { '*': ['*', './index.ts'] } } }) },
+    want: null, reason: 'outsideMember' });
+  const result = run(prepare('wildcard-parent', wildcard));
+  protocol(result);
+  assert.equal(result.report.links.bound, 0);
+  assert.deepEqual(result.report.links.refusedTotals, { outsideMember: 1 });
+  guard({ ...guardRows[0], id: 'backslash-import', spec: String.raw`@acme/foo/x\\..\\..\\..\\..\\lib\\foo`,
+    manifest: versions({ '*': ['*', 'index.ts'] }), files: source, want: null, reason: 'importText' });
+  for (const row of [
+    { id: 'nested-main-in-member', spec: nested, want: 'packages/foo/lib/api.ts',
+      files: { ...manifest({ main: '../lib/api.ts' }), 'packages/foo/lib/api.ts': '$WHO' } },
+    { id: 'wildcard-versions', spec: nested, want: 'packages/foo/lib/sub.ts',
+      manifest: versions({ '*': ['lib/*'] }), files: { 'packages/foo/lib/sub.ts': '$WHO' } },
+    { id: 'wildcard-versions-folder', spec: '@acme/foo/v2/sub', want: 'packages/foo/lib/sub/index.d.ts',
+      manifest: versions({ 'v2/*': ['./lib/*/index.d.ts'] }),
+      files: { 'packages/foo/lib/sub/index.d.ts': 'export declare function who(): string;\n' } },
+    { id: 'wildcard-versions-only', spec: '@acme/foo/lib/sub', want: 'packages/foo/lib/sub.ts',
+      manifest: versions({ '*': ['*'] }), files: { 'packages/foo/lib/sub.ts': '$WHO' } },
+    { id: 'exports-suffix', bundler: true, spec: '@acme/foo/sub.js', want: 'packages/foo/src/sub.ts',
+      manifest: { exports: { './*.js': './src/*.ts' } }, files: { 'packages/foo/src/sub.ts': '$WHO' } },
+    { id: 'exports-suffix-folder', bundler: true, spec: '@acme/foo/features/a/sub.js',
+      want: 'packages/foo/src/a/sub.ts', manifest: { exports: { './features/*.js': './src/*.ts' } },
+      files: { 'packages/foo/src/a/sub.ts': '$WHO' } },
+    { id: 'exports-ordinary-stars', bundler: true, want: 'packages/foo/src/index.ts',
+      manifest: { exports: { '.': './src/index.ts', './*/package.json': './dist/*/package.json',
+        './icons/*': './dist/icon-*.js', './use-*': './src/use-*.ts', './internal/*': false } } },
+    { id: 'exports-star-inside-part', bundler: true, spec: '@acme/foo/use-it', want: 'packages/foo/src/use-it.ts',
+      manifest: { exports: { './use-*': './src/use-*.ts' } }, files: { 'packages/foo/src/use-it.ts': '$WHO' } },
+    { id: 'wildcard-exports', bundler: true, spec: nested, want: 'packages/foo/lib/sub.ts',
+      manifest: { exports: { './*': './lib/*.ts', './private/*': null } },
+      files: { 'packages/foo/lib/sub.ts': '$WHO' } },
+  ]) guard({ ...guardRows[0], manifest: {}, ...row });
+}
+
+// The check of a manifest's path forms refuses these rows first. Without it, the link must still
+// be refused, because the importer's own `node_modules` and the root's give different files.
+function everyPlace() {
+  const source = fs.readFileSync(driver, 'utf8');
+  const loose = path.join(suite, 'loose-driver.cjs');
+  write(loose, [['function entriesStayInMember(manifest, inside) {\n', true],
+    ['function wildcardMakesModules(key, value, names) {\n', false]].reduce((text, [form, value]) => {
+    assert.equal(text.split(form).length, 2, form);
+    return text.replace(form, `${form}  return ${value};\n`);
+  }, source));
+  const main = '$`.$`.$`.$`gen/who';
+  for (const [id, manifest, files, bound] of [
+    ['place-backslash', { main: '..\\..\\..\\lib\\foo.ts' }, { 'lib/foo.ts': '$WHO' }, 0],
+    ['place-comment', '{ // entry\n "name": "@acme/foo", "version": "1.0.0", "main": "../../../lib/foo.ts" }',
+      { 'lib/foo.ts': '$WHO' }, 0],
+    ['place-dollar', { main, typesVersions: { '*': { '*': ['./*', './index'] } } },
+      { 'gen/who.ts': '$WHO', [`packages/foo/${path.dirname(main)}/keep.ts`]: 'export {};\n' }, 0],
+    ['place-back-into-slot', { main: '../../../../app/node_modules/@acme/foo/src/index.ts' }, {}, 0],
+    ['place-same-file', { main: '../../../gen/missing.ts' }, {}, 1],
+  ]) {
+    const recipe = guardRecipe({ ...guardRows[0], manifest: typeof manifest === 'string' ? {} : manifest,
+      files: { 'packages/foo/index.ts': '$WHO', ...files } });
+    if (typeof manifest === 'string') recipe.tree['packages/foo/package.json'] = manifest;
+    const result = run(prepare(id, { ...recipe, driver: loose }));
+    protocol(result);
+    assert.equal(result.report.links.bound, bound, `${id}: ${JSON.stringify(result.report.links)}`);
+    if (bound) assert.deepEqual(result.report.links.reliedOn.filter(([file]) => file.endsWith('gen')),
+      [['app/gen', 'folder'], ['gen', 'folder']], 'missing paths of both places');
+  }
+  // Each place finds a file in the member, but not the same one.
+  const differs = run(prepare('place-differs', { ...guardRecipe({ ...guardRows[0], spec: '@acme/foo/modules',
+    compilerOptions: { paths: { '@acme/foo/*': ['./app/node_*/@acme/foo/one', './node_*/@acme/foo/two'] } },
+    files: { 'packages/foo/one.ts': '$WHO', 'packages/foo/two.ts': '$WHO' } }), driver: loose }));
+  protocol(differs);
+  assert.equal(differs.report.links.bound, 0);
+  assert.deepEqual(differs.report.links.refusedTotals, { outsideMember: 1 });
+  // A name that only the root declares can stay in the importer's folder too, because of peers.
+  for (const [present, bound] of [[false, 1], [true, 0]]) {
+    const recipe = guardRecipe({ ...guardRows[0], manifest: { main: '../../../lib/foo.ts' },
+      files: { 'packages/foo/index.ts': '$WHO', ...(present ? { 'app/lib/foo.ts': '$WHO' } : {}) } });
+    recipe.tree['app/package.json'] = { name: 'app' };
+    Object.assign(recipe.links, { declared: {}, mentions: { app: [] } });
+    const result = run(prepare(`place-root-name-${present}`, { ...recipe, driver: loose }));
+    protocol(result);
+    assert.equal(result.report.links.bound, bound, JSON.stringify(result.report.links));
+  }
+  // `app` is a workspace in the package `group`, where hoisting can stop. Only there does the
+  // manifest's path name a file; the importer's folder and the root agree on the fallback.
+  const nested = guardRecipe({ ...guardRows[0], manifest: { main: '../../../lib/foo.ts' },
+    files: { 'packages/foo/index.ts': '$WHO' } });
+  for (const file of ['app/package.json', 'app/use.ts']) {
+    nested.tree[`group/${file}`] = nested.tree[file];
+    delete nested.tree[file];
+  }
+  Object.assign(nested, { members: ['group', 'group/app', 'packages/foo'], driver: loose });
+  Object.assign(nested.links, { declared: { 'group/app': nested.links.declared.app },
+    mentions: { 'group/app': nested.links.mentions.app } });
+  nested.tree['package.json'].workspaces = ['group', 'packages/*'];
+  nested.tree['group/package.json'] = { name: 'group', workspaces: ['app'] };
+  for (const [present, bound] of [[false, 1], [true, 0]]) {
+    if (present) nested.tree['group/lib/foo.ts'] = who(3);
+    const result = run(prepare(`place-between-${present}`, nested));
+    protocol(result);
+    assert.equal(result.report.links.bound, bound, JSON.stringify(result.report.links));
+  }
+}
+
+// Options that lead to the link where the run's copy has it, but not where an install may.
+function optionPaths() {
+  const typed = 'export declare function who(): string;\n';
+  guard({ ...guardRows[0], id: 'paths-wildcard-modules', spec: '@acme/foo/modules',
+    compilerOptions: { paths: { '@acme/foo/*': ['./app/node_*/@acme/foo/wrong', './packages/foo/right'] } },
+    files: { 'packages/foo/wrong.ts': '$WHO', 'packages/foo/right.ts': '$WHO' },
+    want: 'packages/foo/right.ts', reason: 'paths' });
+  guard({ ...guardRows[0], id: 'paths-cut-modules', spec: '@acme/foo/xnode_modules',
+    compilerOptions: { paths: { '@acme/foo/x*': ['./gen/*'] } }, want: null, reason: 'paths' });
+  guard({ ...guardRows[0], id: 'paths-ordinary', compilerOptions: { paths: { '@acme/*': ['./gen/*/lib'], '~/*': ['./app/*'] } },
+    want: 'packages/foo/src/index.ts' });
+  // With node10, TypeScript asks `typeRoots` for declarations before it takes a JavaScript file.
+  const script = { ...guardRows[0], manifest: { main: 'index.js' },
+    files: { 'packages/foo/index.js': 'export function who() { return "js"; }\n' } };
+  guard({ ...script, id: 'type-roots-own-typings', compilerOptions: { allowJs: true, typeRoots: ['./app/types'] },
+    files: { ...script.files, 'app/types/@acme/foo/index.d.ts': typed },
+    want: 'app/types/@acme/foo/index.d.ts', reason: 'notThroughMember' });
+  guard({ ...script, id: 'type-roots-ordinary-script', want: 'packages/foo/index.js',
+    compilerOptions: { allowJs: true, typeRoots: ['./app/node_modules/@types'] } });
+  // These keys cut the name, but the rest of a linked name can't complete `node_modules`.
+  guard({ ...guardRows[0], id: 'paths-short-aliases', want: 'packages/foo/src/index.ts',
+    compilerOptions: { paths: { '@*': ['./gen/*'], '~*': ['./app/*'], '$*': ['./lib/*'] } } });
+  for (const [id, typeRoots, want] of [
+    ['type-roots-modules', ['./app/node_modules', './app/types'], 'app/types/@acme/foo/index.d.ts'],
+    ['type-roots-only-modules', ['./app/node_modules/@types', './app/node_modules'], null],
+  ]) {
+    const row = { ...guardRows[0], id, bundler: true, compilerOptions: { typeRoots }, want,
+      manifest: { types: 'wrong.d.ts', exports: { './x': './index.js' } },
+      files: { 'packages/foo/wrong.d.ts': typed, ...(want ? { [want]: typed } : {}) } };
+    const { result } = guard(row);
+    assert.equal(result.report.links.bound, 0);
+  }
+  guard({ ...guardRows[0], id: 'type-roots-ordinary', compilerOptions: { typeRoots: ['./app/node_modules/@types'] },
+    want: 'packages/foo/src/index.ts' });
+}
+
+function deepManifest() {
+  const deep = `// comment\n{"exports":${'['.repeat(20000)}${']'.repeat(20000)}}`;
+  guard({ ...guardRows[0], id: 'deep-manifest', spec: '@acme/foo/sub', manifest: {},
+    files: { 'packages/foo/sub/package.json': deep, 'packages/foo/sub/index.ts': '$WHO' },
+    want: null, reason: 'outsideMember' });
+  // With nodenext, TypeScript reads the manifest nearest to the linked file for its format.
+  // The project itself doesn't include that file, so without the link the run succeeds.
+  guard({ ...guardRows[0], id: 'deep-manifest-beside-file', manifest: { main: 'src/index.ts' },
+    files: { 'packages/foo/src/package.json': deep, 'tsconfig.json': { files: ['app/use.ts'],
+      compilerOptions: { ...co, module: 'nodenext', moduleResolution: 'nodenext' } } },
+    want: null, reason: 'outsideMember' });
+}
+
+// The time limit of a run only stops a hang here.
+function ignoreLines() {
+  const long = 'a'.repeat(60);
+  const row = { ...guardRows[0], manifest: { main: `${long}.ts` }, files: { 'packages/foo/index.ts': '$WHO' } };
+  const ignore = (...lines) => ({ ignore: [['packages/foo', lines]] });
+  guard({ ...row, id: 'ignore-many-stars', links: ignore(`${'a**'.repeat(30)}b`, `${'a*'.repeat(30)}b`),
+    want: 'packages/foo/index.ts' });
+  for (const [id, line] of [['ignore-stars-match', `/${'a*'.repeat(30)}.ts`],
+    ['ignore-folders-match', `**/a**/**/a*a*.ts`], ['ignore-long-line', 'b'.repeat(1025)]]) {
+    guard({ ...row, id, links: ignore(line), want: null, reason: 'ignored' });
+  }
+  // Two lines that match nothing: the budget allows the first, and then every link is refused.
+  const many = guardRecipe({ ...row, links: ignore(`${'a**'.repeat(30)}b`, `${'a*'.repeat(30)}b`) });
+  // `a**b` is a regular expression, which costs the square of the path's length.
+  const square = guardRecipe({ ...row, manifest: { main: `${'a'.repeat(200)}.ts` }, links: ignore('a**b') });
+  for (const [recipe, steps, bound] of [[many, 1e8, 1], [many, 100, 0], [square, 1e6, 1], [square, 400, 0]]) {
+    const result = run(prepare(`ignore-budget-${steps}`, recipe), 'linked', {},
+      `globalThis[Symbol.for('trellis.test.workspaceLinks')] = { maxIgnoreSteps: ${steps} };\n`);
+    protocol(result);
+    assert.equal(result.report.links.bound, bound);
+    assert.deepEqual(result.report.links.refusedTotals, bound ? {} : { ignored: 1 });
+  }
+}
+
+function outsideImporter() {
+  const recipe = guardRecipe(guardRows[0]);
+  recipe.tree['tsconfig.json'].files = ['app/use.ts', '../elsewhere/use.ts'];
+  recipe.tree['../elsewhere/use.ts'] = guardUse('@acme/foo');
+  const result = run(prepare('outside-importer', recipe));
+  protocol(result);
+  assert.equal(result.report.links.bound, 1, 'the importer in the checkout keeps its link');
+  assert.deepEqual(result.report.links.refused.map(([, text, folder]) => [text, folder]), [['@acme/foo', '']]);
 }
 
 function foreignMisses() {
@@ -799,6 +1126,12 @@ const named = {
   nested_boundaries_block_links: boundaries,
   nonmember_tsconfig_does_not_invalidate_table: nonmemberConfig,
   effective_project_options_and_import_text: projectRules,
+  manifest_paths_that_can_leave_the_member_refuse_links: memberPaths,
+  ignore_lines_match_without_backtracking: ignoreLines,
+  link_counts_only_if_every_install_place_gives_one_file: everyPlace,
+  options_that_can_reach_the_link_by_path_refuse_it: optionPaths,
+  deeply_nested_manifest_refuses_link: deepManifest,
+  importer_outside_checkout_is_counted_without_its_folder: outsideImporter,
   other_name_node_modules_miss_refuses_link: foreignMisses,
   linked_member_ambient_declaration_applies: ambient,
   discarded_link_attempt_overflow_does_not_reject_run: discardedOverflow,

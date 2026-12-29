@@ -413,7 +413,7 @@ fn v2_null_and_active_tables_with_and_without_candidates() {
     assert_eq!(
         serde_json::to_value(report.links).unwrap(),
         json!({
-            "bound": 0, "refused": [], "projectsWithout": 0,
+            "bound": 0, "refusedTotals": {}, "refused": [], "projectsWithout": 0,
             "reliedOn": [], "withoutLinks": [], "rejected": null
         })
     );
@@ -2342,6 +2342,13 @@ fn v2_report_protocol_and_retained_counts() {
         .collect();
     assert_eq!(report.links.bound, bound);
     assert_eq!(report.links.refused, refused);
+    assert_eq!(
+        report.links.refused_totals,
+        BTreeMap::from([
+            (v2::RefusalReason::Imports, 3),
+            (v2::RefusalReason::OtherPackageMiss, 1),
+        ])
+    );
     assert_eq!(report.links.projects_without, 1);
     assert_eq!(report.links.without_links, ["packages/a"]);
     assert_sorted_unique(&report.links.refused);

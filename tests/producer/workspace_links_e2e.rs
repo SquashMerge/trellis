@@ -113,6 +113,15 @@ impl World {
         environment: Vec<(String, String)>,
         extra: &[(String, String)],
     ) -> Self {
+        Self::new_with_setup(tree, environment, extra, |_| {})
+    }
+
+    pub(super) fn new_with_setup(
+        tree: &Tree,
+        environment: Vec<(String, String)>,
+        extra: &[(String, String)],
+        setup: impl FnOnce(&Path),
+    ) -> Self {
         let scratch = tempfile::tempdir().unwrap();
         let exited = scratch.path().join("exited.sock");
         let mut daemon = vec![(
@@ -126,6 +135,7 @@ impl World {
                 for (path, text) in tree {
                     write(root, path, text);
                 }
+                setup(root);
             },
             &daemon,
         );
@@ -1081,7 +1091,7 @@ fn entry(kind: &str) {
             );
             "packages/foo/src/index.ts"
         }
-        "js" | "presetJs" => {
+        "js" | "baseUrlJs" | "presetJs" => {
             package["main"] = json!("src/index.js");
             tree.remove("packages/foo/src/index.ts");
             tree.insert(
@@ -1094,6 +1104,9 @@ fn entry(kind: &str) {
             );
             let mut root: Value = serde_json::from_str(&tree["tsconfig.json"]).unwrap();
             root["compilerOptions"]["allowJs"] = json!(true);
+            if kind == "baseUrlJs" {
+                root["compilerOptions"]["baseUrl"] = json!(".");
+            }
             tree.insert("tsconfig.json".into(), root.to_string());
             if kind == "presetJs" {
                 tree.insert(
@@ -1176,13 +1189,10 @@ fn entry(kind: &str) {
             "\n\"@test/foo@npm:0.9.0\":\n  version: 0.9.0\n  resolution: \"@test/foo@npm:0.9.0\"\n",
         );
         let conflict = World::real(&tree);
-        assert!(
-            conflict.plan()["inputs"]["packageProjects"]["table"]["links"]["single"]
-                .get("@test/foo")
-                .is_none()
-        );
+        let plan = conflict.plan();
+        assert_eq!(plan["inputs"]["packageProjects"]["table"]["version"], 1);
         let run = conflict.run();
-        assert_eq!(run.reply["packageProjects"]["workspaceLinks"]["bound"], 0);
+        assert!(run.reply["packageProjects"]["workspaceLinks"].is_null());
         assert_eq!(conflict.target("app/use.ts", "use", "who"), None);
     }
 }
@@ -1207,6 +1217,7 @@ entry_case!(
     "exports"
 );
 entry_case!(declared_js_member_uses_typescript_resolution, "js");
+entry_case!(declared_js_member_keeps_link_with_base_url, "baseUrlJs");
 entry_case!(root_supplied_preset_allows_declared_js_member, "presetJs");
 entry_case!(x_types_gen_resolves_ts, "x_types.gen");
 entry_case!(index_web_resolves_tsx, "index.web");
@@ -1546,6 +1557,116 @@ fn linked_member_ambient_declaration_applies() {
         Some("packages/foo/src/index.ts".into()),
         "the linked ambient declaration is the declared target"
     );
+    let store = world.store();
+    let pin = store.index_baseline().unwrap();
+    let declarations = store
+        .native_declarations_at(pin, "typescript", "workspaceAmbient")
+        .unwrap();
+    let target = declarations
+        .iter()
+        .find(|declaration| {
+            declaration.document.path == "packages/foo/src/index.ts"
+                && declaration.name.as_deref() == Some("workspaceAmbient")
+        })
+        .unwrap();
+    let callers = store
+        .native_declarations_at(pin, "typescript", "use")
+        .unwrap();
+    let caller = callers
+        .iter()
+        .find(|declaration| {
+            declaration.document.path == "app/use.ts" && declaration.name.as_deref() == Some("use")
+        })
+        .unwrap();
+    let mut mcp = Mcp::handshake(Mcp::start_in(
+        &world.checkout,
+        &[],
+        world.scratch.path().join("ambient-mcp.stderr"),
+    ));
+    let answer = crate::producer_auto::explored(&mut mcp, &json!(target.syntax_id), "callers");
+    let section = &answer["data"]["sections"][0];
+    let rows: Vec<_> = section["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| {
+            row["type"] == "incoming_call" && row["row"]["ownerSyntaxId"] == caller.syntax_id
+        })
+        .collect();
+    assert_eq!(rows.len(), 1, "{answer}");
+    let row = &rows[0]["row"];
+    assert_eq!(
+        row["binding"]["declaredTarget"],
+        json!({"kind":"internal","document":target.document,
+            "revisionId":target.revision_id,"syntaxId":target.syntax_id}),
+        "{answer}"
+    );
+    assert_eq!(row["bindingMatch"], "pointsHere", "{answer}");
+    assert_eq!(row["binding"]["dispatch"], "unknown", "{answer}");
+    assert_eq!(
+        section["meta"]["native"]["incoming"]["bindingMatches"]["boundHere"], 0,
+        "{answer}"
+    );
+    assert_eq!(
+        section["meta"]["native"]["incoming"]["completeness"]["boundSites"], 0,
+        "{answer}"
+    );
+}
+
+#[test]
+#[ignore = "strict producer: a selected placeholder must never count as a bound link"]
+fn oversized_member_entry_cannot_be_a_successful_link() {
+    let mut tree = base(10);
+    tree.insert(
+        "packages/foo/src/index.ts".into(),
+        format!(
+            "//{}\nexport function who(){{return 1;}}\n",
+            "x".repeat(2_097_152)
+        ),
+    );
+    let world = World::real(&tree);
+    let run = world.run();
+    assert_eq!(
+        run.reply["packageProjects"]["workspaceLinks"]["bound"], 0,
+        "{}",
+        run.reply
+    );
+    assert!(
+        run.reply["packageProjects"]["workspaceLinks"]["refusedTotals"]["uncaptured"]
+            .as_u64()
+            .is_some_and(|count| count > 0),
+        "{}",
+        run.reply
+    );
+    assert_eq!(world.target("app/use.ts", "use", "who"), None);
+}
+
+#[test]
+#[ignore = "strict producer: a complete empty linked failure preserves skip diagnostics only"]
+fn linked_empty_failure_keeps_diagnostics_without_a_repeat() {
+    let mut tree = base(10);
+    tree.insert("tsconfig.json".into(), json!({"files":[]}).to_string());
+    tree.insert(
+        "packages/foo/tsconfig.json".into(),
+        json!({"compilerOptions":{"module":"not-a-module"},"include":["src"]}).to_string(),
+    );
+    let (world, _scratch, trace) = preload(&tree, "");
+    let run = world.run_result();
+    assert_eq!(run.reply["state"], "failed", "{}", run.reply);
+    assert_eq!(run.reply["errorCode"], "producer_failed", "{}", run.reply);
+    assert_eq!(
+        run.reply["packageProjects"]["authored"], "empty",
+        "{}",
+        run.reply
+    );
+    assert_eq!(
+        run.reply["packageProjects"]["skipTotals"],
+        json!({"config":1}),
+        "{}",
+        run.reply
+    );
+    assert!(run.reply["packageProjects"]["workspaceLinks"]["repeatReason"].is_null());
+    assert_eq!(fs::read_to_string(trace).unwrap().lines().count(), 1);
 }
 
 fn library_tree(later: bool) -> Tree {
@@ -2193,4 +2314,243 @@ fn authored_reference_can_still_read_nonmember_tsconfig() {
         world.target("docs/shared.ts", "use", "who"),
         Some("packages/foo/src/index.ts".into())
     );
+}
+
+fn real_layout_control(tree: &Tree, alias: Option<&str>) -> Vec<u8> {
+    let world = World::real(tree);
+    let mut prepared = world.prepared();
+    prepared.package_projects = None;
+    let root = &world.checkout.root;
+    for folder in ["packages/foo", "packages/bar"] {
+        let manifest = root.join(folder).join("package.json");
+        if !manifest.exists() {
+            continue;
+        }
+        let manifest: Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+        let link = root
+            .join("node_modules")
+            .join(manifest["name"].as_str().unwrap());
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(root.join(folder), link).unwrap();
+    }
+    if let Some(alias) = alias
+        && !root.join(alias).exists()
+    {
+        std::os::unix::fs::symlink("node_modules", root.join(alias)).unwrap();
+    }
+    let dir = world.scratch.path().join("real-layout-control");
+    for name in ["home", "tmp", "out"] {
+        fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let plan = prepared.build(&world.store(), None, dir.to_str().unwrap());
+    let argv: Vec<String> = serde_json::from_value(plan["command"]["argv"].clone()).unwrap();
+    let environment: BTreeMap<String, String> =
+        serde_json::from_value(plan["command"]["env"].clone()).unwrap();
+    let output = Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(root)
+        .env_clear()
+        .envs(environment)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stock real-layout control: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::read(dir.join("out/index.scip")).unwrap()
+}
+
+fn raw_who_target(bytes: &[u8]) -> String {
+    let index = scip::types::Index::parse_from_bytes(bytes).unwrap();
+    let caller = index
+        .documents
+        .iter()
+        .find(|doc| doc.relative_path == "app/use.ts")
+        .unwrap();
+    let symbols: std::collections::BTreeSet<_> = caller
+        .occurrences
+        .iter()
+        .filter(|occ| occ.symbol_roles & 1 == 0 && occ.symbol.ends_with("who()."))
+        .map(|occ| occ.symbol.as_str())
+        .collect();
+    assert_eq!(symbols.len(), 1);
+    let paths: std::collections::BTreeSet<_> = index
+        .documents
+        .iter()
+        .filter(|doc| {
+            doc.occurrences
+                .iter()
+                .any(|occ| occ.symbol_roles & 1 != 0 && symbols.contains(occ.symbol.as_str()))
+        })
+        .map(|doc| doc.relative_path.clone())
+        .collect();
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    paths.into_iter().next().unwrap()
+}
+
+fn escaping_manifest_entry(field: &str) {
+    let mut tree: Tree = base(10)
+        .into_iter()
+        .map(|(path, text)| (path, text.replace("@test/foo", "foo")))
+        .collect();
+    tree.remove("packages/foo/src/index.ts");
+    tree.insert(
+        "packages/foo/index.ts".into(),
+        "export function who(){return 1;}\n".into(),
+    );
+    tree.insert(
+        "packages/foo/tsconfig.json".into(),
+        json!({"include":["."]}).to_string(),
+    );
+    let (entry, outside, source) = if field == "types" {
+        (
+            "../../types/foo.d.ts",
+            "types/foo.d.ts",
+            "export declare function who(): number;\n",
+        )
+    } else {
+        (
+            "../../lib/foo.ts",
+            "lib/foo.ts",
+            "export function who(){return 2;}\n",
+        )
+    };
+    tree.insert(outside.into(), source.into());
+    let mut manifest = json!({"name":"foo","version":"1.0.0"});
+    if field == "main with backslashes" {
+        manifest["main"] = json!(entry.replace('/', "\\"));
+    } else {
+        manifest[field] = json!(entry);
+    }
+    tree.insert("packages/foo/package.json".into(), manifest.to_string());
+    tree.insert(
+        "tsconfig.json".into(),
+        json!({"compilerOptions":{
+        "module":"commonjs","moduleResolution":"node10","target":"es2022"},
+        "include":["app/use.ts","packages/foo/index.ts",outside]})
+        .to_string(),
+    );
+    assert_eq!(raw_who_target(&real_layout_control(&tree, None)), outside);
+    let world = World::real(&tree);
+    let run = world.run();
+    assert_eq!(world.target("app/use.ts", "use", "who"), None);
+    assert_eq!(run.reply["packageProjects"]["workspaceLinks"]["bound"], 0);
+    assert!(
+        run.reply["packageProjects"]["workspaceLinks"]["refusedTotals"]["outsideMember"]
+            .as_u64()
+            .is_some_and(|count| count > 0),
+        "{}",
+        run.reply
+    );
+}
+
+#[test]
+#[ignore = "strict real producer and hoisted-layout control"]
+fn manifest_types_outside_member_cannot_select_fallback_target() {
+    escaping_manifest_entry("types");
+}
+
+#[test]
+#[ignore = "strict real producer and hoisted-layout control"]
+fn manifest_main_with_backslashes_outside_member_cannot_select_fallback_target() {
+    escaping_manifest_entry("main with backslashes");
+}
+
+#[test]
+#[ignore = "strict installed scip-typescript 0.4.0 link proof"]
+fn unlinkable_names_and_a_binary_ignore_file_do_not_fail_the_run() {
+    let mut tree = base(10);
+    let mut app: Value = serde_json::from_str(&tree["app/package.json"]).unwrap();
+    app["peerDependencies"] = json!({"#local":"*", "@test/node_modules":"*"});
+    tree.insert("app/package.json".into(), app.to_string());
+    tree.insert(".gitignore".into(), "build\0/\n".into());
+    let world = World::real(&tree);
+    let links = world.plan()["inputs"]["packageProjects"]["table"]["links"].clone();
+    assert_eq!(links["mentions"]["app"], json!(["@test/foo"]));
+    assert_eq!(links["ignore"], json!([]));
+    assert_eq!(links["notCaptured"], json!([".gitignore"]));
+    let run = world.run();
+    assert_eq!(run.reply["packageProjects"]["workspaceLinks"]["bound"], 1);
+}
+
+#[test]
+#[ignore = "strict real producer and hoisted-layout control"]
+fn manifest_main_outside_member_cannot_select_fallback_target() {
+    escaping_manifest_entry("main");
+}
+
+#[test]
+#[ignore = "strict producer; case-alias mapping has a different target in a normal layout"]
+fn case_alias_of_node_modules_never_proves_the_wrong_member() {
+    for (alias, preset) in ["NODE_MODULES", "node_moduleſ"]
+        .into_iter()
+        .flat_map(|alias| [false, true].map(|preset| (alias, preset)))
+    {
+        let mut tree = base(10);
+        tree.insert(
+            "packages/bar/package.json".into(),
+            json!({"name":"@test/bar","version":"1.0.0","main":"src/index.ts"}).to_string(),
+        );
+        tree.insert(
+            "packages/bar/src/index.ts".into(),
+            "export function who(){return 2;}\n".into(),
+        );
+        tree.get_mut("yarn.lock").unwrap().push_str(
+            "\n\"@test/bar@workspace:packages/bar\":\n  resolution: \"@test/bar@workspace:packages/bar\"\n");
+        let options = json!({"module":"commonjs","moduleResolution":"node10","target":"es2022",
+            "baseUrl":if preset {"../.."} else {"."},
+            "paths":{"@test/foo":[format!("{alias}/@test/bar/src/index.ts")]}});
+        let mut config = json!({"include":["app/use.ts","packages/foo/src/index.ts","packages/bar/src/index.ts"]});
+        if preset {
+            tree.insert(
+                "node_modules/preset/tsconfig.json".into(),
+                json!({"compilerOptions":options}).to_string(),
+            );
+            config["extends"] = json!("preset/tsconfig.json");
+        } else {
+            config["compilerOptions"] = options;
+        }
+        tree.insert("tsconfig.json".into(), config.to_string());
+        assert_eq!(
+            raw_who_target(&real_layout_control(&tree, Some(alias))),
+            "packages/bar/src/index.ts"
+        );
+        let world = World::real(&tree);
+        let run = world.run();
+        assert_eq!(world.target("app/use.ts", "use", "who"), None);
+        assert_eq!(run.reply["packageProjects"]["workspaceLinks"]["bound"], 0);
+        assert!(
+            run.reply["packageProjects"]["workspaceLinks"]["refusedTotals"]["paths"]
+                .as_u64()
+                .is_some_and(|count| count > 0),
+            "{}",
+            run.reply
+        );
+    }
+}
+
+#[test]
+#[ignore = "strict producer; import components reject node_modules aliases"]
+fn import_node_modules_case_alias_is_refused_before_resolution() {
+    for alias in ["NoDe_MoDuLeS", "node_moduleſ"] {
+        let mut tree = base(10);
+        tree.insert("app/use.ts".into(),
+        format!("import {{who}} from '@test/foo/{alias}/hidden';\nexport function use(){{return who();}}\n"));
+        tree.insert(
+            format!("packages/foo/{alias}/hidden.ts"),
+            "export function who(){return 2;}\n".into(),
+        );
+        let world = World::real(&tree);
+        let run = world.run();
+        assert_eq!(world.target("app/use.ts", "use", "who"), None);
+        assert_eq!(run.reply["packageProjects"]["workspaceLinks"]["bound"], 0);
+        assert!(
+            run.reply["packageProjects"]["workspaceLinks"]["refusedTotals"]["importText"]
+                .as_u64()
+                .is_some_and(|count| count > 0),
+            "{}",
+            run.reply
+        );
+    }
 }

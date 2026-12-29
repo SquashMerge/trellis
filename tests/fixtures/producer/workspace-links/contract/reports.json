@@ -19,6 +19,7 @@
       "skipped": [],
       "links": {
         "bound": 0,
+        "refusedTotals": {},
         "refused": [],
         "projectsWithout": 0,
         "reliedOn": [],
@@ -36,6 +37,7 @@
       "skipped": [],
       "links": {
         "bound": 3,
+        "refusedTotals": {"imports": 3, "otherPackageMiss": 1},
         "refused": [
           ["imports", "#target", "scripts", 1],
           ["imports", "#target", "src", 2],
@@ -62,6 +64,7 @@
       "skipped": [],
       "links": {
         "bound": 1,
+        "refusedTotals": {},
         "refused": [],
         "projectsWithout": 0,
         "reliedOn": [["packages/b/.ts", "file"]],
@@ -79,6 +82,7 @@
       "skipped": [],
       "links": {
         "bound": 2,
+        "refusedTotals": {},
         "refused": [],
         "projectsWithout": 0,
         "reliedOn": [],

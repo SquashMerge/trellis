@@ -98,6 +98,7 @@ pub(crate) const LINK_SETTING: &str = "typescript.workspaceLinks";
 pub(crate) const LINK_BATCH_REASON: &str = "workspace_links_require_batch";
 pub(crate) const PACKAGE_BATCH_REASON: &str = "package_projects_require_batch";
 pub(crate) const PACKAGE_DRIVER: &[u8] = include_bytes!("drivers/scip-typescript-packages.cjs");
+const MAX_PACKAGE_TABLE_BYTES: usize = 16 * 1024 * 1024;
 const PACKAGE_DRIVER_SHA256: &str = env!("TRELLIS_TS_PACKAGES_DRIVER_SHA256");
 
 impl PackageInputs {
@@ -128,7 +129,7 @@ impl PackageInputs {
         links: Option<package_projects::v2::Links>,
         reason: Option<&'static str>,
         members: Vec<String>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.links = links;
         self.link_reason = reason;
         self.table = if self.active_links() {
@@ -147,7 +148,13 @@ impl PackageInputs {
         } else {
             serde_json::to_vec(&self.plan.table())?
         };
-        Ok(())
+        let limited = self.active_links() && self.table.len() > MAX_PACKAGE_TABLE_BYTES;
+        if limited {
+            self.links = None;
+            self.link_reason = Some("limit");
+            self.table = serde_json::to_vec(&self.plan.table())?;
+        }
+        Ok(limited)
     }
 
     pub(crate) fn without_links(&self) -> Result<Self> {
@@ -250,16 +257,10 @@ impl PackageInputs {
     ) -> crate::producer_records::PackageProjectsSummary {
         let ordinary = Self::ordinary_report(report);
         let mut summary = self.summary(Some(&ordinary));
-        let mut links = crate::producer_records::WorkspaceLinksSummary {
-            bound: report.links.bound,
-            projects_without: report.links.projects_without,
-            without_links: report.links.without_links.clone(),
-            ..Default::default()
-        };
-        for (reason, text, path, count) in &report.links.refused {
+        let refusal_reason = |reason: &package_projects::v2::RefusalReason| {
             use crate::producer_records::WorkspaceLinkRefusalReason as Reason;
             use package_projects::v2::RefusalReason;
-            let reason = match reason {
+            match reason {
                 RefusalReason::BaseUrl => Reason::BaseUrl,
                 RefusalReason::Boundary => Reason::Boundary,
                 RefusalReason::Ignored => Reason::Ignored,
@@ -274,11 +275,24 @@ impl PackageInputs {
                 RefusalReason::Symlink => Reason::Symlink,
                 RefusalReason::Uncaptured => Reason::Uncaptured,
                 RefusalReason::Undeclared => Reason::Undeclared,
-            };
-            *links.refused_totals.entry(reason).or_default() += count;
+            }
+        };
+        let mut links = crate::producer_records::WorkspaceLinksSummary {
+            bound: report.links.bound,
+            projects_without: report.links.projects_without,
+            refused_totals: report
+                .links
+                .refused_totals
+                .iter()
+                .map(|(reason, count)| (refusal_reason(reason), *count))
+                .collect(),
+            without_links: report.links.without_links.clone(),
+            ..Default::default()
+        };
+        for (reason, text, path, count) in &report.links.refused {
             if links.refused.len() < package_projects::MAX_REPORTED_SKIPS {
                 links.refused.push((
-                    reason,
+                    refusal_reason(reason),
                     text.chars()
                         .take(package_projects::MAX_SKIP_DETAIL_CHARS)
                         .collect(),
@@ -328,6 +342,21 @@ impl PackageInputs {
         &self,
         output_dir: &Path,
     ) -> Result<package_projects::v2::Report> {
+        self.read_link_report_for(output_dir, false)
+    }
+
+    pub(crate) fn read_empty_link_failure_report(
+        &self,
+        output_dir: &Path,
+    ) -> Result<package_projects::v2::Report> {
+        self.read_link_report_for(output_dir, true)
+    }
+
+    fn read_link_report_for(
+        &self,
+        output_dir: &Path,
+        empty_failure: bool,
+    ) -> Result<package_projects::v2::Report> {
         use std::io::Read;
         let file = fs::OpenOptions::new()
             .read(true)
@@ -349,11 +378,15 @@ impl PackageInputs {
         );
         let report = serde_json::from_slice(&bytes)
             .context("producer_output_invalid: malformed link report")?;
-        self.validate_link_report(&report)?;
+        self.validate_link_report(&report, empty_failure)?;
         Ok(report)
     }
 
-    pub(crate) fn validate_link_report(&self, report: &package_projects::v2::Report) -> Result<()> {
+    fn validate_link_report(
+        &self,
+        report: &package_projects::v2::Report,
+        empty_failure: bool,
+    ) -> Result<()> {
         use package_projects::v2::Rejection;
         let invalid = || anyhow::anyhow!("producer_output_invalid: inconsistent link report");
         let ordinary = Self::ordinary_report(report);
@@ -363,7 +396,10 @@ impl PackageInputs {
                 && report.authored != AuthoredOutcome::Invalid,
             invalid()
         );
-        if report.links.rejected.is_none() {
+        if empty_failure {
+            anyhow::ensure!(report.links.rejected.is_none(), invalid());
+            self.validate_report_for(&ordinary, true)?;
+        } else if report.links.rejected.is_none() {
             self.validate_report(&ordinary)?;
         } else {
             // The authored identity guard stops before any package work. Limit may also stop
@@ -422,7 +458,12 @@ impl PackageInputs {
         anyhow::ensure!(
             links.bound <= MAX_COUNT
                 && links.projects_without <= MAX_COUNT
-                && links.relied_on.len() <= 262_144,
+                && links.relied_on.len() <= 262_144
+                && links.refused.len() <= package_projects::MAX_REPORTED_SKIPS
+                && links
+                    .refused_totals
+                    .values()
+                    .all(|count| *count > 0 && *count <= MAX_COUNT),
             invalid()
         );
         let path = |path: &str, root: bool| {
@@ -452,9 +493,18 @@ impl PackageInputs {
         );
         let mut totals = std::collections::BTreeMap::<_, u64>::new();
         for (reason, _, _, count) in &links.refused {
-            let total = totals.entry(reason).or_default();
+            let total = totals.entry(*reason).or_default();
             *total = total.checked_add(*count).ok_or_else(invalid)?;
         }
+        anyhow::ensure!(
+            totals.iter().all(|(reason, count)| links
+                .refused_totals
+                .get(reason)
+                .is_some_and(|total| count <= total))
+                && (links.refused.len() == package_projects::MAX_REPORTED_SKIPS
+                    || totals == links.refused_totals),
+            invalid()
+        );
         Ok(())
     }
 
@@ -611,7 +661,7 @@ mod workspace_link_report_tests {
         let report = json!({
             "version":2, "authored":"documents", "tried":0, "configs":0,
             "nothingToAdd":0, "ran":[], "skipped":[],
-            "links":{"bound":1, "refused":[], "projectsWithout":0, "reliedOn":[],
+            "links":{"bound":1, "refusedTotals":{}, "refused":[], "projectsWithout":0, "reliedOn":[],
                 "withoutLinks":[], "rejected":"identity"}
         });
         fs::write(output.path().join(PACKAGE_REPORT), report.to_string()).unwrap();
@@ -625,7 +675,7 @@ mod workspace_link_report_tests {
         json!({
             "version":2, "authored":"documents", "tried":1, "configs":1,
             "nothingToAdd":0, "ran":[["b",1]], "skipped":[],
-            "links":{"bound":1, "refused":[], "projectsWithout":0, "reliedOn":[],
+            "links":{"bound":1, "refusedTotals":{}, "refused":[], "projectsWithout":0, "reliedOn":[],
                 "withoutLinks":[], "rejected":null}
         })
     }
@@ -658,6 +708,10 @@ mod workspace_link_report_tests {
             json!({"bound":9_007_199_254_740_992_u64}),
             json!({"reliedOn":[["x","directory"]]}),
             json!({"refused":[["unknown","foo","b",1]]}),
+            json!({"refusedTotals":{"unknown":1}}),
+            json!({"refusedTotals":{"paths":-1}}),
+            json!({"refusedTotals":{"paths":1.5}}),
+            json!({"refusedTotals":{"paths":1}}),
         ] {
             let mut malformed = complete.clone();
             malformed["links"]
@@ -754,6 +808,11 @@ mod workspace_link_report_tests {
                 .map(|n| json!(["paths", format!("{n:02}{}", "é".repeat(201)), "b", n + 1]))
                 .collect::<Vec<_>>()
         );
+        report["links"]["refused"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(20);
+        report["links"]["refusedTotals"] = json!({"paths":325});
         let report = read(&inputs, &report).unwrap();
         let summary = inputs.linked_summary(&report);
         let links = summary.workspace_links.unwrap();
@@ -824,6 +883,68 @@ mod workspace_link_report_tests {
             assert!(links.without_links.is_empty());
             assert_eq!(links.repeat_reason.as_deref(), Some("identity"));
             assert_eq!(summary.batch_reason.as_deref(), Some(LINK_BATCH_REASON));
+        }
+    }
+
+    #[test]
+    fn encoded_table_limit_selects_the_unchanged_ordinary_table() {
+        let mut inputs = linked();
+        let ordinary = inputs.without_links().unwrap().table;
+        let mut links = inputs.links.clone().unwrap();
+        let line = format!("#{}", "x".repeat(9 * 1024 * 1024));
+        links.ignore = vec![
+            (String::new(), vec![line.clone()]),
+            ("b".into(), vec![line]),
+        ];
+        assert!(
+            inputs
+                .select_links(Some(links), None, vec!["b".into()])
+                .unwrap()
+        );
+        assert!(!inputs.active_links());
+        assert_eq!(inputs.table, ordinary);
+        assert_eq!(inputs.binding()["workspaceLinksReason"], "limit");
+        assert_eq!(inputs.binding()["table"]["version"], 1);
+    }
+
+    #[test]
+    fn complete_linked_empty_failure_is_diagnostic_only() {
+        let inputs = linked();
+        let output = tempfile::tempdir().unwrap();
+        let mut report = completed();
+        report["authored"] = json!("empty");
+        report["ran"] = json!([]);
+        report["skipped"] = json!([["b", "failed", "fixture failure"]]);
+        report["links"]["bound"] = json!(0);
+        fs::write(output.path().join(PACKAGE_REPORT), report.to_string()).unwrap();
+        assert!(inputs.read_link_report(output.path()).is_err());
+        let read = inputs
+            .read_empty_link_failure_report(output.path())
+            .unwrap();
+        let summary = inputs.linked_summary(&read);
+        assert_eq!(
+            summary.skip_totals[&crate::producer_records::PackageProjectSkipReason::Failed],
+            1
+        );
+        assert!(summary.workspace_links.unwrap().repeat_reason.is_none());
+        for change in [
+            json!({"authored":"invalid"}),
+            json!({"tried":0}),
+            json!({"links":{"bound":0,"refusedTotals":{},"refused":[],"projectsWithout":0,
+                "reliedOn":[],"withoutLinks":[],"rejected":"limit"}}),
+        ] {
+            let mut broken = report.clone();
+            broken
+                .as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            fs::write(output.path().join(PACKAGE_REPORT), broken.to_string()).unwrap();
+            assert!(
+                inputs
+                    .read_empty_link_failure_report(output.path())
+                    .is_err(),
+                "{broken}"
+            );
         }
     }
 }

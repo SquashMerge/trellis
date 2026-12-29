@@ -18,6 +18,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const TIMEOUT_SECS: std::ops::RangeInclusive<u64> = 1..=14400;
@@ -468,7 +469,7 @@ pub(crate) fn settings_sha256(settings: &[Setting]) -> String {
 /// inventory: the document paths shape a run's generated files, never its settings.
 pub(crate) fn derived_settings_sha256(store: &Store, pin: IndexPin, row: Row) -> Result<String> {
     let inputs = store.with_native_reader(pin, |reader| RetainedInputs::read(reader))?;
-    let mut settings = settings_for(
+    let settings = settings_for(
         row,
         &mut profiles::rules(&row),
         &inputs,
@@ -476,13 +477,6 @@ pub(crate) fn derived_settings_sha256(store: &Store, pin: IndexPin, row: Row) ->
         Path::new(store.workspace_root()),
         &Overrides::default(),
     )?;
-    if row.target == Target::Real(ProducerName::ScipTypescript) {
-        let basis = store.with_native_reader(pin, super::yarn_links::Basis::read)?;
-        let members = super::package_projects::membership(&inputs, &mut || Ok(()))?;
-        settings.push(link_setting(super::yarn_links::workspace_link_settings(
-            &basis.inputs(Path::new(store.workspace_root()), &members),
-        ))?);
-    }
     Ok(settings_sha256(&settings))
 }
 
@@ -685,7 +679,7 @@ pub(crate) fn prepare_with_check(
     let package_projects = if target == Target::Real(ProducerName::ScipTypescript) {
         let members = super::package_projects::membership(&basis.inputs, check)?;
         let link_basis = store.with_native_reader(baseline, super::yarn_links::Basis::read)?;
-        let built = super::yarn_links::build_workspace_links(
+        let mut built = super::yarn_links::build_workspace_links(
             &link_basis.inputs(Path::new(store.workspace_root()), &members),
         );
         let link_members = members.members.clone();
@@ -702,6 +696,11 @@ pub(crate) fn prepare_with_check(
             },
             members,
         )?)?;
+        if built.links.as_ref().is_some_and(|links| {
+            links.declared.values().all(BTreeMap::is_empty) && links.root_declared.is_empty()
+        }) {
+            built.disable(super::yarn_links::ReasonCode::NoDeclaration);
+        }
         let reason = if built.links.is_none() {
             None
         } else if resolution.verification.observed != "0.4.0" {
@@ -712,11 +711,13 @@ pub(crate) fn prepare_with_check(
         } else {
             None
         };
-        packages.select_links(
-            built.links.filter(|_| reason.is_none()),
+        if packages.select_links(
+            built.links.take().filter(|_| reason.is_none()),
             reason,
             link_members,
-        )?;
+        )? {
+            built.disable(super::yarn_links::ReasonCode::Limit);
+        }
         settings.push(link_setting(built.settings)?);
         let mut package_setting = packages.plan.setting_value();
         if packages.active_links() {

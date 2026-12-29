@@ -1287,17 +1287,6 @@ impl AutoRunSources for StoreSources {
         };
         let Some(used) = record
             .filter(|record| record.origin == RunOrigin::Manual && record.trust_profile == trust)
-            .filter(|record| {
-                !record.package_projects.as_ref().is_some_and(|packages| {
-                    matches!(
-                        packages.batch_reason.as_deref(),
-                        Some(
-                            super::worktree::LINK_BATCH_REASON
-                                | super::worktree::PACKAGE_BATCH_REASON
-                        )
-                    )
-                })
-            })
             .and_then(|record| record.settings_sha256)
         else {
             return Ok(Some(false));

@@ -1128,12 +1128,24 @@ impl Run<'_> {
             // Only a normal exit 1 can describe a completed empty wrapper run. Its bounded,
             // failure-specific report updates diagnostics, never admission or the failure code.
             if exit == Some(1)
-                && let Some(packages) = packages.filter(|p| !p.active_links())
-                && let Ok(report) = packages.read_empty_failure_report(&self.dir.join("out"))
+                && let Some(packages) = packages
             {
-                let summary = packages.summary_with_repeat(Some(&report), repeat_reason);
-                self.recorder
-                    .update(|record| record.package_projects = Some(summary))?;
+                let output = self.dir.join("out");
+                let summary = if packages.active_links() {
+                    packages
+                        .read_empty_link_failure_report(&output)
+                        .ok()
+                        .map(|report| packages.linked_summary(&report))
+                } else {
+                    packages
+                        .read_empty_failure_report(&output)
+                        .ok()
+                        .map(|report| packages.summary_with_repeat(Some(&report), repeat_reason))
+                };
+                if let Some(summary) = summary {
+                    self.recorder
+                        .update(|record| record.package_projects = Some(summary))?;
+                }
             }
             // A package wrapper is never a permissive stock run: even a document-bearing
             // partial artifact is unusable after a failure or without the final complete report.

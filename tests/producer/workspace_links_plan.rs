@@ -321,3 +321,169 @@ fn next_plan_only_inputs_do_not_change_captured_basis() {
             .is_ok_and(|mut entries| entries.next().is_some())
     );
 }
+
+#[test]
+fn source_ancestor_markers_are_found_through_real_capture() {
+    for marker in ["yarn.lock", ".yarnrc.yml"] {
+        let (seed, _tools) = world(Some("5.9.3"));
+        let mut tree = base(10);
+        tree.insert(
+            "app/src/sub/use.ts".into(),
+            "import {who} from '@test/foo'; export function nested(){return who();}\n".into(),
+        );
+        tree.insert(format!("app/src/sub/{marker}"), String::new());
+        let world = World::new(&tree, seed.environment.clone(), &[]);
+        let prepared = world.prepared();
+        assert!(
+            prepared
+                .basis
+                .requested_paths
+                .iter()
+                .any(|path| path == "app/src/sub/use.ts")
+        );
+        assert!(
+            !prepared
+                .basis
+                .inputs
+                .config
+                .iter()
+                .chain(&prepared.basis.inputs.dependencies)
+                .any(|input| input.path == format!("app/src/sub/{marker}"))
+        );
+        let plan = world.plan();
+        assert!(
+            plan["inputs"]["packageProjects"]["table"]["links"]["boundaries"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("app/src/sub")),
+            "{plan}"
+        );
+    }
+}
+
+#[test]
+fn uncaptured_symlinked_nested_manifest_is_a_real_plan_boundary() {
+    let (seed, _tools) = world(Some("5.9.3"));
+    let mut tree = base(10);
+    tree.insert(
+        "app/src/sub/use.ts".into(),
+        "import {who} from '@test/foo'; export function nested(){return who();}\n".into(),
+    );
+    tree.insert(
+        "unavailable-manifest.json".into(),
+        json!({"type":"module","dependencies":{}}).to_string(),
+    );
+    let world = World::new_with_setup(&tree, seed.environment.clone(), &[], |root| {
+        std::os::unix::fs::symlink(
+            root.join("unavailable-manifest.json"),
+            root.join("app/src/sub/package.json"),
+        )
+        .unwrap();
+    });
+    let prepared = world.prepared();
+    assert!(
+        prepared
+            .basis
+            .requested_paths
+            .iter()
+            .any(|path| path == "app/src/sub/use.ts")
+    );
+    assert!(
+        !prepared
+            .basis
+            .inputs
+            .config
+            .iter()
+            .any(|input| input.path == "app/src/sub/package.json")
+    );
+    let plan = world.plan();
+    assert!(
+        plan["inputs"]["packageProjects"]["table"]["links"]["boundaries"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("app/src/sub")),
+        "{plan}"
+    );
+}
+
+#[test]
+fn plain_yarn_and_pairless_workspaces_keep_the_resident_path() {
+    for no_workspaces in [true, false] {
+        let (seed, _tools) = world(Some("5.9.3"));
+        let mut tree = base(10);
+        tree.remove("packages/foo/tsconfig.json");
+        if no_workspaces {
+            tree.insert(
+                "package.json".into(),
+                json!({"name":"root","version":"1.0.0"}).to_string(),
+            );
+            tree.insert("yarn.lock".into(), "__metadata:\n  version: 10\n\n\"root@workspace:.\":\n  resolution: \"root@workspace:.\"\n".into());
+        } else {
+            tree.insert(
+                "app/package.json".into(),
+                json!({"name":"app","version":"1.0.0"}).to_string(),
+            );
+            let lock = tree.get_mut("yarn.lock").unwrap();
+            *lock = lock.replace("  dependencies:\n    \"@test/foo\": \"workspace:*\"\n", "");
+        }
+        let world = World::new(&tree, seed.environment.clone(), &[]);
+        let plan = world.plan();
+        assert_eq!(
+            plan["inputs"]["packageProjects"]["table"]["version"], 1,
+            "{plan}"
+        );
+        assert!(setting(&plan)["tableSha256"].is_null(), "{plan}");
+        assert!(
+            setting(&plan)["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason["reason"] == "noDeclaration"),
+            "{plan}"
+        );
+        let prepared = world.prepared();
+        assert_eq!(
+            resident_use::unserved(&prepared.row, &prepared.settings),
+            None
+        );
+    }
+}
+
+#[test]
+fn oversized_member_source_is_not_captured_even_as_a_positive_entry() {
+    let (seed, _tools) = world(Some("5.9.3"));
+    let mut tree = base(10);
+    tree.insert(
+        "packages/foo/src/index.ts".into(),
+        format!(
+            "//{}\nexport function who(){{return 1;}}\n",
+            "x".repeat(2_097_152)
+        ),
+    );
+    let world = World::new(&tree, seed.environment.clone(), &[]);
+    let prepared = world.prepared();
+    assert!(
+        prepared
+            .basis
+            .inputs
+            .config
+            .iter()
+            .chain(&prepared.basis.inputs.dependencies)
+            .any(|input| input.path == "packages/foo/package.json")
+    );
+    assert!(
+        prepared
+            .basis
+            .requested_paths
+            .iter()
+            .any(|path| path == "packages/foo/src/index.ts")
+    );
+    let plan = world.plan();
+    assert!(
+        plan["inputs"]["packageProjects"]["table"]["links"]["notCaptured"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("packages/foo/src/index.ts")),
+        "{plan}"
+    );
+}

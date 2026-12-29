@@ -130,7 +130,16 @@ pub(crate) struct BuiltLinks {
     pub settings: WorkspaceLinkSettings,
 }
 
+impl BuiltLinks {
+    pub(crate) fn disable(&mut self, reason: ReasonCode) {
+        self.links = None;
+        self.settings.table_sha256 = None;
+        self.settings.reasons.insert(Reason::checkout(reason));
+    }
+}
+
 /// Version admission is deliberately separate: automatic settings have no resolved TS version.
+#[cfg(test)]
 pub(crate) fn workspace_link_settings(inputs: &Inputs<'_>) -> WorkspaceLinkSettings {
     build_workspace_links(inputs).settings
 }
@@ -168,7 +177,9 @@ impl Basis {
             if matches!(path.rsplit('/').next(), Some(".gitignore" | ".ignore"))
                 && let Some(bytes) = bytes
             {
-                if let Ok(text) = std::str::from_utf8(bytes) {
+                if let Ok(text) = std::str::from_utf8(bytes)
+                    && !text.contains('\0')
+                {
                     let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
                     basis
                         .ignore
@@ -185,7 +196,22 @@ impl Basis {
         }
         basis.ignore = ignore.into_iter().collect();
         let mut inventory = reader.inventory()?;
+        let placeholders: BTreeMap<_, _> = crate::skipped_source::LANGUAGES
+            .into_iter()
+            .map(|language| {
+                (
+                    language,
+                    crate::skipped_source::placeholder_hashes(language),
+                )
+            })
+            .collect();
         while let Some(document) = inventory.next_document()? {
+            if placeholders
+                .get(document.key.language.as_str())
+                .is_some_and(|hashes| hashes.contains(&document.content_hash))
+            {
+                basis.not_captured.push(document.key.path.clone());
+            }
             basis.paths.insert(document.key.path);
         }
         basis.not_captured.sort();
@@ -319,7 +345,9 @@ fn check_relied_on_with_limit(
     let qualification = capture.path_qualification();
     relied_on.iter().all(|(path, kind)| {
         relative_path(path, false)
-            && !path.split('/').any(|part| part == "node_modules")
+            && !path
+                .split('/')
+                .any(|part| part.to_uppercase() == "NODE_MODULES")
             && qualification.allows_missing(
                 path,
                 match kind {
@@ -390,6 +418,22 @@ fn package_name(name: &str) -> bool {
     } else {
         part(name)
     }
+}
+
+/// The names that the driver accepts in its table: `packageName` in the driver. A `node_modules`
+/// segment and JavaScript's extra whitespace are ordinary text to Yarn's files.
+fn linkable_name(name: &str) -> bool {
+    package_name(name)
+        && !name.starts_with('#')
+        && !name.contains('\u{feff}')
+        && !name
+            .split('/')
+            .any(|part| part.to_uppercase() == "NODE_MODULES")
+}
+
+/// One key for names that a case-insensitive file system puts in one folder.
+fn folded(name: &str) -> String {
+    name.to_uppercase().to_lowercase()
 }
 
 fn descriptor(text: &str) -> Option<(&str, &str)> {
@@ -511,7 +555,7 @@ fn parse_lock(bytes: &[u8]) -> Result<Lock, ReasonCode> {
                         if lock.descriptors.insert(key.to_owned(), id).is_some() {
                             return Err(LockfileSyntax);
                         }
-                        lock.names.entry(name.to_owned()).or_default().insert(id);
+                        lock.names.entry(folded(name)).or_default().insert(id);
                     }
                 }
             }
@@ -701,7 +745,7 @@ fn parse_settings(bytes: &[u8]) -> Result<ReadSettings, ReasonCode> {
                     if value.is_some() {
                         return Err(PackageExtensionsUnreadable);
                     }
-                    result.extension_names.insert(name.to_ascii_lowercase());
+                    result.extension_names.insert(folded(name));
                     entry = true;
                     section = "";
                     extension_keys.retain(|(depth, _)| *depth == 2);
@@ -732,7 +776,7 @@ fn parse_settings(bytes: &[u8]) -> Result<ReadSettings, ReasonCode> {
                         scalar(value.ok_or(PackageExtensionsUnreadable)?)
                             .ok_or(PackageExtensionsUnreadable)?;
                     }
-                    result.extension_names.insert(key.to_ascii_lowercase());
+                    result.extension_names.insert(folded(key));
                     extension_keys.retain(|(depth, _)| *depth <= 6);
                 }
                 8 if peer && key == "optional" && matches!(value, Some("true" | "false")) => {}
@@ -847,7 +891,10 @@ impl Selector {
         let (Some(qualifier), Some(range)) = (self.qualifier.as_deref(), range) else {
             return true;
         };
-        if qualifier == range {
+        // Yarn 3 leaves `npm:` out of its lockfile.
+        if qualifier.strip_prefix("npm:").unwrap_or(qualifier)
+            == range.strip_prefix("npm:").unwrap_or(range)
+        {
             return true;
         }
         if qualifier.starts_with("workspace:") || qualifier.starts_with("npm:") {
@@ -863,6 +910,10 @@ impl Selector {
 }
 
 fn selector_parts(value: &str) -> Option<(&str, Option<&str>)> {
+    // Yarn 1's `**/name` has no meaning in later versions.
+    if value.starts_with('*') {
+        return None;
+    }
     if package_name(value) {
         Some((value, None))
     } else {
@@ -970,7 +1021,7 @@ fn sorted_paths(paths: &[String]) -> Vec<String> {
 
 fn checkout_boundaries(inputs: &Inputs<'_>, markers: &[&str]) -> BTreeSet<String> {
     let mut directories = BTreeSet::new();
-    for path in inputs.captured.keys() {
+    for path in inputs.captured.keys().chain(inputs.paths) {
         for dir in Path::new(path).ancestors().skip(1) {
             if let Some(dir) = dir.to_str().filter(|dir| relative_path(dir, false)) {
                 directories.insert(dir.to_owned());
@@ -980,7 +1031,11 @@ fn checkout_boundaries(inputs: &Inputs<'_>, markers: &[&str]) -> BTreeSet<String
     directories.extend(inputs.packages.members.iter().cloned());
     let mut boundaries = BTreeSet::new();
     for dir in directories {
-        if !relative_path(&dir, false) || dir.split('/').any(|part| part == "node_modules") {
+        if !relative_path(&dir, false)
+            || dir
+                .split('/')
+                .any(|part| part.to_uppercase() == "NODE_MODULES")
+        {
             continue;
         }
         let mut path = inputs.checkout.to_path_buf();
@@ -988,7 +1043,15 @@ fn checkout_boundaries(inputs: &Inputs<'_>, markers: &[&str]) -> BTreeSet<String
             path.push(part);
             std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir())
         });
+        let manifest = format!("{dir}/package.json");
+        let unavailable_manifest = real_directory
+            && !inputs.captured.get(&manifest).is_some_and(Option::is_some)
+            && match std::fs::symlink_metadata(path.join("package.json")) {
+                Ok(_) => true,
+                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            };
         if !real_directory
+            || unavailable_manifest
             || markers.iter().any(
                 |marker| match std::fs::symlink_metadata(path.join(marker)) {
                     Ok(_) => true,
@@ -1109,7 +1172,7 @@ fn build(inputs: &Inputs<'_>, settings: &mut WorkspaceLinkSettings) -> Result<Li
                 .and_then(manifest)
                 .ok_or(MemberManifestUnreadable)?;
             if let Some(name) = text(&value, "name") {
-                settings_names.insert(name.to_ascii_lowercase());
+                settings_names.insert(folded(name));
             }
             manifests.insert((*member).to_owned(), value);
         } else {
@@ -1122,7 +1185,7 @@ fn build(inputs: &Inputs<'_>, settings: &mut WorkspaceLinkSettings) -> Result<Li
                 Some(value) => {
                     hoisting |= has_hoisting(&value);
                     if let Some(name) = text(&value, "name") {
-                        settings_names.insert(name.to_ascii_lowercase());
+                        settings_names.insert(folded(name));
                     }
                 }
                 None => hoisting = true,
@@ -1139,7 +1202,7 @@ fn build(inputs: &Inputs<'_>, settings: &mut WorkspaceLinkSettings) -> Result<Li
             Some(value) => {
                 hoisting |= has_hoisting(&value);
                 if let Some(name) = text(&value, "name") {
-                    settings_names.insert(name.to_ascii_lowercase());
+                    settings_names.insert(folded(name));
                 }
             }
             None => hoisting = true,
@@ -1194,10 +1257,7 @@ fn build(inputs: &Inputs<'_>, settings: &mut WorkspaceLinkSettings) -> Result<Li
         if members.contains(dir.as_str())
             && let Some(name) = text(value, "name")
         {
-            names
-                .entry(name.to_ascii_lowercase())
-                .or_default()
-                .push(dir.clone());
+            names.entry(folded(name)).or_default().push(dir.clone());
         }
     }
     // R8's namespace includes every captured package folder, not just members.
@@ -1235,10 +1295,10 @@ fn build(inputs: &Inputs<'_>, settings: &mut WorkspaceLinkSettings) -> Result<Li
     for dirs in names.values() {
         for dir in dirs {
             let value = &manifests[dir];
-            let Some(current) = text(value, "name").filter(|n| package_name(n)) else {
+            let Some(current) = text(value, "name").filter(|n| linkable_name(n)) else {
                 continue;
             };
-            let resolutions = lock.names.get(current);
+            let resolutions = lock.names.get(&folded(current));
             let why = if in_boundary(dir, &boundaries) {
                 Some(Boundary)
             } else if dirs.len() != 1
@@ -1270,7 +1330,7 @@ fn build(inputs: &Inputs<'_>, settings: &mut WorkspaceLinkSettings) -> Result<Li
                     })
             }) {
                 Some(OtherPackage)
-            } else if lock.names.contains_key(&types_name(current)) {
+            } else if lock.names.contains_key(&folded(&types_name(current))) {
                 Some(TypesPackage)
             } else {
                 None
@@ -1288,13 +1348,19 @@ fn build(inputs: &Inputs<'_>, settings: &mut WorkspaceLinkSettings) -> Result<Li
             .filter_map(|kind| value.get(*kind)?.as_object())
             .flat_map(|deps| deps.keys().cloned())
             .collect();
-        links
-            .mentions
-            .insert(importer.clone(), mentioned.iter().cloned().collect());
+        // A name left out here has no member in `single`, so it can't gain a link.
+        links.mentions.insert(
+            importer.clone(),
+            mentioned
+                .iter()
+                .filter(|name| linkable_name(name))
+                .cloned()
+                .collect(),
+        );
         let entry = lock.importers.get(importer).map(|i| &lock.entries[*i]);
         for name in mentioned
             .iter()
-            .filter(|name| names.contains_key(&name.to_ascii_lowercase()))
+            .filter(|name| names.contains_key(&folded(name)))
         {
             let ranges: Vec<_> = DEPENDENCIES
                 .iter()
@@ -1463,10 +1529,13 @@ mod planning_tests {
         };
         add(
             "package.json".into(),
-            json!({"name":"root","workspaces":["packages/*"]}),
+            json!({"name":"root","workspaces":["packages/*"],
+            "dependencies":{"@test/p000":"workspace:*"}}),
         );
         add("tsconfig.json".into(), json!({"files":["root.ts"]}));
-        let mut lock = String::from("__metadata:\n  version: 10\n\n");
+        let mut lock = String::from(
+            "__metadata:\n  version: 10\n\n\"root@workspace:.\":\n  resolution: \"root@workspace:.\"\n  dependencies:\n    \"@test/p000\": \"workspace:*\"\n\n",
+        );
         let mut scripts = vec!["root.ts".to_owned()];
         for n in 0..256 {
             let dir = format!("packages/p{n:03}");
@@ -1476,7 +1545,14 @@ mod planning_tests {
                 json!({"name":format!("@test/p{n:03}"),"version":"1.0.0"}),
             );
             add(format!("{dir}/tsconfig.json"), json!({"include":["src"]}));
-            lock.push_str(&format!("\"@test/p{n:03}@workspace:{dir}\":\n  resolution: \"@test/p{n:03}@workspace:{dir}\"\n\n"));
+            let descriptor = if n == 0 {
+                format!("@test/p000@workspace:*, @test/p000@workspace:{dir}")
+            } else {
+                format!("@test/p{n:03}@workspace:{dir}")
+            };
+            lock.push_str(&format!(
+                "\"{descriptor}\":\n  resolution: \"@test/p{n:03}@workspace:{dir}\"\n\n"
+            ));
         }
         for n in 0..9999 {
             scripts.push(format!("packages/p{:03}/src/f{n:05}.ts", n % 256));
@@ -1581,6 +1657,27 @@ mod capture_tests {
 
     fn has_source(capture: &Capture, path: &str) -> bool {
         capture.files.iter().any(|file| file.path == path)
+    }
+
+    #[test]
+    fn case_aliases_of_node_modules_are_not_absence_proofs() {
+        let checkout = Checkout::new();
+        let capture = checkout.capture();
+        for folder in [
+            "node_modules",
+            "NODE_MODULES",
+            "NoDe_MoDuLeS",
+            "node_moduleſ",
+        ] {
+            for kind in [PathKind::File, PathKind::Folder] {
+                assert!(!check(
+                    &capture,
+                    &format!("app/{folder}/other/missing.ts"),
+                    kind
+                ));
+            }
+        }
+        assert!(check(&capture, "app/ordinary/missing.ts", PathKind::File));
     }
 
     #[test]
@@ -2363,11 +2460,22 @@ mod tests {
 
     #[test]
     fn unreadable_resolution_key_disables_links() {
-        let mut workspace = Workspace::new();
-        workspace.change_manifest("package.json", |root| {
-            root["resolutions"] = serde_json::json!({"not a selector": "workspace:^"});
-        });
-        checkout_refusal(&workspace, ReasonCode::ResolutionsUnreadable);
+        for key in ["not a selector", "**/@acme/foo", "**/foo"] {
+            let mut workspace = Workspace::new();
+            workspace.change_manifest("package.json", |root| {
+                root["resolutions"] = serde_json::json!({(key): "workspace:^"});
+            });
+            checkout_refusal(&workspace, ReasonCode::ResolutionsUnreadable);
+        }
+    }
+
+    #[test]
+    fn npm_qualifier_covers_the_range_that_yarn_3_writes_without_it() {
+        let selector = Selector::new(("@acme/foo", Some("npm:^1.0.0")));
+        assert!(selector.covers_descriptor(Some("^1.0.0")));
+        assert!(selector.covers_descriptor(Some("npm:^1.0.0")));
+        assert!(!selector.covers_descriptor(Some("^2.0.0")));
+        assert!(!selector.covers_descriptor(Some("workspace:^")));
     }
 
     #[test]
@@ -2489,6 +2597,49 @@ mod tests {
         let built = workspace.build();
         assert!(!built.links.as_ref().unwrap().single.contains_key(NAME));
         reason(&built, ReasonCode::OtherPackage, None, Some(NAME));
+    }
+
+    #[test]
+    fn package_whose_name_differs_only_in_case_blocks_pair() {
+        for (name, code) in [
+            ("@acme/Foo", ReasonCode::OtherPackage),
+            ("@types/Acme__foo", ReasonCode::TypesPackage),
+        ] {
+            let mut workspace = Workspace::new();
+            let lock = format!(
+                "{}\n\"{name}@npm:1.0.0\":\n  resolution: \"{name}@npm:1.0.0\"\n",
+                workspace.lock()
+            );
+            workspace.put("yarn.lock", &lock);
+            let built = workspace.build();
+            assert!(!built.links.as_ref().unwrap().single.contains_key(NAME));
+            reason(&built, code, None, Some(NAME));
+        }
+    }
+
+    #[test]
+    fn names_the_driver_rejects_are_left_out_of_the_table() {
+        let rejected = ["#local", "@acme/node_modules", "Node_Modules", "x\u{feff}"];
+        let mut workspace = Workspace::new();
+        workspace.change_manifest("app/package.json", |app| {
+            for name in rejected {
+                app["dependencies"][name] = serde_json::json!("^1.0.0");
+            }
+        });
+        workspace.put("packages/hash/package.json", r##"{"name":"#local"}"##);
+        workspace.packages.members.push("packages/hash".to_owned());
+        workspace.change_manifest("package.json", |root| {
+            root["workspaces"] = serde_json::json!(["app", "packages/*"]);
+        });
+        let lock = format!(
+            "{}\n\"#local@workspace:packages/hash\":\n  resolution: \"#local@workspace:packages/hash\"\n",
+            workspace.lock()
+        );
+        workspace.put("yarn.lock", &lock);
+        app_is_linked(&workspace);
+        let links = workspace.build().links.unwrap();
+        assert_eq!(links.mentions["app"], [NAME]);
+        assert!(!links.single.contains_key("#local"));
     }
 
     #[test]

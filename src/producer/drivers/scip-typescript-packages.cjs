@@ -17,6 +17,7 @@ const MAX_DETAIL_CHARS = 200;
 const TYPESCRIPT = '5.9.3';
 const MAX_LINK_ENTRIES = 65536;
 const MAX_RELIED_ON = 262144;
+const MAX_REFUSAL_SAMPLES = 20;
 const SOURCE = /\.([cm]?[jt]s|[jt]sx)$/;
 // Emission matches capture_records::SCRIPT_EXTENSIONS; SOURCE also observes JSX reads.
 const CAPTURED_SOURCE = /\.(js|mjs|cjs|ts|tsx|mts|cts)$/;
@@ -58,7 +59,7 @@ function readBounded(file, maximum) {
 
 const byteOrder = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
 const under = (file, folder) => folder === '' || file === folder || file.startsWith(`${folder}/`);
-const inModules = (file) => file.split(/[\\/]/).includes('node_modules');
+const inModules = (file) => file.split(/[\\/]/).some((part) => part.toUpperCase() === 'NODE_MODULES');
 const text = (value) => typeof value === 'string' && !value.includes('\0')
   && Buffer.from(value).toString('utf8') === value;
 const packageName = (value) => typeof value === 'string'
@@ -69,6 +70,166 @@ const packageName = (value) => typeof value === 'string'
 function sorted(values, valid) {
   return Array.isArray(values) && values.every((value, index) =>
     valid(value) && (index === 0 || byteOrder(values[index - 1], value) < 0));
+}
+
+function invalidEntryText(manifest) {
+  const pending = ['main', 'types', 'typings', 'typesVersions', 'exports', 'imports']
+    .map((field) => manifest[field]);
+  while (pending.length) {
+    const value = pending.pop();
+    if (typeof value === 'string' && !text(value)) return true;
+    if (value && typeof value === 'object') {
+      for (const [key, entry] of Object.entries(value)) {
+        if (!text(key)) return true;
+        pending.push(entry);
+      }
+    }
+  }
+  return false;
+}
+
+// A component that stays one component when TypeScript fills a wildcard with it and normalizes
+// the path. `\` is a slash to TypeScript, `c:/` and URLs are absolute, and `$` can stand for
+// other text, because TypeScript fills the wildcards of `typesVersions` and `paths` with
+// `String.replace`.
+const plainPart = (part) => part !== '' && part !== '.' && part !== '..' && !/[\\:$*]/.test(part)
+  && part.toUpperCase() !== 'NODE_MODULES';
+
+// The run's copy holds a member's link in another folder than an install may, so a path that
+// climbs out of the member means different files in the two. Accept a manifest only if all its
+// entries have forms that can't leave the member, whichever of them TypeScript takes.
+//
+// A wildcard stands for part of the import's subpath, or of `main` or a types entry. Those
+// consist of plain parts, and a key that is `*` or ends in `/*` takes whole parts of them. A
+// target that puts whole parts at the start of a component can then only lead further down.
+// `exports` may have its star anywhere, as in `./*.js` or `./icons/icon-*.js`: TypeScript rejects
+// a `.` or `..` part in what a wildcard of `exports` takes, so only a part with dots beside the
+// star could still become one.
+function entriesStayInMember(manifest, inside) {
+  const map = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+  if (!map(manifest)) return false;
+  const fixed = (value) => !/[\\:$*]/.test(value) && !value.startsWith('/')
+    // A path may not leave the member on the way either: it could only come back in one place.
+    && value.split('/').every((_, index, parts) => inside(parts.slice(0, index + 1).join('/')));
+  const target = (value) => {
+    if (typeof value !== 'string') return false;
+    if (!value.includes('*')) return fixed(value);
+    const [before, after, ...more] = value.split('*');
+    return !more.length && !/[\\:$]/.test(value) && !after.split('/').includes('..')
+      && (before === '' || before === './'
+        || (before.endsWith('/') && before.replace(/^\.\//, '').slice(0, -1).split('/').every(plainPart)));
+  };
+  const key = (value) => !value.includes('*') || /^(?:[^*]*\/)?\*$/.test(value);
+  const exportKey = (value) => value.split('*').length <= 2;
+  const exportTarget = (value) => {
+    if (typeof value !== 'string' || !value.includes('*')) return target(value);
+    return value.startsWith('./') && value.split('*').length === 2
+      && value.slice(2).split('/').every((part) => part.includes('*')
+        ? !/[\\:$]/.test(part) && part.split('*').every((piece) => !/^\.+$/.test(piece)) : plainPart(part));
+  };
+  const plain = [manifest.main, manifest.types, manifest.typings].filter((value) => value !== undefined);
+  if (!plain.every((value) => typeof value === 'string' && fixed(value))) return false;
+  const versions = manifest.typesVersions;
+  if (versions !== undefined && !(map(versions)
+    && plain.every((value) => !value.split('/').includes('..'))
+    && Object.values(versions).every((paths) => map(paths) && Object.entries(paths).every(([from, list]) =>
+      key(from) && Array.isArray(list) && list.every(target))))) return false;
+  const pending = manifest.exports === undefined ? [] : [manifest.exports];
+  while (pending.length) {
+    const value = pending.pop();
+    if (Array.isArray(value)) {
+      for (const entry of value) pending.push(entry);
+    } else if (map(value)) {
+      if (!Object.keys(value).every(exportKey)) return false;
+      for (const entry of Object.values(value)) pending.push(entry);
+    } else if (value !== null && value !== false && !exportTarget(value)) return false;
+  }
+  return true;
+}
+
+// Whether a wildcard in a `paths` target can complete a `node_modules` component for an import
+// of a linked name. The wildcard takes plain parts of the import, but the key can cut the first
+// and the last of them. If the star begins within the name and nothing cuts its end, the first
+// part is known.
+function wildcardMakesModules(key, value, names) {
+  const [start, end = ''] = key.split('*');
+  const first = [...names].flatMap((name) =>
+    start === name || start.startsWith(`${name}/`) ? ['']
+      : name.startsWith(start) ? [end ? '' : name.slice(start.length).split('/')[0].toUpperCase()] : []);
+  if (!first.length) return false;
+  const cutsFirst = start !== '' && !start.endsWith('/');
+  const cutsLast = end !== '' && !end.startsWith('/');
+  return value.toUpperCase().split(/[\\/]/).some((part) => {
+    const star = part.indexOf('*');
+    if (star < 0) return false;
+    const [before, after] = [part.slice(0, star), part.slice(star + 1)];
+    return ((before !== '' || cutsFirst) && first.some((text) => 'NODE_MODULES'.startsWith(before + text)))
+      || ('NODE_MODULES'.endsWith(after) && (after !== '' || cutsLast));
+  });
+}
+
+const MAX_IGNORE_PATTERN = 1024;
+// About a minute of matching. Ordinary ignore files need far less.
+const MAX_IGNORE_STEPS = 200_000_000;
+
+// A matcher for the refusal hints of one ignore line: `?` and `*` stay in a path component, and
+// a match may end at any component. A regular expression can backtrack over the path once per
+// star, so it only serves patterns with few of them. For the others, the set of reachable
+// pattern positions is kept: at most the pattern's length times the path's. A longer pattern
+// matches every path, which refuses the link. So does every pattern once the run's budget of
+// steps is used up.
+function ignoreMatcher(line, budget) {
+  if (line.length > MAX_IGNORE_PATTERN) return () => true;
+  const anchored = line.replace(/\/$/, '').includes('/');
+  const parts = line.replace(/^\//, '').replace(/\/+$/, '').replace(/\[[^\]]*\]|\\./g, '?')
+    .match(/\*\*\/|\*\*|[^]/g) || [];
+  if (parts.filter((part) => part.startsWith('*')).length + (anchored ? 0 : 1) <= 2) {
+    const source = parts.map((part) => part === '**/' ? '(?:.*/)?' : part === '**' ? '.*'
+      : part === '*' ? '[^/]*' : part === '?' ? '[^/]' : part.replace(/[.+^${}()|[\]\\]/, '\\$&'));
+    const pattern = new RegExp(`${anchored ? '^' : '(?:^|/)'}${source.join('')}(?:/|$)`);
+    // Two places to backtrack can cost the square of the path's length, but at far less than a
+    // step each.
+    const wide = parts.some((part) => part.startsWith('**'));
+    const square = parts.filter((part) => part.startsWith('*')).length + (wide && !anchored ? 1 : 0) > 1;
+    return (file) => (budget.steps -= 1 + Math.floor(file.length * (square ? file.length : 1) / 64)) < 0
+      || pattern.test(file);
+  }
+  // '**/' is empty or ends at a slash: its second position waits for that slash.
+  const tokens = parts.flatMap((part) => part === '**/' ? ['**/', 'slash'] : [part]);
+  return (file) => {
+    if (budget.steps < 0) return true;
+    let live = new Set();
+    const add = (set, at) => {
+      for (;;) {
+        if (set.has(at)) return;
+        set.add(at);
+        if (tokens[at] === '**/') {
+          set.add(at + 1);
+          at += 2;
+        } else if (tokens[at] === '*' || tokens[at] === '**') at++;
+        else return;
+      }
+    };
+    add(live, 0);
+    for (let index = 0; index < file.length; index++) {
+      const char = file[index];
+      if (char === '/' && live.has(tokens.length)) return true;
+      const next = new Set();
+      budget.steps -= 1 + live.size;
+      if (budget.steps < 0) return true;
+      for (const at of live) {
+        const token = tokens[at];
+        if (token === 'slash') {
+          next.add(at);
+          if (char === '/') add(next, at + 1);
+        } else if (token === '**' || (token === '*' && char !== '/')) add(next, at);
+        else if (token === char || (token === '?' && char !== '/')) add(next, at + 1);
+      }
+      if (char === '/' && !anchored) add(next, 0);
+      live = next;
+    }
+    return live.has(tokens.length);
+  };
 }
 
 function validateLinks(links, members) {
@@ -218,11 +379,33 @@ function validateTable() {
 }
 
 function linkState() {
-  return { bound: 0, refused: new Map(), projectsWithout: 0, reliedOn: new Map(), overflow: false };
+  return { bound: 0, refusedTotals: new Map(), refused: new Map(),
+    projectsWithout: 0, reliedOn: new Map(), overflow: false };
 }
 
 function emptyLinkReport() {
-  return { bound: 0, refused: [], projectsWithout: 0, reliedOn: [], withoutLinks: [], rejected: null };
+  return { bound: 0, refusedTotals: {}, refused: [], projectsWithout: 0,
+    reliedOn: [], withoutLinks: [], rejected: null };
+}
+
+const refusalOrder = (a, b) => byteOrder(a[0], b[0]) || byteOrder(a[1], b[1]) || byteOrder(a[2], b[2]);
+
+function sampleRefusal(state, row) {
+  const key = JSON.stringify(row.slice(0, 3));
+  const previous = state.refused.get(key);
+  if (previous) {
+    previous[3] += row[3];
+    return;
+  }
+  if (state.refused.size === MAX_REFUSAL_SAMPLES) {
+    let last;
+    for (const entry of state.refused) {
+      if (!last || refusalOrder(entry[1], last[1]) > 0) last = entry;
+    }
+    if (refusalOrder(row, last[1]) >= 0) return;
+    state.refused.delete(last[0]);
+  }
+  state.refused.set(key, [...row]);
 }
 
 class WorkspaceLinks {
@@ -236,16 +419,14 @@ class WorkspaceLinks {
     this.owners = new Map();
     this.withoutLinks = new Set();
     // A preload-only test seam exercises overflow without production-sized source trees.
-    this.maximum = globalThis[Symbol.for('trellis.test.workspaceLinks')]?.maxReliedOn ?? MAX_RELIED_ON;
+    const seam = globalThis[Symbol.for('trellis.test.workspaceLinks')];
+    this.maximum = seam?.maxReliedOn ?? MAX_RELIED_ON;
+    const budget = { steps: seam?.maxIgnoreSteps ?? MAX_IGNORE_STEPS };
+    this.ignoredPaths = new Map();
     this.ignored = table.ignore.map(([folder, lines]) => [folder, lines.flatMap((line) => {
       line = line.trim();
       if (!line || line.startsWith('#') || line.startsWith('!')) return [];
-      const anchored = line.replace(/\/$/, '').includes('/');
-      const pattern = line.replace(/^\//, '').replace(/\/+$/, '')
-        .replace(/\[[^\]]*\]|\\./g, '?').replace(/[.+^${}()|[\]\\]/g, '\\$&')
-        .replace(/\*\*\/|\*\*|\*|\?/g, (part) =>
-          part === '**/' ? '(?:.*/)?' : part === '**' ? '.*' : part === '*' ? '[^/]*' : '[^/]');
-      return [new RegExp(`${anchored ? '^' : '(?:^|/)'}${pattern}(?:/|$)`)];
+      return [ignoreMatcher(line, budget)];
     })]);
   }
 
@@ -287,10 +468,11 @@ class WorkspaceLinks {
         || (part.startsWith('.') && !(dotfile && file === dotfile)))) return 'uncaptured';
     // These are conservative refusal hints, not a second capture matcher or an absence
     // proof. Capture rechecks every retained pair against its own rules and the checkout.
-    if (this.ignored.some(([folder, patterns]) => under(relative, folder)
-        && patterns.some((pattern) => pattern.test(folder ? relative.slice(folder.length + 1) : relative)))) {
-      return 'ignored';
+    if (!this.ignoredPaths.has(relative)) {
+      this.ignoredPaths.set(relative, this.ignored.some(([folder, patterns]) => under(relative, folder)
+        && patterns.some((matches) => matches(folder ? relative.slice(folder.length + 1) : relative))));
     }
+    if (this.ignoredPaths.get(relative)) return 'ignored';
     if (kind === 'file' && path.extname(relative) && !SOURCE.test(relative)
         && path.basename(relative) !== 'package.json' && !dotfile
         && path.extname(relative).length < 6) return 'uncaptured';
@@ -309,11 +491,10 @@ class WorkspaceLinks {
     const kept = this.retained;
     kept.bound += state.bound;
     kept.projectsWithout += state.projectsWithout;
-    for (const [key, row] of state.refused) {
-      const previous = kept.refused.get(key);
-      if (previous) previous[3] += row[3];
-      else kept.refused.set(key, [...row]);
+    for (const [reason, count] of state.refusedTotals) {
+      kept.refusedTotals.set(reason, (kept.refusedTotals.get(reason) || 0) + count);
     }
+    for (const row of state.refused.values()) sampleRefusal(kept, row);
     for (const [file, kind] of state.reliedOn.values()) this.rely(kept, file, kind);
     kept.overflow ||= state.overflow;
   }
@@ -331,8 +512,8 @@ class WorkspaceLinks {
     const state = this.retained;
     return {
       bound: state.bound,
-      refused: [...state.refused.values()].sort((a, b) =>
-        byteOrder(a[0], b[0]) || byteOrder(a[1], b[1]) || byteOrder(a[2], b[2])),
+      refusedTotals: Object.fromEntries([...state.refusedTotals].sort(([a], [b]) => byteOrder(a, b))),
+      refused: [...state.refused.values()].sort(refusalOrder),
       projectsWithout: state.projectsWithout,
       reliedOn: state.overflow ? [] : [...state.reliedOn.values()].sort((a, b) =>
         byteOrder(a[0], b[0]) || byteOrder(a[1], b[1])),
@@ -341,7 +522,42 @@ class WorkspaceLinks {
     };
   }
 
+  // Yarn can put a member's link in the importer's own `node_modules` or hoist it to a folder
+  // above, usually the root. That also holds for a name that only the root declares, because of
+  // peer dependencies. An import that reads past the link can get another file in each place, so
+  // it counts only if every place gives the same one.
   resolve(spec, file, options, redirect, mode, slot, name, member, state) {
+    const slots = [slot];
+    for (let dir = slot; dir !== '';) {
+      dir = dir.includes('/') ? path.dirname(dir) : '';
+      if (dir === '' || this.members.has(dir)) slots.push(dir);
+    }
+    const found = [];
+    for (const at of slots) {
+      let attempt;
+      try {
+        attempt = this.resolveAt(spec, file, options, redirect, mode, at, name, member);
+        // For the file's module format, TypeScript later reads the manifest nearest to it.
+        if (attempt.result) {
+          this.ts.getPackageScopeForPath(path.dirname(attempt.result.resolvedModule.resolvedFileName),
+            this.ts.getTemporaryModuleResolutionState(undefined, this.ts.sys, options));
+        }
+      } catch (error) {
+        // TypeScript reads JSON with comments, and `exports`, by recursion.
+        if (!(error instanceof RangeError) || !/call stack/i.test(error.message)) throw error;
+        attempt = { why: 'outsideMember' };
+      }
+      if (attempt.why) return attempt;
+      found.push(attempt);
+    }
+    const identity = ({ result: { resolvedModule: to } }) =>
+      JSON.stringify([to.resolvedFileName, to.extension, to.packageId]);
+    if (found.some((attempt) => identity(attempt) !== identity(found[0]))) return { why: 'outsideMember' };
+    for (const { relied } of found) for (const [path, kind] of relied) this.rely(state, path, kind);
+    return found[0];
+  }
+
+  resolveAt(spec, file, options, redirect, mode, slot, name, member) {
     const { ts, root } = this;
     const at = path.join(root, slot, 'node_modules');
     const link = path.join(at, name);
@@ -357,7 +573,11 @@ class WorkspaceLinks {
       const nm = path.join(dir, 'node_modules');
       if (nm === at) above = true;
       else if (!above || single) expected.add(nm);
-      if (single && nm !== at && inside(path.relative(root, dir))) otherSlots.push(`${nm}/${name}`);
+      if (single && nm !== at && inside(path.relative(root, dir))) {
+        otherSlots.push(`${nm}/${name}`);
+        // TypeScript asks for the scope's folder first, if a preset has made this `node_modules`.
+        expected.add(path.dirname(`${nm}/${name}`));
+      }
       if (single) {
         expected.add(`${nm}/@types`);
         expected.add(`${nm}/${types}`);
@@ -375,7 +595,12 @@ class WorkspaceLinks {
     let chosen;
     let before = 0;
     let reliedBefore = 0;
+    let unproven;
     const see = (file, exists, kind) => {
+      if (!text(file)) {
+        missed.push('uncaptured');
+        return false;
+      }
       if (!exists && !expected.has(file) && !otherSlots.some((slot) =>
         under(file, slot) || file.startsWith(`${slot}.`))) {
         const mapped = map(file).replace(/\/$/, '');
@@ -388,7 +613,7 @@ class WorkspaceLinks {
     };
     const host = {
       fileExists: (file) => {
-        const exists = see(file, ts.sys.fileExists(map(file)), 'file');
+        const exists = see(file, text(file) && ts.sys.fileExists(map(file)), 'file');
         if (exists && SOURCE.test(file)) {
           chosen = file;
           before = missed.length;
@@ -396,9 +621,27 @@ class WorkspaceLinks {
         }
         return exists;
       },
-      readFile: (file) => ts.sys.readFile(map(file)),
+      readFile: (file) => {
+        if (!text(file)) {
+          missed.push('uncaptured');
+          return undefined;
+        }
+        const bytes = ts.sys.readFile(map(file));
+        if (bytes !== undefined && linked(file) && path.basename(file) === 'package.json') {
+          let manifest = null;
+          try {
+            manifest = JSON.parse(bytes);
+          } catch {
+            // TypeScript also reads entries from JSON with comments or trailing commas.
+          }
+          if (manifest && invalidEntryText(manifest)) unproven ??= 'uncaptured';
+          else if (!entriesStayInMember(manifest, (entry) =>
+            linked(path.resolve(path.dirname(file), entry)))) unproven ??= 'outsideMember';
+        }
+        return bytes;
+      },
       directoryExists: (file) => file === at || file === path.dirname(link)
-        || see(file, ts.sys.directoryExists(map(file)), 'folder'),
+        || see(file, text(file) && ts.sys.directoryExists(map(file)), 'folder'),
       realpath: (file) => ts.sys.realpath(map(file)),
       getCurrentDirectory: () => root,
       useCaseSensitiveFileNames: ts.sys.useCaseSensitiveFileNames,
@@ -407,16 +650,17 @@ class WorkspaceLinks {
     const resolved = result.resolvedModule;
     const selected = resolved && chosen === (resolved.originalPath || resolved.resolvedFileName);
     const failure = (selected ? missed.slice(0, before) : missed)[0];
-    if (!resolved) return { why: failure || 'uncaptured' };
+    if (!resolved) return { why: unproven || failure || 'uncaptured' };
     if (!resolved.originalPath || !linked(resolved.originalPath)) return { why: 'notThroughMember' };
-    if (failure) return { why: failure };
+    if (unproven || failure) return { why: unproven || failure };
     if (!resolved.resolvedFileName.startsWith(`${target}/`) || this.inModules(resolved.resolvedFileName)) {
       return { why: 'outsideMember' };
     }
     if (!SOURCE.test(resolved.resolvedFileName)) return { why: 'uncaptured' };
+    const relative = path.relative(root, resolved.resolvedFileName);
+    if (this.table.notCaptured.some((omitted) => under(relative, omitted))) return { why: 'uncaptured' };
     if (!/\.([cm]?ts|tsx)$/.test(resolved.resolvedFileName) && !single) return { why: 'notSingle' };
-    for (const [file, kind] of selected ? relied.slice(0, reliedBefore) : relied) this.rely(state, file, kind);
-    return { result };
+    return { result, relied: selected ? relied.slice(0, reliedBefore) : relied };
   }
 
   createCompilerHost(options, ...rest) {
@@ -427,7 +671,10 @@ class WorkspaceLinks {
     const effective = (file) => path.resolve(root, from, file);
     const disabled = options.preserveSymlinks ? 'preserveSymlinks'
       : options.baseUrl && this.inModules(effective('.')) ? 'baseUrl'
-        : Object.values(options.paths || {}).some((paths) => paths.some((file) => this.inModules(effective(file))))
+        // TypeScript reports a `paths` value that isn't a list of strings, but keeps it.
+        : Object.entries(options.paths || {}).some(([key, paths]) => !Array.isArray(paths)
+          || paths.some((file) => typeof file !== 'string' || this.inModules(effective(file))
+            || wildcardMakesModules(key, file, this.names)))
           ? 'paths' : null;
     if (disabled) state.projectsWithout++;
     const cache = ts.createModuleResolutionCache(root,
@@ -440,41 +687,39 @@ class WorkspaceLinks {
       const ordinary = () => ts.resolveModuleName(spec, file, opts, host, cache, redirect, mode);
       const parts = spec.split('/');
       const name = spec.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0];
-      if (!this.names.has(name) && !spec.startsWith('#')) return ordinary();
+      if (text(spec) && !this.names.has(name) && !spec.startsWith('#')) return ordinary();
       const dir = path.dirname(real(file));
       const key = `${dir}\0${spec}\0${mode}`;
       if (!memo.has(key)) {
-        let why = disabled || (spec.startsWith('#') ? 'imports'
-          : parts.some((part) => part === '..' || part === 'node_modules') ? 'importText' : null);
+        let why = !text(spec) ? 'importText' : disabled || (spec.startsWith('#') ? 'imports'
+          : spec !== `${name}/` && !parts.every(plainPart) ? 'importText' : null);
         let decision;
         if (!why) {
           const owner = this.owner(dir);
           const declared = Object.hasOwn(this.table.declared, owner) ? this.table.declared[owner] : {};
           const mentions = Object.hasOwn(this.table.mentions, owner) ? this.table.mentions[owner] : [];
-          let slot;
           let member;
           if (owner === null) why = 'boundary';
           else if (Object.hasOwn(declared, name)) {
-            slot = owner;
             member = declared[name];
           } else if (Object.hasOwn(this.table.rootDeclared, name)
               && !mentions.includes(name)
               && !(Object.hasOwn(this.table.rootFallbackDenied, owner)
                 && this.table.rootFallbackDenied[owner].includes(name))) {
-            slot = '';
             member = this.table.rootDeclared[name];
           } else why = 'undeclared';
           if (!why) {
-            decision = this.resolve(spec, file, opts, redirect, mode, slot, name, member, state);
+            decision = this.resolve(spec, file, opts, redirect, mode, owner, name, member, state);
             why = decision.why;
           }
         }
         if (why) {
-          const folder = path.relative(root, dir);
-          const refusedKey = JSON.stringify([why, spec, folder]);
-          const row = state.refused.get(refusedKey);
-          if (row) row[3]++;
-          else state.refused.set(refusedKey, [why, spec, folder, 1]);
+          // A folder outside the checkout has no path in the report.
+          const relative = path.relative(root, dir);
+          const folder = inside(relative) ? relative : '';
+          const displayed = Buffer.from(spec, 'utf8').toString('utf8').replaceAll('\0', '\uFFFD');
+          state.refusedTotals.set(why, (state.refusedTotals.get(why) || 0) + 1);
+          sampleRefusal(state, [why, displayed, folder, 1]);
           memo.set(key, null);
         } else {
           state.bound++;
@@ -998,7 +1243,6 @@ class PackageProjects {
           this.rememberFatal(error);
           this.throwIfFatal();
           this.report.skipped.push([member, error instanceof Skip ? error.reason : 'failed', detail(error, this.root)]);
-          if (state) this.links.retain(state);
           if (this.links?.rejection) break;
           continue;
         }

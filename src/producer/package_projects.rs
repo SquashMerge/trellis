@@ -131,6 +131,7 @@ pub(crate) mod v2 {
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     pub(crate) struct LinkReport {
         pub bound: u64,
+        pub refused_totals: BTreeMap<RefusalReason, u64>,
         pub refused: Vec<(RefusalReason, String, String, u64)>,
         pub projects_without: u64,
         pub relied_on: Vec<(String, PathKind)>,

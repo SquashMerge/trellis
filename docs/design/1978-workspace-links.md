@@ -38,7 +38,7 @@ This checks the entry file of each import, not the declaration behind re-exports
 
 Plugins don't stop the table.
 
-**L2. No table for a project** that uses `preserveSymlinks`, or whose effective `baseUrl` or `paths` lead into a `node_modules` folder. Each `paths` entry is first resolved from the effective `baseUrl`, or, without one, from the folder of the config that wrote it (TypeScript's `pathsBasePath`), also through forwarding configs. An entry `../@acme/foo/src/other.ts` in a preset has no `node_modules` in its text, but leads there. Otherwise such a mapping would hit the folder that exists only in this view, or a re-export would fall to the next mapping. An import text with a `..` or `node_modules` part is never linked.
+**L2. No table for a project** that uses `preserveSymlinks`, or whose effective `baseUrl` or `paths` lead into a `node_modules` folder. Each `paths` entry is first resolved from the effective `baseUrl`, or, without one, from the folder of the config that wrote it (TypeScript's `pathsBasePath`), also through forwarding configs. An entry `../@acme/foo/src/other.ts` in a preset has no `node_modules` in its text, but leads there. Otherwise such a mapping would hit the folder that exists only in this view, or a re-export would fall to the next mapping. A `paths` value that isn't a map of string lists counts as such a mapping, and so does a target such as `./node_*/x`, whose star could complete `node_modules` in an import of a linked name. An import text is linked only if each part is plain: not empty, `.`, `..` or `node_modules`, and without a backslash, a colon, a `$` or a `*`. The package name with a slash after it (`@acme/foo/`) is also allowed; `@acme/foo/sub/` is not linked.
 
 **L3. One owner map** for importers, targets and providers: #1873's, plus project boundaries. A folder with its own lockfile, `.yarnrc.yml` or `workspaces` gets no pairs, and nothing below it does. A nested `package.json` without dependencies is passed over; with dependencies, or unreadable, its files get no pairs. A dependency field counts even if it is empty.
 
@@ -66,8 +66,21 @@ Plugins don't stop the table.
 
 **L7. The import.** Only an import whose text names the member is linked. An entry of `imports` in `package.json` isn't: with `"#target": ["@acme/bar", "@acme/foo"]`, TypeScript takes the first package it finds, and in the run's copy a missing one would silently pass the choice on. TypeScript's resolver decides. The result counts only if the chosen file was reached through the member and lies in it, and every path it missed before is proven missing. The lockfile must have no `@types` package for the name, an alias included. This applies to every linked name: TypeScript looks for `packages/app/node_modules/@types/acme__foo` before it reaches the member's link in the root, even if the member is written in TypeScript.
 
+**One file in every place.** Yarn can put a member's link in the importer's own `node_modules` or hoist it to a folder above, usually the root. A path that climbs past the link then means another file in each place. So the driver resolves a name once with the link in the importer's folder, once in the root, and once in each member folder between them. The link counts only if all of them give the same file, extension and package id through the member. Otherwise the import is refused. All of them add their missing paths to `reliedOn`. The same places count for a name that only the root declares (L6), because peer dependencies can keep it below the root.
+
+**Paths in the member's manifests.** As a second layer, the driver accepts only forms that can't leave the member, whichever entry TypeScript takes. It refuses the import with `outsideMember` unless every manifest that TypeScript read through the link is strict JSON (TypeScript also reads comments and trailing commas) and has only these forms in `main`, `types`, `typings`, `typesVersions` and `exports`:
+- **A path without `*`** is relative, and no step of it is outside the member. `main` and the types entries have no `..` part if the manifest has `typesVersions`, because TypeScript matches them against its keys.
+- **A `typesVersions` key with `*`** is `*` alone or ends in `/*`, so the star takes whole parts of the path. Its target has one star at the start of a part, such as `lib/*` or `./dist/*/index.d.ts`. No part is `..`, and before the star there is only an optional `./` and plain parts.
+- **An `exports` key and its target** have at most one star each, anywhere in a part, such as `./icons/*.js` and `./dist/icon-*.js`. TypeScript 5.9.3 rejects a `.` or `..` part in what a star in `exports` takes. The other parts are plain, and beside the star there is no text of dots alone.
+- No path has a backslash, a colon or a `$`. TypeScript fills wildcards with `String.replace`, where `$` can stand for the text around the star. Every value has the type that TypeScript expects; `null` and `false` are allowed in `exports`.
+
+A manifest that is nested too deeply for TypeScript's parser refuses the import too, also one that TypeScript reads only for the module format of the linked file.
+
+**`typeRoots`** stay in the options, because TypeScript can prefer a declaration from there to a JavaScript file of the member. If they lead to the member in one place only, the places give different results, and the import is refused.
+
 **L7a. Misses below a `node_modules` folder.** One rule: a miss at `node_modules/<name>` is allowed only if `<name>` is the linked package through which this import was resolved. Every other miss of a package there refuses the link, whatever is on disk.
 - The allowed miss is needed because a supplied preset (#799, #1873) creates such folders in the run's copy, and TypeScript then also asks there for the member. It is safe because the name is in `single`: the lockfile has only that member under the name, so a copy in a nested place such as `packages/app/node_modules/<name>` would be the same member. The folder must be in the importing file's folder or above it, inside the checkout.
+- A missing scope folder, such as `node_modules/@acme` for `@acme/foo`, is allowed in the same places. TypeScript asks for it first and then skips everything in it. For the linked name that is safe, because only this name is looked up there. A path that climbs out of the member could name another package in that folder, and this miss would hide it, so the rule relies on the path forms in L7.
 - Missing `node_modules` folders and `@types` places are also allowed, because the lockfile has no `@types` package for the name (L7).
 - For folders above the checkout, the contract text states an assumption; Trellis doesn't check them.
 
@@ -148,13 +161,14 @@ The driver and its command are those of #1873. Table version 2 has all fields of
 | `rootFallbackDenied` | importer → sorted unique names | parent-specific exclusions from L6, computed by the planner; the driver checks the map before root fallback. An importer outside `members` or a name absent from `rootDeclared` is a bad table, refused before output with a diagnostic |
 | `mentions` | importer → names | all names in the importer's manifest, for L6 |
 | `boundaries` | paths | folders that are projects of their own (L3) |
-| `ignore` | list of folder and lines | captured ignore files, as hints (L8) |
+| `ignore` | list of folder and lines | captured ignore files, as hints (L8). A line over 1,024 characters matches everything, and so does every line once a run has used 200 million matching steps; that refuses links |
 | `symlinks`, `notCaptured` | paths | what capture leaves out, as hints (L8) |
 
 | Report, `links` | Type | Meaning |
 |---|---|---|
 | `bound` | number | imports resolved through a link; the key is project, importing folder, full import text and resolution mode |
-| `refused` | list of reason, import text, path, number | same key; an import is either bound or refused in one project, but can be both across projects. Sorted; Trellis shows 20 |
+| `refusedTotals` | map of reason to number | complete refusal counts from the kept attempts, using the same import key as `bound` |
+| `refused` | list of reason, import text, path, number | at most the first 20 sorted samples; each sample's count uses the same key. An import is either bound or refused in one project, but can be both across projects |
 | `projectsWithout` | number | projects that L2 leaves out |
 | `reliedOn` | list of path and `file` or `folder` | sorted, each once, none below a `node_modules` folder; Trellis checks all of them (L8). At most 262,144 pairs from the attempts that were kept |
 | `withoutLinks` | members | packages tried once more without links (L5c) |
