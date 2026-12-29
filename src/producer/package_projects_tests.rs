@@ -1061,8 +1061,9 @@ fn n03_preslot_supersession_keeps_the_existing_automatic_disposition() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     fs::create_dir(&workspace).unwrap();
-    let store =
-        crate::store::Store::open_for_tests(&temp.path().join("state"), &workspace).unwrap();
+    let store = crate::testing::retry_admission(|| {
+        crate::store::Store::open_for_tests(&temp.path().join("state"), &workspace)
+    });
     let owner = ProducerOwner::default();
     let token = SupersedeToken::default();
     assert_eq!(owner.supersede(&token), super::run::AutoCancel::NoAutoRun);
@@ -1102,6 +1103,34 @@ fn n03_preslot_supersession_keeps_the_existing_automatic_disposition() {
             outcome: super::auto::AutoOutcome::Superseded,
         }
     ));
+    let (_, identity) = store.state_topology();
+    let approval = super::approval::Approval {
+        producer: request.plan.producer.clone(),
+        trust_profile: request.plan.trust_profile,
+        request: super::approval::ApprovalRequest {
+            limits: request.plan.limits,
+            executable: None,
+            environment: super::detect::Environment {
+                home: workspace.to_str().unwrap().into(),
+                ..Default::default()
+            },
+        },
+        template_sha256: "0".repeat(64),
+        root_record_id: identity.record_id.clone(),
+        root_inode: identity.inode,
+        approved_at: 0,
+    };
+    assert_eq!(
+        super::approval::run_request(&store, &approval, None, "basis", token.clone()).unwrap_err(),
+        super::approval::Refusal::HeadMoved
+    );
+    let mut invalid = approval;
+    invalid.producer = "not-a-producer".into();
+    assert_eq!(
+        super::approval::run_request(&store, &invalid, None, "basis", SupersedeToken::default())
+            .unwrap_err(),
+        super::approval::Refusal::Failed("invalid_request".into())
+    );
     assert!(!token.started());
     assert!(owner.status().is_null());
     let (roots, identity) = store.state_topology();
