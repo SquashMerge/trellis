@@ -5,6 +5,7 @@
 - **Date:** 2026-12-27
 - **Ratification:** ratified under the owner's ruling above, after both reviewers approved this text
 - **Amends:** [Project settings](../../semantic-evidence/producer-provisioning.md#project-settings)
+- **Version:** `toolVersion` is **97** (previously 96)
 
 > **Workspace links (#1978).** In a Yarn workspace, a scip-typescript run can resolve an import that names a package of the same checkout. This needs a captured root `yarn.lock` of schema 6, 8, 9 or 10, and `nodeLinker: node-modules` in the root `.yarnrc.yml`. It also needs scip-typescript 0.4.0 with TypeScript 5.9.3; another version runs without links. npm, pnpm and Yarn's Plug'n'Play aren't covered. Trellis runs no package manager, puts no links on disk, and doesn't look at which packages are installed. For these names, this replaces the sentence in #1873 that names of other packages aren't linked.
 >
