@@ -389,7 +389,30 @@ async fn explore_short_unproven_callers_are_split_by_binding() {
             json!({"noTarget":1,"stale":4}),
             "{answer}"
         );
+        // #2046: none of them was a direct call of it.
+        assert!(summary.get("boundBefore").is_none(), "{answer}");
     }
+}
+
+/// #2046: evidence that was never current for this index can resolve a call directly. It counts
+/// as resolved before, although no answer ever proved it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_that_no_answer_proved_can_be_resolved_before() {
+    let files = [(
+        "a.rs",
+        "fn target() {}\nfn a() { target(); }\nfn b() { target(); }\n",
+    )];
+    let mut spec = Spec::new(&files);
+    spec.bindings = vec![bind("a", 0, "target")];
+    spec.requested_version = "v2".into();
+    let checkout = published(&spec).await;
+    let ask = json!({"kind":"symbol","target":"a.rs::target","aspects":["callers"]});
+    let answer = compare(&mut checkout.session(), ask, &mut BTreeSet::new());
+    let summary = completeness(section(&answer, "callers"));
+    assert_eq!(summary["boundSites"], 0, "{answer}");
+    assert_eq!(summary["boundBefore"], 1, "{answer}");
+    assert_eq!(summary["unprovenSites"], 2, "{answer}");
+    assert_ne!(summary["status"], "complete", "{answer}");
 }
 
 /// Every way a section is partial today, and the code that says why.

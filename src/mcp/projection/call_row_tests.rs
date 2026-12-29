@@ -254,6 +254,125 @@ fn unproven_bindings_count_only_current_bindings_outside_stale() {
     );
 }
 
+/// #2046: the calls resolved before are those that older evidence of an unchanged file resolved
+/// directly to the selected declaration. They are a part of the stale ones, never proof.
+#[test]
+fn only_direct_calls_by_older_evidence_are_bound_before() {
+    use crate::{
+        graph_query::BoundaryReason as Boundary,
+        semantic_evidence::{Dispatch, Freshness, Resolution},
+        store::{BindingMatch, CallOf, CallSemantic, CalledAs, UnprovenBinding},
+    };
+    let (facts, mut semantic) = incoming(1);
+    let own = facts.selected.selected.declaration.syntax_id.clone();
+    let mut older = semantic.calls[0].clone().unwrap();
+    older.binding.dispatch = Dispatch::Direct;
+    older.boundary_reason = Boundary::None;
+    older.effective_freshness = Freshness::PossiblyStale;
+    type Change = fn(&mut CallSemantic);
+    let changes: [(&str, Change, u64); 13] = [
+        ("direct", |_| {}, 1),
+        (
+            "constructor",
+            |call| call.binding.dispatch = Dispatch::Constructor,
+            1,
+        ),
+        (
+            "target file changed",
+            |call| {
+                call.boundary_reason = Boundary::CatchingUp;
+                call.target_id = None;
+            },
+            1,
+        ),
+        (
+            "target file needs a run",
+            |call| {
+                call.boundary_reason = Boundary::NeedsReimport;
+                call.target_id = None;
+            },
+            1,
+        ),
+        (
+            "fresh",
+            |call| call.effective_freshness = Freshness::Fresh,
+            0,
+        ),
+        (
+            "file changed",
+            |call| call.effective_freshness = Freshness::Stale,
+            0,
+        ),
+        (
+            "dynamic",
+            |call| call.binding.dispatch = Dispatch::Dynamic,
+            0,
+        ),
+        (
+            "unknown",
+            |call| call.binding.dispatch = Dispatch::Unknown,
+            0,
+        ),
+        (
+            "ambiguous",
+            |call| call.binding.resolution = Resolution::Ambiguous,
+            0,
+        ),
+        (
+            "unresolved",
+            |call| call.binding.resolution = Resolution::Unresolved,
+            0,
+        ),
+        (
+            "external",
+            |call| call.binding.resolution = Resolution::External,
+            0,
+        ),
+        (
+            "stale target",
+            |call| call.binding.stale_target = Some(true),
+            0,
+        ),
+        ("no target", |call| call.binding.declared_target = None, 0),
+    ];
+    for (what, change, expected) in changes {
+        let mut call = older.clone();
+        change(&mut call);
+        semantic.calls[0] = Some(call);
+        let tally = super::tally_callers(&facts, &semantic);
+        assert_eq!(tally.bound_before, expected, "{what}");
+        assert_eq!(tally.bound, u64::from(what == "fresh"), "{what}");
+        assert!(
+            tally.bound_before <= tally.unproven_bindings.stale,
+            "{what}"
+        );
+        assert!(tally.unproven_bindings.stale <= tally.unproven, "{what}");
+    }
+    let named = std::slice::from_ref(&own);
+    let other = ["sid:v1:other".to_owned()];
+    for (own, siblings, site, expected) in [
+        (named, &other[..], CalledAs::Plain, true),
+        // Another declaration, the class of a constructor, and what may not be a `new` call.
+        (&other[..], &[], CalledAs::Plain, false),
+        (&other, named, CalledAs::Plain, false),
+        (named, &other, CalledAs::MaybeNew, false),
+        (named, &other, CalledAs::Property, false),
+    ] {
+        let call = CallOf {
+            own,
+            siblings,
+            site,
+        };
+        assert_eq!(BindingMatch::bound_before(Some(&older), call), expected);
+        assert_eq!(
+            BindingMatch::unproven(Some(&older), call),
+            UnprovenBinding::Stale
+        );
+    }
+    let plain = CallOf::only(&own);
+    assert!(!BindingMatch::bound_before(None, plain));
+}
+
 /// #1982: a binding whose external name may be the checkout's own names no target. One that
 /// isn't current still counts as stale.
 #[test]

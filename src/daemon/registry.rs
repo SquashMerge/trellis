@@ -809,8 +809,15 @@ pub struct CheckoutEvidence {
     /// Held against release until this evidence drops.
     _lease: http::AdmissionLease,
     selection: Option<SelectedCheckout>,
+    edits_not_indexed: bool,
 }
 impl CheckoutEvidence {
+    /// #2046: before this evidence was read, a check of the files on disk was still due. The
+    /// answer may then miss an edit; without it, it still can.
+    pub(crate) fn edits_not_indexed(&self) -> bool {
+        self.edits_not_indexed
+    }
+
     pub fn finish<T>(&self, value: T) -> anyhow::Result<T> {
         if let Some(selected) = &self.selection {
             selected
@@ -1290,7 +1297,11 @@ impl CheckoutRuntime {
     pub fn evidence_response(&self) -> anyhow::Result<(CheckoutEvidence, bool)> {
         let resources = self.resources()?;
         let lease = resources.scheduler.admission_lease()?;
-        let catching_up = Self::catching_up_in(&resources, resources.scheduler.runtime_phase());
+        let phase = resources.scheduler.runtime_phase();
+        let catching_up = Self::catching_up_in(&resources, phase);
+        // Before the snapshot opens: a hint is acknowledged only after what it led to is
+        // published, so the snapshot has the edit of a hint that is acknowledged here.
+        let edits_not_indexed = resources.scheduler.edits_not_indexed(phase);
         #[cfg(feature = "test-support")]
         {
             let hook = self.evidence_sampled_hook.lock().unwrap().take();
@@ -1308,6 +1319,7 @@ impl CheckoutRuntime {
                 response,
                 _lease: lease,
                 selection: None,
+                edits_not_indexed,
             },
             catching_up,
         ))

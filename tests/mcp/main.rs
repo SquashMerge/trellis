@@ -27,6 +27,7 @@ mod explore_answers;
 mod explore_candidate_labels;
 mod explore_catalog;
 mod explore_detail;
+mod explore_edits_not_indexed;
 mod explore_full_frame;
 mod explore_glob_reexports;
 mod explore_importing_files;

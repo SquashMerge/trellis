@@ -5402,6 +5402,21 @@ pub(crate) mod producer_reference_tests {
         // A producer call at the place makes it a call.
         fixture.edit("UPDATE semantic_producer_references SET is_call=1;");
         assert_eq!(labels(&uses().unwrap()), (true, false, false));
+        // #2046: older evidence of an unchanged file still lists it, and never as fresh.
+        let count = |found: McpUses| {
+            let fresh: Vec<_> = found.rows.iter().map(|row| row.fresh).collect();
+            (found.total, found.older, fresh)
+        };
+        assert_eq!(count(uses().unwrap()), (1, 0, vec![true]));
+        for (freshness, expected) in [
+            ("possiblyStale", (1, 1, vec![false])),
+            ("stale", (0, 0, vec![])),
+        ] {
+            fixture.edit(&format!(
+                "UPDATE semantic_coverage_freshness SET freshness='{freshness}';"
+            ));
+            assert_eq!(count(uses().unwrap()), expected, "{freshness}");
+        }
         // Evidence for the current text always has its freshness: without it the index is broken,
         // and the use isn't merely older.
         fixture.edit("PRAGMA foreign_keys=OFF; DELETE FROM semantic_coverage_freshness;");

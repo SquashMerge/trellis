@@ -44,6 +44,8 @@ The list is a **name match, not proof**. Read each native caller's `bindingMatch
 - `meta.completeness.unprovenBindings` counts the unproven callers the same way, with those
   whose binding isn't current, or has no target that Trellis can locate, in `stale` instead. Every page counts the whole list, without the
   `producerCalls`, `references` and `use` rows.
+- `meta.completeness.boundBefore` says how many of the `stale` ones older evidence had resolved
+  directly to this function, in files that still match it. They are likely callers, not proved ones.
 - `producerCalls` and `references` rows come from the semantic producer. They have no
   `bindingMatch`; check them too.
 - `boundElsewhereOmitted` and `pointsElsewhereOmitted` count calls of the same name that were
@@ -100,7 +102,9 @@ At the end come `use` rows: other places that the type checker resolved to this 
   `import` too.
 - `meta.uses.notListed: "tooMany"` means that there are uses, but too many to list. Ask again with
   narrower `paths`.
-- `meta.uses.notFresh` counts older uses that aren't listed. `meta.uses.filesNotChecked` counts
+- `meta.uses.notFresh` says how many of these rows are `possiblyStale`: older evidence resolved
+  them to this function, or to one that had its name and place then. Check them in the source.
+  `meta.uses.filesNotChecked` counts
   files whose current text has no usable evidence, or whose evidence was cut short. A use that
   the type checker couldn't resolve isn't counted anywhere.
 

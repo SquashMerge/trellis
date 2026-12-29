@@ -534,6 +534,8 @@ fn append_references(
 
 /// #1966: what a function's uses by the type checker never include, and what a label means.
 const USES_NOTE: &str = "Places the type checker resolved to this function that the calls above leave out. One it did not resolve is not listed. maybeCall: the place may be a call that no evidence marks as one";
+/// #2046: [`USES_NOTE`] for a list with a use by evidence that isn't current.
+const OLDER_USES_NOTE: &str = "Uses left out of the call list. A possibly stale use named this syntax ID in the selected evidence; the ID may now name a different declaration. Unresolved uses are not listed. maybeCall: the place may be a call that no evidence marks as one";
 /// #1966: what [`USES_NOTE`] adds when no use is listed because there are too many.
 const TOO_MANY_USES_NOTE: &str =
     "There are too many to list or count here: ask with narrower paths";
@@ -563,6 +565,12 @@ fn append_uses(
                 .iter()
                 .map(|found| tagged("use", projection::use_row(found, one_body))),
         );
+        // #2046: the calls' own warnings are only about the calls.
+        if listed.iter().any(|found| !found.fresh) {
+            let stale = json!({"warnings":[{"code":"staleEvidence",
+                "message":projection::POSSIBLY_STALE,"provenanceId":null}]});
+            meta["labels"] = label_union(&meta["labels"], &stale)?;
+        }
     }
     let mut header = json!({"limits":["unresolvedUses"],"note":USES_NOTE});
     if uses.too_many {
@@ -573,6 +581,7 @@ fn append_uses(
     }
     if uses.older > 0 {
         header["notFresh"] = json!(uses.older);
+        header["note"] = json!(OLDER_USES_NOTE);
     }
     if uses.unchecked_files > 0 {
         header["filesNotChecked"] = json!(uses.unchecked_files);
@@ -1207,10 +1216,20 @@ pub(super) const FULL_FRAME_BYTES: usize = 49_152;
 /// client writes around it.
 pub(super) const TEXT_PAGE_BYTES: usize = 9_728;
 
+/// #2046: a warning of the whole answer. It isn't one of a section's codes, so it explains no
+/// section's `partial`.
+const EDITS_NOT_INDEXED: (&str, &str) = (
+    "editsNotIndexed",
+    "The index this answer read may not reflect files on disk. Trellis had not finished checking \
+     them when it started the read.",
+);
+
 pub(super) struct Frame<'a> {
     pub id: &'a Value,
     pub root: &'a std::path::Path,
     pub sampled: bool,
+    /// #2046: a check of the files on disk was still due before the read.
+    pub edits_not_indexed: bool,
     pub pin: crate::model::IndexPin,
     pub modern: bool,
     pub tiers: &'a projection::Tiers,
@@ -1231,6 +1250,16 @@ impl Frame<'_> {
         envelope["basis"] = json!({"indexGeneration":self.pin.index_generation.to_string(),
             "indexRevision":self.pin.index_revision});
         envelope["data"] = data;
+        if self.edits_not_indexed
+            && let Some(warnings) = envelope["warnings"].as_array_mut()
+        {
+            let (code, message) = EDITS_NOT_INDEXED;
+            warnings.push(if self.compact {
+                json!({"code":code})
+            } else {
+                json!({"code":code,"message":message,"provenanceId":null})
+            });
+        }
         if self.compact {
             super::short::finish(&mut envelope);
         }
@@ -1588,6 +1617,7 @@ mod tests {
             id: &json!(1),
             root: std::path::Path::new("/workspace"),
             sampled: false,
+            edits_not_indexed: false,
             pin: fixture.pin,
             modern: true,
             tiers: &Default::default(),
@@ -1701,6 +1731,7 @@ mod tests {
             id: &json!(1),
             root: std::path::Path::new("/workspace"),
             sampled: false,
+            edits_not_indexed: false,
             pin: fixture.pin,
             modern: true,
             tiers: &Default::default(),
@@ -2019,6 +2050,7 @@ mod tests {
                     id: &json!(1),
                     root: std::path::Path::new("/workspace"),
                     sampled: false,
+                    edits_not_indexed: false,
                     pin: fixture.pin,
                     modern: true,
                     tiers: &Default::default(),
@@ -2927,6 +2959,7 @@ mod tests {
             id: &id,
             root: std::path::Path::new("/workspace"),
             sampled: false,
+            edits_not_indexed: false,
             pin: crate::model::IndexPin {
                 index_generation: uuid::Uuid::from_u128(1),
                 index_revision: 1,

@@ -686,9 +686,13 @@ impl FifoPublication {
 impl WatchStatus {
     /// The watcher holds intent the worker has not acknowledged.
     pub(super) fn pending(&self) -> bool {
-        self.other_intent
-            || self.capturing.load(Ordering::SeqCst)
-            || self.generation.load(Ordering::SeqCst) != self.acknowledged
+        self.other_intent || self.capturing.load(Ordering::SeqCst) || self.unacknowledged()
+    }
+
+    /// A reported change, or a check that has to be repeated, has no verified capture yet.
+    /// Unlike [`Self::pending`], a periodic inventory by itself isn't one.
+    pub(super) fn unacknowledged(&self) -> bool {
+        self.generation.load(Ordering::SeqCst) != self.acknowledged
     }
 }
 
@@ -1867,6 +1871,83 @@ mod quiet_read_tests {
         state.worker_step().unwrap();
         assert_eq!(store.request_by_id(&id).unwrap().unwrap().state, "done");
         assert!(!state.fifo_pending());
+    }
+
+    /// #2046: only a comparison with the disk that is still due says that the index may miss an
+    /// edit: a reported change, also while accepted work runs, or a comparison that failed.
+    /// Accepted work or a periodic inventory alone doesn't.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn edits_are_not_indexed_only_while_a_comparison_is_due() {
+        let (_tmp, _store, state, options) = serving_queue_watch_fixture();
+        let not_indexed =
+            |state: &crate::http::DaemonState| state.edits_not_indexed(state.runtime_phase());
+        let change = {
+            let path = options.workspace_root.join("a.js");
+            move || {
+                let kind = notify::EventKind::Modify(notify::event::ModifyKind::Any);
+                Ok(notify::Event::new(kind).add_path(path.clone()))
+            }
+        };
+        let submit = |state: &crate::http::DaemonState, event| {
+            let guard = state.watcher_work.lock().unwrap();
+            let watcher = &guard.as_ref().unwrap().1;
+            watcher.submit_watch_event_for_tests(event);
+        };
+        // One inventory, as a periodic one runs, and what it published.
+        let inventory = |hook: Option<Box<dyn FnOnce() + Send>>| {
+            let owner = state.retained_serving_session().unwrap();
+            let mut guard = state.watcher_work.lock().unwrap();
+            let watcher = &mut guard.as_mut().unwrap().1;
+            if let Some(hook) = hook {
+                watcher.set_before_ack_hook_for_tests(move |_| hook());
+            }
+            let store = &state.store;
+            let cancel = &state.watcher_cancel;
+            let done = watcher.reconcile_due(store, &owner, &options, cancel, true);
+            state.publish_watch_status(watcher, &options);
+            done
+        };
+        assert!(not_indexed(&state), "no comparison has run yet");
+        state.worker_step().unwrap();
+        assert!(!not_indexed(&state));
+
+        // An inventory without a reported change.
+        let (seen, during) = mpsc::channel();
+        let reader = state.clone();
+        inventory(Some(Box::new(move || {
+            let _ = seen.send((not_indexed(&reader), reader.checkout_watch_pending()));
+        })))
+        .unwrap();
+        assert_eq!(during.try_recv(), Ok((false, true)));
+
+        // A change that is reported while an accepted request is about to run.
+        state.enqueue_index(&options, None).unwrap();
+        assert!(state.fifo_pending() && !not_indexed(&state));
+        let (seen, during) = mpsc::channel();
+        let (reader, event) = (state.clone(), change());
+        state.test_queue_before_preclaim.set(move || {
+            let before = not_indexed(&reader);
+            submit(&reader, event);
+            let _ = seen.send((before, not_indexed(&reader)));
+        });
+        state.worker_step().unwrap();
+        assert_eq!(during.try_recv(), Ok((false, true)));
+        // The file is as it was: a comparison that finds nothing changed is enough.
+        let baseline = state.store.status().unwrap().revision;
+        inventory(None).unwrap();
+        assert!(!not_indexed(&state));
+        assert_eq!(state.store.status().unwrap().revision, baseline);
+
+        // A failed inventory has to be repeated.
+        let root = &options.workspace_root;
+        let away = root.with_extension("away");
+        std::fs::rename(root, &away).unwrap();
+        inventory(None).unwrap_err();
+        assert!(not_indexed(&state));
+        std::fs::rename(&away, root).unwrap();
+        inventory(None).unwrap();
+        assert!(!not_indexed(&state));
     }
 }
 

@@ -57,6 +57,9 @@ pub struct Tally {
     pub unproven: u64,
     /// #1946: `unproven` by binding, for callers; empty for callees.
     pub unproven_bindings: UnprovenBindings,
+    /// #2046: those of `unproven_bindings.stale` whose evidence resolved them directly to the
+    /// selected declaration, in files that it still matches.
+    pub bound_before: u64,
 }
 
 /// An Explore section's page, and the tally of its whole relation (#1972).
@@ -372,6 +375,9 @@ impl Sites<'_> {
         });
         if self.tally.unproven_bindings != UnprovenBindings::default() {
             value["unprovenBindings"] = self.tally.unproven_bindings.value();
+        }
+        if self.tally.bound_before > 0 {
+            value["boundBefore"] = json!(self.tally.bound_before);
         }
         if let Some(textual) = self.incoming_textual() {
             let textual = textual.as_ref();

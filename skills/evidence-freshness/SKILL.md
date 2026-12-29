@@ -29,6 +29,7 @@ By default `trellis_explore` leaves out what has nothing to report: a missing `f
 | `freshness:"stale"` | The file changed since the import. | Nothing from the old binding. | Anything; its calls fall back to syntax (`boundaryReason:"missingEvidence"`). |
 | `freshness:"unavailable"` | No producer is selected for the language. | Only syntax facts. | Any call target; they are name matches. |
 | `catchingUp:true` (envelope) | The index is behind the disk: startup reconciliation, watcher work or queued requests. The answer reads the last published snapshot. | The answer is coherent for its `basis`. | That it reflects edits just made, including yours: a new declaration may be missing and a deleted caller may still appear. |
+| `editsNotIndexed` (warning of `trellis_explore`) | Files on disk may be newer than the index this answer read: a reported change, or the first comparison after a start, is still waiting. | Ask again later, or read the files you changed yourself. | Which file changed. Without the warning, that no change is missing. |
 | `semanticStatus` state `catchingUp` | Semantic evidence for that language is being refreshed (retained input being finished, or an automatic re-run scheduled or running). | Retry later for fresh bindings. | That a missing binding means no target. |
 | `semanticStatus` state `needsReimport` | Nothing will refresh it until a producer runs again. | Evidence stays old until the user re-runs the producer. | That waiting will help. |
 | `semanticStatus` state `residentFallback` | rust-analyzer ran without its resident server, which alone records the calls and references that macros write. The `reason` names the cause. | The listed evidence is valid; `trellis producer status` has the details. | That a macro does not call or use something. |
@@ -50,7 +51,9 @@ one exists.
 
 - **After your own edits,** expect `catchingUp:true` for a moment, then `possiblyStale`
   semantic evidence in that language until a producer re-runs. Read the changed code with
-  your own file tools rather than from Trellis until the index catches up.
+  your own file tools rather than from Trellis until the index catches up. `callers` keeps the
+  calls and uses in unchanged files: `boundBefore` counts the calls that older evidence had
+  resolved directly to the function. None of them is proof.
 - **To get fresh semantic evidence,** the user runs `trellis producer plan` then
   `trellis producer run` for that producer, or enables automatic re-runs in
   `.trellis/producers.toml`. Do not run producers yourself unless asked; a Rust run executes
