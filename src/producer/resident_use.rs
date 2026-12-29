@@ -291,6 +291,12 @@ pub fn unserved(row: &Row, settings: &[super::settings::Setting]) -> Option<&'st
     match row.target {
         Target::Real(ProducerName::ScipTypescript) => {
             if value(super::worktree::PACKAGE_SETTING)
+                .and_then(|value| value.get("workspaceLinksActive"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                Some(super::worktree::LINK_BATCH_REASON)
+            } else if value(super::worktree::PACKAGE_SETTING)
                 .and_then(|value| value.get("candidates"))
                 .and_then(Value::as_array)
                 .is_some_and(|candidates| !candidates.is_empty())

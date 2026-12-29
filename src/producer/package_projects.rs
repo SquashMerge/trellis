@@ -1,5 +1,6 @@
 //! The plan/driver contract for TypeScript workspace package projects (#1873).
-//! Table and report validation belongs to their consumers; these are the frozen v1 shapes.
+//! Table and report validation belongs to their consumers. V1 stays frozen;
+//! workspace links (#1978) have separate v2 wire shapes.
 //! Preparation freezes package-only inputs without changing the authored worktree rules.
 
 use super::profiles::{Generated, Rules};
@@ -76,6 +77,101 @@ pub(crate) struct Report {
     pub nothing_to_add: u64,
     pub ran: Vec<(String, u64)>,
     pub skipped: Vec<(String, SkipReason, String)>,
+}
+
+pub(crate) mod v2 {
+    use super::{AuthoredOutcome, Overlay, SkipReason};
+    use serde::{Deserialize, Serialize};
+    use std::collections::BTreeMap;
+
+    #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub(crate) struct Table {
+        pub version: u32,
+        pub producer: String,
+        pub members: Vec<String>,
+        pub candidates: Vec<String>,
+        pub configs: Vec<String>,
+        pub replaces: Vec<String>,
+        pub overlay: Vec<Overlay>,
+        pub configs_left: u32,
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub links: Option<Links>,
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub(crate) struct Links {
+        pub typescript: String,
+        pub declared: BTreeMap<String, BTreeMap<String, String>>,
+        pub single: BTreeMap<String, String>,
+        pub root_declared: BTreeMap<String, String>,
+        pub root_fallback_denied: BTreeMap<String, Vec<String>>,
+        pub mentions: BTreeMap<String, Vec<String>>,
+        pub boundaries: Vec<String>,
+        pub ignore: Vec<(String, Vec<String>)>,
+        pub symlinks: Vec<String>,
+        pub not_captured: Vec<String>,
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub(crate) struct Report {
+        pub version: u32,
+        pub authored: AuthoredOutcome,
+        pub tried: u64,
+        pub configs: u64,
+        pub nothing_to_add: u64,
+        pub ran: Vec<(String, u64)>,
+        pub skipped: Vec<(String, SkipReason, String)>,
+        pub links: LinkReport,
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub(crate) struct LinkReport {
+        pub bound: u64,
+        pub refused_totals: BTreeMap<RefusalReason, u64>,
+        pub refused: Vec<(RefusalReason, String, String, u64)>,
+        pub projects_without: u64,
+        pub relied_on: Vec<(String, PathKind)>,
+        pub without_links: Vec<String>,
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub rejected: Option<Rejection>,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub(crate) enum RefusalReason {
+        BaseUrl,
+        Boundary,
+        Ignored,
+        ImportText,
+        Imports,
+        NotSingle,
+        NotThroughMember,
+        OtherPackageMiss,
+        OutsideMember,
+        Paths,
+        PreserveSymlinks,
+        Symlink,
+        Uncaptured,
+        Undeclared,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub(crate) enum PathKind {
+        File,
+        Folder,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub(crate) enum Rejection {
+        Identity,
+        Limit,
+    }
 }
 
 /// A package excluded during planning, or a bounded detail in the merged summary.
@@ -171,6 +267,7 @@ fn skipped(path: &str, reason: SkipReason, detail: impl AsRef<str>) -> SkippedPa
 
 /// Prepare only package inputs. The caller retains the authored rules unchanged and stages
 /// these frozen additions separately for installation after the authored phase.
+#[cfg(test)]
 pub(crate) fn prepare(
     inputs: &RetainedInputs,
     authored_rules: &Rules,
@@ -180,8 +277,76 @@ pub(crate) fn prepare(
     producer_version: &str,
     preparation: &mut Preparation<'_>,
 ) -> Result<Plan> {
-    (preparation.check)()?;
+    let members = membership(inputs, preparation.check)?;
+    prepare_with_members(
+        inputs,
+        authored_rules,
+        project,
+        references,
+        workspace,
+        producer_version,
+        preparation,
+        members,
+    )
+}
+
+/// The common, version-independent ownership inventory. Link settings do not prepare overlays
+/// or depend on the producer's requested languages.
+pub(crate) fn membership(
+    inputs: &RetainedInputs,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Plan> {
     let mut plan = Plan::default();
+    let manifests: Vec<_> = inputs
+        .config
+        .iter()
+        .chain(&inputs.dependencies)
+        .map(|file| Manifest {
+            path: &file.path,
+            bytes: Some(&file.bytes),
+        })
+        .collect();
+    let mut work = Work::new(REFERENCE_CEILING);
+    let mut inventory = match inventory::members(&manifests, &mut work, &mut || check()) {
+        Ok(None) => return Ok(plan),
+        Ok(Some(Declaration::Members(inventory))) => inventory,
+        Err(error) if !error.to_string().starts_with("bounded_work:") => return Err(error),
+        Ok(Some(Declaration::Unreadable)) | Err(_) => {
+            plan.reason = Some("workspace declaration cannot be read".into());
+            return Ok(plan);
+        }
+    };
+    let mut members = BTreeSet::new();
+    loop {
+        match inventory.next(&mut work, &mut || check()) {
+            Ok(Some(member)) => {
+                members.insert(member.dir.to_owned());
+            }
+            Ok(None) => break,
+            Err(error) if !error.to_string().starts_with("bounded_work:") => return Err(error),
+            Err(_) => {
+                plan.reason =
+                    Some("workspace declaration cannot be read within its work bound".into());
+                return Ok(plan);
+            }
+        }
+    }
+    plan.members = members.into_iter().collect();
+    Ok(plan)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_with_members(
+    inputs: &RetainedInputs,
+    authored_rules: &Rules,
+    project: &Setting,
+    references: &Setting,
+    workspace: &Path,
+    producer_version: &str,
+    preparation: &mut Preparation<'_>,
+    mut plan: Plan,
+) -> Result<Plan> {
+    (preparation.check)()?;
     let selected = project
         .value
         .as_str()
@@ -189,9 +354,10 @@ pub(crate) fn prepare(
     if project.name != "typescript.project"
         || !selected.is_some_and(|path| inputs.config.iter().any(|file| file.path == path))
     {
-        return Ok(plan);
+        return Ok(Plan::default());
     }
     if producer_version != "0.4.0" {
+        plan = Plan::default();
         plan.reason = Some("package projects require scip-typescript 0.4.0".into());
         return Ok(plan);
     }
@@ -207,41 +373,6 @@ pub(crate) fn prepare(
         plan.reason = Some("workspace declaration cannot be read".into());
         return Ok(plan);
     }
-    let manifests: Vec<_> = inputs
-        .config
-        .iter()
-        .chain(&inputs.dependencies)
-        .map(|file| Manifest {
-            path: &file.path,
-            bytes: Some(&file.bytes),
-        })
-        .collect();
-    let mut work = Work::new(REFERENCE_CEILING);
-    let mut inventory = match inventory::members(&manifests, &mut work, &mut preparation.check) {
-        Ok(None) => return Ok(plan),
-        Ok(Some(Declaration::Members(inventory))) => inventory,
-        Err(error) if !error.to_string().starts_with("bounded_work:") => return Err(error),
-        Ok(Some(Declaration::Unreadable)) | Err(_) => {
-            plan.reason = Some("workspace declaration cannot be read".into());
-            return Ok(plan);
-        }
-    };
-    let mut members = BTreeSet::new();
-    loop {
-        match inventory.next(&mut work, &mut preparation.check) {
-            Ok(Some(member)) => {
-                members.insert(member.dir.to_owned());
-            }
-            Ok(None) => break,
-            Err(error) if !error.to_string().starts_with("bounded_work:") => return Err(error),
-            Err(_) => {
-                plan.reason =
-                    Some("workspace declaration cannot be read within its work bound".into());
-                return Ok(plan);
-            }
-        }
-    }
-    plan.members = members.into_iter().collect();
     plan.configs = inputs
         .config
         .iter()

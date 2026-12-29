@@ -87,23 +87,78 @@ pub struct RetainedInputs {
 pub struct PackageInputs {
     pub(crate) plan: Plan,
     table: Vec<u8>,
+    links: Option<package_projects::v2::Links>,
+    link_reason: Option<&'static str>,
 }
 
 pub(crate) const PACKAGE_INPUT_DIR: &str = "producer-config/package-projects";
 pub(crate) const PACKAGE_REPORT: &str = "package-projects-report.json";
 pub(crate) const PACKAGE_SETTING: &str = "typescript.packageProjects";
+pub(crate) const LINK_SETTING: &str = "typescript.workspaceLinks";
+pub(crate) const LINK_BATCH_REASON: &str = "workspace_links_require_batch";
 pub(crate) const PACKAGE_BATCH_REASON: &str = "package_projects_require_batch";
 pub(crate) const PACKAGE_DRIVER: &[u8] = include_bytes!("drivers/scip-typescript-packages.cjs");
+const MAX_PACKAGE_TABLE_BYTES: usize = 16 * 1024 * 1024;
 const PACKAGE_DRIVER_SHA256: &str = env!("TRELLIS_TS_PACKAGES_DRIVER_SHA256");
 
 impl PackageInputs {
     pub(crate) fn new(plan: Plan) -> Result<Self> {
         let table = serde_json::to_vec(&plan.table())?;
-        Ok(Self { plan, table })
+        Ok(Self {
+            plan,
+            table,
+            links: None,
+            link_reason: None,
+        })
     }
 
     pub(crate) fn has_candidates(&self) -> bool {
         !self.plan.candidates.is_empty()
+    }
+
+    pub(crate) fn active_links(&self) -> bool {
+        self.links.is_some()
+    }
+
+    pub(crate) fn uses_wrapper(&self) -> bool {
+        self.has_candidates() || self.active_links()
+    }
+
+    pub(crate) fn select_links(
+        &mut self,
+        links: Option<package_projects::v2::Links>,
+        reason: Option<&'static str>,
+        members: Vec<String>,
+    ) -> Result<bool> {
+        self.links = links;
+        self.link_reason = reason;
+        self.table = if self.active_links() {
+            let table = self.plan.table();
+            serde_json::to_vec(&package_projects::v2::Table {
+                version: 2,
+                producer: table.producer,
+                members,
+                candidates: table.candidates,
+                configs: table.configs,
+                replaces: table.replaces,
+                overlay: table.overlay,
+                configs_left: table.configs_left,
+                links: self.links.clone(),
+            })?
+        } else {
+            serde_json::to_vec(&self.plan.table())?
+        };
+        let limited = self.active_links() && self.table.len() > MAX_PACKAGE_TABLE_BYTES;
+        if limited {
+            self.links = None;
+            self.link_reason = Some("limit");
+            self.table = serde_json::to_vec(&self.plan.table())?;
+        }
+        Ok(limited)
+    }
+
+    pub(crate) fn without_links(&self) -> Result<Self> {
+        Self::new(self.plan.clone())
     }
 
     /// Everything package planning froze, in the full plan only. Content hashes bind the
@@ -115,14 +170,15 @@ impl PackageInputs {
             "configs": self.plan.configs,
             "chargedConfigs": self.plan.charged_configs,
             "skippedConfigs": self.plan.skipped_configs,
-            "table": self.plan.table(),
+            "table": serde_json::from_slice::<Value>(&self.table).expect("serialized package table"),
             "tableSha256": hex::encode(Sha256::digest(&self.table)),
             "driverSha256": PACKAGE_DRIVER_SHA256,
+            "workspaceLinksReason": self.link_reason,
         })
     }
 
     pub(crate) fn materialize(&self, run_dir: &Path, cancel: &AtomicBool) -> Result<()> {
-        if !self.has_candidates() {
+        if !self.uses_wrapper() {
             return Ok(());
         }
         let dir = run_dir.join(PACKAGE_INPUT_DIR);
@@ -180,10 +236,276 @@ impl PackageInputs {
                 })
                 .collect(),
             reason: summary.reason,
-            batch_reason: self
-                .has_candidates()
-                .then(|| PACKAGE_BATCH_REASON.to_owned()),
+            batch_reason: if self.active_links() {
+                Some(LINK_BATCH_REASON.to_owned())
+            } else {
+                self.has_candidates()
+                    .then(|| PACKAGE_BATCH_REASON.to_owned())
+            },
+            workspace_links: self.link_reason.map(|reason| {
+                crate::producer_records::WorkspaceLinksSummary {
+                    reason: Some(reason.to_owned()),
+                    ..Default::default()
+                }
+            }),
         }
+    }
+
+    pub(crate) fn linked_summary(
+        &self,
+        report: &package_projects::v2::Report,
+    ) -> crate::producer_records::PackageProjectsSummary {
+        let ordinary = Self::ordinary_report(report);
+        let mut summary = self.summary(Some(&ordinary));
+        let refusal_reason = |reason: &package_projects::v2::RefusalReason| {
+            use crate::producer_records::WorkspaceLinkRefusalReason as Reason;
+            use package_projects::v2::RefusalReason;
+            match reason {
+                RefusalReason::BaseUrl => Reason::BaseUrl,
+                RefusalReason::Boundary => Reason::Boundary,
+                RefusalReason::Ignored => Reason::Ignored,
+                RefusalReason::ImportText => Reason::ImportText,
+                RefusalReason::Imports => Reason::Imports,
+                RefusalReason::NotSingle => Reason::NotSingle,
+                RefusalReason::NotThroughMember => Reason::NotThroughMember,
+                RefusalReason::OtherPackageMiss => Reason::OtherPackageMiss,
+                RefusalReason::OutsideMember => Reason::OutsideMember,
+                RefusalReason::Paths => Reason::Paths,
+                RefusalReason::PreserveSymlinks => Reason::PreserveSymlinks,
+                RefusalReason::Symlink => Reason::Symlink,
+                RefusalReason::Uncaptured => Reason::Uncaptured,
+                RefusalReason::Undeclared => Reason::Undeclared,
+            }
+        };
+        let mut links = crate::producer_records::WorkspaceLinksSummary {
+            bound: report.links.bound,
+            projects_without: report.links.projects_without,
+            refused_totals: report
+                .links
+                .refused_totals
+                .iter()
+                .map(|(reason, count)| (refusal_reason(reason), *count))
+                .collect(),
+            without_links: report.links.without_links.clone(),
+            ..Default::default()
+        };
+        for (reason, text, path, count) in &report.links.refused {
+            if links.refused.len() < package_projects::MAX_REPORTED_SKIPS {
+                links.refused.push((
+                    refusal_reason(reason),
+                    text.chars()
+                        .take(package_projects::MAX_SKIP_DETAIL_CHARS)
+                        .collect(),
+                    path.chars()
+                        .take(package_projects::MAX_SKIP_DETAIL_CHARS)
+                        .collect(),
+                    *count,
+                ));
+            }
+        }
+        summary.workspace_links = Some(links);
+        summary.batch_reason = Some(LINK_BATCH_REASON.to_owned());
+        summary
+    }
+
+    pub(crate) fn summary_with_repeat(
+        &self,
+        report: Option<&Report>,
+        repeat_reason: Option<&str>,
+    ) -> crate::producer_records::PackageProjectsSummary {
+        let mut summary = self.summary(report);
+        if let Some(reason) = repeat_reason {
+            summary.batch_reason = Some(LINK_BATCH_REASON.to_owned());
+            summary.workspace_links = Some(crate::producer_records::WorkspaceLinksSummary {
+                repeat_reason: Some(reason.to_owned()),
+                ..Default::default()
+            });
+        }
+        summary
+    }
+
+    fn ordinary_report(report: &package_projects::v2::Report) -> Report {
+        Report {
+            version: 1,
+            authored: report.authored,
+            tried: report.tried,
+            configs: report.configs,
+            nothing_to_add: report.nothing_to_add,
+            ran: report.ran.clone(),
+            skipped: report.skipped.clone(),
+        }
+    }
+
+    /// A complete typed rejection is allowed to stop before candidate accounting finishes.
+    /// Malformed, partial and invalid-authored reports never authorize another effort.
+    pub(crate) fn read_link_report(
+        &self,
+        output_dir: &Path,
+    ) -> Result<package_projects::v2::Report> {
+        self.read_link_report_for(output_dir, false)
+    }
+
+    pub(crate) fn read_empty_link_failure_report(
+        &self,
+        output_dir: &Path,
+    ) -> Result<package_projects::v2::Report> {
+        self.read_link_report_for(output_dir, true)
+    }
+
+    fn read_link_report_for(
+        &self,
+        output_dir: &Path,
+        empty_failure: bool,
+    ) -> Result<package_projects::v2::Report> {
+        use std::io::Read;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(output_dir.join(PACKAGE_REPORT))
+            .context("producer_output_invalid: link report missing")?;
+        anyhow::ensure!(
+            file.metadata()?.is_file(),
+            "producer_output_invalid: link report kind"
+        );
+        // Full proof paths cannot be truncated. The bound covers the complete admitted proof
+        // list at filesystem path size, plus decisions and ordinary package accounting.
+        const MAX: u64 = 262_144 * (4096 + 64) + 64 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        file.take(MAX + 1).read_to_end(&mut bytes)?;
+        anyhow::ensure!(
+            bytes.len() as u64 <= MAX,
+            "producer_output_invalid: link report bound"
+        );
+        let report = serde_json::from_slice(&bytes)
+            .context("producer_output_invalid: malformed link report")?;
+        self.validate_link_report(&report, empty_failure)?;
+        Ok(report)
+    }
+
+    fn validate_link_report(
+        &self,
+        report: &package_projects::v2::Report,
+        empty_failure: bool,
+    ) -> Result<()> {
+        use package_projects::v2::Rejection;
+        let invalid = || anyhow::anyhow!("producer_output_invalid: inconsistent link report");
+        let ordinary = Self::ordinary_report(report);
+        anyhow::ensure!(
+            self.active_links()
+                && report.version == 2
+                && report.authored != AuthoredOutcome::Invalid,
+            invalid()
+        );
+        if empty_failure {
+            anyhow::ensure!(report.links.rejected.is_none(), invalid());
+            self.validate_report_for(&ordinary, true)?;
+        } else if report.links.rejected.is_none() {
+            self.validate_report(&ordinary)?;
+        } else {
+            // The authored identity guard stops before any package work. Limit may also stop
+            // between complete package results; neither permits unaccounted attempted work.
+            anyhow::ensure!(
+                report.tried <= self.plan.candidates.len() as u64
+                    && report.configs <= self.plan.table().configs_left as u64
+                    && report.nothing_to_add <= report.tried
+                    && (report.tried > 0 || report.configs == 0)
+                    && report.configs
+                        >= report.ran.len() as u64
+                            + report.nothing_to_add
+                            + report
+                                .skipped
+                                .iter()
+                                .filter(|(_, reason, _)| *reason != SkipReason::Limit)
+                                .count() as u64
+                    && report.tried
+                        == report.ran.len() as u64
+                            + report.skipped.len() as u64
+                            + report.nothing_to_add,
+                invalid()
+            );
+            let mut seen = std::collections::BTreeSet::new();
+            for (path, documents) in &report.ran {
+                anyhow::ensure!(
+                    *documents > 0
+                        && self.plan.candidates.binary_search(path).is_ok()
+                        && seen.insert(path),
+                    invalid()
+                );
+            }
+            for (path, _, detail) in &report.skipped {
+                anyhow::ensure!(
+                    detail.chars().count() <= package_projects::MAX_SKIP_DETAIL_CHARS
+                        && self.plan.candidates.binary_search(path).is_ok()
+                        && seen.insert(path),
+                    invalid()
+                );
+            }
+            if report.links.rejected == Some(Rejection::Identity) {
+                anyhow::ensure!(
+                    report.tried == 0
+                        && report.configs == 0
+                        && report.authored == AuthoredOutcome::Documents
+                        && report.links.bound > 0,
+                    invalid()
+                );
+            }
+            if report.links.rejected == Some(Rejection::Limit) {
+                anyhow::ensure!(report.links.relied_on.is_empty(), invalid());
+            }
+        }
+        let links = &report.links;
+        const MAX_COUNT: u64 = 9_007_199_254_740_991;
+        anyhow::ensure!(
+            links.bound <= MAX_COUNT
+                && links.projects_without <= MAX_COUNT
+                && links.relied_on.len() <= 262_144
+                && links.refused.len() <= package_projects::MAX_REPORTED_SKIPS
+                && links
+                    .refused_totals
+                    .values()
+                    .all(|count| *count > 0 && *count <= MAX_COUNT),
+            invalid()
+        );
+        let path = |path: &str, root: bool| {
+            (root && path.is_empty())
+                || (!path.is_empty()
+                    && !path.contains(['\\', '\0'])
+                    && !path.split('/').any(|part| matches!(part, "" | "." | "..")))
+        };
+        anyhow::ensure!(
+            links.relied_on.windows(2).all(|pair| pair[0] < pair[1])
+                && links.relied_on.iter().all(|(p, _)| path(p, false))
+                && links.without_links.windows(2).all(|pair| pair[0] < pair[1])
+                && links
+                    .without_links
+                    .iter()
+                    .all(|p| self.plan.candidates[..report.tried as usize]
+                        .binary_search(p)
+                        .is_ok())
+                && links.refused.windows(2).all(|pair| {
+                    (&pair[0].0, &pair[0].1, &pair[0].2) < (&pair[1].0, &pair[1].1, &pair[1].2)
+                })
+                && links
+                    .refused
+                    .iter()
+                    .all(|(_, _, p, count)| path(p, true) && *count > 0 && *count <= MAX_COUNT),
+            invalid()
+        );
+        let mut totals = std::collections::BTreeMap::<_, u64>::new();
+        for (reason, _, _, count) in &links.refused {
+            let total = totals.entry(*reason).or_default();
+            *total = total.checked_add(*count).ok_or_else(invalid)?;
+        }
+        anyhow::ensure!(
+            totals.iter().all(|(reason, count)| links
+                .refused_totals
+                .get(reason)
+                .is_some_and(|total| count <= total))
+                && (links.refused.len() == package_projects::MAX_REPORTED_SKIPS
+                    || totals == links.refused_totals),
+            invalid()
+        );
+        Ok(())
     }
 
     /// Read only a completed, bounded driver report. It is retained under `out/`, not in the
@@ -298,6 +620,332 @@ impl RetainedInputs {
             config: present_entries(&config)?,
             dependencies: present_entries(&dependencies)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod workspace_link_report_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn linked() -> PackageInputs {
+        let mut inputs = PackageInputs::new(Plan {
+            members: vec!["b".into()],
+            candidates: vec!["b".into()],
+            configs: vec!["b/tsconfig.json".into()],
+            charged_configs: ["b/tsconfig.json".into()].into(),
+            ..Default::default()
+        })
+        .unwrap();
+        inputs
+            .select_links(
+                Some(
+                    serde_json::from_value(json!({
+                        "typescript":"5.9.3", "declared":{}, "single":{}, "rootDeclared":{},
+                        "rootFallbackDenied":{}, "mentions":{}, "boundaries":[], "ignore":[],
+                        "symlinks":[], "notCaptured":[]
+                    }))
+                    .unwrap(),
+                ),
+                None,
+                vec!["b".into()],
+            )
+            .unwrap();
+        inputs
+    }
+
+    #[test]
+    fn complete_identity_report_can_stop_before_candidates() {
+        let inputs = linked();
+        let output = tempfile::tempdir().unwrap();
+        let report = json!({
+            "version":2, "authored":"documents", "tried":0, "configs":0,
+            "nothingToAdd":0, "ran":[], "skipped":[],
+            "links":{"bound":1, "refusedTotals":{}, "refused":[], "projectsWithout":0, "reliedOn":[],
+                "withoutLinks":[], "rejected":"identity"}
+        });
+        fs::write(output.path().join(PACKAGE_REPORT), report.to_string()).unwrap();
+        assert!(
+            inputs.read_link_report(output.path()).is_ok(),
+            "a complete early identity rejection must authorize selection before package work"
+        );
+    }
+
+    fn completed() -> Value {
+        json!({
+            "version":2, "authored":"documents", "tried":1, "configs":1,
+            "nothingToAdd":0, "ran":[["b",1]], "skipped":[],
+            "links":{"bound":1, "refusedTotals":{}, "refused":[], "projectsWithout":0, "reliedOn":[],
+                "withoutLinks":[], "rejected":null}
+        })
+    }
+
+    fn read(inputs: &PackageInputs, value: &Value) -> Result<package_projects::v2::Report> {
+        let output = tempfile::tempdir().unwrap();
+        fs::write(output.path().join(PACKAGE_REPORT), value.to_string()).unwrap();
+        inputs.read_link_report(output.path())
+    }
+
+    #[test]
+    fn a_report_requires_all_accounting_and_link_fields() {
+        let inputs = linked();
+        let complete = completed();
+        assert!(read(&inputs, &complete).is_ok());
+        for key in complete.as_object().unwrap().keys() {
+            let mut missing = complete.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(read(&inputs, &missing).is_err(), "missing {key}");
+        }
+        for key in complete["links"].as_object().unwrap().keys() {
+            let mut missing = complete.clone();
+            missing["links"].as_object_mut().unwrap().remove(key);
+            assert!(read(&inputs, &missing).is_err(), "missing links.{key}");
+        }
+        for value in [
+            json!({"unexpected":true}),
+            json!({"rejected":"unknown"}),
+            json!({"bound":-1}),
+            json!({"bound":9_007_199_254_740_992_u64}),
+            json!({"reliedOn":[["x","directory"]]}),
+            json!({"refused":[["unknown","foo","b",1]]}),
+            json!({"refusedTotals":{"unknown":1}}),
+            json!({"refusedTotals":{"paths":-1}}),
+            json!({"refusedTotals":{"paths":1.5}}),
+            json!({"refusedTotals":{"paths":1}}),
+        ] {
+            let mut malformed = complete.clone();
+            malformed["links"]
+                .as_object_mut()
+                .unwrap()
+                .extend(value.as_object().unwrap().clone());
+            assert!(read(&inputs, &malformed).is_err(), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn invalid_or_incoherent_rejections_cannot_authorize_a_repeat() {
+        let inputs = linked();
+        for fields in [
+            json!({"authored":"invalid"}),
+            json!({"tried":2}),
+            json!({"configs":0}),
+            json!({"nothingToAdd":u64::MAX}),
+            json!({"ran":[["elsewhere",1]]}),
+            json!({"ran":[["b",0]]}),
+        ] {
+            let mut report = completed();
+            report["links"]["rejected"] = json!("limit");
+            report
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            assert!(read(&inputs, &report).is_err(), "{report}");
+        }
+        let mut report = completed();
+        report["links"]["rejected"] = json!("identity");
+        assert!(
+            read(&inputs, &report).is_err(),
+            "identity cannot follow package work"
+        );
+        report["tried"] = json!(0);
+        report["configs"] = json!(0);
+        report["ran"] = json!([]);
+        report["links"]["bound"] = json!(0);
+        assert!(
+            read(&inputs, &report).is_err(),
+            "identity requires a linked authored project"
+        );
+        report["links"]["rejected"] = json!("limit");
+        assert!(
+            read(&inputs, &report).is_ok(),
+            "limit may stop before package work"
+        );
+        report["links"]["reliedOn"] = json!([["missing.ts", "file"]]);
+        assert!(
+            read(&inputs, &report).is_err(),
+            "limit must discard its proof list"
+        );
+    }
+
+    #[test]
+    fn proof_lists_and_package_retries_are_sorted_unique_and_attempted() {
+        let inputs = linked();
+        for links in [
+            json!({"reliedOn":[["x.ts","file"],["x.ts","file"]]}),
+            json!({"reliedOn":[["z.ts","file"],["a.ts","file"]]}),
+            json!({"reliedOn":[["../x.ts","file"]]}),
+            json!({"withoutLinks":["b","b"]}),
+            json!({"withoutLinks":["other"]}),
+            json!({"refused":[["paths","x","b",0]]}),
+            json!({"refused":[["paths","x","b",1],["paths","x","b",1]]}),
+        ] {
+            let mut report = completed();
+            report["links"]
+                .as_object_mut()
+                .unwrap()
+                .extend(links.as_object().unwrap().clone());
+            assert!(read(&inputs, &report).is_err(), "{report}");
+        }
+        let mut report = completed();
+        report["links"]["withoutLinks"] = json!(["b"]);
+        assert!(read(&inputs, &report).is_ok());
+        report["links"]["rejected"] = json!("limit");
+        report["tried"] = json!(0);
+        report["configs"] = json!(0);
+        report["ran"] = json!([]);
+        assert!(
+            read(&inputs, &report).is_err(),
+            "an unattempted retry is not a complete report"
+        );
+    }
+
+    #[test]
+    fn refusal_projection_keeps_all_totals_and_only_twenty_bounded_details() {
+        let inputs = linked();
+        let mut report = completed();
+        report["links"]["refused"] = json!(
+            (0..25)
+                .map(|n| json!(["paths", format!("{n:02}{}", "é".repeat(201)), "b", n + 1]))
+                .collect::<Vec<_>>()
+        );
+        report["links"]["refused"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(20);
+        report["links"]["refusedTotals"] = json!({"paths":325});
+        let report = read(&inputs, &report).unwrap();
+        let summary = inputs.linked_summary(&report);
+        let links = summary.workspace_links.unwrap();
+        assert_eq!(links.refused.len(), 20);
+        assert_eq!(
+            links.refused_totals[&crate::producer_records::WorkspaceLinkRefusalReason::Paths],
+            325
+        );
+        assert!(
+            links
+                .refused
+                .iter()
+                .all(|(_, text, _, _)| text.chars().count() == 200)
+        );
+        assert_eq!(links.refused[0].3, 1);
+        assert_eq!(links.refused[19].3, 20);
+        assert!(links.repeat_reason.is_none());
+    }
+
+    #[test]
+    fn active_zero_candidates_materialize_but_ordinary_zero_candidates_do_not() {
+        let linked = linked();
+        let mut inputs = PackageInputs::new(Plan::default()).unwrap();
+        inputs
+            .select_links(linked.links, None, vec!["b".into()])
+            .unwrap();
+        let active = tempfile::tempdir().unwrap();
+        inputs
+            .materialize(active.path(), &AtomicBool::new(false))
+            .unwrap();
+        let table: Value = serde_json::from_slice(
+            &fs::read(active.path().join(PACKAGE_INPUT_DIR).join("table.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(table["version"], 2);
+        assert_eq!(table["members"], json!(["b"]));
+        assert_eq!(table["candidates"], json!([]));
+        assert_eq!(
+            fs::read(active.path().join(PACKAGE_INPUT_DIR).join("driver.cjs")).unwrap(),
+            PACKAGE_DRIVER
+        );
+        let ordinary = inputs.without_links().unwrap();
+        assert_eq!(
+            ordinary.table,
+            serde_json::to_vec(&Plan::default().table()).unwrap()
+        );
+        let empty = tempfile::tempdir().unwrap();
+        ordinary
+            .materialize(empty.path(), &AtomicBool::new(false))
+            .unwrap();
+        assert!(!empty.path().join(PACKAGE_INPUT_DIR).exists());
+        assert!(!ordinary.uses_wrapper());
+    }
+
+    #[test]
+    fn ordinary_repeat_summary_never_carries_discarded_link_counts() {
+        let inputs = linked().without_links().unwrap();
+        for report in [
+            None,
+            Some(PackageInputs::ordinary_report(
+                &read(&linked(), &completed()).unwrap(),
+            )),
+        ] {
+            let summary = inputs.summary_with_repeat(report.as_ref(), Some("identity"));
+            let links = summary.workspace_links.unwrap();
+            assert_eq!(links.bound, 0);
+            assert!(links.refused_totals.is_empty());
+            assert!(links.without_links.is_empty());
+            assert_eq!(links.repeat_reason.as_deref(), Some("identity"));
+            assert_eq!(summary.batch_reason.as_deref(), Some(LINK_BATCH_REASON));
+        }
+    }
+
+    #[test]
+    fn encoded_table_limit_selects_the_unchanged_ordinary_table() {
+        let mut inputs = linked();
+        let ordinary = inputs.without_links().unwrap().table;
+        let mut links = inputs.links.clone().unwrap();
+        let line = format!("#{}", "x".repeat(9 * 1024 * 1024));
+        links.ignore = vec![
+            (String::new(), vec![line.clone()]),
+            ("b".into(), vec![line]),
+        ];
+        assert!(
+            inputs
+                .select_links(Some(links), None, vec!["b".into()])
+                .unwrap()
+        );
+        assert!(!inputs.active_links());
+        assert_eq!(inputs.table, ordinary);
+        assert_eq!(inputs.binding()["workspaceLinksReason"], "limit");
+        assert_eq!(inputs.binding()["table"]["version"], 1);
+    }
+
+    #[test]
+    fn complete_linked_empty_failure_is_diagnostic_only() {
+        let inputs = linked();
+        let output = tempfile::tempdir().unwrap();
+        let mut report = completed();
+        report["authored"] = json!("empty");
+        report["ran"] = json!([]);
+        report["skipped"] = json!([["b", "failed", "fixture failure"]]);
+        report["links"]["bound"] = json!(0);
+        fs::write(output.path().join(PACKAGE_REPORT), report.to_string()).unwrap();
+        assert!(inputs.read_link_report(output.path()).is_err());
+        let read = inputs
+            .read_empty_link_failure_report(output.path())
+            .unwrap();
+        let summary = inputs.linked_summary(&read);
+        assert_eq!(
+            summary.skip_totals[&crate::producer_records::PackageProjectSkipReason::Failed],
+            1
+        );
+        assert!(summary.workspace_links.unwrap().repeat_reason.is_none());
+        for change in [
+            json!({"authored":"invalid"}),
+            json!({"tried":0}),
+            json!({"links":{"bound":0,"refusedTotals":{},"refused":[],"projectsWithout":0,
+                "reliedOn":[],"withoutLinks":[],"rejected":"limit"}}),
+        ] {
+            let mut broken = report.clone();
+            broken
+                .as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            fs::write(output.path().join(PACKAGE_REPORT), broken.to_string()).unwrap();
+            assert!(
+                inputs
+                    .read_empty_link_failure_report(output.path())
+                    .is_err(),
+                "{broken}"
+            );
+        }
     }
 }
 
