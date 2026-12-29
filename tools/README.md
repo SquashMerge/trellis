@@ -4,7 +4,7 @@ Contributor scripts for running verification under a shared machine lease, runni
 
 | Tool | Purpose |
 | --- | --- |
-| `./tools/verify` | Full verification suite: the `rust`, `tests`, `semantic`, `cohorts` and `checks` lanes. `lint` and `browser` are the two halves of `rust` and can be named alone; `ratchet` runs only when named. |
+| `./tools/verify` | Full verification suite: the `rust`, `tests`, `semantic`, `cohorts` and `checks` lanes. `lint` and `browser` are the two halves of `rust` and can be named alone; `ratchet` runs only when named. The `checks` lane names each check as it starts, and interrupting verify prints the output captured so far from unfinished lanes. |
 | `tools/heavy_run.sh`, `tools/heavy_run.py` | Shared machine lease used automatically by `./tools/verify` when `MIMIR_HEAVY_LOCK_FILE` is set. |
 | `tools/test-selected` | Run only the tests mapped to specific source or test files. |
 | `tools/bless-mcp-fixtures` | Regenerate the three reviewed MCP catalog and input-case fixtures. |
