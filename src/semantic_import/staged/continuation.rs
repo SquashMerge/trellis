@@ -292,21 +292,14 @@ impl JoinContinuation {
                 self.attempt
             ],
         )?;
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS continuation_symbol_keys(artifact INTEGER NOT NULL,key TEXT NOT NULL,symbol TEXT,scope TEXT NOT NULL,PRIMARY KEY(artifact,key));
-                    CREATE INDEX IF NOT EXISTS continuation_symbol_buckets ON continuation_symbol_keys(artifact,symbol,scope);
-                    CREATE TABLE IF NOT EXISTS continuation_closure_documents(language TEXT NOT NULL,path TEXT NOT NULL,PRIMARY KEY(language,path));")?;
+        conn.execute_batch(CONTINUATION_TABLES_SQL)?;
         self.transition(Phase::Reset);
         Ok(())
     }
 
     fn step_reset(&mut self, join: &StagedJoin<'_>) -> Result<()> {
         let conn = join.conn();
-        let tables: Vec<&str> = JOIN_TABLES
-            .iter()
-            .copied()
-            .chain(["continuation_symbol_keys", "continuation_closure_documents"])
-            .collect();
-        if let Some(table) = tables.get(self.reset_table) {
+        if let Some(table) = reset_tables().nth(self.reset_table) {
             let changed = reset_page(conn, table)?;
             if changed == 0 {
                 self.reset_table += 1;
@@ -326,11 +319,7 @@ impl JoinContinuation {
 
     fn step_clear_destination_inventory(&mut self, join: &StagedJoin<'_>) -> Result<()> {
         let conn = join.conn();
-        let deleted = conn.execute(
-            "DELETE FROM nat_docs WHERE rev=1 AND ord IN \
-            (SELECT ord FROM nat_docs WHERE rev=1 ORDER BY ord LIMIT 128)",
-            [],
-        )?;
+        let deleted = conn.execute(CLEAR_DESTINATION_DOCS_SQL, [])?;
         if deleted == 0 {
             conn.execute("DELETE FROM nat_done WHERE rev=1", [])?;
             self.transition(Phase::Seed);
@@ -726,6 +715,23 @@ impl JoinContinuation {
     }
 }
 
+/// The tables a continuation adds to the stage.
+const CONTINUATION_TABLES_SQL: &str = "CREATE TABLE IF NOT EXISTS continuation_symbol_keys(artifact INTEGER NOT NULL,key TEXT NOT NULL,symbol TEXT,scope TEXT NOT NULL,PRIMARY KEY(artifact,key));
+                    CREATE INDEX IF NOT EXISTS continuation_symbol_buckets ON continuation_symbol_keys(artifact,symbol,scope);
+                    CREATE TABLE IF NOT EXISTS continuation_closure_documents(language TEXT NOT NULL,path TEXT NOT NULL,PRIMARY KEY(language,path));";
+
+/// Deletes one page of the destination's native documents.
+const CLEAR_DESTINATION_DOCS_SQL: &str = "DELETE FROM nat_docs WHERE rev=1 AND ord IN \
+    (SELECT ord FROM nat_docs WHERE rev=1 ORDER BY ord LIMIT 128)";
+
+/// Every table a reset empties, in order.
+fn reset_tables() -> impl Iterator<Item = &'static str> {
+    JOIN_TABLES
+        .iter()
+        .copied()
+        .chain(["continuation_symbol_keys", "continuation_closure_documents"])
+}
+
 /// The key of a join table stored `WITHOUT ROWID`.
 fn reset_key(table: &str) -> Option<&'static [&'static str]> {
     match table {
@@ -989,19 +995,23 @@ mod tests {
         }
     }
 
-    /// A reset finds its rows by key, never by a scan of the table per page (#2047), and the
-    /// tables stored `WITHOUT ROWID` lose a page at a time like the others.
+    /// A reset and the clearing of the destination's documents find their rows by key, never by
+    /// a scan of the table per page (#2047), and the tables stored `WITHOUT ROWID` lose a page
+    /// at a time like the others.
     #[test]
     fn reset_finds_its_rows_by_key() {
         let parent = tempfile::tempdir().unwrap();
         let mut stage =
             crate::store::staging::Stage::create(parent.path(), "cursor", "plans").unwrap();
         let conn = stage.conn().unwrap();
-        for table in JOIN_TABLES {
-            let sql = reset_sql(table, reset_key(table));
+        conn.execute_batch(CONTINUATION_TABLES_SQL).unwrap();
+        let statements = reset_tables()
+            .map(|table| reset_sql(table, reset_key(table)))
+            .chain([CLEAR_DESTINATION_DOCS_SQL.to_owned()]);
+        for sql in statements {
             let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             let step: String = plan.raw_query().next().unwrap().unwrap().get(3).unwrap();
-            assert!(step.starts_with("SEARCH "), "{table}: {step}");
+            assert!(step.starts_with("SEARCH "), "{step}: {sql}");
         }
         for ord in 0..129_i64 {
             conn.execute(
