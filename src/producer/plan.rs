@@ -383,7 +383,7 @@ pub struct Prepared {
     /// The row's rules, with a root `tsconfig.json` package `extends` resolved (#799) and the
     /// project's settings applied (#717).
     pub rules: Rules,
-    /// Frozen package overlays and safe input omissions, excluded from the approval template.
+    /// Frozen package-only state, never installed in the authored rules or approval template.
     pub package_projects: Option<PackageInputs>,
     pub settings: Vec<Setting>,
     pub limits: LimitsRequest,
@@ -673,7 +673,6 @@ pub(crate) fn prepare_with_check(
                 check,
             },
         )?)?;
-        packages.apply_omissions(&mut rules);
         settings.push(Setting {
             name: worktree::PACKAGE_SETTING,
             value: packages.plan.setting_value(),

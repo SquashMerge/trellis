@@ -669,248 +669,157 @@ real_case!(
     unusable_member
 );
 
-fn unread_package_configs(availability: Availability) -> Option<()> {
-    // These are real over-cap files, not injected retained placeholders.
-    let over_cap = format!("{{}}{}", " ".repeat(16 * 1024 * 1024));
-    for unread in [
-        "b/tsconfig.json",
-        "tsconfig.shared.json",
-        "a/tsconfig.shared.json",
-    ] {
+fn over_cap_inputs_refusal(availability: Availability) -> Option<()> {
+    use trellis::skipped_config::{CONFIG_INPUT_MAX_BYTES, DIAGNOSTIC_CODE};
+    let padding = " ".repeat(usize::try_from(CONFIG_INPUT_MAX_BYTES).unwrap());
+    for input in ["b/tsconfig.json", "b/package.json"] {
         let mut tree = base();
-        if unread != "b/tsconfig.json" {
-            put(
-                &mut tree,
-                "b/tsconfig.json",
-                json!({"extends":format!("../{unread}"),"include":["."]}),
-            );
-        }
-        put(&mut tree, unread, &over_cap);
+        put(
+            &mut tree,
+            "root.ts",
+            "export function root() { return 1; }\nexport function caller() { return root(); }\n",
+        );
+        let contents = tree[input].clone();
+        put(&mut tree, input, format!("{contents}{padding}"));
         let world = real_world(&tree, availability)?;
+        assert!(
+            fs::metadata(world.checkout.root.join(input)).unwrap().len() > CONFIG_INPUT_MAX_BYTES
+        );
+        let mut prepared = world.prepared(TrustProfile::Restricted);
+        assert!(
+            prepared
+                .basis
+                .inputs
+                .config
+                .iter()
+                .chain(&prepared.basis.inputs.dependencies)
+                .any(|file| file.path == input),
+            "the real over-cap input is captured, not absent"
+        );
+        let captured = world.store().status().unwrap();
+        let unread: Vec<_> = captured
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == DIAGNOSTIC_CODE)
+            .collect();
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].path.as_deref(), Some(input));
+        assert!(unread[0].message.contains("was not read"));
+
+        // Publish real stock root evidence through ordinary pickup on this same captured tree.
+        // The controlled worktree cannot run with the unread input; stock can read the live
+        // checkout, whose authored root needs no generated files and emits only root.ts.
+        assert!(prepared.package_projects.take().is_some());
+        assert!(
+            worktree::layout(&prepared.basis.inputs, &prepared.rules)
+                .generated
+                .is_empty()
+        );
+        let dir = world.scratch.path().join("stock-control");
+        for name in ["out", "home", "tmp"] {
+            fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        let stock = prepared.build(&world.store(), None, dir.to_str().unwrap());
+        assert!(!stock["command"]["argv"].to_string().contains("driver.cjs"));
+        let argv: Vec<_> = stock["command"]["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        let environment: BTreeMap<String, String> =
+            serde_json::from_value(stock["command"]["env"].clone()).unwrap();
+        let output = Command::new(argv[0])
+            .args(&argv[1..])
+            .current_dir(&world.checkout.root)
+            .env_clear()
+            .envs(environment)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stock control failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let artifact = dir.join("out/index.scip");
+        let index = scip::types::Index::parse_from_bytes(&fs::read(&artifact).unwrap()).unwrap();
+        assert_eq!(
+            index
+                .documents
+                .iter()
+                .map(|document| document.relative_path.as_str())
+                .collect::<Vec<_>>(),
+            ["root.ts"]
+        );
+        let output = world
+            .command("pickup", &["--artifact", artifact.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let pickup = crate::child::cli_json(&output, "stock root pickup");
+        assert_eq!(pickup["state"], "done", "{pickup}");
+        assert!(pickup["requestId"].is_string());
+        assert!(pickup["publishedRevision"].is_object());
+        assert_eq!(world.covered(), ["root.ts"]);
+        let selected = world.selected();
+        let head = world.status(None)["head"].clone();
+        let coverage = producer_coverage(&world);
+        let binding = world.binding("root.ts", "root");
+        assert_eq!(binding, ("resolved".into(), Some("root.ts".into())));
+        let mut mcp = world.mcp();
+        let answer = section(&mut mcp, "root.ts::root", "callers");
+        assert_eq!(
+            answer["meta"]["native"]["incoming"]["completeness"]["boundSites"], 1,
+            "{answer}"
+        );
+        assert!(records(&world).is_empty(), "pickup is not a producer run");
+
         let planned = world.plan("restricted", &[]);
         assert_eq!(
-            planned["inputs"]["packageProjects"]["omittedInputs"],
-            json!([unread])
+            planned["inputs"]["packageProjects"]["table"]["candidates"],
+            json!(["a"])
         );
+        let output = world
+            .command(
+                "run",
+                &[
+                    "--trust",
+                    "restricted",
+                    "--plan-sha256",
+                    planned["planSha256"].as_str().unwrap(),
+                ],
+            )
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let expected = format!(
+            "capture_unavailable: config input {input} is over the config input cap and was not read"
+        );
+        assert_eq!(reply["state"], "failed", "{reply}");
+        assert_eq!(reply["errorCode"], expected);
+        assert!(reply["diagnostics"].is_null());
+        assert!(reply["import"].is_null());
         assert!(
-            planned["inputs"]["omitted"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|entry| entry["path"] == unread)
+            !world.exited.with_extension("ready").exists(),
+            "no producer started"
         );
-        let run = world.imported("restricted");
-        assert_eq!(
-            run.reply["packageProjects"]["skipTotals"],
-            json!({"config":1})
-        );
-        assert_eq!(run.reply["packageProjects"]["skipped"][0]["path"], "b");
-        assert_eq!(run.reply["packageProjects"]["tried"], 1);
-        assert_eq!(world.covered(), vec!["a/one.ts", "root.ts"]);
-        assert!(!paths(&run).iter().any(|path| path.starts_with("b/")));
+        let status = world.status(Some(reply["runId"].as_str().unwrap()));
+        assert_eq!(status["run"]["state"], "failed");
+        assert_eq!(status["run"]["errorCode"], expected);
+        assert!(status["run"]["process"].is_null());
+        assert!(status["run"]["diagnostics"].is_null());
+        assert_eq!(world.selected(), selected);
+        assert_eq!(world.status(None)["head"], head);
+        assert_eq!(producer_coverage(&world), coverage);
+        assert_eq!(world.binding("root.ts", "root"), binding);
+        assert_eq!(section(&mut mcp, "root.ts::root", "callers"), answer);
     }
-    // Authored extends really consumes this same unread input. It must still refuse before
-    // starting the producer, rather than silently indexing without its compiler settings.
-    let mut tree = base();
-    put(&mut tree, "tsconfig.shared.json", &over_cap);
-    put(
-        &mut tree,
-        "tsconfig.json",
-        json!({"extends":"./tsconfig.shared.json","include":["root.ts"]}),
-    );
-    put(
-        &mut tree,
-        "b/tsconfig.json",
-        json!({"extends":"../tsconfig.shared.json","include":["."]}),
-    );
-    let world = real_world(&tree, availability)?;
-    let planned = world.plan("restricted", &[]);
-    assert_eq!(
-        planned["inputs"]["packageProjects"]["omittedInputs"],
-        json!([])
-    );
-    let output = world
-        .command(
-            "run",
-            &[
-                "--trust",
-                "restricted",
-                "--plan-sha256",
-                planned["planSha256"].as_str().unwrap(),
-            ],
-        )
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(reply["state"], "failed");
-    assert!(
-        reply["errorCode"]
-            .as_str()
-            .unwrap()
-            .starts_with("capture_unavailable:")
-    );
-    assert!(world.covered().is_empty());
-    assert!(
-        !world.exited.with_extension("ready").exists(),
-        "no producer started"
-    );
     Some(())
 }
 real_case!(
-    prime01_unread_package_configs_are_local,
-    prime01_unread_package_configs_are_local_strict,
-    unread_package_configs
-);
-
-fn unread_manifest_refusal(availability: Availability) -> Option<()> {
-    let mut tree = base();
-    put(
-        &mut tree,
-        "root.ts",
-        "export function root() { return 1; }\nexport function caller() { return root(); }\n",
-    );
-    put(
-        &mut tree,
-        "b/package.json",
-        format!(
-            "{{\"name\":\"b\",\"version\":\"1\"}}{}",
-            " ".repeat(16 * 1024 * 1024)
-        ),
-    );
-    let world = real_world(&tree, availability)?;
-    assert!(
-        fs::metadata(world.checkout.root.join("b/package.json"))
-            .unwrap()
-            .len()
-            > 16 * 1024 * 1024
-    );
-    let mut prepared = world.prepared(TrustProfile::Restricted);
-    let manifest = prepared
-        .basis
-        .inputs
-        .config
-        .iter()
-        .chain(&prepared.basis.inputs.dependencies)
-        .find(|file| file.path == "b/package.json")
-        .expect("the real over-cap manifest is captured, not absent");
-    assert_eq!(manifest.bytes, trellis::skipped_config::PLACEHOLDER);
-
-    // Publish real stock root evidence through ordinary pickup on this same captured tree.
-    // The controlled worktree cannot run with the unread manifest; stock can read the live
-    // checkout, whose authored root needs no generated files and emits only root.ts.
-    assert!(prepared.package_projects.take().is_some());
-    assert!(
-        worktree::layout(&prepared.basis.inputs, &prepared.rules)
-            .generated
-            .is_empty()
-    );
-    let dir = world.scratch.path().join("stock-control");
-    for name in ["out", "home", "tmp"] {
-        fs::create_dir_all(dir.join(name)).unwrap();
-    }
-    let stock = prepared.build(&world.store(), None, dir.to_str().unwrap());
-    assert!(!stock["command"]["argv"].to_string().contains("driver.cjs"));
-    let argv: Vec<_> = stock["command"]["argv"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|value| value.as_str().unwrap())
-        .collect();
-    let environment: BTreeMap<String, String> =
-        serde_json::from_value(stock["command"]["env"].clone()).unwrap();
-    let output = Command::new(argv[0])
-        .args(&argv[1..])
-        .current_dir(&world.checkout.root)
-        .env_clear()
-        .envs(environment)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "stock control failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let artifact = dir.join("out/index.scip");
-    let index = scip::types::Index::parse_from_bytes(&fs::read(&artifact).unwrap()).unwrap();
-    assert_eq!(
-        index
-            .documents
-            .iter()
-            .map(|document| document.relative_path.as_str())
-            .collect::<Vec<_>>(),
-        ["root.ts"]
-    );
-    let output = world
-        .command("pickup", &["--artifact", artifact.to_str().unwrap()])
-        .output()
-        .unwrap();
-    let pickup = crate::child::cli_json(&output, "stock root pickup");
-    assert_eq!(pickup["state"], "done", "{pickup}");
-    assert!(pickup["requestId"].is_string());
-    assert!(pickup["publishedRevision"].is_object());
-    assert_eq!(world.covered(), ["root.ts"]);
-    let selected = world.selected();
-    let head = world.status(None)["head"].clone();
-    let coverage = producer_coverage(&world);
-    let binding = world.binding("root.ts", "root");
-    assert_eq!(binding, ("resolved".into(), Some("root.ts".into())));
-    let mut mcp = world.mcp();
-    let answer = section(&mut mcp, "root.ts::root", "callers");
-    assert_eq!(
-        answer["meta"]["native"]["incoming"]["completeness"]["boundSites"], 1,
-        "{answer}"
-    );
-    assert!(records(&world).is_empty(), "pickup is not a producer run");
-
-    let planned = world.plan("restricted", &[]);
-    assert_eq!(
-        planned["inputs"]["packageProjects"]["table"]["candidates"],
-        json!(["a"])
-    );
-    assert_eq!(
-        planned["inputs"]["packageProjects"]["omittedInputs"],
-        json!([])
-    );
-    let output = world
-        .command(
-            "run",
-            &[
-                "--trust",
-                "restricted",
-                "--plan-sha256",
-                planned["planSha256"].as_str().unwrap(),
-            ],
-        )
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let expected = "capture_unavailable: config input b/package.json is over the config input cap and was not read";
-    assert_eq!(reply["state"], "failed", "{reply}");
-    assert_eq!(reply["errorCode"], expected);
-    assert!(reply["diagnostics"].is_null());
-    assert!(reply["import"].is_null());
-    assert!(
-        !world.exited.with_extension("ready").exists(),
-        "no producer started"
-    );
-    let status = world.status(Some(reply["runId"].as_str().unwrap()));
-    assert_eq!(status["run"]["state"], "failed");
-    assert_eq!(status["run"]["errorCode"], expected);
-    assert!(status["run"]["process"].is_null());
-    assert!(status["run"]["diagnostics"].is_null());
-    assert_eq!(world.selected(), selected);
-    assert_eq!(world.status(None)["head"], head);
-    assert_eq!(producer_coverage(&world), coverage);
-    assert_eq!(world.binding("root.ts", "root"), binding);
-    assert_eq!(section(&mut mcp, "root.ts::root", "callers"), answer);
-    Some(())
-}
-real_case!(
-    prime01_unread_manifest_refusal_preserves_published_evidence,
-    prime01_unread_manifest_refusal_preserves_published_evidence_strict,
-    unread_manifest_refusal
+    prime01_over_cap_inputs_refusal_preserves_published_evidence,
+    prime01_over_cap_inputs_refusal_preserves_published_evidence_strict,
+    over_cap_inputs_refusal
 );
 
 fn package_emission_and_identity_compatibility(availability: Availability) -> Option<()> {

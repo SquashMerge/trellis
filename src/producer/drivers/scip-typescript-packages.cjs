@@ -450,9 +450,10 @@ class PackageProjects {
       chunks.push(index.serializeBinary());
     };
     for (const [file, config] of projects) {
-      const wanted = config.fileNames.filter((source) =>
-        CAPTURED_SOURCE.test(source) && this.owner(source) === member
-        && !this.reserved.has(real(source)) && !added.has(real(source)));
+      const available = config.fileNames.filter((source) =>
+        this.owner(source) === member && !this.reserved.has(real(source)) && !added.has(real(source)));
+      if (!available.length) continue;
+      const wanted = available.filter((source) => CAPTURED_SOURCE.test(source));
       const run = new this.Stock(config, {
         ...options,
         globalCaches: false,

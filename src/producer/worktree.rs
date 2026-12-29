@@ -115,22 +115,10 @@ impl PackageInputs {
             "configs": self.plan.configs,
             "chargedConfigs": self.plan.charged_configs,
             "skippedConfigs": self.plan.skipped_configs,
-            "omittedInputs": self.plan.omitted_inputs,
             "table": self.plan.table(),
             "tableSha256": hex::encode(Sha256::digest(&self.table)),
             "driverSha256": PACKAGE_DRIVER_SHA256,
         })
-    }
-
-    pub(crate) fn apply_omissions(&self, rules: &mut Rules) {
-        for path in &self.plan.omitted_inputs {
-            if crate::producer_profiles::omission(rules, path).is_none() {
-                rules.omit.push(super::profiles::Omission {
-                    path: path.clone().into(),
-                    reason: "unread package-only config; package skipped during planning".into(),
-                });
-            }
-        }
     }
 
     pub(crate) fn materialize(&self, run_dir: &Path, cancel: &AtomicBool) -> Result<()> {

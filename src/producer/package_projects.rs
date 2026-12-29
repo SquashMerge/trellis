@@ -1,6 +1,6 @@
 //! The plan/driver contract for TypeScript workspace package projects (#1873).
 //! Table and report validation belongs to their consumers; these are the frozen v1 shapes.
-//! Preparation freezes package-only overlays and exact safe omissions for materialization.
+//! Preparation freezes package-only inputs without changing the authored worktree rules.
 
 use super::profiles::{Generated, Rules};
 use super::settings::Setting;
@@ -110,8 +110,6 @@ pub(crate) struct Plan {
     pub skipped: Vec<SkippedPackage>,
     pub overlay: Vec<FrozenOverlay>,
     pub reason: Option<String>,
-    /// Exact unread config inputs used only by package traversal, never authored traversal.
-    pub omitted_inputs: BTreeSet<String>,
 }
 
 pub(crate) struct Preparation<'a> {
@@ -261,15 +259,6 @@ pub(crate) fn prepare(
         .map(str::to_owned)
         .collect();
     authored.insert(selected.expect("selected captured project").to_owned());
-    let authored_inputs = tsconfig::captured_relative_inputs(
-        inputs,
-        &authored_rules.generated,
-        authored.iter().cloned(),
-        preparation.check,
-    )?;
-    let authored_may_read_json =
-        tsconfig::authored_may_read_json(inputs, &authored_rules.generated, &authored_inputs);
-    let mut package_inputs = BTreeSet::new();
     let eligible: Vec<_> = plan
         .members
         .iter()
@@ -288,6 +277,18 @@ pub(crate) fn prepare(
             "more than 256 eligible package projects",
         ));
     }
+    let mut scripts_by_member: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if !plan.slots.is_empty() {
+        for source in preparation.scripts {
+            (preparation.check)()?;
+            if let Some(member) = owner(&plan.members, source) {
+                scripts_by_member
+                    .entry(member.to_owned())
+                    .or_default()
+                    .push(source.clone());
+            }
+        }
+    }
     let mut accepted = BTreeMap::new();
     let mut accepted_inheritors = Vec::new();
     for member in plan.slots.clone() {
@@ -300,17 +301,16 @@ pub(crate) fn prepare(
             workspace,
             &mut plan,
             &mut attempted,
-            preparation,
+            &mut Preparation {
+                scripts: scripts_by_member
+                    .get(&member)
+                    .map_or(&[][..], Vec::as_slice),
+                check: preparation.check,
+            },
         ) {
             Err(error) if !error.is::<PackageConfigError>() => return Err(error),
             prepared => prepared,
         };
-        package_inputs.extend(tsconfig::captured_relative_inputs(
-            inputs,
-            &[],
-            attempted.iter().cloned(),
-            preparation.check,
-        )?);
         let result = prepared.and_then(|prepared| {
             let mut transaction = accepted.clone();
             adopt_overlay(&mut transaction, &prepared.files, MAX_OVERLAY_BYTES)?;
@@ -343,18 +343,6 @@ pub(crate) fn prepare(
             }
         }
     }
-    plan.omitted_inputs = inputs
-        .config
-        .iter()
-        .filter(|file| {
-            file.bytes == crate::skipped_config::PLACEHOLDER
-                && !authored_may_read_json
-                && project_config(&file.path)
-                && package_inputs.contains(&file.path)
-                && !authored_inputs.contains(&file.path)
-        })
-        .map(|file| file.path.clone())
-        .collect();
     plan.replaces = accepted
         .keys()
         .filter(|path| !path.split('/').any(|part| part == "node_modules"))
@@ -411,11 +399,19 @@ fn nearest_manifest<'a>(inputs: &'a RetainedInputs, source: &str) -> Option<&'a 
 /// Node replaces invalid UTF-8 and accepts unpaired JSON surrogates; serde_json does neither.
 /// A malformed manifest that both parsers reject still supplies the stock anonymous identity.
 fn incompatible_manifest(bytes: &[u8]) -> bool {
+    // The pinned parser exposes its recursion bound as Syntax, without a separate public code.
+    fn recursion_limit(error: &serde_json::Error) -> bool {
+        error.is_syntax()
+            && error
+                .to_string()
+                .starts_with("recursion limit exceeded at line ")
+    }
     if bytes == crate::skipped_config::PLACEHOLDER {
         return true;
     }
     let manifest = match serde_json::from_slice::<Value>(bytes) {
         Ok(value) => value,
+        Err(error) if recursion_limit(&error) => return true,
         Err(_) => {
             let mut node_text = String::from_utf8_lossy(bytes).into_owned().into_bytes();
             let mut at = 0;
@@ -436,7 +432,10 @@ fn incompatible_manifest(bytes: &[u8]) -> bool {
                     at += 2;
                 }
             }
-            return serde_json::from_slice::<Value>(&node_text).is_ok();
+            return match serde_json::from_slice::<Value>(&node_text) {
+                Ok(_) => true,
+                Err(error) => recursion_limit(&error),
+            };
         }
     };
     let Some(name) = manifest.get("name").and_then(Value::as_str) else {
@@ -573,9 +572,6 @@ fn prepare_member(
     let mut checked_manifests = BTreeSet::new();
     for source in preparation.scripts {
         (preparation.check)()?;
-        if owner(members, source) != Some(member) {
-            continue;
-        }
         if let Some(manifest) = nearest_manifest(inputs, source)
             && checked_manifests.insert(&manifest.path)
             && incompatible_manifest(&manifest.bytes)

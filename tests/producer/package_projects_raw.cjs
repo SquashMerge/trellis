@@ -787,6 +787,51 @@ function runC22() {
   check('C22-valid', 'exact supplied table and report', () => checkCase({
     ...cases[66], id: 'C22-valid',
   }));
+  check('C22-covered-no-package-program', 'authored-covered packages construct no additional programs', () => {
+    const prepared = prepare(cases[10], 'C22-covered-no-package-program');
+    const stock = child([launcher, 'index', '--output', prepared.stock, '--no-progress-bar'], prepared.root);
+    assert.equal(stock.status, 0, stock.stderr);
+    const preload = path.join(prepared.input, 'constructors.cjs');
+    const log = path.join(prepared.input, 'constructors.jsonl');
+    write(preload, `
+'use strict';
+const fs = require('node:fs');
+const Module = require('node:module');
+const load = Module._load;
+const patched = new WeakSet();
+Module._load = function (request, ...args) {
+  const loaded = load.call(this, request, ...args);
+  if (/ProjectIndexer$/.test(request) && loaded.ProjectIndexer && !patched.has(loaded)) {
+    patched.add(loaded);
+    const Stock = loaded.ProjectIndexer;
+    loaded.ProjectIndexer = class extends Stock {
+      constructor(...args) {
+        const phase = new Error().stack.includes('indexPackage') ? 'package' : 'authored';
+        super(...args);
+        fs.appendFileSync(process.env.TRELLIS_RAW_CONSTRUCTORS, JSON.stringify({ phase }) + '\\n');
+      }
+    };
+  }
+  return loaded;
+};
+`);
+    const result = runDriver(prepared, {}, ['--require', preload], { TRELLIS_RAW_CONSTRUCTORS: log });
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(fs.existsSync(log), 'the pinned preload observed the authored constructor');
+    const constructed = fs.readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    assert.deepEqual(constructed.map((event) => event.phase), ['authored'],
+      'the authored root constructs once, neither covered package constructs');
+    assert.ok(fs.readFileSync(prepared.output).equals(fs.readFileSync(prepared.stock)),
+      'covered packages preserve the complete stock artifact bytes');
+    assert.deepEqual(readIndex(prepared.output).documents.map((document) => document.relative_path).sort(),
+      [...ordinary.docs].sort(), 'the authored root still emits all documents');
+    const value = report(prepared);
+    checkReport(value);
+    assert.deepEqual(value, {
+      version: 1, authored: 'documents', tried: 2, configs: 2, ran: [],
+      nothingToAdd: 2, skipped: [],
+    });
+  });
   check('C22-emission-inputs', 'JSON and actual JSX stay in the program, not the output', () => {
     checkCase({
       id: 'C22-emission-inputs',
