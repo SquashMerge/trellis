@@ -1,9 +1,9 @@
 # Amendment (#2083): every MCP read starts the index
 
 - **Issue:** [#2083](https://github.com/SquashMerge/trellis/issues/2083)
-- **Owner ruling:** none yet for this text. It follows [#842](https://github.com/SquashMerge/trellis/issues/842) (owner, 2026-11-09), under which CLI reads start the index "the way MCP and `trellis serve` do".
+- **Owner ruling:** "Yes approve" to this text (owner, 2026-12-30). It follows [#842](https://github.com/SquashMerge/trellis/issues/842) (owner, 2026-11-09), under which CLI reads start the index "the way MCP and `trellis serve` do".
 - **Date:** 2026-12-30
-- **Ratification:** proposed, for the owner's ruling
+- **Ratification:** ratified under the owner's ruling above, after both reviewers approved this text
 - **Amends:** [MCP pilot scope](../../mcp-readonly-pilot-contract.md#mcp-read-only-pilot-first-release-wire-contract), [Shared schema and limits](../../mcp-readonly-pilot-contract.md#shared-schema-and-limits), [Proposal prompt](../../mcp-readonly-pilot-contract.md#one-no-argument-proposal-prompt), [Error table](../../mcp-readonly-pilot-contract.md#result-completeness-bounds-and-failure-precedence), [Snapshot eligibility (W8)](../../mcp-readonly-pilot-contract.md#snapshot-eligibility-w8), [#1584 admission](1584-explore.md#admission-hints-and-fit), [#1744 resolution and admission](1744-explore-workspace-target.md#resolution-and-admission), [T03](../../local-topology.md#t03--use-locks-daemon-ownership-and-reads), [T04](../../local-topology.md#t04--one-native-queue-and-explicit-requests)
 
 `toolVersion` is **100** (previously 99).
