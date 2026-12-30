@@ -229,6 +229,13 @@ fn strict_pinned_producer() {
         )
         .is_some()
     );
+    assert!(
+        run(
+            "generated_project_scopes_ambient_modules",
+            Availability::Required
+        )
+        .is_some()
+    );
 }
 
 macro_rules! protocol_tests {
@@ -262,6 +269,7 @@ protocol_tests!(
     importer_outside_checkout_is_counted_without_its_folder,
     other_name_node_modules_miss_refuses_link,
     linked_member_ambient_declaration_applies,
+    generated_project_scopes_ambient_modules,
     discarded_link_attempt_overflow_does_not_reject_run,
     root_fallback_denied_admission,
     scoped_root_fallback_covered_and_uncovered,

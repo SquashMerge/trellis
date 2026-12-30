@@ -1,0 +1,16 @@
+[
+ {"name":"padding","ops":[{"op":"write","path":"app/pad0.ts","text":"export const p0 = 0;\n"},{"op":"write","path":"app/pad1.ts","text":"export const p1 = 1;\n"},{"op":"write","path":"app/pad2.ts","text":"export const p2 = 2;\n"},{"op":"write","path":"app/pad3.ts","text":"export const p3 = 3;\n"},{"op":"write","path":"app/pad4.ts","text":"export const p4 = 4;\n"},{"op":"write","path":"app/pad5.ts","text":"export const p5 = 5;\n"},{"op":"write","path":"app/pad6.ts","text":"export const p6 = 6;\n"},{"op":"write","path":"app/pad7.ts","text":"export const p7 = 7;\n"},{"op":"write","path":"app/pad8.ts","text":"export const p8 = 8;\n"},{"op":"write","path":"app/pad9.ts","text":"export const p9 = 9;\n"},{"op":"write","path":"app/pad10.ts","text":"export const p10 = 10;\n"},{"op":"write","path":"app/pad11.ts","text":"export const p11 = 11;\n"}]},
+ {"name":"the hidden file","ops":[{"op":"append","path":"app/state/track.ts","text":"// c\n"}]},
+ {"name":"a file whose type names a blocked import","ops":[{"op":"append","path":"packages/other/src/lazy.ts","text":"// c\n"}]},
+ {"name":"the same type, written out","ops":[{"op":"write","path":"packages/other/src/lazy.ts","text":"export default (): Promise<typeof import('not-installed')> => import('not-installed');\n"}]},
+ {"name":"the importing file","ops":[{"op":"append","path":"app/lib/use.ts","text":"// c\n"}]},
+ {"name":"the file with the blocks","ops":[{"op":"append","path":"packages/help/src/modules.d.ts","text":"// c\n"}]},
+ {"name":"a block's signature","ops":[{"op":"replace","path":"packages/help/src/modules.d.ts","from":"ni(): number","to":"ni(a?: string): number"}]},
+ {"name":"a new block in another package","ops":[{"op":"write","path":"packages/other/src/late.d.ts","text":"declare module 'late' { export function ni(): number; }\n"}]},
+ {"name":"a new block in the importing package","ops":[{"op":"write","path":"app/late.d.ts","text":"declare module 'late' { export function ni(): number; }\n"}]},
+ {"name":"the file that imports it","ops":[{"op":"append","path":"app/user.ts","text":"// c\n"}]},
+ {"name":"the other package's block is deleted","ops":[{"op":"delete","path":"packages/other/src/late.d.ts"}]},
+ {"name":"the file that imports it again","ops":[{"op":"append","path":"app/user.ts","text":"// d\n"}]},
+ {"name":"the package's own block is deleted","ops":[{"op":"delete","path":"app/late.d.ts"}]},
+ {"name":"a call through a hidden file","ops":[{"op":"append","path":"app/main.ts","text":"// c\n"}]}
+]

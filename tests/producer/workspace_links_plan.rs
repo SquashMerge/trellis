@@ -1,6 +1,6 @@
 //! Workspace links planning, hashing and freshness tests (#1978).
 
-use super::workspace_links_e2e::{World, base, fixture, write};
+use super::workspace_links_e2e::{World, ambient_modules, base, fixture, write};
 use crate::support;
 use serde_json::{Value, json};
 use std::{fs, path::Path};
@@ -486,4 +486,47 @@ fn oversized_member_source_is_not_captured_even_as_a_positive_entry() {
             .contains(&json!("packages/foo/src/index.ts")),
         "{plan}"
     );
+}
+
+/// #2058: only a generated project with the pinned versions gets the driver for its ambient
+/// modules, and it alone doesn't keep the run from the resident server.
+#[test]
+fn a_generated_project_uses_the_driver_only_with_the_pinned_versions() {
+    let mut own_config = ambient_modules(false);
+    own_config.insert("tsconfig.json".into(), "{}".into());
+    for (compiler, tree, scoped) in [
+        (Some("5.9.3"), ambient_modules(false), true),
+        (Some("5.9.3"), own_config, false),
+        (Some("5.8.3"), ambient_modules(false), false),
+        (None, ambient_modules(false), false),
+    ] {
+        let (seed, _tools) = world(compiler);
+        let world = World::new(&tree, seed.environment.clone(), &[]);
+        let plan = world.plan();
+        let argv: Vec<_> = plan["command"]["argv"].as_array().unwrap().iter().collect();
+        let named = |end: &str| {
+            argv.iter()
+                .filter(|arg| arg.as_str().unwrap().ends_with(end))
+                .count()
+        };
+        assert_eq!(named("/driver.cjs"), usize::from(scoped), "{argv:?}");
+        assert_eq!(named("/dist/src/main.js"), 1, "{argv:?}");
+        let table = &plan["inputs"]["packageProjects"]["table"];
+        assert_eq!(table["version"], 1);
+        assert_eq!(table["candidates"], json!([]));
+        assert_eq!(
+            table.get("generated"),
+            scoped.then_some(&json!(true)),
+            "{table}"
+        );
+        let prepared = world.prepared();
+        assert_eq!(
+            prepared.rules.arg("--generated-project"),
+            scoped.then_some("true")
+        );
+        assert_eq!(
+            resident_use::unserved(&prepared.row, &prepared.settings),
+            None
+        );
+    }
 }

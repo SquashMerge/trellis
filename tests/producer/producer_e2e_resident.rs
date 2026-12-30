@@ -5,10 +5,11 @@
 //! strict `#[ignore]` variant that fails instead. Nothing is installed.
 #![cfg(feature = "test-support")]
 
+use crate::producer_auto::{Mcp, explored};
 use crate::producer_resident_delta::{assert_waits_until, earliest_after_fallback};
 use crate::real::{self, Availability};
 use crate::support;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -98,6 +99,14 @@ fn harness(availability: Availability) -> Option<String> {
         ))
         .arg("--corpus")
         .arg(format!(
+            "ambient-modules={}:{}",
+            fixtures.join("resident-ts/ambient-modules").display(),
+            fixtures
+                .join("resident-ts/ambient-modules-steps.json")
+                .display()
+        ))
+        .arg("--corpus")
+        .arg(format!(
             "typescript-mixed={}",
             fixtures.join("typescript-mixed").display()
         ))
@@ -155,12 +164,50 @@ fn edit(checkout: &support::Checkout, path: &str, text: &str) {
     trellis::testing::wait_until("head moved", || revision() != before);
 }
 
-/// A daemon's automatic runs of real scip-typescript through its resident server.
-fn resident_runs(availability: Availability) -> Option<String> {
-    let fixture = repo().join("tests/fixtures/resident-ts/order-probe");
+/// A daemon's automatic runs of real scip-typescript through its resident server. Without a root
+/// config of its own (`generated`), another package's `declare module` never becomes a target
+/// (#2058).
+fn resident_runs(availability: Availability, generated: bool) -> Option<String> {
+    let (fixture, edits) = if generated {
+        (
+            "ambient-modules",
+            [
+                (
+                    "app/relative.ts",
+                    "import { track } from './state/track';\nexport function relative() {\n  return track('again');\n}\n",
+                ),
+                (
+                    "app/main.ts",
+                    "import { track } from 'app/state/track';\nexport function start() {\n  return track('again');\n}\n",
+                ),
+            ],
+        )
+    } else {
+        (
+            "order-probe",
+            [
+                (
+                    "a.ts",
+                    "export function first() { const s = AbortSignal.timeout(7); return { s, retries: 1 }; }\n",
+                ),
+                (
+                    "b.ts",
+                    "export function second() { const local = 3; const t = AbortSignal.timeout(local); return t; }\n",
+                ),
+            ],
+        )
+    };
+    let fixture = repo().join("tests/fixtures/resident-ts").join(fixture);
     let (name, value) = support::auto_intervals(50, 0, 200);
     let checkout = support::start_checkout(
-        |root| real::copy_tree(&fixture, root),
+        |root| {
+            real::copy_tree(&fixture, root);
+            if generated {
+                // An npm workspace: a run with links is a batch run.
+                fs::remove_file(root.join("yarn.lock")).unwrap();
+                fs::remove_file(root.join(".yarnrc.yml")).unwrap();
+            }
+        },
         &[
             (
                 trellis::testing::NATIVE_WATCHER_ENV.to_owned(),
@@ -184,11 +231,7 @@ fn resident_runs(availability: Availability) -> Option<String> {
     assert_eq!(reply["outcome"], "imported", "{reply}");
     support::enable_auto(&checkout.root, PRODUCER, "resident = true");
 
-    edit(
-        &checkout,
-        "a.ts",
-        "export function first() { const s = AbortSignal.timeout(7); return { s, retries: 1 }; }\n",
-    );
+    edit(&checkout, edits[0].0, edits[0].1);
     // On a target the pin's delta mode does not name, the resident driver emits in full only
     // (#1558, #1575).
     let qualified = trellis::producer_pin::pinned_producer_by_id(PRODUCER)
@@ -205,14 +248,39 @@ fn resident_runs(availability: Availability) -> Option<String> {
     assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
     assert_eq!(records[0]["resident"], first, "{}", records[0]);
 
-    edit(
-        &checkout,
-        "b.ts",
-        "export function second() { const local = 3; const t = AbortSignal.timeout(local); return t; }\n",
-    );
+    edit(&checkout, edits[1].0, edits[1].1);
     let records = ended(&checkout, 2);
     assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
     assert_eq!(records[1]["resident"], expected, "{}", records[1]);
+    if generated {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut mcp = Mcp::handshake(Mcp::start_in(
+            &checkout,
+            &[],
+            scratch.path().join("mcp.stderr"),
+        ));
+        for (caller, resolution) in [
+            ("app/main.ts::start", None),
+            ("app/relative.ts::relative", Some("app/state/track.ts")),
+        ] {
+            let answer = explored(&mut mcp, &json!(caller), "callees");
+            let rows = answer["data"]["sections"][0]["rows"].as_array().unwrap();
+            let call = rows
+                .iter()
+                .find(|row| row["row"]["calleeText"] == "track")
+                .unwrap();
+            let binding = &call["row"]["binding"];
+            assert_eq!(
+                (binding["resolution"] == "resolved").then(|| {
+                    binding["declaredTarget"]["document"]["path"]
+                        .as_str()
+                        .unwrap()
+                }),
+                resolution,
+                "{answer}"
+            );
+        }
+    }
     let line = format!("E2E-EVIDENCE producer=scip-typescript resident runs={expected}");
     println!("{line}");
     Some(line)
@@ -220,13 +288,24 @@ fn resident_runs(availability: Availability) -> Option<String> {
 
 #[test]
 fn automatic_runs_use_the_resident_driver() {
-    resident_runs(Availability::SkipIfUnavailable);
+    resident_runs(Availability::SkipIfUnavailable, false);
 }
 
 #[test]
 #[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
 fn automatic_runs_use_the_resident_driver_strict() {
-    assert!(resident_runs(Availability::Required).is_some());
+    assert!(resident_runs(Availability::Required, false).is_some());
+}
+
+#[test]
+fn automatic_runs_of_a_generated_project_scope_ambient_modules() {
+    resident_runs(Availability::SkipIfUnavailable, true);
+}
+
+#[test]
+#[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
+fn automatic_runs_of_a_generated_project_scope_ambient_modules_strict() {
+    assert!(resident_runs(Availability::Required, true).is_some());
 }
 
 /// #1511: an Angular-style checkout's automatic runs. Its root references an app and a spec

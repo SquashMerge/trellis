@@ -524,18 +524,26 @@ function fatalReads() {
 }
 
 function versions() {
+  // The plan admits only these versions. If the installation changed since, the run fails: without
+  // the driver it could give wrong targets.
+  const changes = { links: null, generated: true };
   for (const [module, version] of [['typescript', '5.8.3'], ['../package.json', '0.3.0']]) {
     const prepared = basic(`version-${version}`);
-    const result = run(prepared, 'wrong-version', {}, `
+    const preload = `
       const { createRequire } = require('node:module');
       const load = createRequire(${JSON.stringify(launcher)});
       const id = load.resolve(${JSON.stringify(module)});
       const original = load(id);
       load.cache[id].exports = { ...original, version: ${JSON.stringify(version)} };
-    `);
-    assert.equal(result.child.status, 2, 'driver independently checks installed versions');
-    assert.equal(result.report, null);
-    assert.equal(result.bytes, null);
+    `;
+    const result = run(prepared, 'wrong-version', {}, preload);
+    const generated = run(prepared, 'wrong-version-generated', changes, preload);
+    for (const refused of [result, generated]) {
+      assert.equal(refused.child.status, 2, 'driver independently checks installed versions');
+      assert.match(refused.child.stderr, /^package table refused: .*(5\.8\.3|0\.3\.0)/m);
+      assert.equal(refused.report, null);
+      assert.equal(refused.bytes, null);
+    }
   }
 }
 
@@ -1097,7 +1105,90 @@ function ambient() {
     && !occurrence.symbol.startsWith('local ')), 'linked ambient declaration affects importing program');
 }
 
+/** The target file of each called name, as "file:line name" (null or absent: none). */
+function callTargets(result, tree) {
+  const defs = definitions(result.index);
+  const into = {};
+  for (const document of result.index.documents) {
+    const lines = tree[document.relative_path].split('\n');
+    for (const { range, symbol, symbol_roles: roles } of document.occurrences) {
+      const end = range.length > 3 ? range[3] : range[2];
+      if (roles & 1 || lines[range[0]][end] !== '(') continue;
+      const key = `${document.relative_path}:${range[0] + 1} ${lines[range[0]].slice(range[1], end)}`;
+      into[key] ||= symbol.startsWith('local ') ? null : defs.get(symbol) || null;
+    }
+  }
+  return into;
+}
+
+/** #2058: with the generated config, a block `declare module 'x'` applies in its own package. */
+function ambientModules() {
+  const fixture = path.join(fixtures, '../../../resident-ts/ambient-modules');
+  const tree = { 'tsconfig.json': '{"compilerOptions":{"allowJs":true,"jsx":"preserve","target":"es2022","module":"commonjs"}}' };
+  for (const file of fs.readdirSync(fixture, { recursive: true })) {
+    if (fs.statSync(path.join(fixture, file)).isFile()) tree[file] = fs.readFileSync(path.join(fixture, file), 'utf8');
+  }
+  const prepared = prepare('ambient-modules', {
+    tree, members: ['app', 'packages/help', 'packages/other'], candidates: [],
+    links: links({ '': { app: 'app' }, app: { help: 'packages/help' } }, { app: 'app', help: 'packages/help' },
+      { app: 'app' }, { '': ['app'], app: ['help'] }),
+  });
+  const expect = (result, want, label) => {
+    success(result);
+    const got = callTargets(result, tree);
+    for (const [call, target] of Object.entries(want)) assert.equal(got[call] ?? null, target, `${label}: ${call}`);
+    assert.ok(!result.bytes.includes('trellis-ambient'), `${label}: a mark reached the output`);
+  };
+  const without = {
+    'app/main.ts:3 track': null,
+    'app/near.ts:1 near': 'app/shims.d.ts',
+    'app/near.ts:1 twice': null,
+    'app/relative.ts:3 track': 'app/state/track.ts',
+    'app/lib/cjs.js:1 track': null,
+    'app/lib/use.ts:14 mocked': null,
+    'app/lib/use.ts:14 rootOnly': null,
+    'app/lib/use.ts:14 inTs': null,
+    'app/lib/use.ts:14 star': null,
+    'app/lib/use.ts:14 sv': null,
+    'app/lib/use.ts:14 real': null,
+    'app/lib/use.ts:14 onlyBlock': null,
+    'app/lib/use.ts:14 augmented': null,
+    'app/lib/use.ts:14 track': null,
+    'app/lib/use.ts:14 svg': 'packages/help/src/modules.d.ts',
+    'app/lib/use.ts:14 barrel': 'packages/help/src/modules.d.ts',
+    'app/lib/re.ts:1 again': null,
+    'app/lib/re.ts:1 track': null,
+    'app/sub/s.ts:1 near': null,
+    'packages/help/src/index.ts:3 track': 'packages/help/src/modules.d.ts',
+    'packages/help/src/more.ts:2 ni': 'packages/help/src/modules.d.ts',
+    'packages/help/src/more.ts:2 svg': 'packages/help/src/modules.d.ts',
+    'packages/help/src/more.ts:2 inTs': 'packages/help/src/script.ts',
+    'packages/other/src/aug.ts:3 real': null,
+    'tests/t.ts:1 rootOnly': 'tests/mocks.d.ts',
+  };
+  const linked = { ...without, ...{
+    'app/main.ts:3 track': 'app/state/track.ts',
+    'app/lib/cjs.js:1 track': 'app/state/track.ts',
+    'app/lib/use.ts:14 mocked': 'app/mocked.ts',
+    'app/lib/use.ts:14 real': 'app/extra.ts',
+    'app/lib/use.ts:14 augmented': 'packages/other/src/aug.ts',
+    'app/lib/use.ts:14 track': 'app/state/track.ts',
+    'app/lib/re.ts:1 again': 'app/state/track.ts',
+    'app/lib/re.ts:1 track': 'app/state/track.ts',
+    'packages/help/src/index.ts:3 track': null,
+    'packages/other/src/aug.ts:3 real': 'app/extra.ts',
+  } };
+  expect(run(prepared, 'without', { links: null, generated: true }), without, 'without links');
+  expect(run(prepared, 'linked', { generated: true }), linked, 'with links');
+  // Not a generated project: TypeScript decides, and the other package's block hides the file.
+  expect(run(prepared, 'unscoped', {}), { 'app/main.ts:3 track': 'packages/help/src/modules.d.ts' }, 'own config');
+  const table = { ...prepared.table, version: 1, generated: false };
+  delete table.links;
+  assert.equal(run(prepared, 'not-true', {}, null, JSON.stringify(table)).child.status, 2);
+}
+
 const named = {
+  generated_project_scopes_ambient_modules: ambientModules,
   strict_pinned_producer: () => { rows(['G01', 'B01']); rootFallbackRuntime(); },
   v2_bad_table_fails_before_output: badTables,
   v2_report_protocol_and_retained_counts: () => { nullAndV1(); counts(); },

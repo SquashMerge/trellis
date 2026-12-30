@@ -311,6 +311,7 @@ function validateTable() {
   if (!isUtf8(tableBytes)) throw new Error('table is not UTF-8');
   const table = JSON.parse(tableBytes.toString('utf8'));
   const fields = ['version', 'producer', 'members', 'candidates', 'configs', 'replaces', 'overlay', 'configsLeft'];
+  if (Object.hasOwn(table, 'generated')) fields.push('generated');
   if (table.version === 2) fields.push('links');
   object(table, fields, 'table');
   if (table.version !== 1 && table.version !== 2) throw new Error(`unsupported version ${table.version}`);
@@ -336,6 +337,8 @@ function validateTable() {
   if (!Number.isInteger(table.configsLeft) || table.configsLeft < 0 || table.configsLeft > MAX_CONFIGS) {
     throw new Error('configsLeft is not an integer from 0 to 256');
   }
+  if (Object.hasOwn(table, 'generated') && table.generated !== true) throw new Error('generated is not true');
+  if (table.generated && ts.version !== TYPESCRIPT) throw new Error(`requires TypeScript ${TYPESCRIPT}, found ${ts.version}`);
   if (!Array.isArray(table.overlay)) throw new Error('overlay is not a list');
   const destinations = new Set();
   const overlay = [];
@@ -360,23 +363,105 @@ function validateTable() {
   if (table.version === 2 && table.links !== null) {
     if (ts.version !== TYPESCRIPT) throw new Error(`requires TypeScript ${TYPESCRIPT}, found ${ts.version}`);
     links = new WorkspaceLinks(ts, table.links, members);
-    // TypeScript's exports are accessors. Install the project-host adapter before the
+  }
+  if (links || table.generated) {
+    // TypeScript's exports are accessors. Install the project-host adapters before the
     // producer loads it, rather than modifying TypeScript or the producer's source.
+    const root = fs.realpathSync(process.cwd());
     load.cache[load.resolve('typescript')].exports = {
       ...ts,
-      createCompilerHost: (...parameters) => links.createCompilerHost(...parameters),
+      ...(links && { createCompilerHost: (...parameters) => links.createCompilerHost(...parameters) }),
+      ...(table.generated && {
+        createProgram: (...parameters) => {
+          const program = ts.createProgram(...parameters);
+          scopeAmbientModules(ts, program, root);
+          return program;
+        },
+      }),
     };
   }
+  const files = load('./FileIndexer');
+  if (table.generated) hideAmbientMarks(files.FileIndexer);
   return {
     ts, realpathErrors, links, table, members, configs, overlay,
     scip: load('./scip').scip,
     cli: load('./CommandLineOptions'),
     main: load('./main'),
     indexer: load('./ProjectIndexer'),
-    files: load('./FileIndexer'),
+    files,
     Packages: load('./Packages').Packages,
   };
 }
+
+// --- Ambient modules of a generated project (#2058); both scip-typescript drivers hold this part ---
+// One generated project holds the whole checkout, so a block `declare module 'x'` of one package
+// applies to every file, and the checker prefers it to the file that an import finds. The checker
+// asks for ambient modules only by names that aren't relative. So an import that must not get the
+// block carries a relative-looking name while the checker lives, and `getResolvedModule` answers
+// for that name. This relies on internals of the pinned TypeScript.
+const AMBIENT_MARK = /^\.\/trellis-ambient:(file|none):/;
+
+/** Give each import of an ambient module's exact name the block, the file it finds, or nothing.
+ * Call it before the program's checker exists. Returns the decisions, and the renamed literals as
+ * [literal, name, marked name]. */
+function scopeAmbientModules(ts, program, root) {
+  const packages = new Map();
+  const packageOf = (dir) => {
+    if (!packages.has(dir)) {
+      packages.set(dir, dir === root || dir === path.dirname(dir) || fs.existsSync(path.join(dir, 'package.json'))
+        ? dir : packageOf(path.dirname(dir)));
+    }
+    return packages.get(dir);
+  };
+  const blocks = new Map();
+  for (const source of program.getSourceFiles()) {
+    // `ambientModuleNames` lists only the blocks of declaration files.
+    if (ts.isExternalModule(source)) continue;
+    for (const { name } of source.statements.filter(ts.isModuleWithStringLiteralName)) {
+      if (!blocks.has(name.text)) blocks.set(name.text, new Set());
+      blocks.get(name.text).add(packageOf(path.dirname(source.fileName)));
+    }
+  }
+  const decisions = new Map();
+  const marked = [];
+  if (!blocks.size) return { decisions, marked };
+  const resolve = program.getResolvedModule;
+  // A file that isn't a module ends the lookup without a symbol. If nothing were found, the
+  // checker would go on to patterns such as `declare module '*'`.
+  const nothing = { resolvedModule: { resolvedFileName: ts.getDefaultLibFilePath(program.getCompilerOptions()),
+    extension: ts.Extension.Dts, isExternalLibraryImport: false } };
+  for (const source of program.getSourceFiles()) {
+    const own = packageOf(path.dirname(source.fileName));
+    for (const literal of [...source.imports, ...source.moduleAugmentations.filter(ts.isStringLiteral)]) {
+      const name = literal.text;
+      const owners = blocks.get(name);
+      if (!owners) continue;
+      const mode = program.getModeForUsageLocation(source, literal);
+      const found = resolve(source, name, mode)?.resolvedModule;
+      const decision = owners.has(own) ? (owners.size === 1 && !found ? 'block' : 'none')
+        : found && program.getSourceFile(found.resolvedFileName) ? 'file' : 'none';
+      decisions.set(JSON.stringify([source.fileName, name, mode]), decision);
+      if (decision === 'block') continue;
+      literal.text = `./trellis-ambient:${decision}:${name}`;
+      marked.push([literal, name, literal.text]);
+    }
+  }
+  program.getResolvedModule = (source, name, mode) => {
+    const mark = AMBIENT_MARK.exec(name);
+    if (!mark) return resolve(source, name, mode);
+    return mark[1] === 'file' ? resolve(source, name.slice(mark[0].length), mode) : nothing;
+  };
+  return { decisions, marked };
+}
+
+/** TypeScript can print a marked name in a signature. */
+function hideAmbientMarks(FileIndexer) {
+  const hide = FileIndexer.prototype.hideWorkingDirectory;
+  FileIndexer.prototype.hideWorkingDirectory = function (value) {
+    return hide.call(this, value).replace(/\.\/trellis-ambient:(?:file|none):/g, '');
+  };
+}
+// --- End of the shared part ---
 
 function linkState() {
   return { bound: 0, refusedTotals: new Map(), refused: new Map(),

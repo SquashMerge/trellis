@@ -683,7 +683,17 @@ pub(crate) fn prepare_with_check(
             &link_basis.inputs(Path::new(store.workspace_root()), &members),
         );
         let link_members = members.members.clone();
-        let mut packages = PackageInputs::new(super::package_projects::prepare_with_members(
+        let unsupported = if resolution.verification.observed != "0.4.0" {
+            Some("producerVersion")
+        } else if detect::scip_typescript_compiler(&resolution.launcher).as_deref() != Some("5.9.3")
+        {
+            Some("typescriptVersion")
+        } else {
+            None
+        };
+        // Another version runs as it would without the driver (#2058).
+        let generated = unsupported.is_none() && settings[0].value == "generated";
+        let packages = PackageInputs::new(super::package_projects::prepare_with_members(
             &basis.inputs,
             &rules,
             &settings[0],
@@ -696,21 +706,18 @@ pub(crate) fn prepare_with_check(
             },
             members,
         )?)?;
+        let mut packages = packages.with_generated_project(generated)?;
+        if generated {
+            rules
+                .args
+                .push((profiles::GENERATED_PROJECT_FLAG, "true".into()));
+        }
         if built.links.as_ref().is_some_and(|links| {
             links.declared.values().all(BTreeMap::is_empty) && links.root_declared.is_empty()
         }) {
             built.disable(super::yarn_links::ReasonCode::NoDeclaration);
         }
-        let reason = if built.links.is_none() {
-            None
-        } else if resolution.verification.observed != "0.4.0" {
-            Some("producerVersion")
-        } else if detect::scip_typescript_compiler(&resolution.launcher).as_deref() != Some("5.9.3")
-        {
-            Some("typescriptVersion")
-        } else {
-            None
-        };
+        let reason = built.links.as_ref().and(unsupported);
         if packages.select_links(
             built.links.take().filter(|_| reason.is_none()),
             reason,

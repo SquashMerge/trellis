@@ -88,6 +88,7 @@ function parseArgs(argv) {
     const [flag, value] = [argv[at], argv[at + 1]];
     if (value === undefined) fail(null, 'arguments', `missing value for ${flag}`);
     if (flag === '--package') args.package = value;
+    else if (flag === '--generated-project') args.generated = value === 'true';
     else if (flag === '--driver-sha256') args.driverSha256 = value;
     else fail(null, 'arguments', `unknown argument ${flag}`);
   }
@@ -109,6 +110,11 @@ try {
   scip = load('./scip');
   maxFileByteSize = load('./parseHumanByteSizeIntoNumber').parseHumanByteSizeIntoNumber('1mb');
   scipVersion = load('../package.json').version;
+  if (args.generated) {
+    // The plan passes the argument only for these versions.
+    if (ts.version !== '5.9.3' || scipVersion !== '0.4.0') throw new Error('--generated-project requires scip-typescript 0.4.0 and TypeScript 5.9.3');
+    hideAmbientMarks(FileIndexer);
+  }
 } catch (error) {
   fail(null, 'modules', error && error.message);
 }
@@ -158,6 +164,76 @@ function loadProject() {
   return config;
 }
 
+// --- Ambient modules of a generated project (#2058); both scip-typescript drivers hold this part ---
+// One generated project holds the whole checkout, so a block `declare module 'x'` of one package
+// applies to every file, and the checker prefers it to the file that an import finds. The checker
+// asks for ambient modules only by names that aren't relative. So an import that must not get the
+// block carries a relative-looking name while the checker lives, and `getResolvedModule` answers
+// for that name. This relies on internals of the pinned TypeScript.
+const AMBIENT_MARK = /^\.\/trellis-ambient:(file|none):/;
+
+/** Give each import of an ambient module's exact name the block, the file it finds, or nothing.
+ * Call it before the program's checker exists. Returns the decisions, and the renamed literals as
+ * [literal, name, marked name]. */
+function scopeAmbientModules(ts, program, root) {
+  const packages = new Map();
+  const packageOf = (dir) => {
+    if (!packages.has(dir)) {
+      packages.set(dir, dir === root || dir === path.dirname(dir) || fs.existsSync(path.join(dir, 'package.json'))
+        ? dir : packageOf(path.dirname(dir)));
+    }
+    return packages.get(dir);
+  };
+  const blocks = new Map();
+  for (const source of program.getSourceFiles()) {
+    // `ambientModuleNames` lists only the blocks of declaration files.
+    if (ts.isExternalModule(source)) continue;
+    for (const { name } of source.statements.filter(ts.isModuleWithStringLiteralName)) {
+      if (!blocks.has(name.text)) blocks.set(name.text, new Set());
+      blocks.get(name.text).add(packageOf(path.dirname(source.fileName)));
+    }
+  }
+  const decisions = new Map();
+  const marked = [];
+  if (!blocks.size) return { decisions, marked };
+  const resolve = program.getResolvedModule;
+  // A file that isn't a module ends the lookup without a symbol. If nothing were found, the
+  // checker would go on to patterns such as `declare module '*'`.
+  const nothing = { resolvedModule: { resolvedFileName: ts.getDefaultLibFilePath(program.getCompilerOptions()),
+    extension: ts.Extension.Dts, isExternalLibraryImport: false } };
+  for (const source of program.getSourceFiles()) {
+    const own = packageOf(path.dirname(source.fileName));
+    for (const literal of [...source.imports, ...source.moduleAugmentations.filter(ts.isStringLiteral)]) {
+      const name = literal.text;
+      const owners = blocks.get(name);
+      if (!owners) continue;
+      const mode = program.getModeForUsageLocation(source, literal);
+      const found = resolve(source, name, mode)?.resolvedModule;
+      const decision = owners.has(own) ? (owners.size === 1 && !found ? 'block' : 'none')
+        : found && program.getSourceFile(found.resolvedFileName) ? 'file' : 'none';
+      decisions.set(JSON.stringify([source.fileName, name, mode]), decision);
+      if (decision === 'block') continue;
+      literal.text = `./trellis-ambient:${decision}:${name}`;
+      marked.push([literal, name, literal.text]);
+    }
+  }
+  program.getResolvedModule = (source, name, mode) => {
+    const mark = AMBIENT_MARK.exec(name);
+    if (!mark) return resolve(source, name, mode);
+    return mark[1] === 'file' ? resolve(source, name.slice(mark[0].length), mode) : nothing;
+  };
+  return { decisions, marked };
+}
+
+/** TypeScript can print a marked name in a signature. */
+function hideAmbientMarks(FileIndexer) {
+  const hide = FileIndexer.prototype.hideWorkingDirectory;
+  FileIndexer.prototype.hideWorkingDirectory = function (value) {
+    return hide.call(this, value).replace(/\.\/trellis-ambient:(?:file|none):/g, '');
+  };
+}
+// --- End of the shared part ---
+
 // --- Server state ---
 
 // `null` until the first full emission, and again after a failed one.
@@ -180,6 +256,8 @@ function newState(revision) {
     // file -> the bytes a full run at `revision` writes for it, for every file indexed since the
     // last full emission (null: no occurrence).
     outputs: new Map(),
+    // What `scopeAmbientModules` decided for the current program.
+    ambient: { decisions: new Map(), marked: [] },
   };
   const host = {
     getScriptFileNames: () => s.fileNames,
@@ -208,6 +286,26 @@ function newState(revision) {
   };
   s.ls = ts.createLanguageService(host, ts.createDocumentRegistry());
   return s;
+}
+
+function scopeProgram(program) {
+  if (args.generated) state.ambient = scopeAmbientModules(ts, program, cwd);
+}
+
+/** The next program for a step. TypeScript compares and resolves imports by their own names, and
+ * the two programs share the files that didn't change. A file that only the old program has gets
+ * its marks back, so that its checker answers as before. Escalates if an untouched file's import
+ * has another decision now: its bound symbols and output may no longer hold. */
+function nextProgram(touched) {
+  const before = state.ambient;
+  for (const [literal, name] of before.marked) literal.text = name;
+  const program = state.ls.getProgram();
+  scopeProgram(program);
+  for (const [literal, name, mark] of before.marked) if (literal.text === name) literal.text = mark;
+  const now = state.ambient.decisions;
+  const moved = [...new Set([...before.decisions.keys(), ...now.keys()])].some((key) =>
+    before.decisions.get(key) !== now.get(key) && !touched.includes(JSON.parse(key)[0]));
+  return { program, moved };
 }
 
 // --- Emission ---
@@ -319,6 +417,7 @@ function full(request, reason) {
   const next = newState(request.revision);
   state = next;
   const program = state.ls.getProgram();
+  scopeProgram(program);
   const checker = program.getTypeChecker();
   const table = sharedTable();
   const constructors = new Map();
@@ -462,14 +561,15 @@ function step(request) {
     state.fileSet = new Set(config.fileNames);
     state.invalidate = true;
   }
-  let program;
+  let program, moved;
   try {
-    program = state.ls.getProgram();
+    ({ program, moved } = nextProgram(touched));
   } finally {
     state.invalidate = false;
   }
   // The step is applied; whatever is decided now, the server is at `revision`.
   state.revision = request.revision;
+  if (moved) throw new Escalation('ambient module');
   const roots = new Set([...added, ...deleted]);
   for (const file of touched) {
     const before = oldProgram.getSourceFile(file);

@@ -375,7 +375,7 @@ pub fn command(
                 .ok_or_else(|| anyhow!("producer_unavailable: no node"))?;
             let package = super::detect::scip_typescript_package(&resolution.launcher)
                 .ok_or_else(|| anyhow!("producer_unavailable: no scip-typescript package"))?;
-            vec![
+            let mut argv = vec![
                 node.path.to_string_lossy().into_owned(),
                 format!(
                     "--max-old-space-size={}",
@@ -386,7 +386,12 @@ pub fn command(
                 package.to_string_lossy().into_owned(),
                 "--driver-sha256".to_owned(),
                 sha256,
-            ]
+            ];
+            let flag = profiles::GENERATED_PROJECT_FLAG;
+            if let Some(value) = rules.arg(flag) {
+                argv.extend([flag.to_owned(), value.to_owned()]);
+            }
+            argv
         }
         Target::Stub => {
             let mut argv = vec![resolution.launcher.to_string_lossy().into_owned()];
