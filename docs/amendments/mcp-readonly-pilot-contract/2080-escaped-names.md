@@ -1,9 +1,9 @@
 # Amendment (#2080): which backslashes can spell a name
 
 - **Issue:** [#2080](https://github.com/SquashMerge/trellis/issues/2080)
-- **Owner ruling:** none yet; this text waits for the owner's approval
+- **Owner ruling:** the text below is approved (owner, 2026-12-30)
 - **Date:** 2026-12-30
-- **Ratification:** proposed
+- **Ratification:** ratified by the owner, 2026-12-30
 - **Amends:** [#1674 the probes](1674-answer-completeness.md#probes)
 
 This replaces #1674's rule on backslashes, for calls, references and declarations.
