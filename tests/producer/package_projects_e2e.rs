@@ -1372,7 +1372,11 @@ fn declared_only(availability: Availability) -> Option<()> {
             assert_eq!(run.reply["packageProjects"]["tried"], 2);
         } else {
             assert_eq!(candidates, &json!([]));
-            assert!(!plan["command"]["argv"].to_string().contains("driver.cjs"));
+            // The driver runs for its ambient modules alone (#2058).
+            assert_eq!(
+                plan["inputs"]["packageProjects"]["table"]["generated"],
+                true
+            );
             // A generated root can cover undeclared code itself; it must not run packages.
             if root != "explicit" {
                 let run = world.imported("restricted");
