@@ -3,6 +3,7 @@
 //! framework and client objects that route registrations and client calls start from. Nothing
 //! is inferred beyond what is written; anything else reads as `Unknown`.
 use super::{charge, comment, parse};
+use crate::native_records::DocumentKey;
 use crate::references::{DocumentInput, Snapshot, work::Work};
 use anyhow::Result;
 use std::cell::{OnceCell, RefCell};
@@ -127,7 +128,10 @@ enum Imported {
 /// The parsed JavaScript and TypeScript documents of a snapshot, parsed on first use.
 pub(super) struct World<'s> {
     pub(super) snapshot: &'s Snapshot,
+    /// The JavaScript and TypeScript documents with evidence.
     by_path: BTreeMap<&'s str, usize>,
+    /// All JavaScript and TypeScript documents, for imports.
+    documents: BTreeMap<DocumentKey, usize>,
     trees: Vec<OnceCell<Tree>>,
     /// Each scope's declaring statements by name, keyed by document and scope span.
     scopes: RefCell<HashMap<(usize, usize, usize), Rc<ScopeIndex>>>,
@@ -160,9 +164,17 @@ impl<'s> World<'s> {
             .filter(|(_, doc)| javascript(doc) && !snapshot.evidence_gaps.contains_key(&doc.key))
             .map(|(at, doc)| (doc.key.path.as_str(), at))
             .collect();
+        let documents = snapshot
+            .documents
+            .iter()
+            .enumerate()
+            .filter(|(_, doc)| javascript(doc))
+            .map(|(at, doc)| (doc.key.clone(), at))
+            .collect();
         Self {
             snapshot,
             by_path,
+            documents,
             trees: (0..snapshot.documents.len())
                 .map(|_| OnceCell::new())
                 .collect(),
@@ -202,39 +214,11 @@ impl<'s> World<'s> {
         self.doc(doc).file.text.get(node.byte_range()).unwrap_or("")
     }
 
-    /// The document a relative specifier names, trying the usual extensions and `index`.
+    /// The document a relative specifier names, as for imports, or `None` when that has no
+    /// evidence.
     fn resolve_module(&self, from: usize, specifier: &str) -> Option<usize> {
-        if !(specifier.starts_with("./") || specifier.starts_with("../")) {
-            return None;
-        }
-        let from = &self.doc(from).key.path;
-        let mut parts: Vec<&str> = from.split('/').collect();
-        parts.pop();
-        for part in specifier.split('/') {
-            match part {
-                "." | "" => {}
-                ".." => {
-                    parts.pop()?;
-                }
-                part => parts.push(part),
-            }
-        }
-        let base = parts.join("/");
-        const EXTENSIONS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
-        let stem = base
-            .strip_suffix(".js")
-            .or_else(|| base.strip_suffix(".jsx"))
-            .or_else(|| base.strip_suffix(".mjs"))
-            .or_else(|| base.strip_suffix(".cjs"));
-        std::iter::once(base.clone())
-            .chain(EXTENSIONS.iter().map(|ext| format!("{base}.{ext}")))
-            .chain(
-                stem.into_iter().flat_map(|stem| {
-                    ["ts", "tsx", "mts", "cts"].map(|ext| format!("{stem}.{ext}"))
-                }),
-            )
-            .chain(EXTENSIONS.iter().map(|ext| format!("{base}/index.{ext}")))
-            .find_map(|path| self.by_path.get(path.as_str()).copied())
+        crate::references::relative_module(self.doc(from), specifier, &self.documents)
+            .filter(|&at| self.readable(at))
     }
 }
 

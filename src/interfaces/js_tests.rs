@@ -292,24 +292,58 @@ function update() {}
 export default fp(items);
 "#;
 
-/// #2060: `./items.jsx` names a `.jsx` file, or else the TypeScript file it is compiled from.
+/// #2060, #2074: a relative import reaches the routes of the file that calls find: the
+/// importer's language first, and none of two files of equal rank.
 #[test]
-fn a_jsx_import_reaches_its_routes() {
-    let app = r#"
-import Fastify from "fastify";
-import items from "./items.jsx";
-const fastify = Fastify();
-fastify.register(items, { prefix: "/v1" });
-"#;
-    let direct = routes(&[("srv/app.js", app), ("srv/items.jsx", FASTIFY_ITEMS)]);
-    assert_eq!(direct.len(), 2, "{direct:?}");
-    for path in ["srv/items.tsx", "srv/items.ts"] {
-        let found = routes(&[("srv/app.js", app), (path, FASTIFY_ITEMS)]);
-        let at_jsx = |route: &String| route.replace(path, "srv/items.jsx");
+fn an_import_reaches_the_routes_of_the_file_it_names() {
+    let mounted = |app: &str, import: &str, items: &[&str]| {
+        let text = format!(
+            "import Fastify from \"fastify\";\nimport items from \"{import}\";\nconst fastify = Fastify();\nfastify.register(items);\n"
+        );
+        let mut files = vec![(app, text.as_str())];
+        files.extend(items.iter().map(|path| (*path, FASTIFY_ITEMS)));
+        let found = routes(&files);
+        assert!(matches!(found.len(), 0 | 2), "{found:?}");
+        found.first().map(|route| {
+            let (_, handler) = route.split_once(" <- ").unwrap();
+            handler.split_once(':').unwrap().0.to_owned()
+        })
+    };
+    for (app, import, items, expected) in [
+        ("srv/app.js", "./items.jsx", &["srv/items.jsx"][..], Some(0)),
+        ("srv/app.js", "./items.jsx", &["srv/items.tsx"], Some(0)),
+        ("srv/app.js", "./items.jsx", &["srv/items.ts"], Some(0)),
+        ("srv/app.js", "./items.jsx", &["srv/items.mts"], None),
+        ("srv/app.js", "./items.jsx", &["srv/items.cts"], None),
+        ("srv/app.js", "./items", &["srv/items.jsx"], Some(0)),
+        ("srv/app.js", "./items", &["srv/items.js"], Some(0)),
+        ("srv/app.js", "./items", &["srv/items.ts"], Some(0)),
+        ("srv/app.js", "./items.js", &["srv/items.js"], Some(0)),
+        ("srv/app.ts", "./items.js", &["srv/items.ts"], Some(0)),
+        ("srv/app.ts", "./items", &["srv/items/index.ts"], Some(0)),
+        (
+            "srv/app.js",
+            "./items",
+            &["srv/items.js", "srv/items.jsx"],
+            None,
+        ),
+        (
+            "srv/app.ts",
+            "./items.jsx",
+            &["srv/items.jsx", "srv/items.tsx"],
+            Some(1),
+        ),
+        (
+            "srv/app.js",
+            "./items.jsx",
+            &["srv/items.jsx", "srv/items.tsx"],
+            Some(0),
+        ),
+    ] {
         assert_eq!(
-            found.iter().map(at_jsx).collect::<Vec<_>>(),
-            direct,
-            "{path}"
+            mounted(app, import, items).as_deref(),
+            expected.map(|at: usize| items[at]),
+            "{app} {import} {items:?}"
         );
     }
 }
