@@ -1777,6 +1777,93 @@ async fn a_javascript_use_past_a_twin_that_only_the_base_has_proves_nothing() {
             "{answer:#}"
         );
         mcp.finish();
+        // #2088: either way the selected run has the use, so an edit of its file leaves it out.
+        world.edit(&[(
+            "src/js.js",
+            Some("function fromJs(other){ return other(); }\n"),
+        )]);
+        let mut mcp = McpSession::start_at(&world.root, world._state.path(), session + 10, false);
+        let only = serde_json::json!({"paths":["src/js.js"]});
+        let arguments = explored("src/twin.ts::run", "callers", only);
+        let answer = mcp.success("trellis_explore", arguments);
+        assert_eq!(answer["data"]["sections"][0]["rows"], serde_json::json!([]));
+        let warnings = answer["warnings"].as_array().unwrap();
+        let stale = |warning: &serde_json::Value| warning["code"] == "staleEvidence";
+        assert!(warnings.iter().any(stale), "{answer:#}");
+        mcp.finish();
+    }
+}
+
+/// #2088: after an edit of the only file with uses, a call that the callers by name list isn't left
+/// out. Forms that they don't list are, although they have the function's own name too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_calls_that_are_listed_by_name_are_not_left_out() {
+    let forms = [
+        ("called", "called()", false),
+        ("grouped", "(grouped)()", true),
+        ("tagged", "tagged`x`", false),
+        ("bound", "bound.call(1)", true),
+    ];
+    let files = forms.map(|(name, form, _)| {
+        let text = format!("function {name}(){{ }}\nfunction user(){{ {form}; }}\n");
+        (format!("src/{name}.js"), text)
+    });
+    let texts: Vec<_> = files
+        .iter()
+        .map(|(path, text)| (&**path, &**text))
+        .collect();
+    let world = world_with(&texts, "javascript", true);
+    let docs: Vec<_> = texts
+        .iter()
+        .zip(forms)
+        .map(|((path, text), (name, ..))| {
+            let (defined, used) = text.split_once('\n').unwrap();
+            let at = used.find(name).unwrap() as i32;
+            let range = [1, at, at + name.len() as i32];
+            doc_spec(path, defined).occurrence(&range, &[], &format!("pkg {name}."), 0)
+        })
+        .collect();
+    let artifact = world.artifact_of(&docs);
+    let run = world.run_artifact(TrustProfile::Restricted, artifact, None, Some(SETTINGS));
+    world.import(&run).unwrap();
+    let ask = |session| {
+        let mut mcp = McpSession::start_at(&world.root, world._state.path(), session, false);
+        let answers = forms.map(|(name, ..)| {
+            let only = serde_json::json!({"paths":[format!("src/{name}.js")]});
+            let arguments = explored(&*format!("src/{name}.js::{name}"), "callers", only);
+            mcp.success("trellis_explore", arguments)
+        });
+        mcp.finish();
+        answers
+    };
+    let kinds = |answer: &serde_json::Value| {
+        let rows = answer["data"]["sections"][0]["rows"].as_array().unwrap();
+        let kinds = rows
+            .iter()
+            .map(|row| row["type"].as_str().unwrap().to_owned());
+        kinds.collect::<Vec<_>>()
+    };
+    for ((name, _, unlisted), answer) in forms.iter().zip(ask(2088)) {
+        let kind = if *unlisted { "use" } else { "incoming_call" };
+        assert_eq!(kinds(&answer), [kind], "{name}: {answer:#}");
+    }
+    let edited = texts
+        .iter()
+        .map(|(path, text)| (*path, format!("{text}// edited\n")));
+    let edited: Vec<_> = edited.collect();
+    let edits: Vec<_> = edited
+        .iter()
+        .map(|(path, text)| (*path, Some(&**text)))
+        .collect();
+    world.edit(&edits);
+    for ((name, _, unlisted), answer) in forms.iter().zip(ask(2089)) {
+        let kept: &[&str] = if *unlisted { &[] } else { &["incoming_call"] };
+        assert_eq!(kinds(&answer), kept, "{name}: {answer:#}");
+        let warnings = answer["warnings"].as_array().unwrap();
+        let stale = warnings
+            .iter()
+            .any(|warning| warning["code"] == "staleEvidence");
+        assert_eq!(stale, *unlisted, "{name}: {answer:#}");
     }
 }
 

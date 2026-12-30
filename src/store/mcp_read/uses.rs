@@ -1,6 +1,9 @@
 //! #1966: the uses of a function that its callers by name leave out, as the type checker
 //! resolved them: passed as a value, imported, re-exported, or called by another name.
-use super::*;
+use super::{
+    call_targets::{NewCall, is_new},
+    *,
+};
 
 /// One resolved use, by evidence that its file still matches.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +48,9 @@ pub struct McpUses {
     /// The selected files of the languages that can use the function which have no type checker
     /// evidence for their current text, or whose evidence was cut short.
     pub unchecked_files: usize,
+    /// A selected file has no usable evidence, but as imported it had a use that the callers
+    /// by name don't list (#2088).
+    pub left_out: bool,
     /// The `impl` block of a Rust method.
     pub container: Option<Declaration>,
     /// The function's file only declares it, and its body is elsewhere (#2005). Not said of a
@@ -54,6 +60,12 @@ pub struct McpUses {
     /// its one body. The reader of the variable's file sets it.
     pub constant: [bool; 2],
 }
+
+/// Whether the reference `r` of the declaration `?3` of language `?5` at path `?6` is a settled use.
+const SETTLED_USE: &str = "r.site='use' AND r.resolution='resolved'
+          AND r.declared_internal_language=?5 AND r.declared_internal_path=?6
+          AND NOT EXISTS (SELECT 1 FROM semantic_reference_roles o WHERE o.payload_id=r.payload_id
+            AND o.reference_id=r.reference_id AND o.role='definition')";
 
 /// The places of the settled uses of the declaration `?3` of language `?5` at path `?6` by the
 /// selected evidence of the files at the paths `?4`, found through its own index, one file after
@@ -69,10 +81,45 @@ fn places_sql() -> String {
         FROM payloads m
         CROSS JOIN semantic_references r INDEXED BY semantic_references_target
             ON r.declared_internal_syntax_id=?3 AND r.payload_id=m.payload_id
-        WHERE r.site='use' AND r.resolution='resolved'
-          AND r.declared_internal_language=?5 AND r.declared_internal_path=?6
-          AND NOT EXISTS (SELECT 1 FROM semantic_reference_roles o WHERE o.payload_id=r.payload_id
-            AND o.reference_id=r.reference_id AND o.role='definition')"
+        WHERE {SETTLED_USE}"
+    )
+}
+
+/// The settled uses of the declaration `?3` in the files `?4`, by the evidence that
+/// the revision `?1` selects, as it was imported: at the first revision that selects the same
+/// batch. Retention keeps that one as long as the head selects the batch. They are
+/// without the calls by the name `?7`, which the callers by name have if they are still there. A
+/// call by the class name `?8` of a constructor comes with the text before that name.
+fn left_out_sql() -> String {
+    format!(
+        "WITH imported AS MATERIALIZED (
+            SELECT producer.key AS language,s.producer_id,
+                (SELECT first.revision_id FROM semantic_revision_raw_selections first
+                 JOIN native_revisions n ON n.id=first.revision_id
+                 WHERE first.batch_id=s.batch_id
+                 ORDER BY n.published_index_revision LIMIT 1) AS revision_id
+            FROM json_each(?2) producer
+            CROSS JOIN semantic_revision_raw_selections s
+              ON s.revision_id=?1 AND s.producer_id=producer.value)
+        SELECT (SELECT substr(v.source_bytes,n.start_byte+1,n.callee_start-n.start_byte)
+                FROM native_version_calls n JOIN document_versions v ON v.vid=n.vid
+                WHERE n.vid=d.vid AND n.owner_syntax_id=r.owner_id
+                  AND n.callee_start=r.start_byte AND n.callee_end=r.end_byte
+                  AND +n.callee_lookup_key=?8)
+        FROM json_each(?4) file
+        CROSS JOIN imported i ON i.language=json_extract(file.value,'$[0]')
+        CROSS JOIN semantic_coverage c ON c.revision_id=i.revision_id
+          AND c.producer_id=i.producer_id AND c.language=i.language
+          AND c.path=json_extract(file.value,'$[1]')
+        CROSS JOIN semantic_references r INDEXED BY semantic_references_target
+          ON r.declared_internal_syntax_id=?3 AND r.payload_id=c.payload_id
+        CROSS JOIN revision_documents d ON d.revision_id=c.revision_id
+          AND d.language=c.language AND d.path=c.path
+        WHERE {SETTLED_USE}
+          AND NOT EXISTS (SELECT 1 FROM native_version_calls n
+            WHERE n.vid=d.vid AND n.owner_syntax_id=r.owner_id
+              AND n.callee_start=r.start_byte AND n.callee_end=r.end_byte
+              AND +n.callee_lookup_key=?7)"
     )
 }
 
@@ -131,25 +178,26 @@ struct Place {
     range: (i64, i64),
 }
 
-/// The files of the languages `?3` whose selected evidence is about their current text and
-/// was not cut short. In JavaScript and TypeScript it also has no `other` gap: such a gap is a
-/// use that Trellis has no place for, whose target nobody knows (#1979). A file whose disposition
-/// is missing (the last column) comes along whatever its evidence says, so its reader can fail.
+/// The files of the languages `?3` whose selected evidence is about their current text, and in the
+/// last column whether it was not cut short. In JavaScript and TypeScript it then also has no
+/// `other` gap: such a gap is a use that Trellis has no place for, whose target nobody knows
+/// (#1979). A file whose disposition is missing (the column before) comes along whatever its
+/// evidence says, so its reader can fail.
 fn checked_files_sql() -> String {
     format!(
         "{REFERENCE_PAYLOADS}
-        SELECT m.source_set,m.language,m.path,m.basis_pin IS NOT NULL AND m.source_pending IS NULL
+        SELECT m.source_set,m.language,m.path,m.basis_pin IS NOT NULL AND m.source_pending IS NULL,
+            coalesce(rp.capped,rt.capped,0)=0 AND coalesce(rp.omitted,rt.omitted,0)=0
+              AND (m.language NOT IN ('javascript','typescript')
+                OR coalesce(rp.other,rt.other,0)=0)
         FROM payloads m
         LEFT JOIN semantic_coverage_reasons rp ON rp.payload_id=m.payload_id
         LEFT JOIN semantic_coverage_reasons rt ON rt.tuple_id=m.tuple_id
         WHERE m.language IN (SELECT value FROM json_each(?3))
           AND ((m.basis_pin IS NOT NULL AND m.source_pending IS NULL)
-            OR (coalesce(rp.capped,rt.capped,0)=0 AND coalesce(rp.omitted,rt.omitted,0)=0
-              AND (m.language NOT IN ('javascript','typescript')
-                OR coalesce(rp.other,rt.other,0)=0)
-              AND NOT EXISTS (SELECT 1 FROM semantic_coverage_freshness f
+            OR NOT EXISTS (SELECT 1 FROM semantic_coverage_freshness f
                 WHERE f.revision_id=m.reading AND f.tuple_id=m.tuple_id
-                  AND f.freshness='stale')))"
+                  AND f.freshness='stale'))"
     )
 }
 
@@ -241,7 +289,8 @@ impl EvidenceResponse {
         }
         let paths: BTreeSet<&str> = documents.iter().map(|document| &*document.path).collect();
         let paths = serde_json::to_string(&paths)?;
-        uses.unchecked_files = self.unchecked_files(
+        let unusable;
+        (uses.unchecked_files, unusable) = self.unchecked_files(
             selected,
             &producers,
             languages,
@@ -274,6 +323,7 @@ impl EvidenceResponse {
             uses.too_many = true;
             return Ok(uses);
         }
+        uses.left_out = self.left_out(selected, &producers, subject, &native.names, &unusable)?;
         let mut found = Vec::new();
         for place in places {
             check()?;
@@ -326,16 +376,62 @@ impl EvidenceResponse {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    /// How many of the files `unchecked` no usable evidence is about. `paths` are theirs.
-    fn unchecked_files(
+    /// Whether one of the files `unusable` had a use of `subject` in its evidence as imported,
+    /// other than a call that its callers by `names` list.
+    fn left_out(
+        &self,
+        selected: &ReadRevision,
+        producers: &str,
+        subject: &Declaration,
+        names: &[String],
+        unusable: &BTreeSet<&DocumentKey>,
+    ) -> Result<bool> {
+        if unusable.is_empty() {
+            return Ok(false);
+        }
+        let files: Vec<_> = unusable
+            .iter()
+            .map(|file| [&*file.language, &*file.path])
+            .collect();
+        let mut statement = self.db.prepare_cached(&left_out_sql())?;
+        let mut uses = statement.query(params![
+            selected.key,
+            producers,
+            self.used_id(subject)?,
+            serde_json::to_string(&files)?,
+            subject.document.language,
+            subject.document.path,
+            names.first(),
+            names.get(1)
+        ])?;
+        while let Some(row) = uses.next()? {
+            // By the class's name, the callers have a `new` call only (#2006).
+            let before: Option<Vec<u8>> = row.get(0)?;
+            if before.is_none_or(|before| is_new(&before) == NewCall::No) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The stored form of the syntax ID that the uses of `subject` name.
+    fn used_id(&self, subject: &Declaration) -> Result<Vec<u8>> {
+        id_codec::encode_sid(&subject.syntax_id)
+            .ok_or_else(|| self.corrupt_evidence("store_unavailable: used function ID"))
+    }
+
+    /// How many of the files `files` have no evidence that is usable and wasn't cut short, and
+    /// which have no usable evidence at all. `paths` are theirs.
+    fn unchecked_files<'a>(
         &self,
         selected: &ReadRevision,
         producers: &str,
         languages: &[&str],
-        mut unchecked: BTreeSet<&DocumentKey>,
+        files: BTreeSet<&'a DocumentKey>,
         paths: &str,
         check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<usize> {
+    ) -> Result<(usize, BTreeSet<&'a DocumentKey>)> {
+        let (mut unusable, mut cut_short) = (files, 0);
         let mut statement = self.db.prepare_cached(&checked_files_sql())?;
         let mut checked = statement.query(params![
             selected.key,
@@ -346,13 +442,14 @@ impl EvidenceResponse {
         while let Some(row) = checked.next()? {
             check()?;
             self.check_reference_dispositions(row.get(3)?, false)?;
-            unchecked.remove(&DocumentKey {
+            let usable = unusable.remove(&DocumentKey {
                 source_set_id: row.get(0)?,
                 language: row.get(1)?,
                 path: row.get(2)?,
             });
+            cut_short += usize::from(usable && !row.get::<_, bool>(4)?);
         }
-        Ok(unchecked.len())
+        Ok((unusable.len() + cut_short, unusable))
     }
 
     /// The first `most` places of uses in `documents`, at `paths`, that `native` neither lists
@@ -380,8 +477,7 @@ impl EvidenceResponse {
                 .or_default()
                 .insert((i64::try_from(range.start)?, i64::try_from(range.end)?));
         }
-        let target = id_codec::encode_sid(&subject.syntax_id)
-            .ok_or_else(|| self.corrupt_evidence("store_unavailable: used function ID"))?;
+        let target = self.used_id(subject)?;
         let mut statement = self.db.prepare_cached(&places_sql())?;
         let mut rows = statement.query(params![
             selected.key,

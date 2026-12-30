@@ -3657,6 +3657,8 @@ pub struct McpNativeIncoming {
     pub relation: McpIncomingWithLines,
     /// #1966: the names of all callers left out, each proven to call another target.
     pub proven_elsewhere: Vec<ProvenElsewhere>,
+    /// The lookup keys the callers were searched by.
+    names: Vec<String>,
     /// #1822: for [`EvidenceResponse::mcp_native_incoming_semantics`], which takes them.
     bindings: Option<KeptBindings>,
 }
@@ -3682,6 +3684,7 @@ fn callee_place(call: &crate::native_records::Call) -> Option<ProvenElsewhere> {
 /// What a scan records beside the kept callers, for [`McpNativeIncoming`].
 #[derive(Default)]
 struct KeptIncoming {
+    names: Vec<String>,
     proven_elsewhere: Vec<ProvenElsewhere>,
     bindings: Vec<Option<super::CallSemantic>>,
 }
@@ -3786,6 +3789,7 @@ impl EvidenceResponse {
             .map(|relation| McpNativeIncoming {
                 relation,
                 proven_elsewhere: kept.proven_elsewhere,
+                names: kept.names,
                 bindings: Some(KeptBindings {
                     producer: producer.map(str::to_owned),
                     pin,
@@ -3941,6 +3945,7 @@ impl EvidenceResponse {
             &selected,
             check,
         )?;
+        kept.names.clone_from(&targets.names);
         let mut calls = Vec::new();
         let mut same_name_declarations = 0;
         let mut bound_elsewhere_omitted = 0_u64;

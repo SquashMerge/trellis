@@ -3,7 +3,7 @@
 //! come from real scip-typescript output (`tests/fixtures/callers_const`).
 use crate::callees::{callees, declared};
 use crate::explore_catalog::{Checkout, completeness};
-use crate::explore_uses::{callers, imported_files, imported_store};
+use crate::explore_uses::{callers, imported_files, imported_store, stale_warnings};
 use crate::graph_fixtures::{PRODUCER, Publisher, Spec, bind, syntax_id};
 use serde_json::{Value, json};
 use trellis::{behavior::SequenceStep, model::ViewQuery, semantic_evidence::Language};
@@ -212,5 +212,31 @@ async fn a_rule_finds_a_call_of_a_const() {
             .map(|row| row["status"].as_str().unwrap())
             .collect();
         assert_eq!(found, [expected], "{from} calls {name}");
+    }
+}
+
+/// #2088: a call that the callers by name list is found again in the edited text, so it is never
+/// left out. Another use beside such a call is, here a re-export.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_by_name_is_not_left_out_after_an_edit() {
+    for (path, name, warned) in [
+        ("app/same_name.ts", "arrow", false),
+        ("app/replaced.ts", "listed", true),
+    ] {
+        let text = FILES.iter().find(|(known, _)| *known == path).unwrap().1;
+        let text = format!("{text}// edited\n");
+        let checkout = imported_with(&[], Some((path, &text))).await;
+        let mut session = checkout.session();
+        let (target, only) = (format!("{path}::{name}"), json!({"paths":[path]}));
+        let after = callers(&mut session, &target, only.clone());
+        assert_eq!(after["page"]["total"], 1, "{after:#}");
+        assert_eq!(after["meta"]["uses"]["total"], 0, "{after:#}");
+        for warnings in stale_warnings(&mut session, &target, &only) {
+            assert_eq!(
+                warnings.len(),
+                usize::from(warned),
+                "{target}: {warnings:?}"
+            );
+        }
     }
 }
