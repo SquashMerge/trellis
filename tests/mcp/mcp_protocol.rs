@@ -2718,7 +2718,19 @@ fn repeating_one_call_replaces_an_unusable_index() {
     let index = cache.join("indexes").join(&root_key).join("index.db");
     fs::create_dir_all(index.parent().unwrap()).unwrap();
     fs::write(&index, b"unusable-index").unwrap();
-    explored(&mut peer, false, json!(2), None);
+    // The damage itself can be reported until the daemon has replaced the file.
+    trellis::testing::wait_until("the index is replaced", || {
+        let reply = peer.ask(explore_in(false, json!(2), None));
+        let code = &reply["result"]["structuredContent"]["error"]["code"];
+        assert!(
+            code.is_null()
+                || code == "index_not_ready"
+                || code == "store_unavailable"
+                || code == "rebuild_in_progress",
+            "{reply}"
+        );
+        code.is_null()
+    });
     assert!(fs::read(&index).unwrap().starts_with(b"SQLite format 3\0"));
     assert!(!root.join(".git/trellis/requests.db").exists());
     peer.assert_success("trellis mcp");
@@ -5859,6 +5871,9 @@ fn repeating_one_call_in_a_never_indexed_checkout_succeeds() {
             } else {
                 root.clone()
             };
+            for repository in [&root, &launch] {
+                git_selection(repository, &["init", "--quiet"]); // `workspace` asks Git
+            }
             let mut peer = Peer::start(Some(&launch));
             let mut reply = Value::Null;
             trellis::testing::wait_until("the repeated call succeeds", || {
@@ -7600,21 +7615,17 @@ fn one_socket_call(
     serde_json::from_str(&line).unwrap()
 }
 
-/// Contention while a cold checkout proves its prior head is retried as
-/// contention until the call deadline, never reported as `store_unavailable`.
+/// Contention while a call starts a cold checkout is retried as contention
+/// until the call deadline, never reported as `store_unavailable`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_cold_prior_head_contention_retries_until_the_deadline() {
+async fn mcp_cold_start_contention_retries_until_the_deadline() {
     use trellis::daemon::registry::CheckoutRegistry;
     let temp = tempfile::tempdir().unwrap();
     let (identity, topology) =
         published_inactive_checkout(temp.path(), &[("a.js", "function Alpha() {}\n")]);
-    // An index journal sidecar makes the cold read-only status check busy.
-    let index = topology.index_db(&identity);
-    let journal = index.with_file_name(format!(
-        "{}-journal",
-        index.file_name().unwrap().to_string_lossy()
-    ));
-    fs::write(&journal, b"").unwrap();
+    // Another process holds the index while the call opens it.
+    let holder = rusqlite::Connection::open(topology.index_db(&identity)).unwrap();
+    holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
     let mut registry = CheckoutRegistry::with_roots(topology);
     registry.attach_launch(311, &identity).unwrap();
     let reply = one_socket_call(
@@ -7632,7 +7643,7 @@ async fn mcp_cold_prior_head_contention_retries_until_the_deadline() {
         envelope["error"]["attemptedWorkspace"]["kind"], "path",
         "{reply}"
     );
-    fs::remove_file(&journal).unwrap();
+    holder.execute_batch("ROLLBACK").unwrap();
 }
 
 /// A deadline reached before read admission answers in the pre-resolution
