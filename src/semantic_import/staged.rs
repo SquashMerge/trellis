@@ -2574,7 +2574,7 @@ impl StagedJoin<'_> {
         // A JavaScript file added or removed beside a TypeScript one changes what a JavaScript
         // call into that one proves (#2005), and no claim names it. So the inherited
         // JavaScript documents are settled.
-        conn.execute_batch(
+        conn.execute_batch(&format!(
             "INSERT OR IGNORE INTO delta_affected SELECT c.source_ord FROM coverage c \
              JOIN sources s ON s.ord=c.source_ord WHERE c.inherited=1 AND s.language='javascript' \
              AND EXISTS(SELECT 1 FROM ( \
@@ -2584,9 +2584,10 @@ impl StagedJoin<'_> {
                  SELECT b.path FROM base_documents b WHERE b.language='javascript' AND NOT EXISTS( \
                      SELECT 1 FROM sources n WHERE n.language=b.language AND n.path=b.path) \
              ) x JOIN sources t ON t.language='typescript' \
-               AND t.path IN (substr(x.path,1,length(x.path)-2)||'ts',substr(x.path,1,length(x.path)-2)||'tsx')); \
+               AND t.path IN {}); \
              DELETE FROM scratch.delta_copy_candidates WHERE source_ord IN (SELECT source_ord FROM delta_affected);",
-        )?;
+            crate::semantic_records::typescript_twins_sql("x.path")
+        ))?;
         // The set is optional work: it is held against the scan's own allowance, never the
         // batch's live budget, and a set past that allowance copies nothing.
         let allowance = crate::store::staging::scan_allowance();

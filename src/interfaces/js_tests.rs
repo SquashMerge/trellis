@@ -292,6 +292,28 @@ function update() {}
 export default fp(items);
 "#;
 
+/// #2060: `./items.jsx` names a `.jsx` file, or else the TypeScript file it is compiled from.
+#[test]
+fn a_jsx_import_reaches_its_routes() {
+    let app = r#"
+import Fastify from "fastify";
+import items from "./items.jsx";
+const fastify = Fastify();
+fastify.register(items, { prefix: "/v1" });
+"#;
+    let direct = routes(&[("srv/app.js", app), ("srv/items.jsx", FASTIFY_ITEMS)]);
+    assert_eq!(direct.len(), 2, "{direct:?}");
+    for path in ["srv/items.tsx", "srv/items.ts"] {
+        let found = routes(&[("srv/app.js", app), (path, FASTIFY_ITEMS)]);
+        let at_jsx = |route: &String| route.replace(path, "srv/items.jsx");
+        assert_eq!(
+            found.iter().map(at_jsx).collect::<Vec<_>>(),
+            direct,
+            "{path}"
+        );
+    }
+}
+
 const FASTIFY_PLAIN: &str = r#"
 module.exports = async function (instance) {
   instance.delete("/plain", async () => {});

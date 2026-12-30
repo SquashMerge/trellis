@@ -24,7 +24,7 @@ JS/Rust class/type extraction was outside this initial slice; #452 adds it (belo
 JavaScript (#452 slice 1, owner direction 2026-10-29): a named ES `class_declaration` at module level,
 directly or as an `export`/`export default` declaration, with a unique measured `type` symbol, is a
 ClassDefinition (`language:"javascript"`, `declarationKind:"class"`, qualified name = path without
-`.js`/`.mjs`/`.cjs`, `/`→`.`, then the name). Members are direct `field_definition`s and
+`.js`/`.mjs`/`.cjs`/`.jsx`, `/`→`.`, then the name). Members are direct `field_definition`s and
 `method_definition`s (static, getters/setters, private `#names` included) in source order; static
 blocks are not members. A method's `symbolId` is its unique measured method symbol, so `#private`
 methods have none. `extends` with an identifier or dotted member expression records one `extends`
@@ -35,6 +35,7 @@ caps are those of Decision 0004, unchanged. As for Java and Python, every relati
 `unmatched` hint (Decision 0004 "No resolution is added"; #64 no lexical class edges; publication refuses
 a targeted relation). `GET /api/classes` returns `supportedLanguages` (`crate::classes::SUPPORTED_LANGUAGES`)
 so clients can gate class views by language.
+*Amended by [#2060: `.jsx` files are indexed](amendments/0020-typescript-language/2060-index-jsx.md).*
 
 TypeScript (#683): a named `class_declaration`, `abstract_class_declaration`, `interface_declaration` or
 `enum_declaration` at module level, directly or under `export` and/or `declare`, with a unique measured

@@ -354,19 +354,20 @@ fn write_pending_within(
     db.execute_batch("DELETE FROM native_first_changed")?;
     // A JavaScript file that is now beside a TypeScript one takes away the proof of JavaScript
     // calls into that one (#2005). With the file in the capture they had none.
-    db.execute("UPDATE semantic_projection_documents SET pending=1
+    db.execute(&format!("UPDATE semantic_projection_documents SET pending=1
         WHERE revision_id=?1 AND language='javascript' AND (producer_id,path) IN (
             SELECT o.producer_id,c.path FROM revision_documents n
             CROSS JOIN semantic_projection_dependencies e INDEXED BY semantic_projection_reverse
               ON e.language='typescript'
-              AND e.path IN (substr(n.path,1,length(n.path)-2)||'ts',substr(n.path,1,length(n.path)-2)||'tsx')
+              AND e.path IN {}
             CROSS JOIN semantic_projection_origins o ON o.revision_id=?1
             CROSS JOIN semantic_coverage c ON c.payload_id=e.payload_id AND c.revision_id=o.basis_pin
               AND c.producer_id=o.producer_id AND c.language='javascript'
             WHERE n.revision_id=?1 AND n.language='javascript' AND EXISTS(
               SELECT 1 FROM semantic_call_bindings b WHERE b.payload_id=e.payload_id
               AND b.declared_internal_language=e.language AND b.declared_internal_path=e.path
-              AND b.dispatch IN ('direct','constructor')))", [&key])?;
+              AND b.dispatch IN ('direct','constructor')))",
+        crate::semantic_records::typescript_twins_sql("n.path")), [&key])?;
     context::mark_pending(db, &key, config, dependencies, cancel)?;
     db.execute("INSERT INTO semantic_pending_selections SELECT s.revision_id,s.producer_id,s.batch_id,s.captured_pin,o.basis_pin,s.base_batch_id,s.base_captured_pin FROM semantic_revision_raw_selections s JOIN semantic_projection_origins o ON o.revision_id=s.revision_id AND o.producer_id=s.producer_id WHERE s.revision_id=?1", [&key])?;
     db.execute("DELETE FROM semantic_pending_target", [])?;

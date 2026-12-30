@@ -172,7 +172,7 @@ test("loading a new view invalidates keyboard member/source callbacks in old dia
  pending.resolve(diagram(["B"]));await work;
 });
 test("TypeScript paths are class-capable and the unsupported message names TypeScript",async()=>{
- for(const path of ["src/a.ts","ui/a.tsx","src/a.mts","src/a.cts","types/a.d.ts"]){
+ for(const path of ["src/a.ts","ui/a.tsx","src/a.mts","src/a.cts","types/a.d.ts","ui/a.jsx"]){
   const h=harness();await h.controller.open({path});assert.notEqual(h.get("classes-state").dataset.state,"unsupported",path);assert.ok(h.calls.length>0,path);
  }
  const h=harness();await h.controller.open({path:"src/main.go"});assert.match(text(h.get("classes-state")),/Java, Python, JavaScript, TypeScript and Rust/);

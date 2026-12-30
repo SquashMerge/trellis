@@ -584,6 +584,44 @@ fn module_extension_mapping() {
     );
 }
 
+/// #2060: a `.jsx` file is a JavaScript implementation.
+#[test]
+fn jsx_files_are_candidates() {
+    check(
+        &[
+            ("a.ts", EMPTY),
+            ("b.jsx", EMPTY),
+            ("one.jsx", EMPTY),
+            ("both.jsx", EMPTY),
+            ("both.tsx", EMPTY),
+            ("typed.jsx", EMPTY),
+            ("typed.d.ts", "export declare const typed: number;"),
+            ("part.ts", EMPTY),
+            ("two.js", EMPTY),
+            ("two.jsx", EMPTY),
+            ("dir/index.jsx", EMPTY),
+        ],
+        None,
+        &[
+            ("a.ts", "./one", Ok("one.jsx")),
+            ("a.ts", "./one.jsx", Ok("one.jsx")),
+            ("b.jsx", "./one", Ok("one.jsx")),
+            // The importer's language comes first.
+            ("a.ts", "./both", Ok("both.tsx")),
+            ("a.ts", "./both.jsx", Ok("both.tsx")),
+            ("b.jsx", "./both", Ok("both.jsx")),
+            ("b.jsx", "./both.jsx", Ok("both.jsx")),
+            ("a.ts", "./typed", Ok("typed.jsx")),
+            ("a.ts", "./part.jsx", Ok("part.ts")),
+            ("b.jsx", "./two", Err("module_path_ambiguous")),
+            ("b.jsx", "./two.js", Ok("two.js")),
+            ("b.jsx", "./two.jsx", Ok("two.jsx")),
+            ("a.ts", "./dir", Ok("dir/index.jsx")),
+            ("a.ts", "./dir/", Ok("dir/index.jsx")),
+        ],
+    );
+}
+
 #[test]
 fn explicit_ts_extension_literal() {
     check(

@@ -223,6 +223,7 @@ impl<'s> World<'s> {
         const EXTENSIONS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
         let stem = base
             .strip_suffix(".js")
+            .or_else(|| base.strip_suffix(".jsx"))
             .or_else(|| base.strip_suffix(".mjs"))
             .or_else(|| base.strip_suffix(".cjs"));
         std::iter::once(base.clone())

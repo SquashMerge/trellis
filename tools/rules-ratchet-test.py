@@ -1312,10 +1312,10 @@ class Layers(unittest.TestCase):
 
     def test_every_indexed_extension_is_checked(self):
         extensions = source_extensions()
-        self.assertEqual(sorted(extensions), ["cjs", "cts", "java", "js", "mjs", "mts",
-                                              "py", "rs", "ts", "tsx"])
+        self.assertEqual(sorted(extensions), ["cjs", "cts", "java", "js", "jsx", "mjs",
+                                              "mts", "py", "rs", "ts", "tsx"])
         files = [f"new/file.{extension}" for extension in extensions]
-        self.assertEqual(unlayered(files + ["new/file.jsx", "new/rs"], ["src/**"],
+        self.assertEqual(unlayered(files + ["new/file.json", "new/rs"], ["src/**"],
                                    extensions), files)
         # A dotfile has no extension; a dotfile with a second dot has one.
         self.assertEqual(unlayered(["new/.rs", "new/.x.rs", "new.rs/a", ".rs", "a.rs"],

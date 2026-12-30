@@ -37,6 +37,7 @@ but its `dispatch` is `unknown`:
   it: `.js` for `.ts` or `.tsx`, `.mjs` for `.mts`, `.cjs` for `.cts`. The call may run that file; Trellis doesn't
   decide which one runs. A file that isn't indexed doesn't count, such as a `.jsx` file, an ignored one or one in `dist/`. Calls from
   TypeScript aren't affected.
+  *Amended by [#2060: `.jsx` files are indexed](../0020-typescript-language/2060-index-jsx.md).*
 
 In the second case, the JavaScript file counts if it is in the source that the answer is for, or in one that the evidence was made
 from: the batch's capture and, for a caller that a delta inherits, also the full base's. So removing it doesn't turn older evidence into
