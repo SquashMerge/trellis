@@ -681,6 +681,13 @@ pub fn failure_for(id: &Value, code: &str, error: &anyhow::Error) -> Value {
     }
     envelope
 }
+/// The answer for a checkout without a head whose startup has reached its failure limit
+/// (#401): repeating the call can't help until the cause in `blocker` is gone.
+pub fn first_index_failed(id: &Value, blocker: &str) -> Value {
+    let mut envelope = failure(id, "store_unavailable");
+    envelope["error"]["message"] = json!(format!("The index can't be built: {blocker}"));
+    envelope
+}
 pub fn failure(id: &Value, code: &str) -> Value {
     let (message, retryable) = details(code);
     json!({"schemaVersion":1,"requestId":id,"error":{

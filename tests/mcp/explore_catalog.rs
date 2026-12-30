@@ -70,9 +70,8 @@ async fn explore_workspace_1775_startup_failure_schemas() {
     assert!(failed.get("data").is_none());
     let native = session.explore(json!({"schemaVersion":1,"target":".","kind":"directory",
         "aspects":["source"]}));
-    assert_eq!(native["error"]["code"], "index_not_ready");
-    assert!(native["error"].get("indexState").is_none());
-    assert!(native["error"].get("progress").is_none());
+    // #2083: every target says how far the first index is.
+    assert_eq!(native["error"], failed["error"]);
     let invalid =
         session.explore(json!({"schemaVersion":1,"target":".","kind":"workspace","limit":0}));
     assert!(invalid["error"].get("indexState").is_none());

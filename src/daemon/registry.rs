@@ -114,12 +114,6 @@ struct CheckoutMetadata {
     device: u64,
     inode: u64,
 }
-/// A cold checkout's prior-head check, captured under the registry lock and
-/// run without it.
-pub struct PriorHeadProbe {
-    identity: CheckoutMetadata,
-    roots: Option<TopologyRoots>,
-}
 impl CheckoutMetadata {
     fn from_identity(identity: &WorkspaceIdentity) -> Self {
         Self {

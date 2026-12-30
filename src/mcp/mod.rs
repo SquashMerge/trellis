@@ -559,9 +559,10 @@ fn capture_evidence_error(
     }
 }
 
-/// The cached-evidence read of a tool or prompt. A cold checkout must show a prior head
-/// before it is activated; then one snapshot is admitted, read, and finished. Store
-/// contention, including the cold check's, retries until the call deadline.
+/// The cached-evidence read of a tool or prompt. It activates a cold checkout, which starts
+/// its first index (#2083); then one snapshot is admitted, read, and finished. Store
+/// contention, including the activation's, retries until the call deadline. With
+/// `startup_progress`, a checkout without a head answers with its index state and progress.
 ///
 /// A read that found the head's Architecture core building waits for the owner, holding no
 /// read, until one second before the deadline, then answers the typed `building` from the
@@ -580,7 +581,7 @@ fn evidence_read(
     #[cfg(feature = "test-support")] evidence_error: Option<&EvidenceErrorHook>,
     query: Option<&str>,
     published_only: bool,
-    explicit_workspace: bool,
+    startup_progress: bool,
     read: &EvidenceToolReadFn<'_>,
 ) -> anyhow::Result<(serde_json::Value, bool)> {
     let _profile = query.map(|_| crate::search_model::SearchPhaseTimer::start("search_total"));
@@ -589,28 +590,19 @@ fn evidence_read(
         if let Some(runtime) = registry.blocking_lock().runtime(key) {
             break runtime;
         }
-        // A cold evidence call must not activate a checkout merely to discover
-        // that it has no derived index yet. Check outside the registry lock.
-        let probe = registry.blocking_lock().prior_head_probe(key)?;
-        match if explicit_workspace {
-            Ok(())
-        } else {
-            probe.check()
-        } {
-            Ok(()) => {}
+        let Some(handle) = daemon_handle else {
+            anyhow::bail!("index_not_ready: checkout not activated");
+        };
+        match handle.block_on(async { registry.lock().await.activate(key) }) {
+            Ok(runtime) => break runtime,
             Err(error) if crate::store::cli_read_retryable_contention(&error) => {
                 if cancelled() || clock_now() >= deadline {
                     anyhow::bail!("deadline_exceeded: MCP selected read deadline");
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1));
-                continue;
             }
             Err(error) => return Err(error),
         }
-        break match daemon_handle {
-            Some(handle) => handle.block_on(async { registry.lock().await.activate(key) })?,
-            None => anyhow::bail!("index_not_ready: checkout not activated"),
-        };
     };
     #[cfg(feature = "test-support")]
     runtime.run_mcp_read_hook_for_tests();
@@ -668,21 +660,21 @@ fn evidence_read(
             anyhow::bail!("deadline_exceeded: MCP selected read deadline");
         }
         let attempt = (|| {
-            let (response, sampled) = if explicit_workspace {
-                let (response, sampled, state, progress) = runtime.mcp_describe(selected)?;
-                let Some(response) = response else {
-                    publish(sampled);
-                    let mut failure = tools::failure(id, "index_not_ready");
-                    failure["error"]["indexState"] = serde_json::json!(state);
-                    failure["error"]["progress"] = serde_json::json!(progress);
-                    return Ok((failure, sampled));
+            let (response, sampled, state, progress) = runtime.mcp_describe(selected)?;
+            let Some(response) = response else {
+                publish(sampled);
+                let failure = match runtime.recovery_blocker() {
+                    Some(blocker) => tools::first_index_failed(id, &blocker),
+                    None => {
+                        let mut failure = tools::failure(id, "index_not_ready");
+                        if startup_progress {
+                            failure["error"]["indexState"] = serde_json::json!(state);
+                            failure["error"]["progress"] = serde_json::json!(progress);
+                        }
+                        failure
+                    }
                 };
-                (response, sampled)
-            } else {
-                match selected {
-                    Some(witness) => runtime.evidence_for_selected(witness)?,
-                    None => runtime.evidence_response()?,
-                }
+                return Ok((failure, sampled));
             };
             publish(sampled);
             last_sampled = sampled;
@@ -1356,11 +1348,8 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                         _ => None,
                     },
                     explores,
-                    name == explore::NAME
-                        && args.is_some_and(|args| {
-                            args.get("kind").and_then(serde_json::Value::as_str)
-                                == Some("workspace")
-                        }),
+                    // The prompt's protocol error keeps its shape.
+                    name != architecture::PROMPT_NAME,
                     &*tool_read,
                 ) {
                     Ok((found, sampled)) => {

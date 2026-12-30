@@ -901,13 +901,6 @@ fn default_calls() -> [(&'static str, Value); 3] {
         ),
     ]
 }
-/// [`default_calls`], none of which activates a checkout without an index: Explore of the
-/// workspace does.
-fn cold_calls() -> [(&'static str, Value); 3] {
-    let mut calls = default_calls();
-    calls[0].1 = json!({"schemaVersion":1,"target":"src-sentinel.txt","kind":"file"});
-    calls
-}
 /// Explore's small read of `workspace`, or of the launch checkout.
 fn explore_in(legacy: bool, id: Value, workspace: Option<&Path>) -> Value {
     let mut arguments = workspace_arguments();
@@ -1133,11 +1126,10 @@ fn both_modes_default_catalog_tools_and_lifecycle() {
         for (i, (name, arguments)) in default_calls().into_iter().enumerate() {
             let reply = peer.ask(call(legacy, json!(i + 20), name, arguments));
             exact_tool(&reply, Some("index_not_ready"), !legacy);
-            assert_eq!(
+            assert!(
                 reply["result"]["structuredContent"]["error"]
                     .get("progress")
-                    .is_some(),
-                name == "trellis_explore"
+                    .is_some()
             );
         }
         // Every tool answered while the first publication was still held.
@@ -2906,10 +2898,6 @@ fn golden_modern_legacy_transcripts() {
             );
         }
         let legacy = mode == "legacy";
-        for (name, arguments) in cold_calls() {
-            let response = peer.ask(call(legacy, json!("golden-cold"), name, arguments));
-            exact_tool(&response, Some("index_not_ready"), !legacy);
-        }
         let response = explored(&mut peer, legacy, json!("golden-explore"), None);
         exact_tool(&response, None, !legacy);
         peer.assert_success("trellis mcp");
@@ -5811,9 +5799,12 @@ async fn explore_retries_direct_sqlite_contention_on_fresh_selected_snapshot() {
 }
 
 #[test]
-fn invalid_and_cold_calls_never_open_derived_databases() {
+fn invalid_calls_and_unverified_paths_start_no_index() {
     let temp = tempfile::tempdir().unwrap();
     let root = checkout(temp.path());
+    // A directory outside any repository is no checkout.
+    let plain = temp.path().join("plain");
+    fs::create_dir(&plain).unwrap();
     for legacy in [false, true] {
         let mut peer = Peer::start(Some(&root));
         if legacy {
@@ -5835,13 +5826,117 @@ fn invalid_and_cold_calls_never_open_derived_databases() {
             tool(&invalid, Some("invalid_request"), !legacy);
             no_db_under(peer._home.path());
         }
-        for (offset, (name, arguments)) in cold_calls().into_iter().enumerate() {
+        for (offset, (name, mut arguments)) in default_calls().into_iter().enumerate() {
+            arguments["workspace"] = json!(plain);
             let reply = peer.ask(call(legacy, json!(20 + offset), name, arguments));
-            tool(&reply, Some("index_not_ready"), !legacy);
+            tool(&reply, Some("workspace_selection_failed"), !legacy);
             no_db_under(peer._home.path());
         }
         peer.assert_success("trellis mcp");
     }
+}
+
+/// #2083: in a checkout that was never indexed, repeating any one call succeeds without
+/// another call, for the session's own checkout and for one selected with `workspace`.
+#[test]
+fn repeating_one_call_in_a_never_indexed_checkout_succeeds() {
+    for selected in [false, true] {
+        for (name, arguments) in [
+            (
+                "trellis_explore",
+                json!({"schemaVersion":1,"target":"a.js","kind":"file"}),
+            ),
+            (
+                "trellis_search",
+                json!({"schemaVersion":1,"query":"Alpha","match":"name"}),
+            ),
+            (
+                "trellis_show",
+                json!({"schemaVersion":1,"target":"a.js","kind":"file","line":1}),
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = checkout(temp.path());
+            fs::write(root.join("a.js"), "function Alpha() {}\n").unwrap();
+            let other = tempfile::tempdir().unwrap();
+            let mut arguments = arguments;
+            let launch = if selected {
+                arguments["workspace"] = json!(root);
+                checkout(other.path())
+            } else {
+                root.clone()
+            };
+            let mut peer = Peer::start(Some(&launch));
+            let mut reply = Value::Null;
+            trellis::testing::wait_until("the repeated call succeeds", || {
+                reply = peer.ask(call(false, json!(1), name, arguments.clone()));
+                let error = &reply["result"]["structuredContent"]["error"];
+                match error["code"].as_str() {
+                    None => return true,
+                    // Until then every answer says that the index is being made.
+                    Some("index_not_ready") => {
+                        assert_eq!(error["retryable"], true, "{reply}");
+                        assert_eq!(error["indexState"], "indexing", "{reply}");
+                        assert!(error.get("progress").is_some(), "{reply}");
+                    }
+                    Some("building") => {}
+                    Some(_) => panic!("{name}: {reply}"),
+                }
+                false
+            });
+            tool(&reply, None, true);
+            let data = &reply["result"]["structuredContent"]["data"];
+            match name {
+                "trellis_search" => assert_eq!(data["hits"][0]["name"], "Alpha", "{reply}"),
+                "trellis_show" => assert_eq!(data["outcome"], "no_viewer", "{reply}"),
+                _ => assert_eq!(data["resolved"]["kind"], "file", "{reply}"),
+            }
+            peer.assert_success("trellis mcp");
+        }
+    }
+}
+
+/// #2083: once the first index keeps failing (#401), no call or prompt says "retry" any
+/// more: each names the cause, as `trellis status` does.
+#[test]
+fn a_first_index_that_keeps_failing_ends_the_retries() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = checkout(temp.path());
+    let mut peer = Peer::start_with_phase_env(
+        Some(&root),
+        None,
+        &[(
+            "TRELLIS_TEST_DAEMON_STARTUP_FAIL",
+            std::ffi::OsStr::new("1"),
+        )],
+    );
+    let mut calls: Vec<Value> = default_calls()
+        .into_iter()
+        .map(|(name, arguments)| call(false, json!(1), name, arguments))
+        .collect();
+    calls.push(modern(
+        json!(1),
+        "prompts/get",
+        json!({"name":"trellis_propose_rules","arguments":{}}),
+    ));
+    for frame in calls {
+        let mut error = Value::Null;
+        trellis::testing::wait_until("the blocked startup is reported", || {
+            let reply = peer.ask(frame.clone());
+            error = match reply.get("error") {
+                Some(protocol) => protocol["data"].clone(),
+                None => reply["result"]["structuredContent"]["error"].clone(),
+            };
+            error["code"] != "index_not_ready"
+        });
+        assert_eq!(error["code"], "store_unavailable", "{error}");
+        assert_eq!(error["retryable"], false, "{error}");
+        assert_eq!(
+            error["message"], "The index can't be built: recovery_blocked: internal error",
+            "{error}"
+        );
+    }
+    peer.assert_success("trellis mcp");
 }
 
 /// A read gate that holds every MCP selected read until opened.
@@ -7401,67 +7496,6 @@ async fn a_client_hang_up_ends_the_session_cleanly() {
     );
 }
 
-#[test]
-fn mcp_find_cold_prior_head_uses_registry_roots_without_creating_index() {
-    use trellis::daemon::registry::CheckoutRegistry;
-    use trellis::store::{
-        Store,
-        topology::{TopologyRoots, WorkspaceIdentity},
-    };
-    let temp = tempfile::tempdir().unwrap();
-    let root = checkout(temp.path());
-    fs::write(root.join("a.js"), "function Alpha() {}\n").unwrap();
-    let identity = WorkspaceIdentity::discover(Some(&root), &root)
-        .unwrap()
-        .attach_marker()
-        .unwrap();
-    let topology =
-        TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
-    let index = topology.index_db(&identity);
-    let mut registry = CheckoutRegistry::with_roots(topology.clone());
-    registry.attach_launch(287, &identity).unwrap();
-    assert!(
-        registry
-            .eligible_prior_head(&identity.root_key)
-            .unwrap_err()
-            .to_string()
-            .contains("index_not_ready")
-    );
-    assert!(!index.exists(), "cold read created a derived database");
-    let store = trellis::testing::retry_admission(|| Store::open_for_tests(temp.path(), &root));
-    store.mcp_prepare_virgin_queue_for_tests().unwrap();
-    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (graph, native, capture) = trellis::indexer::index_workspace_bundle(
-        &trellis::indexer::IndexOptions::new(root.clone()),
-        store.root_id(),
-        &cancel,
-        |_| {},
-    )
-    .unwrap();
-    let writer = store.publication_for_tests().unwrap();
-    store
-        .publish_native(
-            &graph,
-            &capture,
-            &native,
-            &writer,
-            store.index_baseline().unwrap(),
-            &cancel,
-        )
-        .unwrap();
-    drop(writer);
-    drop(store);
-    registry.eligible_prior_head(&identity.root_key).unwrap();
-    fs::write(&index, vec![b'X'; 4096]).unwrap();
-    let invalid = registry
-        .eligible_prior_head(&identity.root_key)
-        .unwrap_err();
-    assert!(
-        invalid.to_string().contains("index_not_ready"),
-        "a large non-index must not qualify as a published head: {invalid:#}"
-    );
-}
-
 /// Publish an index for a fresh checkout with `files`, leaving it inactive.
 pub(crate) fn published_inactive_checkout(
     temp: &std::path::Path,
@@ -7590,15 +7624,6 @@ async fn mcp_cold_prior_head_contention_retries_until_the_deadline() {
     fs::write(&journal, b"").unwrap();
     let mut registry = CheckoutRegistry::with_roots(topology);
     registry.attach_launch(311, &identity).unwrap();
-    let busy = registry
-        .prior_head_probe(&identity.root_key)
-        .unwrap()
-        .check()
-        .unwrap_err();
-    assert!(
-        trellis::store::cli_read_retryable_contention(&busy),
-        "{busy:#}"
-    );
     let reply = one_socket_call(
         identity,
         registry,
@@ -8117,11 +8142,8 @@ async fn mcp_find_cold_coordinator_admits_prior_head_only_under_configured_roots
         .unwrap();
     let topology =
         TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
-    let index = topology.index_db(&identity);
-    let mut registry = CheckoutRegistry::with_roots(topology);
-    registry.attach_launch(293, &identity).unwrap();
+    let registry = CheckoutRegistry::with_roots(topology);
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 293, None);
     let call = |id: i64| {
         modern(
             json!(id),
@@ -8131,16 +8153,6 @@ async fn mcp_find_cold_coordinator_admits_prior_head_only_under_configured_roots
             }),
         )
     };
-    writeln!(client, "{}", call(1)).unwrap();
-    tool(&next_reply(&mut reader), Some("index_not_ready"), true);
-    assert!(
-        !index.exists(),
-        "cold W2 created derived state without a prior head"
-    );
-    drop(reader);
-    drop(client);
-    session.join().unwrap().unwrap();
-
     let store = trellis::testing::retry_admission(|| Store::open_for_tests(temp.path(), &root));
     store.mcp_prepare_virgin_queue_for_tests().unwrap();
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -8402,7 +8414,6 @@ async fn mcp_declaration_cold_head_precedes_complete_pin_conflict() {
         .unwrap();
     let topology =
         TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
-    let index = topology.index_db(&identity);
     let mut registry = CheckoutRegistry::with_roots(topology);
     registry.attach_launch(143, &identity).unwrap();
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
@@ -8414,7 +8425,6 @@ async fn mcp_declaration_cold_head_precedes_complete_pin_conflict() {
     }))).unwrap();
     let response = next_reply(&mut reader);
     tool(&response, Some("index_not_ready"), true);
-    assert!(!index.exists(), "cold inspect created a derived database");
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
@@ -9810,11 +9820,8 @@ async fn mcp_source_cold_coordinator_admits_prior_head_then_rejects_stale_pin() 
         .unwrap();
     let topology =
         TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
-    let index = topology.index_db(&identity);
-    let mut registry = CheckoutRegistry::with_roots(topology);
-    registry.attach_launch(293, &identity).unwrap();
+    let registry = CheckoutRegistry::with_roots(topology);
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 293, None);
     let call = |id: i64| {
         modern(
             json!(id),
@@ -9824,16 +9831,6 @@ async fn mcp_source_cold_coordinator_admits_prior_head_then_rejects_stale_pin() 
             }),
         )
     };
-    writeln!(client, "{}", call(1)).unwrap();
-    tool(&next_reply(&mut reader), Some("index_not_ready"), true);
-    assert!(
-        !index.exists(),
-        "cold W5 created derived state without a prior head"
-    );
-    drop(reader);
-    drop(client);
-    session.join().unwrap().unwrap();
-
     let store = trellis::testing::retry_admission(|| Store::open_for_tests(temp.path(), &root));
     store.mcp_prepare_virgin_queue_for_tests().unwrap();
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -11138,6 +11135,9 @@ fn architecture_catalog_prompt_and_closed_inputs_use_both_protocol_modes() {
         ));
         assert_eq!(cold["error"]["code"], -32603, "{cold}");
         assert_eq!(cold["error"]["data"]["code"], "index_not_ready", "{cold}");
+        // #2083: only the tools' failures say how far the index is.
+        assert!(cold["error"]["data"].get("indexState").is_none(), "{cold}");
+        assert!(cold["error"]["data"].get("progress").is_none(), "{cold}");
         assert!(cold.get("result").is_none());
         for (id, aspect) in [(108, "references"), (109, "rules")] {
             let reply = peer.ask(frame(

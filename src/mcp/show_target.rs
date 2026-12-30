@@ -133,10 +133,11 @@ fn candidate(found: &Value) -> Value {
 /// The catalog entry: #818's answers with `candidates`, and the failures of a read that resolves
 /// through the architecture core.
 pub fn entry() -> Value {
-    let defs = super::catalog::definition_closure(
+    let mut defs = super::catalog::definition_closure(
         &super::catalog::definitions(),
         ["Basis", "Failure", "RequestId", "Text", "UInt"],
     );
+    super::catalog::add_startup_progress(&mut defs);
     let mut entry = show::entry();
     let mut success = entry["outputSchema"]["oneOf"][0].clone();
     let data = &mut success["properties"]["data"];
