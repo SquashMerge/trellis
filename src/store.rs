@@ -8034,6 +8034,8 @@ struct CoveragePlan {
     payload: Option<i64>,
     /// The freshness of each basis the payload records, by its stored basis ID.
     freshness: Vec<(i64, crate::semantic_records::Freshness)>,
+    /// How long writing the payload's rows took, for the import's diagnostics (#2093).
+    insert: Duration,
     /// Test seam: a reused payload the FULL oracle checks once its manifest row is written.
     #[cfg(feature = "test-support")]
     oracle: Option<native_first::oracle::PayloadHit>,
@@ -8124,6 +8126,7 @@ fn prewrite_coverage(
             producer_version: producer.version.clone(),
             payload,
             freshness,
+            insert: Duration::ZERO,
             #[cfg(feature = "test-support")]
             oracle: None,
         };
@@ -8359,6 +8362,7 @@ fn prewrite_coverage(
                 None,
             ),
         };
+        let mut insert = Duration::ZERO;
         let (payload, basis_ids) = if let Some(payload) = hit {
             if reference_term.is_some() {
                 semantic_payload::validate_reference_hit(
@@ -8406,6 +8410,7 @@ fn prewrite_coverage(
             }
             (payload, ids)
         } else {
+            let started = Instant::now();
             execute_cached(
                 db,
                 "INSERT INTO semantic_payloads(payload_key,producer_id,producer_version,language,path,version_id,batch_id,join_inputs,tally) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
@@ -8433,6 +8438,7 @@ fn prewrite_coverage(
                 &dependencies,
                 &bound_calls,
             )?;
+            insert = started.elapsed();
             (payload, ids)
         };
         let mut freshness = Vec::with_capacity(bases.len());
@@ -8440,8 +8446,8 @@ fn prewrite_coverage(
             let basis_id = basis_ids.get(encoded).context("missing payload basis")?;
             freshness.push((*basis_id, *fresh));
         }
-        #[allow(unused_mut)]
         let mut plan = plan(Some(payload), freshness);
+        plan.insert = insert;
         #[cfg(feature = "test-support")]
         if let (Some(_), Some(captured)) = (hit, _captured_pin)
             && inputs.check_hits()
@@ -8732,6 +8738,8 @@ struct PrewriteTransactions<'a> {
     chunk_rows: u64,
     /// The open transaction's watch and the connection's change count when it began.
     open: std::cell::RefCell<Option<(ReadersBlockedWatch<'a>, u64)>>,
+    /// The COMMITs so far and the time they took, for the import's diagnostics (#2093).
+    commits: std::cell::Cell<(u64, Duration)>,
     #[cfg(feature = "test-support")]
     hook: &'a Mutex<Option<BatchPrewriteHook>>,
 }
@@ -8756,7 +8764,10 @@ impl<'a> PrewriteTransactions<'a> {
         let mut open = self.open.borrow_mut();
         if let Some((watch, _)) = open.as_mut() {
             watch.check(self.db);
+            let started = Instant::now();
             storage_result(self.db.execute_batch("COMMIT"))?;
+            let (count, spent) = self.commits.get();
+            self.commits.set((count + 1, spent + started.elapsed()));
             // COMMIT released the lock: the watch clears its mark only now.
             *open = None;
         }
@@ -8790,6 +8801,87 @@ impl Drop for PrewriteTransactions<'_> {
             let _ = self.db.execute_batch("ROLLBACK");
             *self.open.get_mut() = None;
         }
+    }
+}
+
+/// Where a batch publication's time goes while it writes the documents' evidence (#2093), as
+/// one `staged_semantic` marker with `TRELLIS_INDEX_DIAGNOSTICS=1`. Reading back is what is
+/// left of the whole, so it holds the few statements outside the other three.
+struct StagedSemanticTimes {
+    started: Instant,
+    commits: (u64, Duration),
+    changes: u64,
+    prepare: Duration,
+    insert: Duration,
+    documents: usize,
+    /// The rows read back: provenance, symbols, declaration bindings, references, call
+    /// bindings, type relationships and producer references.
+    facts: [usize; 7],
+}
+impl StagedSemanticTimes {
+    fn begin(prewrite: &PrewriteTransactions<'_>) -> Self {
+        Self {
+            started: Instant::now(),
+            commits: prewrite.commits.get(),
+            changes: prewrite.db.total_changes(),
+            prepare: Duration::ZERO,
+            insert: Duration::ZERO,
+            documents: 0,
+            facts: [0; 7],
+        }
+    }
+    fn count(
+        &mut self,
+        publication: &crate::semantic_records::SemanticPublication,
+        evidence: &crate::semantic_records::ProducerReferenceEvidence,
+    ) {
+        self.documents += 1;
+        for (total, rows) in self.facts.iter_mut().zip([
+            publication.provenance.len(),
+            publication.symbols.len(),
+            publication.declaration_bindings.len(),
+            publication.references.len(),
+            publication.call_bindings.len(),
+            publication.type_relationships.len(),
+            evidence.references.len(),
+        ]) {
+            *total += rows;
+        }
+    }
+    /// Emits the marker; called once the last of these documents' rows has committed.
+    fn emit(self, prewrite: &PrewriteTransactions<'_>) {
+        if !crate::diagnostic_markers::diagnostics_enabled() {
+            return;
+        }
+        let (commits, commit) = prewrite.commits.get();
+        let commit = commit.saturating_sub(self.commits.1);
+        let read_back = self
+            .started
+            .elapsed()
+            .saturating_sub(self.prepare + self.insert + commit);
+        let [
+            provenance,
+            symbols,
+            declarations,
+            references,
+            calls,
+            types,
+            uses,
+        ] = self.facts;
+        crate::diagnostic_markers::diagnostic_marker(
+            "import",
+            "staged_semantic",
+            &format!(
+                "read_back_us={} prepare_us={} insert_us={} commit_us={} commits={} documents={} rows_written={} provenance={provenance} symbols={symbols} declaration_bindings={declarations} references={references} call_bindings={calls} type_relationships={types} producer_references={uses}",
+                read_back.as_micros(),
+                self.prepare.as_micros(),
+                self.insert.as_micros(),
+                commit.as_micros(),
+                commits - self.commits.0,
+                self.documents,
+                prewrite.db.total_changes().saturating_sub(self.changes),
+            ),
+        );
     }
 }
 
@@ -8955,6 +9047,7 @@ fn prewrite_staged_semantic(
     producer: &crate::semantic_records::Producer,
     batch: PayloadBatch<'_>,
     inputs: &semantic_payload::KeyInputs,
+    times: &mut StagedSemanticTimes,
     gate: &dyn Fn() -> Result<()>,
 ) -> Result<Vec<CoveragePlan>> {
     let db = prewrite.db;
@@ -8967,7 +9060,9 @@ fn prewrite_staged_semantic(
         "stage.",
         producer,
         &mut |publication, reference_evidence| {
+            times.count(&publication, &reference_evidence);
             for coverage in &publication.coverage {
+                let started = Instant::now();
                 let settlement: Option<String> = query_row_cached(
                     db,
                     "SELECT record FROM stage.out_settlements WHERE language=?1 AND path=?2",
@@ -8978,7 +9073,7 @@ fn prewrite_staged_semantic(
                     |r| r.get(0),
                 )
                 .optional()?;
-                plans.push(prewrite_coverage(
+                let plan = prewrite_coverage(
                     db,
                     documents_at,
                     coverage,
@@ -8987,7 +9082,10 @@ fn prewrite_staged_semantic(
                     Some(batch),
                     inputs,
                     settlement.as_deref(),
-                )?);
+                )?;
+                times.insert += plan.insert;
+                times.prepare += started.elapsed().saturating_sub(plan.insert);
+                plans.push(plan);
             }
             if index % 1000 == 999 {
                 gate()?;
@@ -15602,6 +15700,7 @@ impl Store {
             documents: 0,
             chunk_rows,
             open: std::cell::RefCell::new(None),
+            commits: std::cell::Cell::default(),
             #[cfg(feature = "test-support")]
             hook: &self.batch_prewrite_hook,
         }
@@ -15779,6 +15878,7 @@ impl Store {
             )?;
             timer.mark("raw_rows");
             gate()?;
+            let mut times = StagedSemanticTimes::begin(&prewrite);
             let plans = prewrite_staged_semantic(
                 &prewrite,
                 &admitted.old_key,
@@ -15792,9 +15892,11 @@ impl Store {
                         .map(|delta| (delta.base_batch_id, delta.base_captured_key.as_str())),
                 },
                 &self.payload_key_inputs(),
+                &mut times,
                 &gate,
             )?;
             prewrite.commit()?;
+            times.emit(&prewrite);
             timer.mark("staged_semantic");
             (batch_id, plans)
         };
