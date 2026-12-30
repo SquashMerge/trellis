@@ -418,6 +418,8 @@ function scopeAmbientModules(ts, program, root) {
     // `ambientModuleNames` lists only the blocks of declaration files.
     if (ts.isExternalModule(source)) continue;
     for (const { name } of source.statements.filter(ts.isModuleWithStringLiteralName)) {
+      // TypeScript refuses a block with a relative name, and never uses it.
+      if (ts.isExternalModuleNameRelative(name.text)) continue;
       if (!blocks.has(name.text)) blocks.set(name.text, new Set());
       blocks.get(name.text).add(packageOf(path.dirname(source.fileName)));
     }

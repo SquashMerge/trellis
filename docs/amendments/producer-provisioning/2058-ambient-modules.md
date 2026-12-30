@@ -15,9 +15,9 @@
 > | only in other packages | the file | unresolved |
 > | in both | unresolved | unresolved |
 >
-> A file's package is the nearest folder with a `package.json`, starting at the file's own folder and going up to the checkout's root. If there is none, it is the root. So a block in a shared types folder no longer applies to other packages. Blocks count if they are in files that aren't modules themselves. An import is any `import`, `export … from`, `import()` or JavaScript `require`, also for types only, and a `declare module 'x'` that adds to a module.
+> A file's package is the nearest folder with a `package.json`, starting at the file's own folder and going up to the checkout's root. If there is none, it is the root. So a block in a shared types folder no longer applies to other packages. Blocks count if they are in files that aren't modules themselves and `x` isn't a relative path. An import is any `import`, `export … from`, `import()` or JavaScript `require`, also for types only, and a `declare module 'x'` that adds to a module.
 >
-> A call through an unresolved import stays unproven, so a list that contains it isn't `complete`.
+> A call through an unresolved import stays unproven, so a list of callers that contains it isn't `complete`. A list of callees isn't either, with the known exception of a call through a variable: in `const f = require('x'); f()`, it counts as a call of the variable `f`.
 >
 > **Limits.** Trellis doesn't check which blocks a package's own config includes:
 > - If that config includes a block of another package, TypeScript would use the block there. Trellis uses the file, or nothing.
