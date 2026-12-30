@@ -494,7 +494,17 @@ pub(super) struct SemanticCalls<'a> {
     /// #1638: (document, basis) pairs whose proofs the full per-call reader has decoded in this
     /// scan. The shortcut decides a call only when every basis its proofs use is in here.
     validated_bases: BTreeSet<(String, String, i64)>,
+    /// #2065: the document of the last call. Calls come document by document, so one is enough.
+    document: Option<CallDocument<'a>>,
     locate: Locate<'a>,
+}
+
+/// The selected evidence of a document, without what it says of single calls.
+struct CallDocument<'a> {
+    language: String,
+    path: String,
+    projection: Option<crate::model::SemanticProjection>,
+    tuple: super::SemanticTuple<'a>,
 }
 
 /// #1638: every binding row of one call in a payload: the whole stored row (columns 0 to 28, as
@@ -541,6 +551,7 @@ impl<'a> SemanticCalls<'a> {
             external_documents: BTreeMap::new(),
             validated_documents: BTreeSet::new(),
             validated_bases: BTreeSet::new(),
+            document: None,
             locate: Locate {
                 db,
                 selected,
@@ -804,41 +815,60 @@ impl<'a> SemanticCalls<'a> {
         }))
     }
 
+    /// The selected evidence of `document`, or `None` without any.
+    fn call_document(
+        &mut self,
+        document: &crate::native_records::DocumentKey,
+    ) -> Result<Option<&CallDocument<'a>>> {
+        let (language, path) = (&document.language, &document.path);
+        if self
+            .document
+            .as_ref()
+            .is_none_or(|read| (&read.language, &read.path) != (language, path))
+        {
+            self.document = None;
+            let Some(tuple) = self.tuple(language, path)? else {
+                return Ok(None);
+            };
+            let producer = self
+                .selection
+                .producer(language)
+                .expect("selected tuple producer");
+            let projection = native_first::semantic_projection_for(
+                self.db,
+                self.selected.pin,
+                producer,
+                language,
+                path,
+            )?;
+            let basis_key = projection.as_ref().map_or_else(
+                || self.selected.key.clone(),
+                |projection| semantic_pin_key(projection.semantic_basis_pin),
+            );
+            self.document = Some(CallDocument {
+                language: language.clone(),
+                path: path.clone(),
+                projection,
+                tuple: super::read_semantic_document(self.db, &basis_key, tuple)?,
+            });
+        }
+        Ok(self.document.as_ref())
+    }
+
     /// The selected binding of one measured call, or `None` for syntax-only evidence.
     pub(super) fn call(
         &mut self,
         call: &crate::native_records::Call,
     ) -> Result<Option<CallSemantic>> {
-        let Some(tuple) = self.tuple(&call.document.language, &call.document.path)? else {
+        let db = self.db;
+        let Some(document) = self.call_document(&call.document)? else {
             return Ok(None);
         };
         let encoded = id_codec::encode_occ(&call.id)
             .context(SelectedIntegrity("invalid selected call ID".into()))?;
-        let producer = self
-            .selection
-            .producer(&call.document.language)
-            .expect("selected tuple producer");
-        let projection = native_first::semantic_projection_for(
-            self.db,
-            self.selected.pin,
-            producer,
-            &call.document.language,
-            &call.document.path,
-        )?;
-        let basis_key = projection.as_ref().map_or_else(
-            || self.selected.key.clone(),
-            |projection| semantic_pin_key(projection.semantic_basis_pin),
-        );
-        let facts = read_semantic_tuple_for_call(
-            self.db,
-            &basis_key,
-            Some(tuple),
-            None,
-            true,
-            Some(&encoded),
-        )?;
-        let [coverage] = <[_; 1]>::try_from(facts.coverage)
-            .map_err(|_| SelectedIntegrity("corrupt selected semantic coverage".into()))?;
+        let facts = super::read_semantic_call(db, &document.tuple, &encoded)?;
+        let projection = document.projection.clone();
+        let coverage = document.tuple.coverage.clone();
         let semantic = SemanticDocument {
             projection: projection.clone(),
             coverage: coverage.clone(),
