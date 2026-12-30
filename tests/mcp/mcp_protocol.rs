@@ -5887,7 +5887,7 @@ fn repeating_one_call_in_a_never_indexed_checkout_succeeds() {
                         assert_eq!(error["indexState"], "indexing", "{reply}");
                         assert!(error.get("progress").is_some(), "{reply}");
                     }
-                    Some("building") => {}
+                    Some("rebuild_in_progress" | "building") => {}
                     Some(_) => panic!("{name}: {reply}"),
                 }
                 false
