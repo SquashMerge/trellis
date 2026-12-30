@@ -3600,6 +3600,9 @@ fn final_resolved_drift_is_attributed_for_every_tool_and_both_modes() {
 /// Unstalled, the fixture's common-directory lookups are answered as fixed
 /// fixture input, so a selection's own bounded lookups never wait on real Git
 /// startup on a loaded host (#197); other commands run the real Git.
+///
+/// An ordinary checkout's lookup needs no Git (#2082). A process that is to run this one also gets
+/// `GIT_OBJECT_DIRECTORY`, set to where the objects are anyway, which leaves every lookup to Git.
 fn stalling_git_path(
     temp: &Path,
     flag: &Path,
@@ -3815,12 +3818,16 @@ fn a_stalled_final_check_does_not_hold_other_calls() {
     let (main, linked) = git_linked_fixture(temp.path());
     let stalled = temp.path().join("stall-git");
     let path = stalling_git_path(temp.path(), &stalled, false, (&main, &linked));
+    let objects = main.join(".git/objects");
     let socket = temp.path().join("phase.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let mut peer = Peer::start_with_phase_env(
         Some(&main),
         Some(("selected_final", &socket)),
-        &[("PATH", path.as_os_str())],
+        &[
+            ("PATH", path.as_os_str()),
+            ("GIT_OBJECT_DIRECTORY", objects.as_os_str()),
+        ],
     );
     let describe = |id: Value, workspace: Option<&Path>| {
         serde_json::to_string(&explore_in(false, id, workspace)).unwrap()
@@ -4089,6 +4096,7 @@ fn earlier_call_is_decided_while_a_later_final_check_stalls(hold_stage: &'static
     let (main, linked) = git_linked_fixture(temp.path());
     let stalled = temp.path().join("stall-git");
     let path = stalling_git_path(temp.path(), &stalled, false, (&main, &linked));
+    let objects = main.join(".git/objects");
     let socket = temp.path().join("phase.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     // Each pause reports its arrival and waits for its own release.
@@ -4138,6 +4146,7 @@ fn earlier_call_is_decided_while_a_later_final_check_stalls(hold_stage: &'static
         Some(("call_worker,selected_final,final_recheck", &socket)),
         &[
             ("PATH", path.as_os_str()),
+            ("GIT_OBJECT_DIRECTORY", objects.as_os_str()),
             ("TRELLIS_TEST_MCP_RELAY_DEADLINE_MS", "10000".as_ref()),
         ],
     );
