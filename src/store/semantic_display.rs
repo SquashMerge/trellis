@@ -4609,15 +4609,22 @@ mod projection_tests {
             ("b.py", "def f():\n    f()\n"),
         ]
         .map(|(path, text)| (path.to_owned(), text.to_owned()));
-        let (_state, _workspace, store, pin) = mcp_read::find_scope_tests::indexed(&files);
-        let key = semantic_pin_key(pin);
+        let (_state, workspace, store, older) = mcp_read::find_scope_tests::indexed(&files);
+        std::fs::write(workspace.path().join("c.js"), "function g() {}\n").unwrap();
+        let (pin, _) = crate::index_coordinator::reconcile_workspace(
+            &store,
+            &crate::model::IndexOptions::new(workspace.path().to_owned()),
+            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            |_| {},
+        )
+        .unwrap();
+        assert_ne!(pin, older);
+        let [older, key] = [older, pin].map(semantic_pin_key);
         let change = |sql: &[&str]| {
             let db = store.cache_write().unwrap();
             db.pragma_update(None, "foreign_keys", "OFF").unwrap();
             for sql in sql {
-                let sql = sql
-                    .replace("HEAD", &key)
-                    .replace("OLD", "pin:v1:11111111-1111-4111-8111-111111111111:1");
+                let sql = sql.replace("HEAD", &key).replace("OLD", &older);
                 assert!(db.execute(&sql, []).unwrap() >= 1, "{sql}");
             }
             db.pragma_update(None, "foreign_keys", "ON").unwrap();
@@ -4685,7 +4692,6 @@ mod projection_tests {
         // JavaScript's evidence stays at an older revision and `a.js` needs it again. Python's is
         // current, so it has no older basis.
         change(&[
-            "INSERT INTO native_revisions SELECT 'OLD',source_set_id,toolchain_hash,config_hash,dependency_hash,'older',source_inventory,dependency_observations,retained_toolchain,retained_config,retained_dependencies,reconcile_options,class_warnings,class_truncated,graph_stats,graph_diagnostics,0 FROM native_revisions WHERE id='HEAD'",
             "INSERT INTO semantic_revision_producers(revision_id,id,version,context_mode) VALUES('OLD','js','1','fullCaptured'),('OLD','py','1','fullCaptured')",
             "UPDATE semantic_coverage SET revision_id='OLD' WHERE producer_id='js'",
             "INSERT INTO semantic_projection_origins VALUES('HEAD','js','OLD')",

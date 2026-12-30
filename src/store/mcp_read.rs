@@ -9383,11 +9383,6 @@ pub(crate) mod find_scope_tests {
                 ),
                 false,
             ),
-            (
-                "another source set",
-                "UPDATE native_revisions SET source_set_id='elsewhere'".to_owned(),
-                false,
-            ),
         ];
         // Python is searched alone, JavaScript and TypeScript together.
         for (path, language) in [
@@ -9404,23 +9399,17 @@ pub(crate) mod find_scope_tests {
                     document_key(&store, "javascript", "quiet.js"),
                     document_key(&store, language, path),
                 ]);
-                // Selecting a revision also finds some of these defects. The scan must find each
-                // one itself, so the revision is selected before the damage.
+                // The revision is selected before the damage, so the scan must find it itself.
                 let selected = store.evidence_response().unwrap().selected(None).unwrap();
                 if !sql.is_empty() {
                     damage(&store, &sql.replace("PATH", path));
                 }
                 let read = store.evidence_response().unwrap();
                 for (target, searched) in [(&js, path != "other.py"), (&py, path == "other.py")] {
-                    let everywhere = *what == "another source set";
                     for sources in [None, Some(&some)] {
                         let what = format!("{what} in {path}, target in {}", target.path);
                         let found = compare(&read, &selected, target, sources, &what);
-                        assert_eq!(
-                            found.is_ok(),
-                            *valid || !(searched || everywhere),
-                            "{what}: {found:?}"
-                        );
+                        assert_eq!(found.is_ok(), *valid || !searched, "{what}: {found:?}");
                         if let (Ok(counts), None) = (&found, sources) {
                             // Column 0 counts the files that 1 to 3 count again.
                             let files: u64 = counts.iter().flat_map(|row| &row[1..]).sum();
@@ -9432,38 +9421,48 @@ pub(crate) mod find_scope_tests {
         }
     }
 
-    /// The scan and its reference agree when one path is a file in two languages, and after
-    /// edits, when an older revision still has the versions that were replaced.
+    /// Two states that the scan does not have to tell apart, because no such index is opened: a
+    /// revision of another source set, and one path that is a file in two languages.
     #[test]
-    fn a_callers_scope_matches_for_a_shared_path_and_after_edits() {
+    fn an_index_with_a_foreign_revision_or_a_shared_path_is_not_opened() {
+        for (sql, expected) in [
+            (
+                "UPDATE native_revisions SET source_set_id='elsewhere'",
+                "missing native pair metadata",
+            ),
+            (
+                "UPDATE revision_documents SET path='calls.js' WHERE path='calls.ts'",
+                "duplicate captured source path",
+            ),
+        ] {
+            let (_state, _workspace, store, _) = callers(0);
+            damage(&store, sql);
+            let error = store.evidence_response().err().expect(sql);
+            assert!(format!("{error:#}").contains(expected), "{sql}: {error:#}");
+        }
+    }
+
+    /// The scan and its reference agree when the index also has the files of older revisions.
+    #[test]
+    fn a_callers_scope_matches_with_older_revisions() {
         let (_state, _workspace, store, _) = callers(1);
-        // An older revision, whose version of `quiet.ts` is damaged: no scan of the current one
-        // may look at it.
+        // Another revision, whose files are damaged: a scan of the current one never reads them.
         damage(
             &store,
-            "INSERT INTO revision_documents SELECT 'older',language,path,vid+1000,gid,cid,capture_stat,
+            "INSERT INTO revision_documents SELECT 'older',language,path,vid,gid,cid,capture_stat,
              0,1,'complete',NULL,ordinal,class_complete FROM revision_documents",
         );
         let target = document_key(&store, "javascript", "target.js");
         let some = BTreeSet::from([
-            document_key(&store, "typescript", "calls.js"),
+            document_key(&store, "javascript", "calls.js"),
             document_key(&store, "typescript", "quiet.ts"),
         ]);
-        let check = |what: &str| {
-            let read = store.evidence_response().unwrap();
-            let selected = read.selected(None).unwrap();
-            for (sources, files) in [(None, 7), (Some(&some), 2)] {
-                let counts = compare(&read, &selected, &target, sources, what).unwrap();
-                assert_eq!(counts.iter().flat_map(|row| &row[1..]).sum::<u64>(), files);
-            }
-        };
-        for table in ["revision_documents", "document_versions"] {
-            damage(
-                &store,
-                &format!("UPDATE {table} SET path='calls.js' WHERE path='calls.ts'"),
-            );
+        let read = store.evidence_response().unwrap();
+        let selected = read.selected(None).unwrap();
+        for (sources, files) in [(None, 7), (Some(&some), 2)] {
+            let counts = compare(&read, &selected, &target, sources, "older").unwrap();
+            assert_eq!(counts.iter().flat_map(|row| &row[1..]).sum::<u64>(), files);
         }
-        check("one path in two languages");
 
         let (_state, workspace, store, first) = callers(1);
         let edit = |text: &str| {
