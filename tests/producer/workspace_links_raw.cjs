@@ -1165,6 +1165,20 @@ function ambientInFoundFile() {
     success(result);
     assert.equal(callTargets(result, tree)['b/use.ts:2 f'] ?? null, target, label);
   }
+  // Two installed copies of one package are one file to TypeScript.
+  const twice = { 'tsconfig.json': { compilerOptions: co } };
+  for (const dir of ['a', 'b']) {
+    Object.assign(twice, {
+      [`${dir}/package.json`]: { name: dir }, [`${dir}/use.ts`]: "import { f } from 'v';\nexport const r = f();\n",
+      [`${dir}/node_modules/v/package.json`]: { name: 'v', version: '1.0.0', types: 'types.d.ts' }, [`${dir}/node_modules/v/types.d.ts`]: block,
+    });
+  }
+  const result = run(prepare('ambient-twice', { tree: twice, members: [], candidates: [], links: null }), 'scoped', { generated: true });
+  success(result);
+  for (const dir of ['a', 'b']) {
+    const { occurrences } = result.index.documents.find((document) => document.relative_path === `${dir}/use.ts`);
+    assert.ok(occurrences.some(({ symbol }) => / v 1\.0\.0 .*f\(\)\.$/.test(symbol)), `${dir}: ${occurrences.map(({ symbol }) => symbol)}`);
+  }
 }
 
 /** #2058: with the generated config, a block `declare module 'x'` applies in its own package. */

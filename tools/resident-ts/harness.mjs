@@ -261,6 +261,7 @@ async function runCorpus(args, corpus, scip) {
     current = rev;
     const cliN = cli(`cli-${rev}`);
     const entry = { name: step.name, mode: reply.mode ?? reply.type, reason: reply.reason ?? null, ms: Math.round(reply.ms), rssBytes: rss(), failures: [] };
+    if (step.mode && entry.mode !== step.mode) entry.failures.push(`the step is ${entry.mode}, not ${step.mode}`);
     if (reply.type !== 'done') entry.failures.push(`reply ${reply.type} ${reply.code ?? ''}`);
     else if (reply.mode === 'delta') {
       const out = admittedClaims(scip, reply.file);

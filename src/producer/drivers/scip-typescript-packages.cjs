@@ -416,8 +416,12 @@ function scopeAmbientModules(ts, program, root) {
     }
     return packages.get(dir);
   };
+  // If a package is installed twice, TypeScript stands a redirect in for the second copy of a file.
+  // It shares the first copy's nodes and is never bound.
+  const target = (source) => source?.redirectInfo?.redirectTarget ?? source;
+  const sources = program.getSourceFiles().filter((source) => target(source) === source);
   const blocks = new Map();
-  for (const source of program.getSourceFiles()) {
+  for (const source of sources) {
     // `ambientModuleNames` lists only the blocks of declaration files.
     if (ts.isExternalModule(source)) continue;
     for (const { name } of source.statements.filter(ts.isModuleWithStringLiteralName)) {
@@ -440,7 +444,7 @@ function scopeAmbientModules(ts, program, root) {
   const empty = ts.createSourceFile('/trellis-ambient:none.d.ts', '', ts.ScriptTarget.Latest);
   program.getSourceFile = (name) => (name === empty.fileName ? empty : getSourceFile(name));
   const nothing = { resolvedModule: { resolvedFileName: empty.fileName, extension: ts.Extension.Dts, isExternalLibraryImport: false } };
-  for (const source of program.getSourceFiles()) {
+  for (const source of sources) {
     const own = packageOf(path.dirname(source.fileName));
     for (const literal of [...source.imports, ...source.moduleAugmentations.filter(ts.isStringLiteral)]) {
       const name = literal.text;
@@ -450,7 +454,7 @@ function scopeAmbientModules(ts, program, root) {
       const { owners, files } = block;
       const mode = program.getModeForUsageLocation(source, literal);
       const found = resolve(source, name, mode)?.resolvedModule;
-      const file = found && getSourceFile(found.resolvedFileName);
+      const file = found && target(getSourceFile(found.resolvedFileName));
       // The file that the import finds may itself be the only one with blocks of that name. It isn't
       // a module, so its block is what the import gets.
       const decision = owners.has(own) ? (owners.size === 1 && !found ? 'block' : 'none')

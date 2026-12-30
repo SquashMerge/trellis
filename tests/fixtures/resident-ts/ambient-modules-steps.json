@@ -23,5 +23,9 @@
  {"name":"the file with that import again","ops":[{"op":"append","path":"app/found.ts","text":"// d\n"}]},
  {"name":"the third package's block is deleted","ops":[{"op":"delete","path":"packages/other/src/found.d.ts"}]},
  {"name":"the found file becomes a module","ops":[{"op":"write","path":"app/node_modules/found/types.d.ts","text":"export function fv(): number;\ndeclare module 'found' { export function fv(): number; }\n"}]},
- {"name":"the file with that import once more","ops":[{"op":"append","path":"app/found.ts","text":"// e\n"}]}
+ {"name":"the file with that import once more","ops":[{"op":"append","path":"app/found.ts","text":"// e\n"}]},
+ {"name":"the body of a CommonJS file","mode":"delta","ops":[{"op":"replace","path":"app/common.js","from":"return 1;","to":"return 2;"}]},
+ {"name":"a package that is installed twice","ops":[{"op":"write","path":"app/node_modules/dup/package.json","text":"{\"name\":\"dup\",\"version\":\"1.0.0\",\"types\":\"types.d.ts\"}"},{"op":"write","path":"app/node_modules/dup/types.d.ts","text":"declare module 'dup' { export function dup(): number; }\n"},{"op":"write","path":"packages/help/node_modules/dup/package.json","text":"{\"name\":\"dup\",\"version\":\"1.0.0\",\"types\":\"types.d.ts\"}"},{"op":"write","path":"packages/help/node_modules/dup/types.d.ts","text":"declare module 'dup' { export function dup(): number; }\n"}]},
+ {"name":"a file that imports it","mode":"delta","ops":[{"op":"append","path":"packages/help/src/dup.ts","text":"// c\n"}]},
+ {"name":"the other file that imports it","mode":"delta","ops":[{"op":"append","path":"app/dup.ts","text":"// c\n"}]}
 ]
