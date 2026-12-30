@@ -1012,6 +1012,33 @@ fn a_changed_head_does_not_block_its_old_revision() {
     }
 }
 
+/// The same when the owner never read the edit's head, because the undo was published before it
+/// looked: the quiet period starts when the run ends, though the minimum interval is over.
+#[test]
+fn an_unseen_changed_head_still_waits_for_quiet() {
+    let base = Instant::now();
+    let mut s = ready(&[ALPHA], base);
+    let token = activate(&mut s, ALPHA, NOW_MS);
+    let ended = run_ended(
+        &serde_json::json!({
+            "runId": "run",
+            "outcome": "stale_basis",
+            "errorCode": HEAD_CHANGED,
+            "sourceRevision": "h1",
+        }),
+        "h1",
+    );
+    s.apply(tagged(ALPHA, &token, ended), 1, base + secs(210));
+    s.set_head(head("h1", 3, &[ALPHA]), base + secs(211));
+    let waiting = at(&mut s, &live(), base, 219);
+    assert_eq!(waiting.action, Action::None, "the quiet period holds");
+    assert_eq!(waiting.statuses[ALPHA].state, AutoState::Scheduled);
+    assert_eq!(
+        at(&mut s, &live(), base, 220).action,
+        Action::Start(ALPHA.into())
+    );
+}
+
 #[test]
 fn failure_is_cleared_only_by_an_import() {
     let base = Instant::now();

@@ -734,7 +734,18 @@ impl OwnerState {
                     AutoOutcome::Imported => {
                         self.last_failure.remove(&producer);
                     }
-                    AutoOutcome::Superseded | AutoOutcome::Preempted => {}
+                    AutoOutcome::Superseded => {
+                        // The head moved, but an edit undone at once can bring it back before
+                        // this owner reads it. The quiet period then starts now, not when the
+                        // owner first saw the revision (#2092).
+                        if !active.supersede_requested
+                            && let Some(head) = &mut self.head
+                            && head.native == active.basis
+                        {
+                            head.seen_at = now;
+                        }
+                    }
+                    AutoOutcome::Preempted => {}
                     AutoOutcome::Failed { code, basis } => {
                         self.last_failure
                             .insert(producer.clone(), Failure { code, basis });
