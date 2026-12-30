@@ -203,6 +203,7 @@ fn resident_runs(availability: Availability, generated: bool) -> Option<String> 
         |root| {
             real::copy_tree(&fixture, root);
             if generated {
+                fs::create_dir(root.join(".git")).unwrap();
                 // An npm workspace: a run with links is a batch run.
                 fs::remove_file(root.join("yarn.lock")).unwrap();
                 fs::remove_file(root.join(".yarnrc.yml")).unwrap();

@@ -510,7 +510,7 @@ fn a_generated_project_uses_the_driver_only_with_the_pinned_versions() {
                 .count()
         };
         assert_eq!(named("/driver.cjs"), usize::from(scoped), "{argv:?}");
-        assert_eq!(named("/dist/src/main.js"), 1, "{argv:?}");
+        assert_eq!(named("/main.js"), 1, "{argv:?}");
         let table = &plan["inputs"]["packageProjects"]["table"];
         assert_eq!(table["version"], 1);
         assert_eq!(table["candidates"], json!([]));
