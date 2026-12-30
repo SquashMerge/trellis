@@ -276,7 +276,8 @@ Every error says whether it is `retryable`; follow that field first.
 | `unsupported_target` | Explore can't take this spelling of a target. | Use the `alternative` `{kind, target}` in the error, if present. |
 | `store_unavailable` | The index or another store can't be read or created, or building the index keeps failing; in that last case the message names the reason. | Retry only if `retryable: true` (a failed architecture build that will be tried again). Otherwise tell the user to run `trellis status`. |
 | `root_changed` | The checkout's folder was replaced. | Check that the checkout is still at that path, then reconnect the server. |
-| `rebuild_in_progress` / `daemon_stopping` / `daemon_unavailable` / `too_many_requests` / `checkout_capacity` | The daemon is busy, restarting, or full (`retryable: true`). | Retry briefly. |
+| `rebuild_in_progress` | A large index is being written (`retryable: true`). On a large repository this can take half a minute, also after `index_not_ready`. | Wait a few seconds and repeat the same call. |
+| `daemon_stopping` / `daemon_unavailable` / `too_many_requests` / `checkout_capacity` | The daemon is busy, restarting, or full (`retryable: true`). | Retry briefly. |
 | `invalid_request` | Bad argument combination (such as `offset` with multiple aspects, `metric` without `metrics`, or malformed prospective path). | Fix the arguments per the schema above. |
 
 ---

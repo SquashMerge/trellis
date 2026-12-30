@@ -16,8 +16,9 @@ did. This holds for the session's own checkout, for one selected with `workspace
 their own rules (Decision 0009).
 
 **The answer until then** is still `index_not_ready` with `retryable:true` and a null basis; the call
-doesn't wait for the index. Once the first head is published, repeating the same call is answered
-normally; an old `expectedBasis` then conflicts as usual (`stale` in `trellis_show`).
+doesn't wait for the index. While a large index is being written, it can be `rebuild_in_progress`
+instead, which is also retryable. Once the first head is published, repeating the same call is
+answered normally; an old `expectedBasis` then conflicts as usual (`stale` in `trellis_show`).
 
 **New fields.** The closed `Failure` schema of `trellis_search` and `trellis_show` gets the optional
 `indexState` and `progress` that Explore's already has (#1744). All three tools give them for every
