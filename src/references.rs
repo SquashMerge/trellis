@@ -39,6 +39,7 @@ pub(crate) use incremental::SourceFacts;
 pub(crate) use incremental::{
     KeptRead, KeptSyntax, ReferencePreparation, finish_incremental, prepare_incremental,
 };
+pub(crate) use javascript::relative_module;
 #[cfg(feature = "test-support")]
 pub use work::{
     ReferenceWorkLimitForTests, ReferenceWorkLimitGuardForTests, SiteLimitGuardForTests,
