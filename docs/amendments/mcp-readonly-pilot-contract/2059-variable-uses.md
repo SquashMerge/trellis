@@ -18,21 +18,25 @@ doesn't say what the shorthand `{ V }` means where `V` is an imported variable, 
 conditions on the variable and its file hold: for a use in another file, those for calls from another
 file. Otherwise it is `pointsHere`. #2016's limit about replaced exports applies here too.
 
-For `use` rows of functions and variables alike: a use in a JavaScript file of a declaration in a
+For every `use` row, not only a variable's: a use in a JavaScript file of a declaration in a
 TypeScript file is `pointsHere` if #2005 counts the JavaScript file that belongs to the TypeScript
 one, because the program may run that file.
 
 **New reason `exportNotFollowed`.** It makes a list of `callers` `listed` if nothing makes it `gaps`.
-It means that a JavaScript or TypeScript file exports its own top-level declaration in another value,
-for example with `export default wrap(V)` or `module.exports = { run: V }`. Users of that value may not
-be listed. A plain `export default V` doesn't count, because the type checker follows it. Nor does an
-export by the declaration's own name, such as `module.exports = { V }`: calls through it still have
-that name. The reason needs no type checker evidence, has no number, and stands after
-`unverifiedInclude` and before `observedOnly`, on every page. It doesn't change `truncated`. If
-`paths` leave no file to search, `noFileSelected` takes its place.
+It means that a JavaScript or TypeScript file exports its own top-level declaration in a form that
+Trellis doesn't follow: with `export default …`, TypeScript's `export = …`, `module.exports = …`,
+`module.exports.x = …` or `exports.x = …`, for example `export default wrap(V)` or
+`module.exports = { run: V }`. Users of that export may not be listed. A plain `export default V`
+doesn't count, nor does an export by the declaration's own name, such as `module.exports = { V }`.
+The reason needs no type checker evidence, has no number, and stands after `unverifiedInclude` and
+before `observedOnly`, on every page. It doesn't change `truncated`. If `paths` leave no file to
+search, `noFileSelected` takes its place.
 
-Trellis looks only at the text of the declaration's own file, and doesn't recognize every such export.
-It also doesn't look for `import('./v')` in other files. So a list can still say `complete` although
-such users exist.
+**Limits.** A list can still say `complete` although users are missing, for example:
+
+- if the declaration goes on through another name, as in `export const B = memo(V)`. That place can be
+  listed, but the uses of `B` aren't;
+- if an export by the same name is used without a call, as in `handlers.V` or `<Icons.V />`;
+- with `ns.default()`, a default-exported class, or `import('./v')` in another file.
 
 `toolVersion` is **99** (previously 98).
