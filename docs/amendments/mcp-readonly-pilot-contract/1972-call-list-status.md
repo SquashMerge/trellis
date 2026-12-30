@@ -88,6 +88,8 @@ otherwise. One reason of the first group makes the status `gaps`.
 
 *Amended by [#2006: `callers` of a constructor](2006-callers-of-a-constructor.md).*
 
+*Amended by [#2059: `callers` of a JavaScript or TypeScript variable](2059-variable-uses.md).*
+
 **Numbers.** `boundSites`, `unprovenSites` and `gapDocuments` are always there, also at 0. The other
 number fields are there only with their reason, except that a full answer always has
 `unverifiedIncludes` for callers.

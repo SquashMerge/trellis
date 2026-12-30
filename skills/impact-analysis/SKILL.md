@@ -83,6 +83,9 @@ The list is a **name match, not proof**. Read each native caller's `bindingMatch
     `include!` or for macros. You can narrow `paths` to find an `included` file, but keep the file
     that it includes in `paths`: without it, the reason can change to `unreadSource`.
   - `closureTarget`: ask about the function that contains the closure, if there is one.
+  - `exportNotFollowed`: the file exports this declaration in another value, for example with
+    `export default wrap(View)`. Search for the files that import this one: users of that value
+    may not be listed.
   - `constructorCalls`: Trellis can't search for the calls that create an object here. Search the
     text for `new X(` or `X(`, with the name of the class.
   - `noFileSelected`: change `paths` so that they include a file in the function's language.
@@ -93,7 +96,8 @@ The list is a **name match, not proof**. Read each native caller's `bindingMatch
   of that file for the name too. It lists at most eight files;
   `gapCandidateCount` counts them all, so compare the two.
 
-At the end come `use` rows: other places that the type checker resolved to this function.
+At the end come `use` rows: other places that the type checker resolved to this function,
+or to this variable in JavaScript and TypeScript.
 
 - `use` is `call` (one that the calls above leave out, such as a call by an import's other name),
   `import`, or `reference`: passed on, stored, re-exported with `export`, assigned to or named in

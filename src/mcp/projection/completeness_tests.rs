@@ -3267,6 +3267,12 @@ fn the_textual_summary_is_bounded() {
     for (more, constructor_calls, offset, next) in [
         (completeness::More::None, false, 0, None),
         (
+            completeness::More::None,
+            false,
+            max as usize,
+            Some(max as usize),
+        ),
+        (
             completeness::More::Unnamed,
             false,
             max as usize,
@@ -3295,6 +3301,8 @@ fn the_textual_summary_is_bounded() {
             unmeasured: &unmeasured,
             more,
             constructor_calls,
+            // Never of a closure, which has no name, or of a constructor, which is in a class.
+            exported_in_value: more == completeness::More::None && !constructor_calls,
             page: completeness::SectionPage {
                 offset,
                 next,
@@ -3341,6 +3349,7 @@ fn a_list_without_a_file_keeps_its_other_reasons() {
             more,
             // #2006: this too is left out.
             constructor_calls: relation == completeness::Relation::Callers,
+            exported_in_value: false,
             page: completeness::SectionPage {
                 offset,
                 next: None,
@@ -3398,6 +3407,7 @@ fn a_candidate_that_does_not_fit_is_still_counted() {
             },
             more: completeness::More::None,
             constructor_calls: false,
+            exported_in_value: false,
             page: completeness::SectionPage {
                 offset: 0,
                 next: None,
@@ -3451,6 +3461,7 @@ fn the_producer_call_clause_fits_the_note_at_any_count() {
             },
             more: completeness::More::None,
             constructor_calls: false,
+            exported_in_value: false,
             page: completeness::SectionPage {
                 offset: next.unwrap_or(0),
                 next,

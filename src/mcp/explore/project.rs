@@ -532,8 +532,8 @@ fn append_references(
     Ok(())
 }
 
-/// #1966: what a function's uses by the type checker never include, and what a label means.
-const USES_NOTE: &str = "Places the type checker resolved to this function that the calls above leave out. One it did not resolve is not listed. maybeCall: the place may be a call that no evidence marks as one";
+/// #1966: what the uses by the type checker never include, and what a label means.
+const USES_NOTE: &str = "Places the type checker resolved to this declaration that the calls above leave out. One it did not resolve is not listed. maybeCall: the place may be a call that no evidence marks as one";
 /// #2046: [`USES_NOTE`] for a list with a use by evidence that isn't current.
 const OLDER_USES_NOTE: &str = "Uses left out of the call list. A possibly stale use named this syntax ID in the selected evidence; the ID may now name a different declaration. Unresolved uses are not listed. maybeCall: the place may be a call that no evidence marks as one";
 /// #1966: what [`USES_NOTE`] adds when no use is listed because there are too many.
@@ -558,12 +558,21 @@ fn append_uses(
             .zip(end.checked_sub(uses.offset))
             .and_then(|(start, end)| uses.rows.get(start..end))
             .context("store_unavailable: uses outside the read window")?;
-        let one_body = !uses.only_declared
+        let everywhere = !uses.only_declared
             && crate::semantic_import::runs_one_body(target, uses.container.as_ref());
+        let [own, other] = uses.constant;
+        let one_body = |found: &crate::store::mcp_read::McpUse| {
+            let constant = if found.document == *target.document {
+                own
+            } else {
+                other
+            };
+            (everywhere || constant) && !found.twin
+        };
         rows.extend(
             listed
                 .iter()
-                .map(|found| tagged("use", projection::use_row(found, one_body))),
+                .map(|found| tagged("use", projection::use_row(found, one_body(found)))),
         );
         // #2046: the calls' own warnings are only about the calls.
         if listed.iter().any(|found| !found.fresh) {

@@ -949,6 +949,7 @@ fn project_outgoing(
             calls => completeness::More::LeftOut(calls as u64),
         },
         constructor_calls: false,
+        exported_in_value: false,
         page: section.page,
         producer_calls: section.producer_calls,
     };
@@ -1215,6 +1216,7 @@ fn project_incoming(
             completeness::More::None
         },
         constructor_calls: result.targets.unsearched,
+        exported_in_value: result.targets.exported_in_value,
         page: section.page,
         producer_calls: section.producer_calls,
     };

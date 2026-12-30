@@ -32,6 +32,7 @@ use trellis::{
     store::Store,
 };
 
+use crate::semantic_batch_store::{McpSession, explored};
 use crate::semantic_batch_support::{DocSpec, edit_descriptor, edit_page, sha256};
 
 const STUB: &str = "trellis-synthetic-scip";
@@ -127,6 +128,11 @@ fn world() -> World {
 
 /// A workspace of `files`, all of `language`, natively published.
 fn world_of(files: &[(&str, &str)], language: &'static str) -> World {
+    world_with(files, language, false)
+}
+
+/// [`world_of`], with the request queue that an MCP session needs if `mcp`.
+fn world_with(files: &[(&str, &str)], language: &'static str, mcp: bool) -> World {
     let state = tempfile::tempdir().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
@@ -134,6 +140,9 @@ fn world_of(files: &[(&str, &str)], language: &'static str) -> World {
         write(&root, path, text);
     }
     let store = trellis::testing::retry_admission(|| Store::open_for_tests(state.path(), &root));
+    if mcp {
+        store.mcp_prepare_virgin_queue_for_tests().unwrap();
+    }
     store.set_retention_clock_for_tests(1_000, 0);
     let world = World {
         _state: state,
@@ -1715,6 +1724,60 @@ fn twin_added_or_removed(typescript: &str, javascript: &str) {
     }
     let full = world.import(&world.full()).unwrap();
     assert_eq!(calls(full), fresh(["Direct", "Direct"]));
+}
+
+/// #2005, #2059: a use of `run` by another name in a JavaScript file proves nothing if only the
+/// base of a delta that inherits the file has `twin.js`. A use in TypeScript stays proved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_javascript_use_past_a_twin_that_only_the_base_has_proves_nothing() {
+    let files = [
+        ("src/js.js", "function fromJs(other){ other(); }\n"),
+        ("src/ts.ts", "function fromTs(other){ other(); }\n"),
+        ("src/twin.js", "function twin(){ }\n"),
+        ("src/twin.ts", "function run(){ }\n"),
+    ];
+    // As the type checker resolves an import's other name.
+    let docs = files.map(|(path, text)| match text.find("other();") {
+        Some(at) => {
+            let (at, end) = (at as i32, at as i32 + 5);
+            DocSpec::new(path).occurrence(&[0, at, end], &[0, at, end + 2], "pkg run.", 0)
+        }
+        None => doc_spec(path, text),
+    });
+    // The delta inherits `js.js`, or it has it anew. A served session may change its world.
+    for (session, anew, js) in [(2059, false, "pointsHere"), (2060, true, "boundHere")] {
+        let world = world_with(&files, "typescript", true);
+        let run = |docs: &[DocSpec], delta: Option<BTreeSet<String>>| {
+            let artifact = world.artifact_of(docs);
+            let run = world.run_artifact(TrustProfile::Restricted, artifact, delta, Some(SETTINGS));
+            world.import(&run).unwrap();
+        };
+        run(&docs, None);
+        world.edit(&[("src/twin.js", None)]);
+        if anew {
+            run(&docs[..1], Some(BTreeSet::from(["src/js.js".to_owned()])));
+        } else {
+            world.import(&world.delta(&[])).unwrap();
+        }
+        let mut mcp = McpSession::start_at(&world.root, world._state.path(), session, false);
+        let arguments = explored("src/twin.ts::run", "callers", serde_json::json!({}));
+        let answer = mcp.success("trellis_explore", arguments);
+        let rows = answer["data"]["sections"][0]["rows"].as_array().unwrap();
+        let uses: Vec<_> = rows
+            .iter()
+            .filter(|row| row["type"] == "use")
+            .map(|row| {
+                let row = &row["row"];
+                [&row["document"]["path"], &row["bindingMatch"]].map(|text| text.as_str().unwrap())
+            })
+            .collect();
+        assert_eq!(
+            uses,
+            [["src/js.js", js], ["src/ts.ts", "boundHere"]],
+            "{answer:#}"
+        );
+        mcp.finish();
+    }
 }
 
 /// #2005: a base whose source list lost a file can't show that a JavaScript twin was absent. A

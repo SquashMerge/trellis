@@ -8552,7 +8552,7 @@ fn real_typescript_markers_reject_wrong_paths_and_other_documents() {
 }
 
 /// One MCP session over a world's index (#467), served before daemon startup reconciles it.
-struct McpSession {
+pub(crate) struct McpSession {
     runtime: Arc<trellis::daemon::registry::CheckoutRuntime>,
     client: std::os::unix::net::UnixStream,
     reader: std::io::BufReader<std::os::unix::net::UnixStream>,
@@ -8568,13 +8568,17 @@ impl McpSession {
     }
 
     fn start_with_readiness(world: &World, session: u64, settled: bool) -> Self {
+        Self::start_at(&world.root, world._state.path(), session, settled)
+    }
+
+    /// A session over the checkout at `root` whose isolated roots are in `state`.
+    pub(crate) fn start_at(root: &Path, state: &Path, session: u64, settled: bool) -> Self {
         use std::io::Write;
         use trellis::daemon::registry::CheckoutRegistry;
-        let identity = WorkspaceIdentity::discover(Some(&world.root), &world.root)
+        let identity = WorkspaceIdentity::discover(Some(root), root)
             .unwrap()
             .attach_marker()
             .unwrap();
-        let state = world._state.path();
         let topology = TopologyRoots::isolated_for_tests(state.join("cache"), state.join("data"));
         let mut registry = CheckoutRegistry::with_roots(topology);
         registry.attach_launch(session, &identity).unwrap();
@@ -8713,7 +8717,7 @@ impl McpSession {
         catalog
     }
 
-    fn success(&mut self, name: &str, arguments: Value) -> Value {
+    pub(crate) fn success(&mut self, name: &str, arguments: Value) -> Value {
         let envelope = self.call(name, arguments);
         assert!(envelope.get("error").is_none(), "{name}: {envelope}");
         assert!(envelope["data"].is_object(), "{name}: {envelope}");
@@ -8755,7 +8759,7 @@ impl McpSession {
 
     /// Validates every envelope against the full catalog schemas and the advertised envelopes
     /// (#1590), then stops.
-    fn finish(mut self) {
+    pub(crate) fn finish(mut self) {
         use std::io::Write;
         let script = r#"
 const {createRequire} = require('node:module');
@@ -8812,7 +8816,7 @@ fn merge(arguments: &mut Value, extra: &Value) {
 }
 
 /// Explore's arguments for one full aspect of `target`, `extra` added.
-fn explored(target: impl Into<Value>, aspect: &str, extra: Value) -> Value {
+pub(crate) fn explored(target: impl Into<Value>, aspect: &str, extra: Value) -> Value {
     let mut arguments = json!({"schemaVersion":1,"target":target.into(),"aspects":[aspect],
         "detail":"full","limit":50});
     merge(&mut arguments, &extra);

@@ -3,6 +3,7 @@
 //! (`tests/fixtures/callers_jsx`).
 use crate::explore_catalog::completeness;
 use crate::explore_uses::{callers, imported_files, imported_store, lines};
+use crate::variable_uses::matches;
 use protobuf::Message;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -20,6 +21,8 @@ const FILES: &[(&str, &str)] = workspace![
     "app/panel.tsx",
     "app/part.jsx",
     "app/part.ts",
+    "app/renamed_js.jsx",
+    "app/renamed_ts.tsx",
     "app/to_twins_js.jsx",
     "app/to_twins_ts.tsx",
     "app/track.ts",
@@ -81,8 +84,8 @@ async fn a_call_in_a_jsx_file_without_evidence_is_unproven() {
     let (rows, status, uses) = found("app/track.ts::track", &index.write_to_bytes().unwrap()).await;
     assert_eq!(rows, ["app/view.jsx:3 native"]);
     assert_eq!(status, json!(["listed", 0, 1]));
-    // The six `.jsx` files and `whole.js`.
-    assert_eq!(uses["filesNotChecked"], 7, "{uses}");
+    // The seven `.jsx` files and `whole.js`.
+    assert_eq!(uses["filesNotChecked"], 8, "{uses}");
 }
 
 /// With a `.jsx` file beside a TypeScript one, a JavaScript call may run the `.jsx` file, though
@@ -113,6 +116,44 @@ async fn a_javascript_call_past_a_jsx_file_proves_nothing() {
             assert_eq!(status, json!(["listed", 0, 1]), "{path}");
         }
     }
+}
+
+/// The same holds for every other use in a JavaScript file (#2059): an import, a call by another
+/// name and an element. In a TypeScript file they are proved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_javascript_use_past_a_jsx_file_proves_nothing() {
+    let checkout = imported_files(FILES, "scip-typescript", (LANGUAGES, SCIP), None).await;
+    let mut session = checkout.session();
+    let mut uses = |target: &str| -> BTreeSet<String> {
+        let section = callers(&mut session, target, json!({}));
+        matches(&section).into_iter().collect()
+    };
+    let expected = |places: &[&str]| -> BTreeSet<String> {
+        [("js.jsx", "pointsHere"), ("ts.tsx", "boundHere")]
+            .into_iter()
+            .flat_map(|(end, how)| {
+                let row = move |place: &&str| format!("app/{} {how}", place.replace("*", end));
+                places.iter().map(row)
+            })
+            .collect()
+    };
+    assert_eq!(
+        uses("app/panel.tsx::panel"),
+        expected(&[
+            "to_twins_*:1 import",
+            "renamed_*:1 import",
+            "renamed_*:2 call",
+            "renamed_*:3 reference?",
+        ])
+    );
+    assert_eq!(
+        uses("app/part.ts::part"),
+        expected(&["to_twins_*:2 import"])
+    );
+    assert_eq!(
+        uses("app/whole.tsx::whole"),
+        expected(&["to_twins_*:3 import"])
+    );
 }
 
 fn calls(steps: &[SequenceStep]) -> Vec<&SequenceStep> {
