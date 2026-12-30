@@ -157,7 +157,7 @@ async fn a_declared_constant_proves_no_body() {
     let section = callers(&mut checkout.session(), "shop/declared.ts::held", json!({}));
     assert_eq!(
         matches(&section),
-        ["shop/declared.ts:3 reference? pointsHere"],
+        ["shop/declared.ts:3 reference pointsHere"],
         "{section:#}"
     );
 }

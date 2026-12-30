@@ -1099,7 +1099,7 @@ pub(super) fn attempt(
                 let mut facts = response
                     .mcp_native_incoming(symbol, None, None, Some(&sources), check)?
                     .context("not_found")?;
-                let own = js_ts_file(&response, pin, &mut facts.relation, check)?;
+                let own = js_ts_file(response, pin, &mut facts.relation, check)?;
                 let semantic = response.mcp_native_incoming_semantics(&mut facts, check)?;
                 let native = facts.relation.calls.len();
                 let tally = crate::mcp::projection::tally_callers(&facts.relation, &semantic);

@@ -128,6 +128,11 @@ fn world() -> World {
 
 /// A workspace of `files`, all of `language`, natively published.
 fn world_of(files: &[(&str, &str)], language: &'static str) -> World {
+    world_with(files, language, false)
+}
+
+/// [`world_of`], with the request queue that an MCP session needs if `mcp`.
+fn world_with(files: &[(&str, &str)], language: &'static str, mcp: bool) -> World {
     let state = tempfile::tempdir().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
@@ -135,6 +140,9 @@ fn world_of(files: &[(&str, &str)], language: &'static str) -> World {
         write(&root, path, text);
     }
     let store = trellis::testing::retry_admission(|| Store::open_for_tests(state.path(), &root));
+    if mcp {
+        store.mcp_prepare_virgin_queue_for_tests().unwrap();
+    }
     store.set_retention_clock_for_tests(1_000, 0);
     let world = World {
         _state: state,
@@ -1728,29 +1736,29 @@ async fn a_javascript_use_past_a_twin_that_only_the_base_has_proves_nothing() {
         ("src/twin.js", "function twin(){ }\n"),
         ("src/twin.ts", "function run(){ }\n"),
     ];
-    let world = world_of(&files, "typescript");
     // As the type checker resolves an import's other name.
-    let docs: Vec<DocSpec> = files
-        .iter()
-        .filter(|(path, _)| world.root.join(path).exists())
-        .map(|(path, text)| match text.find("other();") {
-            Some(at) => {
-                let (at, end) = (at as i32, at as i32 + 5);
-                DocSpec::new(path).occurrence(&[0, at, end], &[0, at, end + 2], "pkg run.", 0)
-            }
-            None => doc_spec(path, text),
-        })
-        .collect();
-    let full = world.run_artifact(
-        TrustProfile::Restricted,
-        world.artifact_of(&docs),
-        None,
-        Some(SETTINGS),
-    );
-    world.import(&full).unwrap();
-    let mut session = 2059;
-    let mut assert_uses = |js: &str| {
-        session += 1;
+    let docs = files.map(|(path, text)| match text.find("other();") {
+        Some(at) => {
+            let (at, end) = (at as i32, at as i32 + 5);
+            DocSpec::new(path).occurrence(&[0, at, end], &[0, at, end + 2], "pkg run.", 0)
+        }
+        None => doc_spec(path, text),
+    });
+    // The delta inherits `js.js`, or it has it anew. A served session may change its world.
+    for (session, anew, js) in [(2059, false, "pointsHere"), (2060, true, "boundHere")] {
+        let world = world_with(&files, "typescript", true);
+        let run = |docs: &[DocSpec], delta: Option<BTreeSet<String>>| {
+            let artifact = world.artifact_of(docs);
+            let run = world.run_artifact(TrustProfile::Restricted, artifact, delta, Some(SETTINGS));
+            world.import(&run).unwrap();
+        };
+        run(&docs, None);
+        world.edit(&[("src/twin.js", None)]);
+        if anew {
+            run(&docs[..1], Some(BTreeSet::from(["src/js.js".to_owned()])));
+        } else {
+            world.import(&world.delta(&[])).unwrap();
+        }
         let mut mcp = McpSession::start_at(&world.root, world._state.path(), session, false);
         let arguments = explored("src/twin.ts::run", "callers", serde_json::json!({}));
         let answer = mcp.success("trellis_explore", arguments);
@@ -1758,7 +1766,10 @@ async fn a_javascript_use_past_a_twin_that_only_the_base_has_proves_nothing() {
         let uses: Vec<_> = rows
             .iter()
             .filter(|row| row["type"] == "use")
-            .map(|row| ["path", "bindingMatch"].map(|field| row["row"][field].as_str().unwrap()))
+            .map(|row| {
+                let row = &row["row"];
+                [&row["document"]["path"], &row["bindingMatch"]].map(|text| text.as_str().unwrap())
+            })
             .collect();
         assert_eq!(
             uses,
@@ -1766,22 +1777,7 @@ async fn a_javascript_use_past_a_twin_that_only_the_base_has_proves_nothing() {
             "{answer:#}"
         );
         mcp.finish();
-    };
-    assert_uses("pointsHere");
-    world.edit(&[("src/twin.js", None)]);
-    world.import(&world.delta(&[])).unwrap();
-    assert_uses("pointsHere");
-    // Evidence that was made without the twin proves the use.
-    world.edit(&[("src/js.js", Some("function fromJs(other){ other(); } \n"))]);
-    let reemitted = BTreeSet::from(["src/js.js".to_owned()]);
-    let delta = world.run_artifact(
-        TrustProfile::Restricted,
-        world.artifact_of(&docs[..1]),
-        Some(reemitted),
-        Some(SETTINGS),
-    );
-    world.import(&delta).unwrap();
-    assert_uses("boundHere");
+    }
 }
 
 /// #2005: a base whose source list lost a file can't show that a JavaScript twin was absent. A

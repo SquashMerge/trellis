@@ -3267,6 +3267,12 @@ fn the_textual_summary_is_bounded() {
     for (more, constructor_calls, offset, next) in [
         (completeness::More::None, false, 0, None),
         (
+            completeness::More::None,
+            false,
+            max as usize,
+            Some(max as usize),
+        ),
+        (
             completeness::More::Unnamed,
             false,
             max as usize,
@@ -3295,7 +3301,8 @@ fn the_textual_summary_is_bounded() {
             unmeasured: &unmeasured,
             more,
             constructor_calls,
-            exported_in_value: true,
+            // Never of a closure, which has no name, or of a constructor, which is in a class.
+            exported_in_value: more == completeness::More::None && !constructor_calls,
             page: completeness::SectionPage {
                 offset,
                 next,

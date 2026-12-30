@@ -344,7 +344,7 @@ impl Sites<'_> {
             }
             if self.exported_in_value && !self.page.no_file {
                 clauses.push(
-                    "its file exports it in another value, whose users may not be listed".into(),
+                    "its file exports it in another value, whose users may be missing".into(),
                 );
             }
             if self.page.observed {
