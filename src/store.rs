@@ -8025,6 +8025,26 @@ impl<'a> PayloadBatch<'a> {
     }
 }
 
+#[cfg(feature = "test-support")]
+thread_local! {
+    static TEST_ENCODE_EACH_PROVENANCE_ROW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes this thread's publications encode the basis and look up the capture of every
+/// provenance row, for the test that both ways store the same rows (#2093).
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn set_encode_each_provenance_row_for_tests(on: bool) {
+    TEST_ENCODE_EACH_PROVENANCE_ROW.with(|each| each.set(on));
+}
+
+fn encodes_each_provenance_row() -> bool {
+    #[cfg(feature = "test-support")]
+    return TEST_ENCODE_EACH_PROVENANCE_ROW.with(std::cell::Cell::get);
+    #[cfg(not(feature = "test-support"))]
+    false
+}
+
 /// One coverage tuple whose payload is written and whose manifest row is not (#995): what the
 /// publishing transaction still writes for it.
 struct CoveragePlan {
@@ -8142,6 +8162,9 @@ fn prewrite_coverage(
             return Ok(plan(None, Vec::new()));
         }
         let mut bases: BTreeMap<String, (&sem::SemanticBasis, sem::Freshness)> = BTreeMap::new();
+        // A document's rows repeat one basis, so only a row that differs from the one before
+        // it is encoded (#2093).
+        let mut last: Option<(&sem::SemanticBasis, sem::Freshness)> = None;
         for proof in publication
             .provenance
             .iter()
@@ -8151,6 +8174,10 @@ fn prewrite_coverage(
                 .basis
                 .as_ref()
                 .context("missing captured semantic basis")?;
+            if last == Some((basis, proof.freshness)) && !encodes_each_provenance_row() {
+                continue;
+            }
+            last = Some((basis, proof.freshness));
             let known = bases
                 .entry(serde_json::to_string(basis)?)
                 .or_insert((basis, proof.freshness));
@@ -9396,6 +9423,9 @@ fn write_semantic_tuple(
         }
     }
     let mut basis_ids = BTreeMap::new();
+    // The last row's basis, its stored ID and, once a derived row asked for it, its capture.
+    // A document's rows repeat one basis, so they are written and looked up once (#2093).
+    let mut last: Option<(&crate::semantic_records::SemanticBasis, i64, Option<i64>)> = None;
     let mut provenance: BTreeMap<&str, i64> = BTreeMap::new();
     let mut content_hash: Option<Vec<u8>> = None;
     for proof in publication
@@ -9407,47 +9437,57 @@ fn write_semantic_tuple(
             .basis
             .as_ref()
             .context("missing captured semantic basis")?;
-        let encoded = serde_json::to_string(basis)?;
-        let basis_id = if let Some(&id) = basis_ids.get(&encoded) {
-            id
-        } else {
-            execute_cached(
-                db,
-                "INSERT INTO semantic_basis(payload_id,producer_id,producer_version,producer_hash,artifact_hash,language,source_set_id,captured_native_revision_id,source_manifest_hash,toolchain_hash,config_hash,dependency_hash) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-                params![
-                    payload,
-                    basis.producer_id,
-                    basis.producer_version,
-                    basis.producer_hash,
-                    basis.artifact_hash,
-                    semantic_variant(&basis.language)?,
-                    basis.source_set_id,
-                    basis.revision_id,
-                    basis.source_manifest_hash,
-                    basis.toolchain_hash,
-                    basis.config_hash,
-                    basis.dependency_hash,
-                ],
-            )?;
-            let id = db.last_insert_rowid();
-            for (ordinal, lookup) in basis.lookup_dependencies.iter().enumerate() {
-                execute_cached(
-                    db,
-                    "INSERT INTO semantic_basis_lookup_dependencies VALUES(?1,?2,?3)",
-                    params![id, ordinal as i64, lookup],
-                )?;
-                execute_cached(
-                    db,
-                    "INSERT OR IGNORE INTO semantic_projection_lookup_dependencies VALUES(?1,?2)",
-                    params![payload, lookup],
-                )?;
+        let (basis_id, known_capture) = match last {
+            Some((known, id, capture)) if known == basis && !encodes_each_provenance_row() => {
+                (id, capture)
             }
-            basis_ids.insert(encoded, id);
-            id
+            _ => {
+                let encoded = serde_json::to_string(basis)?;
+                let id = if let Some(&id) = basis_ids.get(&encoded) {
+                    id
+                } else {
+                    execute_cached(
+                        db,
+                        "INSERT INTO semantic_basis(payload_id,producer_id,producer_version,producer_hash,artifact_hash,language,source_set_id,captured_native_revision_id,source_manifest_hash,toolchain_hash,config_hash,dependency_hash) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                        params![
+                            payload,
+                            basis.producer_id,
+                            basis.producer_version,
+                            basis.producer_hash,
+                            basis.artifact_hash,
+                            semantic_variant(&basis.language)?,
+                            basis.source_set_id,
+                            basis.revision_id,
+                            basis.source_manifest_hash,
+                            basis.toolchain_hash,
+                            basis.config_hash,
+                            basis.dependency_hash,
+                        ],
+                    )?;
+                    let id = db.last_insert_rowid();
+                    for (ordinal, lookup) in basis.lookup_dependencies.iter().enumerate() {
+                        execute_cached(
+                            db,
+                            "INSERT INTO semantic_basis_lookup_dependencies VALUES(?1,?2,?3)",
+                            params![id, ordinal as i64, lookup],
+                        )?;
+                        execute_cached(
+                            db,
+                            "INSERT OR IGNORE INTO semantic_projection_lookup_dependencies VALUES(?1,?2)",
+                            params![payload, lookup],
+                        )?;
+                    }
+                    basis_ids.insert(encoded, id);
+                    id
+                };
+                (id, None)
+            }
         };
         let derived = proof.derived_from.as_ref();
-        let capture_id: Option<i64> = if derived.is_some() {
-            Some(query_row_cached(
+        let capture_id: Option<i64> = match (derived, known_capture) {
+            (None, _) => None,
+            (Some(_), Some(capture)) => Some(capture),
+            (Some(_), None) => Some(query_row_cached(
                 db,
                 "SELECT capture_id FROM semantic_raw_captures WHERE producer_id=?1 AND artifact_hash=?2 AND source_set_id=?3 AND captured_revision=?4",
                 params![
@@ -9457,10 +9497,9 @@ fn write_semantic_tuple(
                     basis.revision_id
                 ],
                 |row| row.get(0),
-            )?)
-        } else {
-            None
+            )?),
         };
+        last = Some((basis, basis_id, capture_id.or(known_capture)));
         if let Some(derived) = derived {
             ensure!(
                 proof.id
