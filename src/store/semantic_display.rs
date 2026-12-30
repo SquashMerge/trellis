@@ -386,6 +386,25 @@ impl BindingMatch {
         }
     }
 
+    /// #2046: evidence that isn't current resolved this call, in a file it still matches, directly
+    /// to one of `call.own`. Only an unproven site that is [`UnprovenBinding::Stale`] is one.
+    /// The target's file may have changed, so this proves nothing: its ID may mean another
+    /// declaration now.
+    pub(crate) fn bound_before(bound: Option<&CallSemantic>, call: CallOf<'_>) -> bool {
+        bound.is_some_and(|bound| {
+            call.site == CalledAs::Plain
+                && bound.effective_freshness == sem::Freshness::PossiblyStale
+                && bound.binding.resolution == sem::Resolution::Resolved
+                && matches!(
+                    bound.binding.dispatch,
+                    sem::Dispatch::Direct | sem::Dispatch::Constructor
+                )
+                && bound.binding.stale_target != Some(true)
+                && matches!(&bound.binding.declared_target,
+                    Some(sem::Target::Internal { syntax_id, .. }) if call.own.contains(syntax_id))
+        })
+    }
+
     /// #1972: a listed caller's group in the list: proven here, a fresh binding here that
     /// another body may answer, nothing current or no target, and a fresh binding elsewhere.
     pub fn rank(bound: Option<&CallSemantic>, call: CallOf<'_>) -> u8 {

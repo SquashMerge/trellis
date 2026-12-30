@@ -12,4 +12,6 @@ An incoming-calls `completeness` whose `unprovenSites` isn't 0 has `unprovenBind
 
 *Amended by [#2006: `callers` of a constructor](2006-callers-of-a-constructor.md).*
 
+*Amended by [#2046: what `callers` says after an edit](2046-answers-after-an-edit.md).*
+
 `toolVersion` stays **90**, which no release has yet.

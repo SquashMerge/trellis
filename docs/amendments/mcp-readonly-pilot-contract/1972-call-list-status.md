@@ -122,6 +122,7 @@ still be listed, such as uses from another language (#1966). Neither `closureCal
   the page nor its size changes them. This replaces the rule that only the first page and a pinned
   last page count the whole list (#1700, #1744). Trellis counts once for each request, from the
   list that it reads anyway, and keeps the result while it fits rows on the page.
+  *Amended by [#2046: what `callers` says after an edit](2046-answers-after-an-edit.md).*
 - `basisNotPinned` is about the request. It changes the status and the reasons, not the numbers. It
   comes on every later page read without `expectedBasis`, and replaces `earlierSitesUncounted`.
 - `boundElsewhereOmitted` and `pointsElsewhereOmitted` count all calls that were left out because

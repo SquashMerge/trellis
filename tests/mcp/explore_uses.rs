@@ -25,7 +25,7 @@ macro_rules! workspace {
         &[$(($path, include_str!(concat!("../fixtures/uses/workspace/", $path)))),*]
     };
 }
-const FILES: &[(&str, &str)] = workspace![
+pub(super) const FILES: &[(&str, &str)] = workspace![
     "Cargo.toml",
     "java/shop/Rates.java",
     "java/shop/Table.java",
@@ -42,7 +42,7 @@ const FILES: &[(&str, &str)] = workspace![
     "tsconfig.json",
 ];
 
-fn captured(producer: &str) -> (&'static [&'static str], &'static [u8]) {
+pub(super) fn captured(producer: &str) -> (&'static [&'static str], &'static [u8]) {
     match producer {
         "scip-java" => (&["java"], include_bytes!("../fixtures/uses/java.scip")),
         "pyrefly" => (&["python"], include_bytes!("../fixtures/uses/python.scip")),
@@ -75,25 +75,15 @@ pub(crate) async fn imported_files(
     Checkout::published(temp, identity, topology).await
 }
 
-/// The store of such a checkout, before a daemon serves it.
-pub(crate) fn imported_store(
-    files: &[(&str, &str)],
+/// Write a batch with `producer`'s captured output for `languages`, as a run on the published
+/// files does, and return its descriptor's path and digest.
+pub(super) fn write_batch(
+    index_db: &Path,
+    root: &Path,
     producer: &str,
     (languages, documents): (&'static [&'static str], &[u8]),
-    edit: Option<(&str, &str)>,
-) -> (tempfile::TempDir, WorkspaceIdentity, TopologyRoots, Store) {
-    let temp = tempfile::tempdir().unwrap();
-    let (identity, topology) = crate::mcp_protocol::published_inactive_checkout(temp.path(), files);
-    let root = &identity.root;
-    let store = trellis::testing::retry_admission(|| {
-        Store::open(
-            topology.clone(),
-            WorkspaceIdentity::discover(Some(root), root)?,
-        )
-    });
-    let native = store.index_baseline().unwrap();
-    let mut batch =
-        BatchFixture::from_published(&topology.index_db(&identity), root).reference(producer);
+) -> (std::path::PathBuf, String) {
+    let mut batch = BatchFixture::from_published(index_db, root).reference(producer);
     let captured = scip::types::Index::parse_from_bytes(documents)
         .unwrap()
         .documents;
@@ -114,7 +104,32 @@ pub(crate) fn imported_store(
     index.documents = captured;
     let ordinal = batch.artifact_languages(languages, docs);
     batch.override_artifact_raw(ordinal, index.write_to_bytes().unwrap());
-    let (descriptor, digest) = batch.write(&root.join(".trellis-semantic-batch"));
+    batch.write(&root.join(".trellis-semantic-batch"))
+}
+
+/// The store of such a checkout, before a daemon serves it.
+pub(crate) fn imported_store(
+    files: &[(&str, &str)],
+    producer: &str,
+    (languages, documents): (&'static [&'static str], &[u8]),
+    edit: Option<(&str, &str)>,
+) -> (tempfile::TempDir, WorkspaceIdentity, TopologyRoots, Store) {
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, topology) = crate::mcp_protocol::published_inactive_checkout(temp.path(), files);
+    let root = &identity.root;
+    let (descriptor, digest) = write_batch(
+        &topology.index_db(&identity),
+        root,
+        producer,
+        (languages, documents),
+    );
+    let store = trellis::testing::retry_admission(|| {
+        Store::open(
+            topology.clone(),
+            WorkspaceIdentity::discover(Some(root), root)?,
+        )
+    });
+    let native = store.index_baseline().unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let (mut admitted, joined, _) = testing::stage_and_join_admitted(
         &store,
@@ -414,37 +429,377 @@ async fn uses_page_in_one_order_and_leave_the_calls_status_alone() {
     assert_eq!(status["status"], "complete", "{one:#}");
 }
 
-/// Uses by evidence older than the index are counted and not listed, and so are the files that
-/// changed since.
+/// #2046: with current evidence and no waiting change, an answer with calls and uses is byte for
+/// byte what it was before `boundBefore`, `editsNotIndexed` and older uses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn uses_by_older_evidence_are_only_counted() {
+async fn an_answer_by_current_evidence_is_unchanged() {
+    let checkout = imported("pyrefly", None).await;
+    let mut answer = ask(&mut checkout.session(), "rates.py::flat", json!({}));
+    // The pin and the temporary folder are no part of what is compared.
+    for field in ["basis", "workspace"] {
+        assert!(answer.as_object_mut().unwrap().remove(field).is_some());
+    }
+    let expected = include_str!("../fixtures/uses/fresh-callers.json");
+    assert_eq!(answer.to_string(), expected.trim_end());
+}
+
+/// The answer about the callers of `target`.
+fn ask(session: &mut Session, target: &str, extra: Value) -> Value {
+    let mut arguments = json!({"schemaVersion":1,"kind":"symbol","target":target,
+        "aspects":["callers"],"limit":50});
+    let fields = arguments.as_object_mut().unwrap();
+    fields.extend(extra.as_object().unwrap().clone());
+    let answer = session.explore(arguments);
+    success(&answer);
+    answer
+}
+
+/// The `use` rows, with their defaults.
+fn uses(section: &Value) -> Vec<Value> {
+    crate::explore_catalog::expanded_rows(section)
+        .into_iter()
+        .filter(|row| row["type"] == "use")
+        .map(|mut row| row["row"].take())
+        .collect()
+}
+
+fn use_lines(section: &Value) -> Vec<String> {
+    let mut all = lines(section);
+    all.retain(|line| !line.ends_with(" native"));
+    all
+}
+
+/// The checkout after `edit`: before its evidence has caught up, which its startup, held until
+/// the sender drops, would do, and after.
+async fn edited(
+    producer: &str,
+    edit: (&str, &str),
+) -> [(Checkout, Option<std::sync::mpsc::Sender<()>>); 2] {
+    let (temp, identity, topology, store) =
+        imported_store(FILES, producer, captured(producer), Some(edit));
+    assert!(store.semantic_catch_up_pending_for_tests().unwrap());
+    drop(store);
+    let (held, release) = Checkout::held(temp, identity, topology).await;
+    [
+        (held, Some(release)),
+        (imported(producer, Some(edit)).await, None),
+    ]
+}
+
+/// Every use and every call of `section` is by older evidence, and nothing is proved.
+fn assert_only_older(section: &Value) {
+    for row in crate::explore_catalog::expanded_rows(section) {
+        assert_eq!(row["row"]["freshness"], "possiblyStale", "{section:#}");
+        assert_ne!(row["row"]["bindingMatch"], "boundHere", "{section:#}");
+        if row["type"] == "use" {
+            assert_eq!(row["row"]["bindingMatch"], "pointsHere", "{section:#}");
+        }
+    }
+    let status = &section["meta"]["completeness"];
+    assert_eq!(status["boundSites"], 0, "{section:#}");
+}
+
+/// #2046: an edit of another file, or of the function's own, leaves the uses in unchanged files
+/// in the list. They prove nothing, and neither do the calls that were resolved before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uses_by_older_evidence_stay_listed_without_proof() {
     let target = "rates.py::flat";
     let before = callers(
         &mut imported("pyrefly", None).await.session(),
         target,
         json!({}),
     );
-    let listed = before["meta"]["uses"]["total"].as_u64().unwrap();
-    let added = imported("pyrefly", Some(("other.py", "def other():\n    pass\n"))).await;
-    let after = callers(&mut added.session(), target, json!({}));
-    assert_eq!(
-        after["meta"]["uses"],
-        json!({"total":0,"notFresh":listed,"filesNotChecked":1,"limits":["unresolvedUses"]}),
-        "{after:#}"
+    let total = before["meta"]["uses"]["total"].as_u64().unwrap();
+    assert!(
+        uses(&before)
+            .iter()
+            .all(|row| row["bindingMatch"] == "boundHere")
     );
-    // The function's own file changed, and the files that use it didn't.
-    let body = "def flat(amount):\n    return amount // 20\n";
-    let target_changed = imported("pyrefly", Some(("rates.py", body))).await;
-    let after = callers(&mut target_changed.session(), target, json!({}));
-    assert_eq!(
-        after["meta"]["uses"],
-        json!({"total":0,"notFresh":listed,"filesNotChecked":1,"limits":["unresolvedUses"]}),
-        "{after:#}"
+    assert_eq!(before["meta"]["completeness"]["boundSites"], 1);
+    assert!(before["meta"]["completeness"].get("boundBefore").is_none());
+    for edit in [
+        ("other.py", "def other():\n    pass\n"),
+        ("rates.py", "def flat(amount):\n    return amount // 20\n"),
+    ] {
+        for (checkout, _release) in edited("pyrefly", edit).await {
+            let mut session = checkout.session();
+            let answer = ask(&mut session, target, json!({}));
+            let after = section(&answer, "callers");
+            assert_eq!(lines(after), lines(&before), "{after:#}");
+            assert_only_older(after);
+            assert_eq!(
+                after["meta"]["uses"],
+                json!({"total":total,"notFresh":total,"filesNotChecked":1,
+                    "limits":["unresolvedUses"]}),
+                "{after:#}"
+            );
+            assert_eq!(after["meta"]["defaults"]["freshness"], "possiblyStale");
+            let status = &after["meta"]["completeness"];
+            assert_eq!(status["boundBefore"], 1, "{after:#}");
+            assert_eq!(status["unprovenBindings"], json!({"stale":1}), "{after:#}");
+            assert_eq!(status["status"], "listed", "{after:#}");
+            // Pages of any size list the same rows, and each counts the whole list.
+            for limit in [1, 4] {
+                let mut paged = Vec::new();
+                let mut offset = json!(0);
+                while !offset.is_null() {
+                    let page = callers(
+                        &mut session,
+                        target,
+                        json!({"limit":limit,"offset":offset,"expectedBasis":answer["basis"]}),
+                    );
+                    assert_eq!(&page["meta"]["completeness"], status, "{page:#}");
+                    assert_eq!(page["meta"]["uses"], after["meta"]["uses"], "{page:#}");
+                    paged.extend(lines(&page));
+                    offset = page["page"]["nextOffset"].clone();
+                }
+                assert_eq!(paged, lines(after), "limit {limit}");
+            }
+            let full = callers(&mut session, target, json!({"detail":"full"}));
+            // One section's labels are the answer's.
+            let mut short = after.clone();
+            short["meta"]["labels"] = json!({"warnings":answer["warnings"]});
+            crate::explore_restore::same_section(&short, &full);
+            // Which older version of the index the evidence was made for is no part of a use.
+            let rows = crate::explore_catalog::typed_rows(&full);
+            for row in rows.iter().filter(|row| row["type"] == "use") {
+                assert!(row["row"].get("projection").is_none(), "{row}");
+                assert!(!row.to_string().contains("asis"), "{row}");
+            }
+            let note = &full["meta"]["native"]["incoming"]["uses"]["note"];
+            assert!(note.as_str().unwrap().contains("a different declaration"));
+        }
+    }
+}
+
+/// #2046: a file that no longer matches the evidence has no use in the list, and its calls
+/// aren't among those resolved before. A renamed function takes none along.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uses_in_a_changed_file_or_of_an_old_name_are_not_listed() {
+    let caller = "from rates import flat\n\n\ndef direct():\n    return flat(3)\n";
+    let renamed = "def level(amount):\n    return amount // 10\n";
+    for (edit, target) in [
+        (("table.py", caller), "rates.py::flat"),
+        (("rates.py", renamed), "rates.py::level"),
+    ] {
+        for (checkout, _release) in edited("pyrefly", edit).await {
+            let after = callers(&mut checkout.session(), target, json!({}));
+            assert_eq!(after["meta"]["uses"]["total"], 0, "{after:#}");
+            assert!(after["meta"]["uses"].get("notFresh").is_none(), "{after:#}");
+            assert!(after["meta"]["uses"]["filesNotChecked"].as_u64() >= Some(1));
+            assert!(uses(&after).is_empty(), "{after:#}");
+            let status = &after["meta"]["completeness"];
+            assert_eq!(status["boundSites"], 0, "{after:#}");
+            assert!(status.get("boundBefore").is_none(), "{after:#}");
+        }
+    }
+}
+
+/// #2046: a documented limit. A new function under an old name, or a Rust `impl` block above
+/// another, has the syntax ID that the evidence means, so it gets the other's uses and calls.
+/// None is proof.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reused_syntax_id_gets_older_uses_that_prove_nothing() {
+    let new =
+        "def flat_old(amount):\n    return amount // 10\n\n\ndef flat(other):\n    return other\n";
+    for (checkout, _release) in edited("pyrefly", ("rates.py", new)).await {
+        let mut session = checkout.session();
+        let after = callers(&mut session, "rates.py::flat", json!({}));
+        assert!(!uses(&after).is_empty(), "{after:#}");
+        assert_only_older(&after);
+        let status = &after["meta"]["completeness"];
+        assert_eq!(status["boundBefore"], 1, "{after:#}");
+        assert_ne!(status["status"], "complete", "{after:#}");
+        let old = callers(&mut session, "rates.py::flat_old", json!({}));
+        assert_eq!(old["meta"]["uses"]["total"], 0, "{old:#}");
+    }
+    let rates = FILES.iter().find(|(path, _)| *path == "src/rates.rs");
+    let above = rates.unwrap().1.replace(
+        "impl Rates {",
+        "pub struct Other;\nimpl Other {\n    pub fn scaled(amount: u32) -> u32 {\n        amount\n    }\n}\nimpl Rates {",
     );
-    let changed = imported("pyrefly", Some(("table.py", "from rates import flat\n"))).await;
-    let after = callers(&mut changed.session(), target, json!({}));
-    assert_eq!(after["meta"]["uses"]["total"], 0, "{after:#}");
-    assert_eq!(after["meta"]["uses"]["filesNotChecked"], 1, "{after:#}");
+    for (checkout, _release) in edited("rust-analyzer", ("src/rates.rs", &above)).await {
+        let mut session = checkout.session();
+        let other = callers(&mut session, "src/rates.rs::Other::scaled", json!({}));
+        assert_eq!(
+            lines(&other),
+            [
+                "src/table.rs:3 reference",
+                "src/table.rs:9 reference",
+                "src/table.rs:1 import"
+            ][..2],
+            "{other:#}"
+        );
+        assert_only_older(&other);
+        let own = callers(&mut session, "src/rates.rs::Rates::scaled", json!({}));
+        assert_eq!(own["meta"]["uses"]["total"], 0, "{own:#}");
+    }
+}
+
+/// #2046: until the evidence has caught up, an unchanged file has no use in the list if a
+/// setting changed, or if something else it refers to is gone. It counts as not checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uses_are_missing_from_unchanged_files_until_the_evidence_catches_up() {
+    let rates = FILES.iter().find(|(path, _)| *path == "ts/rates.ts");
+    let (tag, _) = rates.unwrap().1.split_once("export function Box").unwrap();
+    let (flat, _) = tag.split_once("export function tag").unwrap();
+    let settings = FILES.iter().find(|(path, _)| *path == "tsconfig.json");
+    let settings = settings.unwrap().1.replace("es2022", "es2021");
+    for (edit, missing) in [
+        (("ts/rates.ts", flat), &["ts/table.tsx"][..]),
+        (
+            ("tsconfig.json", &*settings),
+            &["ts/table.tsx", "ts/plain.js"],
+        ),
+    ] {
+        let target = "ts/rates.ts::flat";
+        let [(held, _release), (settled, _)] = edited("scip-typescript", edit).await;
+        let after = callers(&mut settled.session(), target, json!({}));
+        let pending = callers(&mut held.session(), target, json!({}));
+        let from = |line: &String| missing.iter().any(|path| line.starts_with(path));
+        let (mut listed, all) = (use_lines(&pending), use_lines(&after));
+        assert!(
+            missing
+                .iter()
+                .all(|path| all.iter().any(|line| line.starts_with(path)))
+        );
+        assert!(!listed.iter().any(from), "{}: {pending:#}", edit.0);
+        listed.extend(all.iter().filter(|line| from(line)).cloned());
+        listed.sort();
+        let mut all = all.clone();
+        all.sort();
+        assert_eq!(listed, all, "{}", edit.0);
+        // The edited file, or every file the setting is about.
+        let unchecked = if edit.0 == "tsconfig.json" {
+            FILES
+                .iter()
+                .filter(|(path, _)| path.starts_with("ts/"))
+                .count()
+        } else {
+            1 + missing.len()
+        };
+        assert_eq!(pending["meta"]["uses"]["filesNotChecked"], unchecked);
+    }
+}
+
+/// #2046: evidence of one file can be older than that of another. In one list each row says
+/// which it is, and only a page with an older row warns of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn current_and_older_uses_are_told_apart_in_one_list() {
+    let producer = "scip-typescript";
+    let (temp, identity, topology, store) =
+        imported_store(FILES, producer, captured(producer), None);
+    drop(store);
+    // As if the evidence of this file alone rested on something that changed.
+    let changed = rusqlite::Connection::open(topology.index_db(&identity))
+        .unwrap()
+        .execute(
+            "UPDATE semantic_coverage_freshness SET freshness='possiblyStale' WHERE tuple_id IN
+                (SELECT tuple_id FROM semantic_coverage WHERE path='ts/plain.js')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let checkout = Checkout::published(temp, identity, topology).await;
+    let mut session = checkout.session();
+    let target = "ts/rates.ts::flat";
+    for detail in ["compact", "full"] {
+        let after = callers(&mut session, target, json!({"detail":detail}));
+        let rows = uses(&after);
+        for row in &rows {
+            let path = row["path"].as_str().or(row["document"]["path"].as_str());
+            let key = row["callerLookupKey"].as_str();
+            let older = path.or(key).unwrap().starts_with("ts/plain.js");
+            let expected = if older {
+                ["possiblyStale", "pointsHere"]
+            } else {
+                ["fresh", "boundHere"]
+            };
+            assert_eq!(
+                [&row["freshness"], &row["bindingMatch"]],
+                expected,
+                "{after:#}"
+            );
+        }
+        let header = if detail == "full" {
+            &after["meta"]["native"]["incoming"]["uses"]
+        } else {
+            &after["meta"]["uses"]
+        };
+        assert_eq!(header["total"], rows.len(), "{after:#}");
+        assert_eq!(header["notFresh"], 1, "{after:#}");
+        let total = after["page"]["total"].as_u64().unwrap();
+        let mut warned = 0;
+        for offset in 0..total {
+            let answer = ask(
+                &mut session,
+                target,
+                json!({"detail":detail,"limit":1,"offset":offset}),
+            );
+            let page = section(&answer, "callers");
+            let rows = crate::explore_catalog::expanded_rows(page);
+            let older = rows[0]["row"]["freshness"] == "possiblyStale";
+            let codes = crate::explore_catalog::codes(&answer);
+            let stale = codes
+                .iter()
+                .filter(|code| **code == "staleEvidence")
+                .count();
+            assert_eq!(stale, usize::from(older), "{answer:#}");
+            warned += stale;
+        }
+        // The call and the import in the JavaScript file.
+        assert_eq!(warned, 2);
+    }
+}
+
+/// #2046: a page with only older uses has the warning once, and a list without a call has no
+/// call that was resolved before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_of_older_uses_alone_has_the_stale_warning() {
+    let added = ("src/other.rs", "pub fn other() {}\n");
+    for (checkout, _release) in edited("rust-analyzer", added).await {
+        let mut session = checkout.session();
+        for detail in ["compact", "full"] {
+            let answer = ask(
+                &mut session,
+                "src/rates.rs::Rates::scaled",
+                json!({"detail":detail}),
+            );
+            let after = section(&answer, "callers");
+            assert_eq!(uses(after).len(), 2, "{answer:#}");
+            assert_eq!(after["page"]["total"], 2, "{answer:#}");
+            let mut codes = crate::explore_catalog::codes(&answer);
+            codes.retain(|code| *code == "staleEvidence");
+            assert_eq!(codes, ["staleEvidence"], "{answer:#}");
+            let status = crate::explore_catalog::completeness(after);
+            assert!(status.get("boundBefore").is_none(), "{answer:#}");
+        }
+    }
+}
+
+/// #2046: a static method's calls lose their direct dispatch while its file differs from the
+/// one the evidence is about, at the latest once the evidence has caught up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn calls_of_a_method_in_a_changed_file_may_not_count_as_resolved_before() {
+    let target = "java/shop/Rates.java::Rates::flat";
+    let rates = FILES
+        .iter()
+        .find(|(path, _)| *path == "java/shop/Rates.java");
+    let body = rates.unwrap().1.replace("10", "20");
+    assert_ne!(body, rates.unwrap().1);
+    let counts = |section: &Value| {
+        assert_only_older(section);
+        section["meta"]["completeness"]["boundBefore"].as_u64()
+    };
+    let [(held, _release), (settled, _)] =
+        edited("scip-java", ("java/shop/Rates.java", &body)).await;
+    let pending = counts(&callers(&mut held.session(), target, json!({})));
+    let after = counts(&callers(&mut settled.session(), target, json!({})));
+    assert!(
+        after <= pending && pending <= Some(1),
+        "{pending:?} {after:?}"
+    );
+    assert_eq!(after, None);
 }
 
 /// Without type checker evidence nothing is listed, and the header says how many files that is.

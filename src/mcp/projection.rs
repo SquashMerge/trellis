@@ -107,7 +107,8 @@ fn producer_call(row: &mut Value, call: &McpProducerReference) -> Result<(), &'s
 }
 
 /// #1966: a use of the selected function that its callers by name leave out. `one_body`: the
-/// name can only run this body, so its fresh evidence is `boundHere`.
+/// name can only run this body, so its fresh evidence is `boundHere`. Older evidence is no proof
+/// (#2046).
 pub(super) fn use_row(found: &crate::store::mcp_read::McpUse, one_body: bool) -> Value {
     use crate::store::BindingMatch;
     let label = if found.call {
@@ -117,7 +118,7 @@ pub(super) fn use_row(found: &crate::store::mcp_read::McpUse, one_body: bool) ->
     } else {
         "reference"
     };
-    let binding = if one_body {
+    let binding = if one_body && found.fresh {
         BindingMatch::BoundHere
     } else {
         BindingMatch::PointsHere
@@ -126,7 +127,7 @@ pub(super) fn use_row(found: &crate::store::mcp_read::McpUse, one_body: bool) ->
         "lines":found.lines.map(|lines| json!({"start":lines.start,"end":lines.end})),
         "ownerSyntaxId":found.owner_id,"callerLookupKey":found.caller_lookup_key,
         "callerRole":found.role,"use":label,"bindingMatch":binding.as_str(),
-        "evidenceTier":"semantic","freshness":"fresh"});
+        "evidenceTier":"semantic","freshness":if found.fresh {"fresh"} else {"possiblyStale"}});
     if found.in_closure {
         row["inClosure"] = json!(true);
     }
@@ -731,6 +732,9 @@ fn label_projected_proofs(
     Ok(())
 }
 
+/// What `staleEvidence` says of evidence that is only possibly stale.
+pub(super) const POSSIBLY_STALE: &str = "At least one returned provenance is possibly stale.";
+
 /// Warnings-v1 for the emitted calls (#467): stale evidence and targets, ambiguous
 /// bindings and, when no producer covers them, `syntaxOnly` carrying the producer note.
 /// None is about how the list stands: its completeness has the reasons (#1972).
@@ -756,13 +760,7 @@ fn call_warnings<'a>(
                     );
                 }
                 Freshness::PossiblyStale => {
-                    keys.insert(
-                        (1, None),
-                        (
-                            "staleEvidence",
-                            "At least one returned provenance is possibly stale.",
-                        ),
-                    );
+                    keys.insert((1, None), ("staleEvidence", POSSIBLY_STALE));
                 }
                 Freshness::Fresh => {}
             }
@@ -1047,9 +1045,12 @@ pub(super) fn tally_callers(
         let call = result.targets.of(call.site);
         match BindingMatch::site(binding, call) {
             Some(true) => tally.bound += 1,
-            Some(false) => tally
-                .unproven_bindings
-                .add(BindingMatch::unproven(binding, call)),
+            Some(false) => {
+                tally
+                    .unproven_bindings
+                    .add(BindingMatch::unproven(binding, call));
+                tally.bound_before += u64::from(BindingMatch::bound_before(binding, call));
+            }
             None => {}
         }
     }

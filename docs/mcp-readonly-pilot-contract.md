@@ -1599,6 +1599,8 @@ Per-document semantic read status distinguishes current evidence, `olderBasis`, 
 
 Unchanged documents must retain eligible prior-pin evidence. Changed documents and actual internal-target/candidate/dispatch/type/context dependents are pending; opaque producer lookup keys are not assumed to map to native identifier names. Symbol/declaration lookup, references, outgoing/incoming calls, sequence and semantic rules return eligible P evidence with its basis labels. Each semantic hop verifies eligible endpoints against N and stops at a changed/dependent endpoint with a partial boundary or separately labelled native-N fallback. Do not rewrite a P internal target to N, perform name-based re-resolution, silently upgrade an external claim, carry #657’s exact-native freshness grant across N, or claim current semantic absence from historical/pending results.
 
+*Amended by [#2046: what `callers` says after an edit](amendments/mcp-readonly-pilot-contract/2046-answers-after-an-edit.md).*
+
 Native source/structure still uses N and its committed cached bytes. Retained N replies preserve their recorded pending/projection decisions after S. The projection uses a retained validated basis directly, not an unbounded overlay chain. The sole checkout worker publishes semantic S only against its exact durable target, advancing indexRevision in the same generation/native Revision. No second publisher or client-side refresh is introduced.
 
 ### `trellis_endpoints` (#851)

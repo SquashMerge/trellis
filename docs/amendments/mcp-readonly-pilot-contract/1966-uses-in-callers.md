@@ -13,6 +13,8 @@ current, it says that the place means exactly this function, Trellis can match i
 the source, and the place isn't already in the list. When there are too many uses, none is
 listed (see [The header](#the-header)).
 
+*Amended by [#2046: what `callers` says after an edit](2046-answers-after-an-edit.md).*
+
 ## Rows
 
 For a function, method or constructor, the list ends with rows of type `use`, after the calls
@@ -30,12 +32,15 @@ and the producer rows.
 
 *Amended by [#2006: `callers` of a constructor](2006-callers-of-a-constructor.md).*
 
+*Amended by [#2046: what `callers` says after an edit](2046-answers-after-an-edit.md).*
+
 - **Order:** calls and other references first, imports last. Within each group, production code
   comes before tests, then the order is path and position. It is the same on every page.
 - Only evidence that is `fresh` gives `use` rows. A native call listed above isn't repeated as a
   use. A call that is left out above because fresh evidence proves another target stays left out,
   even if a reference at the same place names this function. Where the rules for producer rows (#1684) drop one because an equal resolved reference
   exists, that place can be listed as a `use` instead.
+  *Amended by [#2046: what `callers` says after an edit](2046-answers-after-an-edit.md).*
 - Producer references in Rust macros that Trellis didn't measure keep their `references` rows,
   as far as those rules still allow them.
 
@@ -78,6 +83,8 @@ Trellis doesn't follow what a member, a macro or a framework does when the progr
 
 *Amended by [#1995: names in several files](../producer-provisioning/1995-names-in-several-files.md): the same holds for the names it covers.*
 
+*Amended by [#2046: what `callers` says after an edit](2046-answers-after-an-edit.md).*
+
 ## What stays the same
 
 - A `use` row is never counted in `boundSites`, `unprovenSites` or the graph, and never closes a
@@ -103,6 +110,8 @@ Trellis doesn't follow what a member, a macro or a framework does when the progr
 
 `meta.defaults` takes `bindingMatch`, `callerRole` and `evidenceTier` for `use` rows, and `path`
 is left out as for calls.
+
+*Amended by [#2046: what `callers` says after an edit](2046-answers-after-an-edit.md).*
 
 ## The stored field
 

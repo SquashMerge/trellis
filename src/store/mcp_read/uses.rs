@@ -2,7 +2,7 @@
 //! resolved them: passed as a value, imported, re-exported, or called by another name.
 use super::*;
 
-/// One resolved use, by fresh evidence.
+/// One resolved use, by evidence that its file still matches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpUse {
     pub document: DocumentKey,
@@ -21,6 +21,9 @@ pub struct McpUse {
     pub import: bool,
     /// The use may be a call that no evidence marks as one.
     pub maybe_call: bool,
+    /// The evidence is current. If it isn't (#2046), it named a declaration with the function's
+    /// syntax ID when it was made, and proves nothing now.
+    pub fresh: bool,
 }
 
 /// The uses of one function in the files a read selects.
@@ -30,11 +33,11 @@ pub struct McpUses {
     pub rows: Vec<McpUse>,
     /// The position of the first of `rows`.
     pub offset: usize,
-    /// Every use by fresh evidence, in the window or not.
+    /// Every use, in the window or not.
     pub total: usize,
     /// There are more uses than the reference site bound, so none is listed or counted.
     pub too_many: bool,
-    /// The uses by evidence that isn't fresh, which are only counted.
+    /// The uses of `total` that aren't by fresh evidence (#2046).
     pub older: usize,
     /// The selected files of the languages that can use the function which have no type checker
     /// evidence for their current text, or whose evidence was cut short.
@@ -55,7 +58,7 @@ fn places_sql() -> String {
     format!(
         "{REFERENCE_PAYLOADS}
         SELECT m.vid,m.source_set,m.language,m.path,m.reading,m.tuple_id,m.basis_pin IS NULL,
-            r.rowid,r.start_byte,r.end_byte
+            r.rowid,r.start_byte,r.end_byte,m.basis_pin IS NOT NULL AND m.source_pending IS NULL
         FROM payloads m
         CROSS JOIN semantic_references r INDEXED BY semantic_references_target
             ON r.declared_internal_syntax_id=?3 AND r.payload_id=m.payload_id
@@ -109,18 +112,23 @@ struct Place {
 
 /// The files of the languages `?3` whose selected evidence is about their current text and
 /// was not cut short. In JavaScript and TypeScript it also has no `other` gap: such a gap is a
-/// use that Trellis has no place for, whose target nobody knows (#1979).
+/// use that Trellis has no place for, whose target nobody knows (#1979). A file whose disposition
+/// is missing (the last column) comes along whatever its evidence says, so its reader can fail.
 fn checked_files_sql() -> String {
     format!(
         "{REFERENCE_PAYLOADS}
-        SELECT m.source_set,m.language,m.path FROM payloads m
+        SELECT m.source_set,m.language,m.path,m.basis_pin IS NOT NULL AND m.source_pending IS NULL
+        FROM payloads m
         LEFT JOIN semantic_coverage_reasons rp ON rp.payload_id=m.payload_id
         LEFT JOIN semantic_coverage_reasons rt ON rt.tuple_id=m.tuple_id
         WHERE m.language IN (SELECT value FROM json_each(?3))
-          AND coalesce(rp.capped,rt.capped,0)=0 AND coalesce(rp.omitted,rt.omitted,0)=0
-          AND (m.language NOT IN ('javascript','typescript') OR coalesce(rp.other,rt.other,0)=0)
-          AND NOT EXISTS (SELECT 1 FROM semantic_coverage_freshness f
-            WHERE f.revision_id=m.reading AND f.tuple_id=m.tuple_id AND f.freshness='stale')"
+          AND ((m.basis_pin IS NOT NULL AND m.source_pending IS NULL)
+            OR (coalesce(rp.capped,rt.capped,0)=0 AND coalesce(rp.omitted,rt.omitted,0)=0
+              AND (m.language NOT IN ('javascript','typescript')
+                OR coalesce(rp.other,rt.other,0)=0)
+              AND NOT EXISTS (SELECT 1 FROM semantic_coverage_freshness f
+                WHERE f.revision_id=m.reading AND f.tuple_id=m.tuple_id
+                  AND f.freshness='stale')))"
     )
 }
 
@@ -232,9 +240,9 @@ impl EvidenceResponse {
         let mut found = Vec::new();
         for place in places {
             check()?;
-            match self.read_use(&place)? {
-                Some(read) => found.push((place, read)),
-                None => uses.older += 1,
+            if let Some(read) = self.read_use(&place)? {
+                uses.older += usize::from(!read.fresh);
+                found.push((place, read));
             }
         }
         uses.total = found.len();
@@ -300,6 +308,7 @@ impl EvidenceResponse {
         ])?;
         while let Some(row) = checked.next()? {
             check()?;
+            self.check_reference_dispositions(row.get(3)?, false)?;
             unchecked.remove(&DocumentKey {
                 source_set_id: row.get(0)?,
                 language: row.get(1)?,
@@ -351,6 +360,8 @@ impl EvidenceResponse {
             && let Some(row) = rows.next()?
         {
             check()?;
+            // Without it nothing says that the evidence is about the file's current text.
+            self.check_reference_dispositions(row.get(10)?, false)?;
             let (vid, tuple): (i64, i64) = (row.get(0)?, row.get(5)?);
             let file = match &mut file {
                 Some(file) if (file.vid, file.tuple) == (vid, tuple) => &*file,
@@ -381,7 +392,8 @@ impl EvidenceResponse {
         Ok(places)
     }
 
-    /// What the use at `place` says, without whether it is a call, or `None` by older evidence.
+    /// What the use at `place` says, without whether it is a call, or `None` by
+    /// evidence that its file no longer matches.
     fn read_use(&self, place: &Place) -> Result<Option<McpUse>> {
         let file = &place.file;
         let mut statement = self.db.prepare_cached(USE_SQL)?;
@@ -389,14 +401,17 @@ impl EvidenceResponse {
         let row = rows
             .next()?
             .ok_or_else(|| self.corrupt_evidence("store_unavailable: use absent"))?;
-        match row.get::<_, Option<String>>(2)?.as_deref() {
-            Some("fresh") if file.current => {}
-            // A proof of the current text always has its freshness.
-            None if file.current => {
+        let fresh = match row.get::<_, Option<String>>(2)?.as_deref() {
+            // An older basis never proves the current text (#620). Its own freshness still says
+            // that the file is the one its evidence is about.
+            Some("fresh") => file.current,
+            Some("possiblyStale") => false,
+            // A selected proof always has its freshness.
+            None => {
                 return Err(self.corrupt_evidence("store_unavailable: use without its freshness"));
             }
             _ => return Ok(None),
-        }
+        };
         Ok(Some(McpUse {
             document: file.document.clone(),
             range: crate::native_records::Range {
@@ -413,6 +428,7 @@ impl EvidenceResponse {
             call: false,
             import: row.get(3)?,
             maybe_call: row.get(4)?,
+            fresh,
         }))
     }
 }

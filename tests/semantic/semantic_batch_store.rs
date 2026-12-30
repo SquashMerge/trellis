@@ -9431,10 +9431,18 @@ async fn none_or_multiple_producers_show_syntax_with_a_note() {
                 assert_eq!(item["evidenceTier"], "syntax");
                 assert_eq!(item["boundaryReason"], "missingEvidence");
             }
+            // The held startup has not compared the index with the disk yet, so its warning
+            // follows the note.
+            let [.., syntax_only, not_indexed] =
+                envelope["warnings"].as_array().unwrap().as_slice()
+            else {
+                panic!("{envelope}");
+            };
             assert_eq!(
-                envelope["warnings"].as_array().unwrap().last().unwrap(),
+                syntax_only,
                 &json!({"code":"syntaxOnly","message":note,"provenanceId":null})
             );
+            assert_eq!(not_indexed["code"], "editsNotIndexed", "{envelope}");
         }
         mcp.finish();
     };

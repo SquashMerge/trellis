@@ -98,6 +98,7 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
 
 *Amended by [#1740: a call list's `page` repeats its completeness](1740-page-completeness.md).*
 *Amended by [#1946: unproven callers are split by what their bindings say](1946-unproven-bindings.md).*
+*Amended by [#2046: what `callers` says after an edit](2046-answers-after-an-edit.md).*
 
 - **`status`** is `complete` exactly when `truncated` is false, `unprovenSites` is 0 and
   `gapDocuments` is 0. It means the answer is the whole relation and every site in it is

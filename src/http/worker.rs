@@ -622,6 +622,8 @@ pub(super) struct WatchStatus {
     pub(super) other_intent: bool,
     /// Live: a reconciliation that can publish is running (#752).
     pub(super) capturing: Arc<std::sync::atomic::AtomicBool>,
+    /// Live: `generation` is a replaced watcher's, so it says nothing about its successor's.
+    pub(super) replaced: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The published "accepted FIFO work is pending" flag. It is written only under the watch
@@ -686,8 +688,14 @@ impl FifoPublication {
 impl WatchStatus {
     /// The watcher holds intent the worker has not acknowledged.
     pub(super) fn pending(&self) -> bool {
-        self.other_intent
-            || self.capturing.load(Ordering::SeqCst)
+        self.other_intent || self.capturing.load(Ordering::SeqCst) || self.unacknowledged()
+    }
+
+    /// A reported change, or a check that has to be repeated, has no verified capture yet. That
+    /// is assumed of a watcher that replaced this status's, until its own is published.
+    /// Unlike [`Self::pending`], a periodic inventory by itself isn't one.
+    pub(super) fn unacknowledged(&self) -> bool {
+        self.replaced.load(Ordering::SeqCst)
             || self.generation.load(Ordering::SeqCst) != self.acknowledged
     }
 }
@@ -1336,6 +1344,7 @@ impl DaemonState {
             acknowledged: watcher.acknowledged_generation(),
             other_intent: watcher.intent_besides_generation(options),
             capturing: watcher.capturing_handle(),
+            replaced: watcher.status_stale_handle(),
         });
         // Only now does the public status name a replacement's generation.
         watcher.status_published();
@@ -1867,6 +1876,123 @@ mod quiet_read_tests {
         state.worker_step().unwrap();
         assert_eq!(store.request_by_id(&id).unwrap().unwrap().state, "done");
         assert!(!state.fifo_pending());
+    }
+
+    /// #2046: only a comparison with the disk that is still due says that the index may miss an
+    /// edit: a reported change, also while accepted work runs, or a comparison that failed.
+    /// Accepted work or a periodic inventory alone doesn't.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn edits_are_not_indexed_only_while_a_comparison_is_due() {
+        let (_tmp, _store, state, options) = serving_queue_watch_fixture();
+        let not_indexed =
+            |state: &crate::http::DaemonState| state.edits_not_indexed(state.runtime_phase());
+        let change = {
+            let path = options.workspace_root.join("a.js");
+            move || {
+                let kind = notify::EventKind::Modify(notify::event::ModifyKind::Any);
+                Ok(notify::Event::new(kind).add_path(path.clone()))
+            }
+        };
+        let submit = |state: &crate::http::DaemonState, event| {
+            let guard = state.watcher_work.lock().unwrap();
+            let watcher = &guard.as_ref().unwrap().1;
+            watcher.submit_watch_event_for_tests(event);
+        };
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // One inventory, as a periodic one runs, and what it published.
+        let inventory = |hook: Option<Box<dyn FnOnce() + Send>>| {
+            let owner = state.retained_serving_session().unwrap();
+            let mut guard = state.watcher_work.lock().unwrap();
+            let watcher = &mut guard.as_mut().unwrap().1;
+            if let Some(hook) = hook {
+                watcher.set_before_ack_hook_for_tests(move |_| hook());
+            }
+            let store = &state.store;
+            let done = watcher.reconcile_due(store, &owner, &options, &cancel, true);
+            state.publish_watch_status(watcher, &options);
+            done
+        };
+        assert!(not_indexed(&state), "no comparison has run yet");
+        state.worker_step().unwrap();
+        assert!(!not_indexed(&state));
+
+        // An inventory without a reported change.
+        let (seen, during) = mpsc::channel();
+        let reader = state.clone();
+        inventory(Some(Box::new(move || {
+            let _ = seen.send((not_indexed(&reader), reader.checkout_watch_pending()));
+        })))
+        .unwrap();
+        assert_eq!(during.try_recv(), Ok((false, true)));
+
+        // A change that is reported while an accepted request is about to run.
+        state.enqueue_index(&options, None).unwrap();
+        assert!(state.fifo_pending() && !not_indexed(&state));
+        let (seen, during) = mpsc::channel();
+        let (reader, event) = (state.clone(), change());
+        state.test_queue_before_preclaim.set(move || {
+            let before = not_indexed(&reader);
+            submit(&reader, event);
+            let _ = seen.send((before, not_indexed(&reader)));
+        });
+        state.worker_step().unwrap();
+        assert_eq!(during.try_recv(), Ok((false, true)));
+        // The file is as it was: a comparison that finds nothing changed is enough.
+        let baseline = state.store.status().unwrap().revision;
+        inventory(None).unwrap();
+        assert!(!not_indexed(&state));
+        assert_eq!(state.store.status().unwrap().revision, baseline);
+
+        // A failed inventory has to be repeated.
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        inventory(None).unwrap_err();
+        assert!(not_indexed(&state));
+        cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+        inventory(None).unwrap();
+        assert!(!not_indexed(&state));
+    }
+
+    /// #2046: other index options replace the watcher. A change reported to the new one counts
+    /// before its status is published, and until a comparison covers it.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_change_reported_to_a_replacement_watcher_is_not_indexed() {
+        let (_tmp, _store, state, mut options) = serving_queue_watch_fixture();
+        state.worker_step().unwrap();
+        let not_indexed =
+            |state: &crate::http::DaemonState| state.edits_not_indexed(state.runtime_phase());
+        assert!(!not_indexed(&state));
+        options.max_file_bytes /= 2;
+        let owner = state.retained_serving_session().unwrap();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut guard = state.watcher_work.lock().unwrap();
+        let watcher = &mut guard.as_mut().unwrap().1;
+        let (seen, during) = mpsc::channel();
+        let (reader, path) = (state.clone(), options.workspace_root.join("a.js"));
+        watcher.set_before_ack_hook_for_tests(move |submit| {
+            let kind = notify::EventKind::Modify(notify::event::ModifyKind::Any);
+            submit(notify::Event::new(kind).add_path(path));
+            let _ = seen.send(not_indexed(&reader));
+        });
+        let mut inventory = || {
+            let compared = watcher.reconcile_due(&state.store, &owner, &options, &cancel, true);
+            let before = not_indexed(&state);
+            state.publish_watch_status(watcher, &options);
+            (compared.unwrap(), before, not_indexed(&state))
+        };
+        let first = inventory();
+        assert_eq!(
+            during.try_recv(),
+            Ok(true),
+            "during the replacement's capture"
+        );
+        assert_eq!(
+            first,
+            (false, true, true),
+            "the change came too late for it"
+        );
+        assert!(!inventory().2, "compared and published");
     }
 }
 

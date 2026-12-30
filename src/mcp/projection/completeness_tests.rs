@@ -3290,6 +3290,7 @@ fn the_textual_summary_is_bounded() {
                     no_target: max,
                     stale: max,
                 },
+                bound_before: max,
             },
             unmeasured: &unmeasured,
             more,

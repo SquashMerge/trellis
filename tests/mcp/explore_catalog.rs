@@ -579,7 +579,10 @@ pub(super) fn expanded_rows(section: &Value) -> Vec<Value> {
                     "freshness",
                 ],
             )],
-            "use" => &[("/row", &["callerRole", "bindingMatch", "evidenceTier"])],
+            "use" => &[(
+                "/row",
+                &["callerRole", "bindingMatch", "evidenceTier", "freshness"],
+            )],
             "outgoing_call" => &[(
                 "/row",
                 &["path", "boundaryReason", "evidenceTier", "freshness"],

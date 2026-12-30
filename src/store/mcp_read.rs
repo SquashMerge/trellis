@@ -5402,6 +5402,21 @@ pub(crate) mod producer_reference_tests {
         // A producer call at the place makes it a call.
         fixture.edit("UPDATE semantic_producer_references SET is_call=1;");
         assert_eq!(labels(&uses().unwrap()), (true, false, false));
+        // #2046: older evidence of an unchanged file still lists it, and never as fresh.
+        let count = |found: McpUses| {
+            let fresh: Vec<_> = found.rows.iter().map(|row| row.fresh).collect();
+            (found.total, found.older, fresh)
+        };
+        assert_eq!(count(uses().unwrap()), (1, 0, vec![true]));
+        for (freshness, expected) in [
+            ("possiblyStale", (1, 1, vec![false])),
+            ("stale", (0, 0, vec![])),
+        ] {
+            fixture.edit(&format!(
+                "UPDATE semantic_coverage_freshness SET freshness='{freshness}';"
+            ));
+            assert_eq!(count(uses().unwrap()), expected, "{freshness}");
+        }
         // Evidence for the current text always has its freshness: without it the index is broken,
         // and the use isn't merely older.
         fixture.edit("PRAGMA foreign_keys=OFF; DELETE FROM semantic_coverage_freshness;");
@@ -5821,6 +5836,127 @@ pub(crate) mod producer_reference_tests {
             (incoming.len(), outgoing.len(), architecture.len()),
             (1, 1, 1)
         );
+    }
+
+    /// #2046: a use by an older basis is listed only if the publisher said that its file is still
+    /// the one the evidence is about. Without its word, or the proof's freshness, the index is
+    /// broken.
+    #[test]
+    fn a_use_by_an_older_basis_needs_its_files_disposition() {
+        let fixture = ReferenceFixture::split();
+        let native = fixture.native();
+        fixture.edit(
+            "INSERT INTO semantic_references(
+                 payload_id,reference_id,ordinal,owner_id,start_byte,end_byte,spelling,
+                 lookup_key,site,resolution,declared_kind,declared_internal_syntax_id,
+                 declared_internal_language,declared_internal_path,provenance_ordinal)
+               SELECT payload_id,zeroblob(16),1000,owner_id,start_byte,end_byte,'target',
+                 'target','use','resolved','internal',target_id,target_language,target_path,
+                 provenance_ordinal
+               FROM semantic_producer_references;",
+        );
+        let documents = BTreeSet::from([(*fixture.caller.document).clone()]);
+        let uses = |pin| {
+            let read = fixture.store.evidence_response().unwrap();
+            let window = ReferenceWindow::ALL;
+            read.mcp_uses(
+                pin,
+                &fixture.target,
+                &documents,
+                &native,
+                window,
+                &mut || Ok(()),
+            )
+        };
+        let count = |pin| {
+            let found = uses(pin).unwrap();
+            (found.total, found.older)
+        };
+        assert_eq!(count(fixture.pin), (1, 0));
+        let head = fixture.advance();
+        assert_eq!(count(head), (1, 1), "the using file didn't change");
+        fs::write(
+            fixture._root.path().join(PATH),
+            format!("{}// changed\n", fixture.source_text()),
+        )
+        .unwrap();
+        let changed = fixture.serve(head);
+        assert_eq!(count(changed), (0, 0), "the using file changed");
+        let broken = |pin, message: &str| {
+            let error = uses(pin).unwrap_err();
+            assert!(error.is::<SelectedIntegrity>(), "{error:#}");
+            assert!(error.to_string().contains(message), "{error:#}");
+        };
+        fixture.edit(&format!(
+            "DELETE FROM semantic_projection_documents
+             WHERE revision_id='{}' AND producer_id='rust-analyzer' AND path='{PATH}'",
+            semantic_pin_key(changed),
+        ));
+        broken(changed, "source projection document disposition missing");
+        assert_eq!(count(head), (1, 1));
+        fixture.edit("PRAGMA foreign_keys=OFF; DELETE FROM semantic_coverage_freshness;");
+        broken(head, "use without its freshness");
+    }
+
+    /// #2046: a file whose disposition is missing is an error even if its evidence was cut short
+    /// or is stale and has no use of the target, not only a file that wasn't checked.
+    #[test]
+    fn a_file_without_its_disposition_never_only_counts_as_unchecked() {
+        let fixture = ReferenceFixture::split();
+        let native = fixture.native();
+        let head = fixture.advance();
+        let documents = BTreeSet::from([(*fixture.caller.document).clone()]);
+        let uses = || {
+            let read = fixture.store.evidence_response().unwrap();
+            let window = ReferenceWindow::ALL;
+            read.mcp_uses(
+                head,
+                &fixture.target,
+                &documents,
+                &native,
+                window,
+                &mut || Ok(()),
+            )
+        };
+        let count = || {
+            let found = uses().unwrap();
+            (found.total, found.unchecked_files)
+        };
+        let row = format!(
+            "'{}','rust-analyzer','rust','{PATH}'",
+            semantic_pin_key(head)
+        );
+        let reasons = |capped: u8, omitted: u8| {
+            format!(
+                "DELETE FROM semantic_coverage_reasons;
+                 INSERT INTO semantic_coverage_reasons
+                   SELECT payload_id,NULL,0,0,0,0,{capped},{omitted},0 FROM semantic_payloads;"
+            )
+        };
+        fixture.edit(&reasons(0, 0));
+        assert_eq!(count(), (0, 0), "a checked file without a use");
+        for (what, edit) in [
+            ("capped", reasons(1, 0)),
+            ("omitted", reasons(0, 1)),
+            (
+                "stale",
+                reasons(0, 0) + "UPDATE semantic_coverage_freshness SET freshness='stale';",
+            ),
+        ] {
+            fixture.edit(&edit);
+            assert_eq!(count(), (0, 1), "{what}");
+            fixture.edit(&format!(
+                "DELETE FROM semantic_projection_documents
+                 WHERE (revision_id,producer_id,language,path)=({row});"
+            ));
+            let error = uses().unwrap_err();
+            assert!(error.is::<SelectedIntegrity>(), "{what}: {error:#}");
+            let missing = "source projection document disposition missing";
+            assert!(error.to_string().contains(missing), "{what}: {error:#}");
+            fixture.edit(&format!(
+                "INSERT INTO semantic_projection_documents VALUES({row},0);"
+            ));
+        }
     }
 
     #[test]

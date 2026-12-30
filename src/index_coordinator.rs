@@ -607,6 +607,10 @@ impl WatcherWork {
         self.capturing.clone()
     }
 
+    pub(crate) fn status_stale_handle(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.status_stale)
+    }
+
     /// Whether the public watch status still names a replaced generation.
     pub(crate) fn status_stale(&self) -> bool {
         self.status_stale.load(Ordering::SeqCst)
@@ -1046,6 +1050,11 @@ impl WatcherWork {
         // daemon's defaults. Keep its watcher until a new watcher has registered
         // for the new options; its full wake then closes the transition gap.
         if self.options_differ(options) {
+            // The public status still holds the replaced generation: keep this
+            // watcher pending until the owner publishes the replacement's (#752).
+            // Raised first, since the new watcher can report as soon as it registers.
+            self.status_stale.store(true, Ordering::SeqCst);
+            self.capturing.store(true, Ordering::SeqCst);
             let next = crate::watch::WatchSignals::publishing_with_native(
                 options.workspace_root.clone(),
                 self.health.clone(),
@@ -1055,10 +1064,6 @@ impl WatcherWork {
                 next.set_waker(waker.clone());
             }
             self.watch = next;
-            // The public status still holds the replaced generation: keep this
-            // watcher pending until the owner publishes the replacement's (#752).
-            self.status_stale.store(true, Ordering::SeqCst);
-            self.capturing.store(true, Ordering::SeqCst);
             self.request_coverage = None;
             // New options need their own capture before an armed gate opens.
             self.gate_attempted = false;

@@ -48,6 +48,8 @@ section's codes are the envelope's when it is the only section. With several, ea
 keeps its own labels, but only those that report something. `semanticStatus` is on the
 envelope only.
 
+*Amended by [#2046: what `callers` says after an edit](2046-answers-after-an-edit.md).*
+
 | Code | Meaning | Count |
 |---|---|---|
 | `unprovenSites` | listed sites whose target isn't proved | sites |
@@ -71,6 +73,8 @@ envelope only.
 | `noFileSelected` | `paths` left a relation no file to search (#1856), or left `source`, `declaration` or a symbol's `rules` no file of the target to read (#1863) | none |
 | `indexEmpty` | a relation had no file to search, because the index has none, with or without `paths` (#1863) | none |
 | `coverageIncomplete` | partial for a reason no other code gives | none |
+
+*Amended by [#2046: what `callers` says after an edit](2046-answers-after-an-edit.md).*
 
 - **Every partial section has a code**, or is truncated, which `truncated`,
   `truncationReason` and `page.nextOffset` say. `coverageIncomplete` is left out when
@@ -167,6 +171,7 @@ opens the group. Only its type, `view` and an external target's shared fields ca
   *Amended by [#1744: the 15 older tools are removed](1744-remove-legacy-catalog.md): `externalOmitted` is gone.*
   *Amended by [#1946: unproven callers are split by what their bindings say](1946-unproven-bindings.md).*
   *Amended by [#1972: every page says how the whole list stands, and why](1972-call-list-status.md#where-it-is).*
+  *Amended by [#2046: what `callers` says after an edit](2046-answers-after-an-edit.md).*
 - **`gapCandidates`** keeps `path`, `line`, `cause` and `producerCall`, for at most eight
   places. `gapCandidateCount` is the number of documents with such a place, when there are more
   than are listed. By owner ruling of 2026-12-24

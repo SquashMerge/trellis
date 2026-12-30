@@ -419,6 +419,21 @@ impl DaemonState {
         self.runtime.lock().unwrap().session().is_some()
     }
 
+    /// #2046: whether the index may not reflect the files on disk: the first comparison after a
+    /// start, a reported change or a comparison that has to be repeated is still due. Unlike
+    /// [`Self::checkout_watch_pending`], other work doesn't count, and neither does a periodic
+    /// inventory. `phase` was read before.
+    pub(crate) fn edits_not_indexed(&self, phase: worker::RuntimePhase) -> bool {
+        use worker::RuntimePhase::{Activating, Reconciling};
+        matches!(phase, Activating | Reconciling { .. })
+            || self
+                .watch_status
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(worker::WatchStatus::unacknowledged)
+    }
+
     /// Whether the checkout is `Ready` with nothing pending: no accepted FIFO work, and a
     /// watcher of the current serving session whose published status holds no
     /// unacknowledged intent. It is the admission condition of an automatic producer run
