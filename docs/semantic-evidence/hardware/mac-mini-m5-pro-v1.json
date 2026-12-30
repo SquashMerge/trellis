@@ -334,9 +334,9 @@
         "typescriptVersion": "5.9.3",
         "qualification": {
           "harnessVersion": 4,
-          "recordedOn": "2026-12-29",
+          "recordedOn": "2026-12-30",
           "corpora": ["order-probe", "union-order", "ambient-modules", "typescript-mixed", "javascript-fixture", "medium-cohort", "trellis"],
-          "steps": 85,
+          "steps": 100,
           "result": "passed"
         }
       }
