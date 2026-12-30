@@ -1607,6 +1607,35 @@ mod tests {
     use crate::capture_records::{SCRIPT_EXTENSIONS, SOURCE_EXTENSIONS};
     use std::sync::{Arc, atomic::AtomicBool};
 
+    /// #2005, #2060: the SQL finds exactly the TypeScript files whose twins the function names.
+    #[test]
+    fn twins_agree_in_both_directions() {
+        use crate::semantic_records::{javascript_twins, typescript_twins_sql};
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let sql = format!("SELECT ?1 IN {}", typescript_twins_sql("?2"));
+        for (typescript, twins) in [
+            ("a/x.ts", &["a/x.js", "a/x.jsx"][..]),
+            ("a/x.tsx", &["a/x.js", "a/x.jsx"]),
+            ("a/x.mts", &["a/x.mjs"]),
+            ("a/x.cts", &["a/x.cjs"]),
+        ] {
+            assert_eq!(javascript_twins(typescript), twins);
+            for javascript in [
+                "a/x.js", "a/x.jsx", "a/x.mjs", "a/x.cjs", "a/xx.jsx", "x.js",
+            ] {
+                let found: bool = db
+                    .query_row(&sql, [typescript, javascript], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(
+                    found,
+                    twins.contains(&javascript),
+                    "{typescript} {javascript}"
+                );
+            }
+        }
+        assert!(javascript_twins("a/x.js").is_empty());
+    }
+
     #[test]
     fn language_of_path_covers_every_source_extension_and_fails_closed() {
         for (extension, language) in SOURCE_EXTENSIONS {
@@ -1636,10 +1665,10 @@ mod tests {
         for declaration in ["a.d.ts", "a.d.mts", "a.d.cts"] {
             assert_eq!(language_of_path(Path::new(declaration)), Some("typescript"));
         }
-        for unknown in ["a.jsx", "a.TS", "a.Js", "a.go", "a", "Makefile", ".ts"] {
+        for unknown in ["a.JSX", "a.TS", "a.Js", "a.go", "a", "Makefile", ".ts"] {
             assert_eq!(language_of_path(Path::new(unknown)), None, "{unknown}");
         }
-        assert!(!source(Path::new("a.jsx")));
+        assert!(source(Path::new("a.jsx")));
         assert!(source(Path::new("a.tsx")));
     }
 

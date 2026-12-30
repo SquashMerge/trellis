@@ -255,6 +255,8 @@ The native source walker uses the established `ignore`-crate exclusions: no syml
 
 *Amended by [#1565: the walker's extensions include TypeScript](amendments/local-topology/1565-walker-typescript-extensions.md).*
 
+*Amended by [#2060: `.jsx` files are indexed](amendments/0020-typescript-language/2060-index-jsx.md).*
+
 *Amended by [#1601: a symlink is never a source](amendments/local-topology/1601-source-symlinks-skipped.md).*
 
 *Amended by [#1651: `build/` is captured, subject to ignore rules and bounds](amendments/local-topology/1651-capture-build-dir.md).*

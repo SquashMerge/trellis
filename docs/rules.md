@@ -1272,10 +1272,10 @@ Supported mapping is deliberately narrow:
 - **JavaScript and TypeScript:** the two languages share one resolver. Static
   relative imports/reexports/side-effect imports (also `import type`,
   `export type` and `import x = require("m")`) try the extensionless candidates
-  `.ts`, `.tsx`, `.d.ts`, `.js`, `.mjs`, `.cjs` and `index.*` of a directory,
+  `.ts`, `.tsx`, `.d.ts`, `.js`, `.jsx`, `.mjs`, `.cjs` and `index.*` of a directory,
   including for dotted names such as `./x.config`. `./x.js` also names `x.ts`,
   `x.tsx` and `x.d.ts`; `./x.mjs` and `./x.cjs` name `.mts`/`.d.mts` and
-  `.cts`/`.d.cts`; `./x.jsx` names `x.tsx`; an explicit TypeScript extension is
+  `.cts`/`.d.cts`; `./x.jsx` also names `x.tsx`, `x.ts` and `x.d.ts`; an explicit TypeScript extension is
   literal. A trailing `/` selects only a directory's `index` file, never a
   sibling file. Several hits are partitioned by precedence: implementations in
   the importer's language, then implementations in the other language, then

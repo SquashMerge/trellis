@@ -3405,14 +3405,14 @@ mod tests {
             (String::new(), vec!["out/".to_owned(), "out/".to_owned()]),
         ];
         workspace.symlinks = vec!["z".to_owned(), "a".to_owned(), "z".to_owned()];
-        workspace.not_captured = vec!["b.jsx".to_owned(), "a.jsx".to_owned()];
+        workspace.not_captured = vec!["b.js".to_owned(), "a.js".to_owned()];
         let built = workspace.build();
         assert_eq!(built.settings, workspace_link_settings(&workspace.inputs()));
         let links = built.links.unwrap();
         assert_eq!(links.ignore[0].0, "");
         assert_eq!(links.ignore[0].1, ["out/", "out/"]);
         assert_eq!(links.symlinks, ["a", "z"]);
-        assert_eq!(links.not_captured, ["a.jsx", "b.jsx"]);
+        assert_eq!(links.not_captured, ["a.js", "b.js"]);
         let digest = hex::encode(Sha256::digest(serde_json::to_vec(&links).unwrap()));
         assert_eq!(
             built.settings.table_sha256.as_deref(),

@@ -217,23 +217,20 @@ fn join_inventory_indexed<S: IndexedJoinStore, K: JoinSink>(
     join_type_relationships(store, &mut index, out)
 }
 
-/// Whether the evidence of `caller` was captured with the JavaScript file that the TypeScript
-/// file at `path` compiles to (#2005). A JavaScript call that TypeScript resolves to `path` then
-/// probably runs that file.
+/// Whether the evidence of `caller` was captured with one of the JavaScript twins of the TypeScript
+/// file at `path` (#2005). A JavaScript call that TypeScript resolves to `path` then probably runs
+/// that file.
 fn has_javascript_twin<S: JoinStore>(
     store: &S,
     caller: &native::DocumentKey,
     path: &str,
 ) -> Result<bool> {
-    let twin = [
-        (".mts", ".mjs"),
-        (".cts", ".cjs"),
-        (".tsx", ".js"),
-        (".ts", ".js"),
-    ]
-    .into_iter()
-    .find_map(|(from, to)| Some(format!("{}{to}", path.strip_suffix(from)?)));
-    twin.map_or(Ok(false), |twin| store.captured_with(caller, &twin))
+    for twin in crate::semantic_records::javascript_twins(path) {
+        if store.captured_with(caller, &twin)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[allow(clippy::too_many_arguments)]

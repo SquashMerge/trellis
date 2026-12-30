@@ -1256,6 +1256,20 @@ fn outcome(found: &[usize]) -> std::result::Result<usize, &'static str> {
         _ => Err("module_path_ambiguous"),
     }
 }
+/// The document that the relative `specifier` names in `doc`, without a config's `rootDirs`;
+/// `None` for another specifier, and when it names no document or several of equal rank.
+pub(crate) fn relative_module(
+    doc: &DocumentInput,
+    specifier: &str,
+    documents: &BTreeMap<DocumentKey, usize>,
+) -> Option<usize> {
+    if !relative(specifier) {
+        return None;
+    }
+    let path = relative_path(&doc.key.path, specifier)?;
+    let candidates = candidates(&path, specifier.ends_with('/'));
+    outcome(&find_script(doc, &candidates, documents)).ok()
+}
 /// The paths an import specifier may name. `path` is the root-relative specifier without
 /// its trailing slash; `directory` is whether the specifier had one.
 fn candidates(path: &str, directory: bool) -> Vec<String> {
@@ -1265,7 +1279,7 @@ fn candidates(path: &str, directory: bool) -> Vec<String> {
         } else {
             format!("{dir}/index")
         };
-        ["ts", "tsx", "d.ts", "js"].map(|extension| format!("{stem}.{extension}"))
+        ["ts", "tsx", "d.ts", "js", "jsx"].map(|extension| format!("{stem}.{extension}"))
     };
     if directory {
         return index(path).into();
@@ -1286,13 +1300,13 @@ fn candidates(path: &str, directory: bool) -> Vec<String> {
         (".js", &["js", "ts", "tsx", "d.ts"][..]),
         (".mjs", &["mjs", "mts", "d.mts"]),
         (".cjs", &["cjs", "cts", "d.cts"]),
-        (".jsx", &["tsx"]),
+        (".jsx", &["jsx", "tsx", "ts", "d.ts"]),
     ] {
         if let Some(stem) = path.strip_suffix(suffix) {
             return with(stem, extensions);
         }
     }
-    let mut result = with(path, &["ts", "tsx", "d.ts", "js", "mjs", "cjs"]);
+    let mut result = with(path, &["ts", "tsx", "d.ts", "js", "jsx", "mjs", "cjs"]);
     result.extend(index(path));
     result
 }
