@@ -49,6 +49,8 @@ mod nested_run;
 
 /// How long a manual run waits for a preempted automatic run to release the slot (#660).
 pub const PREEMPT_WAIT: Duration = Duration::from_secs(30);
+/// The head has another native revision than the run or its batch.
+pub(crate) const HEAD_CHANGED: &str = "stale_basis: head revision changed";
 /// A run in the checkout (#1528) whose checkout no longer held the captured tree when the
 /// producer was to start: the watcher had not yet published the edit.
 pub const STALE_BEFORE: &str = "stale_basis: the checkout differs from the captured revision";
@@ -871,10 +873,7 @@ impl Run<'_> {
                 selected_packages.as_ref(),
             );
             let prepared_tree = store.with_native_reader(baseline, |reader| {
-                ensure!(
-                    reader.header()?.revision.id == revision,
-                    "stale_basis: head revision changed"
-                );
+                ensure!(reader.header()?.revision.id == revision, HEAD_CHANGED);
                 if in_checkout {
                     worktree::Binding::capture(reader, &self.active.cancel).map(Some)
                 } else {
@@ -1369,10 +1368,7 @@ impl Run<'_> {
                         );
                     }
                     store.with_native_reader(store.index_baseline()?, |reader| {
-                        ensure!(
-                            reader.header()?.revision.id == revision,
-                            "stale_basis: head revision changed"
-                        );
+                        ensure!(reader.header()?.revision.id == revision, HEAD_CHANGED);
                         // scip-java's server runs in the checkout (#1547, #1528): the checkout
                         // must hold the captured tree, and nothing is written.
                         if driver.is_java() {
@@ -1644,10 +1640,7 @@ impl Run<'_> {
             }
         } else {
             let synced = store.with_native_reader(store.index_baseline()?, |reader| {
-                ensure!(
-                    reader.header()?.revision.id == revision,
-                    "stale_basis: head revision changed"
-                );
+                ensure!(reader.header()?.revision.id == revision, HEAD_CHANGED);
                 if in_checkout {
                     let bound = worktree::Binding::capture(reader, &self.active.cancel)?;
                     if let Some(path) = bound.first_difference(&workspace, &self.active.cancel)? {
@@ -2199,10 +2192,7 @@ impl Run<'_> {
                 "producer_output_invalid: injected TRELLIS_TEST_PRODUCER_FAIL_NESTED_WRITE"
             );
             // The head must still be the revision the worktree was written from.
-            ensure!(
-                reader.header()?.revision.id == revision,
-                "stale_basis: head revision changed"
-            );
+            ensure!(reader.header()?.revision.id == revision, HEAD_CHANGED);
             batch::write_batch(
                 reader,
                 &BatchSpec {

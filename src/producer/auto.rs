@@ -15,7 +15,7 @@ use super::auto_gate::{self, Gate, Probes};
 use super::detect::DriverCheck;
 use super::profiles::{Stub, Target};
 use super::resident::{ResidentPolicy, Retained};
-use super::run::{AutoCancel, SupersedeToken, test_hook};
+use super::run::{AutoCancel, HEAD_CHANGED, SupersedeToken, test_hook};
 use super::state::{RunOrigin, RunRecord, StateDir, now_millis};
 use crate::model::IndexPin;
 use crate::store::{AutoRunHead, Store};
@@ -1076,13 +1076,10 @@ fn is_io(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<std::io::Error>())
 }
 
-/// How a run ends whose head moved to another native revision. The back-off lasts until the head
-/// changes, and here it already has, even if it is back at the run's revision since (#2092).
-const HEAD_CHANGED: &str = "stale_basis: head revision changed";
-
 /// SD6: whether a terminal run that ended `outcome` / `error_code` backs off the next attempt.
-/// Imports, supersession, a changed head, preemption, root loss, abandonment and contention do
-/// not.
+/// Imports, supersession, preemption, root loss, abandonment and contention do not. Nor does a
+/// changed head: the back-off waits for the head to change, and it has, even if it is back at the
+/// run's revision since (#2092).
 pub(crate) fn is_failure(outcome: Option<&str>, error_code: Option<&str>) -> bool {
     let code = error_code.or(outcome).unwrap_or_default();
     let class = code.split(':').next().unwrap_or_default();

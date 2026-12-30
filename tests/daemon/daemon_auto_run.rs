@@ -22,6 +22,7 @@ const PRESLOT: (&str, &str) = ("TRELLIS_TEST_PRODUCER_PRESLOT_SOCKET", "preslot.
 const SPAWNED: (&str, &str) = ("TRELLIS_TEST_PRODUCER_SPAWNED_SOCKET", "spawned.sock");
 const EXITED: (&str, &str) = ("TRELLIS_TEST_PRODUCER_EXITED_SOCKET", "exited.sock");
 const ENQUEUED: (&str, &str) = ("TRELLIS_TEST_PRODUCER_ENQUEUED_SOCKET", "enqueued.sock");
+const STAGING: (&str, &str) = ("TRELLIS_TEST_SEMANTIC_STAGING_SOCKET", "staging.sock");
 const SUPERSEDE: (&str, &str) = ("TRELLIS_TEST_AUTORUN_SUPERSEDE_SOCKET", "supersede.sock");
 
 /// One in-process checkout with the stub registered as the test producer.
@@ -501,6 +502,56 @@ async fn undone_edit_after_stale_basis_plans_a_new_run() {
     assert_eq!(runs[0]["sourceRevision"], captured);
     assert_eq!(runs[1]["outcome"], "imported");
     assert_eq!(runs[1]["sourceRevision"], captured);
+    assert_ne!(auto.selected_batches(), before);
+}
+
+/// An import whose head has moved ends only after the accepted edits are drained. Here the
+/// undone edit is still waiting while the import stages, so the head is back at the import's
+/// revision and it publishes (#2092).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undone_edit_waiting_at_the_basis_check_keeps_the_import() {
+    if !in_own_process("undone_edit_waiting_at_the_basis_check_keeps_the_import") {
+        return;
+    }
+    let auto = Auto::start((50, 0, 200));
+    auto.approve(0);
+    let edited = "function edited1() { g(); }\n";
+    auto.write_javascript(0, edited);
+    auto.index().join().unwrap().unwrap();
+    auto.settle();
+    auto.emit(1);
+    let captured = auto.head();
+    let before = auto.selected_batches();
+    auto.hold(&[EXITED, ENQUEUED, STAGING]);
+    auto.enable();
+
+    // The edit is queued ahead of the import, so it is published before the import starts.
+    auto.wait_hook(EXITED);
+    let scheduler = auto.runtime.browser_scheduler().unwrap();
+    let held = scheduler.hold_worker_for_tests();
+    auto.write_javascript(0, "function edited2() { g(); }\n");
+    let requests = auto.accepted_requests();
+    let index = auto.index();
+    trellis::testing::wait_until("the edit's index request", || {
+        auto.accepted_requests() == requests + 1
+    });
+    auto.release_hook(EXITED);
+    auto.wait_hook(ENQUEUED);
+    drop(held);
+    index.join().unwrap().unwrap();
+    auto.wait_hook(STAGING);
+    assert_ne!(auto.head(), captured);
+    auto.write_javascript(0, edited);
+    auto.release_hook(STAGING);
+    auto.release_hook(ENQUEUED);
+
+    let runs = auto.wait_auto("the run", |runs| {
+        runs.first()
+            .is_some_and(|run| run["finishedAt"].is_number())
+    });
+    assert_eq!(runs[0]["outcome"], "imported", "{runs:?}");
+    assert_eq!(runs[0]["sourceRevision"], captured);
+    assert_eq!(auto.head(), captured);
     assert_ne!(auto.selected_batches(), before);
 }
 

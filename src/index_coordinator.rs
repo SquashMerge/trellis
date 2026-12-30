@@ -1971,15 +1971,12 @@ fn batch_error(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// The strict basis rule of a generated batch: `pin` still has the native revision it is bound
-/// to. An external import has no `basis` and may join a moved head.
-fn check_generated_basis(store: &Store, basis: Option<&str>, pin: IndexPin) -> Result<()> {
-    if let Some(basis) = basis
-        && store.with_native_reader(pin, |reader| Ok(reader.header()?.revision.id != basis))?
-    {
-        anyhow::bail!("stale_basis: head revision changed");
-    }
-    Ok(())
+/// The strict basis rule of a generated batch: `pin` has the native revision it is bound to.
+/// An external import has no `basis` and may join a moved head.
+fn holds_basis(store: &Store, basis: Option<&str>, pin: IndexPin) -> Result<bool> {
+    basis.map_or(Ok(true), |basis| {
+        store.with_native_reader(pin, |reader| Ok(reader.header()?.revision.id == basis))
+    })
 }
 
 /// Test hook: the first time it is reached with `variable` set, binds that socket, signals
@@ -2066,15 +2063,44 @@ fn run_semantic_batch_request(
     } else {
         None
     };
+    // Publishes the edits the owning watcher has accepted. False without that watcher.
+    let drain_watcher = || -> Result<bool> {
+        let Some(watcher) = watcher else {
+            return Ok(false);
+        };
+        let mut held = watcher.lock().unwrap();
+        let Some((owner, work)) = held.as_mut() else {
+            return Ok(false);
+        };
+        if !owner
+            .upgrade()
+            .is_some_and(|owner| Arc::ptr_eq(&owner, session))
+        {
+            return Ok(false);
+        }
+        work.reconcile_due(store, session, &native_options, cancel, true)?;
+        Ok(true)
+    };
     for _ in 0..8 {
         store.verify_writer_session(session)?;
-        let destination_pin = store.index_baseline()?;
+        let mut destination_pin = store.index_baseline()?;
+        // Fresh generated batches keep their original basis. Retained recovery keeps its
+        // once-validated destination basis. Neither may follow later native movement, so a
+        // moved head ends the import before it is joined, once accepted edits are drained: they
+        // may bring the basis back. The rest of this attempt is bound to the pin checked here,
+        // and a new pin of the same native revision keeps the basis.
+        let basis = generated_basis.as_deref();
+        if !holds_basis(store, basis, destination_pin)? {
+            drain_watcher()?;
+            destination_pin = store.index_baseline()?;
+            ensure!(
+                holds_basis(store, basis, destination_pin)?,
+                crate::producer::run::HEAD_CHANGED
+            );
+        }
         // A busy COMMIT is requeued only against the pin this attempt published from;
         // a watcher publication in an earlier attempt moved the head past the first one.
         *before_publish = Some(Some(destination_pin));
-        // A batch whose basis is gone can't publish, so it isn't joined first. A new pin of
-        // the same native revision keeps the basis and is joined.
-        check_generated_basis(store, generated_basis.as_deref(), destination_pin)?;
         // Destination edits apply only once the native revision differs from the captured one.
         #[cfg(feature = "test-support")]
         let mutations = {
@@ -2112,23 +2138,11 @@ fn run_semantic_batch_request(
             }
         }
         // The owner drains accepted watcher intent before the import cutoff.
-        if let Some(watcher) = watcher {
-            let mut held = watcher.lock().unwrap();
-            if let Some((owner, work)) = held.as_mut()
-                && owner
-                    .upgrade()
-                    .is_some_and(|owner| Arc::ptr_eq(&owner, session))
-            {
-                work.reconcile_due(store, session, &native_options, cancel, true)?;
-            }
-        }
+        drain_watcher()?;
         timer.mark("watcher_reconcile");
         if store.index_baseline()? != destination_pin {
             continue;
         }
-        // Fresh generated batches keep their original basis. Retained recovery keeps its
-        // once-validated destination basis. Neither may follow later native movement.
-        check_generated_basis(store, generated_basis.as_deref(), destination_pin)?;
         let generation = watcher.and_then(|watcher| {
             watcher
                 .lock()
@@ -2147,16 +2161,8 @@ fn run_semantic_batch_request(
             )?
             || generation.as_ref().map(|g| g.load(Ordering::SeqCst)) != before_generation
         {
-            if let Some(watcher) = watcher {
-                let mut held = watcher.lock().unwrap();
-                if let Some((owner, work)) = held.as_mut()
-                    && owner
-                        .upgrade()
-                        .is_some_and(|owner| Arc::ptr_eq(&owner, session))
-                {
-                    work.reconcile_due(store, session, &native_options, cancel, true)?;
-                    continue;
-                }
+            if drain_watcher()? {
+                continue;
             }
             anyhow::bail!("revision conflict: semantic import native reconciliation required");
         }

@@ -13,10 +13,11 @@ again. So P stays `failed`, and its evidence stays out of date, until the next e
 import.
 
 **The rule.** An automatic run that ends `stale_basis: head revision changed` is not a failure for
-the scheduler, because D8 waits only until the head changes, and it has. P's next run waits as after
-a superseded run: for the quiet period and for `minIntervalSecs` since the last start. Then it can
-start at any revision where P is due, including the one the ended run started from. The same holds
-after a restart. Meanwhile P is `scheduled`, not `failed`.
+the scheduler, because D8 waits for the head to change, and it has. P's next run waits as after a
+superseded run: for the quiet period and for `minIntervalSecs` since the last start. Then it can
+also start at the revision the ended run started from. The same holds after a restart. The ended run
+doesn't make P `failed`; an earlier failure at another revision still counts there until Trellis
+restarts, as after a superseded run.
 
 **What stays.** The run's own record keeps its outcome `stale_basis` and its error code, and nothing
 of it is published. Every other `stale_basis`, such as a checkout that changed during the run while

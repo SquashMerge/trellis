@@ -1243,32 +1243,6 @@ fn generated_import_rejected_when_head_moves_at_cutoff() {
     assert_stale(&world, &output, &reply, before);
 }
 
-/// The strict basis rule ends the import at the moved head, so undoing the edit afterwards
-/// doesn't bring it back, although the head then has the captured native revision again.
-#[test]
-fn undoing_an_edit_does_not_revive_a_stale_generated_import() {
-    let mut original = String::new();
-    let (world, before, output, reply) = pickup_paused_after_join(|world| {
-        original = fs::read_to_string(world.checkout.root.join("rust/u00000.rs")).unwrap();
-        edit_rust(world, "fn u00000() { moved(); }\n");
-    });
-    assert_stale(&world, &output, &reply, before);
-    let captured = native_revision(&world, before);
-    assert_ne!(native_revision(&world, world.head()), captured);
-
-    edit_rust(&world, &original);
-    let indexed = world
-        .checkout
-        .cli()
-        .args(["index", "--workspace"])
-        .arg(&world.checkout.root)
-        .output()
-        .unwrap();
-    crate::child::assert_cli_success(&indexed, "the undone edit");
-    assert_eq!(native_revision(&world, world.head()), captured);
-    assert_eq!(world.batches(), 0);
-}
-
 /// Only the native revision binds a generated batch: a head that moves to a new pin of the
 /// same revision is joined again and the batch publishes (#2092).
 #[test]

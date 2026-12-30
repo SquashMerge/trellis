@@ -109,10 +109,7 @@ impl Run<'_> {
         let salt = self.nested_salt();
         let row = self.prepared.row;
         let plan = store.with_native_reader(store.index_baseline()?, |reader| {
-            ensure!(
-                reader.header()?.revision.id == revision,
-                "stale_basis: head revision changed"
-            );
+            ensure!(reader.header()?.revision.id == revision, HEAD_CHANGED);
             nested::plan(
                 reader,
                 row.target.name(),
@@ -539,10 +536,7 @@ impl Run<'_> {
         }
         private_dir(&dir)?;
         store.with_native_reader(store.index_baseline()?, |reader| {
-            ensure!(
-                reader.header()?.revision.id == revision,
-                "stale_basis: head revision changed"
-            );
+            ensure!(reader.header()?.revision.id == revision, HEAD_CHANGED);
             worktree::sync_scoped(
                 reader,
                 &prepared.rules,
@@ -760,10 +754,7 @@ impl Run<'_> {
         };
         let revision = self.active.source_revision.clone();
         let step = store.with_native_reader(store.index_baseline()?, |reader| {
-            ensure!(
-                reader.header()?.revision.id == revision,
-                "stale_basis: head revision changed"
-            );
+            ensure!(reader.header()?.revision.id == revision, HEAD_CHANGED);
             worktree::document_step(
                 reader,
                 Some(&previous),
@@ -869,10 +860,7 @@ impl Run<'_> {
                 resident_use::prepare_dirs(dir, &driver)?;
                 let synced = store
                     .with_native_reader(store.index_baseline()?, |reader| {
-                        ensure!(
-                            reader.header()?.revision.id == revision,
-                            "stale_basis: head revision changed"
-                        );
+                        ensure!(reader.header()?.revision.id == revision, HEAD_CHANGED);
                         worktree::sync_scoped(
                             reader,
                             &rules,
@@ -1018,10 +1006,7 @@ impl Run<'_> {
             }
         } else {
             store.with_native_reader(store.index_baseline()?, |reader| {
-                ensure!(
-                    reader.header()?.revision.id == revision,
-                    "stale_basis: head revision changed"
-                );
+                ensure!(reader.header()?.revision.id == revision, HEAD_CHANGED);
                 worktree::sync_scoped(
                     reader,
                     &prepared.rules,
