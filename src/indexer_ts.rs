@@ -347,7 +347,8 @@ fn key_name<'a>(key: Node<'_>, text: &'a [u8]) -> Option<&'a [u8]> {
 enum ExportTarget<'a> {
     /// `exports` or `module.exports`.
     All,
-    /// A property of them, with its name if the text says it.
+    /// A property of them, or one further in. With its name if it is an export's own and the text
+    /// says it.
     Property(Option<&'a [u8]>),
 }
 
@@ -369,7 +370,8 @@ fn export_target<'a>(target: Node<'_>, text: &'a [u8]) -> Option<ExportTarget<'a
         if key == Some(b"exports") && is(node, b"module") {
             break;
         }
-        last = last.or(Some(key));
+        // In `exports.a.name` the export is `a`, and `name` is only a property in it.
+        last = Some(if last.is_none() { key } else { None });
     }
     Some(last.map_or(ExportTarget::All, ExportTarget::Property))
 }
@@ -726,6 +728,30 @@ mod exported_tests {
         }
         assert!(found("a.ts", "export = { run: { f } };"));
         assert!(!found("a.ts", "export = { f };"));
+    }
+
+    /// Only the first property after `exports` is the name of an export.
+    #[test]
+    fn a_name_of_a_property_in_another_export_is_exported() {
+        for (text, exported) in [
+            ("exports.a.f = f;", true),
+            ("module.exports.a.f = f;", true),
+            ("exports.a.b.f = f;", true),
+            ("exports['a']['f'] = f;", true),
+            ("exports[a].f = f;", true),
+            ("exports.default.f = f;", true),
+            ("exports.f.f = f;", true),
+            ("exports.f = exports.a.f = f;", true),
+            ("exports.a.f = exports.f = f;", true),
+            ("exports.f = f;", false),
+            ("module.exports.f = f;", false),
+            ("module['exports'].f = f;", false),
+            ("exports.a.f = a;", false),
+        ] {
+            for path in ["a.js", "a.ts"] {
+                assert_eq!(found(path, text), exported, "{path}: {text}");
+            }
+        }
     }
 
     /// Parentheses and TypeScript's marks don't make a callee more than one.
