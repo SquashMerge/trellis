@@ -4685,7 +4685,7 @@ mod projection_tests {
         // JavaScript's evidence stays at an older revision and `a.js` needs it again. Python's is
         // current, so it has no older basis.
         change(&[
-            "INSERT INTO native_revisions SELECT 'OLD',source_set_id,toolchain_hash,config_hash,dependency_hash,'older',source_inventory,dependency_observations,retained_toolchain,retained_config,retained_dependencies,reconcile_options,class_warnings,class_truncated,graph_stats,graph_diagnostics,published_index_revision FROM native_revisions WHERE id='HEAD'",
+            "INSERT INTO native_revisions SELECT 'OLD',source_set_id,toolchain_hash,config_hash,dependency_hash,'older',source_inventory,dependency_observations,retained_toolchain,retained_config,retained_dependencies,reconcile_options,class_warnings,class_truncated,graph_stats,graph_diagnostics,0 FROM native_revisions WHERE id='HEAD'",
             "INSERT INTO semantic_revision_producers(revision_id,id,version,context_mode) VALUES('OLD','js','1','fullCaptured'),('OLD','py','1','fullCaptured')",
             "UPDATE semantic_coverage SET revision_id='OLD' WHERE producer_id='js'",
             "INSERT INTO semantic_projection_origins VALUES('HEAD','js','OLD')",

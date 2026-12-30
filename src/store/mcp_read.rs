@@ -9603,7 +9603,19 @@ pub(crate) mod find_scope_tests {
             .unwrap();
             // The deadline is asked for with each file, and then with each of their roles.
             let files = 5 + 2 * others;
-            assert!(asked > files + 2, "{asked}");
+            let roles: i64 = read
+                .db
+                .query_row(
+                    "SELECT count(*) FROM revision_documents m
+                     JOIN native_version_coverage_roles c ON c.vid=m.vid
+                     WHERE m.revision_id=?1 AND m.language IN ('javascript','typescript')",
+                    [&selected.key],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let roles = usize::try_from(roles).unwrap();
+            assert!(roles >= 2 * files, "{roles}");
+            assert_eq!(asked, files + roles);
             for last in [2, files + 2] {
                 let mut left = last;
                 let stopped = read.mcp_incoming_scope(&selected, document, None, &mut || {
