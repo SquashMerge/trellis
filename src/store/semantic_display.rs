@@ -953,8 +953,11 @@ impl<'a> SemanticCalls<'a> {
     }
 }
 
-/// The documents a revision reads from an older one, by language and path, each with the
-/// selection and state of its coverage there.
+/// A document that a revision reads from an older one, with the selection and state of its
+/// coverage there, if it has any.
+type ProjectedDocument = (crate::model::DocumentSemanticStatus, Option<(bool, String)>);
+
+/// The documents a revision reads from an older one, by language and path.
 ///
 /// This says of each document what [`native_first::semantic_projection_for`] says. #2065: it does
 /// not ask that for each. A producer has one basis at a revision, so the answer depends only on
@@ -964,7 +967,7 @@ fn document_projections(
     db: &Connection,
     pin: IndexPin,
     selection: &ProducerSelection,
-) -> Result<Vec<(crate::model::DocumentSemanticStatus, Option<(bool, String)>)>> {
+) -> Result<Vec<ProjectedDocument>> {
     let key = semantic_pin_key(pin);
     let languages = db
         .prepare_cached(
