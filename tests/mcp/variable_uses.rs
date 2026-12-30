@@ -223,6 +223,30 @@ async fn a_list_says_that_its_file_exports_the_declaration_in_another_value() {
     assert_eq!(completeness(&section)["status"], "complete", "{section:#}");
 }
 
+/// A component can be declared in the exported value itself, where its name stands only once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_component_declared_in_its_export_is_listed() {
+    let memo = "export default memo(function View() {\n  return null;\n});\n";
+    let plain = "export default function View() {\n  return null;\n}\n";
+    let files = [("shop/Memo.jsx", memo), ("shop/Plain.jsx", plain)];
+    let checkout = Checkout::with_files(&files).await;
+    let mut session = checkout.session();
+    for (path, reasons) in [
+        ("Memo", json!(["exportNotFollowed"])),
+        ("Plain", json!(null)),
+    ] {
+        let section = callers(&mut session, &format!("shop/{path}.jsx::View"), json!({}));
+        let status = completeness(&section);
+        let expected = if reasons.is_null() {
+            "complete"
+        } else {
+            "listed"
+        };
+        assert_eq!(status["status"], expected, "{section:#}");
+        assert_eq!(status["reasons"], reasons, "{section:#}");
+    }
+}
+
 /// Before the type checker has run, the header says so. A variable of another language has no
 /// header, as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

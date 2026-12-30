@@ -156,23 +156,16 @@ impl LateTree {
     }
 }
 
-/// Whether `text` can have an [`exported_in_value`] of `name`: it has the name twice, and one of
-/// `export default`, `export =` and `exports`.
-fn may_export_in_value(text: &[u8], name: &[u8]) -> bool {
-    let form = |at: usize| {
-        let rest = text[at + 6..].trim_ascii_start();
-        [&b"default"[..], b"=", b"s", b"/"]
-            .iter()
-            .any(|next| rest.starts_with(next))
-    };
-    let mut exports = text.windows(6).enumerate();
-    !name.is_empty()
-        && exports.any(|(at, word)| word == b"export" && form(at))
-        && text
-            .windows(name.len())
-            .filter(|word| *word == name)
-            .nth(1)
-            .is_some()
+/// Whether `text` can have an [`exported_in_value`]: it has one of `export default`, `export =`
+/// and `exports`.
+fn may_export_in_value(text: &[u8]) -> bool {
+    text.windows(6).enumerate().any(|(at, word)| {
+        let rest = || text[at + 6..].trim_ascii_start();
+        word == b"export"
+            && [&b"default"[..], b"=", b"s", b"/"]
+                .iter()
+                .any(|next| rest().starts_with(next))
+    })
 }
 
 /// Where [`exported_in_value`] is in the file.
@@ -189,12 +182,13 @@ enum Exported {
 /// Whether a JavaScript or TypeScript file exports its file-level `name` in another value, whose
 /// users Trellis may not follow back to `name` (#2059): `name` is in the expression of an
 /// `export default`, as in `export default wrap(name)`, or in what is assigned to `module.exports`
-/// or a property of the exports. These don't count:
+/// or a property of the exports. It can also be declared there, as in
+/// `export default wrap(function name() {})`. These don't count:
 ///
 /// - a plain `export default name`, which the type checker follows;
 /// - an export by the same name, as in `module.exports = { name }`: calls through it have the name;
-/// - a `name` that is only called, or anything in a function or a class. What uses it there is code
-///   of its own.
+/// - a `name` that is only called, or anything in the body of a function or a class. What uses it
+///   there is code of its own.
 ///
 /// It is also true of a file that is too large to say. The parse stops when `check` fails.
 pub(crate) fn exported_in_value(
@@ -205,7 +199,7 @@ pub(crate) fn exported_in_value(
     check: &mut dyn FnMut() -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
     let name = name.as_bytes();
-    if !may_export_in_value(text, name) {
+    if !may_export_in_value(text) {
         return Ok(false);
     }
     let Some(tree) = tree.get(document, text, check)? else {
@@ -215,9 +209,19 @@ pub(crate) fn exported_in_value(
         matches!(node.kind(), "identifier" | "shorthand_property_identifier")
             && text.get(node.byte_range()) == Some(name)
     };
+    // The name, or the function or class expression that declares it.
+    let is_value = |node: Node<'_>| {
+        is_name(node)
+            || matches!(
+                node.kind(),
+                "function_expression" | "generator_function" | "class"
+            ) && node
+                .child_by_field_name("name")
+                .is_some_and(|own| text.get(own.byte_range()) == Some(name))
+    };
     let mut open = vec![(tree.root_node(), Exported::No)];
     while let Some((node, at)) = open.pop() {
-        if is_name(node) {
+        if is_value(node) {
             match at {
                 Exported::No | Exported::Value { plain: true } => continue,
                 Exported::Value { plain: false } | Exported::Inside => return Ok(true),
@@ -251,6 +255,8 @@ pub(crate) fn exported_in_value(
                         plain: key == Some(Some(name)) && at != Exported::Value { plain: false },
                     },
                 };
+                // An assignment can be in the target of another.
+                open.extend(target.map(|target| (target, Exported::No)));
                 open.extend(right.map(|right| (right, at)));
                 continue;
             }
@@ -262,7 +268,16 @@ pub(crate) fn exported_in_value(
                     let at = if assigned {
                         Exported::Value { plain: false }
                     } else if default == Some(part) {
-                        Exported::Value { plain: true }
+                        // The type checker follows a name, not a function's own one.
+                        let mut value = Some(part);
+                        while let Some(outer) =
+                            value.filter(|value| value.kind() == "parenthesized_expression")
+                        {
+                            value = inner(outer);
+                        }
+                        Exported::Value {
+                            plain: value.is_some_and(is_name),
+                        }
                     } else {
                         Exported::No
                     };
@@ -277,7 +292,7 @@ pub(crate) fn exported_in_value(
                         .filter(|part| {
                             let key = part.child_by_field_name("key");
                             let same = key.and_then(|key| key_name(key, text)) == Some(name)
-                                && part.child_by_field_name("value").is_some_and(is_name);
+                                && part.child_by_field_name("value").is_some_and(is_value);
                             !is_name(*part) && !same
                         })
                         .map(|part| (part, Exported::Inside)),
@@ -566,6 +581,10 @@ mod exported_tests {
     use super::exported_in_value;
 
     fn found(path: &str, text: &str) -> bool {
+        found_in(path, &format!("const f = () => 1;\n{text}"))
+    }
+
+    fn found_in(path: &str, text: &str) -> bool {
         let document = crate::native_records::DocumentKey {
             source_set_id: String::new(),
             language: if path == "a.js" {
@@ -577,7 +596,6 @@ mod exported_tests {
             path: path.into(),
         };
         let mut tree = super::LateTree::default();
-        let text = format!("const f = () => 1;\n{text}");
         exported_in_value(&document, text.as_bytes(), "f", &mut tree, &mut || Ok(())).unwrap()
     }
 
@@ -614,6 +632,8 @@ mod exported_tests {
             ("a.js", "module.exports = /* a */ wrap(f);"),
             ("a.ts", "export /* a */ = wrap(f);"),
             ("a.ts", "export = // a\n  wrap(f);"),
+            ("a.js", "(module.exports = f).default = f;"),
+            ("a.js", "(module.exports = wrap(f)).displayName = 'f';"),
             ("a.ts", "(module as any).exports = wrap(f);"),
         ] {
             assert!(found(path, text), "{text}");
@@ -647,9 +667,43 @@ mod exported_tests {
             ("a.js", "exports.f = module.exports.f = f;"),
             ("a.js", "export default (f);"),
             ("a.js", "export default (/* a */ f);"),
+            ("a.js", "exports.g = function g() { return f; };"),
+            ("a.js", "export default wrap(function g(f) { return f; });"),
             ("a.js", "export default lazy(() => f);"),
         ] {
             assert!(!found(path, text), "{text}");
+        }
+    }
+
+    /// A function or class can be declared in the exported value itself.
+    #[test]
+    fn a_declaration_in_the_exported_value_is_exported() {
+        for (path, text, exported) in [
+            ("a.js", "export default memo(function f() {});", true),
+            (
+                "a.tsx",
+                "export default memo(function f() { return null; });",
+                true,
+            ),
+            ("a.js", "export default (function f() {});", true),
+            ("a.js", "export default wrap(class f {});", true),
+            ("a.ts", "export default wrap(class f {});", true),
+            ("a.js", "module.exports = function f(a) {};", true),
+            ("a.js", "module.exports = function* f(a) {};", true),
+            ("a.js", "exports.run = async function f(a) {};", true),
+            ("a.js", "module.exports = { run: function f(a) {} };", true),
+            ("a.js", "module.exports = class f {};", true),
+            ("a.js", "export default function f() {}", false),
+            ("a.js", "export default function* f() {}", false),
+            ("a.js", "export default class f {}", false),
+            ("a.ts", "export default abstract class f {}", false),
+            ("a.js", "exports.f = function f() {};", false),
+            ("a.js", "module.exports = { f: function f() {} };", false),
+            ("a.js", "module.exports = { f() {} };", false),
+            ("a.js", "exports.g = wrap(() => function f() {});", false),
+            ("a.js", "const g = function f() {}; exports.h = 1;", false),
+        ] {
+            assert_eq!(found_in(path, text), exported, "{path}: {text}");
         }
     }
 
