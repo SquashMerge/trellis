@@ -11,8 +11,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// The longest `commondir` read here; Git writes far shorter ones.
-const COMMONDIR_BYTES: usize = 4096;
+/// The longest `commondir` or `.git` file read here; Git writes far shorter ones.
+const POINTER_BYTES: usize = 4096;
 /// Git decides on this much of `HEAD`, whatever follows.
 const HEAD_BYTES: usize = 255;
 
@@ -32,11 +32,21 @@ pub(super) fn read(root: &Path, user: u32, is_set: impl Fn(&str) -> bool) -> Opt
     if !(owned(root) && owned(&root.join(".git")) && owned(&git) && head(&git.join("HEAD"))) {
         return None;
     }
+    let entry = root.join(".git");
+    if !entry.is_dir() {
+        // `git` is the pointer with each `..` taken from its text; Git follows a link before it.
+        let text = start_of_file(&entry, POINTER_BYTES).ok()?;
+        let text = std::str::from_utf8(text.strip_prefix(b"gitdir: ")?).ok()?;
+        let followed = root.join(text.trim_end_matches(['\r', '\n']));
+        if fs::canonicalize(followed).ok()? != fs::canonicalize(&git).ok()? {
+            return None;
+        }
+    }
     let pointer = git.join("commondir");
     let common = match fs::symlink_metadata(&pointer) {
         Ok(_) => {
-            let text = start_of_file(&pointer, COMMONDIR_BYTES + 1).ok()?;
-            if text.len() > COMMONDIR_BYTES {
+            let text = start_of_file(&pointer, POINTER_BYTES + 1).ok()?;
+            if text.len() > POINTER_BYTES {
                 return None;
             }
             let end = text.iter().rposition(|byte| !b"\r\n".contains(byte))? + 1;

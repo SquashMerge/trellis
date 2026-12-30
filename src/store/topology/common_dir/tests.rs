@@ -167,6 +167,21 @@ fn an_unusual_checkout_is_left_to_git_or_answered_alike() {
     let root = fresh();
     fs::write(root.join(".git/commondir"), &elsewhere).unwrap();
     check(&root, true, "commondir in the main Git directory");
+    // Git follows `sub` before the `..`, and refuses a path through a missing directory.
+    let (root, target) = (fresh(), fresh());
+    for at in [&root, &target] {
+        fs::rename(at.join(".git"), at.join("store")).unwrap();
+    }
+    fs::create_dir(target.join("inside")).unwrap();
+    symlink(target.join("inside"), root.join("sub")).unwrap();
+    for (pointer, by_git_is) in [
+        ("sub/../store", Some(target.join("store"))),
+        ("nope/../store", None),
+    ] {
+        fs::write(root.join(".git"), format!("gitdir: {pointer}\n")).unwrap();
+        check(&root, false, pointer);
+        assert_eq!(by_git(&root), by_git_is, "{pointer}");
+    }
     let root = fresh();
     symlink("missing", root.join(".git/commondir")).unwrap();
     check(&root, false, "a commondir link to nothing");
