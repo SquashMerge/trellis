@@ -1344,12 +1344,13 @@ impl CheckoutRuntime {
 /// Probe membership before writing a worktree marker. Git output is bounded and
 /// the root identity is checked on both sides of the probe.
 fn common_identity_unattached(identity: &WorkspaceIdentity) -> Result<(u64, u64), SelectionError> {
-    common_identity_unattached_with_executable(identity, &crate::testing::git_executable())
+    common_identity_unattached_with_executable(identity, crate::testing::fixture_git().as_deref())
 }
 
+/// `executable` is asked even for a checkout that needs no Git (#2082).
 fn common_identity_unattached_with_executable(
     identity: &WorkspaceIdentity,
-    executable: &Path,
+    executable: Option<&Path>,
 ) -> Result<(u64, u64), SelectionError> {
     let root = &identity.root;
     let before = fs::symlink_metadata(root).map_err(|_| SelectionError::Unavailable)?;
@@ -1359,6 +1360,29 @@ fn common_identity_unattached_with_executable(
     {
         return Err(SelectionError::IdentityChanged);
     }
+    let path = match executable {
+        None => identity.read_git_common_dir(),
+        Some(_) => None,
+    };
+    let path = match path {
+        Some(path) => path,
+        None => common_dir_by_git(root, executable.unwrap_or(Path::new("git")))?,
+    };
+    let after = fs::symlink_metadata(root).map_err(|_| SelectionError::IdentityChanged)?;
+    if !after.is_dir()
+        || after.file_type().is_symlink()
+        || (after.dev(), after.ino()) != (identity.device, identity.inode)
+    {
+        return Err(SelectionError::IdentityChanged);
+    }
+    let common = fs::metadata(path).map_err(|_| SelectionError::Unavailable)?;
+    if !common.is_dir() {
+        return Err(SelectionError::Unavailable);
+    }
+    Ok((common.dev(), common.ino()))
+}
+
+fn common_dir_by_git(root: &Path, executable: &Path) -> Result<PathBuf, SelectionError> {
     let deadline = Instant::now() + Duration::from_millis(750);
     let RevParse {
         status,
@@ -1381,19 +1405,7 @@ fn common_identity_unattached_with_executable(
     if path.contains(['\r', '\n', '\0']) || !Path::new(path).is_absolute() {
         return Err(SelectionError::Unavailable);
     }
-    let path = fs::canonicalize(path).map_err(|_| SelectionError::Unavailable)?;
-    let after = fs::symlink_metadata(root).map_err(|_| SelectionError::IdentityChanged)?;
-    if !after.is_dir()
-        || after.file_type().is_symlink()
-        || (after.dev(), after.ino()) != (identity.device, identity.inode)
-    {
-        return Err(SelectionError::IdentityChanged);
-    }
-    let common = fs::metadata(path).map_err(|_| SelectionError::Unavailable)?;
-    if !common.is_dir() {
-        return Err(SelectionError::Unavailable);
-    }
-    Ok((common.dev(), common.ino()))
+    fs::canonicalize(path).map_err(|_| SelectionError::Unavailable)
 }
 
 /// One finished `git -C root rev-parse ARGS`: its exit status, its stdout of at most 4096

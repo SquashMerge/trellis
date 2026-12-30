@@ -15,6 +15,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod common_dir;
+
 #[derive(Debug)]
 pub struct IndexNotReady(&'static str);
 impl IndexNotReady {
@@ -571,7 +573,22 @@ impl WorkspaceIdentity {
     /// The lookup waits at most its own bound, and never past `by` (#131):
     /// a caller's deadline caps the wait, and reaching either is `unavailable`.
     pub fn git_common_dir_by(&self, by: Option<std::time::Instant>) -> Result<PathBuf> {
-        self.git_common_dir_with_executable_by(&crate::testing::git_executable(), by)
+        if let Some(git) = crate::testing::fixture_git() {
+            return self.git_common_dir_with_executable_by(&git, by);
+        }
+        self.verify_readonly()?;
+        if by.is_none_or(|by| std::time::Instant::now() < by)
+            && let Some(path) = self.read_git_common_dir()
+        {
+            self.verify_readonly()?;
+            return Ok(path);
+        }
+        self.git_common_dir_with_executable_by(Path::new("git"), by)
+    }
+    /// The common Git directory of an ordinary checkout, read without starting Git (#2082);
+    /// `None` leaves the answer to Git.
+    pub(crate) fn read_git_common_dir(&self) -> Option<PathBuf> {
+        common_dir::read(&self.root, owner(), |name| std::env::var_os(name).is_some())
     }
     /// Alternate executable permits a deterministic stalled-child fixture.
     #[doc(hidden)]
