@@ -322,6 +322,8 @@ Release/retry discards the entire attempt. Native-only capture keeps lenient con
 handling; attempted governance/architecture validation, corruption, cancellation, deadline
 and root failures fail the whole call, never a successful partial failed section.
 
+*Amended by [#2083: every MCP read starts the index](2083-every-read-starts-the-index.md): in a checkout without a head, the call starts the checkout, and with it the index.*
+
 Explore outgoing hints keep lexical eligibility/ranking/roles/proof verification, but use
 complete finite canonical enumeration, verify rank-first until eight pass, then count
 distinct eligible unexamined matches. No optional 1000ms cutoff applies to Explore;
