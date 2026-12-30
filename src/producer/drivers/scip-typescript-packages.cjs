@@ -424,7 +424,13 @@ function scopeAmbientModules(ts, program, root) {
   for (const source of sources) {
     // `ambientModuleNames` lists only the blocks of declaration files.
     if (ts.isExternalModule(source)) continue;
-    for (const { name } of source.statements.filter(ts.isModuleWithStringLiteralName)) {
+    const declared = source.statements.filter(ts.isModuleWithStringLiteralName);
+    if (!declared.length) continue;
+    // Only binding shows whether a JavaScript file is a CommonJS module, whose blocks don't count.
+    // The checker would bind it the same way, and doesn't bind it again.
+    if (ts.isSourceFileJS(source)) ts.bindSourceFile(source, program.getCompilerOptions());
+    if (ts.isExternalOrCommonJsModule(source)) continue;
+    for (const { name } of declared) {
       // TypeScript refuses a block with a relative name, and never uses it.
       if (ts.isExternalModuleNameRelative(name.text)) continue;
       if (!blocks.has(name.text)) blocks.set(name.text, { owners: new Set(), files: new Set() });

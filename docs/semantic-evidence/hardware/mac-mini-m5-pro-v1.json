@@ -327,9 +327,9 @@
       "positionEncoding": "utf16",
       "deltaMode": {
         "driverSha256": {
-          "aarch64-apple-darwin": "316a1fd430ce74b579757de3673578eecf8efb6f56cac3324dc2edc16546cec0",
-          "aarch64-unknown-linux-gnu": "316a1fd430ce74b579757de3673578eecf8efb6f56cac3324dc2edc16546cec0",
-          "x86_64-unknown-linux-gnu": "316a1fd430ce74b579757de3673578eecf8efb6f56cac3324dc2edc16546cec0"
+          "aarch64-apple-darwin": "4eeeed4d44081c5cd4839e7ccd6e7d03699cfb5b74d6bdf06a5f9c4528e81468",
+          "aarch64-unknown-linux-gnu": "4eeeed4d44081c5cd4839e7ccd6e7d03699cfb5b74d6bdf06a5f9c4528e81468",
+          "x86_64-unknown-linux-gnu": "4eeeed4d44081c5cd4839e7ccd6e7d03699cfb5b74d6bdf06a5f9c4528e81468"
         },
         "typescriptVersion": "5.9.3",
         "qualification": {

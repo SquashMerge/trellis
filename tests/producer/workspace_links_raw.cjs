@@ -1146,6 +1146,20 @@ function ambientWithoutPlainFile() {
   const other = run(prepare('ambient-common-js', { tree: common, members: [], candidates: [], links: null }), 'scoped', { generated: true });
   success(other);
   assert.equal(callTargets(other, common)['b/use.ts:2 f'] ?? null, null, 'the CommonJS file is no target');
+
+  // The block of a CommonJS module doesn't count: the pattern and the real file stay the targets.
+  Object.assign(common, {
+    'a/common.js': "declare module 'x' { }\ndeclare module 'v' { }\nmodule.exports = {};\n",
+    'a/any.d.ts': "declare module '*' { export function f(): number; }\n",
+    'a/use.ts': "import { g } from 'v';\ng();\n",
+    'v/package.json': { name: 'v', types: 'index.ts' }, 'v/index.ts': 'export function g() { return 1; }\n',
+  });
+  const uncounted = run(prepare('ambient-common-js-uncounted', {
+    tree: common, members: ['a', 'b', 'v'], candidates: [], links: links({ a: { v: 'v' } }, { v: 'v' }, {}, { a: ['v'] }),
+  }), 'scoped', { generated: true });
+  success(uncounted);
+  const targets = callTargets(uncounted, common);
+  assert.deepEqual([targets['b/use.ts:2 f'], targets['a/use.ts:2 g']], ['a/any.d.ts', 'v/index.ts']);
 }
 
 /** #2058: if the file that an import finds holds the only blocks of that name, the import gets them. */
@@ -1222,6 +1236,7 @@ function ambientModules() {
     'app/sub/s.ts:1 near': null,
     'packages/help/src/index.ts:3 track': 'packages/help/src/modules.d.ts',
     'packages/help/src/more.ts:2 ni': 'packages/help/src/modules.d.ts',
+    'packages/other/src/held.ts:2 svg': 'packages/help/src/modules.d.ts',
     'packages/help/src/grown.ts:2 ni': 'packages/help/src/modules.d.ts',
     'packages/help/src/grown.ts:2 grown': null,
     'packages/help/src/more.ts:2 svg': 'packages/help/src/modules.d.ts',
