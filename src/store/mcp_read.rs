@@ -4240,7 +4240,7 @@ const OUTGOING_HINTS: &str = "SELECT v.id,d.syntax_id,s.id,m.language,m.path,
         d.start_byte,d.end_byte,d.role
     FROM native_version_declarations d CROSS JOIN revision_documents m
       ON m.vid=d.vid AND m.revision_id=?1
-    JOIN document_versions v ON v.vid=d.vid
+    CROSS JOIN document_versions v ON v.vid=d.vid
     JOIN native_source_sets s ON s.id=?2
     WHERE m.language=?3 AND d.lookup_key=?4";
 
