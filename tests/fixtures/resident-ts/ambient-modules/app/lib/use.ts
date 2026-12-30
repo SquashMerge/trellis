@@ -1,0 +1,16 @@
+import { mocked } from 'app/mocked';
+import { rootOnly } from 'root-only';
+import { inTs } from 'in-ts';
+import { star } from 'star-only';
+import { sv } from 'logo.svg';
+import { real, onlyBlock, augmented } from 'app/extra';
+import * as t from 'app/state/track';
+import { svg } from './b.svg';
+import { barrel } from '../../packages/help/src/barrel';
+import type { track as T } from 'app/state/track';
+import cls = require('app/state/track');
+export { track as again } from 'app/state/track';
+export * from 'app/state/track';
+mocked(); rootOnly(); inTs(); star(); sv(); real(); onlyBlock(); augmented(); t.track('n'); svg(); barrel(); cls.track('c');
+export const lazy = import('app/state/track').then((m) => m.track('l'));
+type Q = typeof import('app/state/track').track; let q: T;

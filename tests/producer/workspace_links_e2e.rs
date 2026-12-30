@@ -40,6 +40,31 @@ pub(super) fn fixture(name: &str) -> Tree {
     serde_json::from_value(fixture["files"].clone()).unwrap()
 }
 
+/// The checkout of #2058, with `declare module` blocks in several packages and no root config, as
+/// a Yarn workspace or an npm one.
+pub(super) fn ambient_modules(yarn: bool) -> Tree {
+    let root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/resident-ts/ambient-modules");
+    let mut tree = Tree::new();
+    let mut folders = vec![root.clone()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let name = path.strip_prefix(&root).unwrap().to_str().unwrap();
+                tree.insert(name.into(), fs::read_to_string(&path).unwrap());
+            }
+        }
+    }
+    if !yarn {
+        tree.remove("yarn.lock");
+        tree.remove(".yarnrc.yml");
+    }
+    tree
+}
+
 pub(super) fn base(schema: u32) -> Tree {
     // Include-only projects keep #1873's entry-file widening from turning package sources into
     // authored roots. The imported tests need to exercise the actual later package phase.
@@ -2552,5 +2577,34 @@ fn import_node_modules_case_alias_is_refused_before_resolution() {
             "{}",
             run.reply
         );
+    }
+}
+
+/// #2058: `app` imports a file of its own by its package's name, and another package declares a
+/// module of that name.
+#[test]
+#[ignore = "strict pinned producer and imported MCP evidence"]
+fn a_block_of_another_package_never_becomes_the_target() {
+    let block = Some("packages/help/src/modules.d.ts".to_owned());
+    let file = Some("app/state/track.ts".to_owned());
+    let mut own_config = ambient_modules(false);
+    own_config.insert(
+        "tsconfig.json".into(),
+        r#"{"compilerOptions":{"allowJs":true,"target":"es2022","module":"commonjs"}}"#.into(),
+    );
+    for (tree, start, help) in [
+        (ambient_modules(true), &file, &None),
+        (ambient_modules(false), &None, &block),
+        // The repository's own config: TypeScript decides, as before.
+        (own_config, &block, &block),
+    ] {
+        let world = World::real(&tree);
+        world.run();
+        assert_eq!(&world.target("app/main.ts", "start", "track"), start);
+        assert_eq!(
+            &world.target("packages/help/src/index.ts", "help", "track"),
+            help
+        );
+        assert_eq!(world.target("app/relative.ts", "relative", "track"), file);
     }
 }

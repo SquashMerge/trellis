@@ -7,6 +7,8 @@
 - **Amends:** [Project settings](../../semantic-evidence/producer-provisioning.md#project-settings)
 - **Version:** `toolVersion` is **97** (previously 96)
 
+*Amended by [#2058: `declare module` blocks with the generated config](2058-ambient-modules.md): with the generated config, Trellis decides for some imports which file they get, and a run without links can differ from one under #1873.*
+
 > **Workspace links (#1978).** In a Yarn workspace, a scip-typescript run can resolve an import that names a package of the same checkout. This needs a captured root `yarn.lock` of schema 6, 8, 9 or 10, and `nodeLinker: node-modules` in the root `.yarnrc.yml`. It also needs scip-typescript 0.4.0 with TypeScript 5.9.3; another version runs without links. npm, pnpm and Yarn's Plug'n'Play aren't covered. Trellis runs no package manager, puts no links on disk, and doesn't look at which packages are installed. For these names, this replaces the sentence in #1873 that names of other packages aren't linked.
 >
 > **What this evidence assumes.** It assumes a full, normal Yarn install of exactly the captured lockfile. Trellis trusts the lockfile. A Yarn plugin or an install script can change the installed packages without a trace in the lockfile. Trellis doesn't detect that, and plugins don't turn this feature off. The evidence also doesn't speak for a partial install, such as `yarn workspaces focus` or `--production`, or for Yarn settings outside the checkout. And it assumes that no package or type declaration in a folder above the checkout affects how TypeScript resolves an import.

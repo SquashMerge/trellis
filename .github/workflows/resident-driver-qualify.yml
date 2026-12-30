@@ -9,7 +9,7 @@ name: Resident driver qualification
 # Every producer is provisioned at its pin and checked against it: a missing or different one fails
 # the job, never skips. A passing job uploads its record, which a pull request checks in beside the
 # driver's harness before the pin names the target:
-#   tools/resident-ts/qualification-v3-<target>.json
+#   tools/resident-ts/qualification-v4-<target>.json
 #   tools/resident-pyrefly/qualification-<tag>-<target>.json
 #   tools/resident-java/qualification-v1-<target>.json
 # A pull request that changes what these jobs run or read re-qualifies all three: the compiled-in
@@ -118,12 +118,13 @@ jobs:
             --out out/harness.json --scratch "$RUNNER_TEMP/harness" \
             --corpus "order-probe=tests/fixtures/resident-ts/order-probe:tests/fixtures/resident-ts/order-probe-steps.json" \
             --corpus "union-order=tests/fixtures/resident-ts/union-order:tests/fixtures/resident-ts/union-order-steps.json" \
+            --corpus "ambient-modules=tests/fixtures/resident-ts/ambient-modules:tests/fixtures/resident-ts/ambient-modules-steps.json" \
             --corpus "typescript-mixed=tests/fixtures/typescript-mixed" \
             --corpus "javascript-fixture=tests/fixtures/producers/javascript" \
             --corpus "medium-cohort=$RUNNER_TEMP/cohorts/medium" \
             --corpus "trellis=.:tests/fixtures/resident-ts/trellis-steps.json" \
             2>&1 | tee out/harness.log
-          echo "RECORD=qualification-v3-$TARGET.json" >> "$GITHUB_ENV"
+          echo "RECORD=qualification-v4-$TARGET.json" >> "$GITHUB_ENV"
           echo "E2E=producer_e2e_resident::automatic_runs_use_the_resident_driver_strict" >> "$GITHUB_ENV"
 
       # Pyrefly: the published driver of the checked-in sources, the pinned CLI, and as the Trellis

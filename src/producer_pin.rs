@@ -881,7 +881,7 @@ mod tests {
         );
         for (record, drivers, qualification) in [
             (
-                "tools/resident-ts/qualification-v3",
+                "tools/resident-ts/qualification-v4",
                 &typescript.driver_sha256,
                 &typescript.qualification,
             ),

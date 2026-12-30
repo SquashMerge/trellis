@@ -89,6 +89,9 @@ pub struct PackageInputs {
     table: Vec<u8>,
     links: Option<package_projects::v2::Links>,
     link_reason: Option<&'static str>,
+    /// The run's project is Trellis's generated config, for the pinned scip-typescript and
+    /// TypeScript: the driver scopes `declare module` blocks to their packages (#2058).
+    generated: bool,
 }
 
 pub(crate) const PACKAGE_INPUT_DIR: &str = "producer-config/package-projects";
@@ -109,7 +112,22 @@ impl PackageInputs {
             table,
             links: None,
             link_reason: None,
+            generated: false,
         })
+    }
+
+    /// Call it before [`Self::select_links`], whose size limit covers the whole table.
+    pub(crate) fn with_generated_project(mut self, generated: bool) -> Result<Self> {
+        self.generated = generated;
+        self.table = self.ordinary_table()?;
+        Ok(self)
+    }
+
+    fn ordinary_table(&self) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&package_projects::Table {
+            generated: self.generated,
+            ..self.plan.table()
+        })?)
     }
 
     pub(crate) fn has_candidates(&self) -> bool {
@@ -121,7 +139,7 @@ impl PackageInputs {
     }
 
     pub(crate) fn uses_wrapper(&self) -> bool {
-        self.has_candidates() || self.active_links()
+        self.has_candidates() || self.active_links() || self.generated
     }
 
     pub(crate) fn select_links(
@@ -143,22 +161,23 @@ impl PackageInputs {
                 replaces: table.replaces,
                 overlay: table.overlay,
                 configs_left: table.configs_left,
+                generated: self.generated,
                 links: self.links.clone(),
             })?
         } else {
-            serde_json::to_vec(&self.plan.table())?
+            self.ordinary_table()?
         };
         let limited = self.active_links() && self.table.len() > MAX_PACKAGE_TABLE_BYTES;
         if limited {
             self.links = None;
             self.link_reason = Some("limit");
-            self.table = serde_json::to_vec(&self.plan.table())?;
+            self.table = self.ordinary_table()?;
         }
         Ok(limited)
     }
 
     pub(crate) fn without_links(&self) -> Result<Self> {
-        Self::new(self.plan.clone())
+        Self::new(self.plan.clone())?.with_generated_project(self.generated)
     }
 
     /// Everything package planning froze, in the full plan only. Content hashes bind the
@@ -865,6 +884,44 @@ mod workspace_link_report_tests {
             .unwrap();
         assert!(!empty.path().join(PACKAGE_INPUT_DIR).exists());
         assert!(!ordinary.uses_wrapper());
+    }
+
+    /// #2058: a generated project uses the driver without links or candidates, and keeps it when a
+    /// run repeats without links.
+    #[test]
+    fn a_generated_project_stays_marked_without_links() {
+        let linked = linked();
+        let mut inputs = PackageInputs::new(Plan::default())
+            .unwrap()
+            .with_generated_project(true)
+            .unwrap();
+        inputs
+            .select_links(linked.links, None, vec!["b".into()])
+            .unwrap();
+        let ordinary = inputs.without_links().unwrap();
+        assert!(!ordinary.active_links() && ordinary.uses_wrapper());
+        for (inputs, version) in [(&inputs, 2), (&ordinary, 1)] {
+            let table = &inputs.binding()["table"];
+            assert_eq!(table["version"], version);
+            assert_eq!(table["generated"], true);
+        }
+        assert_eq!(ordinary.summary(None).batch_reason, None);
+        let unmarked = PackageInputs::new(Plan::default()).unwrap();
+        assert!(unmarked.binding()["table"].get("generated").is_none());
+    }
+
+    /// #2058: a batch and a resident run must decide alike.
+    #[test]
+    fn both_typescript_drivers_hold_the_same_ambient_module_code() {
+        let shared = |driver: &'static str| {
+            let start = driver.find("// --- Ambient modules").unwrap();
+            let end = driver.find("// --- End of the shared part").unwrap();
+            &driver[start..end]
+        };
+        assert_eq!(
+            shared(include_str!("drivers/scip-typescript-packages.cjs")),
+            shared(include_str!("drivers/scip-typescript-resident.cjs"))
+        );
     }
 
     #[test]

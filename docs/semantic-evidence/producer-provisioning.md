@@ -135,6 +135,7 @@ A `jsconfig.json` project follows no references, because TypeScript does not inh
 
 *Amended by [#1873: evidence for workspace packages](../amendments/producer-provisioning/1873-package-projects.md).*
 *Amended by [#1978: workspace links](../amendments/producer-provisioning/1978-workspace-links.md).*
+*Amended by [#2058: `declare module` blocks with the generated config](../amendments/producer-provisioning/2058-ambient-modules.md).*
 
 **Pyrefly.** Pyrefly infers its own project name and version from `pyproject.toml` when they are not passed; Trellis always passes them, so it derives them the same way and lists them:
 
