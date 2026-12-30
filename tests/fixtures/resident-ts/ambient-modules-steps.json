@@ -15,5 +15,13 @@
  {"name":"a call through a hidden file","ops":[{"op":"append","path":"app/main.ts","text":"// c\n"}]},
  {"name":"a file whose JSX implies an import","ops":[{"op":"append","path":"app/view.tsx","text":"// c\n"}]},
  {"name":"the block for that import changes","ops":[{"op":"replace","path":"packages/help/src/modules.d.ts","from":"[name: string]: unknown","to":"[tag: string]: object"}]},
- {"name":"that file again","ops":[{"op":"append","path":"app/view.tsx","text":"// d\n"}]}
+ {"name":"that file again","ops":[{"op":"append","path":"app/view.tsx","text":"// d\n"}]},
+ {"name":"a file whose module another package augments","ops":[{"op":"append","path":"packages/help/src/grown.ts","text":"// c\n"}]},
+ {"name":"the file an import finds is the one with its block","ops":[{"op":"write","path":"app/node_modules/found/package.json","text":"{\"name\":\"found\",\"types\":\"types.d.ts\"}"},{"op":"write","path":"app/node_modules/found/types.d.ts","text":"declare module 'found' { export function fv(): number; }\n"}]},
+ {"name":"the file with that import","ops":[{"op":"append","path":"app/found.ts","text":"// c\n"}]},
+ {"name":"a third package has a block for it too","ops":[{"op":"write","path":"packages/other/src/found.d.ts","text":"declare module 'found' { export function fv(): number; }\n"}]},
+ {"name":"the file with that import again","ops":[{"op":"append","path":"app/found.ts","text":"// d\n"}]},
+ {"name":"the third package's block is deleted","ops":[{"op":"delete","path":"packages/other/src/found.d.ts"}]},
+ {"name":"the found file becomes a module","ops":[{"op":"write","path":"app/node_modules/found/types.d.ts","text":"export function fv(): number;\ndeclare module 'found' { export function fv(): number; }\n"}]},
+ {"name":"the file with that import once more","ops":[{"op":"append","path":"app/found.ts","text":"// e\n"}]}
 ]

@@ -398,11 +398,14 @@ function validateTable() {
 // applies to every file, and the checker prefers it to the file that an import finds. The checker
 // asks for ambient modules only by names that aren't relative. So an import that must not get the
 // block carries a relative-looking name while the checker lives, and `getResolvedModule` answers
-// for that name. This relies on internals of the pinned TypeScript.
+// for that name. Creating the checker already merges the augmentations of other modules into them,
+// by the names the imports have then. So the program must not have a checker yet, and may have
+// only one. `ts.createProgram` makes none; a language service does before it returns the program.
+// This relies on internals of the pinned TypeScript.
 const AMBIENT_MARK = /^\.\/trellis-ambient:(file|none):/;
 
 /** Give each import of an ambient module's exact name the block, the file it finds, or nothing.
- * Call it before the program's checker exists. Returns the decisions, and the renamed literals as
+ * The program must not have a checker yet. Returns the decisions, and the renamed literals as
  * [literal, name, marked name]. */
 function scopeAmbientModules(ts, program, root) {
   const packages = new Map();
@@ -414,37 +417,44 @@ function scopeAmbientModules(ts, program, root) {
     return packages.get(dir);
   };
   const blocks = new Map();
-  let script;
   for (const source of program.getSourceFiles()) {
     // `ambientModuleNames` lists only the blocks of declaration files.
     if (ts.isExternalModule(source)) continue;
     for (const { name } of source.statements.filter(ts.isModuleWithStringLiteralName)) {
       // TypeScript refuses a block with a relative name, and never uses it.
       if (ts.isExternalModuleNameRelative(name.text)) continue;
-      if (!blocks.has(name.text)) blocks.set(name.text, new Set());
-      blocks.get(name.text).add(packageOf(path.dirname(source.fileName)));
-      script = source.fileName;
+      if (!blocks.has(name.text)) blocks.set(name.text, { owners: new Set(), files: new Set() });
+      const block = blocks.get(name.text);
+      block.owners.add(packageOf(path.dirname(source.fileName)));
+      block.files.add(source);
     }
   }
   const decisions = new Map();
   const marked = [];
   if (!blocks.size) return { decisions, marked };
   const resolve = program.getResolvedModule;
-  // A file that isn't a module ends the lookup without a symbol. If nothing were found, the
-  // checker would go on to patterns such as `declare module '*'`. A file that holds a block isn't
-  // a module, and it is always in the program.
-  const nothing = { resolvedModule: { resolvedFileName: script, extension: ts.Extension.Dts, isExternalLibraryImport: false } };
+  // A file without a symbol ends the lookup. If nothing were found, the checker would go on to
+  // patterns such as `declare module '*'`. No file of the program is sure to have no symbol, so
+  // this one is made up. The checker finds it by its name, and never binds it.
+  const getSourceFile = program.getSourceFile;
+  const empty = ts.createSourceFile('/trellis-ambient:none.d.ts', '', ts.ScriptTarget.Latest);
+  program.getSourceFile = (name) => (name === empty.fileName ? empty : getSourceFile(name));
+  const nothing = { resolvedModule: { resolvedFileName: empty.fileName, extension: ts.Extension.Dts, isExternalLibraryImport: false } };
   for (const source of program.getSourceFiles()) {
     const own = packageOf(path.dirname(source.fileName));
     for (const literal of [...source.imports, ...source.moduleAugmentations.filter(ts.isStringLiteral)]) {
       const name = literal.text;
-      const owners = blocks.get(name);
+      const block = blocks.get(name);
       // The checker looks up an import that JSX implies by a name of its own.
-      if (!owners || ts.nodeIsSynthesized(literal)) continue;
+      if (!block || ts.nodeIsSynthesized(literal)) continue;
+      const { owners, files } = block;
       const mode = program.getModeForUsageLocation(source, literal);
       const found = resolve(source, name, mode)?.resolvedModule;
+      const file = found && getSourceFile(found.resolvedFileName);
+      // The file that the import finds may itself be the only one with blocks of that name. It isn't
+      // a module, so its block is what the import gets.
       const decision = owners.has(own) ? (owners.size === 1 && !found ? 'block' : 'none')
-        : found && program.getSourceFile(found.resolvedFileName) ? 'file' : 'none';
+        : !file ? 'none' : files.size === 1 && files.has(file) ? 'block' : 'file';
       decisions.set(JSON.stringify([source.fileName, name, mode]), decision);
       if (decision === 'block') continue;
       literal.text = `./trellis-ambient:${decision}:${name}`;

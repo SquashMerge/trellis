@@ -1121,8 +1121,9 @@ function callTargets(result, tree) {
   return into;
 }
 
-/** #2058: an unresolved import stays unresolved if no default library is in the program. */
-function ambientWithoutLibrary() {
+/** #2058: an unresolved import stays unresolved if no default library is in the program, and if the
+ * only file with a block is a CommonJS module. */
+function ambientWithoutPlainFile() {
   const types = ['Array<T>', 'Boolean', 'CallableFunction', 'Function', 'IArguments', 'NewableFunction', 'Number', 'Object', 'RegExp', 'String'];
   const tree = {
     'tsconfig.json': { compilerOptions: co }, 'a/package.json': { name: 'a' }, 'b/package.json': { name: 'b' },
@@ -1136,6 +1137,34 @@ function ambientWithoutLibrary() {
   const got = callTargets(result, tree);
   assert.equal(got['b/use.ts:3 f'] ?? null, null, 'no pattern catches it');
   assert.equal(got['b/use.ts:3 other'], 'a/shims.d.ts', 'the pattern works for other names');
+
+  const common = {
+    'tsconfig.json': { compilerOptions: { ...co, allowJs: true } }, 'a/package.json': { name: 'a' }, 'b/package.json': { name: 'b' },
+    'a/common.js': "declare module 'x' { }\nfunction f() { return 1; }\nmodule.exports = { f };\n",
+    'b/use.ts': "import { f } from 'x';\nf();\n",
+  };
+  const other = run(prepare('ambient-common-js', { tree: common, members: [], candidates: [], links: null }), 'scoped', { generated: true });
+  success(other);
+  assert.equal(callTargets(other, common)['b/use.ts:2 f'] ?? null, null, 'the CommonJS file is no target');
+}
+
+/** #2058: if the file that an import finds holds the only blocks of that name, the import gets them. */
+function ambientInFoundFile() {
+  const block = "declare module 'v' { export function f(): number; }\n";
+  for (const [label, second, target] of [['only', null, 'v/types.d.ts'], ['second', 'c/second.d.ts', null]]) {
+    const tree = {
+      'tsconfig.json': { compilerOptions: co }, 'v/package.json': { name: 'v', types: 'types.d.ts' }, 'v/types.d.ts': block,
+      'b/package.json': { name: 'b' }, 'b/use.ts': "import { f } from 'v';\nf();\n", 'c/package.json': { name: 'c' },
+      ...(second ? { [second]: block } : {}),
+    };
+    const prepared = prepare(`ambient-found-${label}`, {
+      tree, members: ['b', 'c', 'v'], candidates: [],
+      links: links({ b: { v: 'v' } }, { v: 'v' }, {}, { b: ['v'] }),
+    });
+    const result = run(prepared, 'scoped', { generated: true });
+    success(result);
+    assert.equal(callTargets(result, tree)['b/use.ts:2 f'] ?? null, target, label);
+  }
 }
 
 /** #2058: with the generated config, a block `declare module 'x'` applies in its own package. */
@@ -1179,6 +1208,8 @@ function ambientModules() {
     'app/sub/s.ts:1 near': null,
     'packages/help/src/index.ts:3 track': 'packages/help/src/modules.d.ts',
     'packages/help/src/more.ts:2 ni': 'packages/help/src/modules.d.ts',
+    'packages/help/src/grown.ts:2 ni': 'packages/help/src/modules.d.ts',
+    'packages/help/src/grown.ts:2 grown': null,
     'packages/help/src/more.ts:2 svg': 'packages/help/src/modules.d.ts',
     'packages/help/src/more.ts:2 inTs': 'packages/help/src/script.ts',
     'packages/other/src/aug.ts:3 real': null,
@@ -1206,7 +1237,7 @@ function ambientModules() {
 }
 
 const named = {
-  generated_project_scopes_ambient_modules: () => { ambientModules(); ambientWithoutLibrary(); },
+  generated_project_scopes_ambient_modules: () => { ambientModules(); ambientWithoutPlainFile(); ambientInFoundFile(); },
   strict_pinned_producer: () => { rows(['G01', 'B01']); rootFallbackRuntime(); },
   v2_bad_table_fails_before_output: badTables,
   v2_report_protocol_and_retained_counts: () => { nullAndV1(); counts(); },
