@@ -327,16 +327,16 @@
       "positionEncoding": "utf16",
       "deltaMode": {
         "driverSha256": {
-          "aarch64-apple-darwin": "7b096034292c3ed7176bd7b6c18602c268524c599647fafba001971feeacadf3",
-          "aarch64-unknown-linux-gnu": "7b096034292c3ed7176bd7b6c18602c268524c599647fafba001971feeacadf3",
-          "x86_64-unknown-linux-gnu": "7b096034292c3ed7176bd7b6c18602c268524c599647fafba001971feeacadf3"
+          "aarch64-apple-darwin": "ea21c9348f51252e102bf196cf33dabdbd9feaff4cdaec544fb5740d5e2e413d",
+          "aarch64-unknown-linux-gnu": "ea21c9348f51252e102bf196cf33dabdbd9feaff4cdaec544fb5740d5e2e413d",
+          "x86_64-unknown-linux-gnu": "ea21c9348f51252e102bf196cf33dabdbd9feaff4cdaec544fb5740d5e2e413d"
         },
         "typescriptVersion": "5.9.3",
         "qualification": {
-          "harnessVersion": 3,
-          "recordedOn": "2026-12-02",
-          "corpora": ["order-probe", "union-order", "typescript-mixed", "javascript-fixture", "medium-cohort", "trellis"],
-          "steps": 71,
+          "harnessVersion": 4,
+          "recordedOn": "2026-12-29",
+          "corpora": ["order-probe", "union-order", "ambient-modules", "typescript-mixed", "javascript-fixture", "medium-cohort", "trellis"],
+          "steps": 85,
           "result": "passed"
         }
       }
