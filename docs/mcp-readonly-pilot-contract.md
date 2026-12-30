@@ -1542,6 +1542,8 @@ Before read admission has sampled `catchingUp`, a `too_many_requests` or `deadli
 
 *Amended by [#1877: a temporary architecture build failure is retryable](amendments/mcp-readonly-pilot-contract/1877-temporary-build-failure.md): `retryable` is `true` for a temporary architecture build failure in `trellis_explore` and `trellis_show`.*
 
+*Amended by [#2083: every MCP read starts the index](amendments/mcp-readonly-pilot-contract/2083-every-read-starts-the-index.md): if startup without a valid head keeps failing (five attempts, #401), tools and prompt answer `store_unavailable` (`retryable:false`) instead of `index_not_ready`.*
+
 For each original tool, the closed output-schema failure enum includes **all seventeen** codes above, including `unsupported_encoding`, `root_changed`, `workspace_selection_failed`, `checkout_capacity`, `daemon_unavailable`, `daemon_stopping` and `outcome_unknown`. Its closed top-level success and failure shapes have `workspace` and `catchingUp` only after resolution. Before resolution, ordinary argument failures (`invalid_request` or `range_too_large`) have neither answering fields nor an attempted workspace; invalid-workspace-type failures additionally include a tagged `attemptedWorkspace`. Selection and pre-resolution admission failures also have a tagged `attemptedWorkspace` and no answering fields. Each of these closed shapes is a branch of every tool's output schema, so `structuredContent` alone validates on either outcome. Sanitize error messages: no SQL, source, credentials or absolute roots. After protocol acceptance, validate application fields, then apply capacity (Decision 0009 §7), then check the opened root pathname and `(device,inode)` before read admission, readiness, basis comparison, object lookup, hash comparison and range/materialization, in that order; repeat the root check at final eligibility before sending. A moved/replaced/missing root at either check takes `root_changed` over a pin, lookup, or unsent success and returns `currentBasis:null`. Startup gives `index_not_ready` before comparing a complete pin; stale complete pin conflicts before not_found; hash guard follows successful cached path lookup. A selected encoding error is not store corruption and requests no repair. Cancellation overrides all unsent outcomes.
 
 ## Snapshot eligibility (W8)
@@ -1559,7 +1561,7 @@ Discover/list operate during startup. Describe reports status; evidence tools ne
 | Rebuild/new generation | Old complete generation pin conflicts at an eligible new basis; incompatible old store is never a fallback. |
 | Normal publication while reading eligible revision R | In-flight response can remain at coherent R after publication R+1 if root and selected-read checks pass; pin compares at R. |
 
-*Amended by [#2083: every MCP read starts the index](amendments/mcp-readonly-pilot-contract/2083-every-read-starts-the-index.md): in a checkout without a valid head, the read starts the checkout, and with it the index.*
+*Amended by [#2083: every MCP read starts the index](amendments/mcp-readonly-pilot-contract/2083-every-read-starts-the-index.md): in a checkout without a valid head, the read starts the checkout, and with it the index; if the index keeps failing, the answer is `store_unavailable`.*
 
 ## Hand-reviewed contract checks (not executed tests)
 
