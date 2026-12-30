@@ -1011,10 +1011,7 @@ fn phase_barrier_before_reply(
 }
 
 fn no_db_under(root: &Path) {
-    no_db_under_except(root, &[]);
-}
-fn no_db_under_except(root: &Path, allowed: &[PathBuf]) {
-    fn walk(dir: &Path, allowed: &[PathBuf]) {
+    fn walk(dir: &Path) {
         assert!(
             dir.is_dir(),
             "isolated HOME must exist during DB inspection: {}",
@@ -1024,20 +1021,20 @@ fn no_db_under_except(root: &Path, allowed: &[PathBuf]) {
             let entry = entry.unwrap();
             let path = entry.path();
             if path.is_dir() {
-                walk(&path, allowed)
+                walk(&path)
             } else {
                 assert!(
                     !matches!(
                         entry.file_name().to_str(),
                         Some("index.db" | "workspace.db" | "requests.db")
-                    ) || allowed.contains(&path),
+                    ),
                     "unexpected DB: {}",
                     path.display()
                 );
             }
         }
     }
-    walk(root, allowed);
+    walk(root);
 }
 
 #[test]
@@ -2696,7 +2693,7 @@ fn exact_frames_split_utf8_crlf_and_eof() {
 }
 
 #[test]
-fn unusable_index_sentinels_do_not_change_unavailable_projection_or_get_repaired() {
+fn repeating_one_call_replaces_an_unusable_index() {
     use sha2::{Digest, Sha256};
     let tmp = tempfile::tempdir().unwrap();
     let root = checkout(tmp.path());
@@ -2713,28 +2710,16 @@ fn unusable_index_sentinels_do_not_change_unavailable_projection_or_get_repaired
         "complete"
     );
     let home = peer._home.path();
-    let caches = [
-        home.join("Library/Caches/dev.squashmerge.trellis"),
-        home.join("cache/trellis"),
-        home.join("cache/dev/squashmerge/trellis"),
-    ];
-    let mut sentinels = Vec::new();
-    for cache in caches {
-        let index = cache.join("indexes").join(&root_key).join("index.db");
-        fs::create_dir_all(index.parent().unwrap()).unwrap();
-        fs::write(&index, b"unusable-index-DO-NOT-OPEN").unwrap();
-        sentinels.push(index);
-    }
-    for (name, arguments) in cold_calls() {
-        let response = peer.ask(call(false, json!(2), name, arguments));
-        exact_tool(&response, Some("index_not_ready"), true);
-    }
-    no_db_under_except(peer._home.path(), &sentinels);
-    for index in sentinels {
-        assert_eq!(fs::read(&index).unwrap(), b"unusable-index-DO-NOT-OPEN");
-        assert!(!index.with_extension("db-wal").exists());
-        assert!(!index.with_extension("db-shm").exists());
-    }
+    let cache = if cfg!(target_os = "macos") {
+        home.join("Library/Caches/dev.squashmerge.trellis")
+    } else {
+        home.join("cache/trellis")
+    };
+    let index = cache.join("indexes").join(&root_key).join("index.db");
+    fs::create_dir_all(index.parent().unwrap()).unwrap();
+    fs::write(&index, b"unusable-index").unwrap();
+    explored(&mut peer, false, json!(2), None);
+    assert!(fs::read(&index).unwrap().starts_with(b"SQLite format 3\0"));
     assert!(!root.join(".git/trellis/requests.db").exists());
     peer.assert_success("trellis mcp");
 }
