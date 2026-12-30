@@ -34,6 +34,8 @@ and the producer rows.
 
 *Amended by [#2046: what `callers` says after an edit](2046-answers-after-an-edit.md).*
 
+*Amended by [#2059: `callers` of a JavaScript or TypeScript variable](2059-variable-uses.md).*
+
 - **Order:** calls and other references first, imports last. Within each group, production code
   comes before tests, then the order is path and position. It is the same on every page.
 - Only evidence that is `fresh` gives `use` rows. A native call listed above isn't repeated as a
