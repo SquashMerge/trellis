@@ -1,9 +1,9 @@
 # Amendment (#2058): `declare module` blocks with the generated config
 
 - **Issue:** [#2058](https://github.com/SquashMerge/trellis/issues/2058)
-- **Owner ruling:** pending on this text (proposed 2026-12-29)
+- **Owner ruling:** "yes" to this text (owner, 2026-12-29)
 - **Date:** 2026-12-29
-- **Ratification:** proposed, for the owner's approval of this text
+- **Ratification:** ratified under the owner's ruling above
 - **Amends:** [Project settings](../../semantic-evidence/producer-provisioning.md#project-settings), [workspace links (#1978)](1978-workspace-links.md#amendment-1978-workspace-links)
 - **Version:** `toolVersion` is **99** (previously 98)
 
