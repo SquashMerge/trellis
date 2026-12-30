@@ -1012,31 +1012,40 @@ fn a_changed_head_does_not_block_its_old_revision() {
     }
 }
 
-/// The same when the owner never read the edit's head, because the undo was published before it
-/// looked: the quiet period starts when the run ends, though the minimum interval is over.
+/// The same when the owner never read the head that ended the run, because an undo was published
+/// before it looked: the quiet period starts when the run ends, though the minimum interval is
+/// over. An earlier head it did read, and asked the run to stop for, changes nothing.
 #[test]
 fn an_unseen_changed_head_still_waits_for_quiet() {
-    let base = Instant::now();
-    let mut s = ready(&[ALPHA], base);
-    let token = activate(&mut s, ALPHA, NOW_MS);
-    let ended = run_ended(
-        &serde_json::json!({
-            "runId": "run",
-            "outcome": "stale_basis",
-            "errorCode": HEAD_CHANGED,
-            "sourceRevision": "h1",
-        }),
-        "h1",
-    );
-    s.apply(tagged(ALPHA, &token, ended), 1, base + secs(210));
-    s.set_head(head("h1", 3, &[ALPHA]), base + secs(211));
-    let waiting = at(&mut s, &live(), base, 219);
-    assert_eq!(waiting.action, Action::None, "the quiet period holds");
-    assert_eq!(waiting.statuses[ALPHA].state, AutoState::Scheduled);
-    assert_eq!(
-        at(&mut s, &live(), base, 220).action,
-        Action::Start(ALPHA.into())
-    );
+    for earlier_head in [false, true] {
+        let base = Instant::now();
+        let mut s = ready(&[ALPHA], base);
+        let token = activate(&mut s, ALPHA, NOW_MS);
+        if earlier_head {
+            s.set_head(head("h2", 2, &[ALPHA]), base + secs(10));
+            assert_eq!(at(&mut s, &live(), base, 10).action, Action::Supersede);
+            s.active.as_mut().unwrap().supersede_requested = true;
+            s.set_head(head("h1", 3, &[ALPHA]), base + secs(11));
+        }
+        let ended = run_ended(
+            &serde_json::json!({
+                "runId": "run",
+                "outcome": "stale_basis",
+                "errorCode": HEAD_CHANGED,
+                "sourceRevision": "h1",
+            }),
+            "h1",
+        );
+        s.apply(tagged(ALPHA, &token, ended), 1, base + secs(210));
+        s.set_head(head("h1", 5, &[ALPHA]), base + secs(211));
+        let waiting = at(&mut s, &live(), base, 219);
+        assert_eq!(waiting.action, Action::None, "the quiet period holds");
+        assert_eq!(waiting.statuses[ALPHA].state, AutoState::Scheduled);
+        assert_eq!(
+            at(&mut s, &live(), base, 220).action,
+            Action::Start(ALPHA.into())
+        );
+    }
 }
 
 #[test]

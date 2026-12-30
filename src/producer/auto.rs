@@ -141,8 +141,13 @@ pub(crate) enum LaunchOutcome {
 pub(crate) enum AutoOutcome {
     Imported,
     Superseded,
+    /// The head moved while the import could no longer be cancelled (#2092).
+    HeadChanged,
     Preempted,
-    Failed { code: String, basis: String },
+    Failed {
+        code: String,
+        basis: String,
+    },
 }
 
 /// What the newest automatic `run.json` of a producer restores at activation (SD15).
@@ -734,18 +739,17 @@ impl OwnerState {
                     AutoOutcome::Imported => {
                         self.last_failure.remove(&producer);
                     }
-                    AutoOutcome::Superseded => {
-                        // The head moved, but an edit undone at once can bring it back before
-                        // this owner reads it. The quiet period then starts now, not when the
-                        // owner first saw the revision (#2092).
-                        if !active.supersede_requested
-                            && let Some(head) = &mut self.head
+                    AutoOutcome::Superseded | AutoOutcome::Preempted => {}
+                    AutoOutcome::HeadChanged => {
+                        // An edit undone at once can bring the head back before this owner
+                        // reads it, so the quiet period starts now, not when the owner first
+                        // saw the revision (#2092).
+                        if let Some(head) = &mut self.head
                             && head.native == active.basis
                         {
                             head.seen_at = now;
                         }
                     }
-                    AutoOutcome::Preempted => {}
                     AutoOutcome::Failed { code, basis } => {
                         self.last_failure
                             .insert(producer.clone(), Failure { code, basis });
@@ -1126,7 +1130,8 @@ pub(crate) fn run_ended(reply: &serde_json::Value, expected: &str) -> LaunchOutc
     let (outcome, error_code) = (text("outcome"), text("errorCode"));
     let outcome = match error_code.as_deref() {
         _ if outcome.as_deref() == Some("imported") => AutoOutcome::Imported,
-        Some("cancelled: superseded" | HEAD_CHANGED) => AutoOutcome::Superseded,
+        Some("cancelled: superseded") => AutoOutcome::Superseded,
+        Some(HEAD_CHANGED) => AutoOutcome::HeadChanged,
         Some("cancelled: preempted") => AutoOutcome::Preempted,
         Some(code) if is_contention(code) => {
             return LaunchOutcome::Contended {
