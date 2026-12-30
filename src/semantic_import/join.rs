@@ -225,7 +225,7 @@ fn has_javascript_twin<S: JoinStore>(
     caller: &native::DocumentKey,
     path: &str,
 ) -> Result<bool> {
-    for twin in crate::capture_records::javascript_twins(path) {
+    for twin in crate::semantic_records::javascript_twins(path) {
         if store.captured_with(caller, &twin)? {
             return Ok(true);
         }

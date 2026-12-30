@@ -177,7 +177,7 @@ impl EvidenceResponse {
             uses.only_declared =
                 crate::semantic_import::declares_only(subject, &source.bytes, &ambient);
         }
-        let twins = crate::capture_records::javascript_twins(&subject.document.path);
+        let twins = crate::semantic_records::javascript_twins(&subject.document.path);
         let twins = serde_json::to_string(&twins)?;
         for rows in uses.rows.chunk_by_mut(|a, b| a.document == b.document) {
             check()?;
