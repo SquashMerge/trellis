@@ -495,6 +495,8 @@ pub(super) struct SemanticCalls<'a> {
     /// scan. The shortcut decides a call only when every basis its proofs use is in here.
     validated_bases: BTreeSet<(String, String, i64)>,
     /// #2065: the document of the last call. Calls come document by document, so one is enough.
+    /// Its projection also keeps what it looked up for the document's calls, so the memory grows
+    /// with one document, not with the whole list.
     document: Option<CallDocument<'a>>,
     locate: Locate<'a>,
 }
