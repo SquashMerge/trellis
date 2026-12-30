@@ -250,6 +250,21 @@ impl Auto {
         .map_or(0, |count| count as usize)
     }
 
+    /// The error of the newest request, once it has ended with one.
+    fn last_request_error(&self) -> Option<String> {
+        let db = rusqlite::Connection::open_with_flags(
+            self.topology.requests_db(&self.identity),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .ok()?;
+        db.query_row(
+            "SELECT error_code FROM requests ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .ok()?
+    }
+
     /// The checkout has no client: it releases once nothing keeps it active.
     fn try_release(&mut self) -> bool {
         let mut registry = self.registry.try_lock().unwrap();
@@ -431,6 +446,61 @@ async fn edit_during_importing_ends_stale_basis() {
     });
     assert_eq!(runs[1]["outcome"], "imported");
     assert_ne!(runs[1]["sourceRevision"], stale["sourceRevision"]);
+    assert_ne!(auto.selected_batches(), before);
+}
+
+/// Undoing the edit that ended an automatic run's import brings the head back to the run's own
+/// revision. The run is lost, and the next one is planned there as usual (#2092).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undone_edit_after_stale_basis_plans_a_new_run() {
+    if !in_own_process("undone_edit_after_stale_basis_plans_a_new_run") {
+        return;
+    }
+    let auto = Auto::start((50, 0, 200));
+    auto.approve(0);
+    let edited = "function edited1() { g(); }\n";
+    auto.write_javascript(0, edited);
+    auto.index().join().unwrap().unwrap();
+    auto.settle();
+    auto.emit(1);
+    let captured = auto.head();
+    let before = auto.selected_batches();
+    auto.hold(&[EXITED, ENQUEUED]);
+    auto.enable();
+
+    // As above: the edit is queued ahead of the import, which joins the queue behind it.
+    auto.wait_hook(EXITED);
+    let scheduler = auto.runtime.browser_scheduler().unwrap();
+    let held = scheduler.hold_worker_for_tests();
+    auto.write_javascript(0, "function edited2() { g(); }\n");
+    let requests = auto.accepted_requests();
+    let index = auto.index();
+    trellis::testing::wait_until("the edit's index request", || {
+        auto.accepted_requests() == requests + 1
+    });
+    auto.release_hook(EXITED);
+    auto.wait_hook(ENQUEUED);
+    drop(held);
+    index.join().unwrap().unwrap();
+    trellis::testing::wait_until("the import to end stale", || {
+        auto.last_request_error().as_deref() == Some("stale_basis: head revision changed")
+    });
+
+    // The edit is undone before the run itself has ended, so no run starts in between.
+    auto.write_javascript(0, edited);
+    auto.index().join().unwrap().unwrap();
+    auto.settle();
+    assert_eq!(auto.head(), captured);
+    assert_eq!(auto.selected_batches(), before);
+    auto.release_hook(ENQUEUED);
+
+    let runs = auto.wait_auto("the next run", |runs| {
+        runs.len() == 2 && runs[1]["state"] == "done"
+    });
+    assert_eq!(runs[0]["outcome"], "stale_basis");
+    assert_eq!(runs[0]["sourceRevision"], captured);
+    assert_eq!(runs[1]["outcome"], "imported");
+    assert_eq!(runs[1]["sourceRevision"], captured);
     assert_ne!(auto.selected_batches(), before);
 }
 

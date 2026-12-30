@@ -1076,13 +1076,21 @@ fn is_io(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<std::io::Error>())
 }
 
+/// How a run ends whose head moved to another native revision. The back-off lasts until the head
+/// changes, and here it already has, even if it is back at the run's revision since (#2092).
+const HEAD_CHANGED: &str = "stale_basis: head revision changed";
+
 /// SD6: whether a terminal run that ended `outcome` / `error_code` backs off the next attempt.
-/// Imports, supersession, preemption, root loss, abandonment and contention do not.
+/// Imports, supersession, a changed head, preemption, root loss, abandonment and contention do
+/// not.
 pub(crate) fn is_failure(outcome: Option<&str>, error_code: Option<&str>) -> bool {
     let code = error_code.or(outcome).unwrap_or_default();
     let class = code.split(':').next().unwrap_or_default();
     !(outcome == Some("imported")
-        || matches!(code, "cancelled: superseded" | "cancelled: preempted")
+        || matches!(
+            code,
+            "cancelled: superseded" | "cancelled: preempted" | HEAD_CHANGED
+        )
         || matches!(class, "abandoned" | "root_changed")
         || matches!(outcome, Some("abandoned" | "root_changed"))
         || is_contention(code))
@@ -1110,7 +1118,7 @@ pub(crate) fn run_ended(reply: &serde_json::Value, expected: &str) -> LaunchOutc
     let (outcome, error_code) = (text("outcome"), text("errorCode"));
     let outcome = match error_code.as_deref() {
         _ if outcome.as_deref() == Some("imported") => AutoOutcome::Imported,
-        Some("cancelled: superseded") => AutoOutcome::Superseded,
+        Some("cancelled: superseded" | HEAD_CHANGED) => AutoOutcome::Superseded,
         Some("cancelled: preempted") => AutoOutcome::Preempted,
         Some(code) if is_contention(code) => {
             return LaunchOutcome::Contended {

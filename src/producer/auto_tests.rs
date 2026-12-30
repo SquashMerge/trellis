@@ -967,6 +967,51 @@ fn superseded_and_preempted_are_not_failures() {
     }
 }
 
+/// A run whose head moved is started again after an undone edit brought the head back to the
+/// run's revision, once the usual waits are over, before and after a restart (#2092).
+#[test]
+fn a_changed_head_does_not_block_its_old_revision() {
+    let base = Instant::now();
+    let code = "stale_basis: head revision changed";
+    let ended = run_ended(
+        &serde_json::json!({
+            "runId": "run",
+            "outcome": "stale_basis",
+            "errorCode": code,
+            "sourceRevision": "h1",
+        }),
+        "h1",
+    );
+    let mut s = ready(&[ALPHA], base);
+    let token = activate(&mut s, ALPHA, NOW_MS);
+    s.set_head(head("h2", 2, &[ALPHA]), base);
+    s.apply(tagged(ALPHA, &token, ended), 1, base);
+    s.set_head(head("h1", 3, &[ALPHA]), base + secs(5));
+
+    let seeds = seed_from(&[record(
+        "run",
+        ALPHA,
+        RunOrigin::Auto,
+        NOW_MS,
+        RunState::Failed,
+        Some("stale_basis"),
+        Some(code),
+    )]);
+    let mut restarted = OwnerState::seeded(seeds, NOW_MS, Intervals::default());
+    let fresh = ready(&[ALPHA], base);
+    restarted.first = false;
+    restarted.config = fresh.config;
+    restarted.approvals = fresh.approvals;
+    restarted.set_head(head("rev-run", 3, &[ALPHA]), base + secs(5));
+
+    for s in [&mut s, &mut restarted] {
+        let waiting = at(s, &live(), base, 59);
+        assert_eq!(waiting.action, Action::None, "the minimum interval holds");
+        assert_eq!(waiting.statuses[ALPHA].state, AutoState::Scheduled);
+        assert_eq!(at(s, &live(), base, 60).action, Action::Start(ALPHA.into()));
+    }
+}
+
 #[test]
 fn failure_is_cleared_only_by_an_import() {
     let base = Instant::now();
@@ -1044,9 +1089,15 @@ fn failure_outcomes_follow_sd6() {
         ("cancelled", Some("cancelled"), true),
         ("producer_failed", Some("producer_failed: exit 1"), true),
         ("timed_out", None, true),
+        // The head has already changed; the checkout differing from it is still a failure.
         (
             "stale_basis",
             Some("stale_basis: head revision changed"),
+            false,
+        ),
+        (
+            "stale_basis",
+            Some("stale_basis: the checkout changed during the run"),
             true,
         ),
         // Contention is held, never a failure (owner ruling 2026-11-18, #1216).
