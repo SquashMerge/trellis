@@ -41,7 +41,7 @@ async fn imported() -> Checkout {
 }
 
 /// Each `use` row as its line and label, with its `bindingMatch`.
-fn matches(section: &Value) -> Vec<String> {
+pub(crate) fn matches(section: &Value) -> Vec<String> {
     crate::explore_catalog::expanded_rows(section)
         .iter()
         .zip(lines(section))
