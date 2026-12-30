@@ -1,9 +1,9 @@
 # Amendment (#2088): `callers` warns of uses it can't list after an edit
 
 - **Issue:** [#2088](https://github.com/SquashMerge/trellis/issues/2088)
-- **Owner ruling:** none yet; this text waits for the owner's approval
+- **Owner ruling:** "yes but let's do our best to keep the stale window as short as possible" to this text (owner, 2026-12-30); shortening that window is separate work
 - **Date:** 2026-12-30
-- **Ratification:** proposed, for the owner's approval
+- **Ratification:** ratified under the owner's ruling above
 - **Amends:** [#2046](2046-answers-after-an-edit.md#amendment-2046-what-callers-says-after-an-edit), [#1852 warnings](1852-short-compact-answers.md#warnings-are-codes), [#1966 the header](1966-uses-in-callers.md#the-header)
 
 After an edit, `callers` leaves out the uses in a file that no longer matches the type checker's
