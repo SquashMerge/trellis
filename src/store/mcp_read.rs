@@ -8932,7 +8932,7 @@ mod source_range_tests {
 }
 
 #[cfg(all(test, feature = "test-support"))]
-mod find_scope_tests {
+pub(crate) mod find_scope_tests {
     use super::*;
     use crate::model::IndexOptions;
     use std::sync::{Arc, atomic::AtomicBool};
@@ -8952,7 +8952,7 @@ mod find_scope_tests {
     }
 
     /// Run `body` and return how many SQL statements the connection started.
-    fn statements<T>(db: &Connection, body: impl FnOnce() -> T) -> (T, u64) {
+    pub(crate) fn statements<T>(db: &Connection, body: impl FnOnce() -> T) -> (T, u64) {
         STATEMENTS.with(|count| count.set(0));
         // SAFETY: the callback only touches thread-local state, and the trace
         // is removed before the connection is used again.
