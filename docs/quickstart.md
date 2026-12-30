@@ -131,7 +131,7 @@ For manual **Claude Desktop** config, **Antigravity (`agy`)** config with `--tex
 3. Inspect a symbol, file, directory, endpoint, layer, app, or rule with `trellis_explore` (`declaration`, `callers`, `callees`, `references`, `rules`, `endpoints`, `source`, `metrics`, `structure`). Pass `evidenceBasis` back as `expectedBasis` when paging. Open returned paths and lines with your own file reader.
 4. Use `trellis_show` to display a symbol (`sequence` or `class`) or file (`source` + `line`) in the open browser viewer.
 
-Unlike MCP, a CLI read (`trellis status`, `symbols`, `query`, `references`, `rules check`, or `metrics`) on a cold checkout starts indexing and waits up to 90 seconds (printing progress to stderr), so you do not need to run `trellis index` first. After that, the command fails with `index_not_ready` while indexing continues; run it again.
+A CLI read (`trellis status`, `symbols`, `query`, `references`, `rules check`, or `metrics`) on a cold checkout also starts indexing. Unlike MCP, it waits up to 90 seconds (printing progress to stderr), so you do not need to run `trellis index` first. After that, the command fails with `index_not_ready` while indexing continues; run it again.
 
 For opt-in OpenTelemetry trace export, see [Telemetry](telemetry.md).
 

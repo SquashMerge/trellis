@@ -28,6 +28,8 @@ checkout attribution. This exception belongs only to explicit workspace
 startup; other failures are unchanged. Architecture `building` retains its
 separate phase/count progress and retry fields.
 
+*Amended by [#2083: every MCP read starts the index](2083-every-read-starts-the-index.md): the exception now holds for every target and all three tools.*
+
 An admitted prior head remains a success during reconciliation: declaration
 reports `indexState:"ready"`, `progress:null`, all five head language rows,
 and the envelope's sampled `catchingUp:true`.
