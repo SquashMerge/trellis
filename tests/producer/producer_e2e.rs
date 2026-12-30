@@ -105,8 +105,7 @@ fn typescript_mixed(tsconfig: RootTsconfig, availability: Availability) -> Optio
         "{}",
         plan["inputs"]["omitted"]
     );
-    // `ignored.jsx` is not indexed, so it is in neither count.
-    let documents: usize = ["js", "mjs", "cjs", "ts", "tsx", "mts", "cts"]
+    let documents: usize = ["js", "mjs", "cjs", "jsx", "ts", "tsx", "mts", "cts"]
         .iter()
         .map(|extension| real_documents(&fixture, extension))
         .sum();

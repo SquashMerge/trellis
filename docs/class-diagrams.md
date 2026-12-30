@@ -6,7 +6,7 @@ The **Classes** tab shows indexed type declarations, fields, and methods for Jav
 
 ## Use the view
 
-- Right-click an indexed `.java`, `.py`, `.js`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, `.cts`, or `.rs` file and choose **Show class diagram**, or right-click a method and choose **Show enclosing class diagram**. In **Sequence**, **Class diagram** opens the selected method's class.
+- Right-click an indexed `.java`, `.py`, `.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.tsx`, `.mts`, `.cts`, or `.rs` file and choose **Show class diagram**, or right-click a method and choose **Show enclosing class diagram**. In **Sequence**, **Class diagram** opens the selected method's class.
 - Or open **Diagrams › Classes** (shown when the checkout has production code in a supported language), search a class or qualified name, and choose a result.
 - **Controls:**
   - **Show all returned classes** / **Show selected classes** toggles between the focused declaration and other declarations in the bounded response.

@@ -67,8 +67,8 @@ fn native(root: &Path) -> Artifact {
     .1
 }
 
-/// A one-document SCIP index for `path`, which the scip-typescript pin covers as JavaScript.
-fn scip_artifact(root: &Path, path: &str) -> Vec<u8> {
+/// A SCIP index of `path`, and of `empty` without any names, as scip-typescript covers JavaScript.
+fn scip_artifact(root: &Path, path: &str, empty: &str) -> Vec<u8> {
     use protobuf::Message;
     let mut index = scip::types::Index::new();
     let mut metadata = scip::types::Metadata::new();
@@ -92,7 +92,10 @@ fn scip_artifact(root: &Path, path: &str) -> Vec<u8> {
     info.kind = EnumOrUnknown::from_i32(26);
     info.display_name = "helper".into();
     document.symbols.push(info);
-    index.documents.push(document);
+    let mut nameless = scip::types::Document::new();
+    nameless.relative_path = empty.into();
+    nameless.language = "javascript".into();
+    index.documents.extend([nameless, document]);
     index.write_to_bytes().unwrap()
 }
 
@@ -107,8 +110,8 @@ fn typescript_mixed_detection_and_capture() {
     let (graph, artifact, capture) =
         index_workspace_bundle(&options, store.root_id(), &cancel, |_| {}).unwrap();
 
-    // Detection: TypeScript by extension (a declaration file included), JavaScript as before,
-    // and `.jsx` is not a source.
+    // Detection: TypeScript by extension (a declaration file included), and
+    // JavaScript, `.jsx` included.
     let language_of = |path: &str| {
         capture
             .files
@@ -122,19 +125,12 @@ fn typescript_mixed_detection_and_capture() {
     for path in &fixture_files {
         let expected = match path.rsplit('.').next().unwrap() {
             "ts" | "tsx" | "mts" | "cts" => Some("typescript"),
-            "js" => Some("javascript"),
+            "js" | "jsx" => Some("javascript"),
             _ => None,
         };
         assert_eq!(language_of(path), expected, "{path}");
     }
-    assert_eq!(language_of("src/app/ignored.jsx"), None);
-    assert!(
-        artifact
-            .revision
-            .documents
-            .iter()
-            .all(|document| document.key.path != "src/app/ignored.jsx")
-    );
+    assert_eq!(language_of("src/app/ignored.jsx"), Some("javascript"));
     assert!(artifact.revision.documents.iter().all(|document| {
         capture
             .files
@@ -222,9 +218,9 @@ fn typescript_mixed_detection_and_capture() {
         );
     }
 
-    // A scip-typescript batch whose coverage is the JavaScript document keeps TypeScript
+    // A scip-typescript batch whose coverage is the JavaScript documents keeps TypeScript
     // source rows in contract order (javascript before typescript) and is admitted.
-    let artifact_bytes = scip_artifact(&root, "src/app/legacy.js");
+    let artifact_bytes = scip_artifact(&root, "src/app/legacy.js", "src/app/ignored.jsx");
     let (descriptor, pages) =
         testing::single_artifact_batch(&capture, "scip-typescript", "javascript", &artifact_bytes)
             .unwrap();

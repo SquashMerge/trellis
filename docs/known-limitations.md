@@ -27,8 +27,6 @@ A function can still be in use even when its name appears nowhere else:
 
 Every language has syntax evidence only until you [import semantic evidence](quickstart.md#5-add-semantic-evidence). This matters most for Java and Python, where many calls go through receivers whose type syntax alone cannot determine. Calls without a verified target stay labelled and are not followed.
 
-Trellis does not index `.jsx`.
-
 ### Stale evidence after edits
 
 Semantic evidence is tied to one snapshot of the checkout's files in the producer's languages.
@@ -66,7 +64,9 @@ When a Rust file belongs to more than one module (for example via `#[path]`), `r
 
 ### JavaScript calls that run another file than the type checker picks
 
-Trellis checks only for the indexed JavaScript file in the same directory, with the same base name and the matching suffix: `.js` for `.ts` or `.tsx`, `.mjs` for `.mts`, `.cjs` for `.cts`. If the type checker picks a TypeScript target and the program runs JavaScript elsewhere, Trellis can count the call as proved to go to the TypeScript target. Examples: `foo.js` beside `foo/index.ts`, or a package whose `types` name `src/index.ts` and whose `main` names `lib/index.js`. The call can then be missing from the callers of the JavaScript function, although the status is `complete`, and a rule about either function can give the wrong answer ([#2005](https://github.com/SquashMerge/trellis/issues/2005)).
+Trellis checks only for the indexed JavaScript file in the same directory, with the same base name and the matching suffix: `.js` or `.jsx` for `.ts` or `.tsx`, `.mjs` for `.mts`, `.cjs` for `.cts`. If the type checker picks a TypeScript target and the program runs JavaScript elsewhere, Trellis can count the call as proved to go to the TypeScript target. Examples: `foo.js` beside `foo/index.ts`, or a package whose `types` name `src/index.ts` and whose `main` names `lib/index.js`. The call can then be missing from the callers of the JavaScript function, although the status is `complete`, and a rule about either function can give the wrong answer ([#2005](https://github.com/SquashMerge/trellis/issues/2005)).
+
+The check also covers only a JavaScript call into a TypeScript file. If `x.js`, `x.jsx`, `x.ts` or `x.tsx` are side by side, the program may run another one than the type checker picks for a call from TypeScript, or for a call into `x.js` beside `x.jsx`. The call then counts as proved for the wrong file ([#2062](https://github.com/SquashMerge/trellis/issues/2062)).
 
 ### Constructors with a quoted name
 

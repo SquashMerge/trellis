@@ -1265,7 +1265,7 @@ fn candidates(path: &str, directory: bool) -> Vec<String> {
         } else {
             format!("{dir}/index")
         };
-        ["ts", "tsx", "d.ts", "js"].map(|extension| format!("{stem}.{extension}"))
+        ["ts", "tsx", "d.ts", "js", "jsx"].map(|extension| format!("{stem}.{extension}"))
     };
     if directory {
         return index(path).into();
@@ -1286,13 +1286,13 @@ fn candidates(path: &str, directory: bool) -> Vec<String> {
         (".js", &["js", "ts", "tsx", "d.ts"][..]),
         (".mjs", &["mjs", "mts", "d.mts"]),
         (".cjs", &["cjs", "cts", "d.cts"]),
-        (".jsx", &["tsx"]),
+        (".jsx", &["jsx", "tsx", "ts", "d.ts"]),
     ] {
         if let Some(stem) = path.strip_suffix(suffix) {
             return with(stem, extensions);
         }
     }
-    let mut result = with(path, &["ts", "tsx", "d.ts", "js", "mjs", "cjs"]);
+    let mut result = with(path, &["ts", "tsx", "d.ts", "js", "jsx", "mjs", "cjs"]);
     result.extend(index(path));
     result
 }

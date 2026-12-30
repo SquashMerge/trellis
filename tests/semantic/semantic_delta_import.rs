@@ -231,7 +231,7 @@ impl World {
                     .and_then(|e| e.to_str())
                     .is_some_and(|extension| match self.language {
                         "rust" => extension == "rs",
-                        "typescript" => ["js", "ts"].contains(&extension),
+                        "typescript" => ["js", "jsx", "ts", "tsx"].contains(&extension),
                         _ => extension == "js",
                     })
                 {
@@ -1610,11 +1610,22 @@ fn a_delta_proves_a_function_constant_by_its_new_text() {
 /// inherited JavaScript caller, and still copies the TypeScript one, whose call stays direct.
 #[test]
 fn a_javascript_twin_added_or_removed_by_a_delta_leaves_no_old_proof() {
+    for (typescript, javascript) in [
+        ("src/twin.ts", "src/twin.js"),
+        // #2060
+        ("src/twin.ts", "src/twin.jsx"),
+        ("src/twin.tsx", "src/twin.jsx"),
+    ] {
+        twin_added_or_removed(typescript, javascript);
+    }
+}
+
+fn twin_added_or_removed(typescript: &str, javascript: &str) {
     let world = world_of(
         &[
             ("src/js.js", "function fromJs(){ run(); }\n"),
             ("src/ts.ts", "function fromTs(){ run(); }\n"),
-            ("src/twin.ts", "function run(){ }\n"),
+            (typescript, "function run(){ }\n"),
         ],
         "typescript",
     );
@@ -1640,7 +1651,7 @@ fn a_javascript_twin_added_or_removed_by_a_delta_leaves_no_old_proof() {
     let base = world.import(&world.full()).unwrap();
     assert_eq!(calls(base), fresh(["Direct", "Direct"]));
     let delta = |edit: Option<&str>, reemitted: &[&str]| {
-        world.edit(&[("src/twin.js", edit)]);
+        world.edit(&[(javascript, edit)]);
         assert_ne!(calls(world.head())[0].1, Freshness::Fresh);
         let _ = testing::take_settled_documents();
         let pin = world.import(&world.delta(reemitted)).unwrap();
@@ -1653,7 +1664,7 @@ fn a_javascript_twin_added_or_removed_by_a_delta_leaves_no_old_proof() {
         assert!(copied("typescript", "src/ts.ts"), "{work:?}");
         pin
     };
-    let added = delta(Some("function other(){ }\n"), &["src/twin.js"]);
+    let added = delta(Some("function other(){ }\n"), &[javascript]);
     assert_eq!(calls(added), fresh(["Unknown", "Direct"]));
     let full = world.import(&world.full()).unwrap();
     testing::delta_equals_full(
@@ -1689,7 +1700,7 @@ fn a_javascript_twin_added_or_removed_by_a_delta_leaves_no_old_proof() {
         "function run(){ return 2; }\n",
     ];
     for run in edited {
-        world.edit(&[("src/twin.ts", Some(run))]);
+        world.edit(&[(typescript, Some(run))]);
         assert_eq!(
             calls(world.head()).map(|(dispatch, _)| dispatch),
             ["Unknown", "Direct"]

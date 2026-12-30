@@ -833,7 +833,11 @@ fn package_emission_and_identity_compatibility(availability: Availability) -> Op
             "include":[".","package.json","tsconfig.json","view.jsx"]
         }),
     );
-    put(&mut tree, "b/view.jsx", "export const view = <div />;\n");
+    put(
+        &mut tree,
+        "b/view.jsx",
+        "import { who } from './two';\nexport const view = <div>{who()}</div>;\n",
+    );
     let world = real_world(&tree, availability)?;
     let run = world.imported("restricted");
     assert_eq!(
@@ -842,16 +846,16 @@ fn package_emission_and_identity_compatibility(availability: Availability) -> Op
     );
     assert_eq!(
         world.covered(),
-        vec!["a/one.ts", "b/two.ts", "b/use.ts", "root.ts"]
-    );
-    assert!(
-        !paths(&run)
-            .iter()
-            .any(|path| path.ends_with(".json") || path.ends_with(".jsx"))
+        vec!["a/one.ts", "b/two.ts", "b/use.ts", "b/view.jsx", "root.ts"]
     );
     assert_eq!(
+        world.binding("b/view.jsx", "who"),
+        ("resolved".into(), Some("b/two.ts".into()))
+    );
+    assert!(!paths(&run).iter().any(|path| path.ends_with(".json")));
+    assert_eq!(
         run.reply["packageProjects"]["ran"],
-        json!([["a", 1], ["b", 2]])
+        json!([["a", 1], ["b", 3]])
     );
 
     // A Latin-1 byte survives capture exactly; Node accepts a replacement character but Rust
@@ -872,6 +876,78 @@ real_case!(
     b01_b02_emission_and_manifest_compatibility,
     b01_b02_emission_and_manifest_compatibility_strict,
     package_emission_and_identity_compatibility
+);
+
+/// #2060: the callers of a function used in a `.jsx` file, for each way a run gets its config.
+fn jsx_callers(availability: Availability) -> Option<()> {
+    let options = |more: Value| {
+        let mut options = json!({"module":"esnext","moduleResolution":"bundler"});
+        let more = more.as_object().unwrap().clone();
+        options.as_object_mut().unwrap().extend(more);
+        json!({"compilerOptions":options,"include":["."]})
+    };
+    let allowed = || options(json!({"allowJs":true}));
+    for (name, folder, configs, evidence) in [
+        ("generated", "", vec![], true),
+        ("authored", "", vec![("tsconfig.json", allowed())], true),
+        (
+            "authored without allowJs",
+            "",
+            vec![("tsconfig.json", options(json!({})))],
+            false,
+        ),
+        (
+            "package",
+            "a/",
+            vec![
+                ("tsconfig.json", json!({"files":["root.ts"]})),
+                ("a/tsconfig.json", allowed()),
+            ],
+            true,
+        ),
+    ] {
+        let mut tree = Tree::new();
+        let manifest = json!({"name":"root","version":"1","workspaces":["a"]});
+        put(&mut tree, "package.json", manifest);
+        put(&mut tree, "root.ts", function("root"));
+        put(
+            &mut tree,
+            "a/package.json",
+            json!({"name":"a","version":"1"}),
+        );
+        let (track, view) = (format!("{folder}track.ts"), format!("{folder}view.jsx"));
+        put(&mut tree, &track, function("track"));
+        put(
+            &mut tree,
+            &view,
+            "import { track } from './track';\nexport function View() { return <b>{track()}</b>; }\n",
+        );
+        for (path, config) in configs {
+            put(&mut tree, path, config);
+        }
+        let world = real_world(&tree, availability)?;
+        world.imported("restricted");
+        assert_eq!(world.covered().contains(&view), evidence, "{name}");
+        let section = section(&mut world.mcp(), &format!("{track}::track"), "callers");
+        if !evidence {
+            unproven_incoming(&section, &view);
+            continue;
+        }
+        assert_eq!(
+            world.binding(&view, "track"),
+            ("resolved".into(), Some(track)),
+            "{name}"
+        );
+        let complete = &section["meta"]["native"]["incoming"]["completeness"];
+        assert_eq!(complete["status"], "complete", "{name}: {section}");
+        assert_eq!(complete["boundSites"], 1, "{name}: {section}");
+    }
+    Some(())
+}
+real_case!(
+    jsx_callers_with_every_config,
+    jsx_callers_with_every_config_strict,
+    jsx_callers
 );
 
 fn reference_targets(availability: Availability) -> Option<()> {

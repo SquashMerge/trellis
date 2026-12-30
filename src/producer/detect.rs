@@ -458,11 +458,12 @@ pub fn scip_typescript_package(launcher: &Path) -> Option<PathBuf> {
 }
 
 /// Resolve the producer's own TypeScript manifest without executing either package. This is
-/// Node's package-local ancestor search for the published layout used by the batch driver.
-/// A nearer unreadable package shadows all outer copies, just as it does at execution.
+/// Node's search: every folder above the launcher, up to the root. npm can put TypeScript in
+/// the package's own `node_modules` or beside the package. A nearer unreadable package shadows
+/// all outer copies, just as it does at execution.
 pub(crate) fn scip_typescript_compiler(launcher: &Path) -> Option<String> {
     scip_typescript_package(launcher)?;
-    for dir in launcher.parent()?.ancestors().take(PACKAGE_ANCESTORS) {
+    for dir in launcher.parent()?.ancestors() {
         if dir.file_name().is_some_and(|name| name == "node_modules") {
             continue;
         }

@@ -1161,11 +1161,13 @@ mod source_relevance_tests {
     use super::*;
 
     #[test]
-    fn typescript_sources_are_relevant_and_jsx_is_not() {
-        for relevant in ["a.ts", "a.tsx", "a.mts", "a.cts", "a.d.ts", "dir/a.js"] {
+    fn script_sources_are_relevant() {
+        for relevant in [
+            "a.ts", "a.tsx", "a.mts", "a.cts", "a.d.ts", "dir/a.js", "a.jsx",
+        ] {
             assert!(source(Path::new(relevant)), "{relevant}");
         }
-        for irrelevant in ["a.jsx", "a.TS", "a.go", "a"] {
+        for irrelevant in ["a.JSX", "a.TS", "a.go", "a"] {
             assert!(!source(Path::new(irrelevant)), "{irrelevant}");
         }
     }

@@ -132,7 +132,7 @@ fn module_name(file: &SourceFile) -> String {
             path.strip_suffix(".__init__").unwrap_or(&path).to_owned()
         }
         // Path-derived display prefix only; no package, bundler or import-map resolution.
-        "javascript" => [".js", ".mjs", ".cjs"]
+        "javascript" => [".js", ".mjs", ".cjs", ".jsx"]
             .iter()
             .find_map(|ext| file.path.strip_suffix(ext))
             .unwrap_or(&file.path)

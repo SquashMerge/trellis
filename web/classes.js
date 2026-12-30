@@ -247,7 +247,7 @@
     }
     reset();
   }
-  function unsupported(path) { return path && !/\.(java|py|pyi|js|mjs|cjs|rs|ts|tsx|mts|cts)$/i.test(path); }
+  function unsupported(path) { return path && !/\.(java|py|pyi|js|mjs|cjs|jsx|rs|ts|tsx|mts|cts)$/i.test(path); }
   async function open(options = {}) {
     if (!ui) return;
     closeContextMenu(false);

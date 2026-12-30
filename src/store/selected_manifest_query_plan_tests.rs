@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn selected_capture_and_reconcile_use_the_revision_index() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V67).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V68).unwrap();
     for (label, sql) in [
         ("capture", SELECTED_CAPTURE_SNAPSHOT_SQL),
         ("reconcile", SELECTED_RECONCILE_FILES_SQL),
@@ -37,7 +37,7 @@ fn selected_capture_and_reconcile_use_the_revision_index() {
 #[test]
 fn raw_proof_release_starts_from_unselected_captures() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V67).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V68).unwrap();
     let plan: Vec<String> = db
         .prepare(&format!("EXPLAIN QUERY PLAN {RAW_PROOF_RELEASE_SQL}"))
         .unwrap()
@@ -60,7 +60,7 @@ fn raw_proof_release_starts_from_unselected_captures() {
 #[test]
 fn raw_proof_release_probes_provenance_by_index() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V67).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V68).unwrap();
     let plan = |sql: &str| -> Vec<String> {
         db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
             .unwrap()
@@ -97,7 +97,7 @@ fn raw_proof_release_probes_provenance_by_index() {
 #[test]
 fn chunked_deletes_find_their_rows_by_key() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V67).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V68).unwrap();
     let mut statements: Vec<String> = Vec::new();
     for (table, filter) in semantic_payload::PAYLOAD_CHILDREN {
         statements.push(semantic_payload::payload_chunk_sql(table, filter));
@@ -143,7 +143,7 @@ fn chunked_deletes_find_their_rows_by_key() {
 #[test]
 fn incomplete_current_schema_is_rejected() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V67).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V68).unwrap();
     db.pragma_update(None, "user_version", DATABASE_SCHEMA_VERSION)
         .unwrap();
     validate_cache_shape(&db).unwrap();
@@ -161,7 +161,7 @@ fn incomplete_current_schema_is_rejected() {
 #[test]
 fn per_file_manifest_lookup_uses_the_path_index() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V67).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V68).unwrap();
     db.pragma_update(None, "user_version", DATABASE_SCHEMA_VERSION)
         .unwrap();
     validate_cache_shape(&db).unwrap();
@@ -189,7 +189,7 @@ fn per_file_manifest_lookup_uses_the_path_index() {
 #[test]
 fn header_and_changing_manifest_plan_avoid_wide_revision_scans() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V67).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V68).unwrap();
     db.pragma_update(None, "user_version", DATABASE_SCHEMA_VERSION)
         .unwrap();
     validate_cache_shape(&db).unwrap();
@@ -532,7 +532,7 @@ fn hot_pair_check_skips_stable_history_but_admission_checks_it() {
 #[test]
 fn native_reference_reads_use_owner_ordered_primary_key() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V67).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V68).unwrap();
     for sql in [
         "SELECT id,owner_syntax_id,ordinal,start_byte,end_byte,spelling,COALESCE(lookup_key,spelling) FROM native_version_references WHERE vid=1 ORDER BY owner_syntax_id,ordinal",
         "SELECT EXISTS(SELECT 1 FROM native_version_references WHERE vid=1 AND owner_syntax_id=X'00')",
@@ -563,7 +563,7 @@ fn native_reference_reads_use_owner_ordered_primary_key() {
 #[test]
 fn incoming_calls_start_from_the_called_name() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V67).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V68).unwrap();
     let plan: Vec<String> = db
         .prepare(&format!(
             "EXPLAIN QUERY PLAN {}",

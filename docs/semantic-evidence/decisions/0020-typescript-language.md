@@ -11,6 +11,7 @@
 ## Decision
 
 1. **Language.** `typescript` joins the closed `Language` set after `javascript`. `.ts/.tsx/.mts/.cts` are TypeScript. `.js/.mjs/.cjs`, including JSDoc-typed JavaScript, stay `javascript`. `.jsx` stays unindexed.
+   *Amended by [#2060: `.jsx` files are indexed](../../amendments/0020-typescript-language/2060-index-jsx.md).*
 2. **Declaration-only documents** (`.d.ts`, `.d.mts`, `.d.cts`) measure declarations, headers and reference candidates, with no calls or control regions; an accepted body is skipped without a gap. Their role follows Decision 0011 item 5's path rule like any document.
 3. **Grammars.** One language; the `tsx` grammar for `.tsx`, the `typescript` grammar otherwise.
 4. **Native measurement** follows the contract-v1 TypeScript amendment.

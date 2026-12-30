@@ -19,8 +19,8 @@ const MAX_LINK_ENTRIES = 65536;
 const MAX_RELIED_ON = 262144;
 const MAX_REFUSAL_SAMPLES = 20;
 const SOURCE = /\.([cm]?[jt]s|[jt]sx)$/;
-// Emission matches capture_records::SCRIPT_EXTENSIONS; SOURCE also observes JSX reads.
-const CAPTURED_SOURCE = /\.(js|mjs|cjs|ts|tsx|mts|cts)$/;
+// Emission matches capture_records::SCRIPT_EXTENSIONS.
+const CAPTURED_SOURCE = /\.(js|mjs|cjs|jsx|ts|tsx|mts|cts)$/;
 const [, , launcher, tableFile, reportFile, ...args] = process.argv;
 
 class Skip extends Error {

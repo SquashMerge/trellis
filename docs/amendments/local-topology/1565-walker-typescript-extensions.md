@@ -24,3 +24,5 @@ extension is matched case-sensitively; a declaration file (`.d.ts`, `.d.mts`, `.
 in a TypeScript extension and is TypeScript, measured as Decision 0020 item 2 says; `.jsx`
 stays unindexed. The rest of the paragraph is unchanged, including the exclusions and #22
 source-set admission.
+
+*Amended by [#2060: `.jsx` files are indexed](../0020-typescript-language/2060-index-jsx.md).*
