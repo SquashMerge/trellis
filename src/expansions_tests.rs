@@ -1,4 +1,5 @@
 use super::*;
+use protobuf::Message;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 

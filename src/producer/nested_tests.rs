@@ -295,6 +295,32 @@ fn a_roots_output_is_rewritten_to_its_own_checkout_paths() {
     assert_eq!(paths, ["ws/src/lib.rs"]);
     nested::check_owned(&bytes, &root).unwrap();
     assert!(nested::rewrite(b"\xff\xff", &root, None).is_err());
+    // Invalid documentation text is replaced (#2063); invalid text elsewhere is still refused.
+    for (documentation, accepted) in [(true, true), (false, false)] {
+        let mut index = scip::types::Index::parse_from_bytes(&index(&["src/lib.rs"])).unwrap();
+        let mut symbol = scip::types::SymbolInformation::new();
+        if documentation {
+            symbol.documentation.push("text: \u{fffd}".into());
+        } else {
+            symbol.symbol = "text: \u{fffd}".into();
+        }
+        index.documents[0].symbols.push(symbol);
+        let valid = index.write_to_bytes().unwrap();
+        let mut half = valid.clone();
+        let at = half
+            .windows(3)
+            .position(|window| window == [0xef, 0xbf, 0xbd])
+            .unwrap();
+        half[at..at + 3].copy_from_slice(&[0xed, 0xb9, 0xb5]);
+        let rewritten = nested::rewrite(&half, &root, None);
+        assert_eq!(rewritten.is_ok(), accepted);
+        if accepted {
+            assert_eq!(
+                rewritten.unwrap(),
+                nested::rewrite(&valid, &root, None).unwrap()
+            );
+        }
+    }
     // The paired sidecar keeps exactly the entries of the documents kept, rewritten the same
     // way, as a resident part's (#1690 B1a).
     let entry = |path: &str| {

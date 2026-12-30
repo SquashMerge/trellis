@@ -341,7 +341,6 @@ enum Wire {
 }
 #[derive(Clone, Copy)]
 enum Node {
-    #[cfg(test)]
     Index,
     Metadata,
     Tool,
@@ -358,11 +357,8 @@ fn field(node: Node, n: u64) -> Option<(u8, Wire, usize)> {
     use Node::*;
     use Wire::*;
     Some(match (node, n) {
-        #[cfg(test)]
         (Index, 1) => (2, Message(Metadata), 1),
-        #[cfg(test)]
         (Index, 2) => (2, Message(Document), 1000),
-        #[cfg(test)]
         (Index, 3) => (2, Message(Symbol), 10000),
         (Metadata, 1) => (0, Scalar, 1),
         (Metadata, 2) => (2, Message(Tool), 1),
@@ -1565,6 +1561,80 @@ fn report_invalid_range(language: &str, path: &str, ordinal: usize, values: [i32
     }
 }
 
+/// Parses a wire unit. If that fails, replaces the invalid text of its documentation fields in
+/// place and parses again (#2063): scip-typescript writes half of a surrogate pair there, and no
+/// claim or digest reads them. Invalid text in any other field still fails.
+fn parse_unit<M: Message>(bytes: &mut [u8], node: Node) -> Result<M, ScipCaptureError> {
+    M::parse_from_bytes(bytes).or_else(|_| {
+        if !repair_documentation(bytes, node)? {
+            return Err(invalid("protobuf parse"));
+        }
+        M::parse_from_bytes(bytes).map_err(|_| invalid("protobuf parse"))
+    })
+}
+
+/// [`parse_unit`] for borrowed bytes: they are copied only if the first parse fails.
+fn parse_copied<M: Message>(bytes: &[u8], node: Node) -> Result<M, ScipCaptureError> {
+    M::parse_from_bytes(bytes).or_else(|_| parse_unit(&mut bytes.to_vec(), node))
+}
+
+/// A whole artifact as the decoder parses its units (#2063).
+pub(crate) fn parse_index(artifact: &[u8]) -> Result<types::Index, ScipCaptureError> {
+    parse_copied(artifact, Node::Index)
+}
+
+/// A `Document` as the decoder parses its unit (#2063).
+pub(crate) fn parse_document(wire: &[u8]) -> Result<types::Document, ScipCaptureError> {
+    parse_copied(wire, Node::Document)
+}
+
+/// Makes the documentation fields of `bytes` valid UTF-8 without changing a length. Returns
+/// whether it changed any. It checks wire types and lengths itself, since a whole artifact or a
+/// paired document hasn't passed [`wire`], and it goes no deeper than an occurrence of a symbol's
+/// signature.
+fn repair_documentation(bytes: &mut [u8], node: Node) -> Result<bool, ScipCaptureError> {
+    let mut repaired = false;
+    let mut at = 0;
+    while at < bytes.len() {
+        let mut tag = at;
+        if !matches!(varint(bytes, &mut tag)? & 7, 0 | 2) {
+            return Err(invalid("field wire type"));
+        }
+        let (number, span, payload) = next_field(bytes, at)?;
+        at = span.end;
+        let field = &mut bytes[payload];
+        repaired |= match (node, number) {
+            (Node::Index, 2) => repair_documentation(field, Node::Document)?,
+            (Node::Document, 2) => repair_documentation(field, Node::Occurrence)?,
+            (Node::Symbol, 7) => repair_documentation(field, Node::Signature)?,
+            (Node::Signature, 2) => repair_documentation(field, Node::Occurrence)?,
+            (Node::Index | Node::Document, 3) => repair_documentation(field, Node::Symbol)?,
+            (Node::Occurrence, 4) | (Node::Symbol, 3) => repair_text(field),
+            _ => false,
+        };
+    }
+    Ok(repaired)
+}
+
+/// Replaces half of a surrogate pair by U+FFFD, which is as long, and any other invalid byte by
+/// `?`. Returns whether it changed `text`.
+fn repair_text(text: &mut [u8]) -> bool {
+    let mut at = 0;
+    let mut repaired = false;
+    while let Err(error) = std::str::from_utf8(&text[at..]) {
+        repaired = true;
+        at += error.valid_up_to();
+        if let [0xed, 0xa0..=0xbf, 0x80..=0xbf, ..] = text[at..] {
+            text[at..at + 3].copy_from_slice("\u{fffd}".as_bytes());
+            at += 3;
+        } else {
+            text[at] = b'?';
+            at += 1;
+        }
+    }
+    repaired
+}
+
 type FieldSpan = (u64, std::ops::Range<usize>, std::ops::Range<usize>);
 
 /// The first top-level field of a message already accepted by `wire`: its number, the
@@ -1721,7 +1791,7 @@ fn lombok_marked(bytes: &[u8]) -> bool {
 /// definitions and the marked symbols), and each entry's generated parse, checked against
 /// what remains before it is parsed. Over it, the batch fails typed.
 fn capped_candidates(
-    bytes: &[u8],
+    bytes: &mut [u8],
     limits: &BatchLimits,
     cancel: &CancelFlag,
 ) -> Result<(BTreeSet<String>, u64), ScipCaptureError> {
@@ -1748,19 +1818,17 @@ fn capped_candidates(
             cancelled(cancel)?;
         }
         if number == 2 {
-            let entry = &bytes[payload.clone()];
+            let entry = &mut bytes[payload];
             entry_within_remaining(entry, Node::Occurrence, limits, live, cancel)?;
-            let o = types::Occurrence::parse_from_bytes(entry)
-                .map_err(|_| invalid("protobuf parse"))?;
+            let o = parse_unit::<types::Occurrence>(entry, Node::Occurrence)?;
             if o.symbol_roles & 1 != 0 && scip_java::may_own(&o.symbol) {
                 retain(o.symbol.len(), &mut live)?;
                 definitions.push(o.symbol);
             }
         } else if number == 3 {
-            let entry = &bytes[payload.clone()];
+            let entry = &mut bytes[payload];
             entry_within_remaining(entry, Node::Symbol, limits, live, cancel)?;
-            let s = types::SymbolInformation::parse_from_bytes(entry)
-                .map_err(|_| invalid("protobuf parse"))?;
+            let s = parse_unit::<types::SymbolInformation>(entry, Node::Symbol)?;
             if s.signature_documentation
                 .as_ref()
                 .is_some_and(|signature| scip_java::marked(&signature.text))
@@ -1862,8 +1930,7 @@ fn cap_document(
             raw,
             cancel,
         )?;
-        let o = types::Occurrence::parse_from_bytes(&bytes[payload])
-            .map_err(|_| invalid("protobuf parse"))?;
+        let o = parse_unit::<types::Occurrence>(&mut bytes[payload], Node::Occurrence)?;
         if let Some(values) = range_problem(artifact.module_roots, &o, language, path) {
             report_invalid_range(language, path, ordinal, values);
             cap = DocumentCap::InvalidRange;
@@ -1915,8 +1982,7 @@ fn cap_document(
                 held,
                 cancel,
             )?;
-            let mut o = types::Occurrence::parse_from_bytes(&bytes[payload])
-                .map_err(|_| invalid("protobuf parse"))?;
+            let mut o = parse_unit::<types::Occurrence>(&mut bytes[payload], Node::Occurrence)?;
             let mut skip = false;
             if let Some(java) = &mut java {
                 java.decode(&mut o)?;
@@ -1956,8 +2022,7 @@ fn cap_document(
                 cancelled(cancel)?;
             }
             entry_within_remaining(&bytes[payload.clone()], Node::Symbol, limits, held, cancel)?;
-            let s = types::SymbolInformation::parse_from_bytes(&bytes[payload])
-                .map_err(|_| invalid("protobuf parse"))?;
+            let s = parse_unit::<types::SymbolInformation>(&mut bytes[payload], Node::Symbol)?;
             symbol(&s, artifact.position_encoding, cancel, traversed, false)?;
             false
         } else {
@@ -2151,7 +2216,7 @@ impl<R: Read> ScipDecodeContinuation<R> {
                 .get_or_insert_with(types::Metadata::new)
                 .merge_from_bytes(&unit.bytes)
                 .map_err(|_| invalid("protobuf parse"))?,
-            3 => self.step_external_symbol(artifact, &unit, cancel)?,
+            3 => self.step_external_symbol(artifact, &mut unit, cancel)?,
             _ => self.step_document(
                 artifact, resolve, &mut unit, &budget, max_unit, limits, sink, cancel,
             )?,
@@ -2197,11 +2262,10 @@ impl<R: Read> ScipDecodeContinuation<R> {
     fn step_external_symbol(
         &mut self,
         artifact: &AuthenticatedArtifact<'_>,
-        unit: &UnitBuffer<'_>,
+        unit: &mut UnitBuffer<'_>,
         cancel: &CancelFlag,
     ) -> Result<(), ScipCaptureError> {
-        let s = types::SymbolInformation::parse_from_bytes(&unit.bytes)
-            .map_err(|_| invalid("protobuf parse"))?;
+        let s = parse_unit::<types::SymbolInformation>(&mut unit.bytes, Node::Symbol)?;
         self.traversed += 1;
         if self.traversed.is_multiple_of(1024) {
             cancelled(cancel)?;
@@ -2333,13 +2397,11 @@ impl<R: Read> ScipDecodeContinuation<R> {
                 &mut self.lost,
                 cancel,
             )?);
-            let d = types::Document::parse_from_bytes(&unit.bytes)
-                .map_err(|_| invalid("protobuf parse"))?;
+            let d = parse_unit::<types::Document>(&mut unit.bytes, Node::Document)?;
             unknown(&d.special_fields)?;
             (d, source)
         } else {
-            let mut d = types::Document::parse_from_bytes(&unit.bytes)
-                .map_err(|_| invalid("protobuf parse"))?;
+            let mut d = parse_unit::<types::Document>(&mut unit.bytes, Node::Document)?;
             unknown(&d.special_fields)?;
             if !valid_path(&d.relative_path) {
                 return Err(invalid("unlisted document"));
@@ -2382,8 +2444,7 @@ impl<R: Read> ScipDecodeContinuation<R> {
                     &mut self.lost,
                     cancel,
                 )?);
-                d = types::Document::parse_from_bytes(&unit.bytes)
-                    .map_err(|_| invalid("protobuf parse"))?;
+                d = parse_unit::<types::Document>(&mut unit.bytes, Node::Document)?;
             }
             (d, source)
         };
