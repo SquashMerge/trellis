@@ -173,8 +173,9 @@ fn may_export_in_value(text: &[u8]) -> bool {
 enum Exported {
     /// Not in an exported value.
     No,
-    /// At one. `plain`: the name itself is as good as an export of it.
-    Value { plain: bool },
+    /// At one. `plain`: the name itself is as good as an export of it. `all`: this is all that the
+    /// file exports, so an object's keys are the names of its exports.
+    Value { plain: bool, all: bool },
     /// Inside one.
     Inside,
 }
@@ -186,7 +187,8 @@ enum Exported {
 /// `export default wrap(function name() {})`. These don't count:
 ///
 /// - a plain `export default name`, which the type checker follows;
-/// - an export by the same name, as in `module.exports = { name }`: calls through it have the name;
+/// - an export by the same name, as in `exports.name = name` or `module.exports = { name }`: calls
+///   through it have the name. In `exports.run = { name }` the export is `run`;
 /// - a `name` that is only called, or anything in the body of a function or a class. What uses it
 ///   there is code of its own.
 ///
@@ -223,12 +225,12 @@ pub(crate) fn exported_in_value(
     while let Some((node, at)) = open.pop() {
         if is_value(node) {
             match at {
-                Exported::No | Exported::Value { plain: true } => continue,
-                Exported::Value { plain: false } | Exported::Inside => return Ok(true),
+                Exported::No | Exported::Value { plain: true, .. } => continue,
+                Exported::Value { plain: false, .. } | Exported::Inside => return Ok(true),
             }
         }
         let value = matches!(at, Exported::Value { .. });
-        // A callee that is only the name, which this doesn't export.
+        // What is only called here isn't exported.
         let mut called = None;
         match node.kind() {
             "arrow_function"
@@ -248,11 +250,17 @@ pub(crate) fn exported_in_value(
             "assignment_expression" | "augmented_assignment_expression" => {
                 let right = node.child_by_field_name("right");
                 let target = node.child_by_field_name("left");
-                let key = target.and_then(|target| export_target(target, text));
-                let at = match (at, key) {
+                let to = target.and_then(|target| export_target(target, text));
+                // The value is also that of the assignment around this one.
+                let (plain, all) = match at {
+                    Exported::Value { plain, all } => (plain, all),
+                    _ => (true, true),
+                };
+                let at = match (at, to) {
                     (Exported::Inside, _) | (Exported::No, None) => at,
-                    (_, key) => Exported::Value {
-                        plain: key == Some(Some(name)) && at != Exported::Value { plain: false },
+                    (_, to) => Exported::Value {
+                        plain: plain && to == Some(ExportTarget::Property(Some(name))),
+                        all: all && !matches!(to, Some(ExportTarget::Property(_))),
                     },
                 };
                 // An assignment can be in the target of another.
@@ -266,7 +274,10 @@ pub(crate) fn exported_in_value(
                 let default = node.child_by_field_name("value");
                 for part in node.named_children(&mut parts) {
                     let at = if assigned {
-                        Exported::Value { plain: false }
+                        Exported::Value {
+                            plain: false,
+                            all: true,
+                        }
                     } else if default == Some(part) {
                         // The type checker follows a name, not a function's own one.
                         let mut value = Some(part);
@@ -277,6 +288,7 @@ pub(crate) fn exported_in_value(
                         }
                         Exported::Value {
                             plain: value.is_some_and(is_name),
+                            all: false,
                         }
                     } else {
                         Exported::No
@@ -285,7 +297,7 @@ pub(crate) fn exported_in_value(
                 }
                 continue;
             }
-            "object" if value => {
+            "object" if matches!(at, Exported::Value { all: true, .. }) => {
                 let mut parts = node.walk();
                 open.extend(
                     node.named_children(&mut parts)
@@ -307,7 +319,7 @@ pub(crate) fn exported_in_value(
         let mut parts = node.walk();
         open.extend(
             node.named_children(&mut parts)
-                .filter(|part| !(is_name(*part) && Some(*part) == called))
+                .filter(|part| !(Some(*part) == called && unwrapped(*part).is_some_and(is_value)))
                 .map(|part| (part, at)),
         );
     }
@@ -330,9 +342,17 @@ fn key_name<'a>(key: Node<'_>, text: &'a [u8]) -> Option<&'a [u8]> {
     }
 }
 
-/// Whether an assignment to `target` exports: to `exports` or `module.exports`, or to a property
-/// of them, whose name it gives if the text says it.
-fn export_target<'a>(target: Node<'_>, text: &'a [u8]) -> Option<Option<&'a [u8]>> {
+/// What an assignment exports.
+#[derive(Clone, Copy, PartialEq)]
+enum ExportTarget<'a> {
+    /// `exports` or `module.exports`.
+    All,
+    /// A property of them, with its name if the text says it.
+    Property(Option<&'a [u8]>),
+}
+
+/// What an assignment to `target` exports, if anything.
+fn export_target<'a>(target: Node<'_>, text: &'a [u8]) -> Option<ExportTarget<'a>> {
     let is = |node: Node<'_>, name: &[u8]| {
         node.kind() == "identifier" && text.get(node.byte_range()) == Some(name)
     };
@@ -351,7 +371,7 @@ fn export_target<'a>(target: Node<'_>, text: &'a [u8]) -> Option<Option<&'a [u8]
         }
         last = last.or(Some(key));
     }
-    Some(last.flatten())
+    Some(last.map_or(ExportTarget::All, ExportTarget::Property))
 }
 
 /// `node` without parentheses and TypeScript's `as`, `satisfies` and `!`.
@@ -645,7 +665,6 @@ mod exported_tests {
         for (path, text) in [
             ("a.js", "export default f;"),
             ("a.js", "export { f as default, f as g };"),
-            ("a.js", "export default { a, f };"),
             ("a.js", "module.exports = { f: f, run: a };"),
             ("a.js", "exports.f = f;"),
             ("a.js", "export const g = wrap(f);"),
@@ -672,6 +691,76 @@ mod exported_tests {
             ("a.js", "export default lazy(() => f);"),
         ] {
             assert!(!found(path, text), "{text}");
+        }
+    }
+
+    /// Only a key of all the exports is the name of one: `exports.run = { f }` exports `run`.
+    #[test]
+    fn a_name_in_the_object_of_another_export_is_exported() {
+        for (text, exported) in [
+            ("exports.run = { f };", true),
+            ("exports.run = { f: f };", true),
+            ("exports.run = ({ f });", true),
+            ("exports['run'] = { f };", true),
+            ("exports[a] = { f };", true),
+            ("exports.f = { f };", true),
+            ("exports.default = { f };", true),
+            ("module.exports.run = { f };", true),
+            ("module.exports = { run: { f } };", true),
+            ("module.exports = { f: { f } };", true),
+            ("exports.run = module.exports = { f };", true),
+            ("module.exports = exports.run = { f };", true),
+            ("export default { f };", true),
+            ("export default { f: f };", true),
+            ("module.exports = { f };", false),
+            ("module.exports = { f: f };", false),
+            ("exports = module.exports = { f };", false),
+            ("module.exports = exports = { f };", false),
+            ("exports.run = { f: 1, a };", false),
+            // The value goes on through another name.
+            ("export const run = { f };", false),
+        ] {
+            for path in ["a.js", "a.ts"] {
+                assert_eq!(found(path, text), exported, "{path}: {text}");
+            }
+        }
+        assert!(found("a.ts", "export = { run: { f } };"));
+        assert!(!found("a.ts", "export = { f };"));
+    }
+
+    /// Parentheses and TypeScript's marks don't make a callee more than one.
+    #[test]
+    fn a_callee_in_parentheses_is_only_called() {
+        let both = ["a.js", "a.ts"];
+        let ts = ["a.ts"];
+        for (paths, text, exported) in [
+            (&both[..], "export default (f)(a);", false),
+            (&both, "export default ((f))(a);", false),
+            (&both, "export default (/* a */ f)(a);", false),
+            (&both, "export default new (f)(a);", false),
+            (&both, "export default new (f)();", false),
+            (&both, "module.exports = (f)(a);", false),
+            (&both, "module.exports = { run: (f)(a) };", false),
+            (&both, "export default (f)(a)(a);", false),
+            (&both, "module.exports = (function f() {})();", false),
+            (&ts, "export default (f as any)(a);", false),
+            (&ts, "export default f!(a);", false),
+            (&ts, "export default (f!)(a);", false),
+            (&ts, "export default (f satisfies A)(a);", false),
+            (&ts, "export default new (f as any)(a);", false),
+            (&both, "export default (f)(f);", true),
+            (&both, "export default ((f))((f));", true),
+            (&both, "export default new (f)(f);", true),
+            (&both, "export default (wrap(f))(a);", true),
+            (&both, "export default (a, f)(a);", true),
+            (&both, "export default (f).bind(a);", true),
+            (&ts, "export default (f as any)(f);", true),
+            (&ts, "export default f!(f);", true),
+            (&ts, "export default (f satisfies A)(f);", true),
+        ] {
+            for path in paths {
+                assert_eq!(found(path, text), exported, "{path}: {text}");
+            }
         }
     }
 
