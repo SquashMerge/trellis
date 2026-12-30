@@ -1,0 +1,10 @@
+{
+  "cases": [
+    {"fixture":"pathslot", "test":"pathslot_has_no_proven_target", "call":["app/use.ts","who"], "repeat":null},
+    {"fixture":"closure", "test":"closure_has_no_proven_target", "call":["app/use.ts","who"], "repeat":null},
+    {"fixture":"closure-workspace", "test":"closure_workspace_has_no_proven_target", "call":["app/use.ts","who"], "repeat":null},
+    {"fixture":"hoisting", "test":"hoisting_has_no_proven_target", "call":["app/use.ts","who"], "repeat":null},
+    {"fixture":"round3-paths", "test":"round3_paths_has_no_proven_target", "call":["app/use.ts","who"], "repeat":null},
+    {"fixture":"ignore", "test":"ignore_rechecked_by_capture_has_no_proven_target", "call":["app/use.ts","who"], "repeat":"reliedOn"}
+  ]
+}

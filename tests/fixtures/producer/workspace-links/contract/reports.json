@@ -1,0 +1,111 @@
+{
+  "reports": {
+    "v1": {
+      "version": 1,
+      "authored": "documents",
+      "tried": 1,
+      "configs": 1,
+      "nothingToAdd": 0,
+      "ran": [["packages/a", 1]],
+      "skipped": []
+    },
+    "v2-null": {
+      "version": 2,
+      "authored": "documents",
+      "tried": 1,
+      "configs": 1,
+      "nothingToAdd": 0,
+      "ran": [["packages/a", 1]],
+      "skipped": [],
+      "links": {
+        "bound": 0,
+        "refusedTotals": {},
+        "refused": [],
+        "projectsWithout": 0,
+        "reliedOn": [],
+        "withoutLinks": [],
+        "rejected": null
+      }
+    },
+    "v2-active": {
+      "version": 2,
+      "authored": "documents",
+      "tried": 1,
+      "configs": 1,
+      "nothingToAdd": 1,
+      "ran": [],
+      "skipped": [],
+      "links": {
+        "bound": 3,
+        "refusedTotals": {"imports": 3, "otherPackageMiss": 1},
+        "refused": [
+          ["imports", "#target", "scripts", 1],
+          ["imports", "#target", "src", 2],
+          ["otherPackageMiss", "@acme/b", "src", 1]
+        ],
+        "projectsWithout": 1,
+        "reliedOn": [
+          ["packages/b/.ts", "file"],
+          ["packages/b/index.web", "folder"],
+          ["packages/b/x_types.gen", "file"],
+          ["packages/b/x_types.gen", "folder"]
+        ],
+        "withoutLinks": ["packages/a"],
+        "rejected": null
+      }
+    },
+    "v2-identity": {
+      "version": 2,
+      "authored": "documents",
+      "tried": 0,
+      "configs": 0,
+      "nothingToAdd": 0,
+      "ran": [],
+      "skipped": [],
+      "links": {
+        "bound": 1,
+        "refusedTotals": {},
+        "refused": [],
+        "projectsWithout": 0,
+        "reliedOn": [["packages/b/.ts", "file"]],
+        "withoutLinks": [],
+        "rejected": "identity"
+      }
+    },
+    "v2-limit": {
+      "version": 2,
+      "authored": "documents",
+      "tried": 1,
+      "configs": 1,
+      "nothingToAdd": 0,
+      "ran": [["packages/a", 1]],
+      "skipped": [],
+      "links": {
+        "bound": 2,
+        "refusedTotals": {},
+        "refused": [],
+        "projectsWithout": 0,
+        "reliedOn": [],
+        "withoutLinks": [],
+        "rejected": "limit"
+      }
+    }
+  },
+  "retainedDecisions": [
+    {"project": "tsconfig.json", "folder": "src", "text": "@acme/b", "mode": "import", "outcome": "bound", "retained": true},
+    {"project": "tsconfig.json", "folder": "src", "text": "@acme/b", "mode": "import", "outcome": "bound", "retained": true},
+    {"project": "tsconfig.json", "folder": "src", "text": "@acme/b", "mode": "require", "outcome": "bound", "retained": true},
+    {"project": "packages/a/tsconfig.json", "folder": "packages/a/src", "text": "@acme/b", "mode": "import", "outcome": "bound", "retained": true},
+    {"project": "tsconfig.json", "folder": "scripts", "text": "#target", "mode": "import", "outcome": "imports", "retained": true},
+    {"project": "tsconfig.json", "folder": "src", "text": "#target", "mode": "import", "outcome": "imports", "retained": true},
+    {"project": "tsconfig.json", "folder": "src", "text": "#target", "mode": "require", "outcome": "imports", "retained": true},
+    {"project": "other/tsconfig.json", "folder": "src", "text": "@acme/b", "mode": "import", "outcome": "otherPackageMiss", "retained": true},
+    {"project": "packages/a/tsconfig.json", "folder": "packages/a/src", "text": "@acme/b/discarded", "mode": "import", "outcome": "bound", "retained": false},
+    {"project": "packages/a/tsconfig.json", "folder": "packages/a/src", "text": "#discarded", "mode": "import", "outcome": "imports", "retained": false}
+  ],
+  "countUnit": ["project", "folder", "text", "mode"],
+  "completeRejections": {
+    "v2-identity": {"exit": 0, "repeatWithoutLinks": true, "beforePackages": true},
+    "v2-limit": {"exit": 0, "repeatWithoutLinks": true, "emptyReliedOn": true}
+  }
+}

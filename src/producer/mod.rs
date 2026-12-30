@@ -39,6 +39,7 @@ pub mod settings;
 pub mod state;
 pub mod tsconfig;
 pub mod worktree;
+pub(crate) mod yarn_links;
 
 #[cfg(test)]
 mod approval_tests;

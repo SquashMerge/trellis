@@ -1756,3 +1756,69 @@ fn spawn_run(
 #[cfg(test)]
 #[path = "auto_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod workspace_link_wait_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn workspace_links_autorun_uses_2001_full_batch_waits() {
+        let producer = "scip-typescript";
+        let record: RunRecord = serde_json::from_value(json!({
+            "version":1, "runId":"19780000000000000000000000000000",
+            "producer":producer, "trustProfile":"restricted", "origin":"auto",
+            "planSha256":"0".repeat(64), "sourceRevision":"revision",
+            "state":"done", "outcome":"imported", "errorCode":null,
+            "daemon":{"pid":1,"startTime":0}, "process":null,"requestId":null,
+            "createdAt":1,"finishedAt":2,"diagnostics":null,"groupStatus":"empty",
+            "resident":super::super::worktree::LINK_BATCH_REASON,
+            "packageProjects":{"tried":0,"configs":0,"nothingToAdd":0,"ran":[],
+                "skipTotals":{},"skipped":[],
+                "batchReason":super::super::worktree::LINK_BATCH_REASON,
+                "workspaceLinks":{"bound":0,"projectsWithout":0,"refusedTotals":{},
+                    "refused":[],"withoutLinks":[]}}
+        }))
+        .unwrap();
+        let seeds = seed_from(&[record]);
+        assert_eq!(seeds[producer].fell_back, Some(true));
+        for (quiet, minimum) in [(2, 5), (90, 300)] {
+            let config = AutoConfig {
+                enabled: true,
+                resident: true,
+                quiet: Duration::from_secs(quiet),
+                min_interval: Duration::from_secs(minimum),
+                ..Default::default()
+            };
+            let mut restarted = OwnerState::seeded(seeds.clone(), 10, Intervals::default());
+            restarted.config = ConfigState::Valid(BTreeMap::from([(producer.to_owned(), config)]));
+            assert_eq!(restarted.cfg(producer), Some(config.without_server()));
+            let mut live = OwnerState::seeded(BTreeMap::new(), 10, Intervals::default());
+            live.config = restarted.config.clone();
+            let token = SupersedeToken::default();
+            token.note_resident(super::super::worktree::LINK_BATCH_REASON);
+            live.active = Some(Active {
+                producer: producer.into(),
+                basis: "revision".into(),
+                token: token.clone(),
+                supersede_requested: false,
+                prev_start: None,
+                approval: (String::new(), 0),
+                decided_at: 0,
+            });
+            assert!(live.apply(
+                Tagged {
+                    producer: producer.into(),
+                    token,
+                    outcome: LaunchOutcome::Finished {
+                        run_id: Some("kept".into()),
+                        outcome: AutoOutcome::Imported
+                    }
+                },
+                1,
+                Instant::now()
+            ));
+            assert_eq!(live.cfg(producer), restarted.cfg(producer));
+        }
+    }
+}
