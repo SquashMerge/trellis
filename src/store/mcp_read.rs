@@ -3167,15 +3167,7 @@ impl EvidenceResponse {
             ) else {
                 continue;
             };
-            let mut statement = match self.db.prepare(
-                "SELECT v.id,d.syntax_id,s.id,m.language,m.path,
-                        d.start_byte,d.end_byte,d.role
-                 FROM native_version_declarations d JOIN revision_documents m
-                   ON m.vid=d.vid AND m.revision_id=?1
-                 JOIN document_versions v ON v.vid=d.vid
-                 JOIN native_source_sets s ON s.id=?2
-                 WHERE m.language=?3 AND d.lookup_key=?4",
-            ) {
+            let mut statement = match self.db.prepare(OUTGOING_HINTS) {
                 Ok(statement) => statement,
                 Err(error) if optional_hint_interrupt(&error, &progress) => {
                     item.omitted = None;
@@ -4241,6 +4233,16 @@ impl EvidenceResponse {
         }))
     }
 }
+
+/// The declarations of a revision with the name a call is spelled with. #2065: `CROSS JOIN`
+/// makes SQLite start at the name; it would walk the files of the revision for every call.
+const OUTGOING_HINTS: &str = "SELECT v.id,d.syntax_id,s.id,m.language,m.path,
+        d.start_byte,d.end_byte,d.role
+    FROM native_version_declarations d CROSS JOIN revision_documents m
+      ON m.vid=d.vid AND m.revision_id=?1
+    JOIN document_versions v ON v.vid=d.vid
+    JOIN native_source_sets s ON s.id=?2
+    WHERE m.language=?3 AND d.lookup_key=?4";
 
 /// The selected same-name candidate relation of incoming calls, ranked.
 /// `?7` is a JSON array of caller document paths to keep, or null for all of them. `?3` and `?8`
@@ -6606,11 +6608,29 @@ pub(crate) mod explore_semantic_tests {
         }
         let ran = Cell::new(0_usize);
         let counter = std::ptr::from_ref(&ran).cast_mut().cast();
-        // SAFETY: only this thread uses the connection, and nothing runs on it after a panic here.
-        let handle = unsafe { db.handle() };
-        unsafe { rusqlite::ffi::sqlite3_progress_handler(handle, 1, Some(count), counter) };
+        /// Removes the handler, also when `read` panics.
+        struct Registered<'a>(&'a rusqlite::Connection);
+        impl Drop for Registered<'_> {
+            fn drop(&mut self) {
+                // SAFETY: only this thread uses the connection.
+                unsafe {
+                    rusqlite::ffi::sqlite3_progress_handler(
+                        self.0.handle(),
+                        0,
+                        None,
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+        }
+        // SAFETY: only this thread uses the connection, and `Registered` ends the registration
+        // before `ran` goes.
+        unsafe {
+            rusqlite::ffi::sqlite3_progress_handler(db.handle(), 1, Some(count), counter);
+        }
+        let registered = Registered(db);
         read();
-        unsafe { rusqlite::ffi::sqlite3_progress_handler(handle, 0, None, std::ptr::null_mut()) };
+        drop(registered);
         ran.get()
     }
 
@@ -6649,6 +6669,54 @@ pub(crate) mod explore_semantic_tests {
             instructions(&read.db, || {
                 assert!(reader.call(second).unwrap().unwrap().target_id.is_some());
             })
+        };
+        assert_eq!(work(4), work(60));
+    }
+
+    /// #2065: finding the declarations a call's name may mean takes as much work in a revision of
+    /// many files as in one of a few, and finds all of them.
+    #[test]
+    fn a_calls_name_hints_take_the_same_work_among_more_files() {
+        let work = |others: usize| {
+            let mut files = vec![
+                ("defs/one.rs".to_owned(), "fn Target() {}\n"),
+                ("defs/two.rs".to_owned(), "fn Target() {}\nfn Two() {}\n"),
+                ("src/caller.rs".to_owned(), "fn A() { Target(); }\n"),
+            ];
+            files.extend((0..others).map(|n| (format!("src/other_{n}.rs"), "fn O() {}\n")));
+            let files: Vec<_> = files.iter().map(|(path, text)| (&**path, *text)).collect();
+            let fixture = PublishedFixture::new(&files, &[("src/caller.rs", "defs/one.rs")]);
+            let read = fixture.store.evidence_response().unwrap();
+            let selected = read.selected(None).unwrap();
+            let call = &fixture.native.calls[0];
+            let rows = |sql: &str| {
+                let mut rows: Vec<(String, i64)> = read
+                    .db
+                    .prepare(sql)
+                    .unwrap()
+                    .query_map(
+                        params![
+                            selected.key,
+                            call.document.source_set_id,
+                            call.document.language,
+                            "Target"
+                        ],
+                        |row| Ok((row.get(4)?, row.get(5)?)),
+                    )
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                rows.sort();
+                rows
+            };
+            let mut found = Vec::new();
+            let ran = instructions(&read.db, || found = rows(OUTGOING_HINTS));
+            assert_eq!(
+                found,
+                [("defs/one.rs".to_owned(), 0), ("defs/two.rs".to_owned(), 0)]
+            );
+            assert_eq!(found, rows(&OUTGOING_HINTS.replace("CROSS JOIN", "JOIN")));
+            ran
         };
         assert_eq!(work(4), work(60));
     }
