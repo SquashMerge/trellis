@@ -25,10 +25,11 @@ one, because the program may run that file.
 **New reason `exportNotFollowed`.** It makes a list of `callers` `listed` if nothing makes it `gaps`.
 It means that a JavaScript or TypeScript file exports its own top-level declaration in another value,
 for example with `export default wrap(V)` or `module.exports = { run: V }`. Users of that value may not
-be listed. An export by the declaration's own name, such as `module.exports = { V }`, doesn't count,
-because calls through it still have that name. The reason needs no type checker evidence, has no number, and stands after
-`unverifiedInclude` and before `observedOnly`, on every page. It doesn't change `truncated`. If `paths`
-leave no file to search, `noFileSelected` takes its place.
+be listed. A plain `export default V` doesn't count, because the type checker follows it. Nor does an
+export by the declaration's own name, such as `module.exports = { V }`: calls through it still have
+that name. The reason needs no type checker evidence, has no number, and stands after
+`unverifiedInclude` and before `observedOnly`, on every page. It doesn't change `truncated`. If
+`paths` leave no file to search, `noFileSelected` takes its place.
 
 Trellis looks only at the text of the declaration's own file, and doesn't recognize every such export.
 It also doesn't look for `import('./v')` in other files. So a list can still say `complete` although
