@@ -169,6 +169,15 @@ async fn a_javascript_use_past_a_javascript_twin_proves_no_body() {
             "{name}: {section:#}"
         );
     }
+    let section = callers(&mut session, "shop/twin.ts::Box::constructor", json!({}));
+    assert_eq!(
+        matches(&section),
+        [
+            "shop/twin_js.js:3 call pointsHere",
+            "shop/twin_ts.ts:3 call boundHere",
+        ],
+        "{section:#}"
+    );
 }
 
 /// `App.tsx` uses what `wrap(View)` gives, which the type checker doesn't follow back to `View`.

@@ -158,9 +158,10 @@ pub(crate) fn exported_in_value(
                     .filter(|n| n.kind() == "assignment_expression");
                 values.extend(assignment.and_then(|assignment| {
                     let left = assignment.child_by_field_name("left")?;
-                    let exports = [&b"module.exports"[..], b"exports"]
-                        .iter()
-                        .any(|exports| text_of(left).starts_with(exports));
+                    let exports = [&b"module.exports"[..], b"exports"].iter().any(|exports| {
+                        let rest = text_of(left).strip_prefix(*exports);
+                        rest.is_some_and(|rest| matches!(rest.first(), None | Some(b'.' | b'[')))
+                    });
                     let right = assignment.child_by_field_name("right")?;
                     let same = has_name(left.child_by_field_name("property"));
                     exports.then_some((right, same))
@@ -448,6 +449,7 @@ mod exported_tests {
             ("a.js", "module.exports = f;"),
             ("a.js", "module.exports = { a, run: f };"),
             ("a.js", "module.exports.run = f;"),
+            ("a.js", "module.exports['run'] = wrap(f);"),
             ("a.js", "exports.run = f;"),
             ("a.js", "exports = module.exports = wrap(f);"),
         ] {
@@ -474,6 +476,7 @@ mod exported_tests {
             ("a.ts", "export default wrap(a as typeof f);"),
             ("a.js", "wrap(f); // exports"),
             ("a.js", "other.exports = f;"),
+            ("a.js", "exportsOf = wrap(f);"),
         ] {
             assert!(!found(path, text), "{text}");
         }
