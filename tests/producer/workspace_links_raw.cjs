@@ -1121,6 +1121,23 @@ function callTargets(result, tree) {
   return into;
 }
 
+/** #2058: an unresolved import stays unresolved if no default library is in the program. */
+function ambientWithoutLibrary() {
+  const types = ['Array<T>', 'Boolean', 'CallableFunction', 'Function', 'IArguments', 'NewableFunction', 'Number', 'Object', 'RegExp', 'String'];
+  const tree = {
+    'tsconfig.json': { compilerOptions: co }, 'a/package.json': { name: 'a' }, 'b/package.json': { name: 'b' },
+    'a/lib.d.ts': `/// <reference no-default-lib="true"/>\n${types.map((type) => `interface ${type} {}\n`).join('')}`,
+    'a/shims.d.ts': "declare module 'x' { export function f(): number; }\ndeclare module '*' { export function f(): number; }\n",
+    'b/use.ts': "import { f } from 'x';\nimport { f as other } from 'y';\nf(); other();\n",
+  };
+  const prepared = prepare('ambient-without-library', { tree, members: [], candidates: [], links: null });
+  const result = run(prepared, 'scoped', { generated: true });
+  success(result);
+  const got = callTargets(result, tree);
+  assert.equal(got['b/use.ts:3 f'] ?? null, null, 'no pattern catches it');
+  assert.equal(got['b/use.ts:3 other'], 'a/shims.d.ts', 'the pattern works for other names');
+}
+
 /** #2058: with the generated config, a block `declare module 'x'` applies in its own package. */
 function ambientModules() {
   const fixture = path.join(fixtures, '../../../resident-ts/ambient-modules');
@@ -1146,6 +1163,7 @@ function ambientModules() {
     'app/relative.ts:3 track': 'app/state/track.ts',
     'app/lib/cjs.js:1 track': null,
     'app/lib/use.ts:14 mocked': null,
+    'app/view.tsx:4 real': 'app/extra.ts',
     'app/lib/use.ts:14 rootOnly': null,
     'app/lib/use.ts:14 inTs': null,
     'app/lib/use.ts:14 star': null,
@@ -1188,7 +1206,7 @@ function ambientModules() {
 }
 
 const named = {
-  generated_project_scopes_ambient_modules: ambientModules,
+  generated_project_scopes_ambient_modules: () => { ambientModules(); ambientWithoutLibrary(); },
   strict_pinned_producer: () => { rows(['G01', 'B01']); rootFallbackRuntime(); },
   v2_bad_table_fails_before_output: badTables,
   v2_report_protocol_and_retained_counts: () => { nullAndV1(); counts(); },

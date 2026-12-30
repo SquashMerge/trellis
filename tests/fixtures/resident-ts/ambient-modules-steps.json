@@ -12,5 +12,8 @@
  {"name":"the other package's block is deleted","ops":[{"op":"delete","path":"packages/other/src/late.d.ts"}]},
  {"name":"the file that imports it again","ops":[{"op":"append","path":"app/user.ts","text":"// d\n"}]},
  {"name":"the package's own block is deleted","ops":[{"op":"delete","path":"app/late.d.ts"}]},
- {"name":"a call through a hidden file","ops":[{"op":"append","path":"app/main.ts","text":"// c\n"}]}
+ {"name":"a call through a hidden file","ops":[{"op":"append","path":"app/main.ts","text":"// c\n"}]},
+ {"name":"a file whose JSX implies an import","ops":[{"op":"append","path":"app/view.tsx","text":"// c\n"}]},
+ {"name":"the block for that import changes","ops":[{"op":"replace","path":"packages/help/src/modules.d.ts","from":"[name: string]: unknown","to":"[tag: string]: object"}]},
+ {"name":"that file again","ops":[{"op":"append","path":"app/view.tsx","text":"// d\n"}]}
 ]

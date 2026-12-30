@@ -414,6 +414,7 @@ function scopeAmbientModules(ts, program, root) {
     return packages.get(dir);
   };
   const blocks = new Map();
+  let script;
   for (const source of program.getSourceFiles()) {
     // `ambientModuleNames` lists only the blocks of declaration files.
     if (ts.isExternalModule(source)) continue;
@@ -422,6 +423,7 @@ function scopeAmbientModules(ts, program, root) {
       if (ts.isExternalModuleNameRelative(name.text)) continue;
       if (!blocks.has(name.text)) blocks.set(name.text, new Set());
       blocks.get(name.text).add(packageOf(path.dirname(source.fileName)));
+      script = source.fileName;
     }
   }
   const decisions = new Map();
@@ -429,15 +431,16 @@ function scopeAmbientModules(ts, program, root) {
   if (!blocks.size) return { decisions, marked };
   const resolve = program.getResolvedModule;
   // A file that isn't a module ends the lookup without a symbol. If nothing were found, the
-  // checker would go on to patterns such as `declare module '*'`.
-  const nothing = { resolvedModule: { resolvedFileName: ts.getDefaultLibFilePath(program.getCompilerOptions()),
-    extension: ts.Extension.Dts, isExternalLibraryImport: false } };
+  // checker would go on to patterns such as `declare module '*'`. A file that holds a block isn't
+  // a module, and it is always in the program.
+  const nothing = { resolvedModule: { resolvedFileName: script, extension: ts.Extension.Dts, isExternalLibraryImport: false } };
   for (const source of program.getSourceFiles()) {
     const own = packageOf(path.dirname(source.fileName));
     for (const literal of [...source.imports, ...source.moduleAugmentations.filter(ts.isStringLiteral)]) {
       const name = literal.text;
       const owners = blocks.get(name);
-      if (!owners) continue;
+      // The checker looks up an import that JSX implies by a name of its own.
+      if (!owners || ts.nodeIsSynthesized(literal)) continue;
       const mode = program.getModeForUsageLocation(source, literal);
       const found = resolve(source, name, mode)?.resolvedModule;
       const decision = owners.has(own) ? (owners.size === 1 && !found ? 'block' : 'none')
