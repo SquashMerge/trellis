@@ -1,9 +1,9 @@
 # Amendment (#2059): `callers` of a JavaScript or TypeScript variable
 
 - **Issue:** [#2059](https://github.com/SquashMerge/trellis/issues/2059)
-- **Owner ruling:** requested, for this text
+- **Owner ruling:** "Yes" to this text (owner, 2026-12-30)
 - **Date:** 2026-12-29
-- **Ratification:** proposed, not to be merged before the owner approves this text
+- **Ratification:** ratified under the owner's ruling above
 - **Amends:** [#1966 rows](1966-uses-in-callers.md#rows), [#1972 the reasons](1972-call-list-status.md#the-reasons), [#2016](../contract-v1/2016-const-functions.md#amendment-2016-a-call-to-a-const-that-holds-a-function)
 
 **Uses of a variable.** `callers` now also lists `use` rows for any JavaScript or TypeScript
