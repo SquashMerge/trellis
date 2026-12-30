@@ -17,8 +17,9 @@ its evidence depends on.
 
 - **It means** that this use isn't in `use` rows or counts, and that Trellis doesn't know whether it
   is still there.
-- **Calls by the target's own name don't count.** Trellis finds them again in the current text, so
-  they are still in the list if they are still there.
+- **Native calls that `callers` finds by name don't count** (for a JavaScript or TypeScript
+  constructor, `new` calls by its class's name too). Trellis finds them again in the current text,
+  so they are still in the list if they are still there.
 - **It is** on every page, in compact and full answers, except with `notListed`. It has no count.
 - **It goes away** once the evidence for the file can be used again, when the file is renamed or
   deleted, and at the latest with the next imported type checker run. If that run doesn't cover the
