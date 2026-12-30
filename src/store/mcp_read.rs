@@ -4263,18 +4263,18 @@ const OUTGOING_HINTS: &str = "SELECT v.id,d.syntax_id,s.id,m.language,m.path,
     WHERE m.language=?3 AND d.lookup_key=?4";
 
 /// Every file of the languages `?2` and `?3` (null for none) in a revision, with what a callers'
-/// search checks and counts, in path order. `+` keeps SQLite on the index that has this order.
+/// search checks and counts. The order is that of the primary key, so SQLite does not sort.
 const INCOMING_FILES: &str = "SELECT m.language,m.path,r.source_set_id,d.vid IS NOT NULL,
         m.coverage_requested,m.coverage_selected,m.coverage_state,m.coverage_diagnostic
     FROM revision_documents m LEFT JOIN native_revisions r ON r.id=m.revision_id
     LEFT JOIN document_versions d ON d.vid=m.vid AND d.language=m.language AND d.path=m.path
-    WHERE m.revision_id=?1 AND +m.language IN (?2,?3) ORDER BY m.path";
+    WHERE m.revision_id=?1 AND m.language IN (?2,?3) ORDER BY m.language,m.path";
 
 /// The coverage roles of the files that [`INCOMING_FILES`] reads, file by file.
 const INCOMING_FILE_ROLES: &str = "SELECT c.vid,c.role_kind,c.role,c.ordinal
     FROM revision_documents m CROSS JOIN native_version_coverage_roles c ON c.vid=m.vid
-    WHERE m.revision_id=?1 AND +m.language IN (?2,?3)
-    ORDER BY m.path,m.language,c.role_kind,c.ordinal";
+    WHERE m.revision_id=?1 AND m.language IN (?2,?3)
+    ORDER BY m.language,m.path,c.role_kind,c.ordinal";
 
 /// How many declarations of the searched files have one of the names `?4` and `?5`. It starts at
 /// the names, not at the files.
@@ -8987,7 +8987,7 @@ pub(crate) mod find_scope_tests {
         indexed(&files)
     }
 
-    fn indexed(
+    pub(crate) fn indexed(
         files: &[(String, String)],
     ) -> (tempfile::TempDir, tempfile::TempDir, Store, IndexPin) {
         let state = tempfile::tempdir().unwrap();
@@ -9274,6 +9274,47 @@ pub(crate) mod find_scope_tests {
             .map(|found| found.relation))
     }
 
+    fn document_key(
+        store: &Store,
+        language: &str,
+        path: &str,
+    ) -> crate::native_records::DocumentKey {
+        let source_set_id = store
+            .cache_write()
+            .unwrap()
+            .query_row("SELECT id FROM native_source_sets", [], |row| row.get(0))
+            .unwrap();
+        crate::native_records::DocumentKey {
+            source_set_id,
+            language: language.to_owned(),
+            path: path.to_owned(),
+        }
+    }
+
+    /// The counts of the scan and of its file-by-file reference, or the error of both.
+    fn compare(
+        read: &EvidenceResponse,
+        selected: &ReadRevision,
+        target: &crate::native_records::DocumentKey,
+        sources: Option<&BTreeSet<crate::native_records::DocumentKey>>,
+        what: &str,
+    ) -> std::result::Result<[[u64; 5]; 5], String> {
+        let old = incoming_scope_by_file(read, selected, target, sources);
+        let new = read.mcp_incoming_scope(selected, target, sources, &mut || Ok(()));
+        match (old, new) {
+            (Ok(old), Ok(new)) => {
+                assert_eq!(new, old, "{what}");
+                Ok(new)
+            }
+            (Err(old), Err(new)) => {
+                assert!(new.is::<SelectedIntegrity>(), "{what}: {new:#}");
+                assert_eq!(new.to_string(), old.to_string(), "{what}");
+                Err(new.to_string())
+            }
+            (old, new) => panic!("{what}: {old:?} became {new:?}"),
+        }
+    }
+
     /// #2065: the pass over all files counts what the previous file-by-file one counted, and
     /// ends with the same error for a defect in any searched file, with a caller or without.
     #[test]
@@ -9313,7 +9354,7 @@ pub(crate) mod find_scope_tests {
             ),
             (
                 "version of another language",
-                format!("UPDATE document_versions SET language='python' WHERE {vid}"),
+                format!("UPDATE document_versions SET language='rust' WHERE {vid}"),
                 false,
             ),
             (
@@ -9336,19 +9377,33 @@ pub(crate) mod find_scope_tests {
                 false,
             ),
             (
+                "role gap in the middle",
+                format!(
+                    "UPDATE native_version_coverage_roles SET ordinal=2 WHERE role_kind='supported' AND ordinal=1 AND {vid}"
+                ),
+                false,
+            ),
+            (
                 "another source set",
                 "UPDATE native_revisions SET source_set_id='elsewhere'".to_owned(),
                 false,
             ),
         ];
-        for path in ["calls.js", "quiet.ts"] {
+        // Python is searched alone, JavaScript and TypeScript together.
+        for (path, language) in [
+            ("calls.js", "javascript"),
+            ("quiet.ts", "typescript"),
+            ("other.py", "python"),
+        ] {
             for (what, sql, valid) in &changes {
                 let (_state, _workspace, store, _) = callers(1);
-                let source_set_id: String = store
-                    .cache_write()
-                    .unwrap()
-                    .query_row("SELECT id FROM native_source_sets", [], |row| row.get(0))
-                    .unwrap();
+                let [js, py] = [("javascript", "target.js"), ("python", "other.py")]
+                    .map(|(language, path)| document_key(&store, language, path));
+                let some = BTreeSet::from([
+                    document_key(&store, "typescript", "calls.ts"),
+                    document_key(&store, "javascript", "quiet.js"),
+                    document_key(&store, language, path),
+                ]);
                 // Selecting a revision also finds some of these defects. The scan must find each
                 // one itself, so the revision is selected before the damage.
                 let selected = store.evidence_response().unwrap().selected(None).unwrap();
@@ -9356,38 +9411,114 @@ pub(crate) mod find_scope_tests {
                     damage(&store, &sql.replace("PATH", path));
                 }
                 let read = store.evidence_response().unwrap();
-                let key = |path: &str| crate::native_records::DocumentKey {
-                    source_set_id: source_set_id.clone(),
-                    language: if path.ends_with("ts") {
-                        "typescript"
-                    } else {
-                        "javascript"
-                    }
-                    .to_owned(),
-                    path: path.to_owned(),
-                };
-                let some = BTreeSet::from([key("calls.ts"), key("quiet.js"), key(path)]);
-                for sources in [None, Some(&some)] {
-                    let old = incoming_scope_by_file(&read, &selected, &key("target.js"), sources);
-                    let new =
-                        read.mcp_incoming_scope(&selected, &key("target.js"), sources, &mut || {
-                            Ok(())
-                        });
-                    match (old, new) {
-                        (Ok(old), Ok(new)) => {
-                            assert!(*valid, "{what} in {path}");
-                            assert_eq!(new, old, "{what} in {path}");
-                            assert!(new[..].iter().flatten().sum::<u64>() > 0);
+                for (target, searched) in [(&js, path != "other.py"), (&py, path == "other.py")] {
+                    let everywhere = *what == "another source set";
+                    for sources in [None, Some(&some)] {
+                        let what = format!("{what} in {path}, target in {}", target.path);
+                        let found = compare(&read, &selected, target, sources, &what);
+                        assert_eq!(
+                            found.is_ok(),
+                            *valid || !(searched || everywhere),
+                            "{what}: {found:?}"
+                        );
+                        if let (Ok(counts), None) = (&found, sources) {
+                            // Column 0 counts the files that 1 to 3 count again.
+                            let files: u64 = counts.iter().flat_map(|row| &row[1..]).sum();
+                            assert_eq!(files, if target.path == "other.py" { 1 } else { 7 });
                         }
-                        (Err(old), Err(new)) => {
-                            assert!(!valid, "{what} in {path}: {new:#}");
-                            assert!(new.is::<SelectedIntegrity>(), "{what} in {path}: {new:#}");
-                            assert_eq!(new.to_string(), old.to_string(), "{what} in {path}");
-                        }
-                        (old, new) => panic!("{what} in {path}: {old:?} became {new:?}"),
                     }
                 }
             }
+        }
+    }
+
+    /// The scan and its reference agree when one path is a file in two languages, and after
+    /// edits, when an older revision still has the versions that were replaced.
+    #[test]
+    fn a_callers_scope_matches_for_a_shared_path_and_after_edits() {
+        let (_state, _workspace, store, _) = callers(1);
+        // An older revision, whose version of `quiet.ts` is damaged: no scan of the current one
+        // may look at it.
+        damage(
+            &store,
+            "INSERT INTO revision_documents SELECT 'older',language,path,vid+1000,gid,cid,capture_stat,
+             0,1,'complete',NULL,ordinal,class_complete FROM revision_documents",
+        );
+        let target = document_key(&store, "javascript", "target.js");
+        let some = BTreeSet::from([
+            document_key(&store, "typescript", "calls.js"),
+            document_key(&store, "typescript", "quiet.ts"),
+        ]);
+        let check = |what: &str| {
+            let read = store.evidence_response().unwrap();
+            let selected = read.selected(None).unwrap();
+            for (sources, files) in [(None, 7), (Some(&some), 2)] {
+                let counts = compare(&read, &selected, &target, sources, what).unwrap();
+                assert_eq!(counts.iter().flat_map(|row| &row[1..]).sum::<u64>(), files);
+            }
+        };
+        for table in ["revision_documents", "document_versions"] {
+            damage(
+                &store,
+                &format!("UPDATE {table} SET path='calls.js' WHERE path='calls.ts'"),
+            );
+        }
+        check("one path in two languages");
+
+        let (_state, workspace, store, first) = callers(1);
+        let edit = |text: &str| {
+            std::fs::write(workspace.path().join("quiet.ts"), text).unwrap();
+            crate::index_coordinator::reconcile_workspace(
+                &store,
+                &IndexOptions::new(workspace.path().to_owned()),
+                &Arc::new(AtomicBool::new(false)),
+                |_| {},
+            )
+            .unwrap()
+            .0
+        };
+        let second = edit("function target() {}\nfunction more() {}\n");
+        let third = edit("function target() {}\nfunction another() {}\n");
+        assert!(first != second && second != third);
+        let read = store.evidence_response().unwrap();
+        let selected = read.selected(None).unwrap();
+        let target = document_key(&store, "javascript", "target.js");
+        let some = BTreeSet::from([document_key(&store, "typescript", "quiet.ts")]);
+        for sources in [None, Some(&some)] {
+            compare(&read, &selected, &target, sources, "after two edits").unwrap();
+        }
+        // The whole search: all callers, and those of one file.
+        let found = incoming(&read, third).unwrap().unwrap();
+        assert_eq!(found.calls.len(), 2);
+        let only = BTreeSet::from([document_key(&store, "typescript", "calls.ts")]);
+        let id = &found.selected.selected.declaration.syntax_id;
+        let found = read
+            .mcp_native_incoming(id, Some(third), None, Some(&only), &mut || Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.relation.calls.len(), 1);
+        assert_eq!(found.relation.calls[0].coverage.document_path, "calls.ts");
+    }
+
+    /// Both statements search the index for the languages and do not sort.
+    #[test]
+    fn a_callers_scope_reads_only_the_searched_languages() {
+        let (_state, _workspace, store, _) = callers(0);
+        let read = store.evidence_response().unwrap();
+        for sql in [INCOMING_FILES, INCOMING_FILE_ROLES] {
+            let plan = read
+                .db
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(params!["r", "rust", None::<String>], |row| {
+                    row.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join("\n");
+            assert!(plan.contains("(revision_id=? AND language=?)"), "{plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
         }
     }
 
@@ -9408,6 +9539,50 @@ pub(crate) mod find_scope_tests {
         }
     }
 
+    /// The count of same-name declarations covers the files with usable coverage, and only those
+    /// of the selected revision: `target.js` and `quiet.ts` declare the name, `other.py` is of
+    /// another language.
+    #[test]
+    fn a_callers_search_counts_the_name_in_usable_files_of_its_revision() {
+        let count = |store: &Store, pin| {
+            let read = store.evidence_response().unwrap();
+            incoming(&read, pin)
+                .unwrap()
+                .unwrap()
+                .same_name_declarations
+        };
+        let (_state, _workspace, store, pin) = callers(0);
+        assert_eq!(count(&store, pin), 2);
+        damage(
+            &store,
+            "INSERT INTO revision_documents SELECT 'another',language,path,vid,gid,cid,capture_stat,
+             coverage_requested,coverage_selected,coverage_state,coverage_diagnostic,ordinal,
+             class_complete FROM revision_documents WHERE path='quiet.ts'",
+        );
+        assert_eq!(count(&store, pin), 2);
+        damage(
+            &store,
+            "UPDATE revision_documents SET coverage_state='failed',coverage_diagnostic='x' WHERE path='quiet.ts'",
+        );
+        assert_eq!(count(&store, pin), 1);
+
+        let (_state, workspace, store, old) = callers(0);
+        std::fs::write(
+            workspace.path().join("quiet.ts"),
+            "function target() {}\nfunction more() {}\n",
+        )
+        .unwrap();
+        let (pin, _) = crate::index_coordinator::reconcile_workspace(
+            &store,
+            &IndexOptions::new(workspace.path().to_owned()),
+            &Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .unwrap();
+        assert_ne!(pin, old);
+        assert_eq!(count(&store, pin), 2);
+    }
+
     /// #2065: a callers' search runs as many statements among many files as among a few, and
     /// asks for its deadline while it reads them.
     #[test]
@@ -9419,18 +9594,26 @@ pub(crate) mod find_scope_tests {
             assert_eq!(found.calls.len(), 2);
             assert_eq!(found.same_name_declarations, 2);
             let selected = read.selected(None).unwrap();
-            let mut left = 3;
-            let stopped = read.mcp_incoming_scope(
-                &selected,
-                &found.selected.selected.declaration.document,
-                None,
-                &mut || {
+            let document = &found.selected.selected.declaration.document;
+            let mut asked = 0;
+            read.mcp_incoming_scope(&selected, document, None, &mut || {
+                asked += 1;
+                Ok(())
+            })
+            .unwrap();
+            // The deadline is asked for with each file, and then with each of their roles.
+            let files = 5 + 2 * others;
+            assert!(asked > files + 2, "{asked}");
+            for last in [2, files + 2] {
+                let mut left = last;
+                let stopped = read.mcp_incoming_scope(&selected, document, None, &mut || {
                     left -= 1;
                     ensure!(left > 0, "deadline_exceeded: test");
                     Ok(())
-                },
-            );
-            assert!(stopped.unwrap_err().to_string().contains("deadline"));
+                });
+                assert!(stopped.unwrap_err().to_string().contains("deadline"));
+                assert_eq!(left, 0);
+            }
             ran
         };
         assert_eq!(measure(0), measure(20));

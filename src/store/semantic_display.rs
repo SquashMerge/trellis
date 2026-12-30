@@ -4593,6 +4593,146 @@ mod projection_tests {
         assert_eq!(compare(&db, 2, "producer"), Ok(4));
     }
 
+    /// The finished overview of two languages with a producer each: fresh, and when the revision
+    /// reads its documents from an older one. The status, which reads file by file, has the same
+    /// site counts and documents.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn the_overview_counts_each_language_at_its_own_basis() {
+        use crate::model::SemanticStatus;
+        let js = "function f() { f(); f(); }\n";
+        let files = [
+            ("a.js", js),
+            ("b.js", js),
+            ("c.js", js),
+            ("a.py", "def f():\n    f()\n"),
+            ("b.py", "def f():\n    f()\n"),
+        ]
+        .map(|(path, text)| (path.to_owned(), text.to_owned()));
+        let (_state, _workspace, store, pin) = mcp_read::find_scope_tests::indexed(&files);
+        let key = semantic_pin_key(pin);
+        let change = |sql: &[&str]| {
+            let db = store.cache_write().unwrap();
+            db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            for sql in sql {
+                let sql = sql
+                    .replace("HEAD", &key)
+                    .replace("OLD", "pin:v1:11111111-1111-4111-8111-111111111111:1");
+                assert!(db.execute(&sql, []).unwrap() >= 1, "{sql}");
+            }
+            db.pragma_update(None, "foreign_keys", "ON").unwrap();
+        };
+        // By language: producer, tier counts, freshness, bound, unresolved and skipped sites,
+        // and the documents of an older basis.
+        let overview = || {
+            let response = store.evidence_response().unwrap();
+            let tiers = response.mcp_language_tiers().unwrap();
+            let status = response.status().unwrap();
+            [("javascript", "js"), ("python", "py")].map(|(language, producer)| {
+                let at = MCP_LANGUAGES
+                    .iter()
+                    .position(|name| *name == language)
+                    .unwrap();
+                let tier = &tiers[at];
+                let row = status
+                    .semantic_languages
+                    .iter()
+                    .find(|row| row.language == language)
+                    .unwrap();
+                assert_eq!(tier.producer_id.as_deref(), Some(producer));
+                assert_eq!(tier.sites, row.sites, "{language}");
+                assert_eq!(
+                    format!("{:?}", tier.documents),
+                    format!("{:?}", row.documents)
+                );
+                (
+                    tier.counts,
+                    tier.freshness,
+                    [
+                        tier.sites.bound,
+                        tier.sites.unresolved,
+                        tier.sites.opaque_skips.macro_invocation,
+                    ],
+                    tier.documents
+                        .iter()
+                        .map(|d| (d.path.clone(), d.projection.semantic_status))
+                        .collect::<Vec<_>>(),
+                )
+            })
+        };
+        change(&[
+            "INSERT INTO semantic_producers VALUES('js','1',hex(zeroblob(32)),'semantic','utf8','executable'),('py','1',hex(zeroblob(32)),'semantic','utf8','executable')",
+            "INSERT INTO semantic_producer_languages VALUES('js','1','javascript',0),('py','1','python',0)",
+            "INSERT INTO semantic_revision_producers(revision_id,id,version,context_mode) VALUES('HEAD','js','1','fullCaptured'),('HEAD','py','1','fullCaptured')",
+            "INSERT INTO semantic_payloads(payload_id,producer_id,producer_version,language,path,version_id,bound_calls,unresolved_calls) VALUES
+             (1,'js','1','javascript','a.js','v',2,0),(2,'js','1','javascript','b.js','v',1,1),
+             (3,'py','1','python','a.py','v',1,0),(4,'py','1','python','b.py','v',0,1)",
+            "INSERT INTO semantic_coverage VALUES
+             (1,'HEAD','js','1','javascript','a.js',1,1,'complete',NULL,1),
+             (2,'HEAD','js','1','javascript','b.js',1,1,'partial','x',2),
+             (3,'HEAD','js','1','javascript','c.js',1,0,'omitted','x',NULL),
+             (4,'HEAD','py','1','python','a.py',1,1,'complete',NULL,3),
+             (5,'HEAD','py','1','python','b.py',1,1,'complete',NULL,4)",
+            "INSERT INTO semantic_coverage_reasons(payload_id,tuple_id,macro_invocation,attribute_item,macro_definition,other,capped,omitted,captured_diagnostics) VALUES(2,NULL,3,0,0,0,0,0,0)",
+        ]);
+        assert_eq!(
+            overview(),
+            [
+                ([2, 1, 1, 0, 1], "fresh", [3, 1, 3], vec![]),
+                ([2, 2, 0, 0, 0], "fresh", [1, 1, 0], vec![]),
+            ]
+        );
+        // JavaScript's evidence stays at an older revision and `a.js` needs it again. Python's is
+        // current, so it has no older basis.
+        change(&[
+            "INSERT INTO native_revisions SELECT 'OLD',source_set_id,toolchain_hash,config_hash,dependency_hash,'older',source_inventory,dependency_observations,retained_toolchain,retained_config,retained_dependencies,reconcile_options,class_warnings,class_truncated,graph_stats,graph_diagnostics,published_index_revision FROM native_revisions WHERE id='HEAD'",
+            "INSERT INTO semantic_revision_producers(revision_id,id,version,context_mode) VALUES('OLD','js','1','fullCaptured'),('OLD','py','1','fullCaptured')",
+            "UPDATE semantic_coverage SET revision_id='OLD' WHERE producer_id='js'",
+            "INSERT INTO semantic_projection_origins VALUES('HEAD','js','OLD')",
+            "INSERT INTO semantic_projection_documents VALUES
+             ('HEAD','js','javascript','a.js',1),('HEAD','js','javascript','b.js',0),('HEAD','js','javascript','c.js',0)",
+        ]);
+        let [older, again] = [SemanticStatus::OlderBasis, SemanticStatus::NeedsReimport];
+        let documents = |found: &[(&str, SemanticStatus)]| {
+            found
+                .iter()
+                .map(|(path, status)| ((*path).to_owned(), *status))
+                .collect::<Vec<_>>()
+        };
+        let javascript = (
+            [1, 0, 1, 0, 1],
+            "possiblyStale",
+            [1, 1, 3],
+            documents(&[("a.js", again), ("b.js", older), ("c.js", older)]),
+        );
+        assert_eq!(
+            overview(),
+            [
+                javascript.clone(),
+                ([2, 2, 0, 0, 0], "fresh", [1, 1, 0], vec![]),
+            ]
+        );
+        // Now Python's stays there too, and `b.py` needs it again.
+        change(&[
+            "UPDATE semantic_coverage SET revision_id='OLD' WHERE producer_id='py'",
+            "INSERT INTO semantic_projection_origins VALUES('HEAD','py','OLD')",
+            "INSERT INTO semantic_projection_documents VALUES('HEAD','py','python','a.py',0),('HEAD','py','python','b.py',1)",
+        ]);
+        assert_eq!(
+            overview(),
+            [
+                javascript,
+                (
+                    [1, 1, 0, 0, 0],
+                    "possiblyStale",
+                    [1, 0, 0],
+                    documents(&[("a.py", older), ("b.py", again)]),
+                ),
+            ]
+        );
+    }
+
+    #[cfg(feature = "test-support")]
     #[test]
     fn a_revisions_projections_take_no_statement_for_each_document() {
         let measure = |more: i64| {
