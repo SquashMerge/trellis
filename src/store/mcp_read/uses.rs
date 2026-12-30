@@ -85,11 +85,9 @@ fn places_sql() -> String {
     )
 }
 
-/// The settled uses of the declaration `?3` in the files `?4`, by the evidence that
-/// the revision `?1` selects, as it was imported: at the first revision that selects the same
-/// batch. Retention keeps that one as long as the head selects the batch. They are
-/// without the calls by the name `?7`, which the callers by name have if they are still there. A
-/// call by the class name `?8` of a constructor comes with the text before that name.
+/// The settled uses of the declaration `?3` in the files `?4`, by the evidence that the revision
+/// `?1` selects, as it was imported: at the first revision that selects the same batch. Retention
+/// keeps that one as long as the head selects the batch.
 fn left_out_sql() -> String {
     format!(
         "WITH imported AS MATERIALIZED (
@@ -101,11 +99,7 @@ fn left_out_sql() -> String {
             FROM json_each(?2) producer
             CROSS JOIN semantic_revision_raw_selections s
               ON s.revision_id=?1 AND s.producer_id=producer.value)
-        SELECT (SELECT substr(v.source_bytes,n.start_byte+1,n.callee_start-n.start_byte)
-                FROM native_version_calls n JOIN document_versions v ON v.vid=n.vid
-                WHERE n.vid=d.vid AND n.owner_syntax_id=r.owner_id
-                  AND n.callee_start=r.start_byte AND n.callee_end=r.end_byte
-                  AND +n.callee_lookup_key=?8)
+        SELECT d.vid,r.owner_id,r.start_byte,r.end_byte
         FROM json_each(?4) file
         CROSS JOIN imported i ON i.language=json_extract(file.value,'$[0]')
         CROSS JOIN semantic_coverage c ON c.revision_id=i.revision_id
@@ -115,11 +109,7 @@ fn left_out_sql() -> String {
           ON r.declared_internal_syntax_id=?3 AND r.payload_id=c.payload_id
         CROSS JOIN revision_documents d ON d.revision_id=c.revision_id
           AND d.language=c.language AND d.path=c.path
-        WHERE {SETTLED_USE}
-          AND NOT EXISTS (SELECT 1 FROM native_version_calls n
-            WHERE n.vid=d.vid AND n.owner_syntax_id=r.owner_id
-              AND n.callee_start=r.start_byte AND n.callee_end=r.end_byte
-              AND +n.callee_lookup_key=?7)"
+        WHERE {SETTLED_USE}"
     )
 }
 
@@ -323,7 +313,14 @@ impl EvidenceResponse {
             uses.too_many = true;
             return Ok(uses);
         }
-        uses.left_out = self.left_out(selected, &producers, subject, &native.names, &unusable)?;
+        uses.left_out = self.left_out(
+            selected,
+            &producers,
+            subject,
+            &native.names,
+            &unusable,
+            check,
+        )?;
         let mut found = Vec::new();
         for place in places {
             check()?;
@@ -385,6 +382,7 @@ impl EvidenceResponse {
         subject: &Declaration,
         names: &[String],
         unusable: &BTreeSet<&DocumentKey>,
+        check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<bool> {
         if unusable.is_empty() {
             return Ok(false);
@@ -400,18 +398,64 @@ impl EvidenceResponse {
             self.used_id(subject)?,
             serde_json::to_string(&files)?,
             subject.document.language,
-            subject.document.path,
-            names.first(),
-            names.get(1)
+            subject.document.path
         ])?;
+        // As for the listed uses, each function's calls are read once, and each file's text.
+        let mut listed: BTreeMap<(i64, Vec<u8>), BTreeSet<(i64, i64)>> = BTreeMap::new();
+        let mut text = None;
         while let Some(row) = uses.next()? {
-            // By the class's name, the callers have a `new` call only (#2006).
-            let before: Option<Vec<u8>> = row.get(0)?;
-            if before.is_none_or(|before| is_new(&before) == NewCall::No) {
+            check()?;
+            let owner = (row.get(0)?, row.get(1)?);
+            if !listed.contains_key(&owner) {
+                let calls = self.calls_by_name(&owner, names, &mut text, check)?;
+                listed.insert(owner.clone(), calls);
+            }
+            if !listed[&owner].contains(&(row.get(2)?, row.get(3)?)) {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// The places of the names in the function `owner`, of a file's version, whose calls the
+    /// callers by `names` list: by the first any call, and by the second, a constructor's class,
+    /// a `new` call (#2006). `text` keeps the version's text for the next function.
+    fn calls_by_name(
+        &self,
+        (vid, owner): &(i64, Vec<u8>),
+        names: &[String],
+        text: &mut Option<(i64, Vec<u8>)>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<BTreeSet<(i64, i64)>> {
+        let mut statement = self.db.prepare_cached(
+            "SELECT callee_start,callee_end,start_byte,callee_lookup_key=?3
+             FROM native_version_calls
+             WHERE vid=?1 AND owner_syntax_id=?2 AND callee_start IS NOT NULL
+               AND +callee_lookup_key IN (?3,?4)",
+        )?;
+        let mut calls = statement.query(params![vid, owner, names.first(), names.get(1)])?;
+        let mut places = BTreeSet::new();
+        while let Some(call) = calls.next()? {
+            check()?;
+            let (start, end) = (call.get(0)?, call.get(1)?);
+            if !call.get::<_, bool>(3)? {
+                if text.as_ref().is_none_or(|(of, _)| of != vid) {
+                    let sql = "SELECT source_bytes FROM document_versions WHERE vid=?1";
+                    let mut statement = self.db.prepare_cached(sql)?;
+                    *text = Some((*vid, statement.query_row([vid], |row| row.get(0))?));
+                }
+                let before = usize::try_from(call.get::<_, i64>(2)?)?..usize::try_from(start)?;
+                let before = text.as_ref().and_then(|(_, text)| text.get(before));
+                let before = before.ok_or_else(|| {
+                    self.corrupt_evidence("store_unavailable: earlier call outside its source")
+                })?;
+                if is_new(before) == NewCall::No {
+                    continue;
+                }
+            }
+            places.insert((start, end));
+        }
+        Ok(places)
     }
 
     /// The stored form of the syntax ID that the uses of `subject` name.

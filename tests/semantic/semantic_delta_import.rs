@@ -1803,9 +1803,18 @@ async fn only_calls_that_are_listed_by_name_are_not_left_out() {
         ("grouped", "(grouped)()", true),
         ("tagged", "tagged`x`", false),
         ("bound", "bound.call(1)", true),
+        // A constructor's callers by its class's name are the `new` calls (#2006).
+        ("Created", "new Created()", false),
+        ("Plain", "Plain()", true),
     ];
+    let is_class = |name: &str| name.starts_with(char::is_uppercase);
     let files = forms.map(|(name, form, _)| {
-        let text = format!("function {name}(){{ }}\nfunction user(){{ {form}; }}\n");
+        let defined = if is_class(name) {
+            format!("class {name} {{ constructor(){{ }} }}")
+        } else {
+            format!("function {name}(){{ }}")
+        };
+        let text = format!("{defined}\nfunction user(){{ {form}; }}\n");
         (format!("src/{name}.js"), text)
     });
     let texts: Vec<_> = files
@@ -1818,9 +1827,20 @@ async fn only_calls_that_are_listed_by_name_are_not_left_out() {
         .zip(forms)
         .map(|((path, text), (name, ..))| {
             let (defined, used) = text.split_once('\n').unwrap();
-            let at = used.find(name).unwrap() as i32;
-            let range = [1, at, at + name.len() as i32];
-            doc_spec(path, defined).occurrence(&range, &[], &format!("pkg {name}."), 0)
+            let place = |line, text: &str, name: &str| {
+                let at = text.find(name).unwrap() as i32;
+                [line, at, at + name.len() as i32]
+            };
+            let (own, kind) = if is_class(name) {
+                ("constructor", 26)
+            } else {
+                (name, 17)
+            };
+            let symbol = format!("pkg {name}.");
+            DocSpec::new(path)
+                .occurrence(&place(0, defined, own), &[], &symbol, 1)
+                .symbol(&symbol, kind, &[])
+                .occurrence(&place(1, used, name), &[], &symbol, 0)
         })
         .collect();
     let artifact = world.artifact_of(&docs);
@@ -1830,7 +1850,9 @@ async fn only_calls_that_are_listed_by_name_are_not_left_out() {
         let mut mcp = McpSession::start_at(&world.root, world._state.path(), session, false);
         let answers = forms.map(|(name, ..)| {
             let only = serde_json::json!({"paths":[format!("src/{name}.js")]});
-            let arguments = explored(&*format!("src/{name}.js::{name}"), "callers", only);
+            let own = if is_class(name) { "::constructor" } else { "" };
+            let target = format!("src/{name}.js::{name}{own}");
+            let arguments = explored(target, "callers", only);
             mcp.success("trellis_explore", arguments)
         });
         mcp.finish();

@@ -646,6 +646,11 @@ async fn uses_that_an_edit_left_out_have_a_warning() {
         assert_eq!(full.len(), 1);
         let message = full[0]["message"].as_str().unwrap();
         assert!(message.contains("can't be listed"), "{message}");
+        // Every page has it, also one that isn't the first.
+        let page = json!({"limit":1,"offset":1});
+        let [_, full] = stale_warnings(&mut session, "ts/rates.ts::flat", &page);
+        let message = full[0]["message"].as_str().unwrap();
+        assert!(message.contains("can't be listed"), "{message}");
         // A file that had no use, or isn't searched, says nothing.
         for path in ["ts/plain.js", "ts/half.js"] {
             let none = stale_warnings(&mut session, target, &json!({"paths":[path]}));

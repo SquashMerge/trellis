@@ -5885,6 +5885,16 @@ pub(crate) mod producer_reference_tests {
         );
     }
 
+    /// Give each producer reference a settled use at its place.
+    const EVERY_REFERENCE_A_USE: &str = "INSERT INTO semantic_references(
+                 payload_id,reference_id,ordinal,owner_id,start_byte,end_byte,spelling,
+                 lookup_key,site,resolution,declared_kind,declared_internal_syntax_id,
+                 declared_internal_language,declared_internal_path,provenance_ordinal)
+               SELECT payload_id,zeroblob(16),1000,owner_id,start_byte,end_byte,'target',
+                 'target','use','resolved','internal',target_id,target_language,target_path,
+                 provenance_ordinal
+               FROM semantic_producer_references;";
+
     /// #2046: a use by an older basis is listed only if the publisher said that its file is still
     /// the one the evidence is about. Without its word, or the proof's freshness, the index is
     /// broken.
@@ -5892,16 +5902,7 @@ pub(crate) mod producer_reference_tests {
     fn a_use_by_an_older_basis_needs_its_files_disposition() {
         let fixture = ReferenceFixture::split();
         let native = fixture.native();
-        fixture.edit(
-            "INSERT INTO semantic_references(
-                 payload_id,reference_id,ordinal,owner_id,start_byte,end_byte,spelling,
-                 lookup_key,site,resolution,declared_kind,declared_internal_syntax_id,
-                 declared_internal_language,declared_internal_path,provenance_ordinal)
-               SELECT payload_id,zeroblob(16),1000,owner_id,start_byte,end_byte,'target',
-                 'target','use','resolved','internal',target_id,target_language,target_path,
-                 provenance_ordinal
-               FROM semantic_producer_references;",
-        );
+        fixture.edit(EVERY_REFERENCE_A_USE);
         let documents = BTreeSet::from([(*fixture.caller.document).clone()]);
         let uses = |pin| {
             let read = fixture.store.evidence_response().unwrap();
@@ -5943,6 +5944,49 @@ pub(crate) mod producer_reference_tests {
         assert_eq!(count(head), (1, 1));
         fixture.edit("PRAGMA foreign_keys=OFF; DELETE FROM semantic_coverage_freshness;");
         broken(head, "use without its freshness");
+    }
+
+    /// #2088: the lookup of an earlier use stops when its request does. Without the revision that
+    /// imported the evidence, there is no use to find.
+    #[test]
+    fn the_lookup_of_a_use_left_out_can_be_stopped() {
+        let fixture = ReferenceFixture::split();
+        let native = fixture.native();
+        fixture.edit(EVERY_REFERENCE_A_USE);
+        let documents = BTreeSet::from([(*fixture.caller.document).clone()]);
+        let text = format!("{}// changed\n", fixture.source_text());
+        fs::write(fixture._root.path().join(PATH), text).unwrap();
+        let changed = fixture.serve(fixture.pin);
+        // The answer, or the error of the check with this number.
+        let stopped_at = |stop: usize| {
+            let read = fixture.store.evidence_response().unwrap();
+            let mut checks = 0;
+            let found = read.mcp_uses(
+                changed,
+                &fixture.target,
+                &documents,
+                &native,
+                ReferenceWindow::ALL,
+                &mut || {
+                    checks += 1;
+                    anyhow::ensure!(checks != stop, "stopped");
+                    Ok(())
+                },
+            );
+            (found.map(|found| found.left_out), checks)
+        };
+        let (found, checks) = stopped_at(0);
+        assert!(found.unwrap());
+        // The last check is the lookup's: nothing else is left to read.
+        let (stopped, _) = stopped_at(checks);
+        assert_eq!(stopped.unwrap_err().to_string(), "stopped");
+        fixture.edit(&format!(
+            "DELETE FROM semantic_revision_raw_selections WHERE revision_id<>'{}'",
+            semantic_pin_key(changed)
+        ));
+        let (found, fewer) = stopped_at(0);
+        assert!(!found.unwrap());
+        assert!(fewer < checks);
     }
 
     /// #2046: a file whose disposition is missing is an error even if its evidence was cut short
