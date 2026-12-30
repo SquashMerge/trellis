@@ -1971,6 +1971,32 @@ fn batch_error(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
+/// The strict basis rule of a generated batch: `pin` still has the native revision it is bound
+/// to. An external import has no `basis` and may join a moved head.
+fn check_generated_basis(store: &Store, basis: Option<&str>, pin: IndexPin) -> Result<()> {
+    if let Some(basis) = basis
+        && store.with_native_reader(pin, |reader| Ok(reader.header()?.revision.id != basis))?
+    {
+        anyhow::bail!("stale_basis: head revision changed");
+    }
+    Ok(())
+}
+
+/// Test hook: the first time it is reached with `variable` set, binds that socket, signals
+/// `.ready` and blocks until the test connects.
+#[cfg(all(feature = "test-support", unix))]
+fn pause_once_for_tests(variable: &str) -> Result<()> {
+    let Some(path) = std::env::var_os(variable).map(std::path::PathBuf::from) else {
+        return Ok(());
+    };
+    if !path.exists() {
+        let listener = std::os::unix::net::UnixListener::bind(&path)?;
+        std::fs::write(path.with_extension("ready"), [])?;
+        let (_stream, _) = listener.accept()?;
+    }
+    Ok(())
+}
+
 fn run_semantic_batch_request(
     store: &Store,
     session: &Arc<WriterSession>,
@@ -2046,6 +2072,9 @@ fn run_semantic_batch_request(
         // A busy COMMIT is requeued only against the pin this attempt published from;
         // a watcher publication in an earlier attempt moved the head past the first one.
         *before_publish = Some(Some(destination_pin));
+        // A batch whose basis is gone can't publish, so it isn't joined first. A new pin of
+        // the same native revision keeps the basis and is joined.
+        check_generated_basis(store, generated_basis.as_deref(), destination_pin)?;
         // Destination edits apply only once the native revision differs from the captured one.
         #[cfg(feature = "test-support")]
         let mutations = {
@@ -2074,16 +2103,12 @@ fn run_semantic_batch_request(
         .map_err(batch_error)?;
         timer.mark("join_staged");
         #[cfg(all(feature = "test-support", unix))]
-        if store.with_native_reader(destination_pin, |reader| {
-            Ok(reader.header()?.revision.id != admitted.descriptor().source_revision)
-        })? && let Some(path) = std::env::var_os("TRELLIS_TEST_SEMANTIC_CUTOFF_SOCKET")
         {
-            use std::os::unix::net::UnixListener;
-            let path = std::path::PathBuf::from(path);
-            if !path.exists() {
-                let listener = UnixListener::bind(&path)?;
-                std::fs::write(path.with_extension("ready"), [])?;
-                let (_stream, _) = listener.accept()?;
+            pause_once_for_tests("TRELLIS_TEST_SEMANTIC_JOINED_SOCKET")?;
+            if store.with_native_reader(destination_pin, |reader| {
+                Ok(reader.header()?.revision.id != admitted.descriptor().source_revision)
+            })? {
+                pause_once_for_tests("TRELLIS_TEST_SEMANTIC_CUTOFF_SOCKET")?;
             }
         }
         // The owner drains accepted watcher intent before the import cutoff.
@@ -2103,13 +2128,7 @@ fn run_semantic_batch_request(
         }
         // Fresh generated batches keep their original basis. Retained recovery keeps its
         // once-validated destination basis. Neither may follow later native movement.
-        if let Some(basis) = &generated_basis
-            && store.with_native_reader(destination_pin, |reader| {
-                Ok(reader.header()?.revision.id != *basis)
-            })?
-        {
-            anyhow::bail!("stale_basis: head revision changed");
-        }
+        check_generated_basis(store, generated_basis.as_deref(), destination_pin)?;
         let generation = watcher.and_then(|watcher| {
             watcher
                 .lock()
