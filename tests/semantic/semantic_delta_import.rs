@@ -32,6 +32,7 @@ use trellis::{
     store::Store,
 };
 
+use crate::semantic_batch_store::{McpSession, explored};
 use crate::semantic_batch_support::{DocSpec, edit_descriptor, edit_page, sha256};
 
 const STUB: &str = "trellis-synthetic-scip";
@@ -1715,6 +1716,72 @@ fn twin_added_or_removed(typescript: &str, javascript: &str) {
     }
     let full = world.import(&world.full()).unwrap();
     assert_eq!(calls(full), fresh(["Direct", "Direct"]));
+}
+
+/// #2005, #2059: a use of `run` by another name in a JavaScript file proves nothing if only the
+/// base of a delta that inherits the file has `twin.js`. A use in TypeScript stays proved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_javascript_use_past_a_twin_that_only_the_base_has_proves_nothing() {
+    let files = [
+        ("src/js.js", "function fromJs(other){ other(); }\n"),
+        ("src/ts.ts", "function fromTs(other){ other(); }\n"),
+        ("src/twin.js", "function twin(){ }\n"),
+        ("src/twin.ts", "function run(){ }\n"),
+    ];
+    let world = world_of(&files, "typescript");
+    // As the type checker resolves an import's other name.
+    let docs: Vec<DocSpec> = files
+        .iter()
+        .filter(|(path, _)| world.root.join(path).exists())
+        .map(|(path, text)| match text.find("other();") {
+            Some(at) => {
+                let (at, end) = (at as i32, at as i32 + 5);
+                DocSpec::new(path).occurrence(&[0, at, end], &[0, at, end + 2], "pkg run.", 0)
+            }
+            None => doc_spec(path, text),
+        })
+        .collect();
+    let full = world.run_artifact(
+        TrustProfile::Restricted,
+        world.artifact_of(&docs),
+        None,
+        Some(SETTINGS),
+    );
+    world.import(&full).unwrap();
+    let mut session = 2059;
+    let mut assert_uses = |js: &str| {
+        session += 1;
+        let mut mcp = McpSession::start_at(&world.root, world._state.path(), session, false);
+        let arguments = explored("src/twin.ts::run", "callers", serde_json::json!({}));
+        let answer = mcp.success("trellis_explore", arguments);
+        let rows = answer["data"]["sections"][0]["rows"].as_array().unwrap();
+        let uses: Vec<_> = rows
+            .iter()
+            .filter(|row| row["type"] == "use")
+            .map(|row| ["path", "bindingMatch"].map(|field| row["row"][field].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            uses,
+            [["src/js.js", js], ["src/ts.ts", "boundHere"]],
+            "{answer:#}"
+        );
+        mcp.finish();
+    };
+    assert_uses("pointsHere");
+    world.edit(&[("src/twin.js", None)]);
+    world.import(&world.delta(&[])).unwrap();
+    assert_uses("pointsHere");
+    // Evidence that was made without the twin proves the use.
+    world.edit(&[("src/js.js", Some("function fromJs(other){ other(); } \n"))]);
+    let reemitted = BTreeSet::from(["src/js.js".to_owned()]);
+    let delta = world.run_artifact(
+        TrustProfile::Restricted,
+        world.artifact_of(&docs[..1]),
+        Some(reemitted),
+        Some(SETTINGS),
+    );
+    world.import(&delta).unwrap();
+    assert_uses("boundHere");
 }
 
 /// #2005: a base whose source list lost a file can't show that a JavaScript twin was absent. A

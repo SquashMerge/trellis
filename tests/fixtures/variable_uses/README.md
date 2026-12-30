@@ -7,7 +7,9 @@
 - `kinds.ts` has other variables: one made by a call, one that can change, an object, two names in a
   pattern, and one inside a function.
 - `replaced.ts` mentions `exports`, so code could replace what it exports.
-- `twin.js` beside `twin.ts` has other declarations by the same names.
+- `declared.ts` only declares its constants.
+- `twin.js` beside `twin.ts` has other declarations by the same names. `twin_js.js` and `twin_ts.ts`
+  use them alike.
 - `View.tsx` and `Page.tsx` export the result of a call, which `App.tsx` uses.
 
 `typescript.scip` is real output of scip-typescript 0.4.0, from `workspace`, with `$out` outside it:

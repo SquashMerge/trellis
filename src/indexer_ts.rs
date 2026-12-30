@@ -1,6 +1,6 @@
 //! TypeScript grammar choice and syntax-category policy for the native extractor.
 use std::ops::Range;
-use tree_sitter::{Language, Node};
+use tree_sitter::{Language, Node, Tree};
 
 /// The TSX grammar for a `.tsx` path, otherwise the TypeScript grammar. The language is
 /// always `typescript`; only the parser depends on the path.
@@ -27,9 +27,14 @@ pub(crate) fn ambient_ranges(path: &str, text: &[u8]) -> anyhow::Result<Vec<Rang
     }
     let mut parser = crate::measured_parse::parser();
     parser.set_language(&grammar(path))?;
-    let Some(tree) = parser.parse(text, None) else {
-        return Ok(std::iter::once(0..text.len()).collect());
-    };
+    Ok(match parser.parse(text, None) {
+        Some(tree) => ambient_ranges_of(&tree),
+        None => std::iter::once(0..text.len()).collect(),
+    })
+}
+
+/// [`ambient_ranges`] of a parsed source.
+fn ambient_ranges_of(tree: &Tree) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut cursor = tree.walk();
     loop {
@@ -43,7 +48,7 @@ pub(crate) fn ambient_ranges(path: &str, text: &[u8]) -> anyhow::Result<Vec<Rang
         }
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
-                return Ok(ranges);
+                return ranges;
             }
         }
     }
@@ -105,6 +110,82 @@ pub(crate) fn classes_around(
         .collect())
 }
 
+/// The allocator calls that a [`LateTree`] may take, a few hundred kilobytes of usual code. A read
+/// that has a deadline does this work beside its own.
+const LATE_PARSE_CALLS: u64 = 2_000_000;
+
+/// The syntax tree of one JavaScript or TypeScript file, parsed when it is first needed (#2059).
+#[derive(Default)]
+pub(crate) struct LateTree(Option<Option<Tree>>);
+
+impl LateTree {
+    /// `None` if the file is too large to parse here. The parse stops when `check` fails.
+    pub(crate) fn get(
+        &mut self,
+        document: &crate::native_records::DocumentKey,
+        text: &[u8],
+        check: &mut dyn FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<Option<&Tree>> {
+        if self.0.is_none() {
+            let grammar = if document.language == "typescript" {
+                grammar(&document.path)
+            } else {
+                tree_sitter_javascript::LANGUAGE.into()
+            };
+            let limit = LATE_PARSE_CALLS;
+            let tree = crate::measured_parse::parse_checked_within(&grammar, text, limit, check)?;
+            self.0 = Some(tree);
+        }
+        Ok(self.0.as_ref().and_then(Option::as_ref))
+    }
+
+    /// [`ambient_ranges`], all of the file if it is too large.
+    pub(crate) fn ambient_ranges(
+        &mut self,
+        document: &crate::native_records::DocumentKey,
+        text: &[u8],
+        check: &mut dyn FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<Vec<Range<usize>>> {
+        if document.language != "typescript" || !text.windows(7).any(|word| word == b"declare") {
+            return Ok(Vec::new());
+        }
+        Ok(match self.get(document, text, check)? {
+            Some(tree) => ambient_ranges_of(tree),
+            None => std::iter::once(0..text.len()).collect(),
+        })
+    }
+}
+
+/// Whether `text` can have an [`exported_in_value`] of `name`: it has the name twice, and one of
+/// `export default`, `export =` and `exports`.
+fn may_export_in_value(text: &[u8], name: &[u8]) -> bool {
+    let form = |at: usize| {
+        let rest = text[at + 6..].trim_ascii_start();
+        [&b"default"[..], b"=", b"s", b"/"]
+            .iter()
+            .any(|next| rest.starts_with(next))
+    };
+    let mut exports = text.windows(6).enumerate();
+    !name.is_empty()
+        && exports.any(|(at, word)| word == b"export" && form(at))
+        && text
+            .windows(name.len())
+            .filter(|word| *word == name)
+            .nth(1)
+            .is_some()
+}
+
+/// Where [`exported_in_value`] is in the file.
+#[derive(Clone, Copy, PartialEq)]
+enum Exported {
+    /// Not in an exported value.
+    No,
+    /// At one. `plain`: the name itself is as good as an export of it.
+    Value { plain: bool },
+    /// Inside one.
+    Inside,
+}
+
 /// Whether a JavaScript or TypeScript file exports its file-level `name` in another value, whose
 /// users Trellis may not follow back to `name` (#2059): `name` is in the expression of an
 /// `export default`, as in `export default wrap(name)`, or in what is assigned to `module.exports`
@@ -112,99 +193,164 @@ pub(crate) fn classes_around(
 ///
 /// - a plain `export default name`, which the type checker follows;
 /// - an export by the same name, as in `module.exports = { name }`: calls through it have the name;
-/// - a `name` that is only called, or that is in a function or a class. What uses it there is code
+/// - a `name` that is only called, or anything in a function or a class. What uses it there is code
 ///   of its own.
 ///
-/// The parse stops when `check` fails.
+/// It is also true of a file that is too large to say. The parse stops when `check` fails.
 pub(crate) fn exported_in_value(
     document: &crate::native_records::DocumentKey,
     text: &[u8],
     name: &str,
+    tree: &mut LateTree,
     check: &mut dyn FnMut() -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
-    // `exports` has this word too. Many files have neither, and need no parse.
-    if !text.windows(6).any(|word| word == b"export") {
+    let name = name.as_bytes();
+    if !may_export_in_value(text, name) {
         return Ok(false);
     }
-    let grammar = if document.language == "typescript" {
-        grammar(&document.path)
-    } else {
-        tree_sitter_javascript::LANGUAGE.into()
+    let Some(tree) = tree.get(document, text, check)? else {
+        return Ok(true);
     };
-    let Some(tree) = crate::measured_parse::parse_checked(&grammar, text, check)? else {
-        return Ok(false);
-    };
-    let text_of = |node: Node<'_>| text.get(node.byte_range()).unwrap_or_default();
     let is_name = |node: Node<'_>| {
         matches!(node.kind(), "identifier" | "shorthand_property_identifier")
-            && text_of(node) == name.as_bytes()
+            && text.get(node.byte_range()) == Some(name)
     };
-    let has_name = |key: Option<Node<'_>>| key.is_some_and(|key| text_of(key) == name.as_bytes());
-    // The exported values, each with whether the plain name is as good as an export of it.
-    let mut values = Vec::new();
-    let mut cursor = tree.walk();
-    for statement in tree.root_node().named_children(&mut cursor) {
-        match statement.kind() {
-            "export_statement" => {
-                values.extend(statement.child_by_field_name("value").map(|n| (n, true)));
-                // TypeScript's `export = value`.
-                if statement.child(1).is_some_and(|sign| sign.kind() == "=") {
-                    values.extend(statement.named_child(0).map(|n| (n, false)));
-                }
-            }
-            "expression_statement" => {
-                let assignment = statement
-                    .named_child(0)
-                    .filter(|n| n.kind() == "assignment_expression");
-                values.extend(assignment.and_then(|assignment| {
-                    let left = assignment.child_by_field_name("left")?;
-                    let exports = [&b"module.exports"[..], b"exports"].iter().any(|exports| {
-                        let rest = text_of(left).strip_prefix(*exports);
-                        rest.is_some_and(|rest| matches!(rest.first(), None | Some(b'.' | b'[')))
-                    });
-                    let right = assignment.child_by_field_name("right")?;
-                    let same = has_name(left.child_by_field_name("property"));
-                    exports.then_some((right, same))
-                }));
-            }
-            _ => {}
-        }
-    }
-    let mut open = Vec::new();
-    for (value, plain) in values {
-        if value.kind() == "object" {
-            let mut parts = value.walk();
-            open.extend(value.named_children(&mut parts).filter(|part| {
-                let same = has_name(part.child_by_field_name("key"))
-                    && part.child_by_field_name("value").is_some_and(is_name);
-                !is_name(*part) && !same
-            }));
-        } else if !(plain && is_name(value)) {
-            open.push(value);
-        }
-    }
-    while let Some(node) = open.pop() {
+    let mut open = vec![(tree.root_node(), Exported::No)];
+    while let Some((node, at)) = open.pop() {
         if is_name(node) {
-            return Ok(true);
+            match at {
+                Exported::No | Exported::Value { plain: true } => continue,
+                Exported::Value { plain: false } | Exported::Inside => return Ok(true),
+            }
         }
-        let called = match node.kind() {
+        let value = matches!(at, Exported::Value { .. });
+        // A callee that is only the name, which this doesn't export.
+        let mut called = None;
+        match node.kind() {
             "arrow_function"
             | "function_expression"
+            | "function_declaration"
             | "generator_function"
+            | "generator_function_declaration"
             | "method_definition"
             | "class"
+            | "class_declaration"
+            | "abstract_class_declaration"
             | "type_query" => continue,
-            "call_expression" => node.child_by_field_name("function"),
-            "new_expression" => node.child_by_field_name("constructor"),
-            _ => None,
-        };
+            "parenthesized_expression" if value => {
+                open.extend(inner(node).map(|inner| (inner, at)));
+                continue;
+            }
+            "assignment_expression" | "augmented_assignment_expression" => {
+                let right = node.child_by_field_name("right");
+                let target = node.child_by_field_name("left");
+                let key = target.and_then(|target| export_target(target, text));
+                let at = match (at, key) {
+                    (Exported::Inside, _) | (Exported::No, None) => at,
+                    (_, key) => Exported::Value {
+                        plain: key == Some(Some(name)) && at != Exported::Value { plain: false },
+                    },
+                };
+                open.extend(right.map(|right| (right, at)));
+                continue;
+            }
+            "export_statement" => {
+                let mut parts = node.walk();
+                let assigned = node.children(&mut parts).any(|sign| sign.kind() == "=");
+                let default = node.child_by_field_name("value");
+                for part in node.named_children(&mut parts) {
+                    let at = if assigned {
+                        Exported::Value { plain: false }
+                    } else if default == Some(part) {
+                        Exported::Value { plain: true }
+                    } else {
+                        Exported::No
+                    };
+                    open.push((part, at));
+                }
+                continue;
+            }
+            "object" if value => {
+                let mut parts = node.walk();
+                open.extend(
+                    node.named_children(&mut parts)
+                        .filter(|part| {
+                            let key = part.child_by_field_name("key");
+                            let same = key.and_then(|key| key_name(key, text)) == Some(name)
+                                && part.child_by_field_name("value").is_some_and(is_name);
+                            !is_name(*part) && !same
+                        })
+                        .map(|part| (part, Exported::Inside)),
+                );
+                continue;
+            }
+            "call_expression" => called = node.child_by_field_name("function"),
+            "new_expression" => called = node.child_by_field_name("constructor"),
+            _ => {}
+        }
+        let at = if value { Exported::Inside } else { at };
         let mut parts = node.walk();
         open.extend(
             node.named_children(&mut parts)
-                .filter(|part| !(is_name(*part) && Some(part.id()) == called.map(|n| n.id()))),
+                .filter(|part| !(is_name(*part) && Some(*part) == called))
+                .map(|part| (part, at)),
         );
     }
     Ok(false)
+}
+
+/// The first part of `node` that is no comment.
+fn inner(node: Node<'_>) -> Option<Node<'_>> {
+    let mut parts = node.walk();
+    node.named_children(&mut parts)
+        .find(|part| part.kind() != "comment")
+}
+
+/// The name that a property's key says: a name or a plain string.
+fn key_name<'a>(key: Node<'_>, text: &'a [u8]) -> Option<&'a [u8]> {
+    match key.kind() {
+        "property_identifier" => text.get(key.byte_range()),
+        "string" if key.named_child_count() == 1 => text.get(key.named_child(0)?.byte_range()),
+        _ => None,
+    }
+}
+
+/// Whether an assignment to `target` exports: to `exports` or `module.exports`, or to a property
+/// of them, whose name it gives if the text says it.
+fn export_target<'a>(target: Node<'_>, text: &'a [u8]) -> Option<Option<&'a [u8]>> {
+    let is = |node: Node<'_>, name: &[u8]| {
+        node.kind() == "identifier" && text.get(node.byte_range()) == Some(name)
+    };
+    let mut node = unwrapped(target)?;
+    let mut last = None;
+    while !is(node, b"exports") {
+        let property = match node.kind() {
+            "member_expression" => node.child_by_field_name("property"),
+            "subscript_expression" => node.child_by_field_name("index"),
+            _ => return None,
+        };
+        let key = property.and_then(|key| key_name(key, text));
+        node = unwrapped(node.child_by_field_name("object")?)?;
+        if key == Some(b"exports") && is(node, b"module") {
+            break;
+        }
+        last = last.or(Some(key));
+    }
+    Some(last.flatten())
+}
+
+/// `node` without parentheses and TypeScript's `as`, `satisfies` and `!`.
+fn unwrapped(mut node: Node<'_>) -> Option<Node<'_>> {
+    while matches!(
+        node.kind(),
+        "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression"
+    ) {
+        node = inner(node)?;
+    }
+    Some(node)
 }
 
 /// The body of a function, method, arrow or generator, or a class static block. A
@@ -430,7 +576,9 @@ mod exported_tests {
             .into(),
             path: path.into(),
         };
-        exported_in_value(&document, text.as_bytes(), "f", &mut || Ok(())).unwrap()
+        let mut tree = super::LateTree::default();
+        let text = format!("const f = () => 1;\n{text}");
+        exported_in_value(&document, text.as_bytes(), "f", &mut tree, &mut || Ok(())).unwrap()
     }
 
     #[test]
@@ -452,6 +600,21 @@ mod exported_tests {
             ("a.js", "module.exports['run'] = wrap(f);"),
             ("a.js", "exports.run = f;"),
             ("a.js", "exports = module.exports = wrap(f);"),
+            ("a.js", "exports.f = module.exports = f;"),
+            ("a.js", "var api = module.exports = { run: f };"),
+            ("a.js", "const api = (module.exports = wrap(f));"),
+            ("a.js", "(module.exports = wrap(f));"),
+            ("a.js", "if (a) { module.exports = wrap(f); }"),
+            ("a.js", "exports.a = f, exports.b = a;"),
+            ("a.js", "module['exports'] = wrap(f);"),
+            ("a.js", "module\n  .exports /* a */ .run = f;"),
+            ("a.js", "exports[a] = f;"),
+            ("a.js", "export /* a */ default wrap(f);"),
+            ("a.js", "export default /* a */ wrap(f);"),
+            ("a.js", "module.exports = /* a */ wrap(f);"),
+            ("a.ts", "export /* a */ = wrap(f);"),
+            ("a.ts", "export = // a\n  wrap(f);"),
+            ("a.ts", "(module as any).exports = wrap(f);"),
         ] {
             assert!(found(path, text), "{text}");
         }
@@ -477,6 +640,14 @@ mod exported_tests {
             ("a.js", "wrap(f); // exports"),
             ("a.js", "other.exports = f;"),
             ("a.js", "exportsOf = wrap(f);"),
+            ("a.js", "exports = module.exports = { f };"),
+            ("a.js", "module.exports = ({ f });"),
+            ("a.js", "module.exports = { 'f': f };"),
+            ("a.js", "exports['f'] = f;"),
+            ("a.js", "exports.f = module.exports.f = f;"),
+            ("a.js", "export default (f);"),
+            ("a.js", "export default (/* a */ f);"),
+            ("a.js", "export default lazy(() => f);"),
         ] {
             assert!(!found(path, text), "{text}");
         }
@@ -488,5 +659,14 @@ mod exported_tests {
         let deep = 20_000;
         let (open, close) = ("wrap(".repeat(deep), ")".repeat(deep));
         found("a.js", &format!("export default {open}f{close};"));
+    }
+
+    /// Only a file that may have such an export is parsed, and one that is too large for that has
+    /// it as far as anyone can tell.
+    #[test]
+    fn a_large_file_is_not_parsed_to_its_end() {
+        let large = "a(1, [2, 3], { b: 4 });\n".repeat(200_000);
+        assert!(found("a.js", &format!("{large}export default f;")));
+        assert!(!found("a.js", &format!("{large}export const g = f;")));
     }
 }

@@ -15,6 +15,7 @@ const FILES: &[(&str, &str)] = workspace![
     "shop/App.tsx",
     "shop/Page.tsx",
     "shop/View.tsx",
+    "shop/declared.ts",
     "shop/held.ts",
     "shop/held_use.ts",
     "shop/kinds.ts",
@@ -147,6 +148,18 @@ async fn a_use_of_another_variable_proves_no_body() {
         let section = callers(&mut session, target, json!({}));
         assert_eq!(matches(&section), expected, "{target}: {section:#}");
     }
+}
+
+/// The code of a constant that is only declared is elsewhere, also for a use in its own file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declared_constant_proves_no_body() {
+    let checkout = imported().await;
+    let section = callers(&mut checkout.session(), "shop/declared.ts::held", json!({}));
+    assert_eq!(
+        matches(&section),
+        ["shop/declared.ts:3 reference? pointsHere"],
+        "{section:#}"
+    );
 }
 
 /// `twin_js.js` names `twin.ts`, but may run `twin.js`, as #2005 says for its calls by name.

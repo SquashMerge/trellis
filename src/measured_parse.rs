@@ -49,12 +49,24 @@ pub(crate) fn parse_checked(
     text: &[u8],
     check: &mut dyn FnMut() -> anyhow::Result<()>,
 ) -> anyhow::Result<Option<tree_sitter::Tree>> {
+    parse_checked_within(grammar, text, u64::MAX, check)
+}
+
+/// [`parse_checked`] that also gives no tree once its allocator calls pass `limit`, which depends
+/// on the source alone.
+pub(crate) fn parse_checked_within(
+    grammar: &tree_sitter::Language,
+    text: &[u8],
+    limit: u64,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<Option<tree_sitter::Tree>> {
     let mut parser = parser();
     parser.set_language(grammar)?;
+    let start = calls();
     let mut checked = Ok(());
     let mut progress = |_: &tree_sitter::ParseState| {
         checked = check();
-        if checked.is_err() {
+        if checked.is_err() || calls().wrapping_sub(start) > limit {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())

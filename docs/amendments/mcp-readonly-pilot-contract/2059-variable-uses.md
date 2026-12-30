@@ -16,7 +16,9 @@ doesn't say what the shorthand `{ V }` means where `V` is an imported variable, 
 
 **`boundHere`.** A `use` row of a variable is `boundHere` only if its evidence is `fresh` and #2016's
 conditions on the variable and its file hold: for a use in another file, those for calls from another
-file. Otherwise it is `pointsHere`. #2016's limit about replaced exports applies here too.
+file. Otherwise it is `pointsHere`, also if the variable is only declared, as with `declare const`, or
+if its file is too large to check for these conditions. #2016's limit about replaced exports applies
+here too.
 
 For every `use` row, not only a variable's: a use in a JavaScript file of a declaration in a
 TypeScript file is `pointsHere` if #2005 counts the JavaScript file that belongs to the TypeScript
@@ -28,6 +30,8 @@ Trellis doesn't follow: with `export default …`, TypeScript's `export = …`, 
 `module.exports.x = …` or `exports.x = …`, for example `export default wrap(V)` or
 `module.exports = { run: V }`. Users of that export may not be listed. A plain `export default V`
 doesn't count, nor does an export by the declaration's own name, such as `module.exports = { V }`.
+It doesn't count either if the name is only called there, or stands inside a function or a class, as in
+`export default lazy(() => V)`. The reason is also given if the file is too large to check for this.
 The reason needs no type checker evidence, has no number, and stands after `unverifiedInclude` and
 before `observedOnly`, on every page. It doesn't change `truncated`. If `paths` leave no file to
 search, `noFileSelected` takes its place.

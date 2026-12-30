@@ -23,12 +23,18 @@ struct Target {
 
 /// The file of the declaration whose callers are asked for, if it is a JavaScript or TypeScript
 /// variable, or any file-level declaration there, after a look at what the file exports (#2059).
+/// With its syntax tree, if that look needed it.
 fn js_ts_file(
     response: &crate::store::EvidenceResponse,
     pin: crate::model::IndexPin,
     relation: &mut crate::store::mcp_read::McpIncomingWithLines,
     check: &mut dyn FnMut() -> Result<()>,
-) -> Result<Option<crate::architecture_inputs::DocumentInput>> {
+) -> Result<
+    Option<(
+        crate::architecture_inputs::DocumentInput,
+        crate::indexer_ts::LateTree,
+    )>,
+> {
     let declaration = &relation.selected.selected.declaration;
     let file_level = declaration.ancestors.is_empty();
     if !matches!(&*declaration.document.language, "javascript" | "typescript")
@@ -37,11 +43,17 @@ fn js_ts_file(
         return Ok(None);
     }
     let own = response.architecture_reference_document(pin, &declaration.document)?;
+    let mut tree = crate::indexer_ts::LateTree::default();
     if let Some(name) = declaration.name.as_deref().filter(|_| file_level) {
-        relation.targets.exported_in_value =
-            crate::indexer_ts::exported_in_value(&own.key, own.file.text.as_bytes(), name, check)?;
+        relation.targets.exported_in_value = crate::indexer_ts::exported_in_value(
+            &own.key,
+            own.file.text.as_bytes(),
+            name,
+            &mut tree,
+            check,
+        )?;
     }
-    Ok(Some(own))
+    Ok(Some((own, tree)))
 }
 
 fn candidate(kind: &str, path: &str, key: &str, identity: Value) -> Value {
@@ -1135,11 +1147,13 @@ pub(super) fn attempt(
                     let window = reference_window(offset, effective_limit, stream.len());
                     let mut uses =
                         response.mcp_uses(pin, declaration, &sources, &facts, window, check)?;
-                    if let Some(own) = constant {
+                    if let Some((own, mut tree)) = constant {
                         uses.constant = crate::semantic_import::runs_one_constant(
                             declaration,
                             &own.declarations,
                             own.file.text.as_bytes(),
+                            &mut tree,
+                            check,
                         )?;
                     }
                     Some(Box::new(uses))
