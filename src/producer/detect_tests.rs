@@ -673,6 +673,44 @@ fn the_scip_typescript_package_root_skips_the_dist_manifest() {
     );
 }
 
+/// TypeScript is found where Node finds it: in the package's own `node_modules` or beside the
+/// package, where npm and pnpm put it. The nearest copy decides (#1978).
+#[test]
+fn the_producers_typescript_is_found_in_every_install_layout() {
+    let temp = tempfile::tempdir().unwrap();
+    let modules = temp.path().join("tools/node_modules");
+    let package = modules.join("@sourcegraph/scip-typescript");
+    let launcher = package.join("dist/src/main.js");
+    std::fs::create_dir_all(package.join("dist/src")).unwrap();
+    std::fs::write(&launcher, "//").unwrap();
+    std::fs::write(
+        package.join("package.json"),
+        r#"{"name":"@sourcegraph/scip-typescript","version":"0.4.0"}"#,
+    )
+    .unwrap();
+    let install = |dir: std::path::PathBuf, version: &str| {
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        std::fs::write(dir.join("lib/typescript.js"), "//").unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            format!(
+                r#"{{"name":"typescript","version":"{version}","main":"./lib/typescript.js"}}"#
+            ),
+        )
+        .unwrap();
+    };
+    let found = || super::detect::scip_typescript_compiler(&launcher);
+    assert_eq!(found(), None);
+    install(temp.path().join("node_modules/typescript"), "5.7.2");
+    assert_eq!(found().as_deref(), Some("5.7.2"), "a folder further up");
+    install(modules.join("typescript"), "5.9.3");
+    assert_eq!(found().as_deref(), Some("5.9.3"), "beside the package");
+    install(package.join("node_modules/typescript"), "5.8.3");
+    assert_eq!(found().as_deref(), Some("5.8.3"), "inside the package");
+    std::fs::remove_file(package.join("node_modules/typescript/package.json")).unwrap();
+    assert_eq!(found(), None, "a broken nearer copy hides the outer ones");
+}
+
 /// #1834: the driver is hashed again only once its file changed, in place or by a rename.
 #[test]
 fn a_driver_check_hashes_an_unchanged_file_once() {
