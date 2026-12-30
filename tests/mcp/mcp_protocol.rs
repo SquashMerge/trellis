@@ -4296,7 +4296,15 @@ fn capacity_witness_final_drift_refuses_stale_capacity_attribution() {
     }
     let socket = temp.path().join("phase.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    let mut peer = Peer::start_with_phase(Some(&main), None, Some(("capacity_final", &socket)));
+    // Each selection takes a slot. No checkout indexes: this is about the slots (#2083).
+    let mut peer = Peer::start_with_phase_env(
+        Some(&main),
+        Some(("capacity_final", &socket)),
+        &[(
+            "TRELLIS_TEST_DAEMON_STARTUP_FAIL",
+            std::ffi::OsStr::new("1"),
+        )],
+    );
     for (index, path) in linked.iter().take(63).enumerate() {
         let reply = peer.ask(call(
             false,

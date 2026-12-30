@@ -542,6 +542,32 @@ fn recreate_after_upgrade_is_not_ready_on_cli_mcp_and_browser() {
     assert_eq!(plan["producer"]["name"], "scip-typescript", "{plan}");
 }
 
+/// #2083: a recreate that keeps failing (#401) ends an MCP caller's retries, as a first index
+/// does.
+#[test]
+fn a_recreate_that_keeps_failing_ends_the_mcp_retries() {
+    let temp = short_temp();
+    let (home, root) = indexed_then_damaged(temp.path(), Damage::EarlierSchema);
+    let _replacement = FixtureDaemon::new(&home);
+    // The daemon this status starts fails every startup attempt, and status waits for that.
+    let mut read = command(&root, &home, "status");
+    read.env("TRELLIS_TEST_DAEMON_STARTUP_FAIL", "1");
+    let status = read.output().unwrap();
+    let message = String::from_utf8_lossy(&status.stderr);
+    assert!(message.contains("Error: recovery_blocked: "), "{message}");
+    let found = mcp_call(
+        &home,
+        &root,
+        "trellis_search",
+        serde_json::json!({"schemaVersion": 1, "query": "firstSymbol"}),
+    );
+    let error = &found["result"]["structuredContent"]["error"];
+    assert_eq!(error["code"], "store_unavailable", "{found}");
+    assert_eq!(error["retryable"], false, "{found}");
+    let reason = error["message"].as_str().unwrap();
+    assert!(reason.contains("recovery_blocked: "), "{found}");
+}
+
 /// #1324: `producer plan` waits for the recreate as the reads wait for a first head, past the
 /// read budget it had, and answers once the recreate is published.
 #[test]

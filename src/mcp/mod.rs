@@ -664,7 +664,7 @@ fn evidence_read(
             let Some(response) = response else {
                 publish(sampled);
                 let failure = match runtime.recovery_blocker() {
-                    Some(blocker) => tools::first_index_failed(id, &blocker),
+                    Some(blocker) => tools::index_keeps_failing(id, &blocker),
                     None => {
                         let mut failure = tools::failure(id, "index_not_ready");
                         if startup_progress {

@@ -86,6 +86,14 @@ async fn explore_workspace_1775_startup_failure_schemas() {
         "advertisedSchema":envelope})
         })
         .collect::<Vec<_>>();
+    let show = session.ask(
+        "trellis_show",
+        json!({"schemaVersion":1,"target":"a.js","kind":"file","line":1}),
+    );
+    assert_eq!(show["error"], pairs[0]["structuredContent"]["error"]);
+    pairs.push(json!({"name":"trellis_show","structuredContent":show,
+        "fullSchema":advertised(OutputSchemas::Full)[2]["outputSchema"],
+        "advertisedSchema":advertised(OutputSchemas::Envelope)[2]["outputSchema"]}));
     drop(session);
     // A published head without a core is the distinct architecture building case.
     let temp = tempfile::tempdir().unwrap();
