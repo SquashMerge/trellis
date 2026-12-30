@@ -1744,8 +1744,9 @@ async fn a_javascript_use_past_a_twin_that_only_the_base_has_proves_nothing() {
         }
         None => doc_spec(path, text),
     });
-    // The delta inherits `js.js`, or it has it anew. A served session may change its world.
-    for (session, anew, js) in [(2059, false, "pointsHere"), (2060, true, "boundHere")] {
+    // The delta inherits `js.js`, or it has it anew. A session's daemon can still write after the
+    // session, so each session has its own world and nothing else writes to it.
+    let imported = |anew: bool| {
         let world = world_with(&files, "typescript", true);
         let run = |docs: &[DocSpec], delta: Option<BTreeSet<String>>| {
             let artifact = world.artifact_of(docs);
@@ -1759,6 +1760,10 @@ async fn a_javascript_use_past_a_twin_that_only_the_base_has_proves_nothing() {
         } else {
             world.import(&world.delta(&[])).unwrap();
         }
+        world
+    };
+    for (session, anew, js) in [(2059, false, "pointsHere"), (2060, true, "boundHere")] {
+        let world = imported(anew);
         let mut mcp = McpSession::start_at(&world.root, world._state.path(), session, false);
         let arguments = explored("src/twin.ts::run", "callers", serde_json::json!({}));
         let answer = mcp.success("trellis_explore", arguments);
@@ -1778,6 +1783,7 @@ async fn a_javascript_use_past_a_twin_that_only_the_base_has_proves_nothing() {
         );
         mcp.finish();
         // #2088: either way the selected run has the use, so an edit of its file leaves it out.
+        let world = imported(anew);
         world.edit(&[(
             "src/js.js",
             Some("function fromJs(other){ return other(); }\n"),
@@ -1821,7 +1827,6 @@ async fn only_calls_that_are_listed_by_name_are_not_left_out() {
         .iter()
         .map(|(path, text)| (&**path, &**text))
         .collect();
-    let world = world_with(&texts, "javascript", true);
     let docs: Vec<_> = texts
         .iter()
         .zip(forms)
@@ -1843,10 +1848,15 @@ async fn only_calls_that_are_listed_by_name_are_not_left_out() {
                 .occurrence(&place(1, used, name), &[], &symbol, 0)
         })
         .collect();
-    let artifact = world.artifact_of(&docs);
-    let run = world.run_artifact(TrustProfile::Restricted, artifact, None, Some(SETTINGS));
-    world.import(&run).unwrap();
-    let ask = |session| {
+    // As above, each session has its own world.
+    let imported = || {
+        let world = world_with(&texts, "javascript", true);
+        let artifact = world.artifact_of(&docs);
+        let run = world.run_artifact(TrustProfile::Restricted, artifact, None, Some(SETTINGS));
+        world.import(&run).unwrap();
+        world
+    };
+    let ask = |world: &World, session| {
         let mut mcp = McpSession::start_at(&world.root, world._state.path(), session, false);
         let answers = forms.map(|(name, ..)| {
             let only = serde_json::json!({"paths":[format!("src/{name}.js")]});
@@ -1865,7 +1875,7 @@ async fn only_calls_that_are_listed_by_name_are_not_left_out() {
             .map(|row| row["type"].as_str().unwrap().to_owned());
         kinds.collect::<Vec<_>>()
     };
-    for ((name, _, unlisted), answer) in forms.iter().zip(ask(2088)) {
+    for ((name, _, unlisted), answer) in forms.iter().zip(ask(&imported(), 2088)) {
         let kind = if *unlisted { "use" } else { "incoming_call" };
         assert_eq!(kinds(&answer), [kind], "{name}: {answer:#}");
     }
@@ -1877,8 +1887,9 @@ async fn only_calls_that_are_listed_by_name_are_not_left_out() {
         .iter()
         .map(|(path, text)| (*path, Some(&**text)))
         .collect();
+    let world = imported();
     world.edit(&edits);
-    for ((name, _, unlisted), answer) in forms.iter().zip(ask(2089)) {
+    for ((name, _, unlisted), answer) in forms.iter().zip(ask(&world, 2089)) {
         let kept: &[&str] = if *unlisted { &[] } else { &["incoming_call"] };
         assert_eq!(kinds(&answer), kept, "{name}: {answer:#}");
         let warnings = answer["warnings"].as_array().unwrap();
