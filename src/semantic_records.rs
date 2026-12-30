@@ -618,7 +618,7 @@ pub struct SemanticHead {
     pub document: native::DocumentKey,
     pub requested: bool,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SemanticSnapshot {
     pub producers: Vec<Producer>,

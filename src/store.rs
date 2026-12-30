@@ -7001,30 +7001,14 @@ pub(crate) fn semantic_derived_from(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn read_semantic_tuple_with_reasons(
+/// The producers of the revision `key`, or only the one of `selected_tuple`.
+fn read_semantic_producers(
     db: &Connection,
     key: &str,
     selected_tuple: Option<i64>,
-    history_syntax: Option<&str>,
-    trusted_admitted_raw: bool,
-    call_id: Option<&[u8]>,
-    with_reasons: bool,
-    source_set: String,
-    read_as: Option<ReadAs<'_>>,
-) -> Result<crate::semantic_records::SemanticSnapshot> {
-    use crate::native_records::DocumentKey;
+) -> Result<Vec<crate::semantic_records::Producer>> {
     use crate::semantic_records as sem;
-    let mut result = sem::SemanticSnapshot {
-        producers: vec![],
-        coverage: vec![],
-        provenance: vec![],
-        symbols: vec![],
-        declaration_bindings: vec![],
-        references: vec![],
-        call_bindings: vec![],
-        type_relationships: vec![],
-    };
+    let mut result = vec![];
     let descriptors=db.prepare_cached("SELECT p.id,p.version,p.executable_hash,p.kind,p.position_encoding FROM semantic_revision_producers h JOIN semantic_producers p ON p.id=h.id AND p.version=h.version WHERE h.revision_id=?1 AND (?2 IS NULL OR EXISTS(SELECT 1 FROM semantic_coverage c WHERE c.tuple_id=?2 AND c.revision_id=h.revision_id AND c.producer_id=h.id AND c.producer_version=h.version)) ORDER BY p.id,p.version")?.query_map(params![key, selected_tuple],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, version, executable_hash, kind, encoding) in descriptors {
         let languages = semantic_ordered(
@@ -7032,7 +7016,7 @@ fn read_semantic_tuple_with_reasons(
             "SELECT ordinal,language FROM semantic_producer_languages WHERE id=?1 AND version=?2 ORDER BY ordinal",
             &[&id, &version],
         )?;
-        result.producers.push(sem::Producer {
+        result.push(sem::Producer {
             id,
             version,
             executable_hash,
@@ -7041,6 +7025,28 @@ fn read_semantic_tuple_with_reasons(
             position_encoding: semantic_enum(encoding)?,
         });
     }
+    Ok(result)
+}
+
+/// What a coverage tuple says of its document as a whole. Its facts are read apart, so that
+/// many calls of one document read this once (#2065).
+pub(crate) struct SemanticTuple<'a> {
+    pub coverage: crate::semantic_records::Coverage,
+    projection: semantic_payload::PayloadProjection<'a>,
+    document: crate::native_records::DocumentKey,
+}
+
+/// The tuples of the revision `key`, or only `selected_tuple`.
+fn read_semantic_tuples<'a>(
+    db: &'a Connection,
+    key: &str,
+    selected_tuple: Option<i64>,
+    with_reasons: bool,
+    source_set: &str,
+    read_as: Option<&ReadAs<'a>>,
+) -> Result<Vec<SemanticTuple<'a>>> {
+    use crate::semantic_records as sem;
+    let mut result = vec![];
     // #2065: one tuple is a keyed lookup. `?2 IS NULL OR tuple_id=?2` reads the row of every file
     // of the revision, for each call.
     let tuple_filter = if selected_tuple.is_some() {
@@ -7063,7 +7069,7 @@ fn read_semantic_tuple_with_reasons(
     ) in tuples
     {
         native_first::context::validate_tuple(db, key, &producer_id, payload)?;
-        let projection = match &read_as {
+        let projection = match read_as {
             Some(read_as) => semantic_payload::project_payload(
                 db,
                 key,
@@ -7088,10 +7094,10 @@ fn read_semantic_tuple_with_reasons(
             "SELECT ordinal,role FROM semantic_coverage_roles WHERE kind='observed' AND (payload_id=?1 OR tuple_id=?2) ORDER BY ordinal",
             &[&payload, &tuple],
         )?;
-        result.coverage.push(sem::Coverage {
-            producer_id: producer_id.clone(),
+        let coverage = sem::Coverage {
+            producer_id,
             language: semantic_enum(language.clone())?,
-            source_set_id: source_set.clone(),
+            source_set_id: source_set.to_owned(),
             document_path: path.clone(),
             revision_id: projection.native().to_owned(),
             requested,
@@ -7107,93 +7113,186 @@ fn read_semantic_tuple_with_reasons(
             } else {
                 None
             },
+        };
+        result.push(SemanticTuple {
+            projection,
+            coverage,
+            document: crate::native_records::DocumentKey {
+                source_set_id: source_set.to_owned(),
+                language,
+                path,
+            },
         });
-        let document = DocumentKey {
-            source_set_id: source_set.clone(),
-            language: language.clone(),
-            path: path.clone(),
-        };
-        // #1638: with one call, drive the read from that call's bindings, a keyed lookup,
-        // instead of filtering every provenance row of the payload.
-        let call_filter = if call_id.is_some() {
-            "AND p.ordinal IN (SELECT provenance_ordinal FROM semantic_call_bindings WHERE payload_id=?1 AND call_id=?5)"
-        } else {
-            "AND ?5 IS NULL"
-        };
-        let rows=db.prepare_cached(&format!("SELECT p.ordinal,pay.content_hash,p.evidence_kind,CASE WHEN p.derived_from_provenance_id IS NULL THEN NULL ELSE lower(hex(p.derived_from_provenance_id)) END,b.producer_id,b.producer_version,b.producer_hash,b.artifact_hash,b.language,b.source_set_id,b.captured_native_revision_id,b.source_manifest_hash,b.toolchain_hash,b.config_hash,b.dependency_hash,b.basis_id,p.capture_id,r.record_kind,r.fact_digest FROM semantic_provenance p LEFT JOIN semantic_payloads pay ON pay.payload_id=p.payload_id JOIN semantic_basis b ON b.payload_id=p.payload_id AND b.basis_id=p.basis_id LEFT JOIN semantic_raw_proofs r ON r.capture_id=p.capture_id AND r.proof_id=p.derived_from_provenance_id WHERE p.payload_id=?1 {call_filter} AND (?2 IS NULL OR p.ordinal IN (SELECT provenance_ordinal FROM semantic_declaration_bindings WHERE payload_id=?1 AND syntax_id=?2 UNION SELECT s.provenance_ordinal FROM semantic_symbols s JOIN semantic_symbol_targets t ON t.symbol_id=s.symbol_id WHERE s.payload_id=?1 AND t.kind='internal' AND t.internal_syntax_id=?2 AND t.internal_language=?3 AND t.internal_path=?4 UNION SELECT provenance_ordinal FROM semantic_type_relationships WHERE payload_id=?1 AND source_kind='internal' AND source_internal_syntax_id=?2 AND source_internal_language=?3 AND source_internal_path=?4)) ORDER BY p.ordinal"))?.query_map(params![payload, history_syntax.and_then(id_codec::encode_sid), language, path, call_id],|r|{
-            Ok((r.get::<_,i64>(0)?,r.get::<_,Option<Vec<u8>>>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?,r.get::<_,String>(8)?,r.get::<_,String>(9)?,r.get::<_,String>(10)?,r.get::<_,String>(11)?,r.get::<_,String>(12)?,r.get::<_,String>(13)?,r.get::<_,String>(14)?,r.get::<_,i64>(15)?,r.get::<_,Option<i64>>(16)?,r.get::<_,Option<String>>(17)?,r.get::<_,Option<Vec<u8>>>(18)?))
-        })?.collect::<rusqlite::Result<Vec<_>>>()?;
-        for (
-            ordinal,
-            content_hash,
-            evidence_kind,
-            derived,
-            producer,
-            version,
-            producer_hash,
-            artifact_hash,
-            basis_language,
-            basis_source_set,
-            basis_revision,
-            source_manifest_hash,
-            toolchain_hash,
-            config_hash,
-            dependency_hash,
-            basis_id,
-            capture_id,
-            record_kind,
-            fact_digest,
-        ) in rows
-        {
-            // Both digests are decoded strictly: a BLOB of the wrong length is corruption.
-            let content_hash =
-                id_codec::decode_digest(&content_hash.context(SelectedIntegrity(
-                    "incompatible_index: semantic payload without its content hash".into(),
-                ))?)?;
-            let derived_from = semantic_derived_from(
-                db,
-                trusted_admitted_raw,
-                (capture_id, derived, record_kind, fact_digest),
-                &RawProofContext {
-                    language: &language,
-                    path: &path,
-                    producer_id: &producer_id,
-                    source_set: &source_set,
-                    basis_revision: &basis_revision,
-                    artifact_hash: &artifact_hash,
-                },
-            )?;
-            let lookup_dependencies = semantic_lookup_dependencies(db, basis_id)?;
-            result.provenance.push(sem::Provenance {
-                id: projection.provenance_id(ordinal)?,
-                producer_id: producer_id.clone(),
-                document: document.clone(),
-                revision_id: projection.native().to_owned(),
-                content_hash,
-                evidence_kind: semantic_enum(evidence_kind)?,
-                basis: Some(sem::SemanticBasis {
-                    producer_id: producer,
-                    producer_version: version,
-                    producer_hash,
-                    artifact_hash,
-                    language: semantic_enum(basis_language)?,
-                    source_set_id: basis_source_set,
-                    revision_id: basis_revision,
-                    source_manifest_hash,
-                    toolchain_hash,
-                    config_hash,
-                    dependency_hash,
-                    lookup_dependencies,
-                }),
-                freshness: projection.freshness(basis_id)?,
-                derived_from,
-            });
-        }
-        if history_syntax.is_none() {
-            read_semantic_facts(db, &projection, &document, &mut result, call_id)?;
-        }
     }
     Ok(result)
+}
+
+/// The document `tuple` of the revision `key`, with its producer's checks.
+pub(crate) fn read_semantic_document<'a>(
+    db: &'a Connection,
+    key: &str,
+    tuple: i64,
+) -> Result<SemanticTuple<'a>> {
+    let source_set: String = db
+        .prepare_cached("SELECT source_set_id FROM native_revisions WHERE id=?1")?
+        .query_row([key], |r| r.get(0))?;
+    read_semantic_producers(db, key, Some(tuple))?;
+    let tuples = read_semantic_tuples(db, key, Some(tuple), false, &source_set, None)?;
+    let [tuple] = <[_; 1]>::try_from(tuples)
+        .map_err(|_| SelectedIntegrity("corrupt selected semantic coverage".into()))?;
+    Ok(tuple)
+}
+
+/// The bindings of the call `call_id` in `tuple`, with their proofs.
+pub(crate) fn read_semantic_call(
+    db: &Connection,
+    tuple: &SemanticTuple<'_>,
+    call_id: &[u8],
+) -> Result<crate::semantic_records::SemanticSnapshot> {
+    let mut result = crate::semantic_records::SemanticSnapshot::default();
+    read_semantic_tuple_facts(db, tuple, None, true, Some(call_id), &mut result)?;
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_semantic_tuple_with_reasons(
+    db: &Connection,
+    key: &str,
+    selected_tuple: Option<i64>,
+    history_syntax: Option<&str>,
+    trusted_admitted_raw: bool,
+    call_id: Option<&[u8]>,
+    with_reasons: bool,
+    source_set: String,
+    read_as: Option<ReadAs<'_>>,
+) -> Result<crate::semantic_records::SemanticSnapshot> {
+    use crate::semantic_records as sem;
+    let mut result = sem::SemanticSnapshot {
+        producers: read_semantic_producers(db, key, selected_tuple)?,
+        coverage: vec![],
+        provenance: vec![],
+        symbols: vec![],
+        declaration_bindings: vec![],
+        references: vec![],
+        call_bindings: vec![],
+        type_relationships: vec![],
+    };
+    let tuples = read_semantic_tuples(
+        db,
+        key,
+        selected_tuple,
+        with_reasons,
+        &source_set,
+        read_as.as_ref(),
+    )?;
+    for tuple in tuples {
+        read_semantic_tuple_facts(
+            db,
+            &tuple,
+            history_syntax,
+            trusted_admitted_raw,
+            call_id,
+            &mut result,
+        )?;
+        result.coverage.push(tuple.coverage);
+    }
+    Ok(result)
+}
+
+/// Adds the facts of `tuple` to `result`: all of them, or those of one declaration or call.
+fn read_semantic_tuple_facts(
+    db: &Connection,
+    tuple: &SemanticTuple<'_>,
+    history_syntax: Option<&str>,
+    trusted_admitted_raw: bool,
+    call_id: Option<&[u8]>,
+    result: &mut crate::semantic_records::SemanticSnapshot,
+) -> Result<()> {
+    use crate::semantic_records as sem;
+    let SemanticTuple {
+        coverage,
+        projection,
+        document,
+    } = tuple;
+    // #1638: with one call, drive the read from that call's bindings, a keyed lookup,
+    // instead of filtering every provenance row of the payload.
+    let call_filter = if call_id.is_some() {
+        "AND p.ordinal IN (SELECT provenance_ordinal FROM semantic_call_bindings WHERE payload_id=?1 AND call_id=?5)"
+    } else {
+        "AND ?5 IS NULL"
+    };
+    let rows=db.prepare_cached(&format!("SELECT p.ordinal,pay.content_hash,p.evidence_kind,CASE WHEN p.derived_from_provenance_id IS NULL THEN NULL ELSE lower(hex(p.derived_from_provenance_id)) END,b.producer_id,b.producer_version,b.producer_hash,b.artifact_hash,b.language,b.source_set_id,b.captured_native_revision_id,b.source_manifest_hash,b.toolchain_hash,b.config_hash,b.dependency_hash,b.basis_id,p.capture_id,r.record_kind,r.fact_digest FROM semantic_provenance p LEFT JOIN semantic_payloads pay ON pay.payload_id=p.payload_id JOIN semantic_basis b ON b.payload_id=p.payload_id AND b.basis_id=p.basis_id LEFT JOIN semantic_raw_proofs r ON r.capture_id=p.capture_id AND r.proof_id=p.derived_from_provenance_id WHERE p.payload_id=?1 {call_filter} AND (?2 IS NULL OR p.ordinal IN (SELECT provenance_ordinal FROM semantic_declaration_bindings WHERE payload_id=?1 AND syntax_id=?2 UNION SELECT s.provenance_ordinal FROM semantic_symbols s JOIN semantic_symbol_targets t ON t.symbol_id=s.symbol_id WHERE s.payload_id=?1 AND t.kind='internal' AND t.internal_syntax_id=?2 AND t.internal_language=?3 AND t.internal_path=?4 UNION SELECT provenance_ordinal FROM semantic_type_relationships WHERE payload_id=?1 AND source_kind='internal' AND source_internal_syntax_id=?2 AND source_internal_language=?3 AND source_internal_path=?4)) ORDER BY p.ordinal"))?.query_map(params![projection.payload_id, history_syntax.and_then(id_codec::encode_sid), document.language, document.path, call_id],|r|{
+        Ok((r.get::<_,i64>(0)?,r.get::<_,Option<Vec<u8>>>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?,r.get::<_,String>(8)?,r.get::<_,String>(9)?,r.get::<_,String>(10)?,r.get::<_,String>(11)?,r.get::<_,String>(12)?,r.get::<_,String>(13)?,r.get::<_,String>(14)?,r.get::<_,i64>(15)?,r.get::<_,Option<i64>>(16)?,r.get::<_,Option<String>>(17)?,r.get::<_,Option<Vec<u8>>>(18)?))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (
+        ordinal,
+        content_hash,
+        evidence_kind,
+        derived,
+        producer,
+        version,
+        producer_hash,
+        artifact_hash,
+        basis_language,
+        basis_source_set,
+        basis_revision,
+        source_manifest_hash,
+        toolchain_hash,
+        config_hash,
+        dependency_hash,
+        basis_id,
+        capture_id,
+        record_kind,
+        fact_digest,
+    ) in rows
+    {
+        // Both digests are decoded strictly: a BLOB of the wrong length is corruption.
+        let content_hash = id_codec::decode_digest(&content_hash.context(SelectedIntegrity(
+            "incompatible_index: semantic payload without its content hash".into(),
+        ))?)?;
+        let derived_from = semantic_derived_from(
+            db,
+            trusted_admitted_raw,
+            (capture_id, derived, record_kind, fact_digest),
+            &RawProofContext {
+                language: &document.language,
+                path: &document.path,
+                producer_id: &coverage.producer_id,
+                source_set: &document.source_set_id,
+                basis_revision: &basis_revision,
+                artifact_hash: &artifact_hash,
+            },
+        )?;
+        let lookup_dependencies = semantic_lookup_dependencies(db, basis_id)?;
+        result.provenance.push(sem::Provenance {
+            id: projection.provenance_id(ordinal)?,
+            producer_id: coverage.producer_id.clone(),
+            document: document.clone(),
+            revision_id: projection.native().to_owned(),
+            content_hash,
+            evidence_kind: semantic_enum(evidence_kind)?,
+            basis: Some(sem::SemanticBasis {
+                producer_id: producer,
+                producer_version: version,
+                producer_hash,
+                artifact_hash,
+                language: semantic_enum(basis_language)?,
+                source_set_id: basis_source_set,
+                revision_id: basis_revision,
+                source_manifest_hash,
+                toolchain_hash,
+                config_hash,
+                dependency_hash,
+                lookup_dependencies,
+            }),
+            freshness: projection.freshness(basis_id)?,
+            derived_from,
+        });
+    }
+    if history_syntax.is_none() {
+        read_semantic_facts(db, projection, document, result, call_id)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn read_semantic_history(
