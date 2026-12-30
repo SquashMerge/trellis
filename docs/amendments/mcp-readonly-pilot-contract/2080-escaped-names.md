@@ -12,7 +12,7 @@ In unmeasured Java, JavaScript and TypeScript source, a backslash counts as a po
 follows it directly, as in `\u0066oo`, `\u{66}oo` or Java's `\uu0066oo`. No other escape can be part of an identifier in these
 languages. So `\/` in a regular expression or `\n` in a string no longer makes an answer `gaps`.
 
-Any `\u` still counts, whatever character it stands for. A name that a string spells with another escape, such as `'f\x6fo'`, isn't an
-identifier and doesn't count, even if the program runs that string as code.
+Any `\u` still counts, whatever character it stands for. A name that a string spells with another escape isn't an identifier and
+doesn't count, even where the program uses that string to reach the name, as in `obj['f\x6fo']()`.
 
 `toolVersion` is **99** (previously 98).
