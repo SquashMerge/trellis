@@ -87,6 +87,8 @@ Trellis doesn't follow what a member, a macro or a framework does when the progr
 
 *Amended by [#2046: what `callers` says after an edit](2046-answers-after-an-edit.md).*
 
+*Amended by [#2088: uses it can't list after an edit](2088-uses-left-out-after-an-edit.md).*
+
 ## What stays the same
 
 - A `use` row is never counted in `boundSites`, `unprovenSites` or the graph, and never closes a
