@@ -3295,6 +3295,7 @@ fn the_textual_summary_is_bounded() {
             unmeasured: &unmeasured,
             more,
             constructor_calls,
+            exported_in_value: true,
             page: completeness::SectionPage {
                 offset,
                 next,
@@ -3341,6 +3342,7 @@ fn a_list_without_a_file_keeps_its_other_reasons() {
             more,
             // #2006: this too is left out.
             constructor_calls: relation == completeness::Relation::Callers,
+            exported_in_value: false,
             page: completeness::SectionPage {
                 offset,
                 next: None,
@@ -3398,6 +3400,7 @@ fn a_candidate_that_does_not_fit_is_still_counted() {
             },
             more: completeness::More::None,
             constructor_calls: false,
+            exported_in_value: false,
             page: completeness::SectionPage {
                 offset: 0,
                 next: None,
@@ -3451,6 +3454,7 @@ fn the_producer_call_clause_fits_the_note_at_any_count() {
             },
             more: completeness::More::None,
             constructor_calls: false,
+            exported_in_value: false,
             page: completeness::SectionPage {
                 offset: next.unwrap_or(0),
                 next,

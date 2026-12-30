@@ -155,6 +155,22 @@ pub(crate) fn language_of_path(path: &Path) -> Option<&'static str> {
         .find_map(|(known, language)| (*known == extension).then_some(*language))
 }
 
+/// The JavaScript files that a program may run in place of the TypeScript file at `path` when both
+/// are indexed (#2005, #2060): `x.js` and `x.jsx` for `x.ts` and `x.tsx`, `x.mjs` for `x.mts` and
+/// `x.cjs` for `x.cts`. Empty for any other path. [`typescript_twins_sql`] is the way back.
+pub(crate) fn javascript_twins(path: &str) -> Vec<String> {
+    [
+        (".mts", &[".mjs"][..]),
+        (".cts", &[".cjs"]),
+        (".tsx", &[".js", ".jsx"]),
+        (".ts", &[".js", ".jsx"]),
+    ]
+    .into_iter()
+    .find_map(|(from, to)| Some((path.strip_suffix(from)?, to)))
+    .map(|(stem, to)| to.iter().map(|to| format!("{stem}{to}")).collect())
+    .unwrap_or_default()
+}
+
 /// Nested config inputs: each file name is admitted in every directory strictly below the
 /// root that holds a source with one of its extensions, directly or nested.
 pub(crate) const NESTED_CONFIG_INPUTS: &[(&str, &[&str])] = &[

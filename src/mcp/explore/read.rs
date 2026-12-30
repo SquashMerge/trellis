@@ -21,6 +21,29 @@ struct Target {
     ordinal: Option<usize>,
 }
 
+/// The file of the declaration whose callers are asked for, if it is a JavaScript or TypeScript
+/// variable, or any file-level declaration there, after a look at what the file exports (#2059).
+fn js_ts_file(
+    response: &crate::store::EvidenceResponse,
+    pin: crate::model::IndexPin,
+    relation: &mut crate::store::mcp_read::McpIncomingWithLines,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Option<crate::architecture_inputs::DocumentInput>> {
+    let declaration = &relation.selected.selected.declaration;
+    let file_level = declaration.ancestors.is_empty();
+    if !matches!(&*declaration.document.language, "javascript" | "typescript")
+        || !(file_level || declaration.kind == "variable")
+    {
+        return Ok(None);
+    }
+    let own = response.architecture_reference_document(pin, &declaration.document)?;
+    if let Some(name) = declaration.name.as_deref().filter(|_| file_level) {
+        relation.targets.exported_in_value =
+            crate::indexer_ts::exported_in_value(&own.key, own.file.text.as_bytes(), name, check)?;
+    }
+    Ok(Some(own))
+}
+
 fn candidate(kind: &str, path: &str, key: &str, identity: Value) -> Value {
     json!({"kind":kind,"path":path,"lookupKey":key,"identity":identity})
 }
@@ -1064,6 +1087,7 @@ pub(super) fn attempt(
                 let mut facts = response
                     .mcp_native_incoming(symbol, None, None, Some(&sources), check)?
                     .context("not_found")?;
+                let own = js_ts_file(&response, pin, &mut facts.relation, check)?;
                 let semantic = response.mcp_native_incoming_semantics(&mut facts, check)?;
                 let native = facts.relation.calls.len();
                 let tally = crate::mcp::projection::tally_callers(&facts.relation, &semantic);
@@ -1101,19 +1125,24 @@ pub(super) fn attempt(
                     BTreeMap::new()
                 };
                 let declaration = &facts.relation.selected.selected.declaration;
-                let uses = if matches!(
-                    declaration.kind.as_str(),
-                    "function" | "method" | "constructor"
-                ) {
+                // #2059: with the variable's file, what only its text says of it.
+                let constant = own.filter(|_| declaration.kind == "variable");
+                let uses = if constant.is_some()
+                    || matches!(
+                        declaration.kind.as_str(),
+                        "function" | "method" | "constructor"
+                    ) {
                     let window = reference_window(offset, effective_limit, stream.len());
-                    Some(Box::new(response.mcp_uses(
-                        pin,
-                        declaration,
-                        &sources,
-                        &facts,
-                        window,
-                        check,
-                    )?))
+                    let mut uses =
+                        response.mcp_uses(pin, declaration, &sources, &facts, window, check)?;
+                    if let Some(own) = constant {
+                        uses.constant = crate::semantic_import::runs_one_constant(
+                            declaration,
+                            &own.declarations,
+                            own.file.text.as_bytes(),
+                        )?;
+                    }
+                    Some(Box::new(uses))
                 } else {
                     None
                 };

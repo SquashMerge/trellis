@@ -24,9 +24,12 @@ pub struct McpUse {
     /// The evidence is current. If it isn't (#2046), it named a declaration with the function's
     /// syntax ID when it was made, and proves nothing now.
     pub fresh: bool,
+    /// The use is in JavaScript and the declaration in TypeScript, and there is also a JavaScript
+    /// twin, which the use may mean when it runs (#2005).
+    pub twin: bool,
 }
 
-/// The uses of one function in the files a read selects.
+/// The uses of one function or variable in the files a read selects.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct McpUses {
     /// The window's rows: imports last, production code before tests, then by path and position.
@@ -46,6 +49,9 @@ pub struct McpUses {
     pub container: Option<Declaration>,
     /// The function's file only declares it, and its body is elsewhere (#2005).
     pub only_declared: bool,
+    /// For a variable (#2059): whether a use in its own file, and one in another file, can only run
+    /// its one body. The reader of the variable's file sets it.
+    pub constant: [bool; 2],
 }
 
 /// The places of the settled uses of the declaration `?3` of language `?5` at path `?6` by the
@@ -92,6 +98,19 @@ const PRODUCER_CALL_SQL: &str = "SELECT EXISTS (SELECT 1 FROM semantic_reference
         AND c.target_path=r.declared_internal_path
         AND c.target_id=r.declared_internal_syntax_id AND c.is_call)
     FROM semantic_references r WHERE r.rowid=?1";
+
+/// Whether one of the JavaScript files `?2` is in the revision `?1`, or in one that the evidence of
+/// the JavaScript file `?3` was made from: the batch's capture and, if a delta inherits `?3`, also
+/// its base's (#2005).
+const TWIN_SQL: &str = "SELECT EXISTS (SELECT 1 FROM revision_documents
+        WHERE revision_id=?1 AND language='javascript' AND path IN (SELECT value FROM json_each(?2)))
+      OR EXISTS (SELECT 1 FROM semantic_revision_raw_selections s
+        CROSS JOIN revision_documents d ON d.language='javascript'
+          AND d.path IN (SELECT value FROM json_each(?2))
+          AND d.revision_id IN (s.captured_pin,CASE WHEN EXISTS (
+            SELECT 1 FROM semantic_raw_inherited i WHERE i.batch_id=s.batch_id
+              AND i.language='javascript' AND i.path=?3) THEN s.base_captured_pin END)
+        WHERE s.revision_id=?1)";
 
 /// A file with uses, as the selected evidence reads it.
 struct UsingFile {
@@ -158,14 +177,23 @@ impl EvidenceResponse {
             uses.only_declared =
                 crate::semantic_import::declares_only(subject, &source.bytes, &ambient);
         }
+        let twins = crate::capture_records::javascript_twins(&subject.document.path);
+        let twins = serde_json::to_string(&twins)?;
         for rows in uses.rows.chunk_by_mut(|a, b| a.document == b.document) {
             check()?;
             let document = rows[0].document.clone();
+            // For a path that has no twins, the list is empty.
+            let twin = document.language == "javascript"
+                && self
+                    .db
+                    .prepare_cached(TWIN_SQL)?
+                    .query_row([&selected.key, &twins, &document.path], |row| row.get(0))?;
             let (scope, source) = self.producer_call_source(&selected, &document)?;
             let keys = self.mcp_document_lookup_keys(&selected, &scope, Some(&source.bytes))?;
             let closures = self.mcp_document_closures(&scope)?;
             for found in rows.iter_mut() {
                 let owner = &found.owner_id;
+                found.twin = twin;
                 found.lines = source.range(&found.range)?;
                 found.in_closure = closures.holds(owner);
                 found.caller_lookup_key =
@@ -429,6 +457,7 @@ impl EvidenceResponse {
             import: row.get(3)?,
             maybe_call: row.get(4)?,
             fresh,
+            twin: false,
         }))
     }
 }

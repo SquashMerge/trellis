@@ -105,6 +105,107 @@ pub(crate) fn classes_around(
         .collect())
 }
 
+/// Whether a JavaScript or TypeScript file exports its file-level `name` in another value, whose
+/// users Trellis may not follow back to `name` (#2059): `name` is in the expression of an
+/// `export default`, as in `export default wrap(name)`, or in what is assigned to `module.exports`
+/// or a property of the exports. These don't count:
+///
+/// - a plain `export default name`, which the type checker follows;
+/// - an export by the same name, as in `module.exports = { name }`: calls through it have the name;
+/// - a `name` that is only called, or that is in a function or a class. What uses it there is code
+///   of its own.
+///
+/// The parse stops when `check` fails.
+pub(crate) fn exported_in_value(
+    document: &crate::native_records::DocumentKey,
+    text: &[u8],
+    name: &str,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
+    // `exports` has this word too. Many files have neither, and need no parse.
+    if !text.windows(6).any(|word| word == b"export") {
+        return Ok(false);
+    }
+    let grammar = if document.language == "typescript" {
+        grammar(&document.path)
+    } else {
+        tree_sitter_javascript::LANGUAGE.into()
+    };
+    let Some(tree) = crate::measured_parse::parse_checked(&grammar, text, check)? else {
+        return Ok(false);
+    };
+    let text_of = |node: Node<'_>| text.get(node.byte_range()).unwrap_or_default();
+    let is_name = |node: Node<'_>| {
+        matches!(node.kind(), "identifier" | "shorthand_property_identifier")
+            && text_of(node) == name.as_bytes()
+    };
+    let has_name = |key: Option<Node<'_>>| key.is_some_and(|key| text_of(key) == name.as_bytes());
+    // The exported values, each with whether the plain name is as good as an export of it.
+    let mut values = Vec::new();
+    let mut cursor = tree.walk();
+    for statement in tree.root_node().named_children(&mut cursor) {
+        match statement.kind() {
+            "export_statement" => {
+                values.extend(statement.child_by_field_name("value").map(|n| (n, true)));
+                // TypeScript's `export = value`.
+                if statement.child(1).is_some_and(|sign| sign.kind() == "=") {
+                    values.extend(statement.named_child(0).map(|n| (n, false)));
+                }
+            }
+            "expression_statement" => {
+                let assignment = statement
+                    .named_child(0)
+                    .filter(|n| n.kind() == "assignment_expression");
+                values.extend(assignment.and_then(|assignment| {
+                    let left = assignment.child_by_field_name("left")?;
+                    let exports = [&b"module.exports"[..], b"exports"]
+                        .iter()
+                        .any(|exports| text_of(left).starts_with(exports));
+                    let right = assignment.child_by_field_name("right")?;
+                    let same = has_name(left.child_by_field_name("property"));
+                    exports.then_some((right, same))
+                }));
+            }
+            _ => {}
+        }
+    }
+    let mut open = Vec::new();
+    for (value, plain) in values {
+        if value.kind() == "object" {
+            let mut parts = value.walk();
+            open.extend(value.named_children(&mut parts).filter(|part| {
+                let same = has_name(part.child_by_field_name("key"))
+                    && part.child_by_field_name("value").is_some_and(is_name);
+                !is_name(*part) && !same
+            }));
+        } else if !(plain && is_name(value)) {
+            open.push(value);
+        }
+    }
+    while let Some(node) = open.pop() {
+        if is_name(node) {
+            return Ok(true);
+        }
+        let called = match node.kind() {
+            "arrow_function"
+            | "function_expression"
+            | "generator_function"
+            | "method_definition"
+            | "class"
+            | "type_query" => continue,
+            "call_expression" => node.child_by_field_name("function"),
+            "new_expression" => node.child_by_field_name("constructor"),
+            _ => None,
+        };
+        let mut parts = node.walk();
+        open.extend(
+            node.named_children(&mut parts)
+                .filter(|part| !(is_name(*part) && Some(part.id()) == called.map(|n| n.id()))),
+        );
+    }
+    Ok(false)
+}
+
 /// The body of a function, method, arrow or generator, or a class static block. A
 /// declaration-only document measures nothing inside one, and the skip is not a gap.
 pub(crate) fn is_executable_body(n: Node<'_>) -> bool {
@@ -310,5 +411,79 @@ mod class_tests {
             };
             assert_eq!(found, expected, "{text}");
         }
+    }
+}
+
+#[cfg(test)]
+mod exported_tests {
+    use super::exported_in_value;
+
+    fn found(path: &str, text: &str) -> bool {
+        let document = crate::native_records::DocumentKey {
+            source_set_id: String::new(),
+            language: if path == "a.js" {
+                "javascript"
+            } else {
+                "typescript"
+            }
+            .into(),
+            path: path.into(),
+        };
+        exported_in_value(&document, text.as_bytes(), "f", &mut || Ok(())).unwrap()
+    }
+
+    #[test]
+    fn a_value_made_with_the_name_is_exported() {
+        for (path, text) in [
+            ("a.js", "export default wrap(f);"),
+            ("a.js", "export default connect(a)(wrap((f), 1));"),
+            ("a.js", "export default new Wrapper(f);"),
+            ("a.js", "export default { run: f };"),
+            ("a.js", "export default wrap({ f });"),
+            ("a.js", "export default f.bind(a);"),
+            ("a.tsx", "export default f as Handler;"),
+            ("a.tsx", "export default <f />;"),
+            ("a.ts", "export = wrap(f);"),
+            ("a.ts", "export = f;"),
+            ("a.js", "module.exports = f;"),
+            ("a.js", "module.exports = { a, run: f };"),
+            ("a.js", "module.exports.run = f;"),
+            ("a.js", "exports.run = f;"),
+            ("a.js", "exports = module.exports = wrap(f);"),
+        ] {
+            assert!(found(path, text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_followed_or_only_used_is_not() {
+        for (path, text) in [
+            ("a.js", "export default f;"),
+            ("a.js", "export { f as default, f as g };"),
+            ("a.js", "export default { a, f };"),
+            ("a.js", "module.exports = { f: f, run: a };"),
+            ("a.js", "exports.f = f;"),
+            ("a.js", "export const g = wrap(f);"),
+            ("a.js", "export default f(a);"),
+            ("a.js", "export default new f(a);"),
+            ("a.js", "export default wrap(() => f(1));"),
+            ("a.js", "export default { run() { return f(1); } };"),
+            ("a.js", "export default function g() { return wrap(f); }"),
+            ("a.js", "export default class { run = f; }"),
+            ("a.js", "export default wrap(a.f, { f: 1 });"),
+            ("a.ts", "export default wrap(a as typeof f);"),
+            ("a.js", "wrap(f); // exports"),
+            ("a.js", "other.exports = f;"),
+        ] {
+            assert!(!found(path, text), "{text}");
+        }
+    }
+
+    /// The depth of the source is no depth of the program's stack.
+    #[test]
+    fn a_deep_value_needs_no_recursion() {
+        let deep = 20_000;
+        let (open, close) = ("wrap(".repeat(deep), ")".repeat(deep));
+        found("a.js", &format!("export default {open}f{close};"));
     }
 }

@@ -17,6 +17,9 @@ pub struct CallTargets {
     pub(super) constructor: bool,
     /// Calls that create an object can't be searched for (`constructorCalls`).
     pub unsearched: bool,
+    /// The file of the selected declaration exports a value made with it, whose users aren't
+    /// followed back to it (`exportNotFollowed`, #2059). The reader of the file sets it.
+    pub exported_in_value: bool,
 }
 
 impl CallTargets {
@@ -28,6 +31,7 @@ impl CallTargets {
             names: declaration.lookup_key.iter().cloned().collect(),
             constructor: false,
             unsearched: false,
+            exported_in_value: false,
         }
     }
 

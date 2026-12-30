@@ -19,6 +19,21 @@ pub(super) fn callable_of(
         .map_or(TargetCallable::Other, |at| constants[at].2)
 }
 
+/// #2059: whether a use of the variable `declaration` in its own file, and one in another file, can
+/// only run its one body, as [`callable_of`] says for the calls to it.
+pub(crate) fn runs_one_constant(
+    declaration: &native::Declaration,
+    declarations: &[native::Declaration],
+    text: &[u8],
+) -> Result<[bool; 2]> {
+    let constants = function_constants(&declaration.document, declarations.iter().collect(), text)?;
+    Ok(match callable_of(&constants, declaration) {
+        TargetCallable::FunctionConstant => [true, true],
+        TargetCallable::OwnFileConstant => [true, false],
+        _ => [false, false],
+    })
+}
+
 /// The most bytes that [`function_constants`] keeps for a document with these declarations.
 pub(super) fn retained_bytes(declarations: &[native::Declaration]) -> u64 {
     match declarations.iter().filter(|d| d.is_js_const()).count() {

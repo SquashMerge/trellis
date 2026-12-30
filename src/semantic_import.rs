@@ -21,6 +21,7 @@ mod report;
 mod role_sites;
 mod staged;
 mod work;
+pub(crate) use constants::runs_one_constant;
 use constants::{FunctionConstants, function_constants};
 pub use coordinates::occurrence_range;
 use coordinates::{
