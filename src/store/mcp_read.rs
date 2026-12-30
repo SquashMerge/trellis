@@ -5977,16 +5977,21 @@ pub(crate) mod producer_reference_tests {
         };
         let (found, checks) = stopped_at(0);
         assert!(found.unwrap());
-        // The last check is the lookup's: nothing else is left to read.
-        let (stopped, _) = stopped_at(checks);
-        assert_eq!(stopped.unwrap_err().to_string(), "stopped");
+        // The lookup has two checks of its own, for the use and for the call in its function. The
+        // last check of all comes after it.
+        let others = checks - 2;
+        for stop in others..checks {
+            let (stopped, made) = stopped_at(stop);
+            assert_eq!(stopped.unwrap_err().to_string(), "stopped");
+            assert_eq!(made, stop, "nothing is read after the check that failed");
+        }
         fixture.edit(&format!(
             "DELETE FROM semantic_revision_raw_selections WHERE revision_id<>'{}'",
             semantic_pin_key(changed)
         ));
-        let (found, fewer) = stopped_at(0);
+        let (found, without) = stopped_at(0);
         assert!(!found.unwrap());
-        assert!(fewer < checks);
+        assert_eq!(without, others);
     }
 
     /// #2046: a file whose disposition is missing is an error even if its evidence was cut short

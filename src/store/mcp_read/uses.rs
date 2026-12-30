@@ -400,14 +400,20 @@ impl EvidenceResponse {
             subject.document.language,
             subject.document.path
         ])?;
-        // As for the listed uses, each function's calls are read once, and each file's text.
-        let mut listed: BTreeMap<(i64, Vec<u8>), BTreeSet<(i64, i64)>> = BTreeMap::new();
-        let mut text = None;
+        // As for the listed uses, each function's calls are read once, and each file's text. The
+        // uses come file by file, so only one file's are kept.
+        let mut listed: BTreeMap<Vec<u8>, BTreeSet<(i64, i64)>> = BTreeMap::new();
+        let (mut file, mut text) = (None, None);
         while let Some(row) = uses.next()? {
             check()?;
-            let owner = (row.get(0)?, row.get(1)?);
+            let (vid, owner): (i64, Vec<u8>) = (row.get(0)?, row.get(1)?);
+            if file != Some(vid) {
+                file = Some(vid);
+                listed.clear();
+                text = None;
+            }
             if !listed.contains_key(&owner) {
-                let calls = self.calls_by_name(&owner, names, &mut text, check)?;
+                let calls = self.calls_by_name(vid, &owner, names, &mut text, check)?;
                 listed.insert(owner.clone(), calls);
             }
             if !listed[&owner].contains(&(row.get(2)?, row.get(3)?)) {
@@ -419,12 +425,13 @@ impl EvidenceResponse {
 
     /// The places of the names in the function `owner`, of a file's version, whose calls the
     /// callers by `names` list: by the first any call, and by the second, a constructor's class,
-    /// a `new` call (#2006). `text` keeps the version's text for the next function.
+    /// a `new` call (#2006). `text` keeps the version's text for its next function.
     fn calls_by_name(
         &self,
-        (vid, owner): &(i64, Vec<u8>),
+        vid: i64,
+        owner: &[u8],
         names: &[String],
-        text: &mut Option<(i64, Vec<u8>)>,
+        text: &mut Option<Vec<u8>>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<BTreeSet<(i64, i64)>> {
         let mut statement = self.db.prepare_cached(
@@ -439,13 +446,13 @@ impl EvidenceResponse {
             check()?;
             let (start, end) = (call.get(0)?, call.get(1)?);
             if !call.get::<_, bool>(3)? {
-                if text.as_ref().is_none_or(|(of, _)| of != vid) {
+                if text.is_none() {
                     let sql = "SELECT source_bytes FROM document_versions WHERE vid=?1";
                     let mut statement = self.db.prepare_cached(sql)?;
-                    *text = Some((*vid, statement.query_row([vid], |row| row.get(0))?));
+                    *text = Some(statement.query_row([vid], |row| row.get(0))?);
                 }
                 let before = usize::try_from(call.get::<_, i64>(2)?)?..usize::try_from(start)?;
-                let before = text.as_ref().and_then(|(_, text)| text.get(before));
+                let before = text.as_ref().and_then(|text| text.get(before));
                 let before = before.ok_or_else(|| {
                     self.corrupt_evidence("store_unavailable: earlier call outside its source")
                 })?;
