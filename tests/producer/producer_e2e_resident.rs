@@ -229,6 +229,68 @@ fn automatic_runs_use_the_resident_driver_strict() {
     assert!(resident_runs(Availability::Required).is_some());
 }
 
+/// #2063: scip-typescript writes half of a surrogate pair into documentation text. A full run and
+/// a resident delta of such a file are imported.
+fn half_surrogate_runs(availability: Availability) -> Option<()> {
+    let fixture = repo().join("tests/fixtures/scip-typescript-half-surrogate/project");
+    let (name, value) = support::auto_intervals(50, 0, 200);
+    let checkout = support::start_checkout(
+        |root| {
+            real::copy_tree(&fixture, root);
+            for at in 0..12 {
+                let text = format!("export const pad{at} = {at};\n");
+                fs::write(root.join(format!("src/pad{at}.ts")), text).unwrap();
+            }
+        },
+        &[
+            (
+                trellis::testing::NATIVE_WATCHER_ENV.to_owned(),
+                "on".to_owned(),
+            ),
+            (name, value),
+        ],
+    );
+    let plan =
+        availability.resolve(PRODUCER, real::plan(&checkout, PRODUCER, "restricted", &[]))?;
+    let hash = plan["planSha256"].as_str().unwrap().to_owned();
+    let output = real::producer_command(
+        &checkout,
+        "run",
+        PRODUCER,
+        &["--trust", "restricted", "--plan-sha256", &hash],
+    )
+    .output()
+    .unwrap();
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["outcome"], "imported", "{reply}");
+    support::enable_auto(&checkout.root, PRODUCER, "resident = true");
+    let mut resident = Value::Null;
+    for (at, text) in ["one\\uDE75", "two\\uDE75"].iter().enumerate() {
+        let source = format!("export const half = '{text}';\n");
+        edit(&checkout, "src/half.ts", &source);
+        let records = ended(&checkout, at + 1);
+        assert_eq!(records[at]["outcome"], "imported", "{}", records[at]);
+        resident = records[at]["resident"].clone();
+    }
+    let qualified = trellis::producer_pin::pinned_producer_by_id(PRODUCER)
+        .is_some_and(|pin| trellis::producer_pin::delta_qualified(&pin));
+    if qualified {
+        assert_eq!(resident, "resident: delta");
+    }
+    Some(())
+}
+
+#[test]
+fn half_a_surrogate_pair_in_documentation_is_imported() {
+    half_surrogate_runs(Availability::SkipIfUnavailable);
+}
+
+#[test]
+#[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
+fn half_a_surrogate_pair_in_documentation_is_imported_strict() {
+    assert!(half_surrogate_runs(Availability::Required).is_some());
+}
+
 /// #1511: an Angular-style checkout's automatic runs. Its root references an app and a spec
 /// project, so the resident driver, which serves one program, does not serve it: each
 /// automatic run uses the batch command, says why, and covers every app and spec file.

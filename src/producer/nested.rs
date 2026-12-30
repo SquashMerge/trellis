@@ -367,7 +367,7 @@ pub fn rewrite(
     root: &Root,
     metadata: Option<types::Metadata>,
 ) -> Result<(Vec<u8>, u64)> {
-    let mut index = types::Index::parse_from_bytes(artifact)
+    let mut index = crate::scip_raw::parse_index(artifact)
         .map_err(|_| anyhow::anyhow!("producer_output_invalid: nested artifact wire"))?;
     let mut seen = BTreeSet::new();
     let documents = std::mem::take(&mut index.documents);

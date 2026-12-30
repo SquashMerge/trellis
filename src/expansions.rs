@@ -13,7 +13,6 @@
 //! the authenticated copied bytes (B2). It checks the exact paired bytes: the closed format,
 //! the bounds, document coverage, every annotation against its SCIP occurrence, every range in
 //! its document version, the ordering that rules out duplicates, and each trigger's counts.
-use protobuf::Message;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
@@ -620,8 +619,8 @@ fn check_entry(
     let mut counts = vec![(0u64, 0u64, 0u64); triggers.len()];
     // Uses: each annotates one non-definition occurrence of this document, once.
     if !entry.uses.is_empty() {
-        let document = scip::types::Document::parse_from_bytes(wire)
-            .map_err(|_| invalid("paired document"))?;
+        let document =
+            crate::scip_raw::parse_document(wire).map_err(|_| invalid("paired document"))?;
         let mut last: Option<u64> = None;
         for annotation in &entry.uses {
             if last.is_some_and(|last| last >= annotation.occurrence) {

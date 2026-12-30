@@ -424,6 +424,12 @@ fn document_identity_uses_original_wire_payload_not_reserialization() {
         first[&("javascript".into(), "src/B.js".into())],
         second[&("javascript".into(), "src/B.js".into())]
     );
+    // Taken before invalid documentation text is replaced in place (#2063).
+    let (body, rest) = original[2..].split_at(usize::from(original[1]));
+    let documented = [message(1, b"H#"), message(3, b"\xed\xb9\xb5")].concat();
+    let body = [body, &message(3, &documented)].concat();
+    let third = wire_digests(&[&message(2, &body), rest].concat());
+    assert_eq!(third[&("javascript".into(), "src/A.js".into())], sha(&body));
     assert_eq!(
         types::Index::parse_from_bytes(&original).unwrap(),
         types::Index::parse_from_bytes(&alternate).unwrap()
@@ -2895,5 +2901,148 @@ fn marked_capped_unit_is_charged_from_its_first_parse() {
     assert!(
         marked_peak + 64 * 1024 < unmarked_peak,
         "marked peak {marked_peak}, unmarked peak {unmarked_peak}"
+    );
+}
+
+// --- Invalid documentation text (#2063) ---
+
+/// scip-typescript 0.4.0's output for `tests/fixtures/scip-typescript-half-surrogate/project`,
+/// without the project root. Half of a surrogate pair is in the documentation of `half`.
+const HALF_SURROGATE: &[u8] =
+    include_bytes!("../../tests/fixtures/scip-typescript-half-surrogate/index.scip");
+
+fn decode_half(
+    bytes: &[u8],
+    limits: &BatchLimits,
+) -> Result<CapturedScipInventory, ScipCaptureError> {
+    let documents = [
+        (
+            "src/half.ts",
+            &include_bytes!(
+                "../../tests/fixtures/scip-typescript-half-surrogate/project/src/half.ts"
+            )[..],
+        ),
+        (
+            "src/other.ts",
+            &include_bytes!(
+                "../../tests/fixtures/scip-typescript-half-surrogate/project/src/other.ts"
+            )[..],
+        ),
+    ]
+    .into_iter()
+    .map(|(path, source)| AuthenticatedScipDocument {
+        language: "typescript".into(),
+        relative_path: path.into(),
+        source_bytes: source,
+        content_hash: sha(source),
+    })
+    .collect();
+    let mut input = vector_input(bytes, documents);
+    input.producer_id = "scip-typescript".into();
+    input.producer_version = "0.4.0".into();
+    input.profile_languages = vec!["typescript".into()];
+    input.position_encoding = 2;
+    decode_authenticated_with(&input, limits, &Arc::new(AtomicBool::new(false)))
+}
+
+/// The same facts as from the same output with valid text, on the uncapped and the capped walks.
+#[test]
+fn half_a_surrogate_pair_in_documentation_changes_no_fact() {
+    let half = [0xed, 0xb9, 0xb5];
+    let at = HALF_SURROGATE
+        .windows(3)
+        .position(|window| window == half)
+        .expect("the producer's invalid text");
+    let mut valid = HALF_SURROGATE.to_vec();
+    valid[at..at + 3].copy_from_slice("\u{fffd}".as_bytes());
+    for limits in [
+        BatchLimits::PRODUCTION,
+        BatchLimits {
+            document_occurrences: 1,
+            ..BatchLimits::PRODUCTION
+        },
+        symbols_capped_at(2),
+    ] {
+        let repaired = decode_half(HALF_SURROGATE, &limits).unwrap();
+        let expected = decode_half(&valid, &limits).unwrap();
+        let facts = |inventory: &CapturedScipInventory| -> Vec<(String, Vec<u8>)> {
+            inventory
+                .claims
+                .iter()
+                .map(|claim| (claim.fact_digest.clone(), claim.canonical_bytes.clone()))
+                .collect()
+        };
+        assert_eq!(facts(&repaired), facts(&expected));
+        assert_eq!(repaired.capped_documents, expected.capped_documents);
+        assert!(!claims_of(&repaired, "src/other.ts").is_empty());
+        assert_eq!(repaired.artifact_hashes, [sha(HALF_SURROGATE)]);
+    }
+    let all = decode_half(HALF_SURROGATE, &BatchLimits::PRODUCTION).unwrap();
+    assert!(!claims_of(&all, "src/half.ts").is_empty());
+}
+
+#[test]
+fn only_documentation_text_may_be_invalid() {
+    let bad: &[u8] = b"a\xed\xb9\xb5\xff\xe2\x82";
+    let named = |extra: Vec<u8>| message(3, &[message(1, b"H#"), extra].concat());
+    let decode = |field: Vec<u8>, external: &[Vec<u8>]| {
+        decode_two(&two_documents(&[field], external), &BatchLimits::PRODUCTION)
+    };
+    let occurrence = |symbol: &[u8], extra: Vec<u8>| {
+        message(
+            2,
+            &[message(1, &[0, 9, 10]), message(2, symbol), extra].concat(),
+        )
+    };
+    decode(named(message(3, bad)), &[]).unwrap();
+    decode(occurrence(b"H#", message(4, bad)), &[]).unwrap();
+    decode(info("H#"), &[named(message(3, bad))]).unwrap();
+    let signature = |field: Vec<u8>| named(message(7, &[message(5, b"text"), field].concat()));
+    let used = |symbol: &[u8], extra: Vec<u8>| {
+        message(
+            2,
+            &[message(1, &[0, 0, 4]), message(2, symbol), extra].concat(),
+        )
+    };
+    decode(signature(used(b"H#", message(4, bad))), &[]).unwrap();
+    assert!(decode(signature(used(bad, Vec::new())), &[]).is_err());
+    // A paired document, parsed from the artifact's own bytes (#1690), and one that isn't wire.
+    let paired = [
+        message(1, b"src/A.js"),
+        occurrence(b"H#", message(4, bad)),
+        named(message(3, bad)),
+    ]
+    .concat();
+    assert_eq!(parse_document(&paired).unwrap().occurrences.len(), 1);
+    assert!(parse_document(&message(1, bad)).is_err());
+    for broken in [&[0x1a, 0x7f][..], &[0x1d, 0, 0, 0, 0], &[0x1a, 0xff, 0xff]] {
+        assert!(parse_document(&[&paired[..], broken].concat()).is_err());
+    }
+    for (field, external) in [
+        (message(3, &message(1, bad)), None),
+        (named(message(6, bad)), None),
+        (named(message(8, bad)), None),
+        (named(message(4, &message(1, bad))), None),
+        (named(message(7, &message(5, bad))), None),
+        // Repaired documentation beside it changes nothing.
+        (named([message(3, bad), message(6, bad)].concat()), None),
+        (occurrence(bad, Vec::new()), None),
+        (info("H#"), Some(message(3, &message(1, bad)))),
+    ] {
+        assert_eq!(
+            decode(field, external.as_slice()).unwrap_err(),
+            invalid("protobuf parse")
+        );
+    }
+    let path = document_at("src/\u{fffd}.js", &[]);
+    let at = path
+        .windows(3)
+        .position(|w| w == [0xef, 0xbf, 0xbd])
+        .unwrap();
+    let mut path = path;
+    path[at..at + 3].copy_from_slice(&[0xed, 0xb9, 0xb5]);
+    assert_eq!(
+        decode_two(&path, &BatchLimits::PRODUCTION).unwrap_err(),
+        invalid("protobuf parse")
     );
 }
