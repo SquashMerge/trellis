@@ -7041,7 +7041,14 @@ fn read_semantic_tuple_with_reasons(
             position_encoding: semantic_enum(encoding)?,
         });
     }
-    let tuples=db.prepare_cached("SELECT tuple_id,producer_id,producer_version,language,path,requested,selected,state,diagnostic,payload_id FROM semantic_coverage WHERE revision_id=?1 AND (?2 IS NULL OR tuple_id=?2) ORDER BY tuple_id")?.query_map(params![key, selected_tuple],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,bool>(5)?,r.get::<_,bool>(6)?,r.get::<_,String>(7)?,r.get::<_,Option<String>>(8)?,r.get::<_,Option<i64>>(9)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    // #2065: one tuple is a keyed lookup. `?2 IS NULL OR tuple_id=?2` reads the row of every file
+    // of the revision, for each call.
+    let tuple_filter = if selected_tuple.is_some() {
+        "tuple_id=?2"
+    } else {
+        "?2 IS NULL"
+    };
+    let tuples=db.prepare_cached(&format!("SELECT tuple_id,producer_id,producer_version,language,path,requested,selected,state,diagnostic,payload_id FROM semantic_coverage WHERE revision_id=?1 AND {tuple_filter} ORDER BY tuple_id"))?.query_map(params![key, selected_tuple],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,bool>(5)?,r.get::<_,bool>(6)?,r.get::<_,String>(7)?,r.get::<_,Option<String>>(8)?,r.get::<_,Option<i64>>(9)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for (
         tuple,
         producer_id,
