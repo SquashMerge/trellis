@@ -2,13 +2,19 @@
 //! check of one runs for every question, and starting `git` for each costs far more.
 use std::{
     ffi::CString,
-    fs, io,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    fs,
+    io::{self, Read},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
 };
 
-/// The most bytes read of `HEAD` or `commondir`; Git writes far less.
-const FILE_BYTES: u64 = 4096;
+/// The longest `commondir` read here; Git writes far shorter ones.
+const COMMONDIR_BYTES: usize = 4096;
+/// Git decides on this much of `HEAD`, whatever follows.
+const HEAD_BYTES: usize = 255;
 
 /// The canonical common directory of the checkout at `root`, as `git rev-parse --git-common-dir`
 /// names it for the user `user`, or `None` where only Git can say, or refuse: another owner
@@ -26,8 +32,13 @@ pub(super) fn read(root: &Path, user: u32, is_set: impl Fn(&str) -> bool) -> Opt
     if !(owned(root) && owned(&root.join(".git")) && owned(&git) && head(&git.join("HEAD"))) {
         return None;
     }
-    let common = match small_file(&git.join("commondir")) {
-        Ok(text) => {
+    let pointer = git.join("commondir");
+    let common = match fs::symlink_metadata(&pointer) {
+        Ok(_) => {
+            let text = start_of_file(&pointer, COMMONDIR_BYTES + 1).ok()?;
+            if text.len() > COMMONDIR_BYTES {
+                return None;
+            }
             let end = text.iter().rposition(|byte| !b"\r\n".contains(byte))? + 1;
             git.join(std::str::from_utf8(&text[..end]).ok()?)
         }
@@ -49,22 +60,30 @@ fn head(path: &Path) -> bool {
     if let Ok(target) = fs::read_link(path) {
         return target.as_os_str().as_bytes().starts_with(b"refs/");
     }
-    let Ok(text) = small_file(path) else {
+    let Ok(text) = start_of_file(path, HEAD_BYTES) else {
         return false;
     };
     match text.strip_prefix(b"ref:") {
-        Some(name) => name.trim_ascii_start().starts_with(b"refs/"),
+        Some(name) => name
+            .iter()
+            .position(|byte| !b" \t\r\n".contains(byte))
+            .is_some_and(|start| name[start..].starts_with(b"refs/")),
         None => text.len() >= 40 && text[..40].iter().all(u8::is_ascii_hexdigit),
     }
 }
 
-/// The bytes of a small regular file. It never waits, as opening a pipe would.
-fn small_file(path: &Path) -> io::Result<Vec<u8>> {
-    let found = fs::metadata(path)?;
-    if !found.is_file() || found.len() > FILE_BYTES {
+/// At most the first `most` bytes of a regular file. It never waits, as opening a pipe would.
+fn start_of_file(path: &Path, most: usize) -> io::Result<Vec<u8>> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    fs::read(path)
+    let mut bytes = Vec::new();
+    file.take(most as u64).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Whether the user can search the directory, as `access(2)` says.

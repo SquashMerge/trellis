@@ -125,6 +125,10 @@ fn an_unusual_checkout_is_left_to_git_or_answered_alike() {
         ("ref:refs/heads/x", true),
         (&*hash, true),
         (&*format!("{hash}rest"), true),
+        (&*format!("{hash}{}", "x".repeat(5000)), true),
+        ("ref: \t\r\nrefs/heads/x", true),
+        ("ref:\u{c}refs/heads/x", false),
+        (&*format!("ref:{}refs/heads/x", " ".repeat(260)), false),
         (&hash[1..], false),
         ("ref: elsewhere\n", false),
         ("", false),
@@ -163,6 +167,19 @@ fn an_unusual_checkout_is_left_to_git_or_answered_alike() {
     let root = fresh();
     fs::write(root.join(".git/commondir"), &elsewhere).unwrap();
     check(&root, true, "commondir in the main Git directory");
+    let root = fresh();
+    symlink("missing", root.join(".git/commondir")).unwrap();
+    check(&root, false, "a commondir link to nothing");
+    assert_eq!(by_git(&root), None);
+    let (root, own) = linked(&fresh());
+    fs::write(own.join("commondir"), format!("../..{}", "\n".repeat(5000))).unwrap();
+    check(&root, false, "a long commondir");
+    // Git would wait for a writer, so it isn't asked here.
+    let root = fresh();
+    let pipe = CString::new(root.join(".git/commondir").as_os_str().as_bytes()).unwrap();
+    // SAFETY: `pipe` is a NUL-terminated C string that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    check(&root, false, "a pipe as commondir");
     for name in ["objects", "refs"] {
         let root = fresh();
         let path = root.join(".git").join(name);
@@ -186,6 +203,8 @@ fn another_owner_is_left_to_git() {
     let temp = tempfile::tempdir().unwrap();
     let main = repository(&temp.path().join("main"));
     assert!(read(&main).is_some());
+    // The root, `.git` and the Git directory have one owner here, so this changes all three at
+    // once; a test can't give one of them to somebody else.
     assert_eq!(super::read(&main, user() + 1, |_| false), None);
 }
 
@@ -197,4 +216,16 @@ fn a_moved_object_directory_is_left_to_git() {
     let moved = |name: &str| name == "GIT_OBJECT_DIRECTORY";
     assert!(read(&main).is_some());
     assert_eq!(super::read(&main, user(), moved), None);
+}
+
+/// A root without `.git` when it was discovered stays no checkout, also after a `git init`.
+#[test]
+fn a_root_discovered_without_git_stays_no_checkout() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let identity = super::super::WorkspaceIdentity::discover(Some(&root), &root).unwrap();
+    git(&root, &["init", "-q"]);
+    assert!(read(&root).is_some());
+    let error = identity.git_common_dir().unwrap_err().to_string();
+    assert!(error.contains("not_checkout"), "{error}");
 }

@@ -586,8 +586,9 @@ impl WorkspaceIdentity {
         self.git_common_dir_with_executable_by(Path::new("git"), by)
     }
     /// The common Git directory of an ordinary checkout, read without starting Git (#2082);
-    /// `None` leaves the answer to Git.
+    /// `None` leaves the answer to Git, as for a root that was no checkout when it was discovered.
     pub(crate) fn read_git_common_dir(&self) -> Option<PathBuf> {
+        self.git_dir.as_ref()?;
         common_dir::read(&self.root, owner(), |name| std::env::var_os(name).is_some())
     }
     /// Alternate executable permits a deterministic stalled-child fixture.
