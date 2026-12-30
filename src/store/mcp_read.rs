@@ -3794,8 +3794,6 @@ impl EvidenceResponse {
             }))
     }
 
-    /// The selected bindings of `producer`, or of the default one, decide which callers are
-    /// left out.
     /// How many files of the searched languages a callers' search covers, by language and
     /// coverage state, after checking what the revision says of each of them.
     ///
@@ -3875,6 +3873,8 @@ impl EvidenceResponse {
         Ok(counts)
     }
 
+    /// The selected bindings of `producer`, or of the default one, decide which callers are
+    /// left out.
     fn mcp_incoming_scan(
         &self,
         symbol_id: &str,
@@ -9349,11 +9349,13 @@ pub(crate) mod find_scope_tests {
                     .unwrap()
                     .query_row("SELECT id FROM native_source_sets", [], |row| row.get(0))
                     .unwrap();
+                // Selecting a revision also finds some of these defects. The scan must find each
+                // one itself, so the revision is selected before the damage.
+                let selected = store.evidence_response().unwrap().selected(None).unwrap();
                 if !sql.is_empty() {
                     damage(&store, &sql.replace("PATH", path));
                 }
                 let read = store.evidence_response().unwrap();
-                let selected = read.selected(None).unwrap();
                 let key = |path: &str| crate::native_records::DocumentKey {
                     source_set_id: source_set_id.clone(),
                     language: if path.ends_with("ts") {
