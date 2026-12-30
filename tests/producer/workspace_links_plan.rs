@@ -494,6 +494,8 @@ fn oversized_member_source_is_not_captured_even_as_a_positive_entry() {
 fn a_generated_project_uses_the_driver_only_with_the_pinned_versions() {
     let mut own_config = ambient_modules(false);
     own_config.insert("tsconfig.json".into(), "{}".into());
+    // Without declared workspaces it has no packages that would need the driver (#1873).
+    own_config.insert("package.json".into(), r#"{"name":"root"}"#.into());
     for (compiler, tree, scoped) in [
         (Some("5.9.3"), ambient_modules(false), true),
         (Some("5.9.3"), own_config, false),
