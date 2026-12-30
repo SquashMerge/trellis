@@ -1,9 +1,9 @@
 # Amendment (#2092): a new run after an undone edit
 
 - **Issue:** [#2092](https://github.com/SquashMerge/trellis/issues/2092)
-- **Owner ruling:** none yet for this text. It serves the owner's "let's do our best to keep the stale window as short as possible" (owner, 2026-12-30)
+- **Owner ruling:** "Yes" to this text (owner, 2026-12-30)
 - **Date:** 2026-12-30
-- **Ratification:** proposed, needs the owner's approval
+- **Ratification:** ratified under the owner's ruling above, after both reviewers approved this text
 - **Amends:** [Automatic producer re-runs (#660)](../../local-topology.md#automatic-producer-re-runs-660)
 
 **What goes wrong today.** You edit a file while an automatic run of producer P is being imported,
