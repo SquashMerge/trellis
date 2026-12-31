@@ -7622,6 +7622,90 @@ fn the_publishing_transaction_writes_no_prewritten_rows() {
     assert_eq!(manifest_inside, tuples);
 }
 
+/// Every row of every `semantic_*` table, row IDs and stored types included.
+fn semantic_rows(db: &rusqlite::Connection) -> anyhow::Result<Vec<String>> {
+    let tables: Vec<String> = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'semantic_%' ORDER BY name")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut rows = Vec::new();
+    for table in tables {
+        let mut statement = db.prepare(&format!("SELECT * FROM {table}"))?;
+        let columns = statement.column_count();
+        let mut found = statement.query([])?;
+        while let Some(row) = found.next()? {
+            let values: Vec<rusqlite::types::Value> = (0..columns)
+                .map(|column| row.get(column))
+                .collect::<rusqlite::Result<_>>()?;
+            rows.push(format!("{table} {values:?}"));
+        }
+    }
+    Ok(rows)
+}
+
+/// #2093: a document's provenance rows repeat one basis, which is encoded once and whose
+/// capture is looked up once. One batch, written into the same index both ways, stores the same
+/// rows, the publishing transaction's included.
+#[test]
+fn encoding_a_repeated_basis_once_stores_the_same_rows() {
+    let world = definitions_world();
+    // Two artifacts, so the documents name different captures.
+    let descriptor = split_definitions(&world, false);
+    let (mut admitted, joined, _) = world
+        .join_with(
+            &descriptor,
+            &BatchLimits::PRODUCTION,
+            DestinationMutations::default(),
+        )
+        .unwrap();
+    let head = joined.destination_pin();
+    let leader = world.store.publication_for_tests().unwrap();
+    let mut stored = Vec::new();
+    let mut encodings = Vec::new();
+    for each_row in [true, false] {
+        trellis::store::set_encode_each_provenance_row_for_tests(each_row);
+        trellis::store::take_provenance_encodings_for_tests();
+        let result = world.store.publish_semantic_batch_observing_for_tests(
+            &joined,
+            admitted.stage_mut(),
+            head,
+            &leader,
+            &world.cancel,
+            |db| {
+                let repeated: i64 = db.query_row(
+                    "SELECT COUNT(*) FROM (SELECT payload_id FROM semantic_provenance WHERE capture_id IS NOT NULL GROUP BY payload_id,basis_id HAVING COUNT(*)>1)",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let captures: i64 = db.query_row(
+                    "SELECT COUNT(DISTINCT capture_id) FROM semantic_provenance",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!((repeated, captures), (2, 2));
+                stored.push(semantic_rows(db)?);
+                anyhow::bail!("read before the commit")
+            },
+        );
+        trellis::store::set_encode_each_provenance_row_for_tests(false);
+        encodings.push(trellis::store::take_provenance_encodings_for_tests());
+        let error = result.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("read before the commit"),
+            "{error:#}"
+        );
+        // The next round writes every row again: nothing of this one is left to reuse.
+        world.store.maintain_revisions(&leader).unwrap();
+        let left = table_counts(&world.db(), &PREWRITTEN_TABLES);
+        assert!(left.iter().all(|rows| *rows == 0), "{left:?}");
+    }
+    assert!(
+        encodings[0] > encodings[1] && encodings[1] > 0,
+        "the switch did not reach the writer: {encodings:?}"
+    );
+    assert_eq!(stored[0], stored[1]);
+}
+
 /// #995: a failure after the pre-write and before the publishing COMMIT leaves the prior head
 /// readable and publishes nothing; maintenance collects the unnamed rows, and the batch then
 /// publishes on retry.

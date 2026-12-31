@@ -259,6 +259,104 @@ fn differing_content_hashes_in_one_payload_fail_the_write() {
     assert_eq!(hash, None);
 }
 
+/// #2093: a row's basis and capture are reused from the row before it only while the basis stays
+/// the same. Two bases in the order A, B, A, B, with measured and derived rows on both, store
+/// the same rows as when every row's basis is encoded and its capture looked up.
+#[cfg(feature = "test-support")]
+#[test]
+fn alternating_bases_store_each_rows_own_basis_and_capture() {
+    let mut publication = publication();
+    let mut a = publication.provenance[0].basis.clone().unwrap();
+    a.lookup_dependencies = vec!["shared".into(), "only-a".into()];
+    let mut b = a.clone();
+    b.artifact_hash = hex('b');
+    b.lookup_dependencies = vec!["only-b".into(), "shared".into()];
+    let (measured, derived) = (
+        publication.provenance[0].clone(),
+        publication.provenance[1].clone(),
+    );
+    let row = |basis: &sem::SemanticBasis, raw: Option<char>, id: char| {
+        let mut row = if raw.is_some() { &derived } else { &measured }.clone();
+        row.id = hex(id);
+        if let Some(raw) = raw {
+            row.id = rejoin_id(&hex(raw));
+            row.derived_from.as_mut().unwrap().provenance_id = hex(raw);
+        }
+        row.basis = Some(basis.clone());
+        row
+    };
+    publication.provenance = vec![
+        row(&a, None, 'f'),
+        row(&a, Some('1'), '0'),
+        row(&a, None, 'e'),
+        row(&b, Some('2'), '0'),
+        row(&a, Some('3'), '0'),
+        row(&a, Some('4'), '0'),
+        row(&b, None, 'd'),
+        row(&b, Some('5'), '0'),
+    ];
+    let mut stored = Vec::new();
+    let mut encodings = Vec::new();
+    for each_row in [true, false] {
+        let db = index();
+        db.execute(
+            "INSERT INTO semantic_raw_captures VALUES(8,1,1,'[\"rust\"]','producer',?1,'set','captured',x'','decoder',NULL,NULL)",
+            [hex('b')],
+        )
+        .unwrap();
+        set_encode_each_provenance_row_for_tests(each_row);
+        take_provenance_encodings_for_tests();
+        let written = write(&db, &publication);
+        set_encode_each_provenance_row_for_tests(false);
+        encodings.push(take_provenance_encodings_for_tests());
+        written.unwrap();
+        let rows: Vec<(String, Option<i64>)> = db
+            .prepare("SELECT b.artifact_hash,p.capture_id FROM semantic_provenance p JOIN semantic_basis b USING(basis_id) ORDER BY p.ordinal")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let expected = [
+            ('a', None),
+            ('a', Some(7)),
+            ('a', None),
+            ('b', Some(8)),
+            ('a', Some(7)),
+            ('a', Some(7)),
+            ('b', None),
+            ('b', Some(8)),
+        ]
+        .map(|(artifact, capture)| (hex(artifact), capture));
+        assert_eq!(rows, expected, "each row: {each_row}");
+        stored.push(
+            [
+                "semantic_payloads",
+                "semantic_basis",
+                "semantic_basis_lookup_dependencies",
+                "semantic_projection_lookup_dependencies",
+                "semantic_provenance",
+            ]
+            .map(|table| all_rows(&db, table)),
+        );
+    }
+    assert_eq!(encodings, [8, 4]);
+    assert_eq!(stored[0], stored[1]);
+}
+
+#[cfg(feature = "test-support")]
+fn all_rows(db: &Connection, table: &str) -> Vec<Vec<rusqlite::types::Value>> {
+    let mut statement = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
+    let columns = statement.column_count();
+    statement
+        .query_map([], |row| {
+            (0..columns).map(|column| row.get(column)).collect()
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
 /// A stage with two valid claims of artifact 0, published as capture 7, whose document the
 /// publication has keyed (`RAW_PROOF_DOCUMENTS_SQL`).
 fn staged() -> Connection {

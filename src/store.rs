@@ -8025,6 +8025,41 @@ impl<'a> PayloadBatch<'a> {
     }
 }
 
+#[cfg(feature = "test-support")]
+thread_local! {
+    static TEST_ENCODE_EACH_PROVENANCE_ROW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_PROVENANCE_ENCODINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Makes this thread's publications encode the basis and look up the capture of every
+/// provenance row, for the test that both ways store the same rows (#2093).
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn set_encode_each_provenance_row_for_tests(on: bool) {
+    TEST_ENCODE_EACH_PROVENANCE_ROW.with(|each| each.set(on));
+}
+
+/// How many provenance rows' bases this thread encoded since the last call: shows that
+/// [`set_encode_each_provenance_row_for_tests`] reached the writer.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn take_provenance_encodings_for_tests() -> usize {
+    TEST_PROVENANCE_ENCODINGS.take()
+}
+
+fn encode_provenance_basis(basis: &crate::semantic_records::SemanticBasis) -> Result<String> {
+    #[cfg(feature = "test-support")]
+    TEST_PROVENANCE_ENCODINGS.with(|count| count.set(count.get() + 1));
+    Ok(serde_json::to_string(basis)?)
+}
+
+fn encodes_each_provenance_row() -> bool {
+    #[cfg(feature = "test-support")]
+    return TEST_ENCODE_EACH_PROVENANCE_ROW.with(std::cell::Cell::get);
+    #[cfg(not(feature = "test-support"))]
+    false
+}
+
 /// One coverage tuple whose payload is written and whose manifest row is not (#995): what the
 /// publishing transaction still writes for it.
 struct CoveragePlan {
@@ -8034,6 +8069,8 @@ struct CoveragePlan {
     payload: Option<i64>,
     /// The freshness of each basis the payload records, by its stored basis ID.
     freshness: Vec<(i64, crate::semantic_records::Freshness)>,
+    /// How long writing the payload's rows took, for the import's diagnostics (#2093).
+    insert: Duration,
     /// Test seam: a reused payload the FULL oracle checks once its manifest row is written.
     #[cfg(feature = "test-support")]
     oracle: Option<native_first::oracle::PayloadHit>,
@@ -8124,6 +8161,7 @@ fn prewrite_coverage(
             producer_version: producer.version.clone(),
             payload,
             freshness,
+            insert: Duration::ZERO,
             #[cfg(feature = "test-support")]
             oracle: None,
         };
@@ -8139,6 +8177,9 @@ fn prewrite_coverage(
             return Ok(plan(None, Vec::new()));
         }
         let mut bases: BTreeMap<String, (&sem::SemanticBasis, sem::Freshness)> = BTreeMap::new();
+        // A document's rows repeat one basis, so only a row that differs from the one before
+        // it is encoded (#2093).
+        let mut last: Option<(&sem::SemanticBasis, sem::Freshness)> = None;
         for proof in publication
             .provenance
             .iter()
@@ -8148,8 +8189,12 @@ fn prewrite_coverage(
                 .basis
                 .as_ref()
                 .context("missing captured semantic basis")?;
+            if last == Some((basis, proof.freshness)) && !encodes_each_provenance_row() {
+                continue;
+            }
+            last = Some((basis, proof.freshness));
             let known = bases
-                .entry(serde_json::to_string(basis)?)
+                .entry(encode_provenance_basis(basis)?)
                 .or_insert((basis, proof.freshness));
             ensure!(
                 known.1 == proof.freshness,
@@ -8359,6 +8404,7 @@ fn prewrite_coverage(
                 None,
             ),
         };
+        let mut insert = Duration::ZERO;
         let (payload, basis_ids) = if let Some(payload) = hit {
             if reference_term.is_some() {
                 semantic_payload::validate_reference_hit(
@@ -8406,6 +8452,7 @@ fn prewrite_coverage(
             }
             (payload, ids)
         } else {
+            let started = Instant::now();
             execute_cached(
                 db,
                 "INSERT INTO semantic_payloads(payload_key,producer_id,producer_version,language,path,version_id,batch_id,join_inputs,tally) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
@@ -8433,6 +8480,7 @@ fn prewrite_coverage(
                 &dependencies,
                 &bound_calls,
             )?;
+            insert = started.elapsed();
             (payload, ids)
         };
         let mut freshness = Vec::with_capacity(bases.len());
@@ -8440,8 +8488,8 @@ fn prewrite_coverage(
             let basis_id = basis_ids.get(encoded).context("missing payload basis")?;
             freshness.push((*basis_id, *fresh));
         }
-        #[allow(unused_mut)]
         let mut plan = plan(Some(payload), freshness);
+        plan.insert = insert;
         #[cfg(feature = "test-support")]
         if let (Some(_), Some(captured)) = (hit, _captured_pin)
             && inputs.check_hits()
@@ -8732,6 +8780,8 @@ struct PrewriteTransactions<'a> {
     chunk_rows: u64,
     /// The open transaction's watch and the connection's change count when it began.
     open: std::cell::RefCell<Option<(ReadersBlockedWatch<'a>, u64)>>,
+    /// The COMMITs so far and the time they took, for the import's diagnostics (#2093).
+    commits: std::cell::Cell<(u64, Duration)>,
     #[cfg(feature = "test-support")]
     hook: &'a Mutex<Option<BatchPrewriteHook>>,
 }
@@ -8756,7 +8806,10 @@ impl<'a> PrewriteTransactions<'a> {
         let mut open = self.open.borrow_mut();
         if let Some((watch, _)) = open.as_mut() {
             watch.check(self.db);
+            let started = Instant::now();
             storage_result(self.db.execute_batch("COMMIT"))?;
+            let (count, spent) = self.commits.get();
+            self.commits.set((count + 1, spent + started.elapsed()));
             // COMMIT released the lock: the watch clears its mark only now.
             *open = None;
         }
@@ -8790,6 +8843,87 @@ impl Drop for PrewriteTransactions<'_> {
             let _ = self.db.execute_batch("ROLLBACK");
             *self.open.get_mut() = None;
         }
+    }
+}
+
+/// Where a batch publication's time goes while it writes the documents' evidence (#2093), as
+/// one `staged_semantic` marker with `TRELLIS_INDEX_DIAGNOSTICS=1`. Reading back is what is
+/// left of the whole, so it holds the few statements outside the other three.
+struct StagedSemanticTimes {
+    started: Instant,
+    commits: (u64, Duration),
+    changes: u64,
+    prepare: Duration,
+    insert: Duration,
+    documents: usize,
+    /// The rows read back: provenance, symbols, declaration bindings, references, call
+    /// bindings, type relationships and producer references.
+    facts: [usize; 7],
+}
+impl StagedSemanticTimes {
+    fn begin(prewrite: &PrewriteTransactions<'_>) -> Self {
+        Self {
+            started: Instant::now(),
+            commits: prewrite.commits.get(),
+            changes: prewrite.db.total_changes(),
+            prepare: Duration::ZERO,
+            insert: Duration::ZERO,
+            documents: 0,
+            facts: [0; 7],
+        }
+    }
+    fn count(
+        &mut self,
+        publication: &crate::semantic_records::SemanticPublication,
+        evidence: &crate::semantic_records::ProducerReferenceEvidence,
+    ) {
+        self.documents += 1;
+        for (total, rows) in self.facts.iter_mut().zip([
+            publication.provenance.len(),
+            publication.symbols.len(),
+            publication.declaration_bindings.len(),
+            publication.references.len(),
+            publication.call_bindings.len(),
+            publication.type_relationships.len(),
+            evidence.references.len(),
+        ]) {
+            *total += rows;
+        }
+    }
+    /// Emits the marker; called once the last of these documents' rows has committed.
+    fn emit(self, prewrite: &PrewriteTransactions<'_>) {
+        if !crate::diagnostic_markers::diagnostics_enabled() {
+            return;
+        }
+        let (commits, commit) = prewrite.commits.get();
+        let commit = commit.saturating_sub(self.commits.1);
+        let read_back = self
+            .started
+            .elapsed()
+            .saturating_sub(self.prepare + self.insert + commit);
+        let [
+            provenance,
+            symbols,
+            declarations,
+            references,
+            calls,
+            types,
+            uses,
+        ] = self.facts;
+        crate::diagnostic_markers::diagnostic_marker(
+            "import",
+            "staged_semantic",
+            &format!(
+                "read_back_us={} prepare_us={} insert_us={} commit_us={} commits={} documents={} rows_written={} provenance={provenance} symbols={symbols} declaration_bindings={declarations} references={references} call_bindings={calls} type_relationships={types} producer_references={uses}",
+                read_back.as_micros(),
+                self.prepare.as_micros(),
+                self.insert.as_micros(),
+                commit.as_micros(),
+                commits - self.commits.0,
+                self.documents,
+                prewrite.db.total_changes().saturating_sub(self.changes),
+            ),
+        );
     }
 }
 
@@ -8955,6 +9089,7 @@ fn prewrite_staged_semantic(
     producer: &crate::semantic_records::Producer,
     batch: PayloadBatch<'_>,
     inputs: &semantic_payload::KeyInputs,
+    times: &mut StagedSemanticTimes,
     gate: &dyn Fn() -> Result<()>,
 ) -> Result<Vec<CoveragePlan>> {
     let db = prewrite.db;
@@ -8967,7 +9102,9 @@ fn prewrite_staged_semantic(
         "stage.",
         producer,
         &mut |publication, reference_evidence| {
+            times.count(&publication, &reference_evidence);
             for coverage in &publication.coverage {
+                let started = Instant::now();
                 let settlement: Option<String> = query_row_cached(
                     db,
                     "SELECT record FROM stage.out_settlements WHERE language=?1 AND path=?2",
@@ -8978,7 +9115,7 @@ fn prewrite_staged_semantic(
                     |r| r.get(0),
                 )
                 .optional()?;
-                plans.push(prewrite_coverage(
+                let plan = prewrite_coverage(
                     db,
                     documents_at,
                     coverage,
@@ -8987,7 +9124,10 @@ fn prewrite_staged_semantic(
                     Some(batch),
                     inputs,
                     settlement.as_deref(),
-                )?);
+                )?;
+                times.insert += plan.insert;
+                times.prepare += started.elapsed().saturating_sub(plan.insert);
+                plans.push(plan);
             }
             if index % 1000 == 999 {
                 gate()?;
@@ -9298,6 +9438,9 @@ fn write_semantic_tuple(
         }
     }
     let mut basis_ids = BTreeMap::new();
+    // The last row's basis, its stored ID and, once a derived row asked for it, its capture.
+    // A document's rows repeat one basis, so they are written and looked up once (#2093).
+    let mut last: Option<(&crate::semantic_records::SemanticBasis, i64, Option<i64>)> = None;
     let mut provenance: BTreeMap<&str, i64> = BTreeMap::new();
     let mut content_hash: Option<Vec<u8>> = None;
     for proof in publication
@@ -9309,47 +9452,57 @@ fn write_semantic_tuple(
             .basis
             .as_ref()
             .context("missing captured semantic basis")?;
-        let encoded = serde_json::to_string(basis)?;
-        let basis_id = if let Some(&id) = basis_ids.get(&encoded) {
-            id
-        } else {
-            execute_cached(
-                db,
-                "INSERT INTO semantic_basis(payload_id,producer_id,producer_version,producer_hash,artifact_hash,language,source_set_id,captured_native_revision_id,source_manifest_hash,toolchain_hash,config_hash,dependency_hash) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-                params![
-                    payload,
-                    basis.producer_id,
-                    basis.producer_version,
-                    basis.producer_hash,
-                    basis.artifact_hash,
-                    semantic_variant(&basis.language)?,
-                    basis.source_set_id,
-                    basis.revision_id,
-                    basis.source_manifest_hash,
-                    basis.toolchain_hash,
-                    basis.config_hash,
-                    basis.dependency_hash,
-                ],
-            )?;
-            let id = db.last_insert_rowid();
-            for (ordinal, lookup) in basis.lookup_dependencies.iter().enumerate() {
-                execute_cached(
-                    db,
-                    "INSERT INTO semantic_basis_lookup_dependencies VALUES(?1,?2,?3)",
-                    params![id, ordinal as i64, lookup],
-                )?;
-                execute_cached(
-                    db,
-                    "INSERT OR IGNORE INTO semantic_projection_lookup_dependencies VALUES(?1,?2)",
-                    params![payload, lookup],
-                )?;
+        let (basis_id, known_capture) = match last {
+            Some((known, id, capture)) if known == basis && !encodes_each_provenance_row() => {
+                (id, capture)
             }
-            basis_ids.insert(encoded, id);
-            id
+            _ => {
+                let encoded = encode_provenance_basis(basis)?;
+                let id = if let Some(&id) = basis_ids.get(&encoded) {
+                    id
+                } else {
+                    execute_cached(
+                        db,
+                        "INSERT INTO semantic_basis(payload_id,producer_id,producer_version,producer_hash,artifact_hash,language,source_set_id,captured_native_revision_id,source_manifest_hash,toolchain_hash,config_hash,dependency_hash) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                        params![
+                            payload,
+                            basis.producer_id,
+                            basis.producer_version,
+                            basis.producer_hash,
+                            basis.artifact_hash,
+                            semantic_variant(&basis.language)?,
+                            basis.source_set_id,
+                            basis.revision_id,
+                            basis.source_manifest_hash,
+                            basis.toolchain_hash,
+                            basis.config_hash,
+                            basis.dependency_hash,
+                        ],
+                    )?;
+                    let id = db.last_insert_rowid();
+                    for (ordinal, lookup) in basis.lookup_dependencies.iter().enumerate() {
+                        execute_cached(
+                            db,
+                            "INSERT INTO semantic_basis_lookup_dependencies VALUES(?1,?2,?3)",
+                            params![id, ordinal as i64, lookup],
+                        )?;
+                        execute_cached(
+                            db,
+                            "INSERT OR IGNORE INTO semantic_projection_lookup_dependencies VALUES(?1,?2)",
+                            params![payload, lookup],
+                        )?;
+                    }
+                    basis_ids.insert(encoded, id);
+                    id
+                };
+                (id, None)
+            }
         };
         let derived = proof.derived_from.as_ref();
-        let capture_id: Option<i64> = if derived.is_some() {
-            Some(query_row_cached(
+        let capture_id: Option<i64> = match (derived, known_capture) {
+            (None, _) => None,
+            (Some(_), Some(capture)) => Some(capture),
+            (Some(_), None) => Some(query_row_cached(
                 db,
                 "SELECT capture_id FROM semantic_raw_captures WHERE producer_id=?1 AND artifact_hash=?2 AND source_set_id=?3 AND captured_revision=?4",
                 params![
@@ -9359,10 +9512,9 @@ fn write_semantic_tuple(
                     basis.revision_id
                 ],
                 |row| row.get(0),
-            )?)
-        } else {
-            None
+            )?),
         };
+        last = Some((basis, basis_id, capture_id.or(known_capture)));
         if let Some(derived) = derived {
             ensure!(
                 proof.id
@@ -15602,6 +15754,7 @@ impl Store {
             documents: 0,
             chunk_rows,
             open: std::cell::RefCell::new(None),
+            commits: std::cell::Cell::default(),
             #[cfg(feature = "test-support")]
             hook: &self.batch_prewrite_hook,
         }
@@ -15779,6 +15932,7 @@ impl Store {
             )?;
             timer.mark("raw_rows");
             gate()?;
+            let mut times = StagedSemanticTimes::begin(&prewrite);
             let plans = prewrite_staged_semantic(
                 &prewrite,
                 &admitted.old_key,
@@ -15792,9 +15946,11 @@ impl Store {
                         .map(|delta| (delta.base_batch_id, delta.base_captured_key.as_str())),
                 },
                 &self.payload_key_inputs(),
+                &mut times,
                 &gate,
             )?;
             prewrite.commit()?;
+            times.emit(&prewrite);
             timer.mark("staged_semantic");
             (batch_id, plans)
         };
