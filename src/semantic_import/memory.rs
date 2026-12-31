@@ -635,11 +635,14 @@ impl DocumentJoinState for MemoryJoinIndex {
         start: usize,
         end: usize,
     ) -> Result<BTreeSet<String>> {
-        Ok(self
+        let symbols = self
             .type_uses
             .get(&(document.clone(), start, end))
             .cloned()
-            .unwrap_or_default())
+            .unwrap_or_default();
+        #[cfg(feature = "test-support")]
+        super::work::note_copied_symbols(symbols.len());
+        Ok(symbols)
     }
 
     fn single_type_use(

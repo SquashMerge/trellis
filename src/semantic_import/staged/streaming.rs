@@ -209,11 +209,12 @@ impl<'a> CompletedGlobal<'a> {
         while let Some(row) = rows.next()? {
             self.ctx.charge(1)?;
             self.ctx.check_cancel()?;
+            // SQLite reads the body of a row that doesn't count, too.
+            let body_bytes = u64::try_from(row.get::<_, i64>(1)?)?;
+            self.ctx.charge(usize::try_from(body_bytes / 1024)?)?;
             if !row.get::<_, bool>(3)? {
                 continue;
             }
-            let body_bytes = u64::try_from(row.get::<_, i64>(1)?)?;
-            self.ctx.charge(usize::try_from(body_bytes / 1024)?)?;
             let decoded = u64::try_from(row.get::<_, i64>(2)?)?
                 .checked_sub(std::mem::size_of::<MethodSummary>() as u64)
                 .context("corrupt staged method size")?;

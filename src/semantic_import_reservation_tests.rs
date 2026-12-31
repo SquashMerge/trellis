@@ -499,11 +499,10 @@ fn a_join_denied_at_any_reservation_fails_typed_and_returns_no_facts() {
     });
 }
 
-/// #1747: a file may now hold as many relationships as an import holds facts. An enum looks up
-/// its own, so many enums among many relationships cost steps in proportion to both and not to
-/// their product.
+/// #1747: each of many enums finds its own base among many relationships in any order. Every
+/// relationship and every enum counts as a step.
 #[test]
-fn many_enums_among_many_relationships_add_steps_in_proportion() {
+fn many_enums_find_their_bases_among_many_counted_relationships() {
     let steps = |enums: usize| {
         let mut source = String::new();
         let mut facts = vec![];
@@ -540,14 +539,13 @@ fn many_enums_among_many_relationships_add_steps_in_proportion() {
         })
     };
     let (few, many) = (steps(20), steps(80));
-    // At least every relationship is read once, and four times the file costs about four times
-    // as much; a scan for each enum would cost sixteen times as much.
-    assert!(few >= 20 * 5, "{few} steps");
+    assert!(few >= 20 * 5 + 20, "{few} steps");
     assert!(many <= 5 * few, "{few} steps, then {many}");
 }
 
 /// #1747: one method can have many relationships, and its class's base many names. What is
-/// read for a relationship doesn't grow with either.
+/// read for a relationship doesn't grow with either: the names are copied at most once each.
+#[cfg(feature = "test-support")]
 #[test]
 fn many_relationships_of_one_method_add_steps_in_proportion() {
     let steps = |many: usize| {
@@ -573,7 +571,10 @@ fn many_relationships_of_one_method_add_steps_in_proportion() {
             assert_eq!(methods.unwrap().len(), 1, "the relationships have a method");
             let store = Metered::new(memory, None);
             let mut sink = MemoryJoinSink::default();
+            take_copied_symbols_for_tests();
             emit_type_relationships(&store, &index, &mut sink).unwrap();
+            let copied = take_copied_symbols_for_tests();
+            assert!(copied <= 2 * many, "{copied} copied of {many} names");
             // Which of the names the base has isn't known.
             assert!(sink.into_facts().type_relationships.is_empty());
             store.steps.get()
