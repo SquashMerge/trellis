@@ -1618,9 +1618,6 @@ fn drain_requests_observed_with_cancel(
                     {
                         work.last_accounted_pin = None;
                     }
-                    // This index compared the checkout with the disk outside the watcher's own
-                    // reconciliation, whose older comparison no longer decides what counts.
-                    work.watch.count_every_change();
                     work.request_coverage = candidate.into_inner().and_then(|mut cert| {
                         cert.pin = result.as_ref().ok().copied();
                         (cert.verified && cert.pin.is_some()).then_some(cert)

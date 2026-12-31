@@ -1404,6 +1404,65 @@ fn a_new_left_out_folder_stops_indexing_once() {
     }
 }
 
+/// #2099, with the operating system's own events: an edit is published while something keeps
+/// writing new files into a hidden folder. Each attempt sees such an event before it goes on.
+#[test]
+fn an_edit_is_published_while_a_hidden_folder_is_written() {
+    use notify::{RecursiveMode, Watcher};
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    fs::create_dir(root.join(".cache")).unwrap();
+    fs::write(root.join("a.js"), "function before() {}\n").unwrap();
+    let store = Store::open_for_tests(state.path(), root).unwrap();
+    let options = IndexOptions::new(root.to_owned());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let owner =
+        index_coordinator::establish_serving_session(&store, Some(&options), &cancel).unwrap();
+    let mut work = WatcherWork::new(&store, &owner, &options).unwrap();
+    // Late events of the setup above can stop an attempt.
+    trellis::testing::wait_until("the first comparison", || {
+        work.reconcile_due(&store, &owner, &options, &cancel, true)
+            .unwrap()
+    });
+
+    let (seen, events) = std::sync::mpsc::channel();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let _ = seen.send(event);
+    })
+    .unwrap();
+    watcher
+        .watch(&root.join(".cache"), RecursiveMode::Recursive)
+        .unwrap();
+    fs::write(root.join("a.js"), "function after() {}\n").unwrap();
+    let mut files = 0;
+    trellis::testing::wait_until("the edit is published", || {
+        work.reconcile_due_observed(&store, &owner, &options, &cancel, true, |_, _| {
+            files += 1;
+            let name = format!("f{files}.js");
+            fs::write(root.join(".cache").join(&name), "function f() {}\n").unwrap();
+            loop {
+                let event = events
+                    .recv_timeout(trellis::testing::HANG_BACKSTOP)
+                    .unwrap()
+                    .unwrap();
+                if event.paths.iter().any(|path| path.ends_with(&name)) {
+                    break;
+                }
+            }
+        })
+        .unwrap();
+        let (_, source) = store.source_at("a.js", None).unwrap().unwrap();
+        source.text.contains("after")
+    });
+    assert!(
+        store
+            .source_at(&format!(".cache/f{files}.js"), None)
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[test]
 fn build_output_filter_preserves_ignore_changes_and_source_renames() {
     use notify::{

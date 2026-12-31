@@ -1115,13 +1115,6 @@ impl WatchSignals {
         }
     }
 
-    /// Every change outside the always excluded folders counts until the next
-    /// `ignore_unindexed`.
-    pub(crate) fn count_every_change(&self) {
-        let _ingress = self.lock_ingress();
-        self.filter.set(None);
-    }
-
     /// An indexing attempt starts from `generation`: remember the first change after it.
     pub(crate) fn begin_attempt(&mut self, generation: u64) {
         self.attempt = Some(generation);

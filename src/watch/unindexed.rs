@@ -48,19 +48,19 @@ impl Unindexed {
 
     /// Whether every path `event` names lies inside a left-out folder.
     pub(crate) fn ignores(&self, event: &Event, executable: Option<&Path>) -> bool {
-        // A program that no longer resolves may be the very thing that changed.
-        let Some(executable) = executable else {
+        if self.roots.iter().any(|root| whole_checkout(event, root))
+            || !event.paths.iter().all(|path| self.left_out(path))
+        {
+            return false;
+        }
+        // A program that is gone may be the very thing that changed.
+        let Some(Ok(program)) = executable.map(fs::metadata) else {
             return false;
         };
-        let Ok(resolved) = fs::canonicalize(executable) else {
-            return false;
-        };
-        !self.roots.iter().any(|root| whole_checkout(event, root))
-            && event.paths.iter().all(|path| {
-                path != executable
-                    && fs::canonicalize(path).ok().as_ref() != Some(&resolved)
-                    && self.left_out(path)
-            })
+        !event.paths.iter().any(|path| {
+            fs::symlink_metadata(path)
+                .is_ok_and(|file| (file.dev(), file.ino()) == (program.dev(), program.ino()))
+        })
     }
 
     /// Whether `event` removes or renames a folder the comparison walked. An ignore file in it

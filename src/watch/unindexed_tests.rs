@@ -2,7 +2,9 @@
 use super::super::{Ingress, Waker, WatchSignals};
 use super::*;
 use crate::{indexer::IndexOptions, model::CancelFlag};
-use notify::event::{CreateKind, DataChange, Flag, MetadataKind, RemoveKind, RenameMode};
+use notify::event::{
+    AccessKind, AccessMode, CreateKind, DataChange, Flag, MetadataKind, RemoveKind, RenameMode,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const EDIT: EventKind = EventKind::Modify(ModifyKind::Data(DataChange::Content));
@@ -31,6 +33,10 @@ fn write(root: &Path, path: &str, text: &str) {
 fn fixture() -> Fixture {
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
+    fixture_at(temp, root)
+}
+
+fn fixture_at(temp: tempfile::TempDir, root: PathBuf) -> Fixture {
     for (path, text) in [
         (".gitignore", "cache/\n*.log\n"),
         ("src/a.ts", "export function a() {}\n"),
@@ -182,6 +188,29 @@ fn a_new_folder_is_judged_by_the_same_rules() {
     assert!(f.counts(EDIT, &[".lib/deep/new.js"]));
 }
 
+/// A checkout opened through a link, as `/tmp` and `/var` are on macOS. Events name the
+/// resolved path there.
+#[test]
+fn a_checkout_opened_through_a_link_drops_both_spellings() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    fs::create_dir_all(base.join("real/checkout")).unwrap();
+    std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+    let mut f = fixture_at(temp, base.join("link/checkout"));
+    for root in ["link/checkout", "real/checkout"] {
+        f.root = base.join(root);
+        write(&f.root, ".cache/new.js", "function n() {}\n");
+        assert!(!f.counts(EDIT, &["cache/deep/entry.js"]), "{root}");
+        assert!(!f.counts(CREATE, &[".cache/new.js"]), "{root}");
+        assert!(f.counts(EDIT, &["src/a.ts"]), "{root}");
+        assert!(f.on(), "{root}");
+        assert!(f.counts(EDIT, &[".gitignore"]), "{root}");
+        assert!(!f.on(), "{root}");
+        f.root = base.join("link/checkout");
+        f.compare();
+    }
+}
+
 #[test]
 fn symbolic_links_count() {
     let f = fixture();
@@ -191,14 +220,23 @@ fn symbolic_links_count() {
     assert!(f.counts(EDIT, &["cache/linked/a.ts"]));
 }
 
-/// A left-out folder counts under any spelling but its own, and an ignore file in any.
+/// A left-out folder, and the folders above it, count under any spelling but their own. An
+/// ignore file does under any.
 #[test]
 fn a_spelling_that_is_not_the_one_on_disk_counts() {
-    let f = fixture();
+    let mut f = fixture();
     assert!(f.counts(EDIT, &["Cache/deep/entry.js"]));
+    // Below a left-out folder the spelling doesn't matter: the walk never gets there.
+    assert!(!f.counts(EDIT, &["cache/Deep/entry.js"]));
     // A new folder whose name a rule covers only in the spelling of the event.
-    write(&f.root, "src/CACHE/x", "1");
-    assert!(f.counts(EDIT, &["src/cache/x"]));
+    write(&f.root, "src/CACHE/x.js", "function x() {}\n");
+    assert!(f.counts(EDIT, &["src/cache/x.js"]));
+    f.compare();
+    // The same folder once it is walked, and a left-out folder in a walked one.
+    assert!(f.counts(EDIT, &["src/cache/x.js"]));
+    write(&f.root, "src/.cache/x.js", "function x() {}\n");
+    assert!(!f.counts(EDIT, &["src/.cache/x.js"]));
+    assert!(f.counts(EDIT, &["Src/.cache/x.js"]));
     assert!(f.on());
     write(&f.root, "src/.GitIgnore", "");
     assert!(f.counts(EDIT, &["src/.GitIgnore"]));
@@ -216,13 +254,6 @@ fn removing_or_renaming_a_walked_folder_switches_the_filter_off() {
         assert!(!f.on(), "{kind:?}");
         f.compare();
     }
-}
-
-#[test]
-fn an_index_outside_the_reconciliation_switches_the_filter_off() {
-    let f = fixture();
-    f.watch.count_every_change();
-    assert!(f.counts(EDIT, &["cache/deep/entry.js"]));
 }
 
 #[test]
@@ -269,7 +300,7 @@ fn lost_events_and_watcher_errors_switch_the_filter_off() {
     assert!(f.on(), "an error that doesn't count");
     f.watch.submit_event(error("src"));
     assert!(!f.on());
-    // A degraded watcher reports nothing the filter could drop.
+    // Trellis has stopped watching: a later comparison doesn't switch it on again.
     let batch = f.watch.drain();
     assert!(f.watch.acknowledge(&batch));
     f.watch.ignore_unindexed(f.unindexed(), batch.generation);
