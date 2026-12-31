@@ -818,7 +818,6 @@ impl Passes<'_> {
         budget: &mut crate::expansions::Budget,
     ) -> Result<()> {
         use crate::expansions::Documents as _;
-        use protobuf::Message as _;
         let artifact = self.artifact_context(side, cargo_targets, 0);
         let binding = scip_raw::ExtensionBinding {
             sha256,
@@ -857,8 +856,7 @@ impl Passes<'_> {
             let document = if entry.uses.is_empty() {
                 scip_raw::document_header(wire)?
             } else {
-                scip::types::Document::parse_from_bytes(wire)
-                    .map_err(|_| admission("paired document"))?
+                scip_raw::parse_document(wire).map_err(|_| admission("paired document"))?
             };
             let mut chosen = BTreeMap::new();
             for annotation in &entry.uses {
