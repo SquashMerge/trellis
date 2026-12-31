@@ -217,9 +217,10 @@ impl EvidenceResponse {
             && subject.kind != "variable"
         {
             let (_, source) = self.producer_call_source(&selected, &subject.document)?;
-            let ambient = crate::indexer_ts::ambient_ranges(&subject.document.path, &source.bytes)?;
+            let ambient =
+                crate::source_shapes::ambient_ranges(&subject.document.path, &source.bytes)?;
             uses.only_declared =
-                crate::semantic_import::declares_only(subject, &source.bytes, &ambient);
+                crate::source_shapes::declares_only(subject, &source.bytes, &ambient);
         }
         let twins = crate::semantic_records::javascript_twins(&subject.document.path);
         let twins = serde_json::to_string(&twins)?;

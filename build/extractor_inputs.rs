@@ -26,6 +26,8 @@
 ///   their capture and their record types.
 /// - `model` (addition): the graph `Symbol`/`CallSite`/`ControlRegion` types
 ///   whose serde shape is the stored graph payload and projection hash input.
+/// - `source_shapes`: the TypeScript grammar choice and what a declaration is by its source,
+///   moved out of `indexer_ts` and `indexer_java`.
 /// - `parallel` (addition): the ordered worker map whose ordering contract
 ///   keeps extraction output byte-identical to a sequential run.
 pub const EXTRACTION_MODULES: &[&str] = &[
@@ -52,6 +54,7 @@ pub const EXTRACTION_MODULES: &[&str] = &[
     "src/search_card_records.rs",
     "src/search_capture.rs",
     "src/skipped_source.rs",
+    "src/source_shapes.rs",
 ];
 
 /// Fixture conversion is compiled only for test-support captures. It must not
