@@ -576,14 +576,32 @@ impl WorkspaceIdentity {
         if let Some(git) = crate::testing::fixture_git() {
             return self.git_common_dir_with_executable_by(&git, by);
         }
-        self.verify_readonly()?;
-        if by.is_none_or(|by| std::time::Instant::now() < by)
-            && let Some(path) = self.read_git_common_dir()
-        {
-            self.verify_readonly()?;
-            return Ok(path);
+        match self.read_git_common_dir_by(by, std::time::Instant::now)? {
+            Some(path) => Ok(path),
+            None => self.git_common_dir_with_executable_by(Path::new("git"), by),
         }
-        self.git_common_dir_with_executable_by(Path::new("git"), by)
+    }
+    /// [`Self::read_git_common_dir`] between two checks of the root. An answer that comes only after
+    /// `by`, on the clock `now`, is `unavailable`, as from Git.
+    fn read_git_common_dir_by(
+        &self,
+        by: Option<std::time::Instant>,
+        now: impl Fn() -> std::time::Instant,
+    ) -> Result<Option<PathBuf>> {
+        self.verify_readonly()?;
+        let in_time = || by.is_none_or(|by| now() < by);
+        if !in_time() {
+            return Ok(None);
+        }
+        let Some(path) = self.read_git_common_dir() else {
+            return Ok(None);
+        };
+        self.verify_readonly()?;
+        ensure!(
+            in_time(),
+            "unavailable: Git common-directory lookup timed out"
+        );
+        Ok(Some(path))
     }
     /// The common Git directory of an ordinary checkout, read without starting Git (#2082);
     /// `None` leaves the answer to Git, as for a root that was no checkout when it was discovered.

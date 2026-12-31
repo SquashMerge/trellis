@@ -1,7 +1,9 @@
 use super::*;
 use std::{
+    cell::RefCell,
     os::unix::fs::{PermissionsExt, symlink},
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 fn user() -> u32 {
@@ -243,4 +245,25 @@ fn a_root_discovered_without_git_stays_no_checkout() {
     assert!(read(&root).is_some());
     let error = identity.git_common_dir().unwrap_err().to_string();
     assert!(error.contains("not_checkout"), "{error}");
+}
+
+/// A caller's deadline that passes during the lookup makes it `unavailable`, also without Git.
+#[test]
+fn a_lookup_that_ends_after_its_deadline_is_unavailable() {
+    let temp = tempfile::tempdir().unwrap();
+    let main = repository(&temp.path().join("main"));
+    let identity = super::super::WorkspaceIdentity::discover(Some(&main), &main).unwrap();
+    let start = Instant::now();
+    let by = start + Duration::from_secs(1);
+    // The clock stands at `start` when the lookup begins, and at `end` when it is done.
+    let lookup = |end: Instant| {
+        let times = RefCell::new(vec![end, start]);
+        let found = identity.read_git_common_dir_by(Some(by), || times.borrow_mut().pop().unwrap());
+        assert!(times.borrow().is_empty(), "the clock wasn't read again");
+        found
+    };
+    let found = lookup(by - Duration::from_nanos(1)).unwrap();
+    assert_eq!(found, Some(main.join(".git")));
+    let error = lookup(by).unwrap_err().to_string();
+    assert!(error.contains("unavailable: "), "{error}");
 }
