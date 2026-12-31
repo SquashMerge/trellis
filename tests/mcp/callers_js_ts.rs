@@ -435,6 +435,34 @@ async fn the_name_in_unmeasured_source_of_the_other_language_is_a_gap() {
     assert_eq!(status["reasons"], json!(["unprovenMentions"]));
 }
 
+/// #2080: ordinary backslashes in files that Trellis reads only in part spell no name. A `\u` escape
+/// still could.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_backslashes_in_unmeasured_source_are_no_gap() {
+    let target = "app/near_ts.ts::NearTs";
+    let cut = |text: &str| format!("{text}\nfunction (\n");
+    let regex = cut(r"export const route = /^\/posts(\/my)?$/;");
+    let string = cut(r"export const lines = 'one\ntwo';");
+    let template = cut(r"export const cell = `\t${lines}\``;");
+    let escaped = cut(r"\u004eearTs();");
+    let ordinary = [
+        ("app/cut_regex.ts", regex.as_str()),
+        ("app/cut_string.js", &string),
+        ("app/cut_template.ts", &template),
+    ];
+    for (more, status, gaps) in [
+        (&ordinary[..], "complete", 0),
+        (&[("app/cut_escape.js", escaped.as_str())], "gaps", 1),
+    ] {
+        let checkout = imported_with(more).await;
+        let mut session = checkout.session();
+        let section = callers(&mut session, target, json!({"detail":"full"}));
+        assert_eq!(completeness(&section)["status"], status, "{section:#}");
+        let coverage = &section["meta"]["referenceCoverage"];
+        assert_eq!(coverage["gapDocuments"], gaps, "{section:#}");
+    }
+}
+
 /// `paths` that leave only the other language still leave files to search. Without either, there
 /// is none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

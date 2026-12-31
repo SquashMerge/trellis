@@ -239,7 +239,8 @@ For incoming calls, N is the **declared name** that #1674's `Probe::Name` alread
 
 - a non-ASCII byte, for a non-ASCII name;
 - the Kelvin sign, for a Rust name with a `K`;
-- a backslash, in Java, JavaScript and TypeScript;
+- a backslash, in Java, JavaScript and TypeScript (since
+  [#2080](../amendments/mcp-readonly-pilot-contract/2080-escaped-names.md), only a `\u` escape);
 - any non-ASCII byte, in Python.
 
 A qualified call spells its last segment, so module path segments add nothing for calls.
