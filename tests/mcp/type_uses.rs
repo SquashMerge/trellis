@@ -19,7 +19,9 @@ const FILES: &[(&str, &str)] = workspace![
     "src/lib.rs",
     "src/order.rs",
     "src/stock.rs",
+    "ts/mode.ts",
     "ts/order.ts",
+    "ts/run.ts",
     "ts/stock.ts",
     "tsconfig.json",
 ];
@@ -58,6 +60,7 @@ async fn assert_listed(
         }
         let nowhere = callers(&mut session, target, json!({"paths":["tsconfig.json"]}));
         assert_eq!(reasons(&nowhere), ["noFileSelected"], "{nowhere:#}");
+        assert_eq!(completeness(&nowhere)["scope"], "callsAndUses");
     }
 }
 
@@ -195,10 +198,34 @@ async fn java_classes_have_uses() {
                 "java/shop/Table.java:16 reference",
                 "java/shop/Table.java:20 reference",
                 "java/shop/Table.java:24 reference",
+                "java/shop/Table.java:24 reference",
+                "java/shop/Table.java:3 import",
             ],
         )],
     )
     .await;
+}
+
+/// The first call of a page says that the list also speaks for the uses. A page with only uses
+/// says nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_call_carries_the_status_of_the_list() {
+    let captured: (&[&str], &[u8]) = (
+        &["javascript", "typescript"],
+        include_bytes!("../fixtures/type_uses/typescript.scip"),
+    );
+    let checkout = imported_files(FILES, "scip-typescript", captured, None).await;
+    let mut session = checkout.session();
+    let call = callers(&mut session, "ts/stock.ts::Box", json!({"limit":1}));
+    assert_eq!(lines(&call), ["ts/order.ts:7 native"], "{call:#}");
+    let list = &call["rows"][0]["row"]["list"];
+    assert_eq!(list["scope"], "callsAndUses", "{call:#}");
+    assert_eq!(list["status"], "listed", "{call:#}");
+    let uses = callers(&mut session, "ts/stock.ts::LIMIT", json!({}));
+    assert!(!lines(&uses).is_empty(), "{uses:#}");
+    for row in uses["rows"].as_array().unwrap() {
+        assert!(row["row"].get("list").is_none(), "{row:#}");
+    }
 }
 
 /// A constant that holds a function is called like one, so its list can still be `complete`.
@@ -219,7 +246,7 @@ async fn a_constant_that_holds_a_function_stays_about_its_calls() {
 async fn without_evidence_the_list_has_a_gap() {
     let checkout = Checkout::with_files(FILES).await;
     let mut session = checkout.session();
-    for (target, files) in [("src/stock.rs::Item", 3), ("ts/stock.ts::LIMIT", 2)] {
+    for (target, files) in [("src/stock.rs::Item", 3), ("ts/stock.ts::LIMIT", 4)] {
         let section = callers(&mut session, target, json!({}));
         assert_eq!(completeness(&section)["status"], "gaps", "{section:#}");
         assert_eq!(reasons(&section), ["usesNotChecked"], "{section:#}");
@@ -307,4 +334,44 @@ async fn a_use_that_is_not_fresh_leaves_a_gap() {
     assert!(uses.get("filesNotChecked").is_none(), "{section:#}");
     assert_eq!(completeness(&section)["status"], "gaps", "{section:#}");
     assert_eq!(reasons(&section), ["usesNotChecked"], "{section:#}");
+}
+
+/// With more uses than a read may count, none is listed, and the list has a gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn too_many_uses_of_a_type_leave_a_gap() {
+    // SAFETY: nextest gives this test its own process, and nothing reads the environment yet:
+    // each thread takes its limit from it once, when it first needs one.
+    unsafe { std::env::set_var("TRELLIS_TEST_SITE_LIMIT", "1") };
+    let captured: (&[&str], &[u8]) = (&["rust"], include_bytes!("../fixtures/type_uses/rust.scip"));
+    let checkout = imported_files(FILES, "rust-analyzer", captured, None).await;
+    let section = callers(&mut checkout.session(), "src/stock.rs::Item", json!({}));
+    assert_eq!(section["meta"]["uses"]["notListed"], "tooMany");
+    assert!(lines(&section).is_empty(), "{section:#}");
+    assert_eq!(completeness(&section)["status"], "gaps", "{section:#}");
+    assert_eq!(completeness(&section)["scope"], "callsAndUses");
+    assert_eq!(reasons(&section), ["usesNotChecked"], "{section:#}");
+}
+
+/// A constant and a type share the name `Mode`, and the type checker names both at every use.
+/// Neither may claim such a use, so neither list is `complete`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_constant_and_a_type_of_one_name_claim_no_use() {
+    let captured: (&[&str], &[u8]) = (
+        &["javascript", "typescript"],
+        include_bytes!("../fixtures/type_uses/typescript.scip"),
+    );
+    let checkout = imported_files(FILES, "scip-typescript", captured, None).await;
+    let mut session = checkout.session();
+    let both = session.explore(json!({"schemaVersion":1,"kind":"symbol",
+        "target":"ts/mode.ts::Mode"}));
+    let both = both["data"]["candidates"].as_array().unwrap().clone();
+    assert_eq!(both.len(), 2, "{both:#?}");
+    for declared in both {
+        let target = declared["identity"]["syntaxId"].as_str().unwrap();
+        let section = callers(&mut session, target, json!({}));
+        assert!(lines(&section).is_empty(), "{declared:#} {section:#}");
+        assert_eq!(completeness(&section)["status"], "listed", "{section:#}");
+        assert_eq!(completeness(&section)["scope"], "callsAndUses");
+        assert_eq!(reasons(&section), ["unresolvedUses"], "{section:#}");
+    }
 }
