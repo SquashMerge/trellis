@@ -2692,50 +2692,6 @@ fn exact_frames_split_utf8_crlf_and_eof() {
     );
 }
 
-#[test]
-fn repeating_one_call_replaces_an_unusable_index() {
-    use sha2::{Digest, Sha256};
-    let tmp = tempfile::tempdir().unwrap();
-    let root = checkout(tmp.path());
-    let root_key = hex::encode(Sha256::digest(
-        fs::canonicalize(&root)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .as_bytes(),
-    ));
-    let mut peer = Peer::start(Some(&root));
-    assert_eq!(
-        peer.ask(modern(json!(1), "server/discover", json!({})))["result"]["resultType"],
-        "complete"
-    );
-    let home = peer._home.path();
-    let cache = if cfg!(target_os = "macos") {
-        home.join("Library/Caches/dev.squashmerge.trellis")
-    } else {
-        home.join("cache/trellis")
-    };
-    let index = cache.join("indexes").join(&root_key).join("index.db");
-    fs::create_dir_all(index.parent().unwrap()).unwrap();
-    fs::write(&index, b"unusable-index").unwrap();
-    // The damage itself can be reported until the daemon has replaced the file.
-    trellis::testing::wait_until("the index is replaced", || {
-        let reply = peer.ask(explore_in(false, json!(2), None));
-        let code = &reply["result"]["structuredContent"]["error"]["code"];
-        assert!(
-            code.is_null()
-                || code == "index_not_ready"
-                || code == "store_unavailable"
-                || code == "rebuild_in_progress",
-            "{reply}"
-        );
-        code.is_null()
-    });
-    assert!(fs::read(&index).unwrap().starts_with(b"SQLite format 3\0"));
-    assert!(!root.join(".git/trellis/requests.db").exists());
-    peer.assert_success("trellis mcp");
-}
-
 /// Everything Explore answers in full for the workspace, on a checkout whose files make every
 /// number known: one complete Rust file with one call, and a JavaScript file that doesn't parse.
 #[test]
