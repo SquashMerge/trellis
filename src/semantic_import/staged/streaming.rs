@@ -770,6 +770,32 @@ pub(super) fn append_reserved_with<T>(
     Ok(())
 }
 
+/// Pushes a row whose own slot is charged already. The buffer grows by an eighth, because a
+/// file can have hundreds of thousands of claims (#1747), and `spare` holds exactly its empty
+/// slots. The old buffer is charged too while the rows move.
+pub(super) fn push_charged<T>(
+    rows: &mut Vec<T>,
+    row: T,
+    spare: &mut Reservation,
+    live: &Rc<LiveBudget>,
+) -> Result<()> {
+    let slots = |count: usize| {
+        (count as u64)
+            .checked_mul(std::mem::size_of::<T>() as u64)
+            .ok_or_else(|| ScipCaptureError::LimitExceeded("unit expansion".into()))
+    };
+    if rows.len() == rows.capacity() {
+        let more = (rows.len() / 8).max(1);
+        let _old_buffer = live.reserve(slots(rows.capacity())?)?;
+        spare.grow(slots(more - 1)?)?;
+        rows.reserve_exact(more);
+    } else {
+        spare.release(slots(1)?)?;
+    }
+    rows.push(row);
+    Ok(())
+}
+
 struct DocumentIndex<'g, 'a> {
     global: &'g CompletedGlobal<'a>,
     document: native::DocumentKey,
@@ -2348,6 +2374,29 @@ mod reservation_tests {
         drop(rows);
         drop(retained);
         drop(budget.reserve(12 * slot).unwrap());
+    }
+
+    /// #1747: past two growth steps by two slots, every slot is charged once, and the old buffer
+    /// only while the rows move, whether the last buffer ends up full or not.
+    #[test]
+    fn charged_rows_pay_each_slot_once_across_growth() {
+        let slot = std::mem::size_of::<usize>() as u64;
+        // The most is held when the 19th row grows the buffer from 18 slots to 20.
+        let most = 18 + 20;
+        let push = |limit: u64, count: usize| -> Result<_> {
+            let budget = LiveBudget::new(limit * slot);
+            let (mut own, mut spare) = (budget.reserve(0)?, budget.reserve(0)?);
+            let mut rows = Vec::new();
+            for row in 0..count {
+                own.grow(slot)?;
+                push_charged(&mut rows, row, &mut spare, &budget)?;
+            }
+            assert_eq!(own.bytes() + spare.bytes(), rows.capacity() as u64 * slot);
+            Ok((rows.len(), rows.capacity()))
+        };
+        assert_eq!(push(most, 19).unwrap(), (19, 20));
+        assert_eq!(push(most, 20).unwrap(), (20, 20));
+        assert!(push(most - 1, 19).is_err());
     }
 
     fn row_context(conn: &Connection, limits: BatchLimits) -> JoinCtx<'_> {

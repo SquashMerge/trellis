@@ -893,21 +893,7 @@ impl DocumentClaims {
             by_proof
                 .entry(claim.captured_proof_id.clone())
                 .or_insert((claims.len(), claim_id));
-            if claims.len() == claims.capacity() {
-                // Filled slots are covered by retained claim roots; old slots overlap the move.
-                // An eighth more slots each time, because a file can have hundreds of thousands
-                // of claims (#1747); `spare` covers the ones not filled yet.
-                let slots = |count: usize| {
-                    (count as u64)
-                        .checked_mul(std::mem::size_of::<CapturedClaim>() as u64)
-                        .ok_or_else(|| ScipCaptureError::LimitExceeded("unit expansion".into()))
-                };
-                let more = (claims.len() / 8).max(1);
-                let _old_buffer = side.ctx.live.reserve(slots(claims.capacity())?)?;
-                spare = side.ctx.live.reserve(slots(more - 1)?)?;
-                claims.reserve_exact(more);
-            }
-            claims.push(claim);
+            streaming::push_charged(&mut claims, claim, &mut spare, &side.ctx.live)?;
         }
         let unfilled = spare.bytes();
         spare.transfer_to(&mut reservation, unfilled)?;
