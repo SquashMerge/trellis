@@ -234,13 +234,23 @@ pub fn entry() -> Value {
         &["match", "note", "hits"],
     );
     data["if"] = json!({"properties":{"match":{"const":"name"}}});
+    // Only an exact match shows code, and only a ranked hit has what matched it.
     data["then"] = json!({"required":["completeness"],
-        "properties":{"searchIndex":false,"exactName":false}});
-    // An answer that isn't ranked has exact matches, so its `exactName` isn't `none`.
+        "properties":{"searchIndex":false,"exactName":false,
+            "hits":{"items":{"properties":{
+                "matchedBy":false,"code":false,"endLine":false,"codeCut":false}}}}});
+    // An answer that isn't ranked has exact matches: only `auto` has one, and its `exactName`
+    // isn't `none`.
     data["else"] = json!({"properties":{"completeness":false},
         "if":{"required":["searchIndex"]},
-        "else":{"required":["exactName"],"properties":{"exactName":{"properties":{
-            "status":{"enum":["all","more","unknown"]}}}}}});
+        "then":{"if":{"required":["exactName"]},"then":{"properties":{"match":{"const":"auto"}}},
+            "properties":{
+                "exactName":{"properties":{"status":{"enum":["none","unknown"]}}},
+                "hits":{"items":{"required":["matchedBy"],
+                    "properties":{"code":false,"endLine":false,"codeCut":false}}}}},
+        "else":{"required":["exactName"],"properties":{"match":{"const":"auto"},
+            "exactName":{"properties":{"status":{"enum":["all","more","unknown"]}}},
+            "hits":{"items":{"properties":{"matchedBy":false}}}}}});
     let success = object(
         json!({"schemaVersion":{"const":1},"requestId":{"$ref":"#/$defs/RequestId"},
             "workspace":{"type":"string"},"catchingUp":{"type":"boolean"},
