@@ -40,19 +40,34 @@ fn units(state: &DaemonState) -> u64 {
     state.maintenance_telemetry.lock().unwrap().successful_units
 }
 
+/// What a failed assertion reports: units that made progress, deferrals, and how many of those
+/// met another connection's lock. `TRELLIS_INDEX_DIAGNOSTICS=1` also prints each deferral's reason.
+fn seen(state: &DaemonState) -> String {
+    let stats = state.maintenance_telemetry.lock().unwrap();
+    format!(
+        "units {}, deferred {}, busy {}",
+        stats.successful_units, stats.preemptions, stats.busy_attempts
+    )
+}
+
 #[test]
 fn one_worker_iteration_releases_a_revision_in_several_units() {
     let (_tmp, store, state, _options) = with_a_due_revision();
     state.run_maintenance_units(None);
-    assert_eq!(released(&store), 1);
-    assert!(units(&state) > 1, "{}", units(&state));
+    assert_eq!(released(&store), 1, "{}", seen(&state));
+    assert!(units(&state) > 1, "{}", seen(&state));
 }
 
 #[test]
 fn a_due_catch_up_ends_the_run_after_the_unit_in_flight() {
     let (_tmp, store, state, _options) = with_a_due_revision();
     state.run_maintenance_units(Some(state.worker_now()));
-    assert_eq!((units(&state), released(&store)), (1, 0));
+    assert_eq!(
+        (units(&state), released(&store)),
+        (1, 0),
+        "{}",
+        seen(&state)
+    );
 }
 
 #[test]
@@ -79,7 +94,9 @@ fn accepted_work_or_a_stop_ends_the_run() {
         let (_tmp, store, state, options) = with_a_due_revision();
         assert_eq!(
             state.run_maintenance_unit(),
-            crate::store::MaintenanceOutcome::Progress
+            crate::store::MaintenanceOutcome::Progress,
+            "case {case}: {}",
+            seen(&state)
         );
         // It arrives while the next unit starts.
         let (hooked, hooked_store) = (Arc::downgrade(&state), store.clone());
@@ -87,6 +104,11 @@ fn accepted_work_or_a_stop_ends_the_run() {
             accept(&hooked_store, &hooked.upgrade().unwrap(), &options);
         }));
         state.run_maintenance_units(None);
-        assert_eq!((units(&state), released(&store)), (1, 0), "case {case}");
+        assert_eq!(
+            (units(&state), released(&store)),
+            (1, 0),
+            "case {case}: {}",
+            seen(&state)
+        );
     }
 }
