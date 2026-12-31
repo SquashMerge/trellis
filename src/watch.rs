@@ -1042,7 +1042,8 @@ impl WatchSignals {
         }
     }
 
-    /// Nonblocking, bounded drain: never wait for a continuously active producer.
+    /// Take what is queued now. Waits only for a callback that is applying its short effects,
+    /// never for a continuously active producer.
     /// The caller must drain again before acting on a batch or checking its cutoff.
     pub fn drain(&mut self) -> DirtyBatch {
         // An error this watcher reported may have been dropped as overflow;
