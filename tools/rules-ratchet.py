@@ -923,7 +923,10 @@ def measure(trellis, daemon):
             raise Failed(f"rules check: {json.dumps(reply)[:2000]}")
         catching_up, partial = reply.get("catchingUp"), payload["partial"]
         stale = {key: value for key, value in payload["semanticDocumentStatus"].items() if value}
-        if partial or stale:
+        # Rules check marks documents that are still catching up as partial.
+        catch_up_only = (partial and catching_up and len(stale) == 1
+                         and stale.get("catchingUp", 0) > 0)
+        if (partial or stale) and not catch_up_only:
             break
         if not catching_up:
             return payload

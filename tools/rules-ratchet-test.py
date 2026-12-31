@@ -1546,11 +1546,16 @@ class CatchUpRetry(unittest.TestCase):
     def advance(self, seconds):
         self.now += seconds
 
-    def reply(self, *instances, catching_up=False, partial=False, older_basis=0):
+    def reply(self, *instances, catching_up=False, partial=False, older_basis=0,
+              documents_catching_up=0, needs_reimport=0):
         measured = {**payload(*instances), "partial": partial,
-                    "semanticDocumentStatus": {"olderBasis": older_basis, "catchingUp": 0,
-                                               "needsReimport": 0}}
-        return done(0, json.dumps({"catchingUp": catching_up, "payload": measured}))
+                    "semanticDocumentStatus": {"olderBasis": older_basis,
+                                               "catchingUp": documents_catching_up,
+                                               "needsReimport": needs_reimport}}
+        reply = {"payload": measured}
+        if catching_up is not None:
+            reply["catchingUp"] = catching_up
+        return done(0, json.dumps(reply))
 
     def trellis(self, *replies):
         replies = iter(replies)
@@ -1579,10 +1584,10 @@ class CatchUpRetry(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()) as err:
             return RR.main(), out.getvalue(), err.getvalue()
 
-    def test_catch_up_then_compare_only_the_fresh_reply(self):
-        catching = self.reply(catching_up=True)
+    def test_partial_document_catch_up_then_compare_only_the_fresh_reply(self):
+        partial = self.reply(catching_up=True, partial=True, documents_catching_up=1)
         fresh = self.reply(*TREE)
-        trellis = self.trellis(catching, catching, fresh)
+        trellis = self.trellis(partial, fresh)
         with tempfile.TemporaryDirectory() as directory:
             record = Path(directory) / "record.json"
             saved = Path(directory) / "saved.json"
@@ -1592,11 +1597,13 @@ class CatchUpRetry(unittest.TestCase):
             self.assertEqual((code, err), (0, ""))
             self.assertIn("rules ratchet: deviatingPairs 1", out)
             self.assertEqual(json.loads(saved.read_text()), json.loads(fresh.stdout)["payload"])
-        self.assertEqual(self.clock.sleep.call_args_list, [call(5), call(5)])
-        self.assertEqual(len(self.reads(trellis)), 3)
+        self.clock.sleep.assert_called_once_with(5)
+        self.assertEqual(len(self.reads(trellis)), 2)
 
     def test_repeated_catch_up_exhausts_one_budget_without_recording(self):
-        trellis = self.trellis(*[self.reply(catching_up=True)] * 120)
+        catching = self.reply(catching_up=True)
+        partial = self.reply(catching_up=True, partial=True, documents_catching_up=1)
+        trellis = self.trellis(catching, *[partial] * 119)
         with tempfile.TemporaryDirectory() as directory:
             record = Path(directory) / "record.json"
             saved = Path(directory) / "saved.json"
@@ -1606,7 +1613,7 @@ class CatchUpRetry(unittest.TestCase):
                                         "--save-payload", str(saved))
             self.assertEqual(code, 3)
             self.assertIn("not measured: rules check did not run on fresh, whole evidence: "
-                          "catchingUp True, partial False, {}", err)
+                          "catchingUp True, partial True, {'catchingUp': 1}", err)
             self.assertEqual(record.read_bytes(), before)
             self.assertFalse(saved.exists())
         self.assertEqual(self.now, 1600)
@@ -1637,7 +1644,9 @@ class CatchUpRetry(unittest.TestCase):
 
     def test_partial_or_stale_reply_fails_immediately(self):
         catching = self.reply(catching_up=True)
-        for evidence in ({"partial": True}, {"older_basis": 1}):
+        for evidence in ({"partial": True}, {"older_basis": 1},
+                         {"partial": True, "documents_catching_up": 1, "older_basis": 1},
+                         {"partial": True, "documents_catching_up": 1, "needs_reimport": 1}):
             for earlier in ((), (catching,)):
                 for catching_up in (False, True):
                     with self.subTest(evidence=evidence, retries=len(earlier), catching_up=catching_up):
@@ -1648,6 +1657,23 @@ class CatchUpRetry(unittest.TestCase):
                             RR.measure(trellis, trellis.start_daemon.return_value)
                         self.assertEqual(self.clock.sleep.call_args_list, [call(5)] * len(earlier))
                         self.assertEqual(len(self.reads(trellis)), len(earlier) + 1)
+
+    def test_partial_document_catch_up_without_top_level_flag_is_not_measured(self):
+        for catching_up in (None, False):
+            with self.subTest(catching_up=catching_up), tempfile.TemporaryDirectory() as directory:
+                partial = self.reply(catching_up=catching_up, partial=True, documents_catching_up=1)
+                trellis = self.trellis(partial)
+                record = Path(directory) / "record.json"
+                saved = Path(directory) / "saved.json"
+                code, _, err = self.run_main(trellis, "--update", "--record", str(record),
+                                             "--save-payload", str(saved))
+                self.assertEqual(code, 3)
+                self.assertIn("not measured: rules check did not run on fresh, whole evidence: "
+                              f"catchingUp {catching_up}, partial True, {{'catchingUp': 1}}", err)
+                self.assertFalse(record.exists())
+                self.assertFalse(saved.exists())
+                self.clock.sleep.assert_not_called()
+                self.assertEqual(len(self.reads(trellis)), 1)
 
 
 class ShutDown(unittest.TestCase):
