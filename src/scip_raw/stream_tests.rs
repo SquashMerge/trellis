@@ -221,7 +221,7 @@ pub(super) fn decode_whole_index_oracle(
             }
         }
     }
-    if relationships > 20000 {
+    if relationships > 4_000_000 {
         return Err(limit("relationships"));
     }
     if seen.len() != admitted.len() {

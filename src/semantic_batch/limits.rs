@@ -80,7 +80,7 @@ impl BatchLimits {
         external_symbols: 10_000,
         signature_occurrences: 10_000,
         message_depth: 16,
-        relationships_per_artifact: 20_000,
+        relationships_per_artifact: 4_000_000,
         staged_rows: 8_000_000,
         output_bytes: 8 * GIB,
         lookup_steps: 100_000_000,

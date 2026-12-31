@@ -675,6 +675,15 @@ fn emit_java_enum_extends<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
     revision_id: &str,
     document_relationships: &[RelationshipRow],
 ) -> Result<()> {
+    // By source symbol, so each enum reads its own and not the whole document's (#1747).
+    let mut enum_bases: BTreeMap<&str, Vec<&RelationshipRow>> = BTreeMap::new();
+    for claim in document_relationships {
+        if let (Some(source), Some(target)) = (&claim.source_symbol, &claim.target_symbol)
+            && target.ends_with("java/lang/Enum#")
+        {
+            enum_bases.entry(source).or_default().push(claim);
+        }
+    }
     let mut operation = store.operation()?;
     let document_types: Vec<_> = store
         .document_declarations(doc, &mut operation)?
@@ -708,12 +717,7 @@ fn emit_java_enum_extends<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
         {
             continue;
         }
-        for claim in document_relationships.iter().filter(|c| {
-            c.source_symbol.as_deref() == Some(source_symbol.as_str())
-                && c.target_symbol
-                    .as_deref()
-                    .is_some_and(|s| s.ends_with("java/lang/Enum#"))
-        }) {
+        for &claim in enum_bases.get(source_symbol.as_str()).into_iter().flatten() {
             let key = claim.target_symbol.as_deref().unwrap();
             let mut output_operation = store.operation()?;
             store.reserve_operation(&mut output_operation, || {
