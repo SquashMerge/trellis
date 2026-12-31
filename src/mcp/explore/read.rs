@@ -1139,10 +1139,12 @@ pub(super) fn attempt(
                     BTreeMap::new()
                 };
                 let declaration = &facts.relation.selected.selected.declaration;
+                // #2116: what calls by name can say all about.
                 let callable = matches!(
                     declaration.kind.as_str(),
                     "function" | "method" | "constructor"
-                ) && !declaration.is_js_accessor();
+                ) && declaration.lookup_key.is_some()
+                    && !declaration.is_js_accessor();
                 // #2059: with the variable's file, what only its text says of it.
                 let constant = own.filter(|_| declaration.kind == "variable");
                 // #2116: every declaration but a closure, also one that no call has to name.

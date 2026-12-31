@@ -257,28 +257,29 @@ async fn a_declaration_without_a_name_is_never_complete() {
     }
 }
 
-/// Reading or setting a property isn't a call, so a getter's list is never `complete`.
+/// A list of calls says too little about a getter or a setter, which runs without a call, and about
+/// a method whose name Trellis can't search for, so neither is ever `complete`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_getter_and_a_setter_are_never_complete() {
+async fn a_method_that_calls_by_name_dont_reach_is_never_complete() {
     let captured: (&[&str], &[u8]) = (
         &["javascript", "typescript"],
         include_bytes!("../fixtures/type_uses/typescript.scip"),
     );
     let checkout = imported_files(FILES, "scip-typescript", captured, None).await;
     let mut session = checkout.session();
-    let accessors = [16, 19].map(|line| {
-        user_of(
+    // `get depth`, `set depth`, `[Symbol.iterator]` and `#own` each use `kept`.
+    let mut seen = std::collections::BTreeSet::new();
+    for line in [16, 19, 22, 25] {
+        let method = user_of(
             &mut session,
             "ts/stock.ts::Shelf::kept",
             ("ts/stock.ts", line),
-        )
-    });
-    assert_ne!(accessors[0], accessors[1]);
-    for target in accessors {
-        let section = callers(&mut session, &target, json!({}));
+        );
+        let section = callers(&mut session, &method, json!({}));
         assert_eq!(completeness(&section)["status"], "listed", "{section:#}");
         assert_eq!(completeness(&section)["scope"], "callsAndUses");
         assert_eq!(reasons(&section), ["unresolvedUses"], "{section:#}");
+        assert!(seen.insert(method), "{line}");
     }
 }
 
