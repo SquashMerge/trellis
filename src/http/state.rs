@@ -630,13 +630,14 @@ impl DaemonState {
         self.note_state_change();
     }
     /// Run one maintenance unit on the worker thread, after its higher-priority
-    /// step (Decision 0009 §4), and report a failure at a bounded rate.
-    pub(super) fn run_maintenance_unit(&self) {
+    /// step (Decision 0009 §4), and report a failure at a bounded rate. Returns whether it
+    /// made progress, so that another unit may follow.
+    pub(super) fn run_maintenance_unit(&self) -> bool {
         let _step = self.step_lock.lock().unwrap();
         let failure = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.maintenance_tick()
         })) {
-            Ok(Ok(())) => None,
+            Ok(Ok(progress)) => return progress,
             Ok(Err(error)) => Some(maintenance_error_class(&error)),
             Err(_) => Some(("worker_join", 0)),
         };
@@ -650,6 +651,7 @@ impl DaemonState {
             let notice = maintenance_error_notice(category, code);
             best_effort_queue_stderr(std::io::stderr(), format_args!("{notice}"));
         }
+        false
     }
 
     /// Why maintenance must yield now, from the worker's own published state
@@ -897,33 +899,33 @@ impl DaemonState {
         }
     }
 
-    fn maintenance_tick(&self) -> anyhow::Result<()> {
+    fn maintenance_tick(&self) -> anyhow::Result<bool> {
         if self.retired() {
-            return Ok(());
+            return Ok(false);
         }
         use crate::store::MaintenanceOutcome;
         if self.retention_last_run.lock().unwrap().elapsed() < Duration::from_secs(60) {
-            return Ok(());
+            return Ok(false);
         }
         let session = match &*self.runtime.lock().unwrap() {
             RuntimeState::Ready(session) => Some(session.clone()),
             _ => None,
         };
         let Some(session) = session else {
-            return Ok(());
+            return Ok(false);
         };
         // Read selected options only outside a maintenance writer. A changed
         // watcher/options binding is intent until the worker replaces it.
         let options = match self.store.recorded_index_options() {
             Ok(Some(options)) => options,
             Ok(None) => self.config().options.clone(),
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(false),
         };
         if let Some(reason) = self.maintenance_priority_reason(&session, &options) {
             self.maintenance_deferred(&session, reason);
             *self.retention_last_run.lock().unwrap() =
                 Instant::now() - Duration::from_secs(60) + Duration::from_millis(250);
-            return Ok(());
+            return Ok(false);
         }
         let started = Instant::now();
         crate::index_coordinator::diagnostic_marker(
@@ -942,6 +944,7 @@ impl DaemonState {
             crate::index_coordinator::cooperative_maintenance_unit(&self.store, &session, || {
                 self.maintenance_priority(&session, &options)
             });
+        let progress = matches!(result, Ok(MaintenanceOutcome::Progress));
         let outcome = match &result {
             Ok(crate::store::MaintenanceOutcome::Progress) => "progress",
             Ok(crate::store::MaintenanceOutcome::Deferred) => "deferred",
@@ -993,7 +996,7 @@ impl DaemonState {
             Ok(MaintenanceOutcome::Idle) => {
                 *self.retention_last_run.lock().unwrap() = Instant::now();
                 if self.startup_release_pass.swap(false, Ordering::AcqRel) {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
             Err(error) => {
@@ -1005,10 +1008,10 @@ impl DaemonState {
         // The pass after reconciliation only settles owed releases (#1291): GC
         // keeps its cadence, first checked one interval after that pass.
         if self.startup_release_pass.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(progress);
         }
         self.gc_tick(&session, &options)?;
-        Ok(())
+        Ok(progress)
     }
 
     /// Exercise the independent low-priority maintenance lane at its deadline
@@ -1055,7 +1058,8 @@ impl DaemonState {
         *self.retention_last_run.lock().unwrap() = Instant::now() - Duration::from_secs(60);
         // The worker is the only writer (Decision 0009 §1): serialize with it.
         let _step = self.step_lock.lock().unwrap();
-        self.maintenance_tick()
+        self.maintenance_tick()?;
+        Ok(())
     }
 
     /// Drive the serial root-loss transition in a standalone fixture without
