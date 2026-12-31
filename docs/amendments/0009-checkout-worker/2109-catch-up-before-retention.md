@@ -1,9 +1,9 @@
 # Amendment (#2109): the catch-up goes before retention
 
 - **Issue:** [#2109](https://github.com/SquashMerge/trellis/issues/2109)
-- **Owner ruling:** none yet; the owner decides on this text
+- **Owner ruling:** "yes catching up should be highest priority" to this text (owner, 2026-12-31)
 - **Date:** 2026-12-31
-- **Ratification:** proposed, for the owner's ruling
+- **Ratification:** ratified under the owner's ruling above
 - **Amends:** [Native completion and bounded derived semantic units (#620)](../../semantic-evidence/decisions/0009-checkout-worker.md#amendment-native-completion-and-bounded-derived-semantic-units-620), [T03](../../local-topology.md#t03--use-locks-daemon-ownership-and-reads)
 
 **What goes wrong today.** After an edit, a short semantic catch-up brings the type checker's
