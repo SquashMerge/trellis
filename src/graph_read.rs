@@ -7,7 +7,7 @@ use crate::store::{
     id_codec, native_first, read_native_calls_v8, read_native_coverage_v8,
     read_native_declarations_v8, read_native_macro_expansions, read_semantic_history,
     read_semantic_tuple_for_call, semantic_display, semantic_payload, semantic_pin_key,
-    v8_native_scope_for, v8_owner_scope_for,
+    v8_declares, v8_native_scope_for, v8_owner_scope_for,
 };
 use crate::{
     call_selection::integrity,
@@ -73,6 +73,19 @@ impl<'a> SnapshotGraphSource<'a> {
             locations: BTreeMap::new(),
             documents: BTreeMap::new(),
         }
+    }
+
+    fn locate(&mut self, syntax_id: &str) -> Result<Option<DocumentKey>> {
+        if let Some(location) = self.locations.get(syntax_id) {
+            return Ok(location.clone());
+        }
+        let key = v8_owner_scope_for(self.db, syntax_id, self.selected)?.map(|scope| {
+            let key = scope.key.clone();
+            self.scopes.insert(key.clone(), scope);
+            key
+        });
+        self.locations.insert(syntax_id.to_string(), key.clone());
+        Ok(key)
     }
 
     fn scope(&mut self, key: &DocumentKey) -> Result<V8NativeScope> {
@@ -273,17 +286,8 @@ impl<'a> SnapshotGraphSource<'a> {
 }
 
 impl GraphSource for SnapshotGraphSource<'_> {
-    fn locate(&mut self, syntax_id: &str) -> Result<Option<DocumentKey>> {
-        if let Some(location) = self.locations.get(syntax_id) {
-            return Ok(location.clone());
-        }
-        let key = v8_owner_scope_for(self.db, syntax_id, self.selected)?.map(|scope| {
-            let key = scope.key.clone();
-            self.scopes.insert(key.clone(), scope);
-            key
-        });
-        self.locations.insert(syntax_id.to_string(), key.clone());
-        Ok(key)
+    fn declares(&mut self, syntax_id: &str, document: &DocumentKey) -> Result<bool> {
+        v8_declares(self.db, syntax_id, document, self.selected)
     }
 
     fn projection_endpoint(
@@ -662,9 +666,6 @@ pub(super) fn navigation_calls(
         let Some((id, target_key)) = disposition.exact_target else {
             continue;
         };
-        if source.locate(id)?.as_ref() != Some(target_key) {
-            continue;
-        }
         if !target_documents.contains_key(target_key) {
             let target = if target_key == &key {
                 document.nodes.clone()

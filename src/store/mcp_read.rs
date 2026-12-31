@@ -6578,11 +6578,11 @@ pub(crate) mod explore_semantic_tests {
         assert_eq!(all.relation.bound_elsewhere_omitted, 4);
     }
 
-    /// #1822: one read remembers the targets it has located. With a caller bound to each of two
-    /// targets and one unbound, every binding is the one a reader without that memory gives, and
-    /// its target is where a direct lookup finds it.
+    /// #2143: a call's target is looked for in the file that its binding names, never by a walk
+    /// through every file. It is where such a walk finds it, for callers bound to each of two
+    /// targets. A target that the named file doesn't declare is not found.
     #[test]
-    fn remembered_targets_are_the_ones_a_direct_lookup_finds() {
+    fn targets_are_looked_for_in_the_file_their_binding_names() {
         let fixture = PublishedFixture::new(
             &[
                 ("defs/target.rs", "fn Target() {}\n"),
@@ -6610,7 +6610,7 @@ pub(crate) mod explore_semantic_tests {
             let mut calls = fixture.native.calls.iter();
             calls.find(|call| call.document.path == path).unwrap()
         };
-        // A reader for one call has nothing to remember.
+        // The binding, checked against a walk through every file.
         let direct = |path: &str| {
             let bound = reader().call(call(path)).unwrap();
             if let Some(target) = bound.as_ref().and_then(|bound| bound.target_id.as_deref()) {
@@ -6634,7 +6634,7 @@ pub(crate) mod explore_semantic_tests {
         assert_eq!(target("src/c_unbound.rs"), None);
 
         let mut shared = reader();
-        crate::store::semantic_display::take_target_lookups_for_tests();
+        crate::store::take_owner_walks_for_tests();
         let read_shared = fixture
             .native
             .calls
@@ -6642,10 +6642,34 @@ pub(crate) mod explore_semantic_tests {
             .map(|call| (call.document.path.as_str(), shared.call(call).unwrap()))
             .collect::<Vec<_>>();
         assert_eq!(read_shared.len(), 5);
-        assert_eq!(
-            crate::store::semantic_display::take_target_lookups_for_tests(),
-            2
-        );
+        // Nor does it walk to tell whether a `new` call's target is a property.
+        for (_, bound) in &read_shared {
+            if let Some(bound) = bound {
+                assert!(!read.names_a_property(bound, &selected).unwrap());
+            }
+        }
+        assert_eq!(crate::store::take_owner_walks_for_tests(), 0);
+        let declares = |id: &str, path: &str| {
+            let mut document = here.document.as_ref().clone();
+            document.path = path.into();
+            crate::store::v8_declares(&read.db, id, &document, &selected).unwrap()
+        };
+        assert!(declares(&here.syntax_id, "defs/target.rs"));
+        assert!(!declares(&here.syntax_id, "defs/other.rs"));
+        assert!(!declares(&here.syntax_id, "defs/gone.rs"));
+        let plan = format!("EXPLAIN QUERY PLAN {}", crate::store::DECLARES);
+        let mut plan = read.db.prepare(&plan).unwrap();
+        let plan = plan
+            .query_map([""; 5], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        for by in [
+            "(revision_id=? AND language=? AND path=?)",
+            "(vid=? AND syntax_id=?)",
+        ] {
+            assert!(plan.iter().any(|step| step.contains(by)), "{plan:?}");
+        }
         for (path, bound) in &read_shared {
             assert_eq!(
                 format!("{bound:?}"),
@@ -6656,6 +6680,7 @@ pub(crate) mod explore_semantic_tests {
 
         // The scan leaves out the callers bound to the other declaration; it keeps the rest
         // with their own bindings.
+        crate::store::take_owner_walks_for_tests();
         let mut facts = read
             .mcp_native_incoming(
                 &here.syntax_id,
@@ -6667,6 +6692,8 @@ pub(crate) mod explore_semantic_tests {
             .unwrap()
             .unwrap();
         assert_eq!(facts.relation.bound_elsewhere_omitted, 2);
+        // Only the read's own subject.
+        assert_eq!(crate::store::take_owner_walks_for_tests(), 1);
         let semantic = read
             .mcp_native_incoming_semantics(&mut facts, &mut || Ok(()))
             .unwrap();

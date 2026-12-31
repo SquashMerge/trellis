@@ -429,38 +429,17 @@ impl BindingMatch {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Target lookups that read the index on this thread (#1822 tests).
-    static TARGET_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// The target lookups that read the index on this thread since the last call.
-#[cfg(test)]
-pub(crate) fn take_target_lookups_for_tests() -> usize {
-    TARGET_LOOKUPS.with(|count| count.replace(0))
-}
-
-/// Checks an exact target's location for `call_disposition`.
+/// Checks an exact target for `call_disposition`, in the file that the evidence names.
 struct Locate<'a> {
     db: &'a Connection,
     selected: &'a ReadRevision,
-    /// #1822: every target already located in this snapshot. One lookup walks all of the
-    /// revision's documents, and many callers share a target.
-    located: BTreeMap<String, Option<DocumentKey>>,
 }
 
 impl GraphSource for Locate<'_> {
-    fn locate(&mut self, syntax_id: &str) -> Result<Option<DocumentKey>> {
-        if let Some(located) = self.located.get(syntax_id) {
-            return Ok(located.clone());
-        }
-        #[cfg(test)]
-        TARGET_LOOKUPS.with(|count| count.set(count.get() + 1));
-        let located = v8_owner_scope_for(self.db, syntax_id, self.selected)?.map(|scope| scope.key);
-        self.located.insert(syntax_id.to_owned(), located.clone());
-        Ok(located)
+    fn declares(&mut self, syntax_id: &str, document: &DocumentKey) -> Result<bool> {
+        v8_declares(self.db, syntax_id, document, self.selected)
     }
+
     fn projection_endpoint(
         &mut self,
         projection: &crate::model::SemanticProjection,
@@ -554,11 +533,7 @@ impl<'a> SemanticCalls<'a> {
             validated_documents: BTreeSet::new(),
             validated_bases: BTreeSet::new(),
             document: None,
-            locate: Locate {
-                db,
-                selected,
-                located: BTreeMap::new(),
-            },
+            locate: Locate { db, selected },
         })
     }
 

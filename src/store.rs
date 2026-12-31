@@ -12105,12 +12105,28 @@ pub(crate) fn v8_native_scope_for(
     ))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Lookups on this thread that walked every file of a revision (#2143).
+    static OWNER_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The lookups that walked every file of a revision on this thread since the last call.
+#[cfg(test)]
+pub(crate) fn take_owner_walks_for_tests() -> usize {
+    OWNER_WALKS.with(|count| count.replace(0))
+}
+
+/// The file of the declaration `owner`. This walks every file of the revision, so a read asks it
+/// for its subject and not for each row. Where the file is known, use [`v8_declares`].
 pub(crate) fn v8_owner_scope_for(
     db: &Connection,
     owner: &str,
     selected: &ReadRevision,
 ) -> Result<Option<V8NativeScope>> {
     use crate::native_records::DocumentKey;
+    #[cfg(test)]
+    OWNER_WALKS.with(|count| count.set(count.get() + 1));
     let mut stmt = db.prepare_cached(
         "SELECT r.source_set_id,m.language,m.path
         FROM native_version_declarations d JOIN revision_documents m
@@ -12142,6 +12158,42 @@ pub(crate) fn v8_owner_scope_for(
         })
         .transpose()
 }
+
+/// Whether the file `document` of the selected revision has the declaration `syntax_id`.
+///
+/// Nothing indexes declarations by their ID alone, so [`v8_owner_scope_for`] walks every file of
+/// the revision. Ask this where the evidence already names the file (#2143).
+pub(crate) fn v8_declares(
+    db: &Connection,
+    syntax_id: &str,
+    document: &crate::native_records::DocumentKey,
+    selected: &ReadRevision,
+) -> Result<bool> {
+    let Some(id) = id_codec::encode_sid(syntax_id) else {
+        return Ok(false);
+    };
+    Ok(db
+        .prepare_cached(DECLARES)?
+        .query_row(
+            params![
+                selected.key,
+                document.source_set_id,
+                document.language,
+                document.path,
+                id
+            ],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// `CROSS JOIN` keeps SQLite from starting at the declarations.
+pub(crate) const DECLARES: &str = "SELECT 1 FROM native_revisions r
+    CROSS JOIN revision_documents m ON m.revision_id=r.id
+    CROSS JOIN native_version_declarations d ON d.vid=m.vid
+    WHERE r.id=?1 AND r.source_set_id=?2 AND m.language=?3 AND m.path=?4 AND d.syntax_id=?5";
+
 /// Decode rows already read from one snapshot, polling `progress`; it needs no connection.
 trait Decode<T>: FnOnce(Option<&dyn Fn() -> bool>) -> Result<T> + Send {}
 

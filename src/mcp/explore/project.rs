@@ -2331,7 +2331,6 @@ mod tests {
         let root = fixture.declaration("defs/target.rs", "Target");
         let producer = Some(crate::store::mcp_read::explore_semantic_tests::PRODUCER);
         for (offset, more) in [(0, "; more rows: page with offset 1."), (1, "the name.")] {
-            crate::store::semantic_display::take_target_lookups_for_tests();
             let mut facts = read
                 .mcp_native_incoming(
                     &root.syntax_id,
@@ -2345,13 +2344,7 @@ mod tests {
             let semantic = read
                 .mcp_native_incoming_semantics(&mut facts, &mut || Ok(()))
                 .unwrap();
-            // #1822: both callers are bound to one target, which the scan looks up once.
-            // `test-support` builds look it up once more, to check the scan's bindings.
             assert_eq!(facts.relation.calls.len(), 2);
-            assert_eq!(
-                crate::store::semantic_display::take_target_lookups_for_tests(),
-                1 + usize::from(cfg!(feature = "test-support"))
-            );
             let section = Section {
                 aspect: "callers",
                 rows: Rows::Incoming {

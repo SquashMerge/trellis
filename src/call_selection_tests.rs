@@ -164,8 +164,8 @@ struct Source {
 }
 
 impl GraphSource for Source {
-    fn locate(&mut self, syntax_id: &str) -> Result<Option<DocumentKey>> {
-        Ok(self.locations.get(syntax_id).cloned())
+    fn declares(&mut self, syntax_id: &str, document: &DocumentKey) -> Result<bool> {
+        Ok(self.locations.get(syntax_id) == Some(document))
     }
     fn projection_endpoint(
         &mut self,

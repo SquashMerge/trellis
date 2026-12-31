@@ -154,7 +154,8 @@ pub struct DocumentFacts {
 /// What judging a selected binding reads of its targets. Errors are read failures or
 /// [`GraphIntegrity`].
 pub trait GraphSource {
-    fn locate(&mut self, syntax_id: &str) -> Result<Option<DocumentKey>>;
+    /// Whether `document` still has the declaration `syntax_id`.
+    fn declares(&mut self, syntax_id: &str, document: &DocumentKey) -> Result<bool>;
     /// Checks the recorded basis at every historical semantic hop, not by name. `None` is an
     /// eligible older-basis endpoint; otherwise the boundary it imposes.
     fn projection_endpoint(
@@ -362,7 +363,7 @@ pub(crate) fn call_disposition<'a>(
             if !matches!(
                 reason,
                 BoundaryReason::CatchingUp | BoundaryReason::NeedsReimport
-            ) && source.locate(id)?.as_ref() == Some(key) =>
+            ) && source.declares(id, key)? =>
         {
             Some((id, key))
         }
