@@ -76,6 +76,8 @@ envelope only.
 
 *Amended by [#2046: what `callers` says after an edit](2046-answers-after-an-edit.md).*
 
+*Amended by [#2088: uses it can't list after an edit](2088-uses-left-out-after-an-edit.md).*
+
 - **Every partial section has a code**, or is truncated, which `truncated`,
   `truncationReason` and `page.nextOffset` say. `coverageIncomplete` is left out when
   `unprovenMentions`, `unreadSource`, `unmeasuredSource`, `macroText` or `unverifiedInclude`

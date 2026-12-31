@@ -3167,15 +3167,7 @@ impl EvidenceResponse {
             ) else {
                 continue;
             };
-            let mut statement = match self.db.prepare(
-                "SELECT v.id,d.syntax_id,s.id,m.language,m.path,
-                        d.start_byte,d.end_byte,d.role
-                 FROM native_version_declarations d JOIN revision_documents m
-                   ON m.vid=d.vid AND m.revision_id=?1
-                 JOIN document_versions v ON v.vid=d.vid
-                 JOIN native_source_sets s ON s.id=?2
-                 WHERE m.language=?3 AND d.lookup_key=?4",
-            ) {
+            let mut statement = match self.db.prepare(OUTGOING_HINTS) {
                 Ok(statement) => statement,
                 Err(error) if optional_hint_interrupt(&error, &progress) => {
                     item.omitted = None;
@@ -3665,6 +3657,8 @@ pub struct McpNativeIncoming {
     pub relation: McpIncomingWithLines,
     /// #1966: the names of all callers left out, each proven to call another target.
     pub proven_elsewhere: Vec<ProvenElsewhere>,
+    /// The lookup keys the callers were searched by.
+    names: Vec<String>,
     /// #1822: for [`EvidenceResponse::mcp_native_incoming_semantics`], which takes them.
     bindings: Option<KeptBindings>,
 }
@@ -3690,6 +3684,7 @@ fn callee_place(call: &crate::native_records::Call) -> Option<ProvenElsewhere> {
 /// What a scan records beside the kept callers, for [`McpNativeIncoming`].
 #[derive(Default)]
 struct KeptIncoming {
+    names: Vec<String>,
     proven_elsewhere: Vec<ProvenElsewhere>,
     bindings: Vec<Option<super::CallSemantic>>,
 }
@@ -3794,12 +3789,92 @@ impl EvidenceResponse {
             .map(|relation| McpNativeIncoming {
                 relation,
                 proven_elsewhere: kept.proven_elsewhere,
+                names: kept.names,
                 bindings: Some(KeptBindings {
                     producer: producer.map(str::to_owned),
                     pin,
                     calls: kept.bindings,
                 }),
             }))
+    }
+
+    /// How many files of the searched languages a callers' search covers, by language and
+    /// coverage state, after checking what the revision says of each of them.
+    ///
+    /// #2065: this reads every file, whatever the number of callers, so it runs two statements
+    /// and not several for each file. The files' own evidence is read where a caller is found.
+    fn mcp_incoming_scope(
+        &self,
+        selected: &ReadRevision,
+        selected_key: &crate::native_records::DocumentKey,
+        sources: Option<&BTreeSet<crate::native_records::DocumentKey>>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<[[u64; 5]; 5]> {
+        use crate::native_records::DocumentKey;
+        let languages = crate::semantic_records::language_group(&selected_key.language);
+        let other_language = languages
+            .iter()
+            .find(|&&language| language != selected_key.language);
+        let searched = params![selected.key, selected_key.language, other_language];
+        let mut counts = [[0_u64; 5]; 5];
+        let mut statement = self.db.prepare_cached(INCOMING_FILES)?;
+        let mut rows = statement.query(searched)?;
+        while let Some(row) = rows.next()? {
+            check()?;
+            let key = DocumentKey {
+                source_set_id: selected_key.source_set_id.clone(),
+                language: row.get(0)?,
+                path: row.get(1)?,
+            };
+            if row.get::<_, Option<String>>(2)?.as_ref() != Some(&key.source_set_id)
+                || !row.get::<_, bool>(3)?
+            {
+                return Err(self.corrupt_evidence("store_unavailable: incoming scope absent"));
+            }
+            let (requested, chosen): (bool, bool) = (row.get(4)?, row.get(5)?);
+            let state: String = row.get(6)?;
+            let diagnostic = row.get::<_, Option<String>>(7)?.is_some();
+            // The place of the state among the counts, unless the row contradicts itself.
+            let place = match (state.as_str(), requested, chosen, diagnostic) {
+                ("notRequested", false, false, false) => 4,
+                ("omitted" | "unsupported", true, false, true) => 4,
+                ("failed", true, true, true) => 3,
+                ("partial", true, true, true) => 2,
+                ("complete", true, true, false) => 1,
+                _ => {
+                    return Err(self.corrupt_evidence(
+                        "store_unavailable: inconsistent incoming coverage tuple",
+                    ));
+                }
+            };
+            let Some(language) = crate::semantic_records::language_order(&key.language) else {
+                return Err(self.corrupt_evidence("store_unavailable: invalid selected language"));
+            };
+            if sources.is_none_or(|sources| sources.contains(&key)) {
+                counts[language][0] += u64::from(chosen);
+                counts[language][place] += 1;
+            }
+        }
+        // The roles of a file's coverage come in a row, and count from zero for each kind.
+        let mut statement = self.db.prepare_cached(INCOMING_FILE_ROLES)?;
+        let mut rows = statement.query(searched)?;
+        let mut last = None;
+        let mut expected = 0;
+        while let Some(row) = rows.next()? {
+            check()?;
+            let place = (row.get::<_, i64>(0)?, row.get::<_, String>(1)?);
+            if !matches!(place.1.as_str(), "supported" | "observed") {
+                return Err(SelectedIntegrity("invalid native coverage role kind".into()).into());
+            }
+            row.get::<_, String>(2)?;
+            if last.as_ref() != Some(&place) {
+                last = Some(place);
+                expected = 0;
+            }
+            contiguous(row.get(3)?, expected, "coverage role")?;
+            expected += 1;
+        }
+        Ok(counts)
     }
 
     /// The selected bindings of `producer`, or of the default one, decide which callers are
@@ -3845,76 +3920,7 @@ impl EvidenceResponse {
             })
             .map(|paths| serde_json::to_string(&paths))
             .transpose()?;
-        let mut scope_counts = [[0_u64; 5]; 5];
-        let keys = self.db.prepare(
-            "SELECT language,path FROM revision_documents m JOIN native_source_sets s ON s.id=?2 WHERE m.revision_id=?1 AND m.language IN (?3,?4) ORDER BY path"
-        )?.query_map(params![selected.key, selected_key.source_set_id, selected_key.language, other_language], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut scopes = BTreeMap::new();
-        let mut coverages = BTreeMap::new();
-        for (language, path) in keys {
-            let Some(language_index) = crate::semantic_records::language_order(&language) else {
-                return Err(self.corrupt_evidence("store_unavailable: invalid selected language"));
-            };
-            let key = DocumentKey {
-                source_set_id: selected_key.source_set_id.clone(),
-                language,
-                path,
-            };
-            let scope = v8_native_scope_for(&self.db, &key, &selected)?
-                .ok_or_else(|| self.corrupt_evidence("store_unavailable: incoming scope absent"))?;
-            let coverage = read_native_coverage_v8(&self.db, &scope)?;
-            if !(coverage.revision_id == scope.native_revision_id
-                && coverage.producer_id == scope.producer_id
-                && coverage.language == key.language
-                && coverage.source_set_id == key.source_set_id
-                && coverage.document_path == key.path)
-            {
-                return Err(
-                    self.corrupt_evidence("store_unavailable: incoming coverage identity mismatch")
-                );
-            }
-            let valid = match coverage.state.as_str() {
-                "notRequested" => {
-                    !coverage.requested && !coverage.selected && coverage.diagnostic.is_none()
-                }
-                "omitted" | "unsupported" => {
-                    coverage.requested && !coverage.selected && coverage.diagnostic.is_some()
-                }
-                "failed" | "partial" => {
-                    coverage.requested && coverage.selected && coverage.diagnostic.is_some()
-                }
-                "complete" => {
-                    coverage.requested && coverage.selected && coverage.diagnostic.is_none()
-                }
-                _ => false,
-            };
-            let manifest: (bool, String) = self.db.prepare_cached(
-                "SELECT m.coverage_selected,m.coverage_state FROM revision_documents m JOIN document_versions d ON d.vid=m.vid JOIN native_source_sets s ON s.id=?3 WHERE m.revision_id=?1 AND d.id=?2 AND m.language=?4 AND m.path=?5",
-            )?.query_row(
-                params![selected.key, scope.version_id, key.source_set_id, key.language, key.path],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            if !(valid && manifest.0 == coverage.selected && manifest.1 == coverage.state) {
-                return Err(self
-                    .corrupt_evidence("store_unavailable: inconsistent incoming coverage tuple"));
-            }
-            let counts = &mut scope_counts[language_index];
-            if sources.is_none_or(|sources| sources.contains(&key)) {
-                if coverage.selected {
-                    counts[0] += 1;
-                    counts[match coverage.state.as_str() {
-                        "complete" => 1,
-                        "partial" => 2,
-                        _ => 3,
-                    }] += 1;
-                } else {
-                    counts[4] += 1;
-                }
-            }
-            coverages.insert(scope.version_id.clone(), coverage);
-            scopes.insert(scope.version_id.clone(), scope);
-        }
+        let scope_counts = self.mcp_incoming_scope(&selected, selected_key, sources, check)?;
         let proof = owner
             .provenance
             .iter()
@@ -3939,6 +3945,7 @@ impl EvidenceResponse {
             &selected,
             check,
         )?;
+        kept.names.clone_from(&targets.names);
         let mut calls = Vec::new();
         let mut same_name_declarations = 0;
         let mut bound_elsewhere_omitted = 0_u64;
@@ -3980,21 +3987,17 @@ impl EvidenceResponse {
             // A second name is a value of its own, null when there is none, as `?8` below.
             let class = targets.names.get(1);
             // Count declarations across every eligible selected version, not calls.
-            for (version, scope) in &scopes {
-                if !matches!(coverages[version].state.as_str(), "complete" | "partial") {
-                    continue;
-                }
-                let count: i64 = self.db.prepare_cached(
-                    "SELECT count(*) FROM native_version_declarations n JOIN document_versions d ON d.vid=n.vid WHERE d.id=?1 AND n.lookup_key IN (?2,?3) AND n.name IS NOT NULL",
-                )?.query_row(
-                    params![version, lookup, class], |r| r.get(0)
-                )?;
-                same_name_declarations += u64::try_from(count)?;
-                if !(scope.key.source_set_id == selected_key.source_set_id) {
-                    return Err(self
-                        .corrupt_evidence("store_unavailable: incoming selected scope mismatch"));
-                }
-            }
+            let count: i64 = self.db.prepare_cached(SAME_NAME_DECLARATIONS)?.query_row(
+                params![
+                    selected.key,
+                    selected_key.language,
+                    other_language,
+                    lookup,
+                    class
+                ],
+                |r| r.get(0),
+            )?;
+            same_name_declarations = u64::try_from(count)?;
             // A selected indexed call with a denormalized key that disagrees
             // with its selected version is corrupt, not a negative name match.
             let mismatched: bool = self.db.query_row(
@@ -4060,29 +4063,34 @@ impl EvidenceResponse {
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
                 );
+                let key = DocumentKey {
+                    source_set_id: selected_key.source_set_id.clone(),
+                    language: row.get(6)?,
+                    path,
+                };
                 let id = id_codec::decode_occ(&id_blob)?;
                 let caller_id = id_codec::decode_sid(&caller_blob)?;
-                let scope = scopes.get(&version).ok_or_else(|| {
-                    self.corrupt_evidence("store_unavailable: incoming call scope absent")
-                })?;
-                if sources.is_some_and(|sources| !sources.contains(&scope.key)) {
+                if sources.is_some_and(|sources| !sources.contains(&key)) {
                     continue;
-                }
-                if !(scope.key.path == path
-                    && matches!(coverages[&version].state.as_str(), "complete" | "partial"))
-                {
-                    return Err(
-                        self.corrupt_evidence("store_unavailable: incoming call scope mismatch")
-                    );
                 }
                 let role = DeclarationRole::from_stored(&stored_role)
                     .map_err(|error| SelectedIntegrity(error.to_string()))?;
                 if !loaded.contains_key(&version) {
-                    let declarations = read_native_declarations_v8(&self.db, scope, None, true)?
+                    let scope = v8_native_scope_for(&self.db, &key, &selected)?
+                        .filter(|scope| scope.version_id == version)
+                        .ok_or_else(|| {
+                            self.corrupt_evidence("store_unavailable: incoming call scope absent")
+                        })?;
+                    let coverage = read_native_coverage_v8(&self.db, &scope)?;
+                    if !matches!(coverage.state.as_str(), "complete" | "partial") {
+                        return Err(self
+                            .corrupt_evidence("store_unavailable: incoming call scope mismatch"));
+                    }
+                    let declarations = read_native_declarations_v8(&self.db, &scope, None, true)?
                         .into_iter()
                         .map(|d| (d.syntax_id.clone(), d))
                         .collect::<BTreeMap<_, _>>();
-                    let measured = read_native_calls_v8(&self.db, scope, None)?
+                    let measured = read_native_calls_v8(&self.db, &scope, None)?
                         .into_iter()
                         .map(|c| (c.id.clone(), c))
                         .collect::<BTreeMap<_, _>>();
@@ -4093,10 +4101,17 @@ impl EvidenceResponse {
                     )?;
                     loaded.insert(
                         version.clone(),
-                        (declarations, measured, hash, scope.proof_id()),
+                        (
+                            declarations,
+                            measured,
+                            hash,
+                            scope.proof_id(),
+                            scope,
+                            coverage,
+                        ),
                     );
                 }
-                let (declarations, measured, hash, proof_id) = &loaded[&version];
+                let (declarations, measured, hash, proof_id, scope, coverage) = &loaded[&version];
                 let caller = declarations.get(&caller_id).ok_or_else(|| {
                     self.corrupt_evidence("store_unavailable: incoming caller absent")
                 })?;
@@ -4218,7 +4233,7 @@ impl EvidenceResponse {
                     content_hash: hash.clone(),
                     source: checked.item(&call.range)?,
                     callee_text,
-                    coverage: coverages[&version].clone(),
+                    coverage: coverage.clone(),
                     provenance,
                     site,
                 });
@@ -4242,13 +4257,45 @@ impl EvidenceResponse {
     }
 }
 
+/// The declarations of a revision with the name a call is spelled with. #2065: `CROSS JOIN`
+/// makes SQLite start at the name; it would walk the files of the revision for every call.
+const OUTGOING_HINTS: &str = "SELECT v.id,d.syntax_id,s.id,m.language,m.path,
+        d.start_byte,d.end_byte,d.role
+    FROM native_version_declarations d CROSS JOIN revision_documents m
+      ON m.vid=d.vid AND m.revision_id=?1
+    CROSS JOIN document_versions v ON v.vid=d.vid
+    JOIN native_source_sets s ON s.id=?2
+    WHERE m.language=?3 AND d.lookup_key=?4";
+
+/// Every file of the languages `?2` and `?3` (null for none) in a revision, with what a callers'
+/// search checks and counts. The order is that of the primary key, so SQLite does not sort.
+const INCOMING_FILES: &str = "SELECT m.language,m.path,r.source_set_id,d.vid IS NOT NULL,
+        m.coverage_requested,m.coverage_selected,m.coverage_state,m.coverage_diagnostic
+    FROM revision_documents m LEFT JOIN native_revisions r ON r.id=m.revision_id
+    LEFT JOIN document_versions d ON d.vid=m.vid AND d.language=m.language AND d.path=m.path
+    WHERE m.revision_id=?1 AND m.language IN (?2,?3) ORDER BY m.language,m.path";
+
+/// The coverage roles of the files that [`INCOMING_FILES`] reads, file by file.
+const INCOMING_FILE_ROLES: &str = "SELECT c.vid,c.role_kind,c.role,c.ordinal
+    FROM revision_documents m CROSS JOIN native_version_coverage_roles c ON c.vid=m.vid
+    WHERE m.revision_id=?1 AND m.language IN (?2,?3)
+    ORDER BY m.language,m.path,c.role_kind,c.ordinal";
+
+/// How many declarations of the searched files have one of the names `?4` and `?5`. It starts at
+/// the names, not at the files.
+const SAME_NAME_DECLARATIONS: &str = "SELECT count(*)
+    FROM native_version_declarations n CROSS JOIN revision_documents m
+      ON m.vid=n.vid AND m.revision_id=?1
+    WHERE n.lookup_key IN (?4,?5) AND n.name IS NOT NULL AND m.language IN (?2,?3)
+      AND m.coverage_state IN ('complete','partial')";
+
 /// The selected same-name candidate relation of incoming calls, ranked.
 /// `?7` is a JSON array of caller document paths to keep, or null for all of them. `?3` and `?8`
 /// are the languages searched as one (#2005), and `?4` and `?9` the names (#2006), each second one
 /// null when there is only one. They are plain values: with a subquery for them SQLite starts
 /// from the documents, not from the name.
 pub(crate) const RANKED_INCOMING_CALLS: &str = "
-    SELECT v.id,c.id,c.owner_syntax_id,m.path,d.role,c.ordinal
+    SELECT v.id,c.id,c.owner_syntax_id,m.path,d.role,c.ordinal,c.language
     FROM native_version_calls c
     JOIN revision_documents m ON m.vid=c.vid AND m.revision_id=?1
     JOIN document_versions v ON v.vid=c.vid
@@ -5838,6 +5885,16 @@ pub(crate) mod producer_reference_tests {
         );
     }
 
+    /// Give each producer reference a settled use at its place.
+    const EVERY_REFERENCE_A_USE: &str = "INSERT INTO semantic_references(
+                 payload_id,reference_id,ordinal,owner_id,start_byte,end_byte,spelling,
+                 lookup_key,site,resolution,declared_kind,declared_internal_syntax_id,
+                 declared_internal_language,declared_internal_path,provenance_ordinal)
+               SELECT payload_id,zeroblob(16),1000,owner_id,start_byte,end_byte,'target',
+                 'target','use','resolved','internal',target_id,target_language,target_path,
+                 provenance_ordinal
+               FROM semantic_producer_references;";
+
     /// #2046: a use by an older basis is listed only if the publisher said that its file is still
     /// the one the evidence is about. Without its word, or the proof's freshness, the index is
     /// broken.
@@ -5845,16 +5902,7 @@ pub(crate) mod producer_reference_tests {
     fn a_use_by_an_older_basis_needs_its_files_disposition() {
         let fixture = ReferenceFixture::split();
         let native = fixture.native();
-        fixture.edit(
-            "INSERT INTO semantic_references(
-                 payload_id,reference_id,ordinal,owner_id,start_byte,end_byte,spelling,
-                 lookup_key,site,resolution,declared_kind,declared_internal_syntax_id,
-                 declared_internal_language,declared_internal_path,provenance_ordinal)
-               SELECT payload_id,zeroblob(16),1000,owner_id,start_byte,end_byte,'target',
-                 'target','use','resolved','internal',target_id,target_language,target_path,
-                 provenance_ordinal
-               FROM semantic_producer_references;",
-        );
+        fixture.edit(EVERY_REFERENCE_A_USE);
         let documents = BTreeSet::from([(*fixture.caller.document).clone()]);
         let uses = |pin| {
             let read = fixture.store.evidence_response().unwrap();
@@ -5896,6 +5944,54 @@ pub(crate) mod producer_reference_tests {
         assert_eq!(count(head), (1, 1));
         fixture.edit("PRAGMA foreign_keys=OFF; DELETE FROM semantic_coverage_freshness;");
         broken(head, "use without its freshness");
+    }
+
+    /// #2088: the lookup of an earlier use stops when its request does. Without the revision that
+    /// imported the evidence, there is no use to find.
+    #[test]
+    fn the_lookup_of_a_use_left_out_can_be_stopped() {
+        let fixture = ReferenceFixture::split();
+        let native = fixture.native();
+        fixture.edit(EVERY_REFERENCE_A_USE);
+        let documents = BTreeSet::from([(*fixture.caller.document).clone()]);
+        let text = format!("{}// changed\n", fixture.source_text());
+        fs::write(fixture._root.path().join(PATH), text).unwrap();
+        let changed = fixture.serve(fixture.pin);
+        // The answer, or the error of the check with this number.
+        let stopped_at = |stop: usize| {
+            let read = fixture.store.evidence_response().unwrap();
+            let mut checks = 0;
+            let found = read.mcp_uses(
+                changed,
+                &fixture.target,
+                &documents,
+                &native,
+                ReferenceWindow::ALL,
+                &mut || {
+                    checks += 1;
+                    anyhow::ensure!(checks != stop, "stopped");
+                    Ok(())
+                },
+            );
+            (found.map(|found| found.left_out), checks)
+        };
+        let (found, checks) = stopped_at(0);
+        assert!(found.unwrap());
+        // The lookup has two checks of its own, for the use and for the call in its function. The
+        // last check of all comes after it.
+        let others = checks - 2;
+        for stop in others..checks {
+            let (stopped, made) = stopped_at(stop);
+            assert_eq!(stopped.unwrap_err().to_string(), "stopped");
+            assert_eq!(made, stop, "nothing is read after the check that failed");
+        }
+        fixture.edit(&format!(
+            "DELETE FROM semantic_revision_raw_selections WHERE revision_id<>'{}'",
+            semantic_pin_key(changed)
+        ));
+        let (found, without) = stopped_at(0);
+        assert!(!found.unwrap());
+        assert_eq!(without, others);
     }
 
     /// #2046: a file whose disposition is missing is an error even if its evidence was cut short
@@ -6606,11 +6702,29 @@ pub(crate) mod explore_semantic_tests {
         }
         let ran = Cell::new(0_usize);
         let counter = std::ptr::from_ref(&ran).cast_mut().cast();
-        // SAFETY: only this thread uses the connection, and nothing runs on it after a panic here.
-        let handle = unsafe { db.handle() };
-        unsafe { rusqlite::ffi::sqlite3_progress_handler(handle, 1, Some(count), counter) };
+        /// Removes the handler, also when `read` panics.
+        struct Registered<'a>(&'a rusqlite::Connection);
+        impl Drop for Registered<'_> {
+            fn drop(&mut self) {
+                // SAFETY: only this thread uses the connection.
+                unsafe {
+                    rusqlite::ffi::sqlite3_progress_handler(
+                        self.0.handle(),
+                        0,
+                        None,
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+        }
+        // SAFETY: only this thread uses the connection, and `Registered` ends the registration
+        // before `ran` goes.
+        unsafe {
+            rusqlite::ffi::sqlite3_progress_handler(db.handle(), 1, Some(count), counter);
+        }
+        let registered = Registered(db);
         read();
-        unsafe { rusqlite::ffi::sqlite3_progress_handler(handle, 0, None, std::ptr::null_mut()) };
+        drop(registered);
         ran.get()
     }
 
@@ -6649,6 +6763,54 @@ pub(crate) mod explore_semantic_tests {
             instructions(&read.db, || {
                 assert!(reader.call(second).unwrap().unwrap().target_id.is_some());
             })
+        };
+        assert_eq!(work(4), work(60));
+    }
+
+    /// #2065: finding the declarations a call's name may mean takes as much work in a revision of
+    /// many files as in one of a few, and finds all of them.
+    #[test]
+    fn a_calls_name_hints_take_the_same_work_among_more_files() {
+        let work = |others: usize| {
+            let mut files = vec![
+                ("defs/one.rs".to_owned(), "fn Target() {}\n"),
+                ("defs/two.rs".to_owned(), "fn Target() {}\nfn Two() {}\n"),
+                ("src/caller.rs".to_owned(), "fn A() { Target(); }\n"),
+            ];
+            files.extend((0..others).map(|n| (format!("src/other_{n}.rs"), "fn O() {}\n")));
+            let files: Vec<_> = files.iter().map(|(path, text)| (&**path, *text)).collect();
+            let fixture = PublishedFixture::new(&files, &[("src/caller.rs", "defs/one.rs")]);
+            let read = fixture.store.evidence_response().unwrap();
+            let selected = read.selected(None).unwrap();
+            let call = &fixture.native.calls[0];
+            let rows = |sql: &str| {
+                let mut rows: Vec<(String, i64)> = read
+                    .db
+                    .prepare(sql)
+                    .unwrap()
+                    .query_map(
+                        params![
+                            selected.key,
+                            call.document.source_set_id,
+                            call.document.language,
+                            "Target"
+                        ],
+                        |row| Ok((row.get(4)?, row.get(5)?)),
+                    )
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                rows.sort();
+                rows
+            };
+            let mut found = Vec::new();
+            let ran = instructions(&read.db, || found = rows(OUTGOING_HINTS));
+            assert_eq!(
+                found,
+                [("defs/one.rs".to_owned(), 0), ("defs/two.rs".to_owned(), 0)]
+            );
+            assert_eq!(found, rows(&OUTGOING_HINTS.replace("CROSS JOIN", "JOIN")));
+            ran
         };
         assert_eq!(work(4), work(60));
     }
@@ -8824,7 +8986,7 @@ mod source_range_tests {
 }
 
 #[cfg(all(test, feature = "test-support"))]
-mod find_scope_tests {
+pub(crate) mod find_scope_tests {
     use super::*;
     use crate::model::IndexOptions;
     use std::sync::{Arc, atomic::AtomicBool};
@@ -8844,7 +9006,7 @@ mod find_scope_tests {
     }
 
     /// Run `body` and return how many SQL statements the connection started.
-    fn statements<T>(db: &Connection, body: impl FnOnce() -> T) -> (T, u64) {
+    pub(crate) fn statements<T>(db: &Connection, body: impl FnOnce() -> T) -> (T, u64) {
         STATEMENTS.with(|count| count.set(0));
         // SAFETY: the callback only touches thread-local state, and the trace
         // is removed before the connection is used again.
@@ -8864,27 +9026,29 @@ mod find_scope_tests {
 
     /// `per_language` filler documents in each language, plus `a.js` (Alpha).
     fn fixture(per_language: usize) -> (tempfile::TempDir, tempfile::TempDir, Store, IndexPin) {
+        let mut files = vec![("a.js".to_owned(), "function Alpha() {}\n".to_owned())];
+        for i in 0..per_language {
+            files.extend([
+                (format!("f{i}.js"), format!("function F{i}() {{}}\n")),
+                (format!("p{i}.py"), format!("def p{i}():\n    pass\n")),
+                (format!("r{i}.rs"), format!("fn r{i}() {{}}\n")),
+                (
+                    format!("J{i}.java"),
+                    format!("class J{i} {{ void m{i}() {{}} }}\n"),
+                ),
+            ]);
+        }
+        indexed(&files)
+    }
+
+    pub(crate) fn indexed(
+        files: &[(String, String)],
+    ) -> (tempfile::TempDir, tempfile::TempDir, Store, IndexPin) {
         let state = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let root = workspace.path();
-        std::fs::write(root.join("a.js"), "function Alpha() {}\n").unwrap();
-        for i in 0..per_language {
-            std::fs::write(
-                root.join(format!("f{i}.js")),
-                format!("function F{i}() {{}}\n"),
-            )
-            .unwrap();
-            std::fs::write(
-                root.join(format!("p{i}.py")),
-                format!("def p{i}():\n    pass\n"),
-            )
-            .unwrap();
-            std::fs::write(root.join(format!("r{i}.rs")), format!("fn r{i}() {{}}\n")).unwrap();
-            std::fs::write(
-                root.join(format!("J{i}.java")),
-                format!("class J{i} {{ void m{i}() {{}} }}\n"),
-            )
-            .unwrap();
+        for (path, text) in files {
+            std::fs::write(root.join(path), text).unwrap();
         }
         let store = Store::open_for_tests(state.path(), root).unwrap();
         let (pin, _) = crate::index_coordinator::reconcile_workspace(
@@ -9027,6 +9191,497 @@ mod find_scope_tests {
             .err()
             .unwrap();
         assert!(error.downcast_ref::<SelectedIntegrity>().is_some());
+    }
+
+    /// A target, a file that calls it and one that does not, in JavaScript and in TypeScript, and
+    /// `others` more files of each.
+    fn callers(others: usize) -> (tempfile::TempDir, tempfile::TempDir, Store, IndexPin) {
+        let mut files = vec![
+            ("target.js", "export function target() {}\n"),
+            (
+                "calls.js",
+                "import { target } from './target.js';\nfunction one() { target(); }\n",
+            ),
+            (
+                "calls.ts",
+                "import { target } from './target.js';\nfunction two() { target(); }\n",
+            ),
+            ("quiet.js", "function three() {}\n"),
+            ("quiet.ts", "function target() {}\n"),
+            ("other.py", "def target():\n    pass\n"),
+        ]
+        .into_iter()
+        .map(|(path, text)| (path.to_owned(), text.to_owned()))
+        .collect::<Vec<_>>();
+        for i in 0..others {
+            files.push((format!("more{i}.js"), format!("function j{i}() {{}}\n")));
+            files.push((format!("more{i}.ts"), format!("function t{i}() {{}}\n")));
+        }
+        indexed(&files)
+    }
+
+    /// The previous scan of a callers' search, file by file, kept as the oracle.
+    fn incoming_scope_by_file(
+        read: &EvidenceResponse,
+        selected: &ReadRevision,
+        selected_key: &crate::native_records::DocumentKey,
+        sources: Option<&BTreeSet<crate::native_records::DocumentKey>>,
+    ) -> Result<[[u64; 5]; 5]> {
+        use crate::native_records::DocumentKey;
+        let other_language = crate::semantic_records::language_group(&selected_key.language)
+            .iter()
+            .find(|&&language| language != selected_key.language);
+        let mut scope_counts = [[0_u64; 5]; 5];
+        let keys = read.db.prepare(
+            "SELECT language,path FROM revision_documents m JOIN native_source_sets s ON s.id=?2 WHERE m.revision_id=?1 AND m.language IN (?3,?4) ORDER BY path"
+        )?.query_map(params![selected.key, selected_key.source_set_id, selected_key.language, other_language], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (language, path) in keys {
+            let Some(language_index) = crate::semantic_records::language_order(&language) else {
+                return Err(read.corrupt_evidence("store_unavailable: invalid selected language"));
+            };
+            let key = DocumentKey {
+                source_set_id: selected_key.source_set_id.clone(),
+                language,
+                path,
+            };
+            let scope = v8_native_scope_for(&read.db, &key, selected)?
+                .ok_or_else(|| read.corrupt_evidence("store_unavailable: incoming scope absent"))?;
+            let coverage = read_native_coverage_v8(&read.db, &scope)?;
+            if !(coverage.revision_id == scope.native_revision_id
+                && coverage.producer_id == scope.producer_id
+                && coverage.language == key.language
+                && coverage.source_set_id == key.source_set_id
+                && coverage.document_path == key.path)
+            {
+                return Err(
+                    read.corrupt_evidence("store_unavailable: incoming coverage identity mismatch")
+                );
+            }
+            let valid = match coverage.state.as_str() {
+                "notRequested" => {
+                    !coverage.requested && !coverage.selected && coverage.diagnostic.is_none()
+                }
+                "omitted" | "unsupported" => {
+                    coverage.requested && !coverage.selected && coverage.diagnostic.is_some()
+                }
+                "failed" | "partial" => {
+                    coverage.requested && coverage.selected && coverage.diagnostic.is_some()
+                }
+                "complete" => {
+                    coverage.requested && coverage.selected && coverage.diagnostic.is_none()
+                }
+                _ => false,
+            };
+            let manifest: (bool, String) = read.db.prepare_cached(
+                "SELECT m.coverage_selected,m.coverage_state FROM revision_documents m JOIN document_versions d ON d.vid=m.vid JOIN native_source_sets s ON s.id=?3 WHERE m.revision_id=?1 AND d.id=?2 AND m.language=?4 AND m.path=?5",
+            )?.query_row(
+                params![selected.key, scope.version_id, key.source_set_id, key.language, key.path],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if !(valid && manifest.0 == coverage.selected && manifest.1 == coverage.state) {
+                return Err(read
+                    .corrupt_evidence("store_unavailable: inconsistent incoming coverage tuple"));
+            }
+            let counts = &mut scope_counts[language_index];
+            if sources.is_none_or(|sources| sources.contains(&key)) {
+                if coverage.selected {
+                    counts[0] += 1;
+                    counts[match coverage.state.as_str() {
+                        "complete" => 1,
+                        "partial" => 2,
+                        _ => 3,
+                    }] += 1;
+                } else {
+                    counts[4] += 1;
+                }
+            }
+        }
+        Ok(scope_counts)
+    }
+
+    /// Changes a published index in a way that publication never would.
+    fn damage(store: &Store, sql: &str) {
+        let db = store.cache_write().unwrap();
+        for (pragma, on) in [("foreign_keys", "OFF"), ("ignore_check_constraints", "ON")] {
+            db.pragma_update(None, pragma, on).unwrap();
+        }
+        assert!(db.execute(sql, []).unwrap() >= 1, "{sql}");
+        for (pragma, on) in [("foreign_keys", "ON"), ("ignore_check_constraints", "OFF")] {
+            db.pragma_update(None, pragma, on).unwrap();
+        }
+    }
+
+    /// The target's callers, or the typed corruption that the search ends with.
+    fn incoming(read: &EvidenceResponse, pin: IndexPin) -> Result<Option<McpIncomingWithLines>> {
+        let selected = read.selected(None)?;
+        let target: Vec<u8> = read.db.query_row(
+            "SELECT d.syntax_id FROM native_version_declarations d
+             JOIN revision_documents m ON m.vid=d.vid
+             WHERE m.revision_id=?1 AND m.path='target.js' AND d.name='target'",
+            [&selected.key],
+            |row| row.get(0),
+        )?;
+        let target = id_codec::decode_sid(&target)?;
+        Ok(read
+            .mcp_native_incoming(&target, Some(pin), None, None, &mut || Ok(()))?
+            .map(|found| found.relation))
+    }
+
+    fn document_key(
+        store: &Store,
+        language: &str,
+        path: &str,
+    ) -> crate::native_records::DocumentKey {
+        let source_set_id = store
+            .cache_write()
+            .unwrap()
+            .query_row("SELECT id FROM native_source_sets", [], |row| row.get(0))
+            .unwrap();
+        crate::native_records::DocumentKey {
+            source_set_id,
+            language: language.to_owned(),
+            path: path.to_owned(),
+        }
+    }
+
+    /// The counts of the scan and of its file-by-file reference, or the error of both.
+    fn compare(
+        read: &EvidenceResponse,
+        selected: &ReadRevision,
+        target: &crate::native_records::DocumentKey,
+        sources: Option<&BTreeSet<crate::native_records::DocumentKey>>,
+        what: &str,
+    ) -> std::result::Result<[[u64; 5]; 5], String> {
+        let old = incoming_scope_by_file(read, selected, target, sources);
+        let new = read.mcp_incoming_scope(selected, target, sources, &mut || Ok(()));
+        match (old, new) {
+            (Ok(old), Ok(new)) => {
+                assert_eq!(new, old, "{what}");
+                Ok(new)
+            }
+            (Err(old), Err(new)) => {
+                assert!(new.is::<SelectedIntegrity>(), "{what}: {new:#}");
+                assert_eq!(new.to_string(), old.to_string(), "{what}");
+                Err(new.to_string())
+            }
+            (old, new) => panic!("{what}: {old:?} became {new:?}"),
+        }
+    }
+
+    /// #2065: the pass over all files counts what the previous file-by-file one counted, and
+    /// ends with the same error for a defect in any searched file, with a caller or without.
+    #[test]
+    fn a_callers_scope_matches_the_file_by_file_reference() {
+        let document = |state: &str, requested: u8, selected: u8, diagnostic: &str| {
+            format!(
+                "UPDATE revision_documents SET coverage_state='{state}',coverage_requested={requested},
+                 coverage_selected={selected},coverage_diagnostic={diagnostic} WHERE path='PATH'"
+            )
+        };
+        let vid = "vid=(SELECT vid FROM revision_documents WHERE path='PATH')";
+        let changes = [
+            ("nothing", String::new(), true),
+            ("partial", document("partial", 1, 1, "'x'"), true),
+            ("failed", document("failed", 1, 1, "'x'"), true),
+            ("omitted", document("omitted", 1, 0, "'x'"), true),
+            ("unsupported", document("unsupported", 1, 0, "'x'"), true),
+            (
+                "not requested",
+                document("notRequested", 0, 0, "NULL"),
+                true,
+            ),
+            ("unknown state", document("bogus", 1, 1, "NULL"), false),
+            ("wrong state", document("failed", 1, 1, "NULL"), false),
+            ("wrong selected", document("complete", 1, 0, "NULL"), false),
+            ("wrong requested", document("complete", 0, 1, "NULL"), false),
+            ("wrong diagnostic", document("complete", 1, 1, "'x'"), false),
+            (
+                "no version",
+                format!("DELETE FROM document_versions WHERE {vid}"),
+                false,
+            ),
+            (
+                "version of another file",
+                format!("UPDATE document_versions SET path='elsewhere.js' WHERE {vid}"),
+                false,
+            ),
+            (
+                "version of another language",
+                format!("UPDATE document_versions SET language='rust' WHERE {vid}"),
+                false,
+            ),
+            (
+                "no roles",
+                format!("DELETE FROM native_version_coverage_roles WHERE {vid}"),
+                true,
+            ),
+            (
+                "unknown role kind",
+                format!(
+                    "UPDATE native_version_coverage_roles SET role_kind='bogus' WHERE role_kind='observed' AND {vid}"
+                ),
+                false,
+            ),
+            (
+                "role gap",
+                format!(
+                    "UPDATE native_version_coverage_roles SET ordinal=ordinal+7 WHERE role_kind='supported' AND {vid}"
+                ),
+                false,
+            ),
+            (
+                "role gap in the middle",
+                format!(
+                    "UPDATE native_version_coverage_roles SET ordinal=2 WHERE role_kind='supported' AND ordinal=1 AND {vid}"
+                ),
+                false,
+            ),
+        ];
+        // Python is searched alone, JavaScript and TypeScript together.
+        for (path, language) in [
+            ("calls.js", "javascript"),
+            ("quiet.ts", "typescript"),
+            ("other.py", "python"),
+        ] {
+            for (what, sql, valid) in &changes {
+                let (_state, _workspace, store, _) = callers(1);
+                let [js, py] = [("javascript", "target.js"), ("python", "other.py")]
+                    .map(|(language, path)| document_key(&store, language, path));
+                let some = BTreeSet::from([
+                    document_key(&store, "typescript", "calls.ts"),
+                    document_key(&store, "javascript", "quiet.js"),
+                    document_key(&store, language, path),
+                ]);
+                // The revision is selected before the damage, so the scan must find it itself.
+                let selected = store.evidence_response().unwrap().selected(None).unwrap();
+                if !sql.is_empty() {
+                    damage(&store, &sql.replace("PATH", path));
+                }
+                let read = store.evidence_response().unwrap();
+                for (target, searched) in [(&js, path != "other.py"), (&py, path == "other.py")] {
+                    for sources in [None, Some(&some)] {
+                        let what = format!("{what} in {path}, target in {}", target.path);
+                        let found = compare(&read, &selected, target, sources, &what);
+                        assert_eq!(found.is_ok(), *valid || !searched, "{what}: {found:?}");
+                        if let (Ok(counts), None) = (&found, sources) {
+                            // Column 0 counts the files that 1 to 3 count again.
+                            let files: u64 = counts.iter().flat_map(|row| &row[1..]).sum();
+                            assert_eq!(files, if target.path == "other.py" { 1 } else { 7 });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Two states that the scan does not have to tell apart, because no such index is opened: a
+    /// revision of another source set, and one path that is a file in two languages.
+    #[test]
+    fn an_index_with_a_foreign_revision_or_a_shared_path_is_not_opened() {
+        for (sql, expected) in [
+            (
+                "UPDATE native_revisions SET source_set_id='elsewhere'",
+                "missing native pair metadata",
+            ),
+            (
+                "UPDATE revision_documents SET path='calls.js' WHERE path='calls.ts'",
+                "duplicate captured source path",
+            ),
+        ] {
+            let (_state, _workspace, store, _) = callers(0);
+            damage(&store, sql);
+            let error = store.evidence_response().err().expect(sql);
+            assert!(format!("{error:#}").contains(expected), "{sql}: {error:#}");
+        }
+    }
+
+    /// The scan and its reference agree when the index also has the files of older revisions.
+    #[test]
+    fn a_callers_scope_matches_with_older_revisions() {
+        let (_state, _workspace, store, _) = callers(1);
+        // Another revision, whose files are damaged: a scan of the current one never reads them.
+        damage(
+            &store,
+            "INSERT INTO revision_documents SELECT 'older',language,path,vid,gid,cid,capture_stat,
+             0,1,'complete',NULL,ordinal,class_complete FROM revision_documents",
+        );
+        let target = document_key(&store, "javascript", "target.js");
+        let some = BTreeSet::from([
+            document_key(&store, "javascript", "calls.js"),
+            document_key(&store, "typescript", "quiet.ts"),
+        ]);
+        let read = store.evidence_response().unwrap();
+        let selected = read.selected(None).unwrap();
+        for (sources, files) in [(None, 7), (Some(&some), 2)] {
+            let counts = compare(&read, &selected, &target, sources, "older").unwrap();
+            assert_eq!(counts.iter().flat_map(|row| &row[1..]).sum::<u64>(), files);
+        }
+
+        let (_state, workspace, store, first) = callers(1);
+        let edit = |text: &str| {
+            std::fs::write(workspace.path().join("quiet.ts"), text).unwrap();
+            crate::index_coordinator::reconcile_workspace(
+                &store,
+                &IndexOptions::new(workspace.path().to_owned()),
+                &Arc::new(AtomicBool::new(false)),
+                |_| {},
+            )
+            .unwrap()
+            .0
+        };
+        let second = edit("function target() {}\nfunction more() {}\n");
+        let third = edit("function target() {}\nfunction another() {}\n");
+        assert!(first != second && second != third);
+        let read = store.evidence_response().unwrap();
+        let selected = read.selected(None).unwrap();
+        let target = document_key(&store, "javascript", "target.js");
+        let some = BTreeSet::from([document_key(&store, "typescript", "quiet.ts")]);
+        for sources in [None, Some(&some)] {
+            compare(&read, &selected, &target, sources, "after two edits").unwrap();
+        }
+        // The whole search: all callers, and those of one file.
+        let found = incoming(&read, third).unwrap().unwrap();
+        assert_eq!(found.calls.len(), 2);
+        let only = BTreeSet::from([document_key(&store, "typescript", "calls.ts")]);
+        let id = &found.selected.selected.declaration.syntax_id;
+        let found = read
+            .mcp_native_incoming(id, Some(third), None, Some(&only), &mut || Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.relation.calls.len(), 1);
+        assert_eq!(found.relation.calls[0].coverage.document_path, "calls.ts");
+    }
+
+    /// Both statements search the index for the languages and do not sort.
+    #[test]
+    fn a_callers_scope_reads_only_the_searched_languages() {
+        let (_state, _workspace, store, _) = callers(0);
+        let read = store.evidence_response().unwrap();
+        for sql in [INCOMING_FILES, INCOMING_FILE_ROLES] {
+            let plan = read
+                .db
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(params!["r", "rust", None::<String>], |row| {
+                    row.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join("\n");
+            assert!(plan.contains("(revision_id=? AND language=?)"), "{plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        }
+    }
+
+    /// #2065: a damaged file without a caller still ends the search with typed corruption.
+    #[test]
+    fn a_callers_search_checks_the_files_without_a_caller() {
+        for sql in [
+            "UPDATE revision_documents SET coverage_selected=0 WHERE path='quiet.js'",
+            "UPDATE native_version_coverage_roles SET ordinal=ordinal+7 WHERE role_kind='supported'
+             AND vid=(SELECT vid FROM revision_documents WHERE path='quiet.js')",
+            "DELETE FROM document_versions WHERE path='quiet.js'",
+        ] {
+            let (_state, _workspace, store, pin) = callers(0);
+            damage(&store, sql);
+            let read = store.evidence_response().unwrap();
+            let error = incoming(&read, pin).err().expect(sql);
+            assert!(error.is::<SelectedIntegrity>(), "{sql}: {error:#}");
+        }
+    }
+
+    /// The count of same-name declarations covers the files with usable coverage, and only those
+    /// of the selected revision: `target.js` and `quiet.ts` declare the name, `other.py` is of
+    /// another language.
+    #[test]
+    fn a_callers_search_counts_the_name_in_usable_files_of_its_revision() {
+        let count = |store: &Store, pin| {
+            let read = store.evidence_response().unwrap();
+            incoming(&read, pin)
+                .unwrap()
+                .unwrap()
+                .same_name_declarations
+        };
+        let (_state, _workspace, store, pin) = callers(0);
+        assert_eq!(count(&store, pin), 2);
+        damage(
+            &store,
+            "INSERT INTO revision_documents SELECT 'another',language,path,vid,gid,cid,capture_stat,
+             coverage_requested,coverage_selected,coverage_state,coverage_diagnostic,ordinal,
+             class_complete FROM revision_documents WHERE path='quiet.ts'",
+        );
+        assert_eq!(count(&store, pin), 2);
+        damage(
+            &store,
+            "UPDATE revision_documents SET coverage_state='failed',coverage_diagnostic='x' WHERE path='quiet.ts'",
+        );
+        assert_eq!(count(&store, pin), 1);
+
+        let (_state, workspace, store, old) = callers(0);
+        std::fs::write(
+            workspace.path().join("quiet.ts"),
+            "function target() {}\nfunction more() {}\n",
+        )
+        .unwrap();
+        let (pin, _) = crate::index_coordinator::reconcile_workspace(
+            &store,
+            &IndexOptions::new(workspace.path().to_owned()),
+            &Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .unwrap();
+        assert_ne!(pin, old);
+        assert_eq!(count(&store, pin), 2);
+    }
+
+    /// #2065: a callers' search runs as many statements among many files as among a few, and
+    /// asks for its deadline while it reads them.
+    #[test]
+    fn a_callers_search_runs_no_statement_for_each_file() {
+        let measure = |others: usize| {
+            let (_state, _workspace, store, pin) = callers(others);
+            let read = store.evidence_response().unwrap();
+            let (found, ran) = statements(&read.db, || incoming(&read, pin).unwrap().unwrap());
+            assert_eq!(found.calls.len(), 2);
+            assert_eq!(found.same_name_declarations, 2);
+            let selected = read.selected(None).unwrap();
+            let document = &found.selected.selected.declaration.document;
+            let mut asked = 0;
+            read.mcp_incoming_scope(&selected, document, None, &mut || {
+                asked += 1;
+                Ok(())
+            })
+            .unwrap();
+            // The deadline is asked for with each file, and then with each of their roles.
+            let files = 5 + 2 * others;
+            let roles: i64 = read
+                .db
+                .query_row(
+                    "SELECT count(*) FROM revision_documents m
+                     JOIN native_version_coverage_roles c ON c.vid=m.vid
+                     WHERE m.revision_id=?1 AND m.language IN ('javascript','typescript')",
+                    [&selected.key],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let roles = usize::try_from(roles).unwrap();
+            assert!(roles >= 2 * files, "{roles}");
+            assert_eq!(asked, files + roles);
+            for last in [2, files + 2] {
+                let mut left = last;
+                let stopped = read.mcp_incoming_scope(&selected, document, None, &mut || {
+                    left -= 1;
+                    ensure!(left > 0, "deadline_exceeded: test");
+                    Ok(())
+                });
+                assert!(stopped.unwrap_err().to_string().contains("deadline"));
+                assert_eq!(left, 0);
+            }
+            ran
+        };
+        assert_eq!(measure(0), measure(20));
     }
 }
 
