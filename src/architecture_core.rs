@@ -861,14 +861,22 @@ impl ArchitectureCore {
         if let Some(config) = config {
             input.snapshot.specifiers = config.specifiers().to_vec();
         }
-        progress(ArchitectureProgress {
-            phase: "resolving",
-            completed: 0,
-            total: input.snapshot.documents.len(),
-        });
+        let total = input.snapshot.documents.len();
+        let report = |completed| {
+            progress(ArchitectureProgress {
+                phase: "resolving",
+                completed,
+                total,
+            });
+        };
+        report(0);
         let versions = input.kept_versions();
-        let (references, syntax) =
-            crate::references::resolve_all_keeping(&input.snapshot, versions.as_deref(), check)?;
+        let (references, syntax) = crate::references::resolve_all_keeping(
+            &input.snapshot,
+            versions.as_deref(),
+            Some(&report),
+            check,
+        )?;
         input.keep_syntax(syntax);
         #[cfg(feature = "test-support")]
         if ArchitectureExecutionObserver::current().is_some() {

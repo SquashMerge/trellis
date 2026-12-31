@@ -67,6 +67,43 @@ fn outcome(snapshot: &Snapshot, lane_bytes: Option<usize>, workers: usize) -> St
 /// One catalog per lane (0), two (the JS catalog alone), and every catalog in one lane.
 const LANES: [Option<usize>; 3] = [Some(0), Some(150), None];
 
+/// #2100: the number of documents counts up by one and ends at the total, whatever the lanes
+/// and workers, also when a document has no references to resolve.
+#[test]
+fn progress_counts_every_document_once() {
+    let mut snapshot = snapshot_of(FILES);
+    for gap in [false, true] {
+        if gap {
+            let key = snapshot.documents[0].key.clone();
+            snapshot.evidence_gaps.insert(key, "fixture_gap");
+        }
+        for workers in [1, 8] {
+            for lanes in LANES {
+                let _lanes = lanes.map(set_lane_source_bytes_for_tests);
+                let seen = std::sync::Mutex::new(Vec::new());
+                let report = |documents| seen.lock().unwrap().push(documents);
+                let mut check = || Ok(());
+                let request =
+                    parallel_check::RequestCheck::new(&mut check).reporting(Some(&report));
+                request
+                    .result(resolve(
+                        &snapshot,
+                        Sources::all(),
+                        MAX_SAMPLE_LIMIT,
+                        workers,
+                        &request,
+                    ))
+                    .unwrap();
+                assert_eq!(
+                    seen.into_inner().unwrap(),
+                    (1..=FILES.len()).collect::<Vec<_>>(),
+                    "gap {gap}, lanes {lanes:?}, {workers} workers"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn lanes_resolve_as_one_pass_at_every_batch_size() {
     let snapshot = snapshot_of(FILES);

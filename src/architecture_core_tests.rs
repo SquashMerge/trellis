@@ -579,6 +579,22 @@ fn architecture_incremental_global_state() {
     assert_eq!(base.core.canonical().unwrap(), frozen);
 }
 
+/// #2100: a full build's `resolving` phase counts up to its total.
+#[test]
+fn a_full_build_reports_how_many_documents_it_resolved() {
+    let (_state, _root, store) = incremental_checkout();
+    let built = store.architecture_build_for_tests(None, None).unwrap();
+    let mut resolved: Vec<_> = built
+        .progress
+        .iter()
+        .filter(|value| value.phase == "resolving")
+        .map(|value| (value.completed, value.total))
+        .collect();
+    // The phase starts with reading the semantic rows, and may say so more than once.
+    resolved.dedup();
+    assert_eq!(resolved, [(0, 4), (1, 4), (2, 4), (3, 4), (4, 4)]);
+}
+
 #[test]
 fn architecture_incremental_metrics() {
     let (_state, root, store) = incremental_checkout();
