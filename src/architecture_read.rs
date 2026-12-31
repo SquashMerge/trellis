@@ -246,7 +246,7 @@ impl ArchitectureEndpoint {
 /// It owns no connection or lease: the caller retains its original CheckoutEvidence and
 /// uses its normal finish fence. No method builds a core or loads checkout configuration.
 pub struct ArchitectureContext {
-    configuration: ArchitectureConfiguration,
+    configuration: Arc<ArchitectureConfiguration>,
     core: Arc<ArchitectureCore>,
     part: Arc<architecture_core::AppPart>,
     apps: serde_json::Value,
@@ -256,10 +256,11 @@ pub struct ArchitectureContext {
 
 impl ArchitectureContext {
     pub(crate) fn from_published(
-        configuration: ArchitectureConfiguration,
+        configuration: impl Into<Arc<ArchitectureConfiguration>>,
         core: Arc<ArchitectureCore>,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<Self> {
+        let configuration = configuration.into();
         check()?;
         let config = configuration.config.as_ref();
         if core.pin != configuration.pin

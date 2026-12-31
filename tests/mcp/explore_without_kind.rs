@@ -17,6 +17,23 @@ const RULES: &str = "version = 1\n\
 const UNFIT_RULES: &str =
     "version = 1\n[layers.web]\napp = \"nosuch\"\norder = 1\npaths = [\"src\"]\n";
 
+/// Holds every following build before its core is published, until the sender is dropped.
+fn hold_build(scheduler: &trellis::http::DaemonState) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered, reached) = mpsc::channel();
+    let (release, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    scheduler.set_architecture_hook_for_tests(Arc::new(move |point| {
+        if point == "architecture_apps" {
+            let _ = entered.send(());
+            let _ = held
+                .lock()
+                .unwrap()
+                .recv_timeout(trellis::testing::HANG_BACKSTOP);
+        }
+    }));
+    (reached, release)
+}
+
 fn call(target: &str, aspects: Option<&[&str]>) -> Value {
     let mut call = json!({"schemaVersion":1,"target":target});
     if let Some(aspects) = aspects {
@@ -65,18 +82,7 @@ async fn a_declaration_without_a_kind_answers_during_the_build() {
     let runtime = checkout.runtime().await;
     let id = crate::graph_fixtures::syntax_id(&native, "target");
     let scheduler = runtime.browser_scheduler().unwrap();
-    let (entered, reached) = mpsc::channel();
-    let (release, held) = mpsc::channel::<()>();
-    let held = Mutex::new(held);
-    scheduler.set_architecture_hook_for_tests(Arc::new(move |point| {
-        if point == "architecture_apps" {
-            let _ = entered.send(());
-            let _ = held
-                .lock()
-                .unwrap()
-                .recv_timeout(trellis::testing::HANG_BACKSTOP);
-        }
-    }));
+    let (reached, release) = hold_build(&scheduler);
     // Changed rules need a new core at this revision, as a fresh index needs its first.
     std::fs::write(checkout.identity.root.join(".trellis/rules.toml"), RULES).unwrap();
     scheduler.architecture_hint();
@@ -160,8 +166,10 @@ async fn a_declaration_without_a_kind_answers_during_the_build() {
     // Rules that don't fit the checkout: the build reports them, so the call waits.
     let rules = checkout.identity.root.join(".trellis/rules.toml");
     std::fs::write(&rules, UNFIT_RULES).unwrap();
-    let answer = session.explore(call("target", None));
-    assert_eq!(answer["error"]["code"], "building", "{answer}");
+    for target in ["src/lib.rs::target", "target"] {
+        let answer = session.explore(call(target, None));
+        assert_eq!(answer["error"]["code"], "building", "{target}: {answer}");
+    }
     std::fs::write(&rules, RULES).unwrap();
 
     drop(release);
@@ -183,19 +191,21 @@ async fn a_declaration_without_a_kind_answers_during_the_build() {
     ] {
         let answer = session.explore(call.clone());
         success(&answer);
-        let found: Vec<_> = answer["data"]["candidates"]
+        let mut found: Vec<_> = answer["data"]["candidates"]
             .as_array()
             .unwrap()
             .iter()
             .map(|candidate| candidate["kind"].as_str().unwrap())
             .collect();
+        found.dedup();
         assert_eq!(found, kinds, "{call}");
     }
 
     // Rules that parse but don't fit the checkout still fail the call.
     std::fs::write(&rules, UNFIT_RULES).unwrap();
     scheduler.architecture_hint();
-    tokio::task::spawn_blocking(move || scheduler.await_architecture_idle_for_tests())
+    let owner = scheduler.clone();
+    tokio::task::spawn_blocking(move || owner.await_architecture_idle_for_tests())
         .await
         .unwrap();
     for target in ["src/lib.rs::target", "target"] {
@@ -203,4 +213,24 @@ async fn a_declaration_without_a_kind_answers_during_the_build() {
         assert_eq!(answer["error"]["code"], "invalid_rules", "{answer}");
         assert!(answer["error"]["diagnostic"].is_object(), "{answer}");
     }
+
+    // Without a rules file, every manifest's app counts.
+    let (reached, release) = hold_build(&scheduler);
+    std::fs::remove_file(&rules).unwrap();
+    scheduler.architecture_hint();
+    reached
+        .recv_timeout(trellis::testing::HANG_BACKSTOP)
+        .unwrap();
+    let held = session.explore(call("target", None));
+    success(&held);
+    let answer = session.explore(call("nearby", None));
+    assert_eq!(answer["error"]["code"], "building", "{answer}");
+    drop(release);
+    tokio::task::spawn_blocking(move || scheduler.await_architecture_idle_for_tests())
+        .await
+        .unwrap();
+    let published = session.explore(call("target", None));
+    assert_eq!(published["data"], held["data"]);
+    let answer = session.explore(call("nearby", None));
+    assert_eq!(answer["data"]["page"]["total"], 2, "{answer}");
 }

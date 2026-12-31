@@ -749,21 +749,25 @@ pub(super) fn attempt(
             "revision conflict: endpoint instance of another rules file"
         );
     }
-    let (context, configuration, kind): (
-        Option<ArchitectureContext>,
-        Option<ArchitectureConfiguration>,
-        Option<&str>,
-    ) = if core_needed {
-        match runtime.explore_architecture_core(response, &configuration, check) {
-            Ok(core) => (
-                Some(ArchitectureContext::from_published(
-                    configuration,
-                    core,
-                    check,
-                )?),
-                None,
-                kind,
-            ),
+    let wants_endpoints = kind.is_none()
+        || kind == Some("endpoint")
+        || (explicit.is_some() && requested("endpoints") && kind != Some("rule"));
+    let configuration = std::sync::Arc::new(configuration);
+    let (context, endpoint_inventory, kind) = if core_needed {
+        // A core can be published with a part that failed, so all this read needs of it is
+        // read before a missing one is judged (#2134).
+        let published = runtime
+            .explore_architecture_core(response, &configuration, check)
+            .and_then(|core| {
+                let context =
+                    ArchitectureContext::from_published(configuration.clone(), core, check)?;
+                let endpoints = wants_endpoints
+                    .then(|| context.endpoints(check))
+                    .transpose()?;
+                Ok((context, endpoints))
+            });
+        match published {
+            Ok((context, endpoints)) => (Some(context), endpoints, kind),
             // #1939, #2134: what names a declaration and nothing else is a symbol without the
             // core.
             Err(error)
@@ -781,34 +785,18 @@ pub(super) fn attempt(
                     .is_empty()
                     && !may_name_more(literal, response, &configuration, &documents, check)? =>
             {
-                (None, Some(configuration), Some("symbol"))
+                (None, None, Some("symbol"))
             }
             Err(error) => return Err(error),
         }
     } else {
-        (None, Some(configuration), kind)
+        (None, None, kind)
     };
-    let configuration = configuration
-        .as_ref()
-        .or_else(|| context.as_ref().map(ArchitectureContext::configuration))
-        .context("store_unavailable: configuration capture absent")?;
+    let configuration = &*configuration;
     #[cfg(feature = "test-support")]
     if let Some(hook) = hook {
         hook(super::Stage::Captured);
     }
-    let endpoint_inventory = if kind.is_none()
-        || kind == Some("endpoint")
-        || (explicit.is_some() && requested("endpoints") && kind != Some("rule"))
-    {
-        Some(
-            context
-                .as_ref()
-                .context("store_unavailable: endpoint context absent")?
-                .endpoints(check)?,
-        )
-    } else {
-        None
-    };
     let mut targets = resolve(
         literal,
         kind,

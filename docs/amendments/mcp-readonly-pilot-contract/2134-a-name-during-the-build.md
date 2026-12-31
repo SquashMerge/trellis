@@ -17,7 +17,8 @@ waits only where that call would, when all of these hold:
 
 - it names at least one declaration;
 - it names no indexed file or directory;
-- it names no app or layer, by any name or manifest path that Explore accepts for them;
+- it names no app or layer, by any name or manifest path that Explore accepts for them, such as
+  `app::layer`;
 - it doesn't start like an endpoint: an HTTP method and a space.
 
 This covers a bare name, a declaration's ID and a lookup key (`path::name`) alike. Every other target
@@ -26,7 +27,7 @@ when nothing else has the name.
 
 **The answer is the later one.** Its `data` is the same as after a successful build, for the same
 index and the same rules file. If the build fails instead, the declaration that was answered is still
-right:
+right. In detail:
 
 - **Several declarations** with the name give the same candidates.
 - **Apps and layers** are found as the build finds them: from the rules file as it is at the call, and
@@ -50,4 +51,5 @@ apps or layers didn't fit the checkout, or a work limit was reached.
 work limit, the same rule applies: a target that meets the conditions is answered, now also a bare
 name, which got the build's error until now. If Trellis can't tell which apps there are, the call gets
 the build's error. An error in the rules file is still reported as `invalid_rules`; `kind:"symbol"`
-answers even then, unless `rules` or `endpoints` is requested or the target is a Rust module path.
+answers even then, unless `endpoints` is requested, the target is a Rust module path, or `rules` is
+requested and the rules file can't be loaded (such as a read, parse or layer-name conflict error).

@@ -1476,6 +1476,9 @@ impl DaemonState {
             Ok(())
         };
         let mut record = BuildRecord::default();
+        // Kept out of the record: its fault is the build's and its verification's.
+        #[cfg(feature = "test-support")]
+        let apps_fault = injected_fault(&owner.fault, "apps").err();
         #[cfg(feature = "test-support")]
         {
             *record.fault.lock().unwrap() = owner.fault.lock().unwrap().take();
@@ -1502,6 +1505,14 @@ impl DaemonState {
         // computes the assignment as before.
         let built = built.and_then(|core| {
             owner.hook("architecture_apps");
+            // A core published with a part that failed.
+            #[cfg(feature = "test-support")]
+            if let Some(error) = &apps_fault {
+                core.remember_app_part(
+                    config.as_ref(),
+                    Err(crate::architecture_core::CoreFailure::of(error)),
+                );
+            }
             match crate::store::EvidenceResponse::owner_app_assignment_at(
                 config.as_ref(),
                 &core,
