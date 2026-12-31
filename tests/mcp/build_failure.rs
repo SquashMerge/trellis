@@ -77,13 +77,16 @@ async fn a_failed_build_is_retryable_in_explore_and_show_while_it_may_pass() {
         assert_eq!(answer["error"]["code"], "bounded_work", "{name}: {answer}");
         assert_eq!(answer["error"]["retryable"], false, "{name}: {answer}");
     }
-    // #1939: what can only be a declaration needs no core, so it answers without a kind.
+    // #1939, #2134: what is only a declaration needs no core, so it answers without a kind.
     let mut other = checkout.session();
     let key = json!({"schemaVersion":1,"target":"src/outside.rs::outside"});
-    let answer = other.explore(key.clone());
-    assert_eq!(answer["data"]["resolved"]["kind"], "symbol", "{answer}");
-    let name = other.explore(json!({"schemaVersion":1,"target":"outside"}));
-    assert_eq!(name["error"]["code"], "bounded_work", "{name}");
+    let name = json!({"schemaVersion":1,"target":"outside"});
+    for call in [&key, &name] {
+        let answer = other.explore(call.clone());
+        assert_eq!(answer["data"]["resolved"]["kind"], "symbol", "{answer}");
+    }
+    let absent = other.explore(json!({"schemaVersion":1,"target":"nosuchname"}));
+    assert_eq!(absent["error"]["code"], "bounded_work", "{absent}");
 
     // A panic is a failure that may pass, and it is published without quick retries.
     let panics = Arc::new(AtomicBool::new(true));

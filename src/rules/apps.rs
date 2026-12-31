@@ -114,6 +114,78 @@ pub(super) fn effective_apps(
     Ok(apps)
 }
 
+/// The valid effective apps of `manifests` under `config`, and how many manifests were unread.
+pub(super) fn ruled_apps(
+    config: &Config,
+    manifests: &[crate::architecture_inputs::ManifestInput],
+    documents: &BTreeSet<&str>,
+    work: &mut Work,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<(Vec<crate::apps::App>, usize)> {
+    let candidates = crate::apps::candidates(manifests, documents, work, check)?;
+    // #1569: absorption and hidden manifests are decided outside in, so the root file's
+    // patterns never judge a manifest a nested app governs.
+    let detected = detect_under(config, &candidates, check)?;
+    let apps = effective_apps(config, detected.apps, documents)?;
+    validate_apps(config, &apps)?;
+    Ok((apps, detected.unread))
+}
+
+/// Whether `literal` names an app or a layer (#2134), from the inputs a core detects them
+/// with: a revision's manifests and documents, and the captured rules file. The work budget
+/// is never above the core's, so a name the core could not judge is not judged here either.
+pub(crate) fn names_app_or_layer(
+    config: Option<&Config>,
+    manifests: &[crate::architecture_inputs::ManifestInput],
+    documents: &BTreeSet<&str>,
+    literal: &str,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<bool> {
+    let bytes = manifests
+        .iter()
+        .filter_map(|manifest| manifest.bytes.as_ref())
+        .fold(0usize, |total, bytes| total.saturating_add(bytes.len()));
+    let mut work = Work::new(work::rules_limit(documents.len(), bytes));
+    let apps = match config {
+        Some(config) => ruled_apps(config, manifests, documents, &mut work, check)?.0,
+        None => unruled_apps(
+            &crate::apps::candidates(manifests, documents, &mut work, check)?,
+            check,
+        )?,
+    };
+    Ok(apps
+        .iter()
+        .any(|app| app.name == literal || app.manifest.as_deref() == Some(literal))
+        || config.is_some_and(|config| {
+            config
+                .architecture_layers(&apps)
+                .into_iter()
+                .any(|(layer, of)| {
+                    let selectors = of
+                        .iter()
+                        .flat_map(|&app| {
+                            [Some(apps[app].name.as_str()), apps[app].manifest.as_deref()]
+                        })
+                        .flatten();
+                    names_layer(literal, &layer, selectors)
+                })
+        }))
+}
+
+/// Whether `literal` names `layer`: by its name, or as `<app>::<layer>` by a name or manifest
+/// path of one of its apps.
+pub(crate) fn names_layer<'a>(
+    literal: &str,
+    layer: &str,
+    mut selectors: impl Iterator<Item = &'a str>,
+) -> bool {
+    literal == layer
+        || literal
+            .strip_suffix(layer)
+            .and_then(|rest| rest.strip_suffix("::"))
+            .is_some_and(|app| selectors.any(|selector| selector == app))
+}
+
 /// Whether an indexed document lies under the checkout-relative `root`.
 fn documents_under(documents: &BTreeSet<&str>, root: &str) -> bool {
     if root == "." {

@@ -866,6 +866,29 @@ impl EvidenceResponse {
         Ok(ArchitectureConfiguration { pin, config })
     }
 
+    /// Whether `literal` names an app or a layer of this admission under `configuration`,
+    /// judged without the core (#2134). `documents` are the admitted revision's.
+    pub(crate) fn names_app_or_layer(
+        &self,
+        configuration: &ArchitectureConfiguration,
+        documents: &[crate::native_records::DocumentKey],
+        literal: &str,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<bool> {
+        let manifests = self.manifests_at(Some(configuration.pin), &|_| true, check)?;
+        let documents = documents
+            .iter()
+            .map(|document| document.path.as_str())
+            .collect();
+        crate::rules::names_app_or_layer(
+            configuration.config(),
+            &manifests,
+            &documents,
+            literal,
+            check,
+        )
+    }
+
     /// Core-free governance over an already captured configuration. Composite readers
     /// select included files before calling; neither path count nor result is paged here.
     pub fn rules_for_configuration(

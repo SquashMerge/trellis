@@ -15,6 +15,8 @@ where that call would, when all of these hold:
 - it is not the name of an app or a layer that the rules files author, and does not end with
   `::` and such a layer's name.
 
+*Amended by [#2134: a name during the build](2134-a-name-during-the-build.md), which replaces these conditions and the reason given below them, and covers bare names.*
+
 Besides a declaration, only an authored name can be spelled so: no endpoint is, and no valid
 build manifest gives an app such a name. So uniqueness is still never assumed. Every other
 target without a `kind` waits as before. The answers once the core is published are unchanged.

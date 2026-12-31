@@ -205,6 +205,9 @@ fn exported(declaration: &crate::native_records::Declaration) -> bool {
     })
 }
 
+/// The methods an endpoint is spelled with, as `METHOD /template`.
+const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+
 fn resolve(
     literal: &str,
     kind: Option<&str>,
@@ -344,9 +347,7 @@ fn resolve(
             let Some(template) = value["pathTemplate"].as_str() else {
                 continue;
             };
-            if !["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].contains(&method)
-                || literal != format!("{method} {template}")
-            {
+            if !METHODS.contains(&method) || literal != format!("{method} {template}") {
                 continue;
             }
             let path = endpoint
@@ -386,15 +387,13 @@ fn resolve(
         if wanted("layer") {
             for layer in context.layers() {
                 check()?;
-                let matches = literal == layer.name
-                    || layer.apps.iter().any(|ordinal| {
-                        let app = &apps[*ordinal];
-                        [app["name"].as_str(), app["manifest"].as_str()]
-                            .into_iter()
-                            .flatten()
-                            .any(|selector| literal == format!("{selector}::{}", layer.name))
-                    });
-                if matches {
+                let selectors = layer.apps.iter().flat_map(|ordinal| {
+                    let app = &apps[*ordinal];
+                    [app["name"].as_str(), app["manifest"].as_str()]
+                        .into_iter()
+                        .flatten()
+                });
+                if crate::rules::names_layer(literal, &layer.name, selectors) {
                     targets.push(Target {
                         candidate: candidate(
                             "layer",
@@ -536,23 +535,34 @@ pub(super) fn waits_for_core(kind: &str, literal: &str, aspect: &str, ruled: boo
     }
 }
 
-/// Whether `literal` has a form only a declaration's selector has (#1939): its syntax ID, or a
-/// lookup key, which starts with an indexed document's path. No valid build manifest gives an
-/// app a name with `::`, or one that is a syntax ID, and no manifest is an indexed document, so
-/// besides a declaration only an authored name can be spelled so.
-fn declaration_form(literal: &str, documents: &[DocumentKey]) -> bool {
-    let id = literal.starts_with("sid:v1:");
-    let path = literal.split_once("::").map(|(path, _)| path);
-    let mut indexed = false;
-    for document in documents {
-        // A file or directory of that name is a target too.
-        if document.path == literal || in_directory(&document.path, literal) {
-            return false;
-        }
-        indexed |= path == Some(document.path.as_str());
+/// Whether `literal`, which names a declaration, may name something else too (#2134), judged
+/// without the core: a file or directory, an endpoint, an app or a layer. What cannot be judged,
+/// a work bound or rules that do not fit the checkout, may: the build reports it.
+fn may_name_more(
+    literal: &str,
+    response: &CheckoutEvidence,
+    configuration: &ArchitectureConfiguration,
+    documents: &[DocumentKey],
+    check: &mut (impl FnMut() -> Result<()> + Send),
+) -> Result<bool> {
+    if documents
+        .iter()
+        .any(|document| document.path == literal || in_directory(&document.path, literal))
+        || literal
+            .split_once(' ')
+            .is_some_and(|(method, _)| METHODS.contains(&method))
+    {
+        return Ok(true);
     }
-    // An endpoint is spelled `METHOD /template`.
-    id || indexed && path.is_some_and(|path| !path.contains(" /"))
+    match response.names_app_or_layer(configuration, documents, literal, check) {
+        Err(error)
+            if crate::rules::diagnostic(&error).is_some()
+                || error.to_string().starts_with("bounded_work") =>
+        {
+            Ok(true)
+        }
+        named => named,
+    }
 }
 
 /// Whether the core is missing only because its build still runs or failed for good, so what
@@ -730,12 +740,7 @@ pub(super) fn attempt(
         kind == Some("rule") && (instance.is_some() || names_rule(literal, &configuration));
     ensure!(ruled || !explicit_rule, "rules_not_found");
     let core_needed = needs_core(kind, ruled);
-    let declaration = kind.is_none()
-        && !needs_core(Some("symbol"), ruled)
-        && declaration_form(literal, &documents)
-        && !configuration
-            .config()
-            .is_some_and(|config| config.may_name_app_or_layer(literal));
+    let declaration = kind.is_none() && !needs_core(Some("symbol"), ruled);
     let descriptor = configuration.descriptor();
     if let Some(route) = route {
         let hash = |configuration: &Value| configuration["contentHash"].clone();
@@ -759,7 +764,8 @@ pub(super) fn attempt(
                 None,
                 kind,
             ),
-            // #1939: what can only name a declaration, and does, is a symbol without the core.
+            // #1939, #2134: what names a declaration and nothing else is a symbol without the
+            // core.
             Err(error)
                 if declaration
                     && only_core_missing(&error)
@@ -772,7 +778,8 @@ pub(super) fn attempt(
                         None,
                         check,
                     )?
-                    .is_empty() =>
+                    .is_empty()
+                    && !may_name_more(literal, response, &configuration, &documents, check)? =>
             {
                 (None, Some(configuration), Some("symbol"))
             }
