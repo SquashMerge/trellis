@@ -423,9 +423,8 @@ fn a_reference_target_is_reserved_before_it_is_claimed() {
     });
 }
 
-/// A document's relationship operation holds its direct bases, the Java base map with one
-/// entry per owner, and the document's relationship rows (zero bytes from the in-memory
-/// index). When the budget runs out at the base map, `emit_type_relationships` fails typed
+/// A document's relationship operation holds its direct bases and the Java base map with one
+/// entry per owner. When the budget runs out at the base map, `emit_type_relationships` fails typed
 /// with no relationship and no diagnostic emitted.
 #[test]
 fn a_java_document_reserves_its_base_map_before_any_relationship() {
@@ -460,12 +459,12 @@ fn a_java_document_reserves_its_base_map_before_any_relationship() {
             (std::mem::size_of::<Vec<DirectBase>>() + std::mem::size_of::<DirectBase>()) as u64;
         let map = std::mem::size_of::<BTreeMap<(usize, usize), native::Range>>() as u64;
         let entry = staged::sizes::map_entries::<(usize, usize), native::Range>(1).unwrap();
-        let mut expected = vec![bases, map, entry, 0];
+        let mut expected = vec![bases, map, entry];
         own.sort_unstable();
         expected.sort_unstable();
         assert_eq!(
             own, expected,
-            "one direct base, the base map, its one owner and the relationship rows"
+            "one direct base, the base map and its one owner"
         );
 
         let denied = log.iter().position(|row| *row == (0, map)).unwrap();

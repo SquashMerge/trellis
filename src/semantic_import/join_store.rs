@@ -334,9 +334,6 @@ pub(super) trait DocumentJoinState: GlobalJoinReads {
     ) -> Result<u64> {
         Ok(0)
     }
-    fn relationships_clone_bytes(&self, _language: &str, _path: &str) -> Result<u64> {
-        Ok(0)
-    }
     fn relationship_endpoints_clone_bytes(
         &self,
         _language: &str,
@@ -401,7 +398,7 @@ pub(super) trait DocumentJoinState: GlobalJoinReads {
     }
     fn occurrence(&self, ordinal: usize) -> Result<OccurrenceRow>;
     fn put_relationship(&mut self, language: &str, path: &str, row: RelationshipRow) -> Result<()>;
-    fn relationships(&self, language: &str, path: &str) -> Result<Vec<RelationshipRow>>;
+    fn relationships(&self, language: &str, path: &str) -> Result<&[RelationshipRow]>;
     fn put_relationship_endpoint(
         &mut self,
         language: &str,

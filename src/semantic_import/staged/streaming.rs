@@ -1102,16 +1102,9 @@ impl DocumentJoinState for DocumentIndex<'_, '_> {
         let payload = sizes::relationship(&row)? - std::mem::size_of::<RelationshipRow>() as u64;
         append_reserved(&mut self.relationships, row, payload, &mut self.retained)
     }
-    fn relationships_clone_bytes(&self, language: &str, path: &str) -> Result<u64> {
+    fn relationships(&self, language: &str, path: &str) -> Result<&[RelationshipRow]> {
         self.check_document(language, path)?;
-        self.relationships.iter().try_fold(
-            std::mem::size_of::<Vec<RelationshipRow>>() as u64,
-            |total, row| sizes::sum(&[total, sizes::relationship(row)?]),
-        )
-    }
-    fn relationships(&self, language: &str, path: &str) -> Result<Vec<RelationshipRow>> {
-        self.check_document(language, path)?;
-        Ok(self.relationships.clone())
+        Ok(&self.relationships)
     }
     fn put_relationship_endpoint(
         &mut self,
@@ -1161,17 +1154,19 @@ impl DocumentJoinState for DocumentIndex<'_, '_> {
         target: &str,
     ) -> Result<u64> {
         self.check_document(language, path)?;
-        self.endpoints
+        let ordinals = self
+            .endpoints
             .get(source)
-            .and_then(|targets| targets.get(target))
-            .into_iter()
-            .flatten()
-            .try_fold(
-                std::mem::size_of::<Vec<RelationshipRow>>() as u64,
-                |total, ordinal| {
-                    sizes::sum(&[total, sizes::relationship(&self.relationships[*ordinal])?])
-                },
-            )
+            .and_then(|targets| targets.get(target));
+        // Counted before they are sized and copied (#1747).
+        self.global.ctx.charge(ordinals.map_or(0, Vec::len))?;
+        self.global.ctx.check_cancel()?;
+        ordinals.into_iter().flatten().try_fold(
+            std::mem::size_of::<Vec<RelationshipRow>>() as u64,
+            |total, ordinal| {
+                sizes::sum(&[total, sizes::relationship(&self.relationships[*ordinal])?])
+            },
+        )
     }
     fn relationship_endpoints(
         &self,
@@ -2163,6 +2158,43 @@ mod reservation_tests {
             source_set_id: "source".into(),
             _source_reservation: ctx.live.reserve(0).unwrap(),
         }
+    }
+
+    /// #1747: the claims of a direct base's two endpoints count before they are copied.
+    #[test]
+    fn relationship_endpoints_count_before_they_are_copied() {
+        let conn = Connection::open_in_memory().unwrap();
+        let ctx = row_context(&conn, BatchLimits::PRODUCTION);
+        let global = local_global(&ctx);
+        let document = native::DocumentKey {
+            source_set_id: "source".into(),
+            language: "typescript".into(),
+            path: "a.ts".into(),
+        };
+        let mut index = DocumentIndex::new(&global, &document).unwrap();
+        for claim in 0..5 {
+            let row = RelationshipRow {
+                proof_id: format!("p{claim}"),
+                source_symbol: Some("s".into()),
+                target_symbol: Some("t".into()),
+            };
+            index
+                .put_relationship("typescript", "a.ts", row.clone())
+                .unwrap();
+            index
+                .put_relationship_endpoint("typescript", "a.ts", "s", "t", &row)
+                .unwrap();
+        }
+        let size = || index.relationship_endpoints_clone_bytes("typescript", "a.ts", "s", "t");
+        let before = ctx.budget.borrow().used();
+        size().unwrap();
+        assert_eq!(ctx.budget.borrow().used() - before, 5);
+        ctx.cancel.store(true, Ordering::Relaxed);
+        let error = size().unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<ScipCaptureError>(),
+            Some(ScipCaptureError::Cancelled)
+        ));
     }
 
     #[test]

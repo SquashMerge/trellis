@@ -120,6 +120,8 @@ pub(super) fn discover_relationship_claims<S: JoinStore, I: DocumentJoinState>(
         if claim.envelope.record_kind != "relationship" {
             continue;
         }
+        // A step and a check for a stop for each, in every language (#1747).
+        store.charge(1)?;
         let (language, path) = (&claim.language, &claim.envelope.relative_path);
         let source = claim.envelope.raw["sourceSymbol"].as_str();
         let target = claim.envelope.raw["targetSymbol"].as_str();
@@ -180,13 +182,10 @@ pub(super) fn emit_type_relationships<S: JoinStore, I: DocumentJoinState, K: Joi
             continue;
         };
         let java_bases = java_base_ranges(store, doc, &bases, &mut relationship_operation)?;
-        store.reserve_operation(&mut relationship_operation, || {
-            index.relationships_clone_bytes(&doc.language, &doc.path)
-        })?;
-        let document_relationships = index.relationships(&doc.language, &doc.path)?;
         emit_base_relationships(store, index, out, doc, bases)?;
         if doc.language == "java" {
-            emit_java_overrides(store, index, out, doc, &document_relationships, &java_bases)?;
+            let document_relationships = index.relationships(&doc.language, &doc.path)?;
+            emit_java_overrides(store, index, out, doc, document_relationships, &java_bases)?;
             emit_java_enum_extends(
                 store,
                 index,
@@ -194,7 +193,7 @@ pub(super) fn emit_type_relationships<S: JoinStore, I: DocumentJoinState, K: Joi
                 doc,
                 bytes,
                 revision_id,
-                &document_relationships,
+                document_relationships,
             )?;
         }
     }

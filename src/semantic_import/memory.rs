@@ -717,11 +717,11 @@ impl DocumentJoinState for MemoryJoinIndex {
         Ok(())
     }
 
-    fn relationships(&self, language: &str, path: &str) -> Result<Vec<RelationshipRow>> {
+    fn relationships(&self, language: &str, path: &str) -> Result<&[RelationshipRow]> {
         Ok(self
             .relationships
             .get(&(language.to_owned(), path.to_owned()))
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default())
     }
 
