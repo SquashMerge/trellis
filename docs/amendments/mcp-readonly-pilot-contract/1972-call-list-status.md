@@ -90,6 +90,8 @@ otherwise. One reason of the first group makes the status `gaps`.
 
 *Amended by [#2059: `callers` of a JavaScript or TypeScript variable](2059-variable-uses.md).*
 
+*Amended by [#2116: `callers` lists the uses of every declaration](2116-uses-of-every-declaration.md).*
+
 **Numbers.** `boundSites`, `unprovenSites` and `gapDocuments` are always there, also at 0. The other
 number fields are there only with their reason, except that a full answer always has
 `unverifiedIncludes` for callers.
@@ -181,6 +183,7 @@ the pages may end at different rows:
   `meta.native.incoming.completeness` or `meta.native.outgoing.completeness` in a full one. It has
   `scope: "nativeCalls"`, also on a page without a call. Producer rows and `use` rows are never part
   of it.
+  *Amended by [#2116: `callers` lists the uses of every declaration](2116-uses-of-every-declaration.md).*
 - **The marker** `list` (#1790) stays on the page's first native or producer call, with the same
   three fields: `scope`, `status` and `gapDocuments`. Its `status` is now that of the whole list. It
   still names no next page.

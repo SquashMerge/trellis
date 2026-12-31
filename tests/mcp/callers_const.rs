@@ -85,16 +85,20 @@ async fn callers_counts_proved_calls_of_a_const() {
     }
 }
 
-/// An edit that makes it a `let` leaves its callers unproven, and `complete` goes with that.
+/// An edit that makes it a `let` leaves its callers unproven, and `complete` goes with that. The
+/// list of a `let` also speaks for uses (#2116), and the edited file has no current evidence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn callers_of_a_const_that_became_a_let_are_unproven() {
     let lib = include_str!("../fixtures/callers_const/workspace/app/lib.ts");
     let edited = lib.replace("export const typed", "export let typed");
     assert_ne!(edited, lib);
     let checkout = imported_with(&[], Some(("app/lib.ts", &edited))).await;
-    for target in ["app/lib.ts::typed", "app/lib.ts::listed"] {
+    for (target, status) in [
+        ("app/lib.ts::typed", "gaps"),
+        ("app/lib.ts::listed", "listed"),
+    ] {
         let counts = counted(&checkout, target);
-        assert_eq!(counts[0], "listed", "{target}");
+        assert_eq!(counts[0], status, "{target}");
         assert_eq!(counts[1], 0, "{target}");
     }
 }

@@ -292,6 +292,17 @@ impl Declaration {
             && matches!(&*self.document.language, "javascript" | "typescript")
     }
 
+    /// Whether this is a getter or setter in JavaScript or TypeScript, which runs without a call.
+    pub(crate) fn is_js_accessor(&self) -> bool {
+        self.kind == "method"
+            && matches!(&*self.document.language, "javascript" | "typescript")
+            && self
+                .header
+                .modifiers
+                .iter()
+                .any(|word| word == "get" || word == "set")
+    }
+
     /// Whether this is a JavaScript or TypeScript variable declared with `const` (#2016).
     pub(crate) fn is_js_const(&self) -> bool {
         self.kind == "variable"

@@ -66,6 +66,7 @@ an instance constructor directly in exactly this class. A role that selects the 
   *Replaced by [#2006: `callers` of a constructor](2006-callers-of-a-constructor.md).*
 - Limit: Trellis doesn't recognize a constructor whose name is in quotes, `"constructor"() {}`. A call that creates
   such an object can be missing from a `complete` list, and a rule that forbids calls of the class can say `conforms`.
+  *Amended by [#2116: `callers` lists the uses of every declaration](2116-uses-of-every-declaration.md).*
 
 **Existing indexes.** The index schema is now 67, so an older index is built again.
 

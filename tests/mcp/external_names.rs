@@ -846,6 +846,14 @@ impl Case {
             let rule = ("conforms", json!([]));
             ("complete", 0, json!(1), json!(null), rule)
         };
+        // #2116: these are also used without a call, and the target's file has no evidence.
+        let status = match self.what {
+            "a TypeScript constructor"
+            | "a Python class"
+            | "a getter in an app without a name"
+            | "a class renamed in build output" => "gaps",
+            _ => status,
+        };
         for detail in ["compact", "full"] {
             let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol",
                 "target":self.target,"aspects":["callers"],"detail":detail}));

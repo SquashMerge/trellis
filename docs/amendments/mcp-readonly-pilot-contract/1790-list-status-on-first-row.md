@@ -45,6 +45,7 @@ reference and observed-user rows:  list:{status:"complete"|"partial", gapDocumen
   - A call marker's `scope:"nativeCalls"` says its status is the native call relation's
     (#1674). It does not cover producer-reference rows, which can share the array (#1684,
     #1690).
+    *Amended by [#2116: `callers` lists the uses of every declaration](2116-uses-of-every-declaration.md).*
   - A producer-reference row never carries a marker.
   - *Amended by [#1690: the marker rides on the first call row, native or producer](1690-producer-call-rows.md#call-lists).*
   - A reference marker's scope is its row's `view`. An observed-user or `trellis_references`
