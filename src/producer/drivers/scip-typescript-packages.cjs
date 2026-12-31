@@ -846,9 +846,12 @@ function inside(relative) {
   return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
-function real(file) {
+/** The real path of `file`. `known`, if given, remembers it, but never the fallback of a failed lookup. */
+function real(file, known) {
   try {
-    return fs.realpathSync.native(file);
+    const answer = fs.realpathSync.native(file);
+    known?.set(file, answer);
+    return answer;
   } catch (error) {
     if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
     return path.resolve(file);
@@ -973,6 +976,10 @@ class PackageProjects {
       }
     };
     if (this.links) {
+      // The hook runs for every named symbol, so it looks each path up once (#2111). The answers
+      // can't change here: the checkout is this run's private copy, and the overlay comes later.
+      const known = new Map();
+      const realOnce = (file) => known.get(file) ?? real(file, known);
       this.files.FileIndexer.prototype.scipSymbol = function (node) {
         const symbol = symbolOf.call(this, node);
         const project = driver.authoredProject;
@@ -984,9 +991,9 @@ class PackageProjects {
             for (const name of [symbol.value, `${symbol.value}\`<constructor>\`().`]) {
               if (!project.origins.has(name)) project.origins.set(name, new Map());
               const origins = project.origins.get(name);
-              const file = real(source.fileName);
+              const file = realOnce(source.fileName);
               if (!origins.has(file)) origins.set(file, new Set());
-              origins.get(file).add(real(this.sourceFile.fileName));
+              origins.get(file).add(realOnce(this.sourceFile.fileName));
             }
           }
         }
