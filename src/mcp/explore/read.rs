@@ -9,7 +9,9 @@ use crate::daemon::registry::{CheckoutEvidence, CheckoutRuntime};
 use crate::graph_query::GraphDirection;
 use crate::mcp::{architecture, readers::ReadCx};
 use crate::native_records::DocumentKey;
-use crate::store::mcp_read::{McpDeclaration, McpDeclarationWithLines, McpReferenceScope};
+use crate::store::mcp_read::{
+    McpDeclaration, McpDeclarationWithLines, McpReferenceScope, OtherUses,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1137,17 +1139,29 @@ pub(super) fn attempt(
                     BTreeMap::new()
                 };
                 let declaration = &facts.relation.selected.selected.declaration;
+                // #2116: only these are used by a call. Without a name to search for (`lookup_key`),
+                // no file was searched for the calls either.
+                let callable = matches!(
+                    declaration.kind.as_str(),
+                    "function" | "method" | "constructor"
+                ) && declaration.lookup_key.is_some()
+                    && !declaration.is_js_accessor();
                 // #2059: with the variable's file, what only its text says of it.
                 let constant = own.filter(|_| declaration.kind == "variable");
-                let uses = if constant.is_some()
-                    || matches!(
-                        declaration.kind.as_str(),
-                        "function" | "method" | "constructor"
-                    ) {
+                // #2116: every declaration but a closure, also one that no call has to name.
+                let mut mostly_uses = None;
+                let uses = if !crate::closures::is_closure(declaration) {
                     let window = reference_window(offset, effective_limit, stream.len());
                     let mut uses =
                         response.mcp_uses(pin, declaration, &sources, &facts, window, check)?;
+                    let mut calls = callable;
                     if let Some((own, mut tree)) = constant {
+                        calls = crate::closures::function_constants(
+                            own.declarations.iter().collect(),
+                            own.file.text.as_bytes(),
+                        )
+                        .iter()
+                        .any(|constant| constant.syntax_id == declaration.syntax_id);
                         uses.constant = crate::semantic_import::runs_one_constant(
                             declaration,
                             &own.declarations,
@@ -1156,10 +1170,19 @@ pub(super) fn attempt(
                             check,
                         )?;
                     }
+                    if !calls {
+                        let missing = uses.unchecked_files > 0 || uses.older > 0 || uses.too_many;
+                        mostly_uses = Some(if missing {
+                            OtherUses::NotChecked
+                        } else {
+                            OtherUses::Checked
+                        });
+                    }
                     Some(Box::new(uses))
                 } else {
                     None
                 };
+                facts.relation.targets.mostly_uses = mostly_uses;
                 Rows::Incoming {
                     tally,
                     facts: Box::new(facts),

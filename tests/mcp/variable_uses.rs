@@ -247,8 +247,7 @@ async fn a_component_declared_in_its_export_is_listed() {
     }
 }
 
-/// Before the type checker has run, the header says so. A variable of another language has no
-/// header, as before.
+/// Before the type checker has run, the header says so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_evidence_a_variable_has_only_the_header() {
     let files = [FILES, &[("other.py", "rate = lambda amount: amount\n")]].concat();
@@ -262,7 +261,7 @@ async fn without_evidence_a_variable_has_only_the_header() {
         json!(["exportNotFollowed"])
     );
     let section = callers(&mut session, "other.py::rate", json!({}));
-    assert!(section["meta"].get("uses").is_none(), "{section:#}");
+    assert_eq!(section["meta"]["uses"]["filesNotChecked"], 1, "{section:#}");
 }
 
 /// An edit elsewhere leaves the uses in the list, by evidence that proves nothing now (#2046).

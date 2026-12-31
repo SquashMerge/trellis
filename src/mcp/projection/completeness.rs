@@ -5,6 +5,7 @@
 //! #1795: a text search of the captured source separates callers' `listed` from `gaps`.
 use crate::store::{
     UnprovenBinding,
+    mcp_read::OtherUses,
     unmeasured::{Cause, Textual, Unmeasured},
 };
 use serde_json::{Value, json};
@@ -125,6 +126,8 @@ pub struct Sites<'a> {
     pub constructor_calls: bool,
     /// #2059: the file exports a value made with the declaration, whose users may not be listed.
     pub exported_in_value: bool,
+    /// #2116: how the uses stand of a declaration that is mostly used without a call.
+    pub mostly_uses: Option<OtherUses>,
     pub page: SectionPage,
     /// #1690: producer calls the call list also holds. No count here includes them, so the
     /// note names them: an answer without native sites may still have callers.
@@ -133,13 +136,14 @@ pub struct Sites<'a> {
 
 /// #1972: every reason why a call list isn't `complete`, in the order it gives them, with the
 /// field of `completeness` that holds its count. The ones up to `noFileSelected` are gaps.
-const REASONS: [(&str, Option<&str>); 15] = [
+const REASONS: [(&str, Option<&str>); 17] = [
     ("unprovenMentions", Some("unprovenMentions")),
     ("unreadSource", Some("unreadSource")),
     ("unmeasuredSource", Some("gapDocuments")),
     ("closureCallsLeftOut", Some("closureCallsLeftOut")),
     ("closureTarget", None),
     (CONSTRUCTOR, None),
+    (NOT_CHECKED, None),
     ("basisNotPinned", None),
     (NO_FILE, None),
     ("unprovenSites", Some("unprovenSites")),
@@ -148,11 +152,14 @@ const REASONS: [(&str, Option<&str>); 15] = [
     ("macroText", Some("macroText")),
     ("unverifiedInclude", Some("unverifiedIncludes")),
     (EXPORTED, None),
+    (UNRESOLVED, None),
     (OBSERVED, None),
 ];
 const CONSTRUCTOR: &str = "constructorCalls";
 const NO_FILE: &str = "noFileSelected";
 const EXPORTED: &str = "exportNotFollowed";
+const NOT_CHECKED: &str = "usesNotChecked";
+const UNRESOLVED: &str = "unresolvedUses";
 const OBSERVED: &str = "observedOnly";
 
 /// How a call list stands by its reasons.
@@ -228,6 +235,13 @@ impl Sites<'_> {
         found.push(("basisNotPinned", unpinned.into()));
         let exported = self.exported_in_value && !self.page.no_file;
         found.push((EXPORTED, exported.into()));
+        if let Some(uses) = self.mostly_uses.filter(|_| !self.page.no_file) {
+            let code = match uses {
+                OtherUses::NotChecked => NOT_CHECKED,
+                OtherUses::Checked => UNRESOLVED,
+            };
+            found.push((code, 1));
+        }
         found.push((OBSERVED, self.page.observed.into()));
         found.retain(|(_, count)| *count > 0);
         found.sort_by_key(|(code, _)| REASONS.iter().position(|(known, _)| known == code));
@@ -366,11 +380,21 @@ impl Sites<'_> {
                 plural(self.producer_calls, "call", "calls")
             ));
         }
+        if let Some(uses) = self.mostly_uses.filter(|_| !self.page.no_file) {
+            let clause = match uses {
+                OtherUses::NotChecked => "; not every searched file's uses are listed",
+                OtherUses::Checked => "; some uses may not be resolved or matched",
+            };
+            // `reasons` says the same. With its full stop, a note has at most 640 bytes (#1795).
+            if note.len() + clause.len() < 640 {
+                note.push_str(clause);
+            }
+        }
         if let Some(first) = note.get_mut(..1) {
             first.make_ascii_uppercase();
         }
         let mut value = json!({
-            "scope":NATIVE_CALLS,
+            "scope":if self.mostly_uses.is_some() { CALLS_AND_USES } else { NATIVE_CALLS },
             "status":status,
             "reasons":reasons.iter().map(|(code, _)| code).collect::<Vec<_>>(),
             "truncated":!self.page.no_file
@@ -509,6 +533,8 @@ fn rank(code: &str) -> usize {
 /// #1790: the `scope` of a native call list's marker. Its status is the native call
 /// relation's, on the page's first call row, native or producer (#1690).
 pub const NATIVE_CALLS: &str = "nativeCalls";
+/// #2116: the `scope` for a declaration that is mostly used without a call.
+const CALLS_AND_USES: &str = "callsAndUses";
 
 /// #1790: the compact status a list carries on its first row, so a code-mode projection
 /// that keeps rows and drops the rest still tells a complete list from the others: the

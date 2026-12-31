@@ -32,7 +32,7 @@ pub struct McpUse {
     pub twin: bool,
 }
 
-/// The uses of one function or variable in the files a read selects.
+/// The uses of one declaration in the files a read selects.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct McpUses {
     /// The window's rows: imports last, production code before tests, then by path and position.
@@ -53,8 +53,8 @@ pub struct McpUses {
     pub left_out: bool,
     /// The `impl` block of a Rust method.
     pub container: Option<Declaration>,
-    /// The function's file only declares it, and its body is elsewhere (#2005). Not said of a
-    /// variable.
+    /// The function's file only declares it, and its body is elsewhere (#2005). Not said of
+    /// another declaration.
     pub only_declared: bool,
     /// For a variable (#2059): whether a use in its own file, and one in another file, can only run
     /// its one body. The reader of the variable's file sets it.
@@ -211,10 +211,10 @@ impl EvidenceResponse {
         let mut uses = self.search_read(check, |check| {
             self.selected_uses(&selected, subject, documents, native, window, check)
         })?;
-        // `constant` has this for a variable.
+        // `constant` has this for a variable, and nothing else has a body.
         if !uses.rows.is_empty()
             && &*subject.document.language == "typescript"
-            && subject.kind != "variable"
+            && matches!(&*subject.kind, "function" | "method" | "constructor")
         {
             let (_, source) = self.producer_call_source(&selected, &subject.document)?;
             let ambient = crate::indexer_ts::ambient_ranges(&subject.document.path, &source.bytes)?;

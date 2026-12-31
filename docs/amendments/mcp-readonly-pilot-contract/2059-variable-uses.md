@@ -14,6 +14,8 @@ languages still get no `use` rows and no `meta.uses`. A destructured name, as in
 `const { a, b } = x`, is no declaration in Trellis, so its callers can't be asked for. scip-typescript
 doesn't say what the shorthand `{ V }` means where `V` is an imported variable, so that use isn't listed.
 
+*Amended by [#2116: `callers` lists the uses of every declaration](2116-uses-of-every-declaration.md).*
+
 **`boundHere`.** A `use` row of a variable is `boundHere` only if its evidence is `fresh` and #2016's
 conditions on the variable and its file hold: for a use in another file, those for calls from another
 file. Otherwise it is `pointsHere`, also if the variable is only declared, as with `declare const`, or

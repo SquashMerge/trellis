@@ -20,6 +20,19 @@ pub struct CallTargets {
     /// The file of the selected declaration exports a value made with it, whose users aren't
     /// followed back to it (`exportNotFollowed`, #2059). The reader of the file sets it.
     pub exported_in_value: bool,
+    /// For a declaration that is mostly used without a call (#2116). The reader of its uses sets it.
+    pub mostly_uses: Option<OtherUses>,
+}
+
+/// How the list of uses stands for a declaration that is mostly used without a call (#2116).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OtherUses {
+    /// A searched file has no current or whole evidence, a listed use isn't by current evidence, or
+    /// there are too many uses (`usesNotChecked`).
+    NotChecked,
+    /// Only a use that the type checker didn't resolve or report, or that Trellis couldn't match,
+    /// can be missing (`unresolvedUses`).
+    Checked,
 }
 
 impl CallTargets {
@@ -32,6 +45,7 @@ impl CallTargets {
             constructor: false,
             unsearched: false,
             exported_in_value: false,
+            mostly_uses: None,
         }
     }
 

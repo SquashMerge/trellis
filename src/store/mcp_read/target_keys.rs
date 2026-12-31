@@ -2,6 +2,10 @@
 //! the key can be its target, and the first lines of its code.
 use super::*;
 
+/// The longest lookup key that is a target. Even with every byte escaped, a call that passes it
+/// fits into a request.
+const TARGET_KEY_BYTES: usize = 2_048;
+
 /// The first whole lines of a declaration's cached source.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct McpCode {
@@ -93,6 +97,7 @@ impl EvidenceResponse {
     /// For each of `found`, whether [`Self::mcp_resolve_native`] resolves its stable lookup key
     /// to it alone. The key can also be another declaration's whole name, or the key of one in
     /// this document or in another whose path it starts with, since a path may contain `::`.
+    /// A key too long for a call isn't unique either.
     pub fn mcp_keys_are_unique(
         &self,
         found: &McpFindWithLines,
@@ -103,10 +108,10 @@ impl EvidenceResponse {
         for symbol in &found.symbols {
             check()?;
             unique.push(match &symbol.source.stable_lookup_key {
-                Some(key) => {
+                Some(key) if key.len() <= TARGET_KEY_BYTES => {
                     self.key_names_only(&selected, key, &symbol.symbol.declaration, check)?
                 }
-                None => false,
+                _ => false,
             });
         }
         Ok(unique)

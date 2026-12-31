@@ -36,6 +36,8 @@ and the producer rows.
 
 *Amended by [#2059: `callers` of a JavaScript or TypeScript variable](2059-variable-uses.md).*
 
+*Amended by [#2116: `callers` lists the uses of every declaration](2116-uses-of-every-declaration.md).*
+
 - **Order:** calls and other references first, imports last. Within each group, production code
   comes before tests, then the order is path and position. It is the same on every page.
 - Only evidence that is `fresh` gives `use` rows. A native call listed above isn't repeated as a
@@ -94,6 +96,7 @@ Trellis doesn't follow what a member, a macro or a framework does when the progr
 - A `use` row is never counted in `boundSites`, `unprovenSites` or the graph, and never closes a
   gap. `completeness` still describes the native calls only, and `functionValues` stays in its
   `limits`.
+  *Amended by [#2116: `callers` lists the uses of every declaration](2116-uses-of-every-declaration.md).*
 - **Last page of the calls:** once a page leaves only `use` rows for later pages, the calls'
   `status` follows the rules for a last page. So it can be `complete` while `page.nextOffset`
   still leads to more uses. This changes #1744's rule that a page with a `nextOffset` is never

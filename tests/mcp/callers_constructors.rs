@@ -473,15 +473,16 @@ async fn a_java_type_cant_be_searched_for_by_its_name() {
         let target = format!("Types.java::{target}");
         let section = callers(&mut session, &target, json!({}));
         let status = completeness(&section);
-        let (word, reasons) = if unsearched {
-            ("gaps", json!(["constructorCalls"]))
-        } else {
-            ("complete", json!([]))
-        };
-        assert_eq!(status["status"], word, "{target}: {section:#}");
+        let mut reasons = Vec::new();
         if unsearched {
-            assert_eq!(status["reasons"], reasons, "{target}: {section:#}");
+            reasons.push("constructorCalls");
         }
+        // #2116: a type can also be used without a call. Only a constructor's key has two names.
+        if target.matches("::").count() == 1 {
+            reasons.push("usesNotChecked");
+        }
+        assert_eq!(status["status"], "gaps", "{target}: {section:#}");
+        assert_eq!(status["reasons"], json!(reasons), "{target}: {section:#}");
     }
 }
 

@@ -3303,6 +3303,8 @@ fn the_textual_summary_is_bounded() {
             constructor_calls,
             // Never of a closure, which has no name, or of a constructor, which is in a class.
             exported_in_value: more == completeness::More::None && !constructor_calls,
+            mostly_uses: (more == completeness::More::None && !constructor_calls)
+                .then_some(crate::store::mcp_read::OtherUses::NotChecked),
             page: completeness::SectionPage {
                 offset,
                 next,
@@ -3350,6 +3352,7 @@ fn a_list_without_a_file_keeps_its_other_reasons() {
             // #2006: this too is left out.
             constructor_calls: relation == completeness::Relation::Callers,
             exported_in_value: false,
+            mostly_uses: None,
             page: completeness::SectionPage {
                 offset,
                 next: None,
@@ -3408,6 +3411,7 @@ fn a_candidate_that_does_not_fit_is_still_counted() {
             more: completeness::More::None,
             constructor_calls: false,
             exported_in_value: false,
+            mostly_uses: None,
             page: completeness::SectionPage {
                 offset: 0,
                 next: None,
@@ -3462,6 +3466,7 @@ fn the_producer_call_clause_fits_the_note_at_any_count() {
             more: completeness::More::None,
             constructor_calls: false,
             exported_in_value: false,
+            mostly_uses: None,
             page: completeness::SectionPage {
                 offset: next.unwrap_or(0),
                 next,
