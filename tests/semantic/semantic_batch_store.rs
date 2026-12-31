@@ -7052,7 +7052,7 @@ fn a_unit_without_budget_deletes_with_one_statement_and_later_units_finish() {
     }
     drop(leader);
     assert!(deleting_units >= 3, "{deleting_units}");
-    // Both files' payloads went, and together.
+    // Both files' payloads went.
     assert!(before[PAYLOAD_TABLES.len() - 1] <= payloads - 2);
     assert_eq!(revision_state(&world, import), "released");
     assert_eq!(

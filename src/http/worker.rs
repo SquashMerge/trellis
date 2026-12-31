@@ -816,22 +816,26 @@ impl DaemonState {
     /// Retention units, one after another while each makes progress. The run ends for a wake, a
     /// stop, a due watcher check, a catch-up due at `semantic_due`, or after `MAINTENANCE_RUN`.
     /// Each unit itself also yields to accepted requests and a waiting publication. Returns
-    /// whether a unit made progress.
+    /// whether retention had its turn: a unit made progress, or found nothing to do.
     pub(super) fn run_maintenance_units(&self, semantic_due: Option<Instant>) -> bool {
+        use crate::store::MaintenanceOutcome;
         let started = Instant::now();
         let mut progress = false;
-        while self.run_maintenance_unit() {
-            progress = true;
+        loop {
+            match self.run_maintenance_unit() {
+                MaintenanceOutcome::Progress => progress = true,
+                MaintenanceOutcome::Idle => return true,
+                MaintenanceOutcome::Deferred => return progress,
+            }
             let next = started.elapsed() < MAINTENANCE_RUN
                 && !self.stop_requested()
                 && self.maintenance_ready()
                 && !self.watcher_due()
                 && semantic_due.is_none_or(|due| self.worker_now() < due);
             if !next {
-                break;
+                return progress;
             }
         }
-        progress
     }
 
     fn watcher_due(&self) -> bool {
@@ -1418,7 +1422,7 @@ fn worker_loop_with_wait(
 ) {
     let mut semantic = semantic::SemanticMaintenance::default();
     let mut deadline = weak.upgrade().map(|state| state.worker_now());
-    // Since when retention has been due without making progress.
+    // Since when retention has been due without having its turn.
     let mut retention_waiting: Option<Instant> = None;
     loop {
         wait(deadline);
@@ -1467,8 +1471,8 @@ fn worker_loop_with_wait(
             Ok(Ok(())) => {
                 // A submitted `gc --run` follows the foreground step (#1316).
                 state.run_requested_gc();
-                // A catch-up brings proofs up to date after an edit, so retention waits until
-                // it has nothing to do or waits itself (#2109). After `MAINTENANCE_MAX_WAIT` it
+                // A catch-up decides how long files stay `catchingUp` after an edit, so retention
+                // waits until it has nothing to do or waits itself (#2109). After `MAINTENANCE_MAX_WAIT` it
                 // gets one unit all the same: the catch-up's next unit is due at once.
                 let mut semantic_due = semantic.run_unit(&state, &inbox.shutdown);
                 if state.maintenance_ready() {

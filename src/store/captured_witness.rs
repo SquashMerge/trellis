@@ -313,8 +313,8 @@ mod tests {
         db.pragma_update(None, "foreign_keys", "ON").unwrap();
         let hash = "a".repeat(64);
         // One more header and one more proof than their release chunks take: the first batch
-        // keeps its capture through
-        // the first chunk, so batch deletion would otherwise reach the undeleted header.
+        // keeps its capture through the first chunk, so batch deletion would otherwise reach
+        // the undeleted header.
         for batch in 1_i64..=65 {
             db.execute(
                 "INSERT INTO semantic_raw_batches VALUES(?1,'producer','1','profile',

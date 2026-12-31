@@ -54,19 +54,8 @@ fn a_due_catch_up_ends_the_run_after_the_unit_in_flight() {
 }
 
 #[test]
-fn a_stop_ends_the_run_after_the_unit_in_flight() {
-    let (_tmp, store, state, _options) = with_a_due_revision();
-    let hooked = Arc::downgrade(&state);
-    *state.maintenance_hook.lock().unwrap() = Some(Box::new(move || {
-        hooked.upgrade().unwrap().request_stop();
-    }));
-    state.run_maintenance_units(None);
-    assert_eq!((units(&state), released(&store)), (1, 0));
-}
-
-#[test]
-fn accepted_work_ends_the_run() {
-    let accept: [fn(&Store, &DaemonState, &IndexOptions); 3] = [
+fn accepted_work_or_a_stop_ends_the_run() {
+    let accept: [fn(&Store, &DaemonState, &IndexOptions); 4] = [
         // A request, through a Store that wakes no worker.
         |store, _, options| {
             store.enqueue_request(options, None).unwrap();
@@ -82,10 +71,14 @@ fn accepted_work_ends_the_run() {
             .add_path(options.workspace_root.join("a.js"))));
         },
         |_, state, _| state.inbox.wake(WakeSource::Request),
+        |_, state, _| state.request_stop(),
     ];
     for (case, accept) in accept.into_iter().enumerate() {
         let (_tmp, store, state, options) = with_a_due_revision();
-        assert!(state.run_maintenance_unit());
+        assert_eq!(
+            state.run_maintenance_unit(),
+            crate::store::MaintenanceOutcome::Progress
+        );
         // It arrives while the next unit starts.
         let (hooked, hooked_store) = (Arc::downgrade(&state), store.clone());
         *state.maintenance_hook.lock().unwrap() = Some(Box::new(move || {
