@@ -361,15 +361,6 @@ impl Sites<'_> {
                     "its file exports it in another value, whose users may be missing".into(),
                 );
             }
-            if let Some(uses) = self.mostly_uses.filter(|_| !self.page.no_file) {
-                clauses.push(
-                    match uses {
-                        OtherUses::NotChecked => "not every searched file's uses are listed",
-                        OtherUses::Checked => "some uses may not be resolved or matched",
-                    }
-                    .into(),
-                );
-            }
             if self.page.observed {
                 clauses.push("that this function handles the endpoint was only observed".into());
             }
@@ -388,6 +379,16 @@ impl Sites<'_> {
                 self.producer_calls,
                 plural(self.producer_calls, "call", "calls")
             ));
+        }
+        if let Some(uses) = self.mostly_uses.filter(|_| !self.page.no_file) {
+            let clause = match uses {
+                OtherUses::NotChecked => "; not every searched file's uses are listed",
+                OtherUses::Checked => "; some uses may not be resolved or matched",
+            };
+            // `reasons` says the same. With its full stop, a note has at most 640 bytes (#1795).
+            if note.len() + clause.len() < 640 {
+                note.push_str(clause);
+            }
         }
         if let Some(first) = note.get_mut(..1) {
             first.make_ascii_uppercase();

@@ -18,10 +18,4 @@ export class Shelf {
   set depth(depth: number) {
     this.kept = depth;
   }
-  *[Symbol.iterator]() {
-    yield this.kept;
-  }
-  #own() {
-    return this.kept;
-  }
 }

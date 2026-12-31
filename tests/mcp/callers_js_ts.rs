@@ -105,13 +105,13 @@ async fn an_unproven_call_from_typescript_to_javascript_is_listed() {
     .await;
 }
 
-/// A class has no `use` rows, so these calls were nowhere.
+/// The class can also be used without a call (#2116), and some files have no evidence about that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_in_javascript_is_a_call_of_the_typescript_class() {
     assert_calls(
         "app/near_ts.ts::NearTs",
         &["app/from_js.js:7 native", "app/from_js.js:10 native"],
-        json!(["complete", 2, 0]),
+        json!(["gaps", 2, 0]),
     )
     .await;
 }
@@ -121,7 +121,7 @@ async fn new_in_typescript_is_a_call_of_the_javascript_class() {
     assert_calls(
         "app/near_js.js::NearJs",
         &["app/from_ts.ts:7 native", "app/from_ts.ts:10 native"],
-        json!(["complete", 2, 0]),
+        json!(["gaps", 2, 0]),
     )
     .await;
 }
@@ -180,7 +180,7 @@ async fn new_of_a_class_with_its_own_constructor_is_a_call_of_the_class() {
         ("app/own_ts.ts::SubTs", &["app/own_ts.ts:10 native"]),
         ("app/own_js.js::SubJs", &["app/own_js.js:10 native"]),
     ] {
-        assert_calls(target, calls, json!(["complete", calls.len(), 0])).await;
+        assert_calls(target, calls, json!(["gaps", calls.len(), 0])).await;
     }
 }
 
@@ -189,12 +189,12 @@ async fn new_of_a_class_with_its_own_constructor_is_a_call_of_the_class() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_target_in_a_declaration_file_proves_nothing() {
     for file in ["app/typed.js", "app/typed.d.ts"] {
-        for (name, line) in [("typed", 3), ("Typed", 6)] {
+        for (name, line, status) in [("typed", 3, "listed"), ("Typed", 6, "gaps")] {
             let calls = ["js.js", "ts.ts"].map(|end| format!("app/to_typed_{end}:{line} native"));
             assert_calls(
                 &format!("{file}::{name}"),
                 &calls.each_ref().map(String::as_str),
-                json!(["listed", 0, 2]),
+                json!([status, 0, 2]),
             )
             .await;
         }
@@ -204,18 +204,18 @@ async fn a_target_in_a_declaration_file_proves_nothing() {
 /// A function or class that TypeScript code only declares has its body elsewhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_target_without_a_body_proves_nothing() {
-    for (name, line) in [
-        ("ambient", 3),
-        ("Ambient", 6),
-        ("Commented", 9),
-        ("Space::Nested", 9),
-        ("Everywhere", 9),
+    for (name, line, status) in [
+        ("ambient", 3, "listed"),
+        ("Ambient", 6, "gaps"),
+        ("Commented", 9, "gaps"),
+        ("Space::Nested", 9, "gaps"),
+        ("Everywhere", 9, "gaps"),
     ] {
         let calls = ["js.js", "ts.ts"].map(|end| format!("app/to_ambient_{end}:{line} native"));
         assert_calls(
             &format!("app/ambient.ts::{name}"),
             &calls.each_ref().map(String::as_str),
-            json!(["listed", 0, 2]),
+            json!([status, 0, 2]),
         )
         .await;
     }
@@ -225,18 +225,18 @@ async fn a_target_without_a_body_proves_nothing() {
 /// names `twin.ts`. For a TypeScript call, `twin.ts` is the source and `twin.js` its output.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_javascript_call_past_a_javascript_twin_proves_nothing() {
-    for (name, line) in [("twin", 3), ("Twin", 6)] {
+    for (name, line, status) in [("twin", 3, "listed"), ("Twin", 6, "gaps")] {
         let [js, ts] = ["js.js", "ts.ts"].map(|end| format!("app/to_twin_{end}:{line} native"));
         assert_calls(
             &format!("app/twin.ts::{name}"),
             &[&ts, &js],
-            json!(["listed", 1, 1]),
+            json!([status, 1, 1]),
         )
         .await;
         assert_calls(
             &format!("app/twin.js::{name}"),
             &[&js],
-            json!(["listed", 0, 1]),
+            json!([status, 0, 1]),
         )
         .await;
     }
@@ -259,9 +259,9 @@ async fn a_javascript_twin_added_later_takes_the_proof_away() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_class_without_a_name_is_no_other_class() {
     for (name, line, expected) in [
-        ("Held", 22, json!(["listed", 0, 1])),
-        ("Mixed", 25, json!(["complete", 1, 0])),
-        ("Both", 28, json!(["complete", 1, 0])),
+        ("Held", 22, json!(["gaps", 0, 1])),
+        ("Mixed", 25, json!(["gaps", 1, 0])),
+        ("Both", 28, json!(["gaps", 1, 0])),
     ] {
         assert_calls(
             &format!("app/inner_ts.ts::{name}"),
@@ -439,12 +439,12 @@ async fn the_name_in_unmeasured_source_of_the_other_language_is_a_gap() {
 /// still could.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ordinary_backslashes_in_unmeasured_source_are_no_gap() {
-    let target = "app/near_ts.ts::NearTs";
+    let target = "app/near_ts.ts::nearTs";
     let cut = |text: &str| format!("{text}\nfunction (\n");
     let regex = cut(r"export const route = /^\/posts(\/my)?$/;");
     let string = cut(r"export const lines = 'one\ntwo';");
     let template = cut(r"export const cell = `\t${lines}\``;");
-    let escaped = cut(r"\u004eearTs();");
+    let escaped = cut(r"\u006eearTs();");
     let ordinary = [
         ("app/cut_regex.ts", regex.as_str()),
         ("app/cut_string.js", &string),

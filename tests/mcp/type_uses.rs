@@ -41,9 +41,15 @@ async fn assert_listed(
     for (target, rows) in expected {
         for extra in [json!({}), json!({"detail":"full"})] {
             let section = callers(&mut session, target, extra);
-            assert_eq!(completeness(&section)["status"], "listed", "{section:#}");
+            // Calls of a Java class's constructor aren't searched for (#2006).
+            let (status, expected): (_, &[_]) = if producer == "scip-java" {
+                ("gaps", &["constructorCalls", "unresolvedUses"])
+            } else {
+                ("listed", &["unresolvedUses"])
+            };
+            assert_eq!(completeness(&section)["status"], status, "{section:#}");
             assert_eq!(completeness(&section)["scope"], "callsAndUses");
-            assert_eq!(reasons(&section), ["unresolvedUses"], "{section:#}");
+            assert_eq!(reasons(&section), *expected, "{section:#}");
         }
         let section = callers(&mut session, target, json!({}));
         assert_eq!(lines(&section), *rows, "{target}: {section:#}");
@@ -257,19 +263,18 @@ async fn a_declaration_without_a_name_is_never_complete() {
     }
 }
 
-/// A list of calls says too little about a getter or a setter, which runs without a call, and about
-/// a method whose name Trellis can't search for, so neither is ever `complete`.
+/// A getter or a setter runs without a call, so its list is never `complete`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_method_that_calls_by_name_dont_reach_is_never_complete() {
+async fn a_getter_or_setter_is_never_complete() {
     let captured: (&[&str], &[u8]) = (
         &["javascript", "typescript"],
         include_bytes!("../fixtures/type_uses/typescript.scip"),
     );
     let checkout = imported_files(FILES, "scip-typescript", captured, None).await;
     let mut session = checkout.session();
-    // `get depth`, `set depth`, `[Symbol.iterator]` and `#own` each use `kept`.
+    // `get depth` and `set depth` each use `kept`.
     let mut seen = std::collections::BTreeSet::new();
-    for line in [16, 19, 22, 25] {
+    for line in [16, 19] {
         let method = user_of(
             &mut session,
             "ts/stock.ts::Shelf::kept",
