@@ -1,9 +1,9 @@
 # Amendment (#2116): `callers` lists the uses of every declaration
 
 - **Issue:** [#2116](https://github.com/SquashMerge/trellis/issues/2116)
-- **Owner ruling:** *(open)*
+- **Owner ruling:** "yes to both", for this text and the one of #1747 (owner, 2026-12-31)
 - **Date:** 2026-12-31
-- **Ratification:** proposed, for the owner's approval
+- **Ratification:** ratified under the owner's ruling above
 - **Amends:** [#1966 rows](1966-uses-in-callers.md#rows), [#1966 what stays the same](1966-uses-in-callers.md#what-stays-the-same), [#1790 the marker](1790-list-status-on-first-row.md#the-marker), [#1972 the reasons](1972-call-list-status.md#the-reasons), [#1972 where it is](1972-call-list-status.md#where-it-is), [#2005](2005-callers-js-ts.md#amendment-2005-calls-between-javascript-and-typescript-and-new-of-a-class), [#2059](2059-variable-uses.md#amendment-2059-callers-of-a-javascript-or-typescript-variable)
 
 **Uses of every declaration.** `callers` now lists `use` rows for every declaration except a closure, in all languages, by the rules of #1966: also for a type, a field, a constant or a module. Until now, only functions, methods, constructors and JavaScript/TypeScript variables had them.
@@ -31,5 +31,3 @@ Calls found by name say too little about anything else, so its list is never `co
   - #1790's and #1972's rule that `scope` is always `nativeCalls`;
   - #2059's sentence that variables in other languages get no `use` rows and no `meta.uses`;
   - what #2005 and #2059 say about a `complete` list of a class: it can't be `complete` anymore. #2005's limit for rules stays. #2059's other examples hold only for lists that can be `complete`.
-
-`toolVersion` is **101** (previously 100).
