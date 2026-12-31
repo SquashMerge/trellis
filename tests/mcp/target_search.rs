@@ -422,6 +422,7 @@ async fn name_and_meaning_keep_one_order_under_filters() {
 /// a label two declarations share offers both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hits_round_trip_through_explore_and_bases_work_in_both_tools() {
+    let long = format!("pub fn {}() {{}}\n", "l".repeat(3_000));
     let checkout = Checkout::with_files(&[
         ("Cargo.toml", CARGO),
         (
@@ -430,6 +431,8 @@ async fn hits_round_trip_through_explore_and_bases_work_in_both_tools() {
         ),
         // A path with `::` in it, which its row states.
         ("web/x::y.js", "export function z() {}\n"),
+        // A key too long to pass on.
+        ("src/long.rs", &long),
     ])
     .await;
     let mut session = checkout.session();
@@ -469,6 +472,9 @@ async fn hits_round_trip_through_explore_and_bases_work_in_both_tools() {
     }
     let twins: Vec<_> = rows.iter().filter(|hit| hit["name"] == "twin").collect();
     assert_eq!(twins.len(), 2, "{every}");
+    let long = rows.iter().find(|hit| hit["path"] == "src/long.rs");
+    let target = long.and_then(|hit| hit["target"].as_str()).unwrap();
+    assert!(target.starts_with("sid:v1:"), "{target}");
     assert!(
         rows.iter()
             .any(|hit| hit["target"] == "src/lib.rs::A::open" && hit["name"] == "open"),

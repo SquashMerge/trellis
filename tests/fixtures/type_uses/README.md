@@ -14,5 +14,5 @@ rustup run 1.99.1 rust-analyzer scip . --output $out/rust.scip
 scip-typescript index --output $out/typescript.scip
 pyrefly check --config pyproject.toml --report-scip $out/python.scip \
   --report-scip-project-name shop --report-scip-project-version 0 --skip-interpreter-query \
-  --output-format omit-errors --summary=none --disable-search-path-heuristics=true --search-path py
+  --output-format omit-errors --summary=none --disable-search-path-heuristics=true --search-path .
 ```

@@ -1134,7 +1134,8 @@ pub(super) fn attempt(
                     BTreeMap::new()
                 };
                 let declaration = &facts.relation.selected.selected.declaration;
-                // #2116: what calls by name can say all about.
+                // #2116: only these are used by a call. Without a name to search for (`lookup_key`),
+                // no file was searched for the calls either.
                 let callable = matches!(
                     declaration.kind.as_str(),
                     "function" | "method" | "constructor"

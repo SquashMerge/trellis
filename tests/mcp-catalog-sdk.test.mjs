@@ -153,6 +153,21 @@ test("search status, hits and match arms are closed", () => {
     assert.ok(exact("all", { ...key, ...code }), JSON.stringify(validate.errors));
   }
   assert.equal(exact("all", { ...key, codeCut: false }), false);
+  // Each kind of answer has only its own fields.
+  const { matchedBy, ...unranked } = row;
+  assert.equal(answered({ match: "meaning", note, hits: [key], exactName: { status: "all" } }), false, "always ranked");
+  assert.equal(answered({ match: "meaning", note, hits: [row], searchIndex: status, exactName: { status: "none" } }), false);
+  assert.equal(answered({ match: "auto", note, hits: [row], searchIndex: status, exactName: { status: "all" } }), false);
+  assert.equal(answer(status, unranked), false, "a ranked hit says what matched");
+  assert.equal(exact("all", { ...key, matchedBy }), false);
+  const completeness = { status: "complete", truncated: false, gapDocuments: 0, gaps: [], limits: ["procMacros"], note: "" };
+  const named = (hit) => answered({ match: "name", note, hits: [hit], completeness });
+  assert.ok(named(unranked), JSON.stringify(validate.errors));
+  assert.equal(named(row), false);
+  for (const field of [{ code: "f\n" }, { endLine: 2 }, { codeCut: true }]) {
+    assert.equal(answer(status, { ...row, ...field }), false, JSON.stringify(field));
+    assert.equal(named({ ...unranked, ...field }), false, JSON.stringify(field));
+  }
 });
 
 // #798: the building error of a search with an `app` filter (#1278) takes exactly the ratified

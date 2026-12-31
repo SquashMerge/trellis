@@ -20,6 +20,8 @@ Calls found by name say little about a type, a field, a constant, a module, a Ja
 - JavaScript: `const { load: read } = require("./store.cjs")`, then `read()`;
 - Rust: `use crate::store::load as read;`, then `read()`, for example in code that the type checker's build left out.
 
+**A Python source folder that only Pyrefly's settings name.** Trellis doesn't use `search-path` under `[tool.pyrefly]` yet (#2137). If only that setting names a source folder, uses across files are missing there, although each file still counts as `complete`. A usual `src/` layout works without a setting. For another folder, also name it in the settings of your build tool, such as `where` under `[tool.setuptools.packages.find]` or `module-root` under `[tool.uv.build-backend]`.
+
 A use of another value that holds the function isn't a use of the function. If a file has `export default wrap(View)` or `module.exports = { run: View }`, users of the exported value may not be listed for `View`, and the list says `exportNotFollowed`. It can't say so in every case, for example for `export const Button = memo(View)`, where the uses of `Button` aren't listed for `View`, for `<Icons.View />` after `module.exports = { View }`, or for a file loaded with `import('./view')`.
 
 **Zero callers in a `complete` answer does not prove that a function is unused.** Search the repository's text for its name. That also finds calls Trellis misses in a [Rust file that several modules load](#rust-files-that-several-modules-load). Trellis's reference answers do not replace a text search: they report file-level references, not single functions, and exclude uses within the same file (such as a callback passed where it is defined).

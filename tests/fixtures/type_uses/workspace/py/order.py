@@ -1,4 +1,4 @@
-from stock import LIMIT, Item
+from py.stock import LIMIT, Item
 
 
 def one(item: Item) -> int:
