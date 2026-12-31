@@ -1472,8 +1472,9 @@ fn worker_loop_with_wait(
                 // A submitted `gc --run` follows the foreground step (#1316).
                 state.run_requested_gc();
                 // A catch-up decides how long files stay `catchingUp` after an edit, so retention
-                // waits until it has nothing to do or waits itself (#2109). After `MAINTENANCE_MAX_WAIT` it
-                // gets one unit all the same: the catch-up's next unit is due at once.
+                // waits until it has nothing to do or waits itself (#2109). After
+                // `MAINTENANCE_MAX_WAIT` it gets one unit all the same: the catch-up's next unit
+                // is due at once.
                 let mut semantic_due = semantic.run_unit(&state, &inbox.shutdown);
                 if state.maintenance_ready() {
                     let now = state.worker_now();

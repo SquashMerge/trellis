@@ -1720,6 +1720,37 @@ mod tests {
         assert!(!cleanup_payload_candidates(&db, "rev", &|| true).unwrap());
     }
 
+    /// A payload a manifest row names leaves the group in its first unit, so the next payload
+    /// moves up in the second. It is collected as completely as the others.
+    #[test]
+    fn a_payload_that_joins_a_begun_group_is_collected_completely() {
+        let db = Connection::open_in_memory().unwrap();
+        payload_with_children(&db, None, 1);
+        let next = RELEASE_GROUP_PAYLOADS + 1;
+        more_payloads(&db, 2, next, 1);
+        db.execute("INSERT INTO semantic_coverage VALUES(1,'other','p','1','javascript','a.js',1,1,'complete',NULL,5)", []).unwrap();
+        db.execute(
+            "INSERT INTO semantic_symbol_targets(symbol_id,ordinal,kind,external_scheme,external_symbol,external_scope) SELECT symbol_id,0,'external','scip','s','global' FROM semantic_symbols",
+            [],
+        )
+        .unwrap();
+        let with_targets = || {
+            payloads_in(
+                &db,
+                "semantic_symbols JOIN semantic_symbol_targets USING(symbol_id)",
+            )
+        };
+        assert!(cleanup_payload_candidates(&db, "rev", &|| true).unwrap());
+        assert_eq!(with_targets(), [5, next]);
+        assert!(cleanup_payload_candidates(&db, "rev", &|| true).unwrap());
+        assert_eq!(with_targets(), [5]);
+        while cleanup_payload_candidates(&db, "rev", &|| true).unwrap() {}
+        for table in ["semantic_payloads", "semantic_symbols"] {
+            assert_eq!(payloads_in(&db, table), [5], "{table}");
+        }
+        assert!(payloads_in(&db, "semantic_release_candidate_payloads").is_empty());
+    }
+
     #[test]
     fn a_payload_a_manifest_row_still_names_is_only_unjournaled() {
         let db = Connection::open_in_memory().unwrap();
