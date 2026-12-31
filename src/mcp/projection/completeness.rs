@@ -123,6 +123,8 @@ pub struct Sites<'a> {
     pub more: More,
     /// #2006: calls that create an object can't be searched for.
     pub constructor_calls: bool,
+    /// #2059: the file exports a value made with the declaration, whose users may not be listed.
+    pub exported_in_value: bool,
     pub page: SectionPage,
     /// #1690: producer calls the call list also holds. No count here includes them, so the
     /// note names them: an answer without native sites may still have callers.
@@ -131,7 +133,7 @@ pub struct Sites<'a> {
 
 /// #1972: every reason why a call list isn't `complete`, in the order it gives them, with the
 /// field of `completeness` that holds its count. The ones up to `noFileSelected` are gaps.
-const REASONS: [(&str, Option<&str>); 14] = [
+const REASONS: [(&str, Option<&str>); 15] = [
     ("unprovenMentions", Some("unprovenMentions")),
     ("unreadSource", Some("unreadSource")),
     ("unmeasuredSource", Some("gapDocuments")),
@@ -145,10 +147,12 @@ const REASONS: [(&str, Option<&str>); 14] = [
     ("included", Some("included")),
     ("macroText", Some("macroText")),
     ("unverifiedInclude", Some("unverifiedIncludes")),
+    (EXPORTED, None),
     (OBSERVED, None),
 ];
 const CONSTRUCTOR: &str = "constructorCalls";
 const NO_FILE: &str = "noFileSelected";
+const EXPORTED: &str = "exportNotFollowed";
 const OBSERVED: &str = "observedOnly";
 
 /// How a call list stands by its reasons.
@@ -222,6 +226,8 @@ impl Sites<'_> {
         // The request didn't check that the earlier pages were read at this basis.
         let unpinned = self.page.offset > 0 && !self.page.pinned;
         found.push(("basisNotPinned", unpinned.into()));
+        let exported = self.exported_in_value && !self.page.no_file;
+        found.push((EXPORTED, exported.into()));
         found.push((OBSERVED, self.page.observed.into()));
         found.retain(|(_, count)| *count > 0);
         found.sort_by_key(|(code, _)| REASONS.iter().position(|(known, _)| known == code));
@@ -335,6 +341,11 @@ impl Sites<'_> {
             }
             if self.constructor_calls && !self.page.no_file {
                 clauses.push("constructor calls aren't searched: look for `new X(` or `X(`".into());
+            }
+            if self.exported_in_value && !self.page.no_file {
+                clauses.push(
+                    "its file exports it in another value, whose users may be missing".into(),
+                );
             }
             if self.page.observed {
                 clauses.push("that this function handles the endpoint was only observed".into());

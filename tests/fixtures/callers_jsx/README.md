@@ -8,6 +8,7 @@
   beside it: `part.ts` and `part.jsx`; `panel.tsx` and `panel.jsx`; `whole.tsx`, `whole.jsx` and
   `whole.js`. `to_twins_js.jsx` names the JavaScript files in its imports and `to_twins_ts.tsx`
   names no ending. TypeScript resolves both to the TypeScript files.
+- `renamed_js.jsx` and `renamed_ts.tsx` import `panel` as `P`, call it and render it as an element.
 
 `typescript.scip` is real output of scip-typescript 0.4.0 over `workspace`, without installed
 packages. Only the top-level Index metadata was removed, because it holds the absolute path.

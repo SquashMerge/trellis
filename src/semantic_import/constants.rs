@@ -19,6 +19,42 @@ pub(super) fn callable_of(
         .map_or(TargetCallable::Other, |at| constants[at].2)
 }
 
+/// #2059: whether a use of the variable `declaration` in its own file, and one in another file, can
+/// only run its one body, as [`callable_of`] says for the calls to it. `tree` is its file's, and
+/// a file that is too large for one says neither.
+pub(crate) fn runs_one_constant(
+    declaration: &native::Declaration,
+    declarations: &[native::Declaration],
+    text: &[u8],
+    tree: &mut crate::indexer_ts::LateTree,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<[bool; 2]> {
+    let document = &declaration.document;
+    if !declaration.is_js_const() {
+        return Ok([false; 2]);
+    }
+    let mut unread = false;
+    let constants = constants_with(declarations.iter().collect(), text, |constants| {
+        let tree = tree.get(document, text, check)?;
+        unread = tree.is_none();
+        Ok(tree.map_or_else(
+            || FileExports::unread(constants),
+            |tree| FileExports::of(tree, constants),
+        ))
+    })?;
+    if unread {
+        return Ok([false; 2]);
+    }
+    let runs = match callable_of(&constants, declaration) {
+        TargetCallable::FunctionConstant => [true, true],
+        TargetCallable::OwnFileConstant => [true, false],
+        _ => return Ok([false; 2]),
+    };
+    let ambient = tree.ambient_ranges(document, text, check)?;
+    let declared = super::declares_only(declaration, text, &ambient);
+    Ok(runs.map(|runs| runs && !declared))
+}
+
 /// The most bytes that [`function_constants`] keeps for a document with these declarations.
 pub(super) fn retained_bytes(declarations: &[native::Declaration]) -> u64 {
     match declarations.iter().filter(|d| d.is_js_const()).count() {
@@ -53,12 +89,23 @@ pub(super) fn function_constants(
     declarations: Vec<&native::Declaration>,
     text: &[u8],
 ) -> Result<FunctionConstants> {
+    constants_with(declarations, text, |constants| {
+        FileExports::read(document, text, constants)
+    })
+}
+
+/// [`function_constants`] with the file's exports from `read`, asked only if they matter.
+fn constants_with(
+    declarations: Vec<&native::Declaration>,
+    text: &[u8],
+    read: impl FnOnce(&[&native::Declaration]) -> Result<FileExports>,
+) -> Result<FunctionConstants> {
     let constants = crate::closures::function_constants(declarations, text);
     if constants.is_empty() {
         return Ok(Rc::default());
     }
     let exports = if has_export_word(text) {
-        FileExports::read(document, text, &constants)?
+        read(&constants)?
     } else {
         FileExports {
             any: false,
@@ -95,7 +142,6 @@ struct FileExports {
 }
 
 impl FileExports {
-    /// An unreadable file may export every constant that way, and shows no `export`.
     fn read(
         document: &native::DocumentKey,
         text: &[u8],
@@ -109,13 +155,24 @@ impl FileExports {
         })?;
         #[cfg(feature = "test-support")]
         super::work::note_export_parse(&document.path);
-        let tree = parser.parse(text, None);
-        let Some(tree) = tree.filter(|tree| !tree.root_node().has_error()) else {
-            return Ok(Self {
-                any: false,
-                declared: vec![true; constants.len()],
-            });
-        };
+        Ok(match parser.parse(text, None) {
+            Some(tree) => Self::of(&tree, constants),
+            None => Self::unread(constants),
+        })
+    }
+
+    /// An unreadable file may export every constant that way, and shows no `export`.
+    fn unread(constants: &[&native::Declaration]) -> Self {
+        Self {
+            any: false,
+            declared: vec![true; constants.len()],
+        }
+    }
+
+    fn of(tree: &tree_sitter::Tree, constants: &[&native::Declaration]) -> Self {
+        if tree.root_node().has_error() {
+            return Self::unread(constants);
+        }
         let mut found = Self {
             any: false,
             declared: vec![false; constants.len()],
@@ -138,6 +195,6 @@ impl FileExports {
                 found.declared[at] = true;
             }
         }
-        Ok(found)
+        found
     }
 }

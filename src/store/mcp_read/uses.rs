@@ -24,9 +24,12 @@ pub struct McpUse {
     /// The evidence is current. If it isn't (#2046), it named a declaration with the function's
     /// syntax ID when it was made, and proves nothing now.
     pub fresh: bool,
+    /// The use is in JavaScript and the declaration in TypeScript, and there is also a JavaScript
+    /// twin, which the use may mean when it runs (#2005).
+    pub twin: bool,
 }
 
-/// The uses of one function in the files a read selects.
+/// The uses of one function or variable in the files a read selects.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct McpUses {
     /// The window's rows: imports last, production code before tests, then by path and position.
@@ -44,8 +47,12 @@ pub struct McpUses {
     pub unchecked_files: usize,
     /// The `impl` block of a Rust method.
     pub container: Option<Declaration>,
-    /// The function's file only declares it, and its body is elsewhere (#2005).
+    /// The function's file only declares it, and its body is elsewhere (#2005). Not said of a
+    /// variable.
     pub only_declared: bool,
+    /// For a variable (#2059): whether a use in its own file, and one in another file, can only run
+    /// its one body. The reader of the variable's file sets it.
+    pub constant: [bool; 2],
 }
 
 /// The places of the settled uses of the declaration `?3` of language `?5` at path `?6` by the
@@ -92,6 +99,20 @@ const PRODUCER_CALL_SQL: &str = "SELECT EXISTS (SELECT 1 FROM semantic_reference
         AND c.target_path=r.declared_internal_path
         AND c.target_id=r.declared_internal_syntax_id AND c.is_call)
     FROM semantic_references r WHERE r.rowid=?1";
+
+/// Whether one of the JavaScript files `?2` is in the revision `?1`, or in one that the evidence of
+/// the JavaScript file `?3` was made from: the capture of the batch of its producer, by language in
+/// `?4`, and, if a delta inherits `?3`, also its base's (#2005).
+const TWIN_SQL: &str = "SELECT EXISTS (SELECT 1 FROM revision_documents
+        WHERE revision_id=?1 AND language='javascript' AND path IN (SELECT value FROM json_each(?2)))
+      OR EXISTS (SELECT 1 FROM semantic_revision_raw_selections s
+        CROSS JOIN revision_documents d ON d.language='javascript'
+          AND d.path IN (SELECT value FROM json_each(?2))
+          AND d.revision_id IN (s.captured_pin,CASE WHEN EXISTS (
+            SELECT 1 FROM semantic_raw_inherited i WHERE i.batch_id=s.batch_id
+              AND i.language='javascript' AND i.path=?3) THEN s.base_captured_pin END)
+        WHERE s.revision_id=?1
+          AND s.producer_id=(SELECT value FROM json_each(?4) WHERE key='javascript'))";
 
 /// A file with uses, as the selected evidence reads it.
 struct UsingFile {
@@ -152,20 +173,36 @@ impl EvidenceResponse {
         let mut uses = self.search_read(check, |check| {
             self.selected_uses(&selected, subject, documents, native, window, check)
         })?;
-        if !uses.rows.is_empty() && &*subject.document.language == "typescript" {
+        // `constant` has this for a variable.
+        if !uses.rows.is_empty()
+            && &*subject.document.language == "typescript"
+            && subject.kind != "variable"
+        {
             let (_, source) = self.producer_call_source(&selected, &subject.document)?;
             let ambient = crate::indexer_ts::ambient_ranges(&subject.document.path, &source.bytes)?;
             uses.only_declared =
                 crate::semantic_import::declares_only(subject, &source.bytes, &ambient);
         }
+        let twins = crate::semantic_records::javascript_twins(&subject.document.path);
+        let twins = serde_json::to_string(&twins)?;
+        let producers = reference_producers(&self.db, &selected, None)?;
         for rows in uses.rows.chunk_by_mut(|a, b| a.document == b.document) {
             check()?;
             let document = rows[0].document.clone();
+            // For a path that has no twins, the list is empty.
+            let twin = document.language == "javascript"
+                && self
+                    .db
+                    .prepare_cached(TWIN_SQL)?
+                    .query_row([&selected.key, &twins, &document.path, &producers], |row| {
+                        row.get(0)
+                    })?;
             let (scope, source) = self.producer_call_source(&selected, &document)?;
             let keys = self.mcp_document_lookup_keys(&selected, &scope, Some(&source.bytes))?;
             let closures = self.mcp_document_closures(&scope)?;
             for found in rows.iter_mut() {
                 let owner = &found.owner_id;
+                found.twin = twin;
                 found.lines = source.range(&found.range)?;
                 found.in_closure = closures.holds(owner);
                 found.caller_lookup_key =
@@ -429,6 +466,52 @@ impl EvidenceResponse {
             import: row.get(3)?,
             maybe_call: row.get(4)?,
             fresh,
+            twin: false,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TWIN_SQL;
+
+    /// The twin counts in the head, in the capture of the evidence's own producer, and in that of
+    /// its base for a file that a delta inherits. Another producer's capture says nothing (#2005).
+    #[test]
+    fn a_twin_counts_where_the_evidence_is_from() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE revision_documents(revision_id,language,path);
+             CREATE TABLE semantic_revision_raw_selections(
+                 revision_id,producer_id,batch_id,captured_pin,base_captured_pin);
+             CREATE TABLE semantic_raw_inherited(batch_id,language,path);
+             INSERT INTO semantic_revision_raw_selections VALUES
+                 ('head','typescript',1,'capture','base'),('head','rust',2,'other','otherBase');
+             INSERT INTO semantic_raw_inherited VALUES
+                 (1,'javascript','inherited.js'),(2,'javascript','use.js');",
+        )
+        .unwrap();
+        for (revision, path, counts) in [
+            ("head", "use.js", true),
+            ("capture", "use.js", true),
+            ("base", "use.js", false),
+            ("base", "inherited.js", true),
+            ("other", "use.js", false),
+            ("otherBase", "use.js", false),
+            ("older", "use.js", false),
+        ] {
+            db.execute("DELETE FROM revision_documents", []).unwrap();
+            let twin = "INSERT INTO revision_documents VALUES (?1,'javascript','twin.js')";
+            db.execute(twin, [revision]).unwrap();
+            let producers = r#"{"javascript":"typescript","rust":"rust"}"#;
+            let found: bool = db
+                .query_row(
+                    TWIN_SQL,
+                    ["head", r#"["twin.js"]"#, path, producers],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, counts, "{revision} {path}");
+        }
     }
 }
