@@ -95,21 +95,7 @@ impl Limits {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LimitKind {
-    Memory,
-    ArtifactBytes,
-}
-
-impl LimitKind {
-    /// The typed reason after `limit_exceeded: `.
-    pub fn reason(self) -> &'static str {
-        match self {
-            Self::Memory => "producer memory",
-            Self::ArtifactBytes => "producer artifact bytes",
-        }
-    }
-}
+pub use super::failure::LimitKind;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ending {
