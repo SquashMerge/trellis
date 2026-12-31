@@ -90,7 +90,7 @@ impl Fixture {
 }
 
 #[test]
-fn changes_in_left_out_folders_and_to_unindexed_files_do_not_count() {
+fn changes_in_left_out_folders_do_not_count() {
     let f = fixture();
     // An unfinished download in a cache, then its final name.
     write(&f.root, "cache/new.tmp", "x");
@@ -106,8 +106,6 @@ fn changes_in_left_out_folders_and_to_unindexed_files_do_not_count() {
         "cache/deep/entry.js",
         ".next/trace",
         "node_modules/m/index.js",
-        "run.log",
-        "src/data.csv",
     ] {
         for kind in [EDIT, TOUCH, WRITTEN] {
             assert!(!f.counts(kind, &[path]), "{kind:?} {path}");
@@ -123,7 +121,9 @@ fn a_change_that_may_matter_counts() {
     for (kind, paths) in [
         (EDIT, &["src/a.ts"][..]),
         (TOUCH, &["package.json"]),
-        (EDIT, &["run.log", "src/a.ts"]),
+        (EDIT, &["cache/deep/entry.js", "src/a.ts"]),
+        // An ignored file, but in a folder the comparison walked.
+        (EDIT, &["run.log"]),
         // New, removed and renamed files and folders outside the left-out ones.
         (CREATE, &["src/new.csv"]),
         (REMOVE, &["src/gone.csv"]),
@@ -146,13 +146,10 @@ fn a_change_that_may_matter_counts() {
     f.compare();
     write(&f.root, "src/cache/x", "1");
     assert!(f.counts(EDIT, &["src/cache/x"]));
-    // One that took the place of a left-out folder, and one of a walked folder.
+    // One that took the place of a left-out folder.
     fs::rename(f.root.join("cache"), f.root.join("old")).unwrap();
     write(&f.root, "cache/deep/entry.js", "function other() {}\n");
     assert!(f.counts(EDIT, &["cache/deep/entry.js"]));
-    fs::rename(f.root.join("src"), f.root.join("old/src")).unwrap();
-    write(&f.root, "src/data.csv", "2\n");
-    assert!(f.counts(EDIT, &["src/data.csv"]));
 }
 
 #[test]
@@ -160,31 +157,39 @@ fn symbolic_links_count() {
     let f = fixture();
     let link = std::os::unix::fs::symlink::<PathBuf, PathBuf>;
     link(f.root.join("src"), f.root.join("cache/linked")).unwrap();
-    link(f.root.join("run.log"), f.root.join("src/link.csv")).unwrap();
     assert!(f.counts(CREATE, &["cache/linked"]));
     assert!(f.counts(EDIT, &["cache/linked/a.ts"]));
-    assert!(f.counts(EDIT, &["src/link.csv"]));
 }
 
-/// A file system that ignores case opens these under the names Trellis looks for.
+/// A left-out folder counts under any other spelling, and an ignore file in any.
 #[test]
-fn names_of_sources_and_inputs_count_in_any_case() {
+fn a_spelling_the_comparison_did_not_see_counts() {
     let f = fixture();
-    for name in [
-        "src/Other.TS",
-        "Package.JSON",
-        "src/TsConfig.App.json",
-        "src/Cargo.TOML",
-    ] {
-        write(&f.root, name, "");
-        assert!(f.counts(EDIT, &[name]), "{name}");
-        assert!(f.on(), "{name}");
-    }
-    // Neither is the spelling of a left-out folder.
     assert!(f.counts(EDIT, &["Cache/deep/entry.js"]));
+    assert!(f.on());
     write(&f.root, "src/.GitIgnore", "");
     assert!(f.counts(EDIT, &["src/.GitIgnore"]));
     assert!(!f.on());
+}
+
+/// The rules of a nested ignore file go with its folder, without an event of their own.
+#[test]
+fn removing_or_renaming_a_walked_folder_switches_the_filter_off() {
+    let mut f = fixture();
+    for kind in [REMOVE, RENAME] {
+        assert!(f.counts(kind, &["src/a.ts"]), "a file");
+        assert!(f.on());
+        assert!(f.counts(kind, &["src"]));
+        assert!(!f.on(), "{kind:?}");
+        f.compare();
+    }
+}
+
+#[test]
+fn an_index_outside_the_reconciliation_switches_the_filter_off() {
+    let f = fixture();
+    f.watch.count_every_change();
+    assert!(f.counts(EDIT, &["cache/deep/entry.js"]));
 }
 
 #[test]
@@ -197,14 +202,12 @@ fn an_ignore_file_outside_left_out_folders_switches_the_filter_off() {
     assert!(f.counts(EDIT, &[".gitignore"]));
     assert!(!f.on());
     assert!(f.counts(EDIT, &["cache/deep/entry.js"]));
-    assert!(f.counts(EDIT, &["run.log"]));
+    assert!(!f.counts(EDIT, &["node_modules/m/index.js"]), "never");
 
     // The next comparison walks into the folder, whose own rules apply from now on.
     f.compare();
     assert!(f.counts(EDIT, &["cache/.gitignore"]));
     assert!(!f.on());
-    f.compare();
-    assert!(!f.counts(EDIT, &["run.log"]));
 }
 
 #[test]
@@ -257,26 +260,23 @@ fn a_change_that_races_the_filter_counts() {
     f.compare();
     let judged = |f: &Fixture, path: &str| {
         let event = Ok(f.event(EDIT, &[path]));
-        (
-            judge(
-                &f.watch.filter,
-                &event,
-                &f.root,
-                f.watch.executable.as_deref(),
-            ),
-            event,
+        judge(
+            &f.watch.filter,
+            &event,
+            &f.root,
+            f.watch.executable.as_deref(),
         )
     };
-    let (dropped, event) = judged(&f, "run.log");
-    assert_eq!(dropped.settle(&f.watch.filter, &event), Ingress::Drop);
-    let (dropped, event) = judged(&f, "run.log");
+    let dropped = judged(&f, "cache/deep/entry.js");
+    assert_eq!(dropped.settle(&f.watch.filter), Ingress::Drop);
+    let dropped = judged(&f, "cache/deep/entry.js");
     assert!(f.counts(EDIT, &[".gitignore"]));
-    assert_eq!(dropped.settle(&f.watch.filter, &event), Ingress::Capture);
+    assert_eq!(dropped.settle(&f.watch.filter), Ingress::Capture);
 
     // Judged while the filter was off, counted after it was switched on.
-    let (counted, event) = judged(&f, ".gitignore");
+    let counted = judged(&f, ".gitignore");
     f.compare();
-    assert_eq!(counted.settle(&f.watch.filter, &event), Ingress::Capture);
+    assert_eq!(counted.settle(&f.watch.filter), Ingress::Capture);
     assert!(!f.on());
 }
 
@@ -326,7 +326,7 @@ fn the_first_change_of_an_attempt_is_named_without_its_path() {
         (CREATE, "package.json", "input", "created"),
         (EDIT, ".gitignore", "ignore_file", "edited"),
         (CREATE, "cache/deep/entry.js", "left_out_folder", "created"),
-        (TOUCH, "run.log", "unindexed_file", "edited"),
+        (TOUCH, "run.log", "other", "edited"),
         (REMOVE, "src/gone.csv", "other", "removed"),
         (RENAME, "cache", "other", "renamed"),
     ] {

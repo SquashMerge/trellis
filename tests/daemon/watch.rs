@@ -1263,10 +1263,10 @@ fn transient_build_output_during_capture_does_not_hide_concurrent_source() {
 }
 
 /// #2099: once a comparison is complete, also one that publishes nothing, writing to an ignored
-/// folder or a log file doesn't stop an attempt. A source file does, and so does an ignore file,
+/// folder doesn't stop an attempt. A source file does, and so does an ignore file,
 /// after which a file it used to cover is indexed with its newest content.
 #[test]
-fn unindexed_changes_do_not_stop_an_attempt() {
+fn changes_in_an_ignored_folder_do_not_stop_an_attempt() {
     use notify::{
         Event, EventKind,
         event::{CreateKind, DataChange, ModifyKind},
@@ -1275,9 +1275,8 @@ fn unindexed_changes_do_not_stop_an_attempt() {
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path();
     fs::create_dir(root.join("cache")).unwrap();
-    fs::write(root.join(".gitignore"), "cache/\n*.log\n").unwrap();
+    fs::write(root.join(".gitignore"), "cache/\n").unwrap();
     fs::write(root.join("cache/kept.js"), "function kept() {}\n").unwrap();
-    fs::write(root.join("run.log"), "start\n").unwrap();
     fs::write(root.join("a.js"), "function a() {}\n").unwrap();
     let store = Store::open_for_tests(state.path(), root).unwrap();
     let options = IndexOptions::new(root.to_owned());
@@ -1301,7 +1300,7 @@ fn unindexed_changes_do_not_stop_an_attempt() {
     let head = || store.status().unwrap().revision;
     let first = head();
     let noise = |watch: &trellis::watch::WatchSignals| {
-        watch.submit_event(Ok(edit("run.log", "more\n")));
+        watch.submit_event(Ok(edit("cache/kept.js", "function kept() { k(); }\n")));
         fs::write(root.join("cache/new.js"), "function n() {}\n").unwrap();
         watch.submit_event(Ok(
             Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("cache/new.js"))
@@ -1324,7 +1323,7 @@ fn unindexed_changes_do_not_stop_an_attempt() {
     assert!(attempt(&|_| {}));
 
     let uncovered = |watch: &trellis::watch::WatchSignals| {
-        watch.submit_event(Ok(edit(".gitignore", "*.log\n")));
+        watch.submit_event(Ok(edit(".gitignore", "")));
     };
     assert!(!attempt(&uncovered));
     let kept = |watch: &trellis::watch::WatchSignals| {

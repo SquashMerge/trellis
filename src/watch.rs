@@ -798,7 +798,7 @@ impl WatchSignals {
                     pause();
                 }
             }
-            match judged.settle(&callback_filter, &event) {
+            match judged.settle(&callback_filter) {
                 Ingress::Drop => {}
                 Ingress::Wake => wake(&callback_waker),
                 Ingress::Capture => {
@@ -987,7 +987,7 @@ impl WatchSignals {
         // Fixture ingress uses the callback's claim fence, including
         // after a test disables native delivery. Classification stays outside.
         let _ingress = self.lock_ingress();
-        match judged.settle(&self.filter, &event) {
+        match judged.settle(&self.filter) {
             Ingress::Drop => {}
             Ingress::Wake => wake(&self.waker),
             Ingress::Capture => {
@@ -1113,6 +1113,13 @@ impl WatchSignals {
         if !self.degraded && self.generation.load(Ordering::SeqCst) == generation {
             self.filter.set(Some(Arc::new(unindexed)));
         }
+    }
+
+    /// Every change outside the always excluded folders counts until the next
+    /// `ignore_unindexed`.
+    pub(crate) fn count_every_change(&self) {
+        let _ingress = self.lock_ingress();
+        self.filter.set(None);
     }
 
     /// An indexing attempt starts from `generation`: remember the first change after it.

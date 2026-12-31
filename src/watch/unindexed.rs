@@ -1,26 +1,24 @@
-//! Changes that can't affect the index (#2099).
+//! Changes in folders that the index leaves out (#2099).
 //!
-//! Once a comparison with the disk has covered every reported change, ingress drops changes in
-//! the folders that comparison left out, and changes to the content of existing files it walked
-//! past that are neither sources nor inputs. Whatever it can't tell counts.
+//! Once a comparison with the disk has covered every reported change, ingress drops changes
+//! inside the folders that comparison left out. Whatever it can't tell counts.
 use super::{Event, EventKind, ModifyKind, relevant_input, source, whole_checkout};
 use crate::capture::Capture;
-use notify::event::{AccessKind, AccessMode};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
 };
 
-/// The folders one comparison walked and left out, by device and inode, so that a folder
-/// replaced since, or one reached under another spelling, isn't taken for the one it saw.
+/// The folders one comparison left out, by path, and by device and inode, so that a folder that
+/// took the place of one since isn't taken for it.
 #[derive(Debug)]
 pub(crate) struct Unindexed {
     /// The checkout root as configured, and as resolved: events may use either.
     roots: [PathBuf; 2],
-    walked: HashSet<(u64, u64)>,
+    walked: BTreeSet<PathBuf>,
     left_out: BTreeMap<PathBuf, (u64, u64)>,
 }
 
@@ -34,14 +32,17 @@ pub(crate) struct ChangeKind {
 impl Unindexed {
     pub(crate) fn of(capture: &Capture, root: &Path) -> Self {
         let resolved = capture.physical_root();
-        let walked: HashSet<_> = capture.walked_folders().collect();
+        let relative = |path: &Path| path.strip_prefix(resolved).ok().map(Path::to_owned);
+        let identities: HashSet<_> = capture.walked_folders().map(|(_, id)| id).collect();
         let left_out = capture
             .left_out_folders()
-            // The same folder mounted or spelled twice is also one the walk went into.
-            .filter(|(_, identity)| !walked.contains(identity))
-            .filter_map(|(path, identity)| {
-                Some((path.strip_prefix(resolved).ok()?.to_owned(), identity))
-            })
+            // The same folder reached twice, such as through a mount, is also one it walked.
+            .filter(|(_, id)| !identities.contains(id))
+            .filter_map(|(path, id)| Some((relative(path)?, id)))
+            .collect();
+        let walked = capture
+            .walked_folders()
+            .filter_map(|(path, _)| relative(path))
             .collect();
         Self {
             roots: [root.to_owned(), resolved.to_owned()],
@@ -50,8 +51,7 @@ impl Unindexed {
         }
     }
 
-    /// Whether `event` can't affect the index: every path it names is left out, or is an
-    /// existing unindexed file of which only the content or metadata changed.
+    /// Whether every path `event` names lies inside a folder the comparison left out.
     pub(crate) fn ignores(&self, event: &Event, executable: Option<&Path>) -> bool {
         // A program that no longer resolves may be the very thing that changed.
         let Some(executable) = executable else {
@@ -60,14 +60,24 @@ impl Unindexed {
         let Ok(resolved) = fs::canonicalize(executable) else {
             return false;
         };
-        let edit = is_edit(event.kind);
-        !whole_checkout(event, &self.roots[0])
-            && !whole_checkout(event, &self.roots[1])
+        !self.roots.iter().any(|root| whole_checkout(event, root))
             && event.paths.iter().all(|path| {
                 path != executable
                     && fs::canonicalize(path).ok().as_ref() != Some(&resolved)
-                    && (self.left_out(path) || edit && self.unindexed_file(path))
+                    && self.left_out(path)
             })
+    }
+
+    /// Whether `event` removes or renames a folder the comparison walked. An ignore file in it
+    /// goes without an event of its own.
+    fn moves_walked_folder(&self, event: &Event) -> bool {
+        matches!(
+            event.kind,
+            EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+        ) && event.paths.iter().any(|path| {
+            self.relative(path)
+                .is_some_and(|relative| self.walked.contains(relative))
+        })
     }
 
     fn relative<'a>(&self, path: &'a Path) -> Option<&'a Path> {
@@ -105,23 +115,6 @@ impl Unindexed {
         inside
     }
 
-    /// Whether `path` is an existing regular file in a walked folder that is neither a source
-    /// nor an input.
-    fn unindexed_file(&self, path: &Path) -> bool {
-        let Some(relative) = self.relative(path) else {
-            return false;
-        };
-        let path = self.roots[1].join(relative);
-        path.parent()
-            .and_then(|folder| fs::symlink_metadata(folder).ok())
-            .is_some_and(|folder| {
-                folder.is_dir() && self.walked.contains(&(folder.dev(), folder.ino()))
-            })
-            && fs::symlink_metadata(&path).is_ok_and(|file| file.is_file())
-            && !is_source(relative)
-            && !is_input(relative)
-    }
-
     /// The kind of `event`, as seen from this comparison.
     pub(crate) fn kind(&self, event: &Event) -> ChangeKind {
         let any = |test: fn(&Path) -> bool| {
@@ -136,12 +129,10 @@ impl Unindexed {
             "left_out_folder"
         } else if names_ignore_file(event) {
             "ignore_file"
-        } else if any(is_source) {
+        } else if any(source) {
             "source"
-        } else if any(is_input) {
+        } else if any(|path| relevant_input(path) || crate::capture::config_input_name(path)) {
             "input"
-        } else if event.paths.iter().all(|path| self.unindexed_file(path)) {
-            "unindexed_file"
         } else {
             "other"
         };
@@ -149,38 +140,10 @@ impl Unindexed {
             EventKind::Create(_) => "created",
             EventKind::Remove(_) => "removed",
             EventKind::Modify(ModifyKind::Name(_)) => "renamed",
-            kind if is_edit(kind) => "edited",
-            _ => "other",
+            _ => "edited",
         };
         ChangeKind { what, how }
     }
-}
-
-/// A change of an existing file's content or metadata, and nothing else.
-fn is_edit(kind: EventKind) -> bool {
-    matches!(
-        kind,
-        EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_))
-            | EventKind::Access(AccessKind::Close(AccessMode::Write))
-    )
-}
-
-/// File systems that ignore case open `Package.json` as `package.json`, so names are compared
-/// without it here.
-fn lowercase(path: &Path) -> Option<PathBuf> {
-    path.to_str().map(|path| path.to_lowercase().into())
-}
-
-fn is_source(relative: &Path) -> bool {
-    // A name that isn't UTF-8 can't be compared: it counts.
-    source(relative) || lowercase(relative).is_none_or(|path| source(&path))
-}
-
-fn is_input(relative: &Path) -> bool {
-    let Some(lower) = lowercase(relative) else {
-        return true;
-    };
-    relevant_input(relative) || relevant_input(&lower) || crate::capture::config_input_name(&lower)
 }
 
 /// Whether `path` names an ignore file, in any case.
@@ -211,19 +174,14 @@ impl Filter {
     pub(super) fn set(&self, unindexed: Option<Arc<Unindexed>>) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = unindexed;
     }
-
-    fn is(&self, judged: &Arc<Unindexed>) -> bool {
-        self.get()
-            .is_some_and(|current| Arc::ptr_eq(&current, judged))
-    }
 }
 
 /// How ingress judged an event outside its lock.
 pub(super) struct Judged {
     pub(super) ingress: super::Ingress,
-    /// The filter that dropped the event.
-    ignored_by: Option<Arc<Unindexed>>,
-    /// Counting the event switches the filter off.
+    /// The filter it was judged by. Unset for an event that is noise to every filter.
+    by: Option<Option<Arc<Unindexed>>>,
+    /// The event switches the filter off.
     clears: bool,
 }
 
@@ -235,65 +193,59 @@ pub(super) fn judge(
     root: &Path,
     executable: Option<&Path>,
 ) -> Judged {
-    let ingress = super::classify(event, root, executable);
     let mut judged = Judged {
-        ingress,
-        ignored_by: None,
+        ingress: super::classify(event, root, executable),
+        by: None,
         clears: false,
     };
-    if ingress != super::Ingress::Capture {
+    if judged.ingress != super::Ingress::Capture {
         return judged;
     }
     let filter = filter.get();
-    match event {
-        Err(_) => judged.clears = true,
-        Ok(event) => match filter {
-            Some(unindexed) if unindexed.ignores(event, executable) => {
-                judged.ingress = if super::changes_rules(event, root) {
-                    super::Ingress::Wake
-                } else {
-                    super::Ingress::Drop
-                };
-                judged.ignored_by = Some(unindexed);
-            }
-            filter => {
-                judged.clears = whole_checkout(event, root)
-                    || event.paths.iter().any(|path| {
-                        is_ignore_file(path)
-                            && !filter
-                                .as_ref()
-                                .is_some_and(|unindexed| unindexed.left_out(path))
-                    });
-            }
-        },
+    match (event, &filter) {
+        (Ok(event), Some(unindexed)) if unindexed.ignores(event, executable) => {
+            judged.ingress = if super::changes_rules(event, root) {
+                super::Ingress::Wake
+            } else {
+                super::Ingress::Drop
+            };
+        }
+        (Ok(event), Some(unindexed)) => {
+            judged.clears = whole_checkout(event, root)
+                || unindexed.moves_walked_folder(event)
+                || event
+                    .paths
+                    .iter()
+                    .any(|path| is_ignore_file(path) && !unindexed.left_out(path));
+        }
+        (Err(_), _) => judged.clears = true,
+        (Ok(_), None) => {}
     }
+    judged.by = Some(filter);
     judged
 }
 
 impl Judged {
     /// Dropped whatever the filter says.
     pub(super) fn is_noise(&self) -> bool {
-        self.ingress == super::Ingress::Drop && self.ignored_by.is_none()
+        self.ingress == super::Ingress::Drop && self.by.is_none()
     }
 
-    /// The effect to apply, under the ingress lock. An event judged by a filter that has been
-    /// replaced or switched off since counts. Switches the filter off where the event asks
-    /// for it.
-    pub(super) fn settle(
-        mut self,
-        filter: &Filter,
-        event: &notify::Result<Event>,
-    ) -> super::Ingress {
-        if self
-            .ignored_by
-            .as_ref()
-            .is_some_and(|judged| !filter.is(judged))
-        {
-            self.ingress = super::Ingress::Capture;
-            self.clears = event.as_ref().is_ok_and(names_ignore_file);
-        }
-        if self.clears {
-            filter.set(None);
+    /// The effect to apply, under the ingress lock. If the filter changed since it judged the
+    /// event, the event counts and leaves no filter: it may be one the new filter missed.
+    pub(super) fn settle(mut self, filter: &Filter) -> super::Ingress {
+        if let Some(by) = &self.by {
+            let same = match (by, &filter.get()) {
+                (Some(by), Some(current)) => Arc::ptr_eq(by, current),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                self.ingress = super::Ingress::Capture;
+            }
+            if !same || self.clears {
+                filter.set(None);
+            }
         }
         self.ingress
     }

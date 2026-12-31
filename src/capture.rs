@@ -385,18 +385,14 @@ fn nested_package_dirs(root: &Path, sources: &[PathBuf], extensions: &[&str]) ->
         .map(Path::to_path_buf)
         .collect()
 }
-/// Whether a file of this name can be a config input somewhere in the checkout. `path` is in
-/// lowercase (#2099).
+/// Whether a file of this name can be a config input at `path`, relative to the root (#2099).
 pub(crate) fn config_input_name(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| {
             is_project_config_name(name)
-                || NESTED_CONFIG_INPUTS
-                    .iter()
-                    .any(|(known, _)| known.to_lowercase() == name)
-                || path.components().count() == 1
-                    && root_inputs().any(|known| known.to_lowercase() == name)
+                || NESTED_CONFIG_INPUTS.iter().any(|(known, _)| *known == name)
+                || path.components().count() == 1 && is_root_input(name)
         })
 }
 /// A nested config input: a [`NESTED_CONFIG_INPUTS`] name strictly below the root.
@@ -1337,12 +1333,12 @@ impl Capture {
     pub(crate) fn physical_root(&self) -> &Path {
         &self.root
     }
-    /// The device and inode of each folder the walk went into, the root included.
-    pub(crate) fn walked_folders(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+    /// Each folder the walk went into, the root included, with its device and inode.
+    pub(crate) fn walked_folders(&self) -> impl Iterator<Item = (&Path, (u64, u64))> {
         self.inventory
-            .values()
-            .filter(|item| item.kind == 1)
-            .filter_map(identity)
+            .iter()
+            .filter(|(_, item)| item.kind == 1)
+            .filter_map(|(path, item)| Some((path.as_path(), identity(item)?)))
     }
     /// Each folder the walk left out, with its device and inode.
     pub(crate) fn left_out_folders(&self) -> impl Iterator<Item = (&Path, (u64, u64))> {
