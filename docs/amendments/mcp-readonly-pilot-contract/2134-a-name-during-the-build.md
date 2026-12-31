@@ -1,9 +1,9 @@
 # Amendment (#2134): Explore finds a declaration by its name during the architecture build
 
 - **Issue:** [#2134](https://github.com/SquashMerge/trellis/issues/2134)
-- **Owner ruling:** none yet for this text; the owner decides on it
+- **Owner ruling:** 2026-12-31: "yes for 0.3"
 - **Date:** 2026-12-31
-- **Ratification:** proposed, for the owner
+- **Ratification:** ratified under the owner's ruling above
 - **Amends:** [#1939](1939-explore-without-kind.md#amendment-1939-explore-finds-a-declaration-without-kind-and-without-the-core)
 
 After a daemon start, a call without `kind` waited for the architecture build, which finds apps,
