@@ -4088,10 +4088,6 @@ impl EvidenceResponse {
                         return Err(self
                             .corrupt_evidence("store_unavailable: incoming call scope mismatch"));
                     }
-                    let declarations = read_native_declarations_v8(&self.db, &scope, None, true)?
-                        .into_iter()
-                        .map(|d| (d.syntax_id.clone(), d))
-                        .collect::<BTreeMap<_, _>>();
                     let measured = read_native_calls_v8(&self.db, &scope, None)?
                         .into_iter()
                         .map(|c| (c.id.clone(), c))
@@ -4104,7 +4100,7 @@ impl EvidenceResponse {
                     loaded.insert(
                         version.clone(),
                         (
-                            declarations,
+                            BTreeMap::new(),
                             measured,
                             hash,
                             scope.proof_id(),
@@ -4113,10 +4109,18 @@ impl EvidenceResponse {
                         ),
                     );
                 }
-                let (declarations, measured, hash, proof_id, scope, coverage) = &loaded[&version];
-                let caller = declarations.get(&caller_id).ok_or_else(|| {
-                    self.corrupt_evidence("store_unavailable: incoming caller absent")
-                })?;
+                let (callers, measured, hash, proof_id, scope, coverage) = loaded
+                    .get_mut(&version)
+                    .expect("the call's version was loaded above");
+                // #2065: only the callers of a file are read, not all its declarations.
+                if !callers.contains_key(&caller_id) {
+                    let caller = read_native_declaration_v8(&self.db, scope, &caller_id)?
+                        .ok_or_else(|| {
+                            self.corrupt_evidence("store_unavailable: incoming caller absent")
+                        })?;
+                    callers.insert(caller_id.clone(), caller);
+                }
+                let caller = &callers[&caller_id];
                 let call = measured.get(&id).ok_or_else(|| {
                     self.corrupt_evidence("store_unavailable: incoming call absent")
                 })?;
@@ -7143,6 +7147,206 @@ pub(crate) mod explore_semantic_tests {
         // Only the document's first call, on the reader-checked basis, was left out by the
         // shortcut; the call on the damaged basis never was.
         assert_eq!(EvidenceResponse::take_incoming_external_fast_for_tests(), 1);
+    }
+
+    /// #2065: a list of callers reads each call once and only the callers' declarations, however
+    /// many others their files have.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn incoming_reads_each_call_once_and_only_the_callers_declarations() {
+        use super::super::semantic_display::{BindingReads, take_binding_reads_for_tests};
+        let read = |unrelated: usize| {
+            let more: String = (0..unrelated)
+                .map(|n| format!("fn Unrelated{n}(a: i32) {{}}\n"))
+                .collect();
+            let here = format!("fn A() {{ Target(); Target(); }}\n{more}");
+            let there = format!("fn B() {{ Target(); }}\nfn C() {{ Target(); }}\n{more}");
+            let fixture = PublishedFixture::new(
+                &[
+                    ("defs/target.rs", "fn Target() {}\n"),
+                    ("defs/other.rs", "fn Target() {}\n"),
+                    ("src/a_keep.rs", &here),
+                    ("src/b_else.rs", &there),
+                ],
+                &[
+                    ("src/a_keep.rs", "defs/target.rs"),
+                    ("src/b_else.rs", "defs/other.rs"),
+                ],
+            );
+            let root = fixture.declaration("defs/target.rs", "Target");
+            let read = fixture.store.evidence_response().unwrap();
+            take_binding_reads_for_tests();
+            super::super::take_declarations_read_for_tests();
+            let found = read
+                .mcp_native_incoming(
+                    &root.syntax_id,
+                    Some(fixture.pin),
+                    Some(PRODUCER),
+                    None,
+                    &mut || Ok(()),
+                )
+                .unwrap()
+                .unwrap()
+                .relation;
+            assert_eq!(found.calls.len(), 2);
+            assert_eq!(found.bound_elsewhere_omitted, 2);
+            (
+                take_binding_reads_for_tests(),
+                super::super::take_declarations_read_for_tests(),
+            )
+        };
+        let (bindings, declarations) = read(0);
+        assert_eq!(
+            bindings,
+            BindingReads {
+                calls: 4,
+                external: 4,
+                endpoints: 0
+            }
+        );
+        assert_eq!(read(20), (bindings, declarations));
+    }
+
+    /// #2065: evidence from an older run proves no caller elsewhere, so an external target there
+    /// leaves nobody out, and its rows are not read to find that out. A file is asked once
+    /// whether its declarations are still the ones the evidence means.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn incoming_by_older_evidence_lists_external_callers_and_reads_each_call_once() {
+        use super::super::semantic_display::{BindingReads, take_binding_reads_for_tests};
+        let mut fixture = PublishedFixture::new(
+            &[
+                ("defs/target.rs", "fn Target() {}\n"),
+                ("src/a_keep.rs", "fn A() { Target(); Target(); }\n"),
+                ("src/b_ext.rs", "fn B() { Target(); Target(); }\n"),
+                ("src/c_keep.rs", "fn C() { Target(); }\n"),
+            ],
+            &[
+                ("src/a_keep.rs", "defs/target.rs"),
+                (
+                    "src/b_ext.rs",
+                    "external:rust-analyzer cargo std 1.0.0 Target().",
+                ),
+                ("src/c_keep.rs", "defs/target.rs"),
+            ],
+        );
+        let incoming = |fixture: &PublishedFixture| {
+            let root = fixture.declaration("defs/target.rs", "Target");
+            fixture
+                .store
+                .evidence_response()
+                .unwrap()
+                .mcp_native_incoming(
+                    &root.syntax_id,
+                    Some(fixture.pin),
+                    Some(PRODUCER),
+                    None,
+                    &mut || Ok(()),
+                )
+                .unwrap()
+                .unwrap()
+                .relation
+        };
+        let current = incoming(&fixture);
+        assert_eq!(current.calls.len(), 3);
+        assert_eq!(current.points_elsewhere_omitted, 2);
+
+        fixture.advance_native();
+        take_binding_reads_for_tests();
+        let older = incoming(&fixture);
+        let reads = take_binding_reads_for_tests();
+        assert_eq!(older.points_elsewhere_omitted, 0);
+        assert_eq!(older.bound_elsewhere_omitted, 0);
+        assert_eq!(
+            older
+                .calls
+                .iter()
+                .map(|call| call.call.document.path.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "src/a_keep.rs",
+                "src/a_keep.rs",
+                "src/b_ext.rs",
+                "src/b_ext.rs",
+                "src/c_keep.rs"
+            ]
+        );
+        // The three files with calls, and the target's.
+        assert_eq!(
+            reads,
+            BindingReads {
+                calls: 5,
+                external: 0,
+                endpoints: 4
+            }
+        );
+    }
+
+    /// #2065: a damaged row of a caller fails typed, and one of a declaration that calls nothing
+    /// is not read (#261).
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn incoming_rejects_a_damaged_caller_and_does_not_read_its_neighbour() {
+        let damage = [
+            "DELETE FROM native_version_headers",
+            "UPDATE native_version_parameters SET ordinal=ordinal+1",
+            "UPDATE native_version_declarations SET role='nobody'",
+        ];
+        for sql in damage {
+            for (name, fails) in [("Caller", true), ("Neighbour", false)] {
+                let fixture = PublishedFixture::new(
+                    &[
+                        ("defs/target.rs", "fn Target() {}\n"),
+                        (
+                            "src/a_keep.rs",
+                            "fn Caller(a: i32) { Target(); }\nfn Neighbour(a: i32) {}\n",
+                        ),
+                    ],
+                    &[("src/a_keep.rs", "defs/target.rs")],
+                );
+                let damaged = fixture.declaration("src/a_keep.rs", name);
+                {
+                    let db = fixture.store.cache_write().unwrap();
+                    // On-disk damage: the schema's checks and keys would refuse to write it.
+                    db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+                    db.pragma_update(None, "ignore_check_constraints", "ON")
+                        .unwrap();
+                    let changed = db
+                        .execute(
+                            &format!("{sql} WHERE syntax_id=?1"),
+                            [id_codec::encode_sid(&damaged.syntax_id).unwrap()],
+                        )
+                        .unwrap();
+                    assert_eq!(changed, 1, "{sql}: {name}");
+                    db.pragma_update(None, "ignore_check_constraints", "OFF")
+                        .unwrap();
+                    db.pragma_update(None, "foreign_keys", "ON").unwrap();
+                }
+                let root = fixture.declaration("defs/target.rs", "Target");
+                let found = fixture
+                    .store
+                    .evidence_response()
+                    .unwrap()
+                    .mcp_native_incoming(
+                        &root.syntax_id,
+                        Some(fixture.pin),
+                        Some(PRODUCER),
+                        None,
+                        &mut || Ok(()),
+                    );
+                if fails {
+                    let error = found.err().unwrap_or_else(|| panic!("{sql}: accepted"));
+                    assert_eq!(
+                        super::super::recovery_class(&error),
+                        super::super::RecoveryClass::Rebuild,
+                        "{sql}: {error:#}"
+                    );
+                } else {
+                    let found = found.unwrap_or_else(|error| panic!("{sql}: {error:#}"));
+                    assert_eq!(found.unwrap().relation.calls.len(), 1, "{sql}");
+                }
+            }
+        }
     }
 }
 

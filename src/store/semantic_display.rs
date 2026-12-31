@@ -433,7 +433,11 @@ impl BindingMatch {
 struct Locate<'a> {
     db: &'a Connection,
     selected: &'a ReadRevision,
+    /// #2065: what [`native_first::endpoint_boundary`] says of a file at an older basis, by
+    /// producer, language, path and basis: many calls name targets in the same files.
+    endpoints: BTreeMap<EndpointKey, Option<crate::model::BoundaryReason>>,
 }
+type EndpointKey = (String, String, String, String);
 
 impl GraphSource for Locate<'_> {
     fn declares(&mut self, syntax_id: &str, document: &DocumentKey) -> Result<bool> {
@@ -446,15 +450,65 @@ impl GraphSource for Locate<'_> {
         producer: &str,
         document: &DocumentKey,
     ) -> Result<Option<crate::model::BoundaryReason>> {
-        native_first::endpoint_boundary(
+        let basis = projection.semantic_basis_pin;
+        let key = (
+            producer.to_owned(),
+            document.language.clone(),
+            document.path.clone(),
+            semantic_pin_key(basis),
+        );
+        if let Some(boundary) = self.endpoints.get(&key) {
+            return Ok(*boundary);
+        }
+        note_read(|reads| reads.endpoints += 1);
+        let boundary = native_first::endpoint_boundary(
             self.db,
             self.selected.pin,
             producer,
             &document.language,
             &document.path,
-            projection.semantic_basis_pin,
-        )
+            basis,
+        )?;
+        self.endpoints.insert(key, boundary);
+        Ok(boundary)
     }
+}
+
+/// What [`SemanticCalls`] has read on this thread (#2065 tests).
+#[cfg_attr(not(feature = "test-support"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BindingReads {
+    /// Calls read in full.
+    pub calls: usize,
+    /// Calls whose rows `certainly_external` read.
+    pub external: usize,
+    /// Files asked whether a target in them is still the one the evidence means.
+    pub endpoints: usize,
+}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    static BINDING_READS: std::cell::Cell<BindingReads> =
+        const { std::cell::Cell::new(BindingReads { calls: 0, external: 0, endpoints: 0 }) };
+}
+
+/// What this thread has read since the last call.
+#[cfg(feature = "test-support")]
+#[allow(dead_code)]
+pub(crate) fn take_binding_reads_for_tests() -> BindingReads {
+    BINDING_READS.with(std::cell::Cell::take)
+}
+
+/// Count a read for tests; nothing in production builds.
+fn note_read(count: impl FnOnce(&mut BindingReads)) {
+    #[cfg(feature = "test-support")]
+    BINDING_READS.with(|reads| {
+        let mut now = reads.get();
+        count(&mut now);
+        reads.set(now);
+    });
+    #[cfg(not(feature = "test-support"))]
+    let _ = count;
 }
 
 /// Reads each document language's selected producer binding for measured calls in one
@@ -477,6 +531,13 @@ pub(super) struct SemanticCalls<'a> {
     /// Its projection also keeps what it looked up for the document's calls, so the memory grows
     /// with one document, not with the whole list.
     document: Option<CallDocument<'a>>,
+    /// #2065: what [`Self::call`] said of the call that `certainly_external` read last, so that
+    /// asking for that call next does not read it again.
+    read: Option<(
+        crate::native_records::DocumentKey,
+        String,
+        Option<CallSemantic>,
+    )>,
     locate: Locate<'a>,
 }
 
@@ -513,8 +574,6 @@ struct ExternalDocument<'a> {
     payload: i64,
     projection: semantic_payload::PayloadProjection<'a>,
     producer: String,
-    /// Read from an older basis (#620): its bindings are never fresh here.
-    older: bool,
 }
 
 impl<'a> SemanticCalls<'a> {
@@ -533,7 +592,12 @@ impl<'a> SemanticCalls<'a> {
             validated_documents: BTreeSet::new(),
             validated_bases: BTreeSet::new(),
             document: None,
-            locate: Locate { db, selected },
+            read: None,
+            locate: Locate {
+                db,
+                selected,
+                endpoints: BTreeMap::new(),
+            },
         })
     }
 
@@ -593,9 +657,13 @@ impl<'a> SemanticCalls<'a> {
     /// (`SelectedIntegrity`) and is never read as an omission.
     ///
     /// #1674: `Some((fresh, name))` when the call certainly names an external target, with `fresh`
-    /// true only when every proof the decision used is fresh at the reading revision and the
-    /// document is read at its own basis; such a caller is proven not to call the selected
-    /// declaration. `None` otherwise.
+    /// true only when every proof the decision used is fresh at the reading revision; such a
+    /// caller is proven not to call the selected declaration. `None` otherwise.
+    ///
+    /// #2065: also `None` for a document read from an older basis (#620). There
+    /// `SemanticProjection::effective_freshness` is never fresh, so no caller could be proven
+    /// not to call the declaration, the scan takes only `fresh` answers, and reading the rows
+    /// here would be for nothing.
     pub(super) fn certainly_external(
         &mut self,
         call: &crate::native_records::Call,
@@ -623,9 +691,10 @@ impl<'a> SemanticCalls<'a> {
         let key = (language.to_owned(), path.to_owned());
         let read_by_reader = !self.validated_documents.contains(&key);
         if read_by_reader {
-            self.call(call)?;
+            self.read_ahead(call)?;
             self.validated_documents.insert(key);
         }
+        note_read(|reads| reads.external += 1);
         let mut bases = BTreeSet::new();
         let db = self.db;
         let encoded = id_codec::encode_occ(&call.id)
@@ -636,7 +705,7 @@ impl<'a> SemanticCalls<'a> {
         let mut rows = statement.query(params![document.payload, encoded])?;
         let mut target = None;
         let mut external = true;
-        let mut fresh = !document.older;
+        let mut fresh = true;
         while let Some(row) = rows.next()? {
             // The binding row, decoded by the tuple reader's own decoder: join (document,
             // revision, hash, range, kind, status, candidate IDs), resolution, declared target,
@@ -723,7 +792,7 @@ impl<'a> SemanticCalls<'a> {
                 .contains(&(language.to_owned(), path.to_owned(), *basis))
         });
         if unread && !read_by_reader {
-            self.call(call)?;
+            self.read_ahead(call)?;
         }
         for basis in bases {
             self.validated_bases
@@ -735,8 +804,16 @@ impl<'a> SemanticCalls<'a> {
         })
     }
 
+    /// Reads `call` with [`Self::call`] and keeps the answer for when it is asked next.
+    fn read_ahead(&mut self, call: &crate::native_records::Call) -> Result<()> {
+        let found = self.call(call)?;
+        self.read = Some(((*call.document).clone(), call.id.clone(), found));
+        Ok(())
+    }
+
     /// A document's selected tuple, read as [`Self::call`] reads it, when that tuple can select
-    /// a binding: selected, complete or partial, in the call's source set, with a payload.
+    /// a binding that is current: at the reading revision's own basis, selected, complete or
+    /// partial, in the call's source set, with a payload.
     fn external_document(
         &self,
         call: &crate::native_records::Call,
@@ -753,11 +830,10 @@ impl<'a> SemanticCalls<'a> {
             &call.document.language,
             &call.document.path,
         )?;
-        let basis_older = projection.is_some();
-        let basis_key = projection.map_or_else(
-            || self.selected.key.clone(),
-            |projection| semantic_pin_key(projection.semantic_basis_pin),
-        );
+        if projection.is_some() {
+            return Ok(None);
+        }
+        let basis_key = self.selected.key.clone();
         type Row = (String, String, bool, String, Option<i64>);
         let row: Option<Row> = self
             .db
@@ -788,7 +864,6 @@ impl<'a> SemanticCalls<'a> {
             payload,
             projection,
             producer: tuple_producer,
-            older: basis_older,
         }))
     }
 
@@ -837,6 +912,13 @@ impl<'a> SemanticCalls<'a> {
         &mut self,
         call: &crate::native_records::Call,
     ) -> Result<Option<CallSemantic>> {
+        if let Some((document, id, found)) = self.read.take()
+            && id == call.id
+            && document == *call.document
+        {
+            return Ok(found);
+        }
+        note_read(|reads| reads.calls += 1);
         let db = self.db;
         let Some(document) = self.call_document(&call.document)? else {
             return Ok(None);
