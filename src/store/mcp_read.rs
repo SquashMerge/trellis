@@ -6640,6 +6640,12 @@ pub(crate) mod explore_semantic_tests {
             .map(|call| (call.document.path.as_str(), shared.call(call).unwrap()))
             .collect::<Vec<_>>();
         assert_eq!(read_shared.len(), 5);
+        // Nor does it walk to tell whether a `new` call's target is a property.
+        for (_, bound) in &read_shared {
+            if let Some(bound) = bound {
+                assert!(!read.names_a_property(bound, &selected).unwrap());
+            }
+        }
         assert_eq!(crate::store::take_owner_walks_for_tests(), 0);
         let declares = |id: &str, path: &str| {
             let mut document = here.document.as_ref().clone();

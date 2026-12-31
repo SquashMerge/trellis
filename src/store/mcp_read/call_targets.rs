@@ -234,14 +234,16 @@ impl EvidenceResponse {
     ) -> Result<bool> {
         Ok(match &bound.binding.declared_target {
             Some(sem::Target::External { .. }) => true,
-            Some(sem::Target::Internal { syntax_id, .. }) => {
-                match v8_owner_scope_for(&self.db, syntax_id, selected)? {
-                    Some(scope) => read_native_declarations_v8(&self.db, &scope, None, true)?
-                        .iter()
-                        .any(|d| d.syntax_id == *syntax_id && d.kind == "field"),
-                    None => false,
-                }
-            }
+            Some(sem::Target::Internal {
+                syntax_id,
+                document,
+                ..
+            }) => match v8_native_scope_for(&self.db, document, selected)? {
+                Some(scope) => read_native_declarations_v8(&self.db, &scope, None, true)?
+                    .iter()
+                    .any(|d| d.syntax_id == *syntax_id && d.kind == "field"),
+                None => false,
+            },
             _ => false,
         })
     }
