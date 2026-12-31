@@ -6982,18 +6982,28 @@ fn a_reselected_batch_brings_its_pending_import_revision_back() {
     assert_eq!(work["fullFallbacks"], 0, "{work}");
 }
 
-/// A maintenance unit whose budget is spent collects at most one payload, and later units finish
-/// the release (#2047).
-#[test]
-fn a_unit_without_budget_collects_one_payload_and_later_units_finish() {
+/// The tables that hold a stored payload's rows, in the order in which a release deletes them.
+const PAYLOAD_TABLES: [&str; 8] = [
+    "semantic_reference_regions",
+    "semantic_reference_roles",
+    "semantic_references",
+    "semantic_symbols",
+    "semantic_declaration_bindings",
+    "semantic_provenance",
+    "semantic_basis",
+    "semantic_payloads",
+];
+
+/// An import whose payloads nothing names any more: two later imports made other claims for both
+/// files, and the head's batch was captured on the second import, not on the first. Every
+/// maintenance unit deletes with one statement, because its budget is spent from the start.
+fn world_with_a_due_import() -> (World, IndexPin) {
     let world = definitions_world();
     world.store.set_retention_clock_for_tests(1_000, 0);
     let (a, b) = definitions_docs();
     let mut fixture = world.fixture().reference("scip-typescript");
     fixture.artifact("javascript", vec![a, b]);
     let import = world.publish(&world.write(&fixture)).unwrap().0;
-    // Two more imports with other claims for both files: nothing names the first one's payloads
-    // any more, and the head's batch was captured on the second import, not on the first.
     for symbol in ["pkg extra.", "pkg other."] {
         let (a, b) = definitions_docs();
         let mut fixture = world.fixture().reference("scip-typescript");
@@ -7010,9 +7020,21 @@ fn a_unit_without_budget_collects_one_payload_and_later_units_finish() {
     world
         .store
         .set_maintenance_unit_budget_for_tests(std::time::Duration::ZERO);
-    let payloads = || world.count("SELECT COUNT(*) FROM semantic_payloads");
-    let mut before = payloads();
-    let mut collecting_units = 0;
+    (world, import)
+}
+
+fn payload_rows(world: &World) -> [i64; PAYLOAD_TABLES.len()] {
+    PAYLOAD_TABLES.map(|table| world.count(&format!("SELECT COUNT(*) FROM {table}")))
+}
+
+/// A maintenance unit whose budget is spent stops after one statement that deletes a payload's
+/// rows, and later units finish the release (#2047, #2109).
+#[test]
+fn a_unit_without_budget_deletes_with_one_statement_and_later_units_finish() {
+    let (world, import) = world_with_a_due_import();
+    let mut before = payload_rows(&world);
+    let payloads = before[PAYLOAD_TABLES.len() - 1];
+    let mut deleting_units = 0;
     let leader = world.store.publication_for_tests().unwrap();
     for _ in 0..500 {
         if !world
@@ -7022,19 +7044,69 @@ fn a_unit_without_budget_collects_one_payload_and_later_units_finish() {
         {
             break;
         }
-        let after = payloads();
-        assert!(before - after <= 1, "one unit took {before} to {after}");
-        collecting_units += before - after;
+        let after = payload_rows(&world);
+        let changed = before.iter().zip(&after).filter(|(b, a)| b != a).count();
+        assert!(changed <= 1, "one unit took {before:?} to {after:?}");
+        deleting_units += changed;
         before = after;
     }
     drop(leader);
-    assert!(collecting_units >= 2, "{collecting_units}");
+    assert!(deleting_units >= 3, "{deleting_units}");
+    // Both files' payloads went.
+    assert!(before[PAYLOAD_TABLES.len() - 1] <= payloads - 2);
     assert_eq!(revision_state(&world, import), "released");
     assert_eq!(
         world.count("SELECT COUNT(*) FROM semantic_release_candidate_payloads"),
         0
     );
-    world.full_oracle(true);
+}
+
+/// The daemon ends between two units that delete one group of payloads. The next one finishes
+/// the group, and what the head shows stays the same (#2109).
+#[test]
+fn a_group_of_payloads_is_finished_after_a_restart() {
+    let (mut world, import) = world_with_a_due_import();
+    let head = world.store.index_baseline().unwrap();
+    let semantic = world.store.semantic_at(head).unwrap();
+    let before = payload_rows(&world);
+    let leader = world.store.publication_for_tests().unwrap();
+    for _ in 0..500 {
+        if payload_rows(&world) != before {
+            break;
+        }
+        assert!(
+            world
+                .store
+                .maintain_one_revision_step_for_tests(&leader)
+                .unwrap()
+        );
+    }
+    drop(leader);
+    let interrupted = payload_rows(&world);
+    assert_ne!(interrupted, before);
+    assert_eq!(
+        interrupted[PAYLOAD_TABLES.len() - 1],
+        before[PAYLOAD_TABLES.len() - 1],
+        "the payloads themselves are still there"
+    );
+
+    drop(world.store);
+    world.store = trellis::testing::retry_admission(|| {
+        Store::open_for_tests(world._state.path(), &world.root)
+    });
+    world.store.set_retention_clock_for_tests(2_002, 1_002);
+    run_maintenance(&world);
+    assert_eq!(revision_state(&world, import), "released");
+    assert_eq!(
+        world.count("SELECT COUNT(*) FROM semantic_release_candidate_payloads"),
+        0
+    );
+    assert_eq!(
+        world.count("SELECT COUNT(*) FROM pragma_foreign_key_check"),
+        0
+    );
+    assert_eq!(world.store.index_baseline().unwrap(), head);
+    assert_eq!(world.store.semantic_at(head).unwrap(), semantic);
 }
 
 /// Release past its first unit cannot be undone: a revision that no longer selects anything is

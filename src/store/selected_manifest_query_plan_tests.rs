@@ -101,6 +101,7 @@ fn chunked_deletes_find_their_rows_by_key() {
     let mut statements: Vec<String> = Vec::new();
     for (table, filter) in semantic_payload::PAYLOAD_CHILDREN {
         statements.push(semantic_payload::payload_chunk_sql(table, filter));
+        statements.push(semantic_payload::release_group_chunk_sql(table, filter));
     }
     for kind in ["class", "graph", "version"] {
         let (_, _, _, children, child_key, _) = release_candidate_kind(kind);

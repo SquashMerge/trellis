@@ -14,6 +14,7 @@ pub(super) struct SemanticMaintenance {
     continuation: Option<SemanticContinuation>,
     owner: Option<uuid::Uuid>,
     retry_after: Option<Instant>,
+    advanced: bool,
 }
 
 impl SemanticMaintenance {
@@ -33,6 +34,12 @@ impl SemanticMaintenance {
         self.retry_after = None;
     }
 
+    /// Whether the last unit moved a catch-up on, so that the next one comes before
+    /// retention (#2109).
+    pub(super) fn advanced(&self) -> bool {
+        self.advanced
+    }
+
     /// One actual storage continuation unit, never a background join/actor.
     /// Return only a scheduling deadline; a deadline is not completion evidence.
     pub(super) fn run_unit(
@@ -40,6 +47,7 @@ impl SemanticMaintenance {
         state: &Arc<DaemonState>,
         cancel: &CancelFlag,
     ) -> Option<Instant> {
+        self.advanced = false;
         let _step = state.step_lock.lock().unwrap();
         let session = match &*state.runtime.lock().unwrap() {
             RuntimeState::Ready(session) => session.clone(),
@@ -113,6 +121,12 @@ impl SemanticMaintenance {
                 Ok(Ok(SemanticUnitOutcome::Published))
             ));
         }
+        self.advanced = matches!(
+            result,
+            Ok(Ok(
+                SemanticUnitOutcome::Progress | SemanticUnitOutcome::Published
+            ))
+        );
         match result {
             Ok(Ok(SemanticUnitOutcome::Idle)) => {
                 self.retry_after = None;
@@ -364,6 +378,213 @@ mod tests {
             source,
             basis,
         }
+    }
+
+    /// #2109: with old revisions to release, the catch-up after an edit still comes first.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_catch_up_finishes_before_due_retention() {
+        let SemanticBasis {
+            _tmp,
+            store,
+            state,
+            options,
+            source,
+            ..
+        } = semantic_basis();
+        std::fs::write(&source, "function f(){g();} // edit\n").unwrap();
+        state.enqueue_index(&options, None).unwrap();
+        state.worker_step().unwrap();
+        assert!(store.pending_semantic_target().unwrap().is_some());
+        // Everything superseded so far is past its grace.
+        let now = store.retention_now_for_tests();
+        store.set_retention_clock_for_tests(now, 0);
+        store.set_retention_clock_for_tests(now + 10_000, 10_000);
+        state.make_maintenance_due();
+        crate::semantic_catchup::set_semantic_step_slice_for_tests(Duration::ZERO);
+        let units = || state.maintenance_telemetry.lock().unwrap().successful_units;
+        let (mut turns, mut catching_up) = (0, 0);
+        super::super::worker_loop_with_wait(
+            Arc::downgrade(&state),
+            state.inbox.clone(),
+            |_deadline| {
+                state.inbox.wait(Some(Instant::now()));
+                turns += 1;
+                assert!(turns < 10_000, "the worker never reached retention");
+                if store.pending_semantic_target().unwrap().is_some() {
+                    assert_eq!(units(), 0, "retention ran before the catch-up finished");
+                    catching_up += 1;
+                } else if units() > 0 {
+                    state.inbox.shut_down();
+                }
+            },
+        );
+        assert!(catching_up > 1, "the catch-up took several units");
+        assert!(units() > 0);
+    }
+
+    /// Retention that has been due for `MAINTENANCE_MAX_WAIT` gets one unit between two units of
+    /// a catch-up, not more.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn retention_gets_one_unit_during_a_catch_up_after_the_longest_wait() {
+        let SemanticBasis {
+            _tmp,
+            store,
+            state,
+            options,
+            source,
+            ..
+        } = semantic_basis();
+        std::fs::write(&source, "function f(){g();} // edit\n").unwrap();
+        state.enqueue_index(&options, None).unwrap();
+        state.worker_step().unwrap();
+        assert!(store.pending_semantic_target().unwrap().is_some());
+        let now = store.retention_now_for_tests();
+        store.set_retention_clock_for_tests(now, 0);
+        store.set_retention_clock_for_tests(now + 10_000, 10_000);
+        store.set_maintenance_unit_budget_for_tests(Duration::ZERO);
+        state.make_maintenance_due();
+        crate::semantic_catchup::set_semantic_step_slice_for_tests(Duration::ZERO);
+        let units = || state.maintenance_telemetry.lock().unwrap().successful_units;
+        let mut worker_now = Instant::now();
+        *state.test_worker_now.lock().unwrap() = Some(worker_now);
+        let (mut turns, mut before) = (0, 0);
+        super::super::worker_loop_with_wait(
+            Arc::downgrade(&state),
+            state.inbox.clone(),
+            |_deadline| {
+                state.inbox.wait(Some(Instant::now()));
+                turns += 1;
+                assert!(turns < 10_000, "the catch-up never finished");
+                if store.pending_semantic_target().unwrap().is_none() {
+                    state.inbox.shut_down();
+                    return;
+                }
+                assert!(units() - before <= 1, "more than one unit in a row");
+                // A unit that met an architecture build's read was deferred: due again at once.
+                state.await_architecture_idle_for_tests();
+                state.make_maintenance_due();
+                before = units();
+                worker_now += super::super::MAINTENANCE_MAX_WAIT;
+                *state.test_worker_now.lock().unwrap() = Some(worker_now);
+            },
+        );
+        assert!(before > 0, "retention never ran during the catch-up");
+    }
+
+    /// The longest wait also counts while a request keeps retention from running: a catch-up
+    /// that starts after it doesn't make retention wait as long again.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn the_longest_wait_counts_while_a_request_runs() {
+        let SemanticBasis {
+            _tmp,
+            store,
+            state,
+            options,
+            source,
+            ..
+        } = semantic_basis();
+        std::fs::write(&source, "function f(){g();} // edit\n").unwrap();
+        state.enqueue_index(&options, None).unwrap();
+        // Retention became due `MAINTENANCE_MAX_WAIT` ago.
+        *state.retention_last_run.lock().unwrap() = Instant::now()
+            - super::super::MAINTENANCE_INTERVAL
+            - super::super::MAINTENANCE_MAX_WAIT;
+        crate::semantic_catchup::set_semantic_step_slice_for_tests(Duration::ZERO);
+        let units = || state.maintenance_telemetry.lock().unwrap().successful_units;
+        let (mut turns, mut requested, mut possible) = (0, true, 0);
+        super::super::worker_loop_with_wait(
+            Arc::downgrade(&state),
+            state.inbox.clone(),
+            |_deadline| {
+                turns += 1;
+                assert!(turns < 10_000, "requested {requested}, possible {possible}");
+                let kept_from_running =
+                    state.step_progress.load(Ordering::Acquire) || state.inbox.wake_pending();
+                state.inbox.wait(Some(Instant::now()));
+                state.await_architecture_idle_for_tests();
+                let pending = store.pending_semantic_target().unwrap().is_some();
+                if requested {
+                    // The request's turn ends with the new revision and its catch-up pending.
+                    assert_eq!(units(), 0);
+                    if pending {
+                        let now = store.retention_now_for_tests();
+                        store.set_retention_clock_for_tests(now, 0);
+                        store.set_retention_clock_for_tests(now + 10_000, 10_000);
+                        store.set_maintenance_unit_budget_for_tests(Duration::ZERO);
+                        requested = false;
+                    }
+                } else if !pending {
+                    state.inbox.shut_down();
+                } else if possible > 0 || !kept_from_running {
+                    possible += 1;
+                    assert_eq!(
+                        units(),
+                        1,
+                        "one unit, on the first turn that allows it, and then a new wait"
+                    );
+                }
+            },
+        );
+        assert!(possible > 1, "the catch-up took several units");
+    }
+
+    /// The longest wait counts from when retention became due again, not from an earlier time at
+    /// which it found nothing to do.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn retention_that_found_nothing_to_do_starts_a_new_wait() {
+        let SemanticBasis {
+            _tmp,
+            store,
+            state,
+            options,
+            source,
+            ..
+        } = semantic_basis();
+        state.make_maintenance_due();
+        crate::semantic_catchup::set_semantic_step_slice_for_tests(Duration::ZERO);
+        let units = || state.maintenance_telemetry.lock().unwrap().successful_units;
+        let mut worker_now = Instant::now();
+        *state.test_worker_now.lock().unwrap() = Some(worker_now);
+        let (mut turns, mut edited, mut catching_up) = (0, false, 0);
+        super::super::worker_loop_with_wait(
+            Arc::downgrade(&state),
+            state.inbox.clone(),
+            |_deadline| {
+                state.inbox.wait(Some(Instant::now()));
+                turns += 1;
+                assert!(turns < 10_000, "edited {edited}, catching up {catching_up}");
+                let pending = store.pending_semantic_target().unwrap().is_some();
+                if !edited {
+                    // An empty unit puts the next one off by `MAINTENANCE_INTERVAL`.
+                    if state.maintenance_due_at()
+                        > Instant::now() + super::super::MAINTENANCE_INTERVAL / 2
+                    {
+                        assert_eq!(units(), 0);
+                        worker_now += 2 * super::super::MAINTENANCE_MAX_WAIT;
+                        *state.test_worker_now.lock().unwrap() = Some(worker_now);
+                        std::fs::write(&source, "function f(){g();} // edit\n").unwrap();
+                        state.enqueue_index(&options, None).unwrap();
+                        edited = true;
+                    }
+                } else if pending {
+                    if catching_up == 0 {
+                        let now = store.retention_now_for_tests();
+                        store.set_retention_clock_for_tests(now, 0);
+                        store.set_retention_clock_for_tests(now + 10_000, 10_000);
+                        state.make_maintenance_due();
+                    }
+                    assert_eq!(units(), 0, "retention didn't wait for the catch-up");
+                    catching_up += 1;
+                } else if units() > 0 {
+                    state.inbox.shut_down();
+                }
+            },
+        );
+        assert!(catching_up > 1, "the catch-up took several units");
     }
 
     #[cfg(feature = "test-support")]

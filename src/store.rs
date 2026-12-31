@@ -6433,7 +6433,7 @@ macro_rules! revision_release_holds {
     };
 }
 
-/// Up to 64 stored proofs of a capture no selection names and no proof derives from. Captures
+/// Up to 2,048 stored proofs of a capture no selection names and no proof derives from. Captures
 /// come first: a scan over every stored proof, each checked against every provenance row, held
 /// one release step for tens of minutes once several large batches were retained (#567).
 /// `semantic_provenance_derived` serves both the provenance probe here and the foreign-key
@@ -6444,7 +6444,7 @@ const RAW_PROOF_RELEASE_SQL: &str = "SELECT p.rowid FROM semantic_raw_captures c
     WHERE NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections s WHERE s.batch_id=c.batch_id OR s.base_batch_id=c.batch_id)
     AND NOT EXISTS(SELECT 1 FROM semantic_provenance v
         WHERE v.capture_id=p.capture_id AND v.derived_from_provenance_id=p.proof_id)
-    LIMIT 64";
+    LIMIT 2048";
 
 /// How long one maintenance unit keeps releasing chunks before it commits. This bounds the
 /// chunk loop only: a unit also spends time on its last chunk, its opens and its commit. A
@@ -9900,7 +9900,7 @@ fn revision_chunk_sql(table: &str) -> String {
     )
 }
 
-/// `budget_spent` ends the chunk early between payloads.
+/// `budget_spent` ends the chunk early between statements.
 fn release_semantic_tuple(
     db: &Connection,
     revision: &str,
@@ -10055,33 +10055,42 @@ fn collect_unselected_batch_chunk(db: &Connection, batch: i64) -> Result<bool> {
     Ok(deleted > 0)
 }
 
-/// Each deletes up to 64 raw rows that only unselected batches own.
+/// How many witness documents one release step deletes: each holds a whole document's snapshot.
+/// The step first deletes the headers of the batches these documents belong to, because a header
+/// says that its batch's witness is complete. So both statements take this one limit.
+const WITNESS_DOCUMENT_ROWS: i64 = 64;
+
+/// Each deletes a bounded number of raw rows that only unselected batches own: 2,048 small
+/// rows (#2109), 64 rows that carry more, or `WITNESS_DOCUMENT_ROWS` (?1).
 const UNSELECTED_WITNESSES_OF_DOCUMENTS_SQL: &str = "DELETE FROM semantic_batch_witnesses WHERE batch_id IN (
                 SELECT d.batch_id FROM semantic_batch_witness_documents d
                 WHERE NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections s WHERE s.batch_id=d.batch_id OR s.base_batch_id=d.batch_id)
-                ORDER BY d.rowid LIMIT 64)";
+                ORDER BY d.rowid LIMIT ?1)";
 const UNSELECTED_WITNESS_DOCUMENTS_SQL: &str = "DELETE FROM semantic_batch_witness_documents WHERE rowid IN (
                 SELECT d.rowid FROM semantic_batch_witness_documents d
                 WHERE NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections s WHERE s.batch_id=d.batch_id OR s.base_batch_id=d.batch_id)
-                ORDER BY d.rowid LIMIT 64)";
+                ORDER BY d.rowid LIMIT ?1)";
 const UNSELECTED_WITNESS_HEADERS_SQL: &str = "DELETE FROM semantic_batch_witnesses WHERE batch_id IN (
                 SELECT w.batch_id FROM semantic_batch_witnesses w
                 WHERE NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections s WHERE s.batch_id=w.batch_id OR s.base_batch_id=w.batch_id)
                 AND NOT EXISTS(SELECT 1 FROM semantic_batch_witness_documents d WHERE d.batch_id=w.batch_id)
                 LIMIT 64)";
 const UNSELECTED_CAPTURES_SQL: &str = "DELETE FROM semantic_raw_captures WHERE capture_id IN (SELECT c.capture_id FROM semantic_raw_captures c WHERE NOT EXISTS(SELECT 1 FROM semantic_raw_proofs p WHERE p.capture_id=c.capture_id) AND NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections s WHERE s.batch_id=c.batch_id OR s.base_batch_id=c.batch_id) LIMIT 64)";
-const UNSELECTED_EXCLUSIONS_SQL: &str = "DELETE FROM semantic_raw_exclusions WHERE rowid IN (SELECT e.rowid FROM semantic_raw_exclusions e WHERE NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections s WHERE s.batch_id=e.batch_id OR s.base_batch_id=e.batch_id) LIMIT 64)";
-const UNSELECTED_INHERITED_SQL: &str = "DELETE FROM semantic_raw_inherited WHERE rowid IN (SELECT i.rowid FROM semantic_raw_inherited i WHERE NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections s WHERE s.batch_id=i.batch_id OR s.base_batch_id=i.batch_id) LIMIT 64)";
+const UNSELECTED_EXCLUSIONS_SQL: &str = "DELETE FROM semantic_raw_exclusions WHERE rowid IN (SELECT e.rowid FROM semantic_raw_exclusions e WHERE NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections s WHERE s.batch_id=e.batch_id OR s.base_batch_id=e.batch_id) LIMIT 2048)";
+const UNSELECTED_INHERITED_SQL: &str = "DELETE FROM semantic_raw_inherited WHERE rowid IN (SELECT i.rowid FROM semantic_raw_inherited i WHERE NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections s WHERE s.batch_id=i.batch_id OR s.base_batch_id=i.batch_id) LIMIT 2048)";
 const UNSELECTED_BATCHES_SQL: &str = "DELETE FROM semantic_raw_batches WHERE batch_id IN (SELECT b.batch_id FROM semantic_raw_batches b WHERE NOT EXISTS(SELECT 1 FROM semantic_raw_captures c WHERE c.batch_id=b.batch_id) AND NOT EXISTS(SELECT 1 FROM semantic_raw_exclusions e WHERE e.batch_id=b.batch_id) AND NOT EXISTS(SELECT 1 FROM semantic_raw_inherited i WHERE i.batch_id=b.batch_id) AND NOT EXISTS(SELECT 1 FROM semantic_raw_batches delta WHERE delta.base_batch_id=b.batch_id) AND NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections s WHERE s.batch_id=b.batch_id OR s.base_batch_id=b.batch_id) AND NOT EXISTS(SELECT 1 FROM semantic_batch_witnesses w WHERE w.batch_id=b.batch_id) AND NOT EXISTS(SELECT 1 FROM semantic_batch_witness_documents d WHERE d.batch_id=b.batch_id) AND NOT EXISTS(SELECT 1 FROM semantic_payloads p WHERE p.batch_id=b.batch_id) LIMIT 64)";
 
 fn unselected_proofs_sql() -> String {
     format!("DELETE FROM semantic_raw_proofs WHERE rowid IN ({RAW_PROOF_RELEASE_SQL})")
 }
 
-/// Up to 64 rows of each raw table that only unselected batches own. True if it deleted any.
+/// One bounded chunk of each raw table that only unselected batches own. True if it deleted any.
 fn release_unselected_raw_chunk(db: &Connection) -> Result<bool> {
-    db.execute(UNSELECTED_WITNESSES_OF_DOCUMENTS_SQL, [])?;
-    let witnesses = db.execute(UNSELECTED_WITNESS_DOCUMENTS_SQL, [])?;
+    db.execute(
+        UNSELECTED_WITNESSES_OF_DOCUMENTS_SQL,
+        [WITNESS_DOCUMENT_ROWS],
+    )?;
+    let witnesses = db.execute(UNSELECTED_WITNESS_DOCUMENTS_SQL, [WITNESS_DOCUMENT_ROWS])?;
     if witnesses > 0 {
         return Ok(true);
     }
@@ -20217,6 +20226,11 @@ impl Store {
         clock.injected = Some((wall, monotonic));
     }
 
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn retention_now_for_tests(&self) -> i64 {
+        self.retention_clock.lock().unwrap().sample().unwrap().0
+    }
+
     fn retention_time(&self) -> Result<Duration> {
         let (wall, _) = self.retention_clock.lock().unwrap().sample()?;
         ensure!(
@@ -20554,9 +20568,9 @@ impl Store {
             .store(budget.as_micros() as u64, Ordering::Release);
     }
 
-    /// One bounded chunk of a pending release: up to 64 rows of one semantic table, or 64
-    /// manifest entries and their candidates. True once the revision is released.
-    /// `budget_spent` ends the chunk early between payloads.
+    /// One bounded chunk of a pending release: rows of one semantic table, or 64 manifest
+    /// entries and their candidates. True once the revision is released.
+    /// `budget_spent` ends the chunk early between statements.
     fn release_pending_chunk(
         &self,
         tx: &Connection,

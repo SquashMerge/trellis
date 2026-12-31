@@ -1129,39 +1129,71 @@ pub(in crate::store) fn payload_chunk_sql(table: &str, filter: &str) -> String {
     )
 }
 
-/// Collects up to 64 journaled payloads of `revision` that no manifest row names. Returns
-/// whether it made progress, which means the caller's unit continues. It stops after the payload
-/// during which the unit's budget ran out, so it always gets one further (#2047).
+/// How many journaled payloads one release statement covers, and how many rows it deletes at
+/// most. Most payloads are small: one statement each spent more on finding rows than on
+/// deleting them (#2109). The row limit bounds the statement for large payloads.
+const RELEASE_GROUP_PAYLOADS: i64 = 32;
+const RELEASE_GROUP_ROWS: usize = 2048;
+
+/// The payloads of a release group: what revision ?1 still journals up to payload ?2.
+const RELEASE_GROUP: &str = "IN (SELECT payload_id FROM semantic_release_candidate_payloads WHERE revision_id=?1 AND payload_id<=?2)";
+
+/// Deletes up to `RELEASE_GROUP_ROWS` rows of a release group in `table`, found as
+/// [`payload_chunk_sql`] finds one payload's. `filter` is the table's in [`PAYLOAD_CHILDREN`].
+pub(in crate::store) fn release_group_chunk_sql(table: &str, filter: &str) -> String {
+    let key = chunk_key(table);
+    let filter = filter.replace("=?1", &format!(" {RELEASE_GROUP}"));
+    format!(
+        "DELETE FROM {table} WHERE {filter} AND ({key}) IN (SELECT {key} FROM {table} WHERE {filter} LIMIT {RELEASE_GROUP_ROWS})"
+    )
+}
+
+/// Collects journaled payloads of `revision` that no manifest row names, a group at a time.
+/// Returns whether it made progress, which means the caller's unit continues. It stops after
+/// the statement during which the unit's budget ran out, so it always gets one further (#2047).
 pub(in crate::store) fn cleanup_payload_candidates(
     tx: &Connection,
     revision: &str,
     budget_spent: &dyn Fn() -> bool,
 ) -> Result<bool> {
-    let mut progress = false;
-    for _ in 0..64 {
-        let candidate: Option<i64> = tx
-            .query_row(
-                "SELECT payload_id FROM semantic_release_candidate_payloads WHERE revision_id=?1 ORDER BY payload_id LIMIT 1",
-                [revision],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(payload) = candidate else {
-            return Ok(progress);
-        };
-        progress = true;
-        if collect_payload_chunk(tx, payload)? {
+    let last: Option<i64> = tx.query_row(
+        "SELECT max(payload_id) FROM (SELECT payload_id FROM semantic_release_candidate_payloads WHERE revision_id=?1 ORDER BY payload_id LIMIT ?2)",
+        params![revision, RELEASE_GROUP_PAYLOADS],
+        |r| r.get(0),
+    )?;
+    let Some(last) = last else {
+        return Ok(false);
+    };
+    let group = params![revision, last];
+    // A payload a manifest row names stays whole: it only leaves the journal, and so the group.
+    tx.execute(
+        "DELETE FROM semantic_release_candidate_payloads WHERE revision_id=?1 AND payload_id<=?2
+         AND EXISTS(SELECT 1 FROM semantic_coverage c WHERE c.payload_id=semantic_release_candidate_payloads.payload_id)",
+        group,
+    )?;
+    // The keys go first: once collection starts no writer hit can reach the payloads.
+    tx.execute(
+        &format!("UPDATE semantic_payloads SET payload_key=NULL WHERE payload_id {RELEASE_GROUP} AND payload_key IS NOT NULL"),
+        group,
+    )?;
+    for (table, filter) in PAYLOAD_CHILDREN {
+        let deleted = tx
+            .prepare_cached(&release_group_chunk_sql(table, filter))?
+            .execute(group)?;
+        if deleted == RELEASE_GROUP_ROWS || (deleted > 0 && budget_spent()) {
             return Ok(true);
         }
-        tx.execute(
-            "DELETE FROM semantic_release_candidate_payloads WHERE revision_id=?1 AND payload_id=?2",
-            params![revision, payload],
-        )?;
-        if budget_spent() {
-            break;
-        }
     }
-    Ok(progress)
+    // The journal selects the group, so it goes last. Its foreign key is checked at COMMIT.
+    tx.execute(
+        &format!("DELETE FROM semantic_payloads WHERE payload_id {RELEASE_GROUP}"),
+        group,
+    )?;
+    tx.execute(
+        "DELETE FROM semantic_release_candidate_payloads WHERE revision_id=?1 AND payload_id<=?2",
+        group,
+    )?;
+    Ok(true)
 }
 
 /// One bounded chunk of collecting `payload` if no manifest row names it: up to 256 rows of one
@@ -1515,7 +1547,7 @@ mod tests {
     #[test]
     fn collection_clears_key_before_children() {
         let db = Connection::open_in_memory().unwrap();
-        payload_with_children(&db, Some(&"a".repeat(64)), 600);
+        payload_with_children(&db, Some(&"a".repeat(64)), 2 * RELEASE_GROUP_ROWS + 100);
         assert!(cleanup_payload_candidates(&db, "rev", &|| false).unwrap());
         let key: Option<String> = db
             .query_row("SELECT payload_key FROM semantic_payloads", [], |r| {
@@ -1535,16 +1567,13 @@ mod tests {
     #[test]
     fn last_release_collects_payload_in_chunks() {
         let db = Connection::open_in_memory().unwrap();
-        payload_with_children(&db, Some(&"a".repeat(64)), 600);
+        payload_with_children(&db, Some(&"a".repeat(64)), 2 * RELEASE_GROUP_ROWS + 100);
         let mut calls = 0;
         while cleanup_payload_candidates(&db, "rev", &|| false).unwrap() {
             calls += 1;
             assert!(calls < 20);
         }
-        assert!(
-            calls >= 3,
-            "600 children take at least three 256-row chunks"
-        );
+        assert!(calls >= 3, "the children take at least three chunks");
         for table in [
             "semantic_payloads",
             "semantic_symbols",
@@ -1558,13 +1587,13 @@ mod tests {
     }
 
     /// Payload children stored `WITHOUT ROWID` (#1248 PR 4) have no rowid; collection deletes
-    /// their 256-row chunks by primary key and still drains every one of them.
+    /// their chunks by primary key and still drains every one of them.
     #[test]
     fn release_collects_without_rowid_children_in_chunks() {
         let db = Connection::open_in_memory().unwrap();
         payload_with_children(&db, None, 1);
         db.execute("INSERT INTO semantic_declaration_bindings(binding_id,payload_id,ordinal,provenance_ordinal,join_document_language,join_document_path,join_content_hash,join_start,join_end,join_kind,join_status) VALUES(1,1,0,0,'javascript','a.js',zeroblob(32),0,1,'declarationName','exact')", []).unwrap();
-        for i in 0..300_i64 {
+        for i in 0..RELEASE_GROUP_ROWS as i64 + 50 {
             let id = i.to_be_bytes().repeat(2);
             for sql in [
                 "INSERT INTO semantic_provenance(payload_id,ordinal,provenance_id,evidence_kind,basis_id) VALUES(1,?1,'p'||?1,'measuredSyntax',1)",
@@ -1586,7 +1615,7 @@ mod tests {
             calls += 1;
             assert!(calls < 40);
         }
-        assert!(calls >= 7, "six 300-row tables take two chunks each");
+        assert!(calls >= 7, "six tables take two chunks each");
         for table in [
             "semantic_provenance",
             "semantic_reference_roles",
@@ -1603,50 +1632,123 @@ mod tests {
         }
     }
 
-    /// A unit whose budget is spent collects one payload and leaves the others whole and
-    /// journaled for later units (#2047).
-    #[test]
-    fn a_spent_budget_stops_collection_after_one_payload() {
-        let db = Connection::open_in_memory().unwrap();
-        payload_with_children(&db, None, 3);
-        for payload in 2..=3 {
+    /// Adds payloads `first..=last` with `symbols` symbols each, journaled for `rev`.
+    fn more_payloads(db: &Connection, first: i64, last: i64, symbols: i64) {
+        for payload in first..=last {
             db.execute(
                 "INSERT INTO semantic_payloads(payload_id,producer_id,producer_version,language,path,version_id,batch_id) VALUES(?1,'p','1','javascript','a.js','v',1)",
                 [payload],
             )
             .unwrap();
-            db.execute(
-                "INSERT INTO semantic_symbols VALUES(NULL,?1,0,'scip','s','global',NULL,NULL,NULL,0)",
-                [payload],
-            )
-            .unwrap();
+            for ordinal in 0..symbols {
+                db.execute(
+                    "INSERT INTO semantic_symbols VALUES(NULL,?1,?2,'scip','s'||?2,'global',NULL,NULL,NULL,0)",
+                    [payload, ordinal],
+                )
+                .unwrap();
+            }
             db.execute(
                 "INSERT INTO semantic_release_candidate_payloads VALUES('rev',?1)",
                 [payload],
             )
             .unwrap();
         }
-        let left = |table: &str| -> Vec<i64> {
-            db.prepare(&format!(
-                "SELECT DISTINCT payload_id FROM {table} ORDER BY payload_id"
-            ))
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap()
-        };
-        for expected in [vec![2, 3], vec![3], vec![]] {
-            assert!(cleanup_payload_candidates(&db, "rev", &|| true).unwrap());
-            for table in [
-                "semantic_payloads",
-                "semantic_symbols",
-                "semantic_release_candidate_payloads",
-            ] {
-                assert_eq!(left(table), expected, "{table}");
-            }
+    }
+
+    fn payloads_in(db: &Connection, table: &str) -> Vec<i64> {
+        db.prepare(&format!(
+            "SELECT DISTINCT payload_id FROM {table} ORDER BY payload_id"
+        ))
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    /// One call collects a group of small payloads whole; the one a manifest row names stays,
+    /// and the next group waits for the next call (#2109).
+    #[test]
+    fn a_group_of_payloads_is_collected_together() {
+        let db = Connection::open_in_memory().unwrap();
+        payload_with_children(&db, None, 2);
+        more_payloads(&db, 2, RELEASE_GROUP_PAYLOADS + 1, 2);
+        db.execute("INSERT INTO semantic_coverage VALUES(1,'other','p','1','javascript','a.js',1,1,'complete',NULL,5)", []).unwrap();
+        let next = RELEASE_GROUP_PAYLOADS + 1;
+        assert!(cleanup_payload_candidates(&db, "rev", &|| false).unwrap());
+        for (table, expected) in [
+            ("semantic_payloads", vec![5, next]),
+            ("semantic_symbols", vec![5, next]),
+            ("semantic_release_candidate_payloads", vec![next]),
+        ] {
+            assert_eq!(payloads_in(&db, table), expected, "{table}");
         }
+        assert!(cleanup_payload_candidates(&db, "rev", &|| false).unwrap());
+        assert!(!cleanup_payload_candidates(&db, "rev", &|| false).unwrap());
+        assert_eq!(payloads_in(&db, "semantic_payloads"), [5]);
+        assert_eq!(payloads_in(&db, "semantic_symbols"), [5]);
+    }
+
+    /// A spent budget ends the call after the statement that deleted something. The payloads
+    /// stay journaled until later units have collected the rest (#2047).
+    #[test]
+    fn a_spent_budget_stops_collection_after_one_statement() {
+        let db = Connection::open_in_memory().unwrap();
+        payload_with_children(&db, None, 3);
+        more_payloads(&db, 2, 3, 1);
+        db.execute(
+            "INSERT INTO semantic_symbol_targets(symbol_id,ordinal,kind,external_scheme,external_symbol,external_scope) VALUES(1,0,'external','scip','s','global')",
+            [],
+        )
+        .unwrap();
+        assert!(cleanup_payload_candidates(&db, "rev", &|| true).unwrap());
+        let targets: i64 = db
+            .query_row("SELECT count(*) FROM semantic_symbol_targets", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(targets, 0);
+        assert_eq!(payloads_in(&db, "semantic_symbols"), [1, 2, 3]);
+        assert!(cleanup_payload_candidates(&db, "rev", &|| true).unwrap());
+        assert!(payloads_in(&db, "semantic_symbols").is_empty());
+        assert_eq!(
+            payloads_in(&db, "semantic_release_candidate_payloads"),
+            [1, 2, 3]
+        );
+        assert!(cleanup_payload_candidates(&db, "rev", &|| true).unwrap());
+        assert!(payloads_in(&db, "semantic_payloads").is_empty());
         assert!(!cleanup_payload_candidates(&db, "rev", &|| true).unwrap());
+    }
+
+    /// A payload a manifest row names leaves the group in its first unit, so the next payload
+    /// moves up in the second. It is collected as completely as the others.
+    #[test]
+    fn a_payload_that_joins_a_begun_group_is_collected_completely() {
+        let db = Connection::open_in_memory().unwrap();
+        payload_with_children(&db, None, 1);
+        let next = RELEASE_GROUP_PAYLOADS + 1;
+        more_payloads(&db, 2, next, 1);
+        db.execute("INSERT INTO semantic_coverage VALUES(1,'other','p','1','javascript','a.js',1,1,'complete',NULL,5)", []).unwrap();
+        db.execute(
+            "INSERT INTO semantic_symbol_targets(symbol_id,ordinal,kind,external_scheme,external_symbol,external_scope) SELECT symbol_id,0,'external','scip','s','global' FROM semantic_symbols",
+            [],
+        )
+        .unwrap();
+        let with_targets = || {
+            payloads_in(
+                &db,
+                "semantic_symbols JOIN semantic_symbol_targets USING(symbol_id)",
+            )
+        };
+        assert!(cleanup_payload_candidates(&db, "rev", &|| true).unwrap());
+        assert_eq!(with_targets(), [5, next]);
+        assert!(cleanup_payload_candidates(&db, "rev", &|| true).unwrap());
+        assert_eq!(with_targets(), [5]);
+        while cleanup_payload_candidates(&db, "rev", &|| true).unwrap() {}
+        for table in ["semantic_payloads", "semantic_symbols"] {
+            assert_eq!(payloads_in(&db, table), [5], "{table}");
+        }
+        assert!(payloads_in(&db, "semantic_release_candidate_payloads").is_empty());
     }
 
     #[test]

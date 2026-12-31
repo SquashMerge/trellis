@@ -263,14 +263,58 @@ mod tests {
         }
     }
 
+    /// A header stands for a complete witness, so it goes in the step that deletes the first of
+    /// its batch's documents, also when that step's documents come from two batches (#2109).
+    #[test]
+    fn a_witness_loses_its_header_with_its_first_document() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(CACHE_SCHEMA_V68).unwrap();
+        db.pragma_update(None, "foreign_keys", "ON").unwrap();
+        for (batch, documents) in [
+            (1, WITNESS_DOCUMENT_ROWS - 10),
+            (2, 2 * WITNESS_DOCUMENT_ROWS),
+        ] {
+            db.execute(
+                "INSERT INTO semantic_raw_batches VALUES(?1,'producer','1','profile',
+                 'sources','captured',?2,?3,X'','decoder',NULL)",
+                params![batch, "a".repeat(64), format!("{batch:064x}")],
+            )
+            .unwrap();
+            for document in 0..documents {
+                db.execute(
+                    "INSERT INTO semantic_batch_witness_documents(batch_id,language,path,snapshot_json)
+                     VALUES(?1,'javascript',?2,'{}')",
+                    params![batch, format!("{document}.js")],
+                )
+                .unwrap();
+            }
+            complete(&db, batch).unwrap();
+        }
+        let documents = |batch: i64| -> i64 {
+            db.query_row(
+                "SELECT COUNT(*) FROM semantic_batch_witness_documents WHERE batch_id=?1",
+                [batch],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+
+        assert!(release_unselected_raw_chunk(&db).unwrap());
+        assert_eq!(documents(1), 0);
+        assert_eq!(documents(2), 2 * WITNESS_DOCUMENT_ROWS - 10);
+        assert!(!exists(&db, 1).unwrap());
+        assert!(!exists(&db, 2).unwrap());
+    }
+
     #[test]
     fn orphan_witness_cleanup_defers_batches_past_the_header_chunk() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(CACHE_SCHEMA_V68).unwrap();
         db.pragma_update(None, "foreign_keys", "ON").unwrap();
         let hash = "a".repeat(64);
-        // One more header than a release chunk; the first batch keeps its capture through
-        // the first chunk, so batch deletion would otherwise reach the undeleted header.
+        // One more header and one more proof than their release chunks take: the first batch
+        // keeps its capture through the first chunk, so batch deletion would otherwise reach
+        // the undeleted header.
         for batch in 1_i64..=65 {
             db.execute(
                 "INSERT INTO semantic_raw_batches VALUES(?1,'producer','1','profile',
@@ -291,7 +335,7 @@ mod tests {
             [],
         )
         .unwrap();
-        for proof in 1..=65 {
+        for proof in 1..=2049 {
             db.execute(
                 "INSERT INTO semantic_raw_proofs VALUES(1,unhex(?1),'occurrence',unhex(?2),1)",
                 params![format!("{:064x}", 1000 + proof), format!("{proof:064x}")],

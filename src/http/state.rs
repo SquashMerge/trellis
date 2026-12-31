@@ -630,22 +630,27 @@ impl DaemonState {
         self.note_state_change();
     }
     /// Run one maintenance unit on the worker thread, after its higher-priority
-    /// step (Decision 0009 §4), and report a failure at a bounded rate.
-    pub(super) fn run_maintenance_unit(&self) {
+    /// step (Decision 0009 §4), and report a failure at a bounded rate. A unit that
+    /// failed counts as deferred: retention is still due.
+    pub(super) fn run_maintenance_unit(&self) -> crate::store::MaintenanceOutcome {
         let _step = self.step_lock.lock().unwrap();
         let failure = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.maintenance_tick()
         })) {
-            Ok(Ok(())) => None,
-            Ok(Err(error)) => Some(maintenance_error_class(&error)),
-            Err(_) => Some(("worker_join", 0)),
+            Ok(Ok(outcome)) => return outcome,
+            Ok(Err(error)) => maintenance_error_class(&error),
+            Err(_) => ("worker_join", 0),
         };
-        if let Some((category, code)) = failure
-            && self
-                .maintenance_error_limiter
-                .lock()
-                .unwrap()
-                .permit(Instant::now())
+        self.report_maintenance_failure(failure);
+        crate::store::MaintenanceOutcome::Deferred
+    }
+
+    fn report_maintenance_failure(&self, (category, code): (&'static str, i32)) {
+        if self
+            .maintenance_error_limiter
+            .lock()
+            .unwrap()
+            .permit(Instant::now())
         {
             let notice = maintenance_error_notice(category, code);
             best_effort_queue_stderr(std::io::stderr(), format_args!("{notice}"));
@@ -897,33 +902,33 @@ impl DaemonState {
         }
     }
 
-    fn maintenance_tick(&self) -> anyhow::Result<()> {
-        if self.retired() {
-            return Ok(());
-        }
+    fn maintenance_tick(&self) -> anyhow::Result<crate::store::MaintenanceOutcome> {
         use crate::store::MaintenanceOutcome;
+        if self.retired() {
+            return Ok(MaintenanceOutcome::Deferred);
+        }
         if self.retention_last_run.lock().unwrap().elapsed() < Duration::from_secs(60) {
-            return Ok(());
+            return Ok(MaintenanceOutcome::Deferred);
         }
         let session = match &*self.runtime.lock().unwrap() {
             RuntimeState::Ready(session) => Some(session.clone()),
             _ => None,
         };
         let Some(session) = session else {
-            return Ok(());
+            return Ok(MaintenanceOutcome::Deferred);
         };
         // Read selected options only outside a maintenance writer. A changed
         // watcher/options binding is intent until the worker replaces it.
         let options = match self.store.recorded_index_options() {
             Ok(Some(options)) => options,
             Ok(None) => self.config().options.clone(),
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(MaintenanceOutcome::Deferred),
         };
         if let Some(reason) = self.maintenance_priority_reason(&session, &options) {
             self.maintenance_deferred(&session, reason);
             *self.retention_last_run.lock().unwrap() =
                 Instant::now() - Duration::from_secs(60) + Duration::from_millis(250);
-            return Ok(());
+            return Ok(MaintenanceOutcome::Deferred);
         }
         let started = Instant::now();
         crate::index_coordinator::diagnostic_marker(
@@ -956,8 +961,8 @@ impl DaemonState {
                 started.elapsed().as_micros()
             ),
         );
-        match result {
-            Ok(MaintenanceOutcome::Progress) => {
+        let outcome = match result {
+            Ok(outcome @ MaintenanceOutcome::Progress) => {
                 let (oldest, measured_age) = self.maintenance_oldest_age(&session);
                 let mut stats = self.maintenance_telemetry.lock().unwrap();
                 stats.busy_attempts = self.store.maintenance_sqlite_busy_attempts();
@@ -981,34 +986,40 @@ impl DaemonState {
                 );
                 // Keep making one small unit at the next idle tick, after
                 // re-arbitrating every accepted watcher and external FIFO.
+                outcome
             }
-            Ok(MaintenanceOutcome::Deferred) => {
+            Ok(outcome @ MaintenanceOutcome::Deferred) => {
                 let reason = self.maintenance_deferred_reason(&session, &options);
                 // Deferred also covers a newly accepted queue row or an unknown
                 // probe. Do not invent an exact SQLite BUSY count from it.
                 self.maintenance_deferred(&session, reason);
                 *self.retention_last_run.lock().unwrap() =
                     Instant::now() - Duration::from_secs(60) + Duration::from_millis(250);
+                outcome
             }
-            Ok(MaintenanceOutcome::Idle) => {
+            Ok(outcome @ MaintenanceOutcome::Idle) => {
                 *self.retention_last_run.lock().unwrap() = Instant::now();
                 if self.startup_release_pass.swap(false, Ordering::AcqRel) {
-                    return Ok(());
+                    return Ok(outcome);
                 }
+                outcome
             }
             Err(error) => {
                 *self.retention_last_run.lock().unwrap() = Instant::now();
                 self.startup_release_pass.store(false, Ordering::Release);
                 return Err(error);
             }
-        }
+        };
         // The pass after reconciliation only settles owed releases (#1291): GC
         // keeps its cadence, first checked one interval after that pass.
         if self.startup_release_pass.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(outcome);
         }
-        self.gc_tick(&session, &options)?;
-        Ok(())
+        // A failed GC doesn't change what the retention unit did (#2109).
+        if let Err(error) = self.gc_tick(&session, &options) {
+            self.report_maintenance_failure(maintenance_error_class(&error));
+        }
+        Ok(outcome)
     }
 
     /// Exercise the independent low-priority maintenance lane at its deadline
@@ -1055,7 +1066,8 @@ impl DaemonState {
         *self.retention_last_run.lock().unwrap() = Instant::now() - Duration::from_secs(60);
         // The worker is the only writer (Decision 0009 §1): serialize with it.
         let _step = self.step_lock.lock().unwrap();
-        self.maintenance_tick()
+        self.maintenance_tick()?;
+        Ok(())
     }
 
     /// Drive the serial root-loss transition in a standalone fixture without

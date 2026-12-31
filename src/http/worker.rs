@@ -705,6 +705,14 @@ const STEP_RETRY: Duration = Duration::from_millis(250);
 /// Retention runs at most this often while idle (a deferral shortens it).
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 
+/// How long retention units follow one another before the worker's next step (#2109). A step
+/// checks the published state again after a unit's COMMIT, which took longer than the unit.
+const MAINTENANCE_RUN: Duration = Duration::from_secs(2);
+
+/// How long due retention waits for catch-ups that follow one another before it gets one unit
+/// in between (#2109).
+const MAINTENANCE_MAX_WAIT: Duration = Duration::from_secs(600);
+
 impl DaemonState {
     /// Start this checkout's worker thread, or wake it if it is running. A
     /// synchronous fixture without a Tokio runtime drives `worker_step` itself.
@@ -789,6 +797,15 @@ impl DaemonState {
         *self.retention_last_run.lock().unwrap() + MAINTENANCE_INTERVAL
     }
 
+    /// Start retention's wait at the time it became due, also while requests or edits keep it
+    /// from running. A deferral moves the due time, but not the start of a wait (#2109).
+    fn note_retention_due(&self, waiting: &mut Option<Instant>) {
+        let now = self.worker_now();
+        if let Some(late) = Instant::now().checked_duration_since(self.maintenance_due_at()) {
+            waiting.get_or_insert(now.checked_sub(late).unwrap_or(now));
+        }
+    }
+
     /// Make the next retention unit due now; it still waits for its class.
     fn make_maintenance_due(&self) {
         let now = Instant::now();
@@ -803,6 +820,42 @@ impl DaemonState {
             && !self.inbox.wake_pending()
             && matches!(*self.runtime.lock().unwrap(), RuntimeState::Ready(_))
             && Instant::now() >= self.maintenance_due_at()
+    }
+
+    /// Retention units, one after another while each makes progress. The run ends for a wake, a
+    /// stop, a due watcher check, a catch-up due at `semantic_due`, or after `MAINTENANCE_RUN`.
+    /// Each unit itself also yields to accepted requests and a waiting publication. Returns
+    /// `Idle` once nothing is left to do, else whether any unit made progress.
+    pub(super) fn run_maintenance_units(
+        &self,
+        semantic_due: Option<Instant>,
+    ) -> crate::store::MaintenanceOutcome {
+        use crate::store::MaintenanceOutcome;
+        let started = Instant::now();
+        let mut outcome = MaintenanceOutcome::Deferred;
+        loop {
+            match self.run_maintenance_unit() {
+                MaintenanceOutcome::Progress => outcome = MaintenanceOutcome::Progress,
+                MaintenanceOutcome::Idle => return MaintenanceOutcome::Idle,
+                MaintenanceOutcome::Deferred => return outcome,
+            }
+            let next = started.elapsed() < MAINTENANCE_RUN
+                && !self.stop_requested()
+                && self.maintenance_ready()
+                && !self.watcher_due()
+                && semantic_due.is_none_or(|due| self.worker_now() < due);
+            if !next {
+                return outcome;
+            }
+        }
+    }
+
+    fn watcher_due(&self) -> bool {
+        self.watcher_work
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|(_, watcher)| watcher.next_due() <= Instant::now())
     }
 
     /// A purged checkout index has no queue left to drain. Only its exact
@@ -1379,8 +1432,11 @@ fn worker_loop_with_wait(
     inbox: Arc<WorkerInbox>,
     mut wait: impl FnMut(Option<Instant>),
 ) {
+    use crate::store::MaintenanceOutcome;
     let mut semantic = semantic::SemanticMaintenance::default();
     let mut deadline = weak.upgrade().map(|state| state.worker_now());
+    // Since when retention has been due without having its turn.
+    let mut retention_waiting: Option<Instant> = None;
     loop {
         wait(deadline);
         if crate::index_coordinator::diagnostics_enabled() {
@@ -1424,17 +1480,34 @@ fn worker_loop_with_wait(
             state.note_state_change();
             return;
         }
+        state.note_retention_due(&mut retention_waiting);
         deadline = match step {
             Ok(Ok(())) => {
                 // A submitted `gc --run` follows the foreground step (#1316).
                 state.run_requested_gc();
-                let semantic_due = if state.maintenance_ready() {
-                    state.run_maintenance_unit();
-                    // A retention unit is a real selection boundary too.
-                    Some(state.worker_now())
-                } else {
-                    semantic.run_unit(&state, &inbox.shutdown)
-                };
+                // A catch-up decides how long files stay `catchingUp` after an edit, so retention
+                // waits until it has nothing to do or waits itself (#2109). After
+                // `MAINTENANCE_MAX_WAIT` it gets one unit all the same: the catch-up's next unit
+                // is due at once.
+                let mut semantic_due = semantic.run_unit(&state, &inbox.shutdown);
+                if state.maintenance_ready() {
+                    // It may have become due during this turn.
+                    state.note_retention_due(&mut retention_waiting);
+                    let waited = retention_waiting
+                        .map(|since| state.worker_now().saturating_duration_since(since));
+                    if !semantic.advanced() || waited >= Some(MAINTENANCE_MAX_WAIT) {
+                        match state.run_maintenance_units(semantic_due) {
+                            // More may be due, so the next wait starts now.
+                            MaintenanceOutcome::Progress => {
+                                retention_waiting = Some(state.worker_now());
+                            }
+                            MaintenanceOutcome::Idle => retention_waiting = None,
+                            MaintenanceOutcome::Deferred => {}
+                        }
+                        // A retention unit is a real selection boundary too.
+                        semantic_due = Some(state.worker_now());
+                    }
+                }
                 match (state.next_wake(), semantic_due) {
                     (Some(left), Some(right)) => Some(left.min(right)),
                     (left, right) => left.or(right),
@@ -1463,6 +1536,9 @@ fn worker_loop_with_wait(
 }
 
 mod semantic;
+
+#[cfg(all(test, feature = "test-support"))]
+mod maintenance_run_tests;
 
 #[cfg(test)]
 mod recovery_tests;
