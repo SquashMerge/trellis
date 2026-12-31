@@ -728,6 +728,7 @@ fn decode_reserved_claim(
     row: &rusqlite::Row<'_>,
     live: &Rc<LiveBudget>,
     reservation: &mut Reservation,
+    spare: &mut Reservation,
 ) -> Result<CapturedClaim> {
     let canonical = row.get_ref(2)?.as_blob()?;
     let metadata = sizes::sum(&[
@@ -737,7 +738,7 @@ fn decode_reserved_claim(
         row.get_ref(6)?.as_str()?.len() as u64,
     ])?;
     let size = claim_size::measure(canonical, metadata)?;
-    reservation.grow(size.retained)?;
+    streaming::charge_row::<CapturedClaim>(size.retained, reservation, spare)?;
     let _scratch = live.reserve(size.scratch)?;
     build_claim(row)
 }
@@ -868,7 +869,7 @@ impl DocumentClaims {
             side.ctx.charge(1)?;
             side.ctx.check_cancel()?;
             let claim_id: i64 = row.get(0)?;
-            let claim = decode_reserved_claim(row, &side.ctx.live, &mut reservation)?;
+            let claim = decode_reserved_claim(row, &side.ctx.live, &mut reservation, &mut spare)?;
             if claim.envelope.record_kind == "symbolInformation"
                 && let Some(symbol) = claim.envelope.raw["symbol"].as_str()
             {

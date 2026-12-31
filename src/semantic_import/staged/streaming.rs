@@ -770,7 +770,19 @@ pub(super) fn append_reserved_with<T>(
     Ok(())
 }
 
-/// Pushes a row whose own slot is charged already. The buffer grows by an eighth, because a
+/// Charges a row of `bytes`, its own slot included, before the row is made. An empty slot of
+/// `spare` pays for that slot, so no slot is charged twice, not even for a moment.
+pub(super) fn charge_row<T>(
+    bytes: u64,
+    retained: &mut Reservation,
+    spare: &mut Reservation,
+) -> Result<()> {
+    let slot = spare.bytes().min(std::mem::size_of::<T>() as u64);
+    spare.transfer_to(retained, slot)?;
+    retained.grow(bytes - slot)
+}
+
+/// Pushes a row that [`charge_row`] charged. The buffer grows by an eighth, because a
 /// file can have hundreds of thousands of claims (#1747), and `spare` holds exactly its empty
 /// slots. The old buffer is charged too while the rows move.
 pub(super) fn push_charged<T>(
@@ -789,8 +801,6 @@ pub(super) fn push_charged<T>(
         let _old_buffer = live.reserve(slots(rows.capacity())?)?;
         spare.grow(slots(more - 1)?)?;
         rows.reserve_exact(more);
-    } else {
-        spare.release(slots(1)?)?;
     }
     rows.push(row);
     Ok(())
@@ -2388,7 +2398,7 @@ mod reservation_tests {
             let (mut own, mut spare) = (budget.reserve(0)?, budget.reserve(0)?);
             let mut rows = Vec::new();
             for row in 0..count {
-                own.grow(slot)?;
+                charge_row::<usize>(slot, &mut own, &mut spare)?;
                 push_charged(&mut rows, row, &mut spare, &budget)?;
             }
             assert_eq!(own.bytes() + spare.bytes(), rows.capacity() as u64 * slot);
