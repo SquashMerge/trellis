@@ -1105,6 +1105,64 @@ function ambient() {
     && !occurrence.symbol.startsWith('local ')), 'linked ambient declaration affects importing program');
 }
 
+/** #2111: the driver asks for each file's real path once, however many symbols the file names. */
+function realPathsOnce() {
+  const remembering = fs.readFileSync(driver, 'utf8');
+  const memory = 'if (!known.has(file)) known.set';
+  assert.equal(remembering.split(memory).length, 2, 'the memory this test removes');
+  const asking = path.join(suite, 'asking.cjs');
+  write(asking, remembering.replace(memory, 'known.set'));
+  // Appends every looked-up path and its answer to a file the test reads back.
+  const both = (label, recipe) => [driver, asking].map((script, at) => {
+    const prepared = prepare(label, { ...recipe, driver: script });
+    const log = path.join(prepared.input, `lookups-${at}`);
+    const result = run(prepared, `lookups-run-${at}`, {}, `const fs = require('node:fs');
+      const native = fs.realpathSync.native;
+      const seen = [];
+      fs.realpathSync.native = (file, ...rest) => {
+        const answer = native(file, ...rest);
+        seen.push([file, answer]);
+        return answer;
+      };
+      process.on('exit', () => fs.writeFileSync(${JSON.stringify(log)}, JSON.stringify(seen)));\n`);
+    protocol(result);
+    return { result, lookups: JSON.parse(fs.readFileSync(log, 'utf8')) };
+  });
+  const same = (label, recipe) => {
+    const [once, always] = both(label, recipe);
+    assert.ok(once.result.bytes?.length, `${label}: output`);
+    assert.deepEqual(once.result.bytes, always.result.bytes, `${label}: SCIP bytes`);
+    assert.deepEqual(once.result.reportBytes, always.result.reportBytes, `${label}: report bytes`);
+    assert.ok(once.lookups.length < always.lookups.length, `${label}: the memory was used`);
+    return once;
+  };
+
+  // The linked source is reached through b/alias, a symlink to b/inner. Its symbols share their
+  // names with the twin's, so the links are kept only if the real b/inner/index.ts defines them.
+  for (const [id, rejected] of [['B12', null], ['B09', 'identity']]) {
+    const recipe = combinedRecipe(combinedRows.find((row) => row.id === id));
+    same(`once-${id}`, recipe);
+    recipe.tree['b/src/index.ts'] = 'export { who } from "../alias";\n';
+    recipe.symlinks = { 'b/alias': 'inner' };
+    const once = same(`once-symlink-${id}`, recipe);
+    assert.ok(once.lookups.some(([file, answer]) => file.endsWith('/b/alias/index.ts')
+      && answer.endsWith('/b/inner/index.ts')), 'reached through the symlink');
+    assert.ok(once.result.report.links.bound > 0 || rejected, 'linked');
+    assert.equal(once.result.report.links.rejected, rejected, `${id}: rejection`);
+  }
+
+  const calling = (times) => {
+    const recipe = combinedRecipe(combinedRows.find((row) => row.id === 'B04'));
+    recipe.tree['root.ts'] = 'import { who } from "@acme/b";\n'
+      + Array.from({ length: times }, (_, at) => `export function call${at}() { return who(); }\n`).join('');
+    return both(`calling-${times}`, recipe).map(({ lookups }) => lookups.length);
+  };
+  const [few, fewAlways] = calling(1);
+  const [many, manyAlways] = calling(200);
+  assert.ok(manyAlways > fewAlways + 200, 'without the memory the lookups grow with the symbols');
+  assert.equal(many, few, 'the lookups do not grow with the symbols');
+}
+
 /** The target file of each called name, as "file:line name" (null or absent: none). */
 function callTargets(result, tree) {
   const defs = definitions(result.index);
@@ -1267,6 +1325,7 @@ function ambientModules() {
 
 const named = {
   generated_project_scopes_ambient_modules: () => { ambientModules(); ambientWithoutPlainFile(); ambientInFoundFile(); },
+  real_paths_are_looked_up_once: realPathsOnce,
   strict_pinned_producer: () => { rows(['G01', 'B01']); rootFallbackRuntime(); },
   v2_bad_table_fails_before_output: badTables,
   v2_report_protocol_and_retained_counts: () => { nullAndV1(); counts(); },

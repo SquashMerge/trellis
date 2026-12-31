@@ -973,6 +973,13 @@ class PackageProjects {
       }
     };
     if (this.links) {
+      // The hook runs for every named symbol, so it looks each path up once (#2111). The answers
+      // can't change here: the checkout is this run's private copy, and the overlay comes later.
+      const known = new Map();
+      const realOnce = (file) => {
+        if (!known.has(file)) known.set(file, real(file));
+        return known.get(file);
+      };
       this.files.FileIndexer.prototype.scipSymbol = function (node) {
         const symbol = symbolOf.call(this, node);
         const project = driver.authoredProject;
@@ -984,9 +991,9 @@ class PackageProjects {
             for (const name of [symbol.value, `${symbol.value}\`<constructor>\`().`]) {
               if (!project.origins.has(name)) project.origins.set(name, new Map());
               const origins = project.origins.get(name);
-              const file = real(source.fileName);
+              const file = realOnce(source.fileName);
               if (!origins.has(file)) origins.set(file, new Set());
-              origins.get(file).add(real(this.sourceFile.fileName));
+              origins.get(file).add(realOnce(this.sourceFile.fileName));
             }
           }
         }

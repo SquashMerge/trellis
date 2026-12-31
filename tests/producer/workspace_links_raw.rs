@@ -274,4 +274,5 @@ protocol_tests!(
     root_fallback_denied_admission,
     scoped_root_fallback_covered_and_uncovered,
     root_fallback_denial_entry_cap,
+    real_paths_are_looked_up_once,
 );
