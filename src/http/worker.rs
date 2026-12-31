@@ -816,16 +816,19 @@ impl DaemonState {
     /// Retention units, one after another while each makes progress. The run ends for a wake, a
     /// stop, a due watcher check, a catch-up due at `semantic_due`, or after `MAINTENANCE_RUN`.
     /// Each unit itself also yields to accepted requests and a waiting publication. Returns
-    /// whether retention had its turn: a unit made progress, or found nothing to do.
-    pub(super) fn run_maintenance_units(&self, semantic_due: Option<Instant>) -> bool {
+    /// `Idle` once nothing is left to do, else whether any unit made progress.
+    pub(super) fn run_maintenance_units(
+        &self,
+        semantic_due: Option<Instant>,
+    ) -> crate::store::MaintenanceOutcome {
         use crate::store::MaintenanceOutcome;
         let started = Instant::now();
-        let mut progress = false;
+        let mut outcome = MaintenanceOutcome::Deferred;
         loop {
             match self.run_maintenance_unit() {
-                MaintenanceOutcome::Progress => progress = true,
-                MaintenanceOutcome::Idle => return true,
-                MaintenanceOutcome::Deferred => return progress,
+                MaintenanceOutcome::Progress => outcome = MaintenanceOutcome::Progress,
+                MaintenanceOutcome::Idle => return MaintenanceOutcome::Idle,
+                MaintenanceOutcome::Deferred => return outcome,
             }
             let next = started.elapsed() < MAINTENANCE_RUN
                 && !self.stop_requested()
@@ -833,7 +836,7 @@ impl DaemonState {
                 && !self.watcher_due()
                 && semantic_due.is_none_or(|due| self.worker_now() < due);
             if !next {
-                return progress;
+                return outcome;
             }
         }
     }
@@ -1420,6 +1423,7 @@ fn worker_loop_with_wait(
     inbox: Arc<WorkerInbox>,
     mut wait: impl FnMut(Option<Instant>),
 ) {
+    use crate::store::MaintenanceOutcome;
     let mut semantic = semantic::SemanticMaintenance::default();
     let mut deadline = weak.upgrade().map(|state| state.worker_now());
     // Since when retention has been due without having its turn.
@@ -1467,6 +1471,12 @@ fn worker_loop_with_wait(
             state.note_state_change();
             return;
         }
+        // The wait counts from when retention became due, also while requests or edits keep it
+        // from running. A deferral moves the due time, but not the start of the wait.
+        let now = state.worker_now();
+        if let Some(late) = Instant::now().checked_duration_since(state.maintenance_due_at()) {
+            retention_waiting.get_or_insert(now.checked_sub(late).unwrap_or(now));
+        }
         deadline = match step {
             Ok(Ok(())) => {
                 // A submitted `gc --run` follows the foreground step (#1316).
@@ -1477,13 +1487,16 @@ fn worker_loop_with_wait(
                 // is due at once.
                 let mut semantic_due = semantic.run_unit(&state, &inbox.shutdown);
                 if state.maintenance_ready() {
-                    let now = state.worker_now();
-                    let since = *retention_waiting.get_or_insert(now);
-                    if !semantic.advanced()
-                        || now.saturating_duration_since(since) >= MAINTENANCE_MAX_WAIT
-                    {
-                        if state.run_maintenance_units(semantic_due) {
-                            retention_waiting = None;
+                    let waited = retention_waiting
+                        .map(|since| state.worker_now().saturating_duration_since(since));
+                    if !semantic.advanced() || waited >= Some(MAINTENANCE_MAX_WAIT) {
+                        match state.run_maintenance_units(semantic_due) {
+                            // More may be due, so the next wait starts now.
+                            MaintenanceOutcome::Progress => {
+                                retention_waiting = Some(state.worker_now());
+                            }
+                            MaintenanceOutcome::Idle => retention_waiting = None,
+                            MaintenanceOutcome::Deferred => {}
                         }
                         // A retention unit is a real selection boundary too.
                         semantic_due = Some(state.worker_now());

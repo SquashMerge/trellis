@@ -473,6 +473,64 @@ mod tests {
         assert!(before > 0, "retention never ran during the catch-up");
     }
 
+    /// The longest wait also counts while a request keeps retention from running: a catch-up
+    /// that starts after it doesn't make retention wait as long again.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn the_longest_wait_counts_while_a_request_runs() {
+        let SemanticBasis {
+            _tmp,
+            store,
+            state,
+            options,
+            source,
+            ..
+        } = semantic_basis();
+        std::fs::write(&source, "function f(){g();} // edit\n").unwrap();
+        state.enqueue_index(&options, None).unwrap();
+        // Retention became due `MAINTENANCE_MAX_WAIT` ago.
+        *state.retention_last_run.lock().unwrap() = Instant::now()
+            - super::super::MAINTENANCE_INTERVAL
+            - super::super::MAINTENANCE_MAX_WAIT;
+        crate::semantic_catchup::set_semantic_step_slice_for_tests(Duration::ZERO);
+        let units = || state.maintenance_telemetry.lock().unwrap().successful_units;
+        let (mut turns, mut requested, mut possible) = (0, true, 0);
+        super::super::worker_loop_with_wait(
+            Arc::downgrade(&state),
+            state.inbox.clone(),
+            |_deadline| {
+                turns += 1;
+                assert!(turns < 10_000, "requested {requested}, possible {possible}");
+                let kept_from_running =
+                    state.step_progress.load(Ordering::Acquire) || state.inbox.wake_pending();
+                state.inbox.wait(Some(Instant::now()));
+                state.await_architecture_idle_for_tests();
+                let pending = store.pending_semantic_target().unwrap().is_some();
+                if requested {
+                    // The request's turn ends with the new revision and its catch-up pending.
+                    assert_eq!(units(), 0);
+                    if pending {
+                        let now = store.retention_now_for_tests();
+                        store.set_retention_clock_for_tests(now, 0);
+                        store.set_retention_clock_for_tests(now + 10_000, 10_000);
+                        store.set_maintenance_unit_budget_for_tests(Duration::ZERO);
+                        requested = false;
+                    }
+                } else if !pending {
+                    state.inbox.shut_down();
+                } else if possible > 0 || !kept_from_running {
+                    possible += 1;
+                    assert_eq!(
+                        units(),
+                        1,
+                        "one unit, on the first turn that allows it, and then a new wait"
+                    );
+                }
+            },
+        );
+        assert!(possible > 1, "the catch-up took several units");
+    }
+
     /// The longest wait counts from when retention became due again, not from an earlier time at
     /// which it found nothing to do.
     #[cfg(feature = "test-support")]
