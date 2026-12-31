@@ -841,7 +841,10 @@ impl GlobalJoinReads for DocumentIndex<'_, '_> {
         reserve: RowReserve<'_>,
     ) -> Result<Vec<(native::DocumentKey, String)>> {
         if let Some(rows) = self.reads.borrow().declarations.get(key) {
-            // The caller's copy is admitted exactly as a fetched result would be.
+            // The caller's copy is counted and admitted as a fetched result's rows would be
+            // (#1747).
+            self.global.ctx.charge(rows.len())?;
+            self.global.ctx.check_cancel()?;
             reserve(sizes::sum(&[
                 std::mem::size_of::<Vec<(native::DocumentKey, String)>>() as u64,
                 (rows.len() as u64)
@@ -898,6 +901,8 @@ impl GlobalJoinReads for DocumentIndex<'_, '_> {
     }
     fn defining_targets(&self, symbol: &str) -> Result<Vec<ClaimTarget>> {
         if let Some(found) = self.reads.borrow().targets.get(symbol) {
+            self.global.ctx.charge(found.len())?;
+            self.global.ctx.check_cancel()?;
             return Ok(found.clone());
         }
         let found = self.global.defining_targets(symbol)?;
@@ -2506,7 +2511,8 @@ mod reservation_tests {
         index.declarations(&key, &mut |_| Ok(())).unwrap();
         let before = used(&ctx);
         index.declarations(&key, &mut |_| Ok(())).unwrap();
-        assert_eq!(used(&ctx), before, "cached once the budget has room");
+        // A step for the copied row, and none for a query.
+        assert_eq!(used(&ctx) - before, 1, "cached once the budget has room");
     }
 
     #[test]

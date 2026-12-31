@@ -70,6 +70,8 @@ pub(super) fn method_target_owner_matches<S: JoinStore, I: DocumentJoinState>(
                 index.type_uses_clone_bytes(&owner.document, name.start, name.end)
             })?;
             let keys = index.type_uses(&owner.document, name.start, name.end)?;
+            // Copied again for every method of the owner (#1747).
+            store.charge(keys.len())?;
             if keys.len() == 1
                 && keys
                     .iter()
@@ -606,6 +608,9 @@ fn direct_base_uses<S: JoinStore, I: DocumentJoinState>(
         .map(|key| store.declarations_with_key(doc, key, operation))
         .transpose()?;
     let mut owner_declarations = owner_rows.unwrap_or_default();
+    // Read again for every relationship of the method, however many share the key or, below,
+    // the place (#1747).
+    store.charge(owner_declarations.len())?;
     owner_declarations.retain(|d| {
         *d.document == *doc
             && d.kind == "type"
@@ -622,7 +627,9 @@ fn direct_base_uses<S: JoinStore, I: DocumentJoinState>(
             store.reserve_operation(operation, || {
                 index.type_uses_clone_bytes(doc, range.start, range.end)
             })?;
-            index.type_uses(doc, range.start, range.end)?
+            let uses = index.type_uses(doc, range.start, range.end)?;
+            store.charge(uses.len())?;
+            uses
         }
         None => BTreeSet::new(),
     };
@@ -675,30 +682,43 @@ fn emit_java_enum_extends<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
     revision_id: &str,
     document_relationships: &[RelationshipRow],
 ) -> Result<()> {
-    // By source symbol, so each enum reads its own and not the whole document's (#1747).
-    let mut enum_bases: BTreeMap<&str, Vec<&RelationshipRow>> = BTreeMap::new();
-    for claim in document_relationships {
-        if let (Some(source), Some(target)) = (&claim.source_symbol, &claim.target_symbol)
-            && target.ends_with("java/lang/Enum#")
-        {
-            enum_bases.entry(source).or_default().push(claim);
-        }
-    }
     let mut operation = store.operation()?;
+    // The document's relationships to `Enum`, by source symbol and in their order: read once,
+    // not once for each enum (#1747).
+    let bases = || {
+        document_relationships.iter().filter(|claim| {
+            claim.source_symbol.is_some()
+                && claim
+                    .target_symbol
+                    .as_deref()
+                    .is_some_and(|symbol| symbol.ends_with("java/lang/Enum#"))
+        })
+    };
+    store.charge(document_relationships.len())?;
+    let count = bases().count();
+    // The list, and as much again for the stable sort.
+    store.reserve_operation(&mut operation, || {
+        Ok((2 * count * std::mem::size_of::<&RelationshipRow>()) as u64)
+    })?;
+    let mut enum_bases = Vec::with_capacity(count);
+    enum_bases.extend(bases());
+    enum_bases.sort_by_key(|claim| claim.source_symbol.as_deref());
     let document_types: Vec<_> = store
         .document_declarations(doc, &mut operation)?
         .into_iter()
         .filter(|d| d.kind == "type")
         .collect();
+    let Ok(source) = std::str::from_utf8(bytes) else {
+        return Ok(());
+    };
     for declaration in document_types.iter().filter(|d| {
-        std::str::from_utf8(bytes).ok().is_some_and(|source| {
-            d.name_range
-                .as_ref()
-                .and_then(|r| source.get(..r.start))
-                .and_then(|prefix| prefix.rsplit(['{', '}', ';']).next())
-                .is_some_and(|prefix| prefix.split_whitespace().last() == Some("enum"))
-        })
+        d.name_range
+            .as_ref()
+            .and_then(|r| source.get(..r.start))
+            .and_then(|prefix| prefix.rsplit(['{', '}', ';']).next())
+            .is_some_and(|prefix| prefix.split_whitespace().last() == Some("enum"))
     }) {
+        store.charge(1)?;
         let mut enum_operation = store.operation()?;
         let Some(name) = &declaration.name_range else {
             continue;
@@ -717,7 +737,13 @@ fn emit_java_enum_extends<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
         {
             continue;
         }
-        for &claim in enum_bases.get(source_symbol.as_str()).into_iter().flatten() {
+        let source_symbol = Some(source_symbol.as_str());
+        let first =
+            enum_bases.partition_point(|claim| claim.source_symbol.as_deref() < source_symbol);
+        for claim in enum_bases[first..]
+            .iter()
+            .take_while(|claim| claim.source_symbol.as_deref() == source_symbol)
+        {
             let key = claim.target_symbol.as_deref().unwrap();
             let mut output_operation = store.operation()?;
             store.reserve_operation(&mut output_operation, || {
