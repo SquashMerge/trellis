@@ -101,11 +101,11 @@ impl Unindexed {
             return false;
         };
         let root = &self.roots[1];
-        // Another folder may have taken the checkout's place.
+        // Another folder may have taken the checkout's place, or a link to it may lead elsewhere.
         let walked_root = self.walked.get(Path::new(""));
-        if !fs::symlink_metadata(root)
-            .is_ok_and(|meta| walked_root == Some(&(meta.dev(), meta.ino())))
-        {
+        if !self.roots.iter().all(|root| {
+            fs::metadata(root).is_ok_and(|meta| walked_root == Some(&(meta.dev(), meta.ino())))
+        }) {
             return false;
         }
         let mut current = PathBuf::new();

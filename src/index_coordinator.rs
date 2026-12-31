@@ -889,6 +889,16 @@ impl WatcherWork {
         self.watch.submit_event(event);
     }
 
+    /// Learn of each native event once this watcher has counted or dropped it.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn report_judged_events_for_tests(
+        &self,
+        judged: std::sync::mpsc::Sender<Vec<std::path::PathBuf>>,
+    ) {
+        self.watch.report_judged_for_tests(judged);
+    }
+
     /// Model a watcher that lost its event channel without modifying the
     /// workspace capture or publication path. The periodic full inventory
     /// must still discover changes to source and previously absent inputs.

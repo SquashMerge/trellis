@@ -261,6 +261,14 @@ fn another_folder_in_the_place_of_a_linked_checkout_counts() {
         f.root = base.join(root);
         assert!(f.counts(EDIT, &["cache/deep/entry.js"]), "{root}");
     }
+
+    // The link leads elsewhere, and the old folder is still there.
+    let (mut f, base) = linked_fixture("real");
+    fs::create_dir_all(base.join("other/checkout")).unwrap();
+    fs::remove_file(base.join("link")).unwrap();
+    std::os::unix::fs::symlink(base.join("other"), base.join("link")).unwrap();
+    f.root = base.join("real/checkout");
+    assert!(f.counts(EDIT, &["cache/deep/entry.js"]), "another target");
 }
 
 #[test]
@@ -379,6 +387,46 @@ fn a_read_error_in_an_ignored_folder_still_degrades_the_watcher() {
     f.watch.submit_event(denied("cache/deep"));
     f.watch.drain();
     assert!(f.watch.degraded);
+}
+
+/// A drain that sees a new generation also sees the change behind it, so an attempt that this
+/// stops can say why. The change is held between the two steps; the drain waits for it.
+#[test]
+fn an_attempt_knows_the_change_that_stops_it() {
+    let mut f = fixture();
+    let start = f.watch.drain().generation;
+    f.watch.begin_attempt(start);
+    let backstop = crate::testing::HANG_BACKSTOP;
+    let (paused_tx, paused) = std::sync::mpsc::channel();
+    let (resume_tx, resume) = std::sync::mpsc::channel::<()>();
+    let callback = Arc::clone(&f.watch.callback);
+    let event = Ok(f.event(EDIT, &["src/a.ts"]));
+    let delivering = std::thread::spawn(move || {
+        super::super::PAUSE_ACCEPT.set(Some(Box::new(move || {
+            paused_tx.send(()).unwrap();
+            let _ = resume.recv();
+        })));
+        callback(event);
+    });
+    paused.recv_timeout(backstop).expect("never counted");
+
+    // The drain either waits for the callback, or has already returned.
+    let (drained_tx, drained) = std::sync::mpsc::channel();
+    let waiting_tx = drained_tx.clone();
+    *f.watch.ingress_waiting.lock().unwrap() = Some(Box::new(move || {
+        let _ = waiting_tx.send(());
+    }));
+    let draining = std::thread::spawn(move || {
+        let batch = f.watch.drain();
+        let _ = drained_tx.send(());
+        (f, batch.generation)
+    });
+    drained.recv_timeout(backstop).expect("the drain hangs");
+    resume_tx.send(()).unwrap();
+    delivering.join().unwrap();
+    let (f, generation) = draining.join().unwrap();
+    assert!(generation > start, "the change didn't count");
+    assert!(f.watch.stopped_by(&f.unindexed()).is_some());
 }
 
 /// A change between the comparison and the installation, or between judging an event and

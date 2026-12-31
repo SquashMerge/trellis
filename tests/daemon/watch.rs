@@ -1405,10 +1405,10 @@ fn a_new_left_out_folder_stops_indexing_once() {
 }
 
 /// #2099, with the operating system's own events: an edit is published while something keeps
-/// writing new files into a hidden folder. Each attempt sees such an event before it goes on.
+/// writing new files into a hidden folder. In each attempt the watcher itself has judged such an
+/// event before the attempt goes on.
 #[test]
 fn an_edit_is_published_while_a_hidden_folder_is_written() {
-    use notify::{RecursiveMode, Watcher};
     let state = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path();
@@ -1426,14 +1426,8 @@ fn an_edit_is_published_while_a_hidden_folder_is_written() {
             .unwrap()
     });
 
-    let (seen, events) = std::sync::mpsc::channel();
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        let _ = seen.send(event);
-    })
-    .unwrap();
-    watcher
-        .watch(&root.join(".cache"), RecursiveMode::Recursive)
-        .unwrap();
+    let (judged, events) = std::sync::mpsc::channel();
+    work.report_judged_events_for_tests(judged);
     fs::write(root.join("a.js"), "function after() {}\n").unwrap();
     let mut files = 0;
     trellis::testing::wait_until("the edit is published", || {
@@ -1442,11 +1436,10 @@ fn an_edit_is_published_while_a_hidden_folder_is_written() {
             let name = format!("f{files}.js");
             fs::write(root.join(".cache").join(&name), "function f() {}\n").unwrap();
             loop {
-                let event = events
+                let paths = events
                     .recv_timeout(trellis::testing::HANG_BACKSTOP)
-                    .unwrap()
                     .unwrap();
-                if event.paths.iter().any(|path| path.ends_with(&name)) {
+                if paths.iter().any(|path| path.ends_with(&name)) {
                     break;
                 }
             }
