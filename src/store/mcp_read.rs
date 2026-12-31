@@ -6595,6 +6595,115 @@ pub(crate) mod explore_semantic_tests {
         );
     }
 
+    /// How many SQLite instructions `read` runs on `db`.
+    fn instructions(db: &rusqlite::Connection, read: impl FnOnce()) -> usize {
+        use std::cell::Cell;
+        unsafe extern "C" fn count(ran: *mut std::ffi::c_void) -> libc::c_int {
+            // SAFETY: `ran` below outlives its registration.
+            let ran = unsafe { &*(ran as *const Cell<usize>) };
+            ran.set(ran.get() + 1);
+            0
+        }
+        let ran = Cell::new(0_usize);
+        let counter = std::ptr::from_ref(&ran).cast_mut().cast();
+        // SAFETY: only this thread uses the connection, and nothing runs on it after a panic here.
+        let handle = unsafe { db.handle() };
+        unsafe { rusqlite::ffi::sqlite3_progress_handler(handle, 1, Some(count), counter) };
+        read();
+        unsafe { rusqlite::ffi::sqlite3_progress_handler(handle, 0, None, std::ptr::null_mut()) };
+        ran.get()
+    }
+
+    /// #2065: reading the evidence of a caller takes as much work in a revision of many files as
+    /// in one of a few.
+    #[test]
+    fn a_callers_evidence_takes_the_same_work_among_more_files() {
+        let work = |others: usize| {
+            let mut files = vec![
+                ("defs/target.rs".to_owned(), "fn Target() {}\n"),
+                ("src/first.rs".to_owned(), "fn A() { Target(); }\n"),
+                ("src/second.rs".to_owned(), "fn B() { Target(); }\n"),
+            ];
+            files.extend((0..others).map(|n| (format!("src/other_{n}.rs"), "fn O() {}\n")));
+            let files: Vec<_> = files.iter().map(|(path, text)| (&**path, *text)).collect();
+            let fixture = PublishedFixture::new(
+                &files,
+                &[
+                    ("src/first.rs", "defs/target.rs"),
+                    ("src/second.rs", "defs/target.rs"),
+                ],
+            );
+            let read = fixture.store.evidence_response().unwrap();
+            let selected = read.selected(None).unwrap();
+            let mut reader = crate::store::semantic_display::SemanticCalls::new(
+                &read.db,
+                &selected,
+                Some(PRODUCER),
+            )
+            .unwrap();
+            let [first, second] = &fixture.native.calls[..] else {
+                panic!("two calls");
+            };
+            // The first call also finds the target, once for all of its callers (#1822).
+            reader.call(first).unwrap();
+            instructions(&read.db, || {
+                assert!(reader.call(second).unwrap().unwrap().target_id.is_some());
+            })
+        };
+        assert_eq!(work(4), work(60));
+    }
+
+    /// #2065: what a file's evidence says as a whole is read once for the calls in a row there,
+    /// and never used for another file.
+    #[test]
+    fn calls_in_a_row_read_their_files_evidence_once() {
+        let fixture = PublishedFixture::new(
+            &[
+                ("defs/target.rs", "fn Target() {}\n"),
+                (
+                    "src/a.rs",
+                    "fn A() { Target(); }\nfn B() { Target(); }\nfn C() { Target(); }\n",
+                ),
+                ("src/d.rs", "fn D() { Target(); }\n"),
+            ],
+            &[
+                ("src/a.rs", "defs/target.rs"),
+                ("src/d.rs", "defs/target.rs"),
+            ],
+        );
+        fixture.set_freshness("src/d.rs", "possiblyStale");
+        let read = fixture.store.evidence_response().unwrap();
+        let selected = read.selected(None).unwrap();
+        let reader = || {
+            crate::store::semantic_display::SemanticCalls::new(&read.db, &selected, Some(PRODUCER))
+                .unwrap()
+        };
+        let calls = |path: &str| {
+            let calls = fixture.native.calls.iter();
+            calls
+                .filter(|call| call.document.path == path)
+                .collect::<Vec<_>>()
+        };
+        let (three, one) = (calls("src/a.rs"), calls("src/d.rs"));
+        let ([a, b, c], [d]) = (&three[..], &one[..]) else {
+            panic!("three calls and one");
+        };
+        let mut shared = reader();
+        let mut work = Vec::new();
+        for call in [a, b, d, c] {
+            let mut bound = None;
+            work.push(instructions(&read.db, || {
+                bound = shared.call(call).unwrap()
+            }));
+            assert_eq!(
+                format!("{bound:?}"),
+                format!("{:?}", reader().call(call).unwrap())
+            );
+        }
+        // `c` comes after another file, so its file is read again.
+        assert!(work[1] * 2 < work[3], "{work:?}");
+    }
+
     /// #1638: the external-target shortcut keeps the per-call reader's typed corruption
     /// checks. A damaged stored scheme, a negative join range, a proof whose raw-proof link is
     /// broken, a gap in the basis's lookup-dependency ordinals or in the tuple's coverage-role
