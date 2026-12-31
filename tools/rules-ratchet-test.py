@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, call, patch
 
 SPEC = importlib.util.spec_from_file_location(
     "rules_ratchet", Path(__file__).with_name("rules-ratchet.py"))
@@ -1530,6 +1531,123 @@ class DeadlineRetry(unittest.TestCase):
         with self.assertRaisesRegex(RR.Failed, "deadline_exceeded"):
             RR.rules_check(stub)
         self.assertEqual(len(stub.calls), RR.RULES_ATTEMPTS)
+
+
+class CatchUpRetry(unittest.TestCase):
+    def setUp(self):
+        self.now = 1000
+        self.clock = Mock()
+        self.clock.monotonic.side_effect = lambda: self.now
+        self.clock.sleep.side_effect = self.advance
+        clock_patch = patch.object(RR, "time", self.clock)
+        clock_patch.start()
+        self.addCleanup(clock_patch.stop)
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def reply(self, *instances, catching_up=False, partial=False, older_basis=0):
+        measured = {**payload(*instances), "partial": partial,
+                    "semanticDocumentStatus": {"olderBasis": older_basis, "catchingUp": 0,
+                                               "needsReimport": 0}}
+        return done(0, json.dumps({"catchingUp": catching_up, "payload": measured}))
+
+    def trellis(self, *replies):
+        replies = iter(replies)
+        trellis = Mock(spec=RR.Trellis)
+        daemon = trellis.start_daemon.return_value
+        daemon.poll.return_value = None
+        daemon.returncode = 0
+        trellis.run.side_effect = lambda *args, **_: (
+            next(replies) if args == ("rules", "check") else done(0))
+        producers = [{"name": name, "state": "ready"} for name, _ in RR.PRODUCERS]
+        trellis.json.side_effect = lambda _, action, *args: {
+            "doctor": {"producers": producers},
+            "plan": {"planSha256": "test-plan"},
+            "run": {"outcome": "imported"},
+        }[action]
+        return trellis
+
+    def reads(self, trellis):
+        return [read for read in trellis.run.call_args_list if read.args == ("rules", "check")]
+
+    def run_main(self, trellis, *args):
+        argv = ["rules-ratchet.py", "--binary", "/unused", *args]
+        with patch.object(RR, "Trellis", return_value=trellis), \
+                patch.object(RR, "signal"), patch.object(RR.Signals, "cleaning", False), \
+                patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            return RR.main(), out.getvalue(), err.getvalue()
+
+    def test_catch_up_then_compare_only_the_fresh_reply(self):
+        catching = self.reply(catching_up=True)
+        fresh = self.reply(*TREE)
+        trellis = self.trellis(catching, catching, fresh)
+        with tempfile.TemporaryDirectory() as directory:
+            record = Path(directory) / "record.json"
+            saved = Path(directory) / "saved.json"
+            RR.write_record(record, RR.summarize(payload(*TREE))[0])
+            code, out, err = self.run_main(trellis, "--record", str(record),
+                                          "--save-payload", str(saved))
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn("rules ratchet: deviatingPairs 1", out)
+            self.assertEqual(json.loads(saved.read_text()), json.loads(fresh.stdout)["payload"])
+        self.assertEqual(self.clock.sleep.call_args_list, [call(5), call(5)])
+        self.assertEqual(len(self.reads(trellis)), 3)
+
+    def test_repeated_catch_up_exhausts_one_budget_without_recording(self):
+        trellis = self.trellis(*[self.reply(catching_up=True)] * 120)
+        with tempfile.TemporaryDirectory() as directory:
+            record = Path(directory) / "record.json"
+            saved = Path(directory) / "saved.json"
+            RR.write_record(record, RR.summarize(payload(*TREE))[0])
+            before = record.read_bytes()
+            code, _, err = self.run_main(trellis, "--update", "--record", str(record),
+                                        "--save-payload", str(saved))
+            self.assertEqual(code, 3)
+            self.assertIn("not measured: rules check did not run on fresh, whole evidence: "
+                          "catchingUp True, partial False, {}", err)
+            self.assertEqual(record.read_bytes(), before)
+            self.assertFalse(saved.exists())
+        self.assertEqual(self.now, 1600)
+        self.assertEqual(len(self.reads(trellis)), 120)
+
+    def test_rules_deadline_retries_share_the_catch_up_budget(self):
+        trellis = self.trellis()
+
+        def run(*args, timeout=None):
+            if args == ("status",):
+                return done(0)
+            if timeout is None:
+                return self.reply(catching_up=True)
+            if timeout == 595:
+                self.advance(30)
+                return DeadlineRetry.DEADLINE
+            self.assertEqual(timeout, 565)
+            self.advance(timeout)
+            return done(-9)
+
+        trellis.run.side_effect = run
+        with self.assertRaisesRegex(RR.Failed, "did not run on fresh, whole evidence"):
+            RR.measure(trellis, trellis.start_daemon.return_value)
+        self.assertEqual(self.reads(trellis), [call("rules", "check", timeout=limit)
+                                               for limit in (None, 595, 565)])
+        self.clock.sleep.assert_called_once_with(5)
+        self.assertEqual(self.now, 1600)
+
+    def test_partial_or_stale_reply_fails_immediately(self):
+        catching = self.reply(catching_up=True)
+        for evidence in ({"partial": True}, {"older_basis": 1}):
+            for earlier in ((), (catching,)):
+                for catching_up in (False, True):
+                    with self.subTest(evidence=evidence, retries=len(earlier), catching_up=catching_up):
+                        self.clock.sleep.reset_mock()
+                        bad = self.reply(catching_up=catching_up, **evidence)
+                        trellis = self.trellis(*earlier, bad)
+                        with self.assertRaisesRegex(RR.Failed, "did not run on fresh, whole evidence"):
+                            RR.measure(trellis, trellis.start_daemon.return_value)
+                        self.assertEqual(self.clock.sleep.call_args_list, [call(5)] * len(earlier))
+                        self.assertEqual(len(self.reads(trellis)), len(earlier) + 1)
 
 
 class ShutDown(unittest.TestCase):
