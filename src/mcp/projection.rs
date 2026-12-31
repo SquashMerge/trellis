@@ -950,6 +950,7 @@ fn project_outgoing(
         },
         constructor_calls: false,
         exported_in_value: false,
+        mostly_uses: None,
         page: section.page,
         producer_calls: section.producer_calls,
     };
@@ -1217,6 +1218,7 @@ fn project_incoming(
         },
         constructor_calls: result.targets.unsearched,
         exported_in_value: result.targets.exported_in_value,
+        mostly_uses: result.targets.mostly_uses,
         page: section.page,
         producer_calls: section.producer_calls,
     };

@@ -67,7 +67,8 @@ pub(super) enum Rows {
         /// syntax ID (#1671).
         keys: BTreeMap<String, String>,
         references: McpReferenceRelation,
-        /// #1966: the function's uses that its callers by name leave out; `None` for another target.
+        /// #1966, #2116: the target's uses that its callers by name leave out; `None` for one
+        /// without a name.
         uses: Option<Box<McpUses>>,
     },
     Outgoing {
@@ -394,10 +395,9 @@ fn reference_labels(meta: &Value, semantic: bool) -> Result<Value> {
 fn mark_rows(rows: &mut [Value], meta: &Value) {
     use projection::completeness::{NATIVE_CALLS, list_marker, mark_first};
     for direction in ["incoming", "outgoing"] {
-        if let Some(marker) = list_marker(
-            &meta["native"][direction]["completeness"],
-            Some(NATIVE_CALLS),
-        ) {
+        let completeness = &meta["native"][direction]["completeness"];
+        let scope = completeness["scope"].as_str().unwrap_or(NATIVE_CALLS);
+        if let Some(marker) = list_marker(completeness, Some(scope)) {
             let tag = if direction == "incoming" {
                 "incoming_call"
             } else {
@@ -561,7 +561,9 @@ fn append_uses(
             .zip(end.checked_sub(uses.offset))
             .and_then(|(start, end)| uses.rows.get(start..end))
             .context("store_unavailable: uses outside the read window")?;
-        let everywhere = !uses.only_declared
+        // #2116: the label says which body runs, so nothing else than these has it.
+        let everywhere = matches!(&*target.kind, "function" | "method" | "constructor")
+            && !uses.only_declared
             && crate::semantic_import::runs_one_body(target, uses.container.as_ref());
         let [own, other] = uses.constant;
         let one_body = |found: &crate::store::mcp_read::McpUse| {

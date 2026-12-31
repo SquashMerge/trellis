@@ -2,7 +2,7 @@
 use super::*;
 
 mod call_targets;
-pub use call_targets::CallTargets;
+pub use call_targets::{CallTargets, OtherUses};
 use call_targets::{NewCall, new_call};
 mod own_declarations;
 mod target_keys;
