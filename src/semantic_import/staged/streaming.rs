@@ -26,14 +26,17 @@ fn eligible(sql: &str, owner: &str, filtered: bool) -> String {
     }
 }
 
+/// Whether a row counts, as a column: a lookup charges the rows it leaves out too (#1747).
+fn counts(owner: &str, filtered: bool) -> String {
+    eligible("1", owner, filtered)
+}
+
 fn definitions_sql(filtered: bool) -> String {
-    eligible(
-        &format!(
-            "SELECT s.language, s.path, g.syntax_id FROM g_definitions g JOIN sources s ON s.ord=g.owner_doc \
-             WHERE g.side=?1 AND g.symbol=?2 AND g.local_doc={LOCAL_DOC} AND g.common_compatible=1"
-        ),
-        "g.owner_doc",
-        filtered,
+    format!(
+        "SELECT s.language, s.path, g.syntax_id, g.common_compatible=1 AND {} \
+         FROM g_definitions g JOIN sources s ON s.ord=g.owner_doc \
+         WHERE g.side=?1 AND g.symbol=?2 AND g.local_doc={LOCAL_DOC}",
+        counts("g.owner_doc", filtered)
     )
 }
 
@@ -58,14 +61,9 @@ fn methods_sql(target: bool, filtered: bool) -> String {
         "owner_doc=(SELECT ord FROM sources WHERE language=?3 AND path=?4)".to_owned()
     };
     format!(
-        "{} ORDER BY ord",
-        eligible(
-            &format!(
-                "SELECT body,body_bytes,decoded_bytes FROM g_methods WHERE side=?1 AND symbol=?2 AND {key}"
-            ),
-            "owner_doc",
-            filtered,
-        )
+        "SELECT body,body_bytes,decoded_bytes,{} FROM g_methods \
+         WHERE side=?1 AND symbol=?2 AND {key} ORDER BY ord",
+        counts("owner_doc", filtered)
     )
 }
 
@@ -188,7 +186,8 @@ impl<'a> CompletedGlobal<'a> {
         Self::new(self.ctx, self.side, true, &self.source_set_id)
     }
 
-    /// One query over the matching methods; each row is charged and admitted before decode.
+    /// One query over the matching methods, up to the second that counts; each row is charged,
+    /// a long one by its size, and admitted before decode.
     fn methods(
         &self,
         document: &native::DocumentKey,
@@ -209,7 +208,12 @@ impl<'a> CompletedGlobal<'a> {
         reserve(std::mem::size_of::<Vec<MethodSummary>>() as u64)?;
         while let Some(row) = rows.next()? {
             self.ctx.charge(1)?;
+            self.ctx.check_cancel()?;
+            if !row.get::<_, bool>(3)? {
+                continue;
+            }
             let body_bytes = u64::try_from(row.get::<_, i64>(1)?)?;
+            self.ctx.charge(usize::try_from(body_bytes / 1024)?)?;
             let decoded = u64::try_from(row.get::<_, i64>(2)?)?
                 .checked_sub(std::mem::size_of::<MethodSummary>() as u64)
                 .context("corrupt staged method size")?;
@@ -228,6 +232,9 @@ impl<'a> CompletedGlobal<'a> {
                 let _scratch = self.ctx.live.reserve(scratch)?;
                 Ok(serde_json::from_slice(row.get_ref(0)?.as_bytes()?)?)
             })?;
+            if result.len() == 2 {
+                break;
+            }
         }
         Ok(result)
     }
@@ -255,6 +262,10 @@ impl GlobalJoinReads for CompletedGlobal<'_> {
         reserve(std::mem::size_of::<Vec<(native::DocumentKey, String)>>() as u64)?;
         while let Some(row) = rows.next()? {
             self.ctx.charge(1)?;
+            self.ctx.check_cancel()?;
+            if !row.get::<_, bool>(3)? {
+                continue;
+            }
             let bytes = sizes::sum(&[
                 self.source_set_id.len() as u64,
                 row.get_ref(0)?.as_str()?.len() as u64,
@@ -1013,6 +1024,20 @@ impl DocumentJoinState for DocumentIndex<'_, '_> {
         #[cfg(feature = "test-support")]
         crate::semantic_import::work::note_copied_symbols(symbols.len());
         Ok(symbols)
+    }
+    fn single_type_use(
+        &self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
+    ) -> Result<Option<&str>> {
+        self.check_document(&document.language, &document.path)?;
+        Ok(self
+            .type_uses
+            .get(&(start, end))
+            .filter(|symbols| symbols.len() == 1)
+            .and_then(|symbols| symbols.first())
+            .map(String::as_str))
     }
     fn only_type_use(
         &self,
@@ -1875,6 +1900,12 @@ mod reservation_tests {
             )
             .unwrap();
         }
+        // More than one is never told apart, so a third is neither read nor charged (#1747).
+        conn.execute(
+            "INSERT INTO g_methods VALUES(2,0,'pkg Té#',-1,0,'not read',8,8)",
+            [],
+        )
+        .unwrap();
         let ctx = row_context(&conn, BatchLimits::PRODUCTION);
         let global = local_global(&ctx);
         let document = first.method.document.clone();
@@ -2093,14 +2124,18 @@ mod reservation_tests {
                 .target_methods(&document, "pkg S#", &mut |_| Ok(()))
                 .unwrap()
                 .len(),
-            3
+            2,
+            "no more than two are read"
         );
+        let before = ctx.budget.borrow().used();
         assert_eq!(
             view.target_methods(&document, "pkg S#", &mut |_| Ok(()))
                 .unwrap()
                 .len(),
             1
         );
+        // The query and the three rows, two of them left out (#1747).
+        assert_eq!(ctx.budget.borrow().used() - before, 4);
         // Presence is the claims' own: all of them captured, the eligible ones in the view.
         assert_eq!(captured.presence("pkg D#", None).unwrap(), (true, true));
         assert_eq!(view.presence("pkg D#", None).unwrap(), (false, false));

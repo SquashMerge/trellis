@@ -2,7 +2,7 @@
 //! store never meters, so these run it behind a store that records every reservation and can
 //! run out at a chosen one, as the staged store's live budget does.
 use super::super::{
-    join_store::{Bytes, JoinFacts, ProofRef},
+    join_store::{Bytes, GlobalJoinReads, JoinFacts, ProofRef},
     memory::MemoryJoinIndex,
     *,
 };
@@ -543,5 +543,43 @@ fn many_enums_among_many_relationships_add_steps_in_proportion() {
     // At least every relationship is read once, and four times the file costs about four times
     // as much; a scan for each enum would cost sixteen times as much.
     assert!(few >= 20 * 5, "{few} steps");
+    assert!(many <= 5 * few, "{few} steps, then {many}");
+}
+
+/// #1747: one method can have many relationships, and its class's base many names. What is
+/// read for a relationship doesn't grow with either.
+#[test]
+fn many_relationships_of_one_method_add_steps_in_proportion() {
+    let steps = |many: usize| {
+        let source = "class B { void m() {} } class C extends B { void m() {} }";
+        let (c, method) = ("scip-java pkg C#", "scip-java pkg C#m().");
+        let mut facts = vec![
+            occurrence(source.find("C ").unwrap(), "C", c, 1),
+            occurrence(source.rfind("m()").unwrap(), "m", method, 1),
+            information(c, 7),
+            information(method, 26),
+        ];
+        for n in 0..many {
+            let base = format!("scip-java pkg B{n}#");
+            facts.push(occurrence(source.rfind("B ").unwrap(), "B", &base, 8));
+            facts.push(relationship(method, &format!("{base}m().")));
+        }
+        with_store(&java_document(source, facts), 1, |memory| {
+            let mut index = build_join_index(1, memory).unwrap();
+            discover_join_methods(memory, &mut index).unwrap();
+            discover_relationship_claims(memory, &mut index).unwrap();
+            let document = memory.documents().next().unwrap().unwrap();
+            let methods = index.source_methods(&document, method, &mut |_| Ok(()));
+            assert_eq!(methods.unwrap().len(), 1, "the relationships have a method");
+            let store = Metered::new(memory, None);
+            let mut sink = MemoryJoinSink::default();
+            emit_type_relationships(&store, &index, &mut sink).unwrap();
+            // Which of the names the base has isn't known.
+            assert!(sink.into_facts().type_relationships.is_empty());
+            store.steps.get()
+        })
+    };
+    let (few, many) = (steps(20), steps(80));
+    assert!(few >= 20, "{few} steps");
     assert!(many <= 5 * few, "{few} steps, then {many}");
 }

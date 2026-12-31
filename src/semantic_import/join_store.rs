@@ -305,6 +305,8 @@ pub(super) trait GlobalJoinReads {
     /// The Cargo targets in which `symbol` is present, as `(crate root, library package)`
     /// (#394).
     fn defining_targets(&self, symbol: &str) -> Result<Vec<ClaimTarget>>;
+    /// The measured methods `symbol` names in `document`, and below the ones a relationship to
+    /// `symbol` means: two at most, because more than one is never told apart (#1747).
     fn source_methods(
         &self,
         document: &native::DocumentKey,
@@ -360,6 +362,14 @@ pub(super) trait DocumentJoinState: GlobalJoinReads {
         start: usize,
         end: usize,
     ) -> Result<BTreeSet<String>>;
+    /// The one symbol used at the place; `None` for none or several. Copies nothing: every
+    /// relationship of a method asks (#1747).
+    fn single_type_use(
+        &self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
+    ) -> Result<Option<&str>>;
     /// Whether `symbol` is the only one used at the place. Copies nothing: every use at the place
     /// asks (#1979).
     fn only_type_use(

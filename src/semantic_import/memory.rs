@@ -586,8 +586,11 @@ impl GlobalJoinReads for MemoryJoinIndex {
         Ok(self
             .source_methods
             .get(&(document.clone(), symbol.to_owned()))
+            .into_iter()
+            .flatten()
+            .take(2)
             .cloned()
-            .unwrap_or_default())
+            .collect())
     }
 
     fn target_methods(
@@ -602,8 +605,11 @@ impl GlobalJoinReads for MemoryJoinIndex {
                 document.source_set_id.clone(),
                 super::scoped_key(symbol, document),
             ))
+            .into_iter()
+            .flatten()
+            .take(2)
             .cloned()
-            .unwrap_or_default())
+            .collect())
     }
 }
 
@@ -634,6 +640,20 @@ impl DocumentJoinState for MemoryJoinIndex {
             .get(&(document.clone(), start, end))
             .cloned()
             .unwrap_or_default())
+    }
+
+    fn single_type_use(
+        &self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
+    ) -> Result<Option<&str>> {
+        Ok(self
+            .type_uses
+            .get(&(document.clone(), start, end))
+            .filter(|symbols| symbols.len() == 1)
+            .and_then(|symbols| symbols.first())
+            .map(String::as_str))
     }
 
     fn only_type_use(
