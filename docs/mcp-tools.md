@@ -265,7 +265,7 @@ Every error says whether it is `retryable`; follow that field first.
 
 | Error code | Meaning | What to do next |
 | --- | --- | --- |
-| `index_not_ready` | Checkout has no published snapshot yet. Calling `target: ".", kind: "workspace"` activates indexing and includes `indexState` and `progress`. | Wait a few seconds and retry if `retryable: true`. For other targets on a cold checkout, call `{target: ".", kind: "workspace"}` first. |
+| `index_not_ready` | No usable index yet; the call has started one. `indexState` says whether it is a first index (`indexing`) or an existing one being brought up to date (`reconciling`); `progress` is often null. | Wait a few seconds and repeat the same call. If it had an `expectedBasis` from before, leave that out. |
 | `not_found` | Target literal matched zero indexed entities (or unknown rule/endpoint instance). | Inspect `candidates` in the error (at most five suggestions `{kind, target, label?}`, never a match) or run `trellis_search`. |
 | `revision_conflict` | Index moved past `expectedBasis`, or `.trellis/rules.toml` changed for an endpoint `instance`. | Restart the multi-page read from offset `0` using `currentBasis` (or omit `expectedBasis`). |
 | `building` | Architecture core is still building (`retryable: true`, includes `progress` and `retryAfterMs`). | Wait `retryAfterMs` and retry, or request only aspects that do not need the architecture core. (With an explicit `kind`, and `structure` requested beside other aspects, the message names those that are ready.) Without a `kind`, a bare name waits: if the target is a declaration, `kind: "symbol"` avoids the wait (#1939). |
@@ -274,9 +274,10 @@ Every error says whether it is `retryable`; follow that field first.
 | `bounded_work` / `response_too_large` | The question needs more work, or a larger answer, than is allowed. Not retryable as asked. | Narrow with `paths` or request a single aspect. |
 | `deadline_exceeded` | The 5 s call deadline passed (`retryable: true`). | Retry; if it repeats, narrow as above. |
 | `unsupported_target` | Explore can't take this spelling of a target. | Use the `alternative` `{kind, target}` in the error, if present. |
-| `store_unavailable` | The index or another store can't be read. | Retry only if `retryable: true` (a failed architecture build that will be tried again). Otherwise tell the user to run `trellis status`. |
+| `store_unavailable` | The index or another store can't be read or created, or building the index keeps failing; in that last case the message names the reason. | Retry only if `retryable: true` (a failed architecture build that will be tried again). Otherwise tell the user to run `trellis status`. |
 | `root_changed` | The checkout's folder was replaced. | Check that the checkout is still at that path, then reconnect the server. |
-| `rebuild_in_progress` / `daemon_stopping` / `daemon_unavailable` / `too_many_requests` / `checkout_capacity` | The daemon is busy, restarting, or full (`retryable: true`). | Retry briefly. |
+| `rebuild_in_progress` | A large index is being written (`retryable: true`). On a large repository this can take half a minute, also after `index_not_ready`. | Wait a few seconds and repeat the same call. |
+| `daemon_stopping` / `daemon_unavailable` / `too_many_requests` / `checkout_capacity` | The daemon is busy, restarting, or full (`retryable: true`). | Retry briefly. |
 | `invalid_request` | Bad argument combination (such as `offset` with multiple aspects, `metric` without `metrics`, or malformed prospective path). | Fix the arguments per the schema above. |
 
 ---
@@ -387,7 +388,8 @@ Answer (`structuredContent`, or `content[0].text` with `--text-results`):
 - `invalid_request`: query out of length bounds, `role` combined with `match: "name"`, or invalid `match`. Adjust parameters and retry.
 - `not_found`: unknown `app`. Call `trellis_explore {target: ".", kind: "workspace", aspects: ["declaration"]}` to list valid app names and manifests.
 - `building` / `invalid_rules` / `bounded_work`: only when filtering by `app`; retry after `retryAfterMs` on `building`, or drop `app`.
-- `index_not_ready` / `revision_conflict` / `deadline_exceeded`: activate workspace via `trellis_explore` or retry at `currentBasis`.
+- `index_not_ready` / `deadline_exceeded`: wait a few seconds and repeat the call.
+- `revision_conflict`: repeat it at `currentBasis`, or without `expectedBasis`.
 
 ---
 

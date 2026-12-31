@@ -1744,9 +1744,62 @@
             "error": {
               "additionalProperties": false,
               "else": {
-                "properties": {
-                  "progress": false,
-                  "retryAfterMs": false
+                "else": {
+                  "properties": {
+                    "progress": false,
+                    "retryAfterMs": false
+                  }
+                },
+                "if": {
+                  "required": [
+                    "indexState"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "code": {
+                      "const": "index_not_ready"
+                    },
+                    "currentBasis": {
+                      "const": null
+                    },
+                    "currentContentHash": {
+                      "const": null
+                    },
+                    "progress": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "completed": {
+                          "$ref": "#/$defs/UInt"
+                        },
+                        "total": {
+                          "anyOf": [
+                            {
+                              "$ref": "#/$defs/UInt"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "completed",
+                        "total"
+                      ],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "retryAfterMs": false,
+                    "retryable": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "progress"
+                  ]
                 }
               },
               "if": {
@@ -1837,42 +1890,17 @@
                     }
                   ]
                 },
+                "indexState": {
+                  "enum": [
+                    "indexing",
+                    "reconciling"
+                  ]
+                },
                 "message": {
                   "minLength": 1,
                   "type": "string"
                 },
-                "progress": {
-                  "anyOf": [
-                    {
-                      "additionalProperties": false,
-                      "properties": {
-                        "completed": {
-                          "$ref": "#/$defs/UInt"
-                        },
-                        "phase": {
-                          "enum": [
-                            "reading",
-                            "resolving",
-                            "evaluating",
-                            "measuring"
-                          ]
-                        },
-                        "total": {
-                          "$ref": "#/$defs/UInt"
-                        }
-                      },
-                      "required": [
-                        "phase",
-                        "completed",
-                        "total"
-                      ],
-                      "type": "object"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
+                "progress": {},
                 "reason": {
                   "enum": [
                     "not_absolute",
@@ -1902,6 +1930,39 @@
                   },
                   "currentContentHash": {
                     "const": null
+                  },
+                  "indexState": false,
+                  "progress": {
+                    "anyOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "completed": {
+                            "$ref": "#/$defs/UInt"
+                          },
+                          "phase": {
+                            "enum": [
+                              "reading",
+                              "resolving",
+                              "evaluating",
+                              "measuring"
+                            ]
+                          },
+                          "total": {
+                            "$ref": "#/$defs/UInt"
+                          }
+                        },
+                        "required": [
+                          "phase",
+                          "completed",
+                          "total"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "retryable": {
                     "const": true
@@ -2268,9 +2329,62 @@
             "error": {
               "additionalProperties": false,
               "else": {
-                "properties": {
-                  "progress": false,
-                  "retryAfterMs": false
+                "else": {
+                  "properties": {
+                    "progress": false,
+                    "retryAfterMs": false
+                  }
+                },
+                "if": {
+                  "required": [
+                    "indexState"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "code": {
+                      "const": "index_not_ready"
+                    },
+                    "currentBasis": {
+                      "const": null
+                    },
+                    "currentContentHash": {
+                      "const": null
+                    },
+                    "progress": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "completed": {
+                          "$ref": "#/$defs/UInt"
+                        },
+                        "total": {
+                          "anyOf": [
+                            {
+                              "$ref": "#/$defs/UInt"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "completed",
+                        "total"
+                      ],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "retryAfterMs": false,
+                    "retryable": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "progress"
+                  ]
                 }
               },
               "if": {
@@ -2361,42 +2475,17 @@
                     }
                   ]
                 },
+                "indexState": {
+                  "enum": [
+                    "indexing",
+                    "reconciling"
+                  ]
+                },
                 "message": {
                   "minLength": 1,
                   "type": "string"
                 },
-                "progress": {
-                  "anyOf": [
-                    {
-                      "additionalProperties": false,
-                      "properties": {
-                        "completed": {
-                          "$ref": "#/$defs/UInt"
-                        },
-                        "phase": {
-                          "enum": [
-                            "reading",
-                            "resolving",
-                            "evaluating",
-                            "measuring"
-                          ]
-                        },
-                        "total": {
-                          "$ref": "#/$defs/UInt"
-                        }
-                      },
-                      "required": [
-                        "phase",
-                        "completed",
-                        "total"
-                      ],
-                      "type": "object"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
+                "progress": {},
                 "reason": {
                   "enum": [
                     "not_absolute",
@@ -2426,6 +2515,39 @@
                   },
                   "currentContentHash": {
                     "const": null
+                  },
+                  "indexState": false,
+                  "progress": {
+                    "anyOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "completed": {
+                            "$ref": "#/$defs/UInt"
+                          },
+                          "phase": {
+                            "enum": [
+                              "reading",
+                              "resolving",
+                              "evaluating",
+                              "measuring"
+                            ]
+                          },
+                          "total": {
+                            "$ref": "#/$defs/UInt"
+                          }
+                        },
+                        "required": [
+                          "phase",
+                          "completed",
+                          "total"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "retryable": {
                     "const": true

@@ -542,6 +542,59 @@ fn recreate_after_upgrade_is_not_ready_on_cli_mcp_and_browser() {
     assert_eq!(plan["producer"]["name"], "scip-typescript", "{plan}");
 }
 
+/// #2083: a recreate that keeps failing (#401) ends an MCP caller's retries, as a first index
+/// does.
+#[test]
+fn a_recreate_that_keeps_failing_ends_the_mcp_retries() {
+    let temp = short_temp();
+    let (home, root) = indexed_then_damaged(temp.path(), Damage::EarlierSchema);
+    let _replacement = FixtureDaemon::new(&home);
+    // The daemon this status starts fails every startup attempt, and status waits for that.
+    let mut read = command(&root, &home, "status");
+    read.env("TRELLIS_TEST_DAEMON_STARTUP_FAIL", "1");
+    let status = read.output().unwrap();
+    let message = String::from_utf8_lossy(&status.stderr);
+    assert!(message.contains("Error: recovery_blocked: "), "{message}");
+    let found = mcp_call(
+        &home,
+        &root,
+        "trellis_search",
+        serde_json::json!({"schemaVersion": 1, "query": "firstSymbol"}),
+    );
+    let error = &found["result"]["structuredContent"]["error"];
+    assert_eq!(error["code"], "store_unavailable", "{found}");
+    assert_eq!(error["retryable"], false, "{found}");
+    let reason = error["message"].as_str().unwrap();
+    assert!(reason.contains("recovery_blocked: "), "{found}");
+}
+
+/// #2083: an MCP read alone has a corrupt index replaced; repeating the call then answers.
+#[test]
+fn an_mcp_read_replaces_a_corrupt_index() {
+    let temp = short_temp();
+    let (home, root) = indexed_then_damaged(temp.path(), Damage::Corrupt);
+    let _replacement = FixtureDaemon::new(&home);
+    let mut found = Value::Null;
+    trellis::testing::wait_until("the corrupt index is replaced", || {
+        found = mcp_call(
+            &home,
+            &root,
+            "trellis_search",
+            serde_json::json!({"schemaVersion": 1, "query": "firstSymbol", "match": "name"}),
+        );
+        let error = &found["result"]["structuredContent"]["error"];
+        assert!(
+            error.is_null()
+                || error["code"] == "index_not_ready"
+                || error["code"] == "rebuild_in_progress",
+            "{found}"
+        );
+        error.is_null()
+    });
+    let hits = &found["result"]["structuredContent"]["data"]["hits"];
+    assert_eq!(hits[0]["name"], "firstSymbol", "{found}");
+}
+
 /// #1324: `producer plan` waits for the recreate as the reads wait for a first head, past the
 /// read budget it had, and answers once the recreate is published.
 #[test]

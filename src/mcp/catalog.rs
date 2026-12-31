@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 /// the rule codes and diagnostic too), documents, ranges and semantic freshness.
 const DEFINITIONS: &str = include_str!("definitions.json");
 
-pub const TOOL_VERSION: u64 = 99;
+pub const TOOL_VERSION: u64 = 100;
 
 /// The tools `trellis mcp` advertises and accepts (#1744), in listed order.
 pub const NAMES: [&str; 3] = [
@@ -105,6 +105,35 @@ pub(super) fn reference_definitions() -> serde_json::Map<String, Value> {
         &defs,
         ["ReferenceItem", "ReferenceProof", "ReferenceCoverage"],
     )
+}
+
+/// Lets `Failure` in a tool's definitions say how far a checkout's first index is: a failure
+/// without a head has `indexState` and a startup `progress` (#1744, #2083). Architecture
+/// `building` keeps its own phase/count progress and retry fields.
+pub(super) fn add_startup_progress(defs: &mut serde_json::Map<String, Value>) {
+    let error = &mut defs.get_mut("Failure").expect("failure schema")["properties"]["error"];
+    let building_progress = error["properties"]["progress"].clone();
+    error["properties"]["indexState"] = json!({"enum":["indexing","reconciling"]});
+    // Each branch of the conditions below types `progress` or forbids it.
+    error["properties"]["progress"] = json!({});
+    error["then"]["properties"]["progress"] = json!({"$ref":"#/$defs/BuildingProgress"});
+    error["then"]["properties"]["indexState"] = json!(false);
+    error["else"] = json!({
+        "if":{"required":["indexState"]},
+        "then":{"required":["progress"],"properties":{
+            "code":{"const":"index_not_ready"},"retryable":{"const":true},
+            "currentBasis":{"const":null},"currentContentHash":{"const":null},
+            "progress":{"$ref":"#/$defs/StartupProgress"},"retryAfterMs":false}},
+        "else":{"properties":{"progress":false,"retryAfterMs":false}}
+    });
+    defs.insert("BuildingProgress".into(), building_progress);
+    defs.insert(
+        "StartupProgress".into(),
+        json!({"type":["object","null"],"additionalProperties":false,"properties":{
+            "completed":{"$ref":"#/$defs/UInt"},
+            "total":{"anyOf":[{"$ref":"#/$defs/UInt"},{"type":"null"}]}},
+            "required":["completed","total"]}),
+    );
 }
 
 /// The named definitions and every definition they refer to, transitively.

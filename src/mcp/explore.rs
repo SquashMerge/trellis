@@ -351,32 +351,7 @@ pub fn entry() -> Value {
         error["candidates"]["items"]["properties"][field] = json!({"$ref":"#/$defs/Text"});
     }
     error["alternative"] = selector(&["directory", "rule"]);
-    // Only an explicit workspace's no-head failure adds describe-shaped progress.
-    // Architecture building retains its distinct phase/count progress and retry fields.
-    let failure = closure.get_mut("Failure").expect("failure schema");
-    let error = &mut failure["properties"]["error"];
-    let building_progress = error["properties"]["progress"].clone();
-    let mut startup_progress = object(
-        json!({"completed":{"$ref":"#/$defs/UInt"},
-            "total":{"anyOf":[{"$ref":"#/$defs/UInt"},{"type":"null"}]}}),
-        &["completed", "total"],
-    );
-    startup_progress["type"] = json!(["object", "null"]);
-    error["properties"]["indexState"] = json!({"enum":["indexing","reconciling"]});
-    // Each branch of the conditions below types `progress` or forbids it.
-    error["properties"]["progress"] = json!({});
-    error["then"]["properties"]["progress"] = json!({"$ref":"#/$defs/BuildingProgress"});
-    error["then"]["properties"]["indexState"] = json!(false);
-    error["else"] = json!({
-        "if":{"required":["indexState"]},
-        "then":{"required":["progress"],"properties":{
-            "code":{"const":"index_not_ready"},"retryable":{"const":true},
-            "currentBasis":{"const":null},"currentContentHash":{"const":null},
-            "progress":{"$ref":"#/$defs/StartupProgress"},"retryAfterMs":false}},
-        "else":{"properties":{"progress":false,"retryAfterMs":false}}
-    });
-    closure.insert("BuildingProgress".into(), building_progress);
-    closure.insert("StartupProgress".into(), startup_progress);
+    super::catalog::add_startup_progress(&mut closure);
     closure.insert("Kind".into(), json!({"enum":KINDS}));
     closure.insert("CallMeta".into(), call_meta);
     json!({"name":NAME,

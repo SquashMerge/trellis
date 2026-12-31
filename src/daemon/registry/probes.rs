@@ -1,39 +1,11 @@
-//! Checks captured under the registry lock and run without it: a cold checkout's prior
-//! head and the browser's checkout listing.
-use super::{BrowserCheckoutEntry, BrowserCheckoutsProbe, CheckoutRegistry, PriorHeadProbe};
+//! The browser's checkout listing, captured under the registry lock and checked without it.
+use super::{BrowserCheckoutEntry, BrowserCheckoutsProbe, CheckoutRegistry};
 use crate::store::Store;
 use crate::store::topology::{TopologyRoots, WorkspaceIdentity};
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
-
-impl PriorHeadProbe {
-    pub fn check(self) -> anyhow::Result<()> {
-        let identity = self.identity.rediscover()?;
-        let roots = match self.roots {
-            Some(roots) => roots,
-            None => TopologyRoots::production()?,
-        };
-        match Store::status_existing_readonly(roots, identity) {
-            Ok(_) => Ok(()),
-            // A cache tree without an admissible lock/format has no selected
-            // head. Preserve cold W1's inert answer without creating state.
-            Err(error)
-                if error.to_string().starts_with("unsafe managed directory:")
-                    || error
-                        .to_string()
-                        .starts_with("incompatible_index: missing or unsafe use lock")
-                    || error
-                        .to_string()
-                        .starts_with("recovery_required: exceptional index format;") =>
-            {
-                anyhow::bail!("index_not_ready: no admitted head")
-            }
-            Err(error) => Err(error),
-        }
-    }
-}
 
 impl BrowserCheckoutsProbe {
     pub fn check(self) -> Vec<serde_json::Value> {
@@ -270,25 +242,6 @@ fn browser_index_error(error: &anyhow::Error) -> &'static str {
 }
 
 impl CheckoutRegistry {
-    /// Probe only this registry's configured topology. A virgin checkout must not
-    /// create derived state to answer a read, while a published head may activate.
-    pub fn eligible_prior_head(&self, key: &str) -> anyhow::Result<()> {
-        self.prior_head_probe(key)?.check()
-    }
-
-    /// Capture what a cold prior-head check needs, so the caller can release
-    /// the registry lock before rediscovery and the SQLite open.
-    pub fn prior_head_probe(&self, key: &str) -> anyhow::Result<PriorHeadProbe> {
-        let entry = self
-            .entries
-            .get(key)
-            .ok_or_else(|| anyhow::anyhow!("index_not_ready: checkout not attached"))?;
-        Ok(PriorHeadProbe {
-            identity: entry.identity.clone(),
-            roots: self.roots.clone(),
-        })
-    }
-
     /// Capture observational metadata only. Run `check` after releasing the registry.
     pub fn browser_checkouts_probe(&self) -> BrowserCheckoutsProbe {
         BrowserCheckoutsProbe {
