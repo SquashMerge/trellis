@@ -33,13 +33,19 @@ fn search(session: &mut Session, arguments: Value) -> Value {
         } else {
             "Only exact matches. For similar code, use `match:\"meaning\"`."
         };
-        assert_eq!(
-            data["note"],
-            format!(
-                "{kind} For callers, pass `target` to trellis_explore with \
-                 `kind:\"symbol\"`, `aspects:[\"callers\"]`."
-            )
-        );
+        let note = data["note"].as_str().unwrap();
+        // #2104: with callers, the note says how to read them.
+        if data["hits"][0]["callers"].get("rows").is_some() {
+            assert!(note.starts_with(kind) && !ranked, "{note}");
+        } else {
+            assert_eq!(
+                note,
+                format!(
+                    "{kind} For callers, pass `target` to trellis_explore with \
+                     `kind:\"symbol\"`, `aspects:[\"callers\"]`."
+                )
+            );
+        }
         for hit in data["hits"].as_array().unwrap() {
             assert_eq!(hit.get("matchedBy").is_some(), ranked, "{answer}");
         }
@@ -47,7 +53,7 @@ fn search(session: &mut Session, arguments: Value) -> Value {
     answer
 }
 
-/// The hits with their `defaults`, and the path and name that their keys spell, written back.
+/// The hits without their callers (#2104), with their `defaults`, and the path and name that their keys spell, written back.
 fn hits(answer: &Value) -> Vec<Value> {
     assert!(answer.get("error").is_none(), "{answer}");
     let data = &answer["data"];
@@ -57,6 +63,7 @@ fn hits(answer: &Value) -> Vec<Value> {
         .iter()
         .map(|hit| {
             let mut hit = crate::mcp_protocol::spelled_hit(hit);
+            hit.as_object_mut().unwrap().remove("callers");
             for (key, value) in data["defaults"].as_object().into_iter().flatten() {
                 if hit.get(key).is_none() {
                     hit[key] = value.clone();
@@ -623,7 +630,11 @@ async fn up_to_three_exact_matches_show_their_first_lines() {
     ])
     .await;
     let mut session = checkout.session();
-    let lone = search(&mut session, json!({"query":"lone"}));
+    let mut lone = search(&mut session, json!({"query":"lone"}));
+    lone["data"]["hits"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("callers");
     assert_eq!(
         lone["data"]["hits"],
         json!([{"target":"src/lib.rs::lone","symbolKind":"function","role":"production",

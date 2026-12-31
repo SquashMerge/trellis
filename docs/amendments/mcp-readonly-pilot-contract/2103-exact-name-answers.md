@@ -45,6 +45,8 @@ The note of an answer with exact matches is:
 
 All other answers keep the note of #1935.
 
+*Amended by [#2104: a single exact match also lists its first callers](2104-callers-in-search.md).*
+
 ## Texts that change with it
 
 The description of `trellis_search` becomes:

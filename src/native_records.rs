@@ -303,6 +303,14 @@ impl Declaration {
                 .any(|word| word == "get" || word == "set")
     }
 
+    /// #2116: whether this is a function, method or constructor that calls name, so that its list
+    /// of callers can be `complete`. A getter or setter runs without a call.
+    pub(crate) fn is_called(&self) -> bool {
+        matches!(&*self.kind, "function" | "method" | "constructor")
+            && self.lookup_key.is_some()
+            && !self.is_js_accessor()
+    }
+
     /// Whether this is a JavaScript or TypeScript variable declared with `const` (#2016).
     pub(crate) fn is_js_const(&self) -> bool {
         self.kind == "variable"

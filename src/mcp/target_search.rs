@@ -5,6 +5,9 @@ use super::search::{self, RankedQuery};
 use super::{EvidenceToolRead, app_files, tools, validated_expected_basis, wire};
 use crate::search_rank::SearchRole;
 use serde_json::{Map, Value, json};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 pub const NAME: &str = "trellis_search";
 pub(super) const MODES: [&str; 3] = ["auto", "name", "meaning"];
@@ -36,6 +39,87 @@ fn code_bytes(hits: usize) -> usize {
     if hits == 1 { 600 } else { 200 }
 }
 
+/// #2104: the callers that a single exact match shows.
+const CALLERS: usize = 8;
+/// #2104: how long reading them may take, and what it leaves of the call's own time.
+const CALLERS_TIME: Duration = Duration::from_secs(2);
+const TIME_LEFT: Duration = Duration::from_secs(1);
+
+/// #2104: the first callers of the only exact match, as `trellis_explore` lists them in the same
+/// read, or why they are missing. Every other failure is the search's own: its error, or its
+/// typed answer as the inner `Err`.
+#[allow(clippy::too_many_arguments)]
+fn callers(
+    cx: ReadCx<'_>,
+    target: &str,
+    runtime: &crate::daemon::registry::CheckoutRuntime,
+    response: &crate::daemon::registry::CheckoutEvidence,
+    sampled: bool,
+    pin: crate::model::IndexPin,
+    started: &OnceLock<Instant>,
+    check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
+    #[cfg(feature = "test-support")] hook: Option<&super::explore::TestHook>,
+) -> anyhow::Result<Result<Value, Value>> {
+    let started = *started.get_or_init(|| runtime.mcp_clock_now());
+    let until = (started + CALLERS_TIME).min(cx.deadline - TIME_LEFT);
+    let late = AtomicBool::new(false);
+    let mut in_time = || {
+        check()?;
+        if runtime.mcp_clock_now() >= until {
+            late.store(true, Ordering::Relaxed);
+            anyhow::bail!("deadline_exceeded: callers of a search");
+        }
+        Ok(())
+    };
+    let answer = in_time().and_then(|()| {
+        super::explore::callers(
+            cx,
+            target,
+            CALLERS,
+            runtime,
+            response,
+            sampled,
+            pin,
+            &mut in_time,
+            #[cfg(feature = "test-support")]
+            hook,
+        )
+    });
+    // A list that came too late is left out too.
+    let answer = answer.and_then(|answer| in_time().map(|()| answer));
+    let error = match answer {
+        Ok(answer) if answer.get("error").is_some() => return Ok(Err(answer)),
+        Ok(mut answer) => {
+            let mut section = answer["data"]["sections"][0].take();
+            let mut found = json!({});
+            for field in ["rows", "meta", "page"] {
+                found[field] = section[field].take();
+            }
+            for field in ["warnings", "semanticStatus"] {
+                if let Some(value) = answer.get_mut(field) {
+                    found[field] = value.take();
+                }
+            }
+            return Ok(Ok(found));
+        }
+        Err(error) => error,
+    };
+    let (code, failed) = match super::explore::failed(cx.id, error) {
+        Ok(envelope) => (
+            envelope["error"]["code"].as_str().unwrap_or("").to_owned(),
+            Ok(Err(envelope)),
+        ),
+        Err(error) => (super::evidence_failure_code(&error).to_owned(), Err(error)),
+    };
+    let reason = match code.as_str() {
+        "deadline_exceeded" if late.load(Ordering::Relaxed) => "time",
+        "range_too_large" => "response_bytes",
+        "bounded_work" | "input_bounds_exceeded" | "unsupported_encoding" => &code,
+        _ => return failed,
+    };
+    Ok(Ok(json!({"omitted":reason})))
+}
+
 /// Whether an `auto` query is one name: declarations with exactly that name, if there are any,
 /// are then the whole answer (#2103).
 fn is_name(query: &str) -> bool {
@@ -45,6 +129,7 @@ fn is_name(query: &str) -> bool {
 pub(super) fn reader<'a>(
     cx: ReadCx<'a>,
     args: &'a Map<String, Value>,
+    #[cfg(feature = "test-support")] hook: Option<&'a super::explore::TestHook>,
 ) -> Option<EvidenceToolRead<'a>> {
     let ReadCx {
         id,
@@ -64,11 +149,12 @@ pub(super) fn reader<'a>(
     });
     let app = args.get("app").and_then(Value::as_str);
     let expected = validated_expected_basis(args);
+    // One budget for the call: a retried read doesn't start it again.
+    let callers_started = OnceLock::new();
     Some(Box::new(move |runtime, response, sampled, prepared| {
         let mut check = || {
             anyhow::ensure!(
-                !cancel.load(std::sync::atomic::Ordering::Acquire)
-                    && runtime.mcp_clock_now() < deadline,
+                !cancel.load(Ordering::Acquire) && runtime.mcp_clock_now() < deadline,
                 "deadline_exceeded: MCP search deadline"
             );
             Ok(())
@@ -148,14 +234,42 @@ pub(super) fn reader<'a>(
             let key = symbol.source.stable_lookup_key.as_deref();
             *keyed &= key.is_some_and(|key| super::explore::rust_module_path(key).is_none());
         }
+        let tiers = response.mcp_language_tiers()?;
+        // Last, so that running out of time for the callers costs nothing else.
+        let only = match (&evidence, &found.symbols[..]) {
+            (Evidence::Exact(exact), [only]) if !exact.more && !exact.stopped => {
+                Some(&only.symbol.declaration).filter(|declaration| declaration.is_called())
+            }
+            _ => None,
+        };
+        let callers = match only {
+            Some(only) => {
+                match callers(
+                    cx,
+                    &only.syntax_id,
+                    runtime,
+                    response,
+                    sampled,
+                    pin,
+                    &callers_started,
+                    &mut check,
+                    #[cfg(feature = "test-support")]
+                    hook,
+                )? {
+                    Ok(callers) => Some(callers),
+                    Err(envelope) => return Ok(envelope),
+                }
+            }
+            None => None,
+        };
         let page = targets::Page {
             mode,
             found,
             keyed,
             evidence,
+            callers,
         };
-        let tiers = response.mcp_language_tiers()?;
-        targets::page(id, &page, &tiers, root, sampled, modern)
+        targets::page(id, &page, &tiers, root, sampled, modern, cx.text_results)
             .map_err(|error| anyhow::anyhow!(error))
             .map(|envelope| envelope.unwrap_or_else(|| tools::failure(id, "range_too_large")))
     }))
@@ -203,13 +317,29 @@ pub fn entry() -> Value {
             "symbolKind":symbol_kind,"role":role,"path":path,
             "line":{"type":["integer","null"],"minimum":1},
             "endLine":{"type":"integer","minimum":1},"code":{"type":"string","minLength":1},
-            "codeCut":{"const":true},"matchedBy":matched_by}),
+            "codeCut":{"const":true},"callers":{"$ref":"#/$defs/Callers"},
+            "matchedBy":matched_by}),
         &["target", "line"],
     );
     hit["description"] = json!(
         "A `symbolKind` or `role` left out is in `defaults`. Without `path` or `name`, `target` is a lookup key that starts with the path and ends with the name."
     );
     defs.insert("Hit".into(), hit);
+    // #2104: Explore's own section, whose rows its amendments specify, or why it is missing.
+    let mut callers = object(
+        json!({"rows":{"type":"array","maxItems":CALLERS,"items":{"type":"object"}},
+            "meta":{"type":"object"},
+            "page":object(
+                json!({"offset":uint,"nextOffset":{"type":["integer","null"]},"total":uint}),
+                &["offset", "nextOffset", "total"]),
+            "warnings":{"type":"array"},"semanticStatus":{"type":"array"},
+            "omitted":{"enum":["time","bounded_work","input_bounds_exceeded",
+                "unsupported_encoding","response_bytes"]}}),
+        &[],
+    );
+    callers["oneOf"] = json!([{"required":["rows","meta","page"],"properties":{"omitted":false}},
+        {"required":["omitted"],"maxProperties":1}]);
+    defs.insert("Callers".into(), callers);
     let mut data = object(
         json!({"match":{"enum":MODES},"note":{"type":"string"},
             "hits":{"type":"array","maxItems":50,"items":{"$ref":"#/$defs/Hit"}},
@@ -238,7 +368,8 @@ pub fn entry() -> Value {
     data["then"] = json!({"required":["completeness"],
         "properties":{"searchIndex":false,"exactName":false,
             "hits":{"items":{"properties":{
-                "matchedBy":false,"code":false,"endLine":false,"codeCut":false}}}}});
+                "matchedBy":false,"code":false,"endLine":false,"codeCut":false,
+                "callers":false}}}}});
     // An answer that isn't ranked has exact matches: only `auto` has one, and its `exactName`
     // isn't `none`.
     data["else"] = json!({"properties":{"completeness":false},
@@ -247,7 +378,8 @@ pub fn entry() -> Value {
             "properties":{
                 "exactName":{"properties":{"status":{"enum":["none","unknown"]}}},
                 "hits":{"items":{"required":["matchedBy"],
-                    "properties":{"code":false,"endLine":false,"codeCut":false}}}}},
+                    "properties":{"code":false,"endLine":false,"codeCut":false,
+                        "callers":false}}}}},
         "else":{"required":["exactName"],"properties":{"match":{"const":"auto"},
             "exactName":{"properties":{"status":{"enum":["all","more","unknown"]}}},
             "hits":{"items":{"properties":{"matchedBy":false}}}}}});

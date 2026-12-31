@@ -992,7 +992,7 @@ fn page(session: &mut Session, arguments: Value) -> Value {
 
 /// One native call, three producer calls, two producer references, then one use in each of
 /// `functions` functions.
-async fn mixed(functions: usize) -> Checkout {
+pub(crate) async fn mixed(functions: usize) -> Checkout {
     let world = crate::graph_query_store::ReferenceCheckout::publish_used(functions);
     Checkout::published(world.temp, world.identity, world.topology).await
 }

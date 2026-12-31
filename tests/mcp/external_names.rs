@@ -887,6 +887,27 @@ impl Case {
                 }
             }
         }
+        // #2104: a search says that its empty list is about calls that reach this declaration.
+        if [
+            "a library beside a manifest that can't be read",
+            "another Python module",
+            "another type in the same Java package",
+            "another crate's module of the same name",
+        ]
+        .contains(&self.what)
+        {
+            let name = self.target.rsplit("::").next().unwrap();
+            let answer = session.ask("trellis_search", json!({"schemaVersion":1,"query":name}));
+            let callers = &answer["data"]["hits"][0]["callers"];
+            let note = answer["data"]["note"].as_str().unwrap_or("");
+            if callers["page"]["total"] != 0
+                || callers["meta"]["completeness"]["pointsElsewhereOmitted"] != 1
+                || !note.contains("shows 0 of 0 listed rows. Status of the whole list: `complete`.")
+                || !note.contains("that reach this declaration")
+            {
+                problems.push(format!("{}: search {answer}", self.what));
+            }
+        }
         let check = checkout.whole("check", json!({})).await;
         let found: Vec<_> = check["instances"]
             .as_array()

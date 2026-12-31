@@ -15,6 +15,31 @@ const NOTE: &str = "Declarations only. For callers, pass `target` to trellis_exp
 /// #2103: the note of an answer that lists only exact matches.
 const EXACT_NOTE: &str = "Only exact matches. For similar code, use `match:\"meaning\"`. For callers, pass `target` to trellis_explore with `kind:\"symbol\"`, `aspects:[\"callers\"]`.";
 
+/// #2104: the note of an answer that also lists the first callers. Many clients' models read little
+/// else, so it says how much of the list is there and whether calls can be missing.
+fn callers_note(callers: &Value) -> Option<String> {
+    let shown = callers.get("rows")?.as_array()?.len();
+    let page = &callers["page"];
+    let total = &page["total"];
+    let status = match callers["meta"]["completeness"]["status"].as_str() {
+        Some("complete") => {
+            "Status of the whole list: `complete`. The list has the measured calls by this name that reach this declaration, in the searched files at this basis. Other calls and uses can be missing.".to_owned()
+        }
+        status => format!(
+            "Status of the whole list: `{}`. Calls and other uses can be missing.",
+            status.unwrap_or("gaps")
+        ),
+    };
+    let more = page["nextOffset"].as_u64().map_or_else(String::new, |next| {
+        format!(
+            " For more in the same checkout, pass `target` to trellis_explore with `kind:\"symbol\"`, `aspects:[\"callers\"]`, `offset:{next}` and this answer's `evidenceBasis` as `expectedBasis`."
+        )
+    });
+    Some(format!(
+        "Only exact matches. For similar code, use `match:\"meaning\"`. `callers` shows {shown} of {total} listed rows. {status}{more}"
+    ))
+}
+
 /// One page before fitting: its rows in order.
 pub struct Page<'a> {
     pub mode: &'static str,
@@ -23,6 +48,8 @@ pub struct Page<'a> {
     /// For each row, whether its lookup key names it alone, so that the key is its target.
     pub keyed: Vec<bool>,
     pub evidence: Evidence<'a>,
+    /// #2104: the first callers of the only exact match, or why they are missing.
+    pub callers: Option<Value>,
 }
 
 /// What an answer says about the matches it does not list.
@@ -112,6 +139,7 @@ pub fn page(
     root: &std::path::Path,
     catching_up: bool,
     modern: bool,
+    text_results: bool,
 ) -> Result<Option<Value>, &'static str> {
     let rows = &page.found.symbols;
     let complete = page.keyed.len() == rows.len()
@@ -126,9 +154,24 @@ pub fn page(
     if !complete {
         return Err("store_unavailable: invalid search match membership");
     }
+    let fits = |emitted, callers| -> Result<Option<Value>, &'static str> {
+        let envelope = envelope(id, page, emitted, callers, tiers, root, catching_up)?;
+        let bytes = line_bytes_of(NAME, id, &envelope, modern);
+        Ok((bytes <= crate::mcp::wire::RESPONSE_BYTES).then_some(envelope))
+    };
+    if let Some(callers) = &page.callers
+        && let Some(envelope) = fits(rows.len(), Some(callers))?
+        // A client that shows its model the text may cut a longer one (#1852).
+        && (!text_results
+            || serde_json::to_vec(&envelope)
+                .is_ok_and(|text| text.len() <= crate::mcp::explore::TEXT_PAGE_BYTES))
+    {
+        return Ok(Some(envelope));
+    }
+    let left_out = json!({"omitted":"response_bytes"});
     for emitted in (0..=rows.len()).rev() {
-        let envelope = envelope(id, page, emitted, tiers, root, catching_up)?;
-        if line_bytes_of(NAME, id, &envelope, modern) <= crate::mcp::wire::RESPONSE_BYTES {
+        let callers = page.callers.as_ref().map(|_| &left_out);
+        if let Some(envelope) = fits(emitted, callers)? {
             return Ok(Some(envelope));
         }
     }
@@ -139,6 +182,7 @@ fn envelope(
     id: &Value,
     page: &Page<'_>,
     emitted: usize,
+    callers: Option<&Value>,
     tiers: &Tiers,
     root: &std::path::Path,
     catching_up: bool,
@@ -195,14 +239,19 @@ fn envelope(
             hit
         })
         .collect();
+    if let (Some(callers), Some(hit)) = (callers, hits.first_mut()) {
+        hit.insert("callers".into(), callers.clone());
+    }
     let mut defaults = serde_json::Map::new();
     hoist_defaults(hits.iter_mut().collect(), &HOISTED, &mut defaults);
 
     let clipped = emitted < found.symbols.len();
     let truncated = clipped || found.has_more;
     let note = match &page.evidence {
-        Evidence::Exact(_) => EXACT_NOTE,
-        Evidence::Name(_) | Evidence::Ranked(_) => NOTE,
+        Evidence::Exact(_) => callers
+            .and_then(callers_note)
+            .unwrap_or_else(|| EXACT_NOTE.to_owned()),
+        Evidence::Name(_) | Evidence::Ranked(_) => NOTE.to_owned(),
     };
     let mut data = json!({"match":page.mode,"note":note,"hits":hits});
     let (coverage, partial) = match &page.evidence {

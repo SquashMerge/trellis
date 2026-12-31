@@ -1313,7 +1313,12 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                     None
                 }
                 (architecture::PROMPT_NAME, Some(args)) => readers::prompt_read(cx, args),
-                (target_search::NAME, Some(args)) => target_search::reader(cx, args),
+                (target_search::NAME, Some(args)) => target_search::reader(
+                    cx,
+                    args,
+                    #[cfg(feature = "test-support")]
+                    workspace.hooks.explore.as_ref(),
+                ),
                 (show::NAME, Some(args)) => show_target::reader(cx, args),
                 (explore::NAME, Some(args)) => explore::reader(
                     cx,

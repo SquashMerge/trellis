@@ -80,6 +80,8 @@ mode the call asked for.
 
 *Amended by [#2103: up to three exact matches show their first lines](2103-code-in-search.md).*
 
+*Amended by [#2104: a single exact match also lists its first callers](2104-callers-in-search.md).*
+
 ## Envelope and bounds
 
 The envelope is the common one, with `evidenceBasis`. Its `coverageIncomplete` and
@@ -103,6 +105,8 @@ The envelope is the common one, with `evidenceBasis`. Its `coverageIncomplete` a
   them", and a malformed one points to the same call.
 
 *Amended by [#2103: an exact name answers with exact matches only](2103-exact-name-answers.md).*
+
+*Amended by [#2104: a single exact match also lists its first callers](2104-callers-in-search.md).*
 
 ## The `preview` set
 

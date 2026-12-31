@@ -1141,11 +1141,7 @@ pub(super) fn attempt(
                 let declaration = &facts.relation.selected.selected.declaration;
                 // #2116: only these are used by a call. Without a name to search for (`lookup_key`),
                 // no file was searched for the calls either.
-                let callable = matches!(
-                    declaration.kind.as_str(),
-                    "function" | "method" | "constructor"
-                ) && declaration.lookup_key.is_some()
-                    && !declaration.is_js_accessor();
+                let callable = declaration.is_called();
                 // #2059: with the variable's file, what only its text says of it.
                 let constant = own.filter(|_| declaration.kind == "variable");
                 // #2116: every declaration but a closure, also one that no call has to name.

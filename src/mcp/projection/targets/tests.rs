@@ -27,6 +27,10 @@ fn found(names: &[String], has_more: bool) -> McpFindWithLines {
 }
 
 fn answer(page: &Page<'_>, modern: bool) -> Value {
+    answer_for(page, modern, false)
+}
+
+fn answer_for(page: &Page<'_>, modern: bool, text_results: bool) -> Value {
     super::page(
         &json!("search"),
         page,
@@ -34,6 +38,7 @@ fn answer(page: &Page<'_>, modern: bool) -> Value {
         std::path::Path::new("/workspace"),
         false,
         modern,
+        text_results,
     )
     .unwrap()
     .unwrap()
@@ -49,6 +54,7 @@ fn exact(names: &[String], more: bool, stopped: bool) -> Page<'static> {
             stopped,
             code: Vec::new(),
         }),
+        callers: None,
     }
 }
 
@@ -62,6 +68,7 @@ fn ranked(names: &[String], exact_name: Option<&'static str>) -> Page<'static> {
             matched_by: vec![vec!["lexical"]; names.len()],
             exact_name,
         }),
+        callers: None,
     }
 }
 
@@ -82,6 +89,7 @@ fn a_byte_clip_keeps_the_longest_prefix_and_marks_the_cut_matches() {
             &json!("search"),
             &exact(&names, false, false),
             fitted + 1,
+            None,
             &Default::default(),
             std::path::Path::new("/workspace"),
             false,
@@ -116,6 +124,7 @@ fn an_oversized_first_hit_leaves_an_honest_empty_answer() {
             found: found(&names, false),
             keyed: vec![false],
             evidence: Evidence::Name(&unmeasured),
+            callers: None,
         },
         true,
     );
@@ -236,4 +245,59 @@ fn exact_rows_show_their_first_lines() {
     assert_eq!(clipped["data"]["hits"][0]["code"], "one\n");
     assert_eq!(clipped["data"]["exactName"]["status"], "more");
     assert_eq!(clipped["truncationReason"], "response_bytes");
+}
+
+/// #2104: callers that don't fit leave the hit and say so.
+#[test]
+fn callers_that_do_not_fit_are_left_out() {
+    let names = ["render".to_owned()];
+    let with = |row: &str| {
+        let mut page = exact(&names, false, false);
+        page.callers = Some(json!({"rows":[row],"meta":{},
+            "page":{"offset":0,"nextOffset":null,"total":1}}));
+        page
+    };
+    for modern in [false, true] {
+        let listed = answer(&with("a"), modern);
+        assert_eq!(listed["data"]["hits"][0]["callers"]["rows"], json!(["a"]));
+        assert_ne!(listed["data"]["note"], EXACT_NOTE);
+        let cut = answer(&with(&"a".repeat(RESPONSE_BYTES)), modern);
+        let hit = &cut["data"]["hits"][0];
+        assert_eq!(hit["callers"], json!({"omitted":"response_bytes"}));
+        assert_eq!(cut["data"]["note"], EXACT_NOTE);
+        assert_eq!(cut["data"]["exactName"]["status"], "all");
+        assert_eq!(cut["truncated"], false);
+        // A client that shows its model the text gets no answer it may cut.
+        let page = with(&"a".repeat(crate::mcp::explore::TEXT_PAGE_BYTES));
+        for (text_results, listed) in [(false, true), (true, false)] {
+            let answer = answer_for(&page, modern, text_results);
+            let callers = &answer["data"]["hits"][0]["callers"];
+            assert_eq!(callers.get("rows").is_some(), listed);
+        }
+    }
+}
+
+/// The note never lets an empty or cut list pass for all calls.
+#[test]
+fn the_note_says_what_can_be_missing() {
+    let names = ["render".to_owned()];
+    let note = |status: &str, next: Value, total: u64| {
+        let mut page = exact(&names, false, false);
+        page.callers = Some(json!({"rows":[],"meta":{"completeness":{"status":status}},
+            "page":{"offset":0,"nextOffset":next,"total":total},"warnings":[{"code":"staleEvidence"}]}));
+        let answer = answer(&page, false);
+        answer["data"]["note"].as_str().unwrap().to_owned()
+    };
+    assert!(note("complete", Value::Null, 0).ends_with(
+        "`callers` shows 0 of 0 listed rows. Status of the whole list: `complete`. The list has the measured calls by this name that reach this declaration, in the searched files at this basis. Other calls and uses can be missing."
+    ));
+    for status in ["listed", "gaps"] {
+        assert!(note(status, Value::Null, 0).ends_with(&format!(
+            "`callers` shows 0 of 0 listed rows. Status of the whole list: `{status}`. Calls and other uses can be missing."
+        )));
+    }
+    for status in ["complete", "listed", "gaps"] {
+        let longest = note(status, json!(u64::MAX), u64::MAX);
+        assert!(longest.len() <= 640, "{longest}");
+    }
 }
