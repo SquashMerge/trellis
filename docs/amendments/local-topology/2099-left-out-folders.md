@@ -1,9 +1,9 @@
 # Amendment (#2099): changes in left-out folders
 
 - **Issue:** [#2099](https://github.com/SquashMerge/trellis/issues/2099)
-- **Owner ruling:** none yet; the owner has not seen this text
-- **Date:** 2026-12-30
-- **Ratification:** proposed, for the owner's approval
+- **Owner ruling:** "Yes" to this text (owner, 2026-12-31)
+- **Date:** 2026-12-31
+- **Ratification:** ratified under the owner's ruling above, after both reviewers approved this text
 - **Amends:** [T05 — Watch, capture, reassembly and publication](../../local-topology.md#t05--watch-capture-reassembly-and-publication)
 
 **Changes in folders that the index leaves out don't count.** Changes inside folders that are always excluded, such as `.git` and `node_modules`, are ignored as before.
