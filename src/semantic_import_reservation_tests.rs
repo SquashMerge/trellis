@@ -2,7 +2,7 @@
 //! store never meters, so these run it behind a store that records every reservation and can
 //! run out at a chosen one, as the staged store's live budget does.
 use super::super::{
-    join_store::{Bytes, GlobalJoinReads, JoinFacts, ProofRef},
+    join_store::{Bytes, JoinFacts, ProofRef},
     memory::MemoryJoinIndex,
     *,
 };
@@ -548,6 +548,7 @@ fn many_enums_find_their_bases_among_many_counted_relationships() {
 #[cfg(feature = "test-support")]
 #[test]
 fn many_relationships_of_one_method_add_steps_in_proportion() {
+    use super::super::join_store::GlobalJoinReads;
     let steps = |many: usize| {
         let source = "class B { void m() {} } class C extends B { void m() {} }";
         let (c, method) = ("scip-java pkg C#", "scip-java pkg C#m().");
