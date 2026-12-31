@@ -1744,8 +1744,9 @@ async fn a_javascript_use_past_a_twin_that_only_the_base_has_proves_nothing() {
         }
         None => doc_spec(path, text),
     });
-    // The delta inherits `js.js`, or it has it anew. A served session may change its world.
-    for (session, anew, js) in [(2059, false, "pointsHere"), (2060, true, "boundHere")] {
+    // The delta inherits `js.js`, or it has it anew. A session's daemon can still write after the
+    // session, so each session has its own world and nothing else writes to it.
+    let imported = |anew: bool| {
         let world = world_with(&files, "typescript", true);
         let run = |docs: &[DocSpec], delta: Option<BTreeSet<String>>| {
             let artifact = world.artifact_of(docs);
@@ -1759,6 +1760,10 @@ async fn a_javascript_use_past_a_twin_that_only_the_base_has_proves_nothing() {
         } else {
             world.import(&world.delta(&[])).unwrap();
         }
+        world
+    };
+    for (session, anew, js) in [(2059, false, "pointsHere"), (2060, true, "boundHere")] {
+        let world = imported(anew);
         let mut mcp = McpSession::start_at(&world.root, world._state.path(), session, false);
         let arguments = explored("src/twin.ts::run", "callers", serde_json::json!({}));
         let answer = mcp.success("trellis_explore", arguments);
@@ -1777,6 +1782,121 @@ async fn a_javascript_use_past_a_twin_that_only_the_base_has_proves_nothing() {
             "{answer:#}"
         );
         mcp.finish();
+        // #2088: either way the selected run has the use, so an edit of its file leaves it out.
+        let world = imported(anew);
+        world.edit(&[(
+            "src/js.js",
+            Some("function fromJs(other){ return other(); }\n"),
+        )]);
+        let mut mcp = McpSession::start_at(&world.root, world._state.path(), session + 10, false);
+        let only = serde_json::json!({"paths":["src/js.js"]});
+        let arguments = explored("src/twin.ts::run", "callers", only);
+        let answer = mcp.success("trellis_explore", arguments);
+        assert_eq!(answer["data"]["sections"][0]["rows"], serde_json::json!([]));
+        let warnings = answer["warnings"].as_array().unwrap();
+        let stale = |warning: &serde_json::Value| warning["code"] == "staleEvidence";
+        assert!(warnings.iter().any(stale), "{answer:#}");
+        mcp.finish();
+    }
+}
+
+/// #2088: after an edit of the only file with uses, a call that the callers by name list isn't left
+/// out. Forms that they don't list are, although they have the function's own name too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_calls_that_are_listed_by_name_are_not_left_out() {
+    let forms = [
+        ("called", "called()", false),
+        ("grouped", "(grouped)()", true),
+        ("tagged", "tagged`x`", false),
+        ("bound", "bound.call(1)", true),
+        // A constructor's callers by its class's name are the `new` calls (#2006).
+        ("Created", "new Created()", false),
+        ("Plain", "Plain()", true),
+    ];
+    let is_class = |name: &str| name.starts_with(char::is_uppercase);
+    let files = forms.map(|(name, form, _)| {
+        let defined = if is_class(name) {
+            format!("class {name} {{ constructor(){{ }} }}")
+        } else {
+            format!("function {name}(){{ }}")
+        };
+        let text = format!("{defined}\nfunction user(){{ {form}; }}\n");
+        (format!("src/{name}.js"), text)
+    });
+    let texts: Vec<_> = files
+        .iter()
+        .map(|(path, text)| (&**path, &**text))
+        .collect();
+    let docs: Vec<_> = texts
+        .iter()
+        .zip(forms)
+        .map(|((path, text), (name, ..))| {
+            let (defined, used) = text.split_once('\n').unwrap();
+            let place = |line, text: &str, name: &str| {
+                let at = text.find(name).unwrap() as i32;
+                [line, at, at + name.len() as i32]
+            };
+            let (own, kind) = if is_class(name) {
+                ("constructor", 26)
+            } else {
+                (name, 17)
+            };
+            let symbol = format!("pkg {name}.");
+            DocSpec::new(path)
+                .occurrence(&place(0, defined, own), &[], &symbol, 1)
+                .symbol(&symbol, kind, &[])
+                .occurrence(&place(1, used, name), &[], &symbol, 0)
+        })
+        .collect();
+    // As above, each session has its own world.
+    let imported = || {
+        let world = world_with(&texts, "javascript", true);
+        let artifact = world.artifact_of(&docs);
+        let run = world.run_artifact(TrustProfile::Restricted, artifact, None, Some(SETTINGS));
+        world.import(&run).unwrap();
+        world
+    };
+    let ask = |world: &World, session| {
+        let mut mcp = McpSession::start_at(&world.root, world._state.path(), session, false);
+        let answers = forms.map(|(name, ..)| {
+            let only = serde_json::json!({"paths":[format!("src/{name}.js")]});
+            let own = if is_class(name) { "::constructor" } else { "" };
+            let target = format!("src/{name}.js::{name}{own}");
+            let arguments = explored(target, "callers", only);
+            mcp.success("trellis_explore", arguments)
+        });
+        mcp.finish();
+        answers
+    };
+    let kinds = |answer: &serde_json::Value| {
+        let rows = answer["data"]["sections"][0]["rows"].as_array().unwrap();
+        let kinds = rows
+            .iter()
+            .map(|row| row["type"].as_str().unwrap().to_owned());
+        kinds.collect::<Vec<_>>()
+    };
+    for ((name, _, unlisted), answer) in forms.iter().zip(ask(&imported(), 2088)) {
+        let kind = if *unlisted { "use" } else { "incoming_call" };
+        assert_eq!(kinds(&answer), [kind], "{name}: {answer:#}");
+    }
+    let edited = texts
+        .iter()
+        .map(|(path, text)| (*path, format!("{text}// edited\n")));
+    let edited: Vec<_> = edited.collect();
+    let edits: Vec<_> = edited
+        .iter()
+        .map(|(path, text)| (*path, Some(&**text)))
+        .collect();
+    let world = imported();
+    world.edit(&edits);
+    for ((name, _, unlisted), answer) in forms.iter().zip(ask(&world, 2089)) {
+        let kept: &[&str] = if *unlisted { &[] } else { &["incoming_call"] };
+        assert_eq!(kinds(&answer), kept, "{name}: {answer:#}");
+        let warnings = answer["warnings"].as_array().unwrap();
+        let stale = warnings
+            .iter()
+            .any(|warning| warning["code"] == "staleEvidence");
+        assert_eq!(stale, *unlisted, "{name}: {answer:#}");
     }
 }
 

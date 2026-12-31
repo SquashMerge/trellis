@@ -366,7 +366,7 @@ fn unattached_git_wait_is_bounded_with_open_or_closed_stdout() {
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         let start = Instant::now();
         assert_eq!(
-            common_identity_unattached_with_executable(&identity, &executable),
+            common_identity_unattached_with_executable(&identity, Some(&executable)),
             Err(SelectionError::Unavailable),
             "close_stdout={close_stdout}"
         );
@@ -434,6 +434,34 @@ fn rejected_selection_never_attaches_or_creates_a_foreign_marker() {
             .all(|entry| entry.sessions.is_empty())
     );
 }
+
+/// #2082: each check reads the common directory anew, so one that changed after the selection is
+/// found although the root and its marker are the same.
+#[test]
+fn a_changed_common_directory_fails_the_next_check() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let (main, other) = (base.join("main"), base.join("other"));
+    let linked = base.join("linked");
+    for root in [&main, &other] {
+        git(&base, &["init", "--quiet", root.to_str().unwrap()]);
+        git(root, &["commit", "--allow-empty", "--quiet", "-m", "x"]);
+    }
+    let add = ["worktree", "add", "--quiet", "--detach"];
+    git(&main, &[&add[..], &[linked.to_str().unwrap()]].concat());
+    let identity = WorkspaceIdentity::discover(Some(&main), &main).unwrap();
+    let mut registry = CheckoutRegistry::new();
+    let selected = registry.select(1, &identity, &linked).unwrap();
+    assert_eq!(selected.before_answer(), Ok(()));
+    let common = main.join(".git/worktrees/linked/commondir");
+    fs::write(common, other.join(".git").to_str().unwrap()).unwrap();
+    selected.identity.verify_readonly().unwrap();
+    assert_eq!(
+        selected.before_answer(),
+        Err(SelectionError::IdentityChanged)
+    );
+}
+
 #[test]
 fn capacity_failure_retains_verified_root_without_reserving_a_slot() {
     let temp = tempfile::tempdir().unwrap();

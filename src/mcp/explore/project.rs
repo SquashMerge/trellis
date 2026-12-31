@@ -540,6 +540,9 @@ const OLDER_USES_NOTE: &str = "Uses left out of the call list. A possibly stale 
 const TOO_MANY_USES_NOTE: &str =
     "There are too many to list or count here: ask with narrower paths";
 
+/// #2088: what `staleEvidence` says when a use can't be listed.
+const USES_LEFT_OUT: &str = "A searched file had a use of this declaration that can't be listed, because the file's evidence is no longer usable. It may be gone.";
+
 /// #1966: the page's uses that the calls by name leave out, after the native calls and the producer
 /// rows (`before`), and their header beside the calls' completeness, which never counts them.
 fn append_uses(
@@ -576,10 +579,11 @@ fn append_uses(
         );
         // #2046: the calls' own warnings are only about the calls.
         if listed.iter().any(|found| !found.fresh) {
-            let stale = json!({"warnings":[{"code":"staleEvidence",
-                "message":projection::POSSIBLY_STALE,"provenanceId":null}]});
-            meta["labels"] = label_union(&meta["labels"], &stale)?;
+            warn_stale(meta, projection::POSSIBLY_STALE)?;
         }
+    }
+    if uses.left_out {
+        warn_stale(meta, USES_LEFT_OUT)?;
     }
     let mut header = json!({"limits":["unresolvedUses"],"note":USES_NOTE});
     if uses.too_many {
@@ -596,6 +600,13 @@ fn append_uses(
         header["filesNotChecked"] = json!(uses.unchecked_files);
     }
     meta["native"]["incoming"]["uses"] = header;
+    Ok(())
+}
+
+fn warn_stale(meta: &mut Value, message: &str) -> Result<()> {
+    let stale =
+        json!({"warnings":[{"code":"staleEvidence","message":message,"provenanceId":null}]});
+    meta["labels"] = label_union(&meta["labels"], &stale)?;
     Ok(())
 }
 

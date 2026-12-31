@@ -357,14 +357,18 @@ pub fn git_conflict(root: &std::path::Path, path: &str) {
     git_input(root, &["update-index", "--index-info"], &sides);
 }
 
-/// The `git` a common-directory lookup runs: the fixture scope's, or the one
-/// on `PATH`.
-pub(crate) fn git_executable() -> std::path::PathBuf {
+/// The fixture scope's `git`, which every common-directory lookup then runs, even for a checkout
+/// that needs none (#2082).
+pub(crate) fn fixture_git() -> Option<std::path::PathBuf> {
     #[cfg(feature = "test-support")]
-    if let Some(git) = SCOPE.with(|scope| scope.borrow().as_ref().and_then(|s| s.git.clone())) {
-        return git;
-    }
-    std::path::PathBuf::from("git")
+    return SCOPE.with(|scope| scope.borrow().as_ref().and_then(|s| s.git.clone()));
+    #[cfg(not(feature = "test-support"))]
+    None
+}
+
+/// The `git` a lookup runs: the fixture scope's, or the one on `PATH`.
+pub(crate) fn git_executable() -> std::path::PathBuf {
+    fixture_git().unwrap_or_else(|| std::path::PathBuf::from("git"))
 }
 
 /// A fixture process recorded before its PID can become stale. The start time

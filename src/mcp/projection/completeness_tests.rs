@@ -261,8 +261,8 @@ fn a_parse_recovered_document_that_spells_the_name_makes_it_partial() {
     assert_eq!(page["partial"], true, "{page}");
 }
 
-/// JavaScript decodes `\u` escapes in identifiers, so a parse-recovered document holding a
-/// backslash could spell the name; one with neither the name nor an escape cannot. There is
+/// JavaScript decodes `\u` escapes in identifiers, so a parse-recovered document holding one
+/// could spell the name; one with neither the name nor such an escape cannot (#2080). There is
 /// no JavaScript producer, so the escaped caller itself is unproven too.
 #[test]
 fn a_javascript_unicode_escape_could_spell_the_name() {
