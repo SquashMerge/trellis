@@ -8028,6 +8028,7 @@ impl<'a> PayloadBatch<'a> {
 #[cfg(feature = "test-support")]
 thread_local! {
     static TEST_ENCODE_EACH_PROVENANCE_ROW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_PROVENANCE_ENCODINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Makes this thread's publications encode the basis and look up the capture of every
@@ -8036,6 +8037,20 @@ thread_local! {
 #[doc(hidden)]
 pub fn set_encode_each_provenance_row_for_tests(on: bool) {
     TEST_ENCODE_EACH_PROVENANCE_ROW.with(|each| each.set(on));
+}
+
+/// How many provenance rows' bases this thread encoded since the last call: shows that
+/// [`set_encode_each_provenance_row_for_tests`] reached the writer.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn take_provenance_encodings_for_tests() -> usize {
+    TEST_PROVENANCE_ENCODINGS.take()
+}
+
+fn encode_provenance_basis(basis: &crate::semantic_records::SemanticBasis) -> Result<String> {
+    #[cfg(feature = "test-support")]
+    TEST_PROVENANCE_ENCODINGS.with(|count| count.set(count.get() + 1));
+    Ok(serde_json::to_string(basis)?)
 }
 
 fn encodes_each_provenance_row() -> bool {
@@ -8179,7 +8194,7 @@ fn prewrite_coverage(
             }
             last = Some((basis, proof.freshness));
             let known = bases
-                .entry(serde_json::to_string(basis)?)
+                .entry(encode_provenance_basis(basis)?)
                 .or_insert((basis, proof.freshness));
             ensure!(
                 known.1 == proof.freshness,
@@ -9442,7 +9457,7 @@ fn write_semantic_tuple(
                 (id, capture)
             }
             _ => {
-                let encoded = serde_json::to_string(basis)?;
+                let encoded = encode_provenance_basis(basis)?;
                 let id = if let Some(&id) = basis_ids.get(&encoded) {
                     id
                 } else {

@@ -7661,8 +7661,10 @@ fn encoding_a_repeated_basis_once_stores_the_same_rows() {
     let head = joined.destination_pin();
     let leader = world.store.publication_for_tests().unwrap();
     let mut stored = Vec::new();
+    let mut encodings = Vec::new();
     for each_row in [true, false] {
         trellis::store::set_encode_each_provenance_row_for_tests(each_row);
+        trellis::store::take_provenance_encodings_for_tests();
         let result = world.store.publish_semantic_batch_observing_for_tests(
             &joined,
             admitted.stage_mut(),
@@ -7686,6 +7688,7 @@ fn encoding_a_repeated_basis_once_stores_the_same_rows() {
             },
         );
         trellis::store::set_encode_each_provenance_row_for_tests(false);
+        encodings.push(trellis::store::take_provenance_encodings_for_tests());
         let error = result.unwrap_err();
         assert!(
             format!("{error:#}").contains("read before the commit"),
@@ -7696,6 +7699,10 @@ fn encoding_a_repeated_basis_once_stores_the_same_rows() {
         let left = table_counts(&world.db(), &PREWRITTEN_TABLES);
         assert!(left.iter().all(|rows| *rows == 0), "{left:?}");
     }
+    assert!(
+        encodings[0] > encodings[1] && encodings[1] > 0,
+        "the switch did not reach the writer: {encodings:?}"
+    );
     assert_eq!(stored[0], stored[1]);
 }
 
