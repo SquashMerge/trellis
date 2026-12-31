@@ -1159,8 +1159,14 @@ pub(crate) fn run_ended(reply: &serde_json::Value, expected: &str) -> LaunchOutc
 /// The seed of each producer: its newest automatic run record (§6.6), and the choice between
 /// the server and the batch command from the newest one that has it (#2001). `runs` is newest
 /// first.
+///
+/// The failure is the newest one that no later import cleared, as in the running owner: a run
+/// that neither failed nor imported leaves an earlier failure as it was (#2092). Once retention
+/// has removed that failure's record, a restart knows of none.
 pub(crate) fn seed_from(runs: &[RunRecord]) -> BTreeMap<String, Seed> {
     let mut seeds: BTreeMap<String, Seed> = BTreeMap::new();
+    // Producers whose newest failure or import was met: older records say nothing more about it.
+    let mut settled = BTreeSet::new();
     for record in runs {
         if record.origin != RunOrigin::Auto {
             continue;
@@ -1169,31 +1175,24 @@ pub(crate) fn seed_from(runs: &[RunRecord]) -> BTreeMap<String, Seed> {
             .resident
             .as_deref()
             .map(|note| !super::resident_use::served(note));
-        if let Some(seed) = seeds.get_mut(&record.producer) {
-            seed.fell_back = seed.fell_back.or(fell_back);
-            continue;
-        }
-        let failure = (record.state.is_terminal()
-            && is_failure(record.outcome.as_deref(), record.error_code.as_deref()))
-        .then(|| Failure {
-            code: failure_code(
-                record
-                    .error_code
-                    .as_deref()
-                    .or(record.outcome.as_deref())
-                    .unwrap_or_default(),
-            ),
-            basis: record.source_revision.clone(),
-        });
-        seeds.insert(
-            record.producer.clone(),
-            Seed {
+        let seed = seeds
+            .entry(record.producer.clone())
+            .or_insert_with(|| Seed {
                 run_id: record.run_id.clone(),
                 created_at: record.created_at,
-                failure,
-                fell_back,
-            },
-        );
+                failure: None,
+                fell_back: None,
+            });
+        seed.fell_back = seed.fell_back.or(fell_back);
+        let outcome = record.outcome.as_deref();
+        let failed =
+            record.state.is_terminal() && is_failure(outcome, record.error_code.as_deref());
+        if (failed || outcome == Some("imported")) && settled.insert(&record.producer) && failed {
+            seed.failure = Some(Failure {
+                code: failure_code(record.error_code.as_deref().or(outcome).unwrap_or_default()),
+                basis: record.source_revision.clone(),
+            });
+        }
     }
     seeds
 }
