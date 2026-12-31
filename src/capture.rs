@@ -411,13 +411,12 @@ pub(crate) fn project_config_input(root: &Path, path: &Path) -> bool {
         && path.starts_with(root)
 }
 /// The workspace inventory and its sources, the stamps of ignore files left unread,
-/// the `tsconfig.<name>.json` files the walk met (#1511), and the folders it left out (#2099).
+/// and the `tsconfig.<name>.json` files the walk met (#1511).
 type Walked = (
     BTreeMap<PathBuf, Stamp>,
     Vec<PathBuf>,
     BTreeMap<PathBuf, Stamp>,
     Vec<PathBuf>,
-    BTreeMap<PathBuf, Stamp>,
 );
 
 /// The walk's `.ignore` and `.gitignore` rules (#586). The `ignore` walker reads every ignore
@@ -462,7 +461,8 @@ impl PathAdmission {
     }
 }
 
-struct AdmissionRules {
+/// Which paths the walk goes into and admits.
+pub(crate) struct AdmissionRules {
     root: PathBuf,
     /// Per directory, its `.ignore` then its `.gitignore` matcher.
     dirs: HashMap<PathBuf, [ignore::gitignore::Gitignore; 2]>,
@@ -523,6 +523,14 @@ impl IgnoreRules {
 }
 
 impl AdmissionRules {
+    /// Whether the walk would leave out the folder at `path`, relative to the root, once it is in
+    /// its parent folder.
+    pub(crate) fn leaves_out_folder(&self, path: &Path) -> bool {
+        !self
+            .decision(&self.root.join(path), CapturePathKind::Folder)
+            .walked()
+    }
+
     /// Whether `path` is ignored, and whether a whitelist rule names it.
     fn matched(&self, path: &Path, is_dir: bool) -> (bool, bool) {
         let nearest = |kind: usize| {
@@ -644,8 +652,6 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
         unread: BTreeMap::new(),
     }));
     let filter_rules = rules.clone();
-    let left_out = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
-    let filter_left_out = left_out.clone();
     let mut builder = ignore::WalkBuilder::new(root);
     builder
         .require_git(false)
@@ -667,18 +673,7 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
             };
             let mut rules = filter_rules.lock().unwrap();
             rules.load_parents(e.path());
-            let walked = rules.admission.decision(e.path(), kind).walked();
-            if !walked
-                && matches!(kind, CapturePathKind::Folder)
-                && let Ok(Some(item)) = metadata(e.path())
-                && item.kind == 1
-            {
-                filter_left_out
-                    .lock()
-                    .unwrap()
-                    .insert(e.path().to_owned(), item);
-            }
-            walked
+            rules.admission.decision(e.path(), kind).walked()
         });
     let mut inventory = BTreeMap::new();
     let mut sources = Vec::new();
@@ -746,8 +741,7 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
     }
     let unread = std::mem::take(&mut rules.unread);
     project_configs.sort();
-    let left_out = std::mem::take(&mut *left_out.lock().unwrap());
-    Ok((inventory, sources, unread, project_configs, left_out))
+    Ok((inventory, sources, unread, project_configs))
 }
 
 /// The languages of the sources an index capture of `root` would admit, by the same
@@ -755,7 +749,7 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
 pub fn languages_present(root: &Path) -> Result<BTreeSet<&'static str>> {
     let root = fs::canonicalize(root)?;
     let cancel = CancelFlag::default();
-    let (_, sources, _, _, _) = walk(
+    let (_, sources, _, _) = walk(
         &root,
         crate::skipped_config::CONFIG_INPUT_MAX_BYTES,
         &cancel,
@@ -922,8 +916,6 @@ pub struct Capture {
     root_stamp: Stamp,
     root: PathBuf,
     inventory: BTreeMap<PathBuf, Stamp>,
-    /// The ignored, hidden and always excluded folders the walk met and didn't go into (#2099).
-    left_out: BTreeMap<PathBuf, Stamp>,
     inputs: BTreeMap<PathBuf, Option<Stamp>>,
     pub files: Vec<SourceFile>,
     pub source_operations: BTreeMap<String, SourceOperations>,
@@ -986,7 +978,7 @@ impl Capture {
         let config_cap = options
             .max_config_bytes
             .min(crate::skipped_config::CONFIG_INPUT_MAX_BYTES);
-        let (inventory, sources, unread_ignores, project_configs, left_out) =
+        let (inventory, sources, unread_ignores, project_configs) =
             walk(&root, config_cap, cancel)?;
         ensure!(
             !running_executable.is_some() || !sources.contains(&exe),
@@ -1220,7 +1212,6 @@ impl Capture {
             root_stamp: root_meta,
             root,
             inventory,
-            left_out,
             inputs,
             files,
             source_operations,
@@ -1278,7 +1269,7 @@ impl Capture {
             "workspace root drift"
         );
         check_rules_input_type(&self.root)?;
-        let (inventory, _, unread_ignores, _, _) = walk(&self.root, self.ignore_cap, cancel)?;
+        let (inventory, _, unread_ignores, _) = walk(&self.root, self.ignore_cap, cancel)?;
         if inventory != self.inventory {
             return Err(WorkspaceInventoryDrift.into());
         }
@@ -1340,29 +1331,35 @@ impl Capture {
             .filter(|(_, item)| item.kind == 1)
             .filter_map(|(path, item)| Some((path.as_path(), identity(item)?)))
     }
-    /// Each folder the walk left out, with its device and inode.
-    pub(crate) fn left_out_folders(&self) -> impl Iterator<Item = (&Path, (u64, u64))> {
-        self.left_out
-            .iter()
-            .filter_map(|(path, item)| Some((path.as_path(), identity(item)?)))
-    }
-    pub(crate) fn path_qualification(&self) -> PathQualification {
+    /// The rules this capture's walk applied, from its captured ignore files.
+    pub(crate) fn admission_rules(&self) -> AdmissionRules {
         let dirs = self
             .inventory
             .iter()
             .filter(|(_, item)| item.kind == 1)
-            .map(|(dir, _)| {
-                let matchers = [".ignore", ".gitignore"].map(|name| {
-                    let path = dir.join(name);
-                    if self.skipped_inputs.contains(&path) {
-                        ignore::gitignore::Gitignore::empty()
-                    } else {
-                        ignore_matcher(dir, &path, self.bytes(&path).unwrap_or_default())
-                    }
-                });
-                (dir.clone(), matchers)
+            .filter_map(|(dir, _)| {
+                let paths = [".ignore", ".gitignore"].map(|name| dir.join(name));
+                let read = |path: &PathBuf| {
+                    self.bytes(path)
+                        .filter(|_| !self.skipped_inputs.contains(path))
+                };
+                // Most folders have neither file, so no rules of their own.
+                paths.iter().any(|path| read(path).is_some()).then(|| {
+                    let matchers = paths.each_ref().map(|path| {
+                        read(path).map_or_else(ignore::gitignore::Gitignore::empty, |bytes| {
+                            ignore_matcher(dir, path, bytes)
+                        })
+                    });
+                    (dir.clone(), matchers)
+                })
             })
             .collect();
+        AdmissionRules {
+            root: self.root.clone(),
+            dirs,
+        }
+    }
+    pub(crate) fn path_qualification(&self) -> PathQualification {
         let mut skipped = self.skipped_inputs.clone();
         skipped.extend(
             self.files
@@ -1371,10 +1368,7 @@ impl Capture {
                 .map(|file| self.root.join(&file.path)),
         );
         PathQualification {
-            admission: AdmissionRules {
-                root: self.root.clone(),
-                dirs,
-            },
+            admission: self.admission_rules(),
             skipped,
         }
     }

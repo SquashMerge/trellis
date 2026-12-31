@@ -1335,6 +1335,75 @@ fn changes_in_an_ignored_folder_do_not_stop_an_attempt() {
     assert_eq!(file.text, "function newest() {}\n");
 }
 
+/// #2099: a folder created during an attempt, into which something keeps writing, stops
+/// indexing at most once if the ignore rules leave it out. One they let in is indexed.
+#[test]
+fn a_new_left_out_folder_stops_indexing_once() {
+    use notify::{Event, EventKind, event::CreateKind};
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    fs::write(root.join(".gitignore"), "out/\n!.storybook\n").unwrap();
+    fs::write(root.join("a.js"), "function a() {}\n").unwrap();
+    let store = Store::open_for_tests(state.path(), root).unwrap();
+    let options = IndexOptions::new(root.to_owned());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let owner =
+        index_coordinator::establish_serving_session(&store, Some(&options), &cancel).unwrap();
+    let mut work = WatcherWork::new(&store, &owner, &options).unwrap();
+    work.disable_native_watcher_for_tests();
+    assert!(
+        work.reconcile_due(&store, &owner, &options, &cancel, true)
+            .unwrap()
+    );
+    let files = std::cell::Cell::new(0);
+    for (folder, left_out) in [
+        (".cache", true),
+        ("out", true),
+        (".storybook", false),
+        ("lib", false),
+    ] {
+        fs::write(
+            root.join("a.js"),
+            format!("function a() {{}} // {folder}\n"),
+        )
+        .unwrap();
+        // Every attempt meets one more new file, and the first one the new folder as well.
+        let mut attempt = |writes: bool| {
+            work.reconcile_due_observed(&store, &owner, &options, &cancel, true, |_, watch| {
+                if !writes {
+                    return;
+                }
+                let new = |kind, path: std::path::PathBuf| {
+                    watch.submit_event(Ok(Event::new(EventKind::Create(kind)).add_path(path)));
+                };
+                if !root.join(folder).exists() {
+                    fs::create_dir(root.join(folder)).unwrap();
+                    new(CreateKind::Folder, root.join(folder));
+                }
+                files.set(files.get() + 1);
+                let file = root.join(folder).join(format!("f{}.js", files.get()));
+                fs::write(&file, "function f() {}\n").unwrap();
+                new(CreateKind::File, file);
+            })
+            .unwrap()
+        };
+        assert!(!attempt(true), "{folder}: the folder itself counts");
+        assert_eq!(attempt(true), left_out, "{folder}");
+        if !left_out {
+            assert!(attempt(false), "{folder}");
+        }
+        let (_, source) = store.source_at("a.js", None).unwrap().unwrap();
+        assert!(source.text.contains(folder), "{folder} was not published");
+        let written = format!("{folder}/f{}.js", files.get());
+        assert_eq!(
+            store.source_at(&written, None).unwrap().is_some(),
+            !left_out,
+            "{written}"
+        );
+    }
+}
+
 #[test]
 fn build_output_filter_preserves_ignore_changes_and_source_renames() {
     use notify::{

@@ -116,7 +116,7 @@ fn changes_in_left_out_folders_do_not_count() {
 
 #[test]
 fn a_change_that_may_matter_counts() {
-    let mut f = fixture();
+    let f = fixture();
     write(&f.root, "src/new.csv", "1\n");
     for (kind, paths) in [
         (EDIT, &["src/a.ts"][..]),
@@ -141,15 +141,45 @@ fn a_change_that_may_matter_counts() {
         assert!(f.counts(kind, paths), "{kind:?} {paths:?}");
         assert!(f.on(), "{kind:?} {paths:?}");
     }
+}
 
-    // A folder the comparison hasn't seen, although a rule covers its name.
+/// A folder created since the comparison counts itself. Its contents count unless the same rules
+/// leave it out and the comparison walked its parent.
+#[test]
+fn a_new_folder_is_judged_by_the_same_rules() {
+    let mut f = fixture();
+    write(&f.root, ".gitignore", "cache/\n!.storybook\n");
+    assert!(f.counts(EDIT, &[".gitignore"]));
     f.compare();
-    write(&f.root, "src/cache/x", "1");
-    assert!(f.counts(EDIT, &["src/cache/x"]));
-    // One that took the place of a left-out folder.
+    for (folder, left_out) in [
+        (".cache", true),
+        ("src/cache", true),
+        (".storybook", false),
+        ("lib", false),
+        // Nobody read the rules in its parent yet.
+        ("lib/cache", false),
+    ] {
+        let file = format!("{folder}/deep/new.js");
+        write(&f.root, &file, "function n() {}\n");
+        assert!(f.counts(EventKind::Create(CreateKind::Folder), &[folder]));
+        for kind in [CREATE, EDIT, RENAME] {
+            assert_eq!(!f.counts(kind, &[&file]), left_out, "{kind:?} {file}");
+        }
+        assert!(f.on(), "{folder}");
+    }
+
+    // One that took the place of a left-out folder is left out too.
     fs::rename(f.root.join("cache"), f.root.join("old")).unwrap();
     write(&f.root, "cache/deep/entry.js", "function other() {}\n");
-    assert!(f.counts(EDIT, &["cache/deep/entry.js"]));
+    assert!(!f.counts(EDIT, &["cache/deep/entry.js"]));
+    // One that took the place of a walked folder may bring rules of its own.
+    fs::rename(f.root.join("src"), f.root.join("old/src")).unwrap();
+    write(&f.root, "src/cache/x", "1");
+    assert!(f.counts(EDIT, &["src/cache/x"]));
+    // A walked folder under a name that is left out.
+    f.compare();
+    fs::rename(f.root.join("lib"), f.root.join(".lib")).unwrap();
+    assert!(f.counts(EDIT, &[".lib/deep/new.js"]));
 }
 
 #[test]
@@ -161,11 +191,14 @@ fn symbolic_links_count() {
     assert!(f.counts(EDIT, &["cache/linked/a.ts"]));
 }
 
-/// A left-out folder counts under any other spelling, and an ignore file in any.
+/// A left-out folder counts under any spelling but its own, and an ignore file in any.
 #[test]
-fn a_spelling_the_comparison_did_not_see_counts() {
+fn a_spelling_that_is_not_the_one_on_disk_counts() {
     let f = fixture();
     assert!(f.counts(EDIT, &["Cache/deep/entry.js"]));
+    // A new folder whose name a rule covers only in the spelling of the event.
+    write(&f.root, "src/CACHE/x", "1");
+    assert!(f.counts(EDIT, &["src/cache/x"]));
     assert!(f.on());
     write(&f.root, "src/.GitIgnore", "");
     assert!(f.counts(EDIT, &["src/.GitIgnore"]));

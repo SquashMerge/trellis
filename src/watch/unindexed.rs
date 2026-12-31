@@ -1,25 +1,27 @@
 //! Changes in folders that the index leaves out (#2099).
 //!
 //! Once a comparison with the disk has covered every reported change, ingress drops changes
-//! inside the folders that comparison left out. Whatever it can't tell counts.
+//! inside the folders that its walk left out, or would leave out if they are new. Whatever it
+//! can't tell counts.
 use super::{Event, EventKind, ModifyKind, relevant_input, source, whole_checkout};
-use crate::capture::Capture;
+use crate::capture::{AdmissionRules, Capture};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, HashSet},
     fs,
     os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
 };
 
-/// The folders one comparison left out, by path, and by device and inode, so that a folder that
-/// took the place of one since isn't taken for it.
-#[derive(Debug)]
+/// The folders one comparison walked, and the rules by which it left out others.
 pub(crate) struct Unindexed {
     /// The checkout root as configured, and as resolved: events may use either.
     roots: [PathBuf; 2],
-    walked: BTreeSet<PathBuf>,
-    left_out: BTreeMap<PathBuf, (u64, u64)>,
+    /// By path, with device and inode, so that a folder that took the place of one since isn't
+    /// taken for it.
+    walked: BTreeMap<PathBuf, (u64, u64)>,
+    identities: HashSet<(u64, u64)>,
+    rules: AdmissionRules,
 }
 
 /// What a change is to the index, for telemetry. Fixed names: never a path.
@@ -32,26 +34,19 @@ pub(crate) struct ChangeKind {
 impl Unindexed {
     pub(crate) fn of(capture: &Capture, root: &Path) -> Self {
         let resolved = capture.physical_root();
-        let relative = |path: &Path| path.strip_prefix(resolved).ok().map(Path::to_owned);
-        let identities: HashSet<_> = capture.walked_folders().map(|(_, id)| id).collect();
-        let left_out = capture
-            .left_out_folders()
-            // The same folder reached twice, such as through a mount, is also one it walked.
-            .filter(|(_, id)| !identities.contains(id))
-            .filter_map(|(path, id)| Some((relative(path)?, id)))
-            .collect();
-        let walked = capture
+        let walked: BTreeMap<_, _> = capture
             .walked_folders()
-            .filter_map(|(path, _)| relative(path))
+            .filter_map(|(path, id)| Some((path.strip_prefix(resolved).ok()?.to_owned(), id)))
             .collect();
         Self {
             roots: [root.to_owned(), resolved.to_owned()],
+            identities: walked.values().copied().collect(),
             walked,
-            left_out,
+            rules: capture.admission_rules(),
         }
     }
 
-    /// Whether every path `event` names lies inside a folder the comparison left out.
+    /// Whether every path `event` names lies inside a left-out folder.
     pub(crate) fn ignores(&self, event: &Event, executable: Option<&Path>) -> bool {
         // A program that no longer resolves may be the very thing that changed.
         let Some(executable) = executable else {
@@ -76,7 +71,7 @@ impl Unindexed {
             EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
         ) && event.paths.iter().any(|path| {
             self.relative(path)
-                .is_some_and(|relative| self.walked.contains(relative))
+                .is_some_and(|relative| self.walked.contains_key(relative))
         })
     }
 
@@ -91,26 +86,48 @@ impl Unindexed {
             .then_some(relative)
     }
 
-    /// Whether `path` lies inside a folder the comparison left out, reached without a symbolic
-    /// link. The folder itself doesn't: its own removal or renaming can matter.
+    /// Whether `path` lies inside a folder that the comparison left out, or that is new since and
+    /// that its rules leave out. The folder itself doesn't: its coming, going or renaming can
+    /// matter. Its parent must be a folder the comparison walked, whose rules are known, and no
+    /// symbolic link may lead there.
     fn left_out(&self, path: &Path) -> bool {
         let Some(relative) = self.relative(path) else {
             return false;
         };
+        let root = &self.roots[1];
         let mut current = PathBuf::new();
         let mut inside = false;
         for part in relative.components() {
             current.push(part);
-            let meta = match fs::symlink_metadata(self.roots[1].join(&current)) {
+            let meta = match fs::symlink_metadata(root.join(&current)) {
                 Ok(meta) => meta,
                 Err(error) => return inside && error.kind() == std::io::ErrorKind::NotFound,
             };
             if meta.is_symlink() {
                 return false;
             }
-            inside |= current != relative
-                && meta.is_dir()
-                && self.left_out.get(&current) == Some(&(meta.dev(), meta.ino()));
+            if inside {
+                continue;
+            }
+            let id = (meta.dev(), meta.ino());
+            match self.walked.get(&current) {
+                Some(walked) if *walked == id => {}
+                Some(_) => return false,
+                None => {
+                    let folder = root.join(&current);
+                    inside = current != relative
+                        && meta.is_dir()
+                        // A walked folder under another name.
+                        && !self.identities.contains(&id)
+                        && self.rules.leaves_out_folder(&current)
+                        // The rules hold for the spelling on disk, which a file system that
+                        // ignores case can differ from.
+                        && fs::canonicalize(&folder).is_ok_and(|resolved| resolved == folder);
+                    if !inside {
+                        return false;
+                    }
+                }
+            }
         }
         inside
     }
@@ -160,7 +177,7 @@ fn names_ignore_file(event: &Event) -> bool {
 /// The newest covering comparison's [`Unindexed`], or `None` while every change counts.
 /// Installed and cleared only under the watcher's ingress lock, so that a change is either
 /// counted before an installation, which then doesn't happen, or judged again after it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub(super) struct Filter(Arc<Mutex<Option<Arc<Unindexed>>>>);
 
 impl Filter {

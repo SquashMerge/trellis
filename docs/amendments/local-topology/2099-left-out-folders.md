@@ -8,12 +8,12 @@
 
 **Changes in folders that the index leaves out don't count.** Changes inside folders that are always excluded, such as `.git` and `node_modules`, are ignored as before.
 
-Once a comparison with the disk has completed and covered every reported change, whether or not it published an index, the watcher can also ignore a change if every path it names lies inside a folder that this comparison left out because it is ignored, hidden or always excluded. Such a change neither starts an indexing attempt nor stops one. Changes to the running Trellis program and to rules files keep their effect wherever these files are.
+Once a comparison with the disk has completed and covered every reported change, whether or not it published an index, the watcher can also ignore a change if every path it names lies inside a folder that this comparison left out because it is ignored, hidden or always excluded. The same holds inside a folder created since then, if the same ignore rules leave it out and the comparison walked its parent folder. The new folder itself still counts. An ignored change neither starts an indexing attempt nor stops one. Changes to the running Trellis program and to rules files keep their effect wherever these files are.
 
 If Trellis can't be sure, the change counts. This includes:
 
 - symbolic links and paths through them;
-- the left-out folders themselves, and folders that the comparison didn't see;
+- the left-out folders themselves;
 - a left-out folder under a different spelling, also if only upper and lower case differ.
 
 A rename event that names only one path inside a left-out folder can be ignored: if the other end is elsewhere, it has its own event.
