@@ -4,7 +4,9 @@
 //          --out <result.json> --scratch <dir> --corpus <name>=<dir>[:<steps.json>] ...
 //
 // For every corpus it copies the sources into a scratch server worktree (adding the generated
-// tsconfig.json Trellis writes when there is none), starts the driver Trellis compiles in, asks
+// tsconfig.json Trellis writes when there is none, and then running both drivers for a generated
+// project (#2058), as Trellis does: "the CLI" below is then Trellis's batch driver around it),
+// starts the driver Trellis compiles in, asks
 // for a full emission and checks it equals the scip-typescript CLI byte for byte, document by
 // document and in order. Then, for every step, it edits the worktree, asks the driver for a delta
 // on its base and runs the CLI at the same revision. A delta passes when it would admit exactly
@@ -30,8 +32,10 @@ import { createRequire } from 'node:module';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
-export const HARNESS_VERSION = 3;
+export const HARNESS_VERSION = 4;
 const DRIVER = fileURLToPath(new URL('../../src/producer/drivers/scip-typescript-resident.cjs', import.meta.url));
+const BATCH_DRIVER = fileURLToPath(new URL('../../src/producer/drivers/scip-typescript-packages.cjs', import.meta.url));
+const GENERATED_TABLE = { version: 1, producer: '0.4.0', members: [], candidates: [], configs: [], replaces: [], overlay: [], configsLeft: 256, generated: true };
 const TSCONFIG = '{"compilerOptions":{"allowJs":true,"jsx":"preserve","target":"es2022","module":"commonjs"}}';
 const SOURCE = /\.(?:[cm]?[jt]sx?)$/;
 
@@ -156,15 +160,18 @@ async function runCorpus(args, corpus, scip) {
     fs.mkdirSync(path.dirname(path.join(worktree, file)), { recursive: true });
     fs.copyFileSync(from, path.join(worktree, file));
   }
-  if (!fs.existsSync(path.join(worktree, 'tsconfig.json')) && !fs.existsSync(path.join(worktree, 'jsconfig.json'))) {
+  const generated = !fs.existsSync(path.join(worktree, 'tsconfig.json')) && !fs.existsSync(path.join(worktree, 'jsconfig.json'));
+  const table = path.join(scratch, 'table.json');
+  if (generated) {
     fs.writeFileSync(path.join(worktree, 'tsconfig.json'), TSCONFIG);
+    fs.writeFileSync(table, JSON.stringify(GENERATED_TABLE));
   }
   const root = fs.realpathSync(worktree);
   const originals = new Map();
   const steps = corpus.steps ? JSON.parse(fs.readFileSync(corpus.steps, 'utf8')) : genericSteps(root, files.filter((f) => SOURCE.test(f)));
   fs.copyFileSync(DRIVER, path.join(server, 'driver', path.basename(DRIVER)));
   const sha = crypto.createHash('sha256').update(fs.readFileSync(DRIVER)).digest('hex');
-  const child = spawn(process.execPath, ['--max-old-space-size=6553', `../driver/${path.basename(DRIVER)}`, '--package', args.package, '--driver-sha256', sha], {
+  const child = spawn(process.execPath, ['--max-old-space-size=6553', `../driver/${path.basename(DRIVER)}`, '--package', args.package, '--driver-sha256', sha, ...(generated ? ['--generated-project', 'true'] : [])], {
     cwd: root,
     stdio: ['pipe', 'pipe', 'inherit'],
   });
@@ -188,8 +195,10 @@ async function runCorpus(args, corpus, scip) {
     const output = path.join(scratch, `${name}.scip`);
     const log = path.join(scratch, `${name}.log`);
     const fd = fs.openSync(log, 'w');
+    const main = path.join(args.package, 'dist/src/main.js');
+    const command = generated ? [BATCH_DRIVER, main, table, path.join(scratch, `${name}.report`)] : [main];
     try {
-      execFileSync(process.execPath, ['--max-old-space-size=6553', path.join(args.package, 'dist/src/main.js'), 'index', '--output', output, '--no-progress-bar'], { cwd: root, stdio: ['ignore', fd, fd] });
+      execFileSync(process.execPath, ['--max-old-space-size=6553', ...command, 'index', '--output', output, '--no-progress-bar'], { cwd: root, stdio: ['ignore', fd, fd] });
     } catch (error) {
       printTail(log);
       throw error;
@@ -206,7 +215,7 @@ async function runCorpus(args, corpus, scip) {
     }
   };
   const ready = JSON.parse(await next());
-  const result = { corpus: corpus.name, typescript: ready.typescript, scipTypescript: ready.scipTypescript, steps: [], failures: [] };
+  const result = { corpus: corpus.name, generated, typescript: ready.typescript, scipTypescript: ready.scipTypescript, steps: [], failures: [] };
   const full0 = await call({ op: 'full', revision: 'r0' });
   const cli0 = cli('cli-r0');
   const ours = fs.readFileSync(full0.file);
@@ -252,6 +261,7 @@ async function runCorpus(args, corpus, scip) {
     current = rev;
     const cliN = cli(`cli-${rev}`);
     const entry = { name: step.name, mode: reply.mode ?? reply.type, reason: reply.reason ?? null, ms: Math.round(reply.ms), rssBytes: rss(), failures: [] };
+    if (step.mode && entry.mode !== step.mode) entry.failures.push(`the step is ${entry.mode}, not ${step.mode}`);
     if (reply.type !== 'done') entry.failures.push(`reply ${reply.type} ${reply.code ?? ''}`);
     else if (reply.mode === 'delta') {
       const out = admittedClaims(scip, reply.file);

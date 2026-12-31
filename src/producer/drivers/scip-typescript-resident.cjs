@@ -88,6 +88,7 @@ function parseArgs(argv) {
     const [flag, value] = [argv[at], argv[at + 1]];
     if (value === undefined) fail(null, 'arguments', `missing value for ${flag}`);
     if (flag === '--package') args.package = value;
+    else if (flag === '--generated-project') args.generated = value === 'true';
     else if (flag === '--driver-sha256') args.driverSha256 = value;
     else fail(null, 'arguments', `unknown argument ${flag}`);
   }
@@ -109,6 +110,11 @@ try {
   scip = load('./scip');
   maxFileByteSize = load('./parseHumanByteSizeIntoNumber').parseHumanByteSizeIntoNumber('1mb');
   scipVersion = load('../package.json').version;
+  if (args.generated) {
+    // The plan passes the argument only for these versions.
+    if (ts.version !== '5.9.3' || scipVersion !== '0.4.0') throw new Error('--generated-project requires scip-typescript 0.4.0 and TypeScript 5.9.3');
+    hideAmbientMarks(FileIndexer);
+  }
 } catch (error) {
   fail(null, 'modules', error && error.message);
 }
@@ -158,6 +164,101 @@ function loadProject() {
   return config;
 }
 
+// --- Ambient modules of a generated project (#2058); both scip-typescript drivers hold this part ---
+// One generated project holds the whole checkout, so a block `declare module 'x'` of one package
+// applies to every file, and the checker prefers it to the file that an import finds. The checker
+// asks for ambient modules only by names that aren't relative. So an import that must not get the
+// block carries a relative-looking name while the checker lives, and `getResolvedModule` answers
+// for that name. Creating the checker already merges the augmentations of other modules into them,
+// by the names the imports have then. So the program must not have a checker yet, and may have
+// only one. `ts.createProgram` makes none; a language service does before it returns the program.
+// This relies on internals of the pinned TypeScript.
+const AMBIENT_MARK = /^\.\/trellis-ambient:(file|none):/;
+
+/** Give each import of an ambient module's exact name the block, the file it finds, or nothing.
+ * The program must not have a checker yet. Returns the decisions, and the renamed literals as
+ * [literal, name, marked name]. */
+function scopeAmbientModules(ts, program, root) {
+  const packages = new Map();
+  const packageOf = (dir) => {
+    if (!packages.has(dir)) {
+      packages.set(dir, dir === root || dir === path.dirname(dir) || fs.existsSync(path.join(dir, 'package.json'))
+        ? dir : packageOf(path.dirname(dir)));
+    }
+    return packages.get(dir);
+  };
+  // If a package is installed twice, TypeScript stands a redirect in for the second copy of a file.
+  // It shares the first copy's nodes and is never bound.
+  const target = (source) => source?.redirectInfo?.redirectTarget ?? source;
+  const sources = program.getSourceFiles().filter((source) => target(source) === source);
+  const blocks = new Map();
+  for (const source of sources) {
+    // `ambientModuleNames` lists only the blocks of declaration files.
+    if (ts.isExternalModule(source)) continue;
+    const declared = source.statements.filter(ts.isModuleWithStringLiteralName);
+    if (!declared.length) continue;
+    // Only binding shows whether a JavaScript file is a CommonJS module, whose blocks don't count.
+    // The checker would bind it the same way, and doesn't bind it again.
+    if (ts.isSourceFileJS(source)) ts.bindSourceFile(source, program.getCompilerOptions());
+    if (ts.isExternalOrCommonJsModule(source)) continue;
+    for (const { name } of declared) {
+      // TypeScript refuses a block with a relative name, and never uses it.
+      if (ts.isExternalModuleNameRelative(name.text)) continue;
+      if (!blocks.has(name.text)) blocks.set(name.text, { owners: new Set(), files: new Set() });
+      const block = blocks.get(name.text);
+      block.owners.add(packageOf(path.dirname(source.fileName)));
+      block.files.add(source);
+    }
+  }
+  const decisions = new Map();
+  const marked = [];
+  if (!blocks.size) return { decisions, marked };
+  const resolve = program.getResolvedModule;
+  // A file without a symbol ends the lookup. If nothing were found, the checker would go on to
+  // patterns such as `declare module '*'`. No file of the program is sure to have no symbol, so
+  // this one is made up. The checker finds it by its name, and never binds it.
+  const getSourceFile = program.getSourceFile;
+  const empty = ts.createSourceFile('/trellis-ambient:none.d.ts', '', ts.ScriptTarget.Latest);
+  program.getSourceFile = (name) => (name === empty.fileName ? empty : getSourceFile(name));
+  const nothing = { resolvedModule: { resolvedFileName: empty.fileName, extension: ts.Extension.Dts, isExternalLibraryImport: false } };
+  for (const source of sources) {
+    const own = packageOf(path.dirname(source.fileName));
+    for (const literal of [...source.imports, ...source.moduleAugmentations.filter(ts.isStringLiteral)]) {
+      const name = literal.text;
+      const block = blocks.get(name);
+      // The checker looks up an import that JSX implies by a name of its own.
+      if (!block || ts.nodeIsSynthesized(literal)) continue;
+      const { owners, files } = block;
+      const mode = program.getModeForUsageLocation(source, literal);
+      const found = resolve(source, name, mode)?.resolvedModule;
+      const file = found && target(getSourceFile(found.resolvedFileName));
+      // The file that the import finds may itself be the only one with blocks of that name. It isn't
+      // a module, so its block is what the import gets.
+      const decision = owners.has(own) ? (owners.size === 1 && !found ? 'block' : 'none')
+        : !file ? 'none' : files.size === 1 && files.has(file) ? 'block' : 'file';
+      decisions.set(JSON.stringify([source.fileName, name, mode]), decision);
+      if (decision === 'block') continue;
+      literal.text = `./trellis-ambient:${decision}:${name}`;
+      marked.push([literal, name, literal.text]);
+    }
+  }
+  program.getResolvedModule = (source, name, mode) => {
+    const mark = AMBIENT_MARK.exec(name);
+    if (!mark) return resolve(source, name, mode);
+    return mark[1] === 'file' ? resolve(source, name.slice(mark[0].length), mode) : nothing;
+  };
+  return { decisions, marked };
+}
+
+/** TypeScript can print a marked name in a signature. */
+function hideAmbientMarks(FileIndexer) {
+  const hide = FileIndexer.prototype.hideWorkingDirectory;
+  FileIndexer.prototype.hideWorkingDirectory = function (value) {
+    return hide.call(this, value).replace(/\.\/trellis-ambient:(?:file|none):/g, '');
+  };
+}
+// --- End of the shared part ---
+
 // --- Server state ---
 
 // `null` until the first full emission, and again after a failed one.
@@ -170,6 +271,9 @@ function newState(revision) {
     fileNames: config.fileNames,
     fileSet: new Set(config.fileNames),
     versions: new Map(),
+    // file -> its source file, as last parsed.
+    sources: new Map(),
+    program: undefined,
     invalidate: false,
     revision,
     // revision X -> A_X, the union of the step sets from X to `revision` (at most MAX_HISTORY).
@@ -180,34 +284,50 @@ function newState(revision) {
     // file -> the bytes a full run at `revision` writes for it, for every file indexed since the
     // last full emission (null: no occurrence).
     outputs: new Map(),
+    // What `scopeAmbientModules` decided for the current program.
+    ambient: { decisions: new Map(), marked: [] },
   };
-  const host = {
-    getScriptFileNames: () => s.fileNames,
-    getScriptVersion: (file) => String(s.versions.get(file) ?? 0),
-    // A text snapshot has no change range, so every edit parses a new source file and the
-    // previous program's source files stay intact until the step is decided.
-    getScriptSnapshot: (file) => {
-      const text = ts.sys.readFile(file);
-      return text === undefined ? undefined : ts.ScriptSnapshot.fromString(text);
-    },
-    getCurrentDirectory: () => cwd,
-    getCompilationSettings: () => s.config.options,
-    getProjectReferences: () => s.config.projectReferences,
-    getDefaultLibFileName: (options) => ts.getDefaultLibFilePath(options),
-    useCaseSensitiveFileNames: () => ts.sys.useCaseSensitiveFileNames,
-    getNewLine: () => ts.sys.newLine,
-    fileExists: ts.sys.fileExists,
-    readFile: ts.sys.readFile,
-    readDirectory: ts.sys.readDirectory,
-    directoryExists: ts.sys.directoryExists,
-    getDirectories: ts.sys.getDirectories,
-    realpath: ts.sys.realpath,
-    // Set for a step that adds or deletes a file: every module resolution is redone, as a
-    // fresh program at the new revision would do it.
-    hasInvalidatedResolutions: () => s.invalidate,
+  const host = ts.createCompilerHost(config.options);
+  const parse = host.getSourceFile;
+  // An edit parses a new source file, so the previous program's files stay intact until the step
+  // is decided. A file that didn't change keeps its source file, and with it its symbols.
+  host.getSourceFile = (file, options, onError) => {
+    const key = `${s.versions.get(file) ?? 0}:${options.impliedNodeFormat}`;
+    const known = s.sources.get(file);
+    if (known && known.key === key) return known.source;
+    const source = parse(file, options, onError);
+    if (source) s.sources.set(file, { key, source });
+    return source;
   };
-  s.ls = ts.createLanguageService(host, ts.createDocumentRegistry());
+  // Set for a step that adds or deletes a file: every module resolution is redone, as a fresh
+  // program at the new revision would do it.
+  host.hasInvalidatedResolutions = () => s.invalidate;
+  s.host = host;
   return s;
+}
+
+/** The program at the current revision, made as scip-typescript makes it. It has no checker yet. */
+function createProgram() {
+  const { fileNames: rootNames, options, projectReferences } = state.config;
+  const program = ts.createProgram({ rootNames, options, projectReferences, host: state.host, oldProgram: state.program });
+  if (args.generated) state.ambient = scopeAmbientModules(ts, program, cwd);
+  state.program = program;
+  return program;
+}
+
+/** The next program for a step. TypeScript compares and resolves imports by their own names, and
+ * the two programs share the files that didn't change. A file that only the old program has gets
+ * its marks back, so that its checker answers as before. Escalates if an untouched file's import
+ * has another decision now: its bound symbols and output may no longer hold. */
+function nextProgram(touched) {
+  const before = state.ambient;
+  for (const [literal, name] of before.marked) literal.text = name;
+  const program = createProgram();
+  for (const [literal, name, mark] of before.marked) if (literal.text === name) literal.text = mark;
+  const now = state.ambient.decisions;
+  const moved = [...new Set([...before.decisions.keys(), ...now.keys()])].some((key) =>
+    before.decisions.get(key) !== now.get(key) && !touched.includes(JSON.parse(key)[0]));
+  return { program, moved };
 }
 
 // --- Emission ---
@@ -318,7 +438,7 @@ function full(request, reason) {
   state = null;
   const next = newState(request.revision);
   state = next;
-  const program = state.ls.getProgram();
+  const program = createProgram();
   const checker = program.getTypeChecker();
   const table = sharedTable();
   const constructors = new Map();
@@ -452,24 +572,29 @@ function step(request) {
   const added = request.added.map(absolute);
   const deleted = request.deleted.map(absolute);
   const touched = [...changed, ...added, ...deleted];
-  const oldProgram = state.ls.getProgram();
+  const oldProgram = state.program;
   for (const file of touched) state.versions.set(file, (state.versions.get(file) ?? 0) + 1);
   const structural = added.length > 0 || deleted.length > 0;
   if (structural) {
     const config = loadProject();
+    if (!util.isDeepStrictEqual(config.options, state.config.options)) throw new Escalation('compiler options');
     state.config = config;
     state.fileNames = config.fileNames;
     state.fileSet = new Set(config.fileNames);
     state.invalidate = true;
   }
-  let program;
+  let program, moved;
   try {
-    program = state.ls.getProgram();
+    ({ program, moved } = nextProgram(touched));
   } finally {
     state.invalidate = false;
   }
   // The step is applied; whatever is decided now, the server is at `revision`.
   state.revision = request.revision;
+  for (const file of deleted) state.sources.delete(file);
+  if (moved) throw new Escalation('ambient module');
+  // Binds the new files. Before that, a CommonJS module looks like a global script.
+  program.getTypeChecker();
   const roots = new Set([...added, ...deleted]);
   for (const file of touched) {
     const before = oldProgram.getSourceFile(file);

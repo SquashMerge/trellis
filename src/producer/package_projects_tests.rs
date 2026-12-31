@@ -258,6 +258,7 @@ fn v1_contract_fixtures_deserialize() {
                 sha256: "671920f9e86e8620695b89c0328206cb79c2ae66dd7bf466a0644e20d1cfd9f1".into(),
             }],
             configs_left: 256,
+            generated: false,
         }
     );
     assert_eq!(

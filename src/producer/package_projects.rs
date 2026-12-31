@@ -36,6 +36,10 @@ pub(crate) struct Table {
     pub replaces: Vec<String>,
     pub overlay: Vec<Overlay>,
     pub configs_left: u32,
+    /// Whether Trellis's generated config makes one project of the whole checkout, so that the
+    /// driver scopes `declare module` blocks to their packages (#2058). Absent otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generated: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -95,6 +99,8 @@ pub(crate) mod v2 {
         pub replaces: Vec<String>,
         pub overlay: Vec<Overlay>,
         pub configs_left: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub generated: bool,
         #[serde(deserialize_with = "Option::deserialize")]
         pub links: Option<Links>,
     }
@@ -874,6 +880,7 @@ impl Plan {
             replaces: self.replaces.clone(),
             overlay: self.overlay.iter().map(|file| file.entry.clone()).collect(),
             configs_left: (MAX_CONFIGS - self.skipped_configs.len()) as u32,
+            generated: false,
         }
     }
 

@@ -84,8 +84,13 @@ pub struct CommandSpec {
     pub bin_links: Vec<BinLink>,
 }
 
-/// Wrap a candidate-bearing batch command or an active link table. Both trust rows keep their
-/// stock heap, environment and index arguments. Without either, the command remains stock.
+/// The resident scip-typescript driver's argument for a run with Trellis's generated config,
+/// which the batch driver reads in its table (#2058).
+pub(crate) const GENERATED_PROJECT_FLAG: &str = "--generated-project";
+
+/// Wrap a candidate-bearing batch command, an active link table or a generated project. Both
+/// trust rows keep their stock heap, environment and index arguments. Without any of these, the
+/// command remains stock.
 pub(crate) fn package_command(
     mut command: CommandSpec,
     run: &str,
