@@ -5,6 +5,7 @@
 //! optional, run in this order:
 //!
 //! - `marker`: file that receives argv before anything else;
+//! - `niceness`: file to which this run appends its nice value (#2102);
 //! - `envdump`: file that receives `{env, argv, cwd, which}`;
 //! - `which`: names searched on the stub's own `PATH`, recorded in the dump;
 //! - `stderr`: number of lines to write to stderr;
@@ -139,6 +140,14 @@ fn main() {
             .open(marker)
             .expect("marker");
         writeln!(file, "{}", args.join(" ")).expect("marker");
+    }
+    if let Some(report) = mode["niceness"].as_str() {
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(report)
+            .expect("niceness");
+        writeln!(file, "{}", process_info::niceness(0)).expect("niceness");
     }
     if let Some(dump) = mode["envdump"].as_str() {
         let env: serde_json::Map<String, Value> =

@@ -13,7 +13,7 @@ use std::{
 use trellis::producer::{
     ProducerName, TrustProfile,
     detect::{Declared, Environment, Exe, Resolution, Verification},
-    exec::{Hooks, Limits, ProducerSpec, spawn_producer},
+    exec::{Hooks, Limits, Priority, ProducerSpec, spawn_producer},
     profiles::{self, Stub, Target},
 };
 
@@ -109,6 +109,7 @@ fn spawn(argv: Vec<String>, env: BTreeMap<String, String>, run: &Path) {
         env,
         artifact: run.join("out/index.scip"),
         log_dir: Some(run.join("logs")),
+        priority: Priority::Inherited,
     };
     let limits = Limits {
         timeout: std::time::Duration::from_secs(120),

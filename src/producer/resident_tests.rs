@@ -5,7 +5,7 @@
 use super::ExitReport;
 use super::auto::Clock;
 use super::auto_gate::Probes;
-use super::exec::ProducerSpec;
+use super::exec::{Priority, ProducerSpec};
 use super::resident::*;
 use super::{GroupStatus, ProcessIdentity};
 use crate::batch_descriptor::ResidentFallback;
@@ -375,6 +375,7 @@ fn spec(dir: &Path) -> ProducerSpec {
         env: BTreeMap::new(),
         artifact: dir.join("out"),
         log_dir: None,
+        priority: Priority::Low,
     }
 }
 

@@ -11,7 +11,8 @@ use std::{
 };
 use trellis::producer::GroupStatus;
 use trellis::producer::exec::{
-    Ending, Hooks, LimitKind, Limits, ProcessOutcome, ProducerSpec, TAIL_BYTES, spawn_producer,
+    Ending, Hooks, LimitKind, Limits, Priority, ProcessOutcome, ProducerSpec, TAIL_BYTES,
+    spawn_producer,
 };
 
 use crate::support;
@@ -48,6 +49,7 @@ impl Run {
             env: BTreeMap::new(),
             artifact: self.path("out.scip"),
             log_dir: Some(self.path("logs")),
+            priority: Priority::Inherited,
         }
     }
 }
@@ -416,6 +418,79 @@ fn a_term_ignoring_member_is_killed_and_the_group_proven_empty() {
     assert_eq!(outcome.diagnostics.group_status, GroupStatus::Empty);
     wait_all_gone(&pids(&pidfile));
     reaper.disarm();
+}
+
+/// The nice value a low-priority process has when the caller's is `own`.
+fn lowered(own: i32) -> i32 {
+    // The highest nice value: 19 on Linux, 20 on macOS.
+    let most = if cfg!(target_os = "macos") { 20 } else { 19 };
+    (own + 10).min(most)
+}
+
+/// #2102: an automatic run gives way to other work. Its child processes inherit that; a run
+/// somebody asked for keeps the daemon's priority.
+#[test]
+fn a_low_priority_run_lowers_its_whole_group_and_only_that() {
+    let own = trellis::process_info::niceness(0);
+    for (priority, expected) in [
+        (Priority::Low, lowered(own)),
+        (Priority::Inherited, own),
+        // The run before it did not lower the daemon.
+        (Priority::Low, lowered(own)),
+    ] {
+        let run_dir = Run::new();
+        let report = run_dir.path("niceness");
+        // `ps` reads the leader and a descendant from outside.
+        let script = format!(
+            "ps -o nice= -p $$ > '{0}'; /bin/sh -c 'ps -o nice= -p $$; exit 0' >> '{0}'",
+            report.display()
+        );
+        let spec = ProducerSpec {
+            argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            env: BTreeMap::from([("PATH".to_owned(), "/bin:/usr/bin".to_owned())]),
+            priority,
+            ..run_dir.spec(&json!({}))
+        };
+        let outcome = run(&spec, &fast());
+        assert_eq!(outcome.ending, Ending::Exited, "{outcome:?}");
+        let values: Vec<i32> = fs::read_to_string(&report)
+            .unwrap()
+            .lines()
+            .map(|line| line.trim().parse().unwrap())
+            .collect();
+        assert_eq!(values, [expected, expected], "{priority:?}");
+    }
+    assert_eq!(trellis::process_info::niceness(0), own);
+}
+
+/// #2102: with autogroup, Linux compares sessions first, so the run's own session needs the
+/// lower priority too.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_low_priority_run_lowers_its_session_where_linux_groups_by_session() {
+    if !Path::new("/proc/self/autogroup").exists() {
+        return;
+    }
+    for (priority, expected) in [(Priority::Low, "nice 10"), (Priority::Inherited, "nice 0")] {
+        let run_dir = Run::new();
+        let report = run_dir.path("autogroup");
+        let script = format!(
+            "read -r line < /proc/self/autogroup; echo \"$line\" > '{}'",
+            report.display()
+        );
+        let spec = ProducerSpec {
+            argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            priority,
+            ..run_dir.spec(&json!({}))
+        };
+        assert_eq!(run(&spec, &fast()).ending, Ending::Exited);
+        let text = fs::read_to_string(&report).unwrap();
+        // A kernel can have the file and leave sessions ungrouped: then there is nothing to read.
+        if text.trim().is_empty() {
+            return;
+        }
+        assert!(text.trim().ends_with(expected), "{priority:?}: {text}");
+    }
 }
 
 #[test]

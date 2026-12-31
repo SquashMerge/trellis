@@ -5,7 +5,7 @@
 
 use super::approval;
 use super::batch::{self, ARTIFACT_PATH, BatchSpec};
-use super::exec::{self, Ending, Hooks, ProducerSpec};
+use super::exec::{self, Ending, Hooks, Priority, ProducerSpec};
 use super::failure;
 use super::import::{self, ImportOutcome, ImportScheduler};
 use super::plan::{self, PlanRequest, Prepared};
@@ -193,6 +193,15 @@ pub struct RunContext<'a> {
     /// The checkout's resident servers, for an automatic run (#1420, #1417). A manual run has
     /// none: it is always a batch run.
     pub resident: Option<&'a ResidentOwner>,
+}
+
+/// An automatic run gives way to other work on the machine (#2102). Somebody waits for a manual
+/// one.
+fn priority_of(origin: RunOrigin) -> Priority {
+    match origin {
+        RunOrigin::Manual => Priority::Inherited,
+        RunOrigin::Auto => Priority::Low,
+    }
 }
 
 /// Why the cancel flag was raised.
@@ -958,6 +967,7 @@ impl Run<'_> {
                 env: command.env.clone(),
                 artifact: self.dir.join(ARTIFACT_PATH),
                 log_dir: Some(self.dir.join("logs")),
+                priority: priority_of(self.active.origin),
             };
             let mut limits = plan::effective_limits(prepared.limits);
             limits.timeout = limits.timeout.saturating_sub(producer_time);
@@ -1454,6 +1464,8 @@ impl Run<'_> {
                     env: command.env,
                     artifact: dir.join("out"),
                     log_dir: Some(dir.join("logs")),
+                    // Only automatic runs use a server.
+                    priority: Priority::Low,
                 })
             })
         };

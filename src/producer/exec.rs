@@ -38,6 +38,44 @@ pub struct ProducerSpec {
     pub artifact: PathBuf,
     /// Receives `stdout` and `stderr` (capped on disk) when set.
     pub log_dir: Option<PathBuf>,
+    pub priority: Priority,
+}
+
+/// The CPU priority a producer and everything it starts run at.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Priority {
+    /// The daemon's own: somebody asked for the run and waits for it.
+    Inherited,
+    /// Below it: Trellis started the run by itself, beside other work (#2102).
+    Low,
+}
+
+/// What [`Priority::Low`] adds to the daemon's nice value.
+const LOW_NICE: libc::c_int = 10;
+
+/// Lower the calling process's CPU priority, between fork and exec: system calls only, no
+/// allocation. A failure is ignored, since the run is right at any priority.
+fn lower_priority() {
+    // SAFETY: nice takes no pointer and changes only this process.
+    unsafe {
+        libc::nice(LOW_NICE);
+    }
+    // Where Linux groups processes by session (autogroup), a nice value only counts inside its
+    // own session, and `setsid` has just made a new one: the session gets the value as well.
+    // Without autogroup the file does not exist.
+    #[cfg(target_os = "linux")]
+    // SAFETY: the path is NUL-terminated and the buffer is as long as its length says.
+    unsafe {
+        let file = libc::open(
+            c"/proc/self/autogroup".as_ptr(),
+            libc::O_WRONLY | libc::O_CLOEXEC,
+        );
+        if file >= 0 {
+            let value = b"10";
+            libc::write(file, value.as_ptr().cast(), value.len());
+            libc::close(file);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -447,6 +485,7 @@ fn sigchld_auto_reaps() -> bool {
 /// both come through here.
 fn spawn_group(spec: &ProducerSpec, stdin: Stdio) -> Result<Child> {
     ensure!(!spec.argv.is_empty(), "producer argv is empty");
+    let low = spec.priority == Priority::Low;
     let mut command = Command::new(&spec.argv[0]);
     command
         .args(&spec.argv[1..])
@@ -460,7 +499,7 @@ fn spawn_group(spec: &ProducerSpec, stdin: Stdio) -> Result<Child> {
     // killpg reaches every descendant that stays in the group. Core dumps of a
     // killed producer must not fill the disk.
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
             if libc::setsid() == -1 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -470,6 +509,9 @@ fn spawn_group(spec: &ProducerSpec, stdin: Stdio) -> Result<Child> {
             };
             if libc::setrlimit(libc::RLIMIT_CORE, &none) == -1 {
                 return Err(std::io::Error::last_os_error());
+            }
+            if low {
+                lower_priority();
             }
             Ok(())
         });

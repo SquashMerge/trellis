@@ -145,3 +145,10 @@ mod imp {
         Some(pages * page)
     }
 }
+
+/// The nice value of `pid`, or of the calling process for 0. A process that is gone reads as -1.
+#[cfg(feature = "test-support")]
+pub fn niceness(pid: libc::pid_t) -> i32 {
+    // SAFETY: getpriority takes no pointer and changes nothing.
+    unsafe { libc::getpriority(libc::PRIO_PROCESS as _, pid as libc::id_t) }
+}

@@ -17,7 +17,7 @@ use trellis::{
     },
     indexer::{IndexOptions, index_workspace_bundle},
     model::IndexPin,
-    producer::exec::{Hooks, Limits, ProducerSpec, spawn_producer},
+    producer::exec::{Hooks, Limits, Priority, ProducerSpec, spawn_producer},
     semantic_batch::{
         BatchCounters, BatchLimits, LookupBudget, StageInput, StageOwner, stage_batch,
     },
@@ -404,6 +404,7 @@ impl CapturedArchitecture {
                 env: BTreeMap::new(),
                 artifact: output.clone(),
                 log_dir: None,
+                priority: Priority::Inherited,
             },
             &Limits::default(),
             &self.cancel,
