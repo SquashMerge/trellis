@@ -54,6 +54,17 @@ fn a_due_catch_up_ends_the_run_after_the_unit_in_flight() {
 }
 
 #[test]
+fn a_stop_ends_the_run_after_the_unit_in_flight() {
+    let (_tmp, store, state, _options) = with_a_due_revision();
+    let hooked = Arc::downgrade(&state);
+    *state.maintenance_hook.lock().unwrap() = Some(Box::new(move || {
+        hooked.upgrade().unwrap().request_stop();
+    }));
+    state.run_maintenance_units(None);
+    assert_eq!((units(&state), released(&store)), (1, 0));
+}
+
+#[test]
 fn accepted_work_ends_the_run() {
     let accept: [fn(&Store, &DaemonState, &IndexOptions); 3] = [
         // A request, through a Store that wakes no worker.

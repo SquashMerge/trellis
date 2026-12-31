@@ -6433,7 +6433,7 @@ macro_rules! revision_release_holds {
     };
 }
 
-/// Up to 64 stored proofs of a capture no selection names and no proof derives from. Captures
+/// Up to 2,048 stored proofs of a capture no selection names and no proof derives from. Captures
 /// come first: a scan over every stored proof, each checked against every provenance row, held
 /// one release step for tens of minutes once several large batches were retained (#567).
 /// `semantic_provenance_derived` serves both the provenance probe here and the foreign-key
@@ -10055,16 +10055,21 @@ fn collect_unselected_batch_chunk(db: &Connection, batch: i64) -> Result<bool> {
     Ok(deleted > 0)
 }
 
+/// How many witness documents one release step deletes: each holds a whole document's snapshot.
+/// The step first deletes the headers of the batches these documents belong to, because a header
+/// says that its batch's witness is complete. So both statements take this one limit.
+const WITNESS_DOCUMENT_ROWS: i64 = 64;
+
 /// Each deletes a bounded number of raw rows that only unselected batches own: 2,048 small
-/// rows (#2109), or 64 rows that carry more.
+/// rows (#2109), 64 rows that carry more, or `WITNESS_DOCUMENT_ROWS` (?1).
 const UNSELECTED_WITNESSES_OF_DOCUMENTS_SQL: &str = "DELETE FROM semantic_batch_witnesses WHERE batch_id IN (
                 SELECT d.batch_id FROM semantic_batch_witness_documents d
                 WHERE NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections s WHERE s.batch_id=d.batch_id OR s.base_batch_id=d.batch_id)
-                ORDER BY d.rowid LIMIT 64)";
+                ORDER BY d.rowid LIMIT ?1)";
 const UNSELECTED_WITNESS_DOCUMENTS_SQL: &str = "DELETE FROM semantic_batch_witness_documents WHERE rowid IN (
                 SELECT d.rowid FROM semantic_batch_witness_documents d
                 WHERE NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections s WHERE s.batch_id=d.batch_id OR s.base_batch_id=d.batch_id)
-                ORDER BY d.rowid LIMIT 2048)";
+                ORDER BY d.rowid LIMIT ?1)";
 const UNSELECTED_WITNESS_HEADERS_SQL: &str = "DELETE FROM semantic_batch_witnesses WHERE batch_id IN (
                 SELECT w.batch_id FROM semantic_batch_witnesses w
                 WHERE NOT EXISTS(SELECT 1 FROM semantic_revision_raw_selections s WHERE s.batch_id=w.batch_id OR s.base_batch_id=w.batch_id)
@@ -10081,8 +10086,11 @@ fn unselected_proofs_sql() -> String {
 
 /// One bounded chunk of each raw table that only unselected batches own. True if it deleted any.
 fn release_unselected_raw_chunk(db: &Connection) -> Result<bool> {
-    db.execute(UNSELECTED_WITNESSES_OF_DOCUMENTS_SQL, [])?;
-    let witnesses = db.execute(UNSELECTED_WITNESS_DOCUMENTS_SQL, [])?;
+    db.execute(
+        UNSELECTED_WITNESSES_OF_DOCUMENTS_SQL,
+        [WITNESS_DOCUMENT_ROWS],
+    )?;
+    let witnesses = db.execute(UNSELECTED_WITNESS_DOCUMENTS_SQL, [WITNESS_DOCUMENT_ROWS])?;
     if witnesses > 0 {
         return Ok(true);
     }

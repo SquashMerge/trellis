@@ -709,6 +709,10 @@ const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 /// checks the published state again after a unit's COMMIT, which took longer than the unit.
 const MAINTENANCE_RUN: Duration = Duration::from_secs(2);
 
+/// How long due retention waits for catch-ups that follow one another before it gets one unit
+/// in between (#2109).
+const MAINTENANCE_MAX_WAIT: Duration = Duration::from_secs(600);
+
 impl DaemonState {
     /// Start this checkout's worker thread, or wake it if it is running. A
     /// synchronous fixture without a Tokio runtime drives `worker_step` itself.
@@ -811,16 +815,23 @@ impl DaemonState {
 
     /// Retention units, one after another while each makes progress. The run ends for a wake, a
     /// stop, a due watcher check, a catch-up due at `semantic_due`, or after `MAINTENANCE_RUN`.
-    /// Each unit itself also yields to accepted requests and a waiting publication.
-    pub(super) fn run_maintenance_units(&self, semantic_due: Option<Instant>) {
+    /// Each unit itself also yields to accepted requests and a waiting publication. Returns
+    /// whether a unit made progress.
+    pub(super) fn run_maintenance_units(&self, semantic_due: Option<Instant>) -> bool {
         let started = Instant::now();
-        while self.run_maintenance_unit()
-            && started.elapsed() < MAINTENANCE_RUN
-            && !self.stop_requested()
-            && self.maintenance_ready()
-            && !self.watcher_due()
-            && semantic_due.is_none_or(|due| self.worker_now() < due)
-        {}
+        let mut progress = false;
+        while self.run_maintenance_unit() {
+            progress = true;
+            let next = started.elapsed() < MAINTENANCE_RUN
+                && !self.stop_requested()
+                && self.maintenance_ready()
+                && !self.watcher_due()
+                && semantic_due.is_none_or(|due| self.worker_now() < due);
+            if !next {
+                break;
+            }
+        }
+        progress
     }
 
     fn watcher_due(&self) -> bool {
@@ -1407,6 +1418,8 @@ fn worker_loop_with_wait(
 ) {
     let mut semantic = semantic::SemanticMaintenance::default();
     let mut deadline = weak.upgrade().map(|state| state.worker_now());
+    // Since when retention has been due without making progress.
+    let mut retention_waiting: Option<Instant> = None;
     loop {
         wait(deadline);
         if crate::index_coordinator::diagnostics_enabled() {
@@ -1455,12 +1468,21 @@ fn worker_loop_with_wait(
                 // A submitted `gc --run` follows the foreground step (#1316).
                 state.run_requested_gc();
                 // A catch-up brings proofs up to date after an edit, so retention waits until
-                // it has nothing to do or waits itself (#2109).
+                // it has nothing to do or waits itself (#2109). After `MAINTENANCE_MAX_WAIT` it
+                // gets one unit all the same: the catch-up's next unit is due at once.
                 let mut semantic_due = semantic.run_unit(&state, &inbox.shutdown);
-                if !semantic.advanced() && state.maintenance_ready() {
-                    state.run_maintenance_units(semantic_due);
-                    // A retention unit is a real selection boundary too.
-                    semantic_due = Some(state.worker_now());
+                if state.maintenance_ready() {
+                    let now = state.worker_now();
+                    let since = *retention_waiting.get_or_insert(now);
+                    if !semantic.advanced()
+                        || now.saturating_duration_since(since) >= MAINTENANCE_MAX_WAIT
+                    {
+                        if state.run_maintenance_units(semantic_due) {
+                            retention_waiting = None;
+                        }
+                        // A retention unit is a real selection boundary too.
+                        semantic_due = Some(state.worker_now());
+                    }
                 }
                 match (state.next_wake(), semantic_due) {
                     (Some(left), Some(right)) => Some(left.min(right)),

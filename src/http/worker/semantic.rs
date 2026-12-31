@@ -423,6 +423,53 @@ mod tests {
         assert!(units() > 0);
     }
 
+    /// Retention that has been due for `MAINTENANCE_MAX_WAIT` gets one unit between two units of
+    /// a catch-up, not more.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn retention_gets_one_unit_during_a_catch_up_after_the_longest_wait() {
+        let SemanticBasis {
+            _tmp,
+            store,
+            state,
+            options,
+            source,
+            ..
+        } = semantic_basis();
+        std::fs::write(&source, "function f(){g();} // edit\n").unwrap();
+        state.enqueue_index(&options, None).unwrap();
+        state.worker_step().unwrap();
+        assert!(store.pending_semantic_target().unwrap().is_some());
+        let now = store.retention_now_for_tests();
+        store.set_retention_clock_for_tests(now, 0);
+        store.set_retention_clock_for_tests(now + 10_000, 10_000);
+        store.set_maintenance_unit_budget_for_tests(Duration::ZERO);
+        state.make_maintenance_due();
+        crate::semantic_catchup::set_semantic_step_slice_for_tests(Duration::ZERO);
+        let units = || state.maintenance_telemetry.lock().unwrap().successful_units;
+        let mut worker_now = Instant::now();
+        *state.test_worker_now.lock().unwrap() = Some(worker_now);
+        let (mut turns, mut before) = (0, 0);
+        super::super::worker_loop_with_wait(
+            Arc::downgrade(&state),
+            state.inbox.clone(),
+            |_deadline| {
+                state.inbox.wait(Some(Instant::now()));
+                turns += 1;
+                assert!(turns < 10_000, "the catch-up never finished");
+                if store.pending_semantic_target().unwrap().is_none() {
+                    state.inbox.shut_down();
+                    return;
+                }
+                assert!(units() - before <= 1, "more than one unit in a row");
+                before = units();
+                worker_now += super::super::MAINTENANCE_MAX_WAIT;
+                *state.test_worker_now.lock().unwrap() = Some(worker_now);
+            },
+        );
+        assert!(before > 0, "retention never ran during the catch-up");
+    }
+
     #[cfg(feature = "test-support")]
     #[test]
     fn native_request_finishes_before_semantic_units_and_supersedes_private_stage() {
