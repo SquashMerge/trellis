@@ -117,22 +117,33 @@ pub(crate) fn imported_store(
     let temp = tempfile::tempdir().unwrap();
     let (identity, topology) = crate::mcp_protocol::published_inactive_checkout(temp.path(), files);
     let root = &identity.root;
-    let (descriptor, digest) = write_batch(
-        &topology.index_db(&identity),
-        root,
-        producer,
-        (languages, documents),
-    );
     let store = trellis::testing::retry_admission(|| {
         Store::open(
             topology.clone(),
             WorkspaceIdentity::discover(Some(root), root)?,
         )
     });
+    let index_db = topology.index_db(&identity);
+    import(&store, &index_db, root, producer, (languages, documents));
+    if let Some(edit) = edit {
+        index_edit(&store, root, edit);
+    }
+    (temp, identity, topology, store)
+}
+
+/// Import `producer`'s captured output, as after a run on the files as they are.
+fn import(
+    store: &Store,
+    index_db: &Path,
+    root: &Path,
+    producer: &str,
+    captured: (&'static [&'static str], &[u8]),
+) {
+    let (descriptor, digest) = write_batch(index_db, root, producer, captured);
     let native = store.index_baseline().unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let (mut admitted, joined, _) = testing::stage_and_join_admitted(
-        &store,
+        store,
         root,
         &descriptor,
         &digest,
@@ -145,12 +156,6 @@ pub(crate) fn imported_store(
     store
         .publish_semantic_batch(&joined, admitted.stage_mut(), native, &writer, &cancel)
         .unwrap();
-    drop(writer);
-    drop(admitted);
-    if let Some(edit) = edit {
-        index_edit(&store, root, edit);
-    }
-    (temp, identity, topology, store)
 }
 
 /// Write one file and index it, without a new producer run.
@@ -595,6 +600,161 @@ async fn uses_in_a_changed_file_or_of_an_old_name_are_not_listed() {
     }
 }
 
+/// The `staleEvidence` warnings of the callers of `target`, in a compact and in a full answer.
+pub(crate) fn stale_warnings(
+    session: &mut Session,
+    target: &str,
+    extra: &Value,
+) -> [Vec<Value>; 2] {
+    ["compact", "full"].map(|detail| {
+        let mut arguments = extra.clone();
+        arguments["detail"] = json!(detail);
+        let mut warnings = ask(session, target, arguments)["warnings"].take();
+        let mut warnings = warnings
+            .as_array_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        warnings.retain(|warning| warning["code"] == "staleEvidence");
+        warnings
+    })
+}
+
+/// #2088: a component whose only uses are in the edited file, before and after the evidence has
+/// caught up, and after another edit. No row is left, so the warning says that there were some.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uses_that_an_edit_left_out_have_a_warning() {
+    let target = "ts/rates.ts::Box";
+    let producer = "scip-typescript";
+    let table = FILES.iter().find(|(path, _)| *path == "ts/table.tsx");
+    let table = format!("{}// edited\n", table.unwrap().1);
+    let edit = ("ts/table.tsx", &*table);
+    let [held, settled] = edited(producer, edit).await;
+    let (temp, identity, topology, store) =
+        imported_store(FILES, producer, captured(producer), Some(edit));
+    index_edit(&store, &identity.root, ("ts/new.ts", "export {};\n"));
+    drop(store);
+    let twice = (Checkout::published(temp, identity, topology).await, None);
+    for (checkout, _release) in [held, settled, twice] {
+        let mut session = checkout.session();
+        let after = callers(&mut session, target, json!({}));
+        assert_eq!(after["meta"]["uses"]["total"], 0, "{after:#}");
+        assert!(after["meta"]["uses"].get("notFresh").is_none(), "{after:#}");
+        let status = crate::explore_catalog::completeness(&after);
+        assert_eq!(status["status"], "complete", "{after:#}");
+        let [compact, full] = stale_warnings(&mut session, target, &json!({}));
+        assert_eq!(compact, [json!({"code":"staleEvidence"})]);
+        assert_eq!(full.len(), 1);
+        let message = full[0]["message"].as_str().unwrap();
+        assert!(message.contains("can't be listed"), "{message}");
+        // Every page has it, also one that isn't the first.
+        let page = json!({"limit":1,"offset":1});
+        let [_, full] = stale_warnings(&mut session, "ts/rates.ts::flat", &page);
+        let message = full[0]["message"].as_str().unwrap();
+        assert!(message.contains("can't be listed"), "{message}");
+        // A file that had no use, or isn't searched, says nothing.
+        for path in ["ts/plain.js", "ts/half.js"] {
+            let none = stale_warnings(&mut session, target, &json!({"paths":[path]}));
+            assert!(none.concat().is_empty(), "{path}: {none:?}");
+        }
+    }
+}
+
+/// #2088: the warning is about uses in files without usable evidence. There is none with current
+/// evidence, for a file that never had any, or for one that had no use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_left_out_by_current_or_missing_evidence() {
+    let target = "ts/rates.ts::Box";
+    let producer = "scip-typescript";
+    let none: [Vec<Value>; 2] = [vec![], vec![]];
+    let fresh = imported(producer, None).await;
+    let mut session = fresh.session();
+    assert_eq!(stale_warnings(&mut session, target, &json!({})), none);
+    let text = "import { Box } from './rates';\nexport const box = Box;\n";
+    let had_none = "export const other = 1;\n";
+    for (path, text) in [("ts/new.ts", text), ("ts/half.js", had_none)] {
+        for (checkout, _release) in edited(producer, (path, text)).await {
+            let mut session = checkout.session();
+            let only = json!({"paths":[path]});
+            let after = callers(&mut session, target, only.clone());
+            assert_eq!(after["meta"]["uses"]["filesNotChecked"], 1, "{after:#}");
+            assert_eq!(stale_warnings(&mut session, target, &only), none, "{path}");
+        }
+    }
+}
+
+/// #2088: evidence that was cut short or has a gap (#1979) counts as not checked, but what it says
+/// is listed. So nothing is left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_use_in_a_file_with_a_gap_is_not_left_out() {
+    let producer = "scip-typescript";
+    for (capped, other) in [(1, 0), (0, 1)] {
+        let (temp, identity, topology, store) =
+            imported_store(FILES, producer, captured(producer), None);
+        drop(store);
+        rusqlite::Connection::open(topology.index_db(&identity))
+            .unwrap()
+            .execute_batch(&format!(
+                "UPDATE semantic_coverage SET state='partial',diagnostic='unsupported_native_gap'
+                     WHERE path='ts/table.tsx';
+                 INSERT OR REPLACE INTO semantic_coverage_reasons
+                     SELECT payload_id,NULL,0,0,0,{other},{capped},0,0 FROM semantic_coverage
+                     WHERE path='ts/table.tsx' AND payload_id IS NOT NULL;"
+            ))
+            .unwrap();
+        let checkout = Checkout::published(temp, identity, topology).await;
+        let mut session = checkout.session();
+        let target = "ts/rates.ts::Box";
+        let section = callers(&mut session, target, json!({}));
+        assert_eq!(section["meta"]["uses"]["total"], 2, "{section:#}");
+        assert_eq!(section["meta"]["uses"]["filesNotChecked"], 1, "{section:#}");
+        let warnings = stale_warnings(&mut session, target, &json!({}));
+        assert!(warnings.concat().is_empty(), "{warnings:?}");
+    }
+}
+
+/// #2088: Java's `new Rates()` names the class, but no call by name lists it, so an edit of its
+/// file leaves it out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_java_constructors_use_is_left_out_by_an_edit() {
+    let path = "java/shop/Table.java";
+    let table = FILES.iter().find(|(known, _)| *known == path);
+    let table = format!("{}// edited\n", table.unwrap().1);
+    let target = "java/shop/Rates.java::Rates::Rates";
+    for (edit, expected) in [(None, 0), (Some((path, &*table)), 1)] {
+        let checkout = imported("scip-java", edit).await;
+        for warnings in stale_warnings(&mut checkout.session(), target, &json!({})) {
+            assert_eq!(warnings.len(), expected, "{edit:?} {warnings:?}");
+        }
+    }
+}
+
+/// #2088: once the type checker has run on the edited file, its uses are listed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_type_checker_run_ends_the_warning() {
+    let producer = "scip-typescript";
+    let table = FILES.iter().find(|(path, _)| *path == "ts/table.tsx");
+    // At the end, so what the type checker said still holds.
+    let table = format!("{}// edited\n", table.unwrap().1);
+    let edit = ("ts/table.tsx", &*table);
+    let (temp, identity, topology, store) =
+        imported_store(FILES, producer, captured(producer), Some(edit));
+    let index_db = topology.index_db(&identity);
+    import(
+        &store,
+        &index_db,
+        &identity.root,
+        producer,
+        captured(producer),
+    );
+    drop(store);
+    let checkout = Checkout::published(temp, identity, topology).await;
+    let mut session = checkout.session();
+    let after = callers(&mut session, "ts/rates.ts::Box", json!({}));
+    assert_eq!(after["meta"]["uses"]["total"], 2, "{after:#}");
+    let warnings = stale_warnings(&mut session, "ts/rates.ts::Box", &json!({}));
+    assert!(warnings.concat().is_empty(), "{warnings:?}");
+}
+
 /// #2046: a documented limit. A new function under an old name, or a Rust `impl` block above
 /// another, has the syntax ID that the evidence means, so it gets the other's uses and calls.
 /// None is proof.
@@ -941,6 +1101,31 @@ async fn too_many_uses_leave_every_page_its_calls() {
         expected.extend(["producerCalls"; 3]);
         expected.extend(["references"; 2]);
         assert_eq!(types, expected, "{detail}");
+    }
+}
+
+/// #2088: a list that says that there are too many uses doesn't also warn of one it left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn too_many_uses_have_no_warning_of_one_left_out() {
+    // SAFETY: as in the test above.
+    unsafe { std::env::set_var("TRELLIS_TEST_SITE_LIMIT", "6") };
+    let plain = FILES.iter().find(|(path, _)| *path == "ts/plain.js");
+    let plain = format!("{}// edited\n", plain.unwrap().1);
+    let checkout = imported("scip-typescript", Some(("ts/plain.js", &plain))).await;
+    let mut session = checkout.session();
+    // The edited file has one use, and the other file more than six.
+    for (extra, too_many) in [(json!({"paths":["ts/plain.js"]}), false), (json!({}), true)] {
+        let target = "ts/rates.ts::flat";
+        let section = callers(&mut session, target, extra.clone());
+        let header = &section["meta"]["uses"];
+        assert_eq!(header["notListed"] == "tooMany", too_many, "{section:#}");
+        // The calls can have the same warning, with a message of their own.
+        let [_, full] = stale_warnings(&mut session, target, &extra);
+        let left_out = full.iter().any(|warning| {
+            let message = warning["message"].as_str().unwrap();
+            message.contains("can't be listed")
+        });
+        assert_eq!(left_out, !too_many, "{full:?}");
     }
 }
 

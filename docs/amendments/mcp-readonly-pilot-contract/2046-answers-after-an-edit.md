@@ -27,6 +27,7 @@ ID. It doesn't prove that it still would.
 - `total` counts all `use` rows, and `notFresh` now says how many of them are `possiblyStale`.
   `meta.defaults` can hold their `freshness`.
 - A page that shows such a row has the warning `staleEvidence`, in compact and full answers.
+  *Amended by [#2088: uses it can't list after an edit](2088-uses-left-out-after-an-edit.md).*
 - The contracts say that older evidence names the index it comes from and stops at a changed file.
   `use` rows are an exception: `possiblyStale` is their only mark, even if the function's file changed.
   The evidence for the file with the use must still be valid, as before.
