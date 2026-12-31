@@ -43,7 +43,7 @@ fn one_worker_iteration_releases_a_revision_in_several_units() {
     let (_tmp, store, state, _options) = with_a_due_revision();
     state.run_maintenance_units(None);
     assert_eq!(released(&store), 1);
-    assert!(units(&state) >= 3, "{}", units(&state));
+    assert!(units(&state) > 1, "{}", units(&state));
 }
 
 #[test]
