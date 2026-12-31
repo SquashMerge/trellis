@@ -23,6 +23,8 @@ fn with_a_due_revision() -> (tempfile::TempDir, Store, Arc<DaemonState>, IndexOp
     store.enqueue_request(&options, None).unwrap();
     state.worker_step().unwrap();
     state.worker_step().unwrap();
+    // The finished index started an architecture build. A unit that meets its read is deferred.
+    state.await_architecture_idle_for_tests();
     store.set_retention_clock_for_tests(10_000, 9_000);
     // One chunk per unit.
     store.set_maintenance_unit_budget_for_tests(Duration::ZERO);

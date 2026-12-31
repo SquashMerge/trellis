@@ -462,6 +462,9 @@ mod tests {
                     return;
                 }
                 assert!(units() - before <= 1, "more than one unit in a row");
+                // A unit that met an architecture build's read was deferred: due again at once.
+                state.await_architecture_idle_for_tests();
+                state.make_maintenance_due();
                 before = units();
                 worker_now += super::super::MAINTENANCE_MAX_WAIT;
                 *state.test_worker_now.lock().unwrap() = Some(worker_now);
