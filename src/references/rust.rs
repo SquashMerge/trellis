@@ -87,6 +87,17 @@ impl ScopeIndex {
     }
 }
 type Name = (u8, String);
+/// What a lookup's caller reads of its answer, so the lookup leaves the rest out (#2120). A
+/// glob's own path is looked up through the other globs of its scope, and theirs through it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Need {
+    /// Every name, in both namespaces.
+    All,
+    /// The type namespace: what a glob's path names.
+    Type,
+    /// The one proved module or enum a path goes on from; an unknown one ends the path.
+    Prefix,
+}
 /// The declarations of the Rust files, by document and range.
 type DeclarationsByRange<'a> = BTreeMap<(usize, usize, usize), Vec<&'a Declaration>>;
 const TYPE: u8 = 0;
@@ -294,6 +305,12 @@ pub(super) struct RustExecution {
     /// `import_target`'s answers, by the import's scope and start and the imports followed
     /// (#1270).
     import_targets: BTreeMap<(usize, usize, usize), Option<ExternalPath>>,
+    /// The names that could name a module somewhere: those of the modules and of the named
+    /// imports (#2120). A glob passes a name on unchanged, so it offers no other module.
+    module_names: Option<BTreeSet<String>>,
+    /// Whether a glob's path is into an external package, by the glob's scope and range, and
+    /// whether that lookup stopped at [`FOLLOW`], reported again on a hit (#2120).
+    external_stars: BTreeMap<(usize, usize, usize), (bool, bool)>,
     /// How many lookups stopped at [`FOLLOW`] (#1712): a re-export whose chain is unknown
     /// after a cut is past the chain bound, not otherwise unproved.
     follow_cuts: usize,
@@ -394,6 +411,8 @@ impl RustExecution {
             glob: None,
             imported: None,
             import_targets: BTreeMap::new(),
+            module_names: None,
+            external_stars: BTreeMap::new(),
             follow_cuts: 0,
             work,
         }
@@ -1445,6 +1464,8 @@ impl RustResolver<'_> {
         self.execution.import_memo.clear();
         self.execution.imported = None;
         self.execution.import_targets.clear();
+        self.execution.module_names = None;
+        self.execution.external_stars.clear();
     }
     fn proves_known_macro(
         &mut self,
@@ -2110,6 +2131,8 @@ impl RustResolver<'_> {
     }
     /// The names `scope` binds as `name`. `exported` says the lookup comes from outside the
     /// module of `scope`, from `site` when that is known: an export set has no one site.
+    /// `need` leaves out what the caller does not read: a type the scope binds itself hides
+    /// every glob's, and one unknown glob makes a prefix unknown (#2120).
     #[allow(clippy::too_many_arguments)] // Captured context and route remain explicit.
     fn binding(
         &mut self,
@@ -2118,6 +2141,7 @@ impl RustResolver<'_> {
         exported: bool,
         site: Option<usize>,
         depth: usize,
+        need: Need,
         route: &mut Route,
         context: ResolveContext<'_, '_>,
         check: &mut impl FnMut() -> Result<()>,
@@ -2172,10 +2196,10 @@ impl RustResolver<'_> {
                 }
             }
         }
-        // Only the imports that can bind `name`: its named imports and every star (#894).
+        // Only the imports that can bind `name`: its named imports and every star (#894),
+        // unless the scope settles what the caller reads (#2120).
         let named: Vec<Import> = self.scopes[scope].imports.named(name).cloned().collect();
-        let stars: Vec<Import> = self.scopes[scope].imports.stars().cloned().collect();
-        self.charge(named.len() + stars.len(), check)?;
+        self.charge(named.len(), check)?;
         for import in &named {
             let namespaces: &[u8] = if import.module_only {
                 &[TYPE]
@@ -2197,6 +2221,7 @@ impl RustResolver<'_> {
                     &import.path,
                     true,
                     depth + 1,
+                    need,
                     route,
                     ResolveContext {
                         foreign: false,
@@ -2245,6 +2270,19 @@ impl RustResolver<'_> {
                 .map(|((ns, _), _)| *ns),
         );
         let mut star_names = Names::default();
+        let types = (TYPE, name.to_owned());
+        let settled = need != Need::All
+            && self.memos()
+            && result
+                .names
+                .get(&types)
+                .is_some_and(|b| b.unknown || !b.candidates.is_empty());
+        let stars: Vec<Import> = if settled {
+            Vec::new()
+        } else {
+            self.scopes[scope].imports.stars().cloned().collect()
+        };
+        self.charge(stars.len(), check)?;
         for import in stars.iter().filter(|i| !exported || i.visible(context)) {
             if self.waived_star(scope, import, context, check)? {
                 continue;
@@ -2258,6 +2296,15 @@ impl RustResolver<'_> {
                 .filter(|((_, spelling), _)| spelling == name)
             {
                 self.merge_bucket(star_names.names.entry(key).or_default(), bucket, check)?;
+            }
+            let unknown =
+                star_names.unknown_set || star_names.names.get(&types).is_some_and(|b| b.unknown);
+            if need == Need::Prefix
+                && self.memos()
+                && unknown
+                && !explicit_namespaces.contains(&TYPE)
+            {
+                break;
             }
         }
         for (key, mut bucket) in star_names.names {
@@ -2453,6 +2500,7 @@ impl RustResolver<'_> {
         path: &[String],
         import: bool,
         depth: usize,
+        need: Need,
         route: &mut Route,
         mut context: ResolveContext<'_, '_>,
         check: &mut impl FnMut() -> Result<()>,
@@ -2532,6 +2580,11 @@ impl RustResolver<'_> {
                     exported,
                     Some(scope),
                     depth,
+                    if index + 1 == path.len() {
+                        need
+                    } else {
+                        Need::Prefix
+                    },
                     route,
                     context,
                     check,
@@ -2871,6 +2924,12 @@ impl RustResolver<'_> {
                 ..Names::default()
             });
         }
+        if !self.may_name_module(scope, &import.path, check)? {
+            return Ok(Names {
+                unknown_set: true,
+                ..Names::default()
+            });
+        }
         // The glob's path resolves in its defining crate; the caller's context still filters
         // the names the target exports.
         let cuts = self.execution.follow_cuts;
@@ -2879,6 +2938,7 @@ impl RustResolver<'_> {
             &import.path,
             true,
             depth,
+            Need::Type,
             route,
             ResolveContext {
                 foreign: false,
@@ -2959,17 +3019,87 @@ impl RustResolver<'_> {
                 Some(external::RustBinding::Package(_))
             ));
         }
-        Ok(self
+        self.external_star(scope, import, context.packages, context.docs, check)
+    }
+    /// Whether the glob `import` of `scope` is over a path into an external package, as
+    /// `external_target` reads it. No caller's route or depth changes the answer, so it is
+    /// remembered (#2120), and a later read is charged a step.
+    fn external_star(
+        &mut self,
+        scope: usize,
+        import: &Import,
+        packages: &external::RustPackages,
+        docs: &[&DocumentInput],
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<bool> {
+        let key = (scope, import.start, import.end);
+        if self.memos()
+            && let Some(&(external, cut)) = self.execution.external_stars.get(&key)
+        {
+            self.step(check)?;
+            self.execution.follow_cuts += usize::from(cut);
+            return Ok(external);
+        }
+        let cuts = self.execution.follow_cuts;
+        let external = self
             .external_target(
                 scope,
                 &import.path,
-                context.packages,
-                context.docs,
+                packages,
+                docs,
                 Some((import.start, import.end)),
                 false,
                 check,
             )?
-            .is_some())
+            .is_some();
+        let cut = self.execution.follow_cuts > cuts;
+        self.execution.external_stars.insert(key, (external, cut));
+        Ok(external)
+    }
+    /// Whether the glob path `path` of `scope` could name a module of the checkout (#2120):
+    /// its first segment is a keyword, a workspace member's library, or a name some module
+    /// or named import of the checkout has. No lookup finds a module for any other, however
+    /// many globs it goes through.
+    fn may_name_module(
+        &mut self,
+        scope: usize,
+        path: &[String],
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<bool> {
+        if !self.memos() {
+            return Ok(true);
+        }
+        self.step(check)?;
+        if self.execution.module_names.is_none() {
+            let mut names = BTreeSet::new();
+            for scope in 0..self.scopes.len() {
+                let at = &self.scopes[scope];
+                let count = at.explicit.len() + at.imports.named.len();
+                self.charge(count, check)?;
+                let at = &self.catalog.scopes[scope];
+                let modules = at.explicit.iter().filter(|(_, bindings)| {
+                    let module =
+                        |b: &Binding| b.candidate.as_ref().is_some_and(|c| c.module.is_some());
+                    bindings.iter().any(module)
+                });
+                names.extend(modules.map(|((_, name), _)| name.clone()));
+                names.extend(at.imports.named.keys().cloned());
+            }
+            self.execution.module_names = Some(names);
+        }
+        let Some(first) = path.first() else {
+            return Ok(false);
+        };
+        Ok(matches!(first.as_str(), "crate" | "self" | "super")
+            || self
+                .root(scope)
+                .and_then(|root| self.externs.get(&root))
+                .is_some_and(|externs| externs.contains_key(first))
+            || self
+                .execution
+                .module_names
+                .as_ref()
+                .is_some_and(|names| names.contains(first)))
     }
     fn copy_names(
         &mut self,
@@ -3121,7 +3251,17 @@ impl RustResolver<'_> {
         }
         for name in spellings {
             self.step(check)?;
-            let resolved = self.binding(module, &name, true, None, depth, route, context, check)?;
+            let resolved = self.binding(
+                module,
+                &name,
+                true,
+                None,
+                depth,
+                Need::All,
+                route,
+                context,
+                check,
+            )?;
             result.unknown_set |= resolved.unknown_set;
             for (key, bucket) in resolved.names {
                 result.names.insert(key, bucket);
@@ -3579,8 +3719,16 @@ impl RustResolver<'_> {
                 names
             } else {
                 let cuts = self.execution.follow_cuts;
-                let mut names =
-                    self.path(scope, &import.path, true, 1, &mut route, context, check)?;
+                let mut names = self.path(
+                    scope,
+                    &import.path,
+                    true,
+                    1,
+                    Need::All,
+                    &mut route,
+                    context,
+                    check,
+                )?;
                 if import.module_only {
                     names.names.retain(|(namespace, _), _| *namespace == TYPE);
                 }
@@ -4244,7 +4392,16 @@ impl RustResolver<'_> {
             }
             let mut route = BTreeSet::new();
             let import = excluding.is_some();
-            let names = self.path(scope, &path[..end], import, 1, &mut route, context, check)?;
+            let names = self.path(
+                scope,
+                &path[..end],
+                import,
+                1,
+                Need::All,
+                &mut route,
+                context,
+                check,
+            )?;
             let module = names
                 .names
                 .get(&(TYPE, path[end - 1].clone()))
@@ -4451,7 +4608,7 @@ impl RustResolver<'_> {
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Names> {
         if !self.memos() {
-            return self.path(scope, &path, false, 1, route, context, check);
+            return self.path(scope, &path, false, 1, Need::All, route, context, check);
         }
         let mut start = scope;
         if let Some(first) = path.first() {
@@ -4464,7 +4621,7 @@ impl RustResolver<'_> {
         let names = match self.execution.path_memo.get(&key).cloned() {
             Some(names) => names,
             None => {
-                let names = self.path(start, &key.1, false, 1, route, context, check)?;
+                let names = self.path(start, &key.1, false, 1, Need::All, route, context, check)?;
                 let names = std::sync::Arc::new(names);
                 self.execution.path_memo.insert(key, names.clone());
                 names
@@ -4608,18 +4765,7 @@ impl RustResolver<'_> {
             .iter()
             .filter(|i| i.star && (i.start != import.start || i.end != import.end))
         {
-            if self
-                .external_target(
-                    scope,
-                    &other.path,
-                    packages,
-                    docs,
-                    Some((other.start, other.end)),
-                    false,
-                    check,
-                )?
-                .is_some()
-            {
+            if self.external_star(scope, other, packages, docs, check)? {
                 continue;
             }
             let expanded = self.expand(scope, other, 1, route, context, None, check)?;
@@ -4660,7 +4806,16 @@ impl RustResolver<'_> {
                     ..Names::default()
                 }
             } else {
-                self.path(scope, &named.path, true, 1, route, context, check)?
+                self.path(
+                    scope,
+                    &named.path,
+                    true,
+                    1,
+                    Need::All,
+                    route,
+                    context,
+                    check,
+                )?
             };
             explicit |= resolved.unknown_set
                 || resolved
@@ -6212,6 +6367,9 @@ mod memo_tests {
         }
     }
 
+    /// Marks an answer of [`resolve_all`] whose re-export is past the chain bound.
+    const PAST_BOUND: &str = " past the bound";
+
     /// Every site of the snapshot, resolved in document and site order on one catalog, with
     /// the memos or without them. Each answer is rendered with its site; the work is the
     /// resolution's alone.
@@ -6224,6 +6382,10 @@ mod memo_tests {
         } = read(snapshot);
         let mut catalog = semantic.resolver(&mut execution);
         catalog.execution.memos = remember;
+        if !remember {
+            // Nested glob lookups can take more than a project's budget (#2120).
+            catalog.execution.work.limit = usize::MAX;
+        }
         let mut check = || Ok(());
         let before = catalog.execution.work.used;
         let mut external_packages = BTreeMap::new();
@@ -6231,7 +6393,7 @@ mod memo_tests {
         for (document, doc) in docs.iter().enumerate() {
             let mut work = Work::new(work::reference_limit(0, 0));
             for site in extract(doc, &trees[document], &mut work, &mut check).unwrap() {
-                let resolved = catalog
+                let mut resolved = catalog
                     .resolve(
                         document,
                         &site,
@@ -6250,14 +6412,33 @@ mod memo_tests {
                         Target::External(identity) => format!("{identity:?}"),
                     })
                     .collect();
+                // A re-export past the chain bound is an unproved one, marked.
+                let mut past = "";
+                if let Some(site) = &mut resolved.reexport
+                    && matches!(site.resolution, ReexportResolution::Bounded)
+                {
+                    site.resolution = ReexportResolution::Unproved;
+                    past = PAST_BOUND;
+                }
+                if let Some(site) = &mut resolved.glob_reexport
+                    && matches!(site.resolution, GlobResolution::Bounded)
+                {
+                    site.resolution = GlobResolution::Unproved;
+                    site.named.clear();
+                    past = PAST_BOUND;
+                }
+                // The hash covers what a re-export reaches too.
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                std::hash::Hash::hash(&resolved, &mut hasher);
                 answers.push(format!(
-                    "{} {}..{} {:?}: {targets:?} proof {:?} residual {:?}",
+                    "{} {}..{} {:?}: {targets:?} proof {:?} residual {:?} hash {:x}{past}",
                     doc.key.path,
                     site.start,
                     site.end,
                     site.spelling,
                     resolved.proof,
-                    resolved.residual
+                    resolved.residual,
+                    std::hash::Hasher::finish(&hasher)
                 ));
             }
         }
@@ -6327,6 +6508,97 @@ mod memo_tests {
         assert!(resolved > 10, "{warm:#?}");
         assert!(warm.iter().any(|a| a.contains("serde")), "{warm:#?}");
         assert!(warm.iter().any(|a| a.contains("rust_")), "{warm:#?}");
+    }
+
+    /// #2120: what a glob's own lookup leaves out changes no answer: every three of these
+    /// lines in one file, over modules that also offer each other's names. Only a re-export
+    /// that stays unproved may no longer be past the chain bound, as the lookup is shorter.
+    #[test]
+    fn glob_lookups_answer_as_if_nothing_was_left_out() {
+        const LINES: &[&str] = &[
+            "use gone::part::*;",
+            "pub use serde::de::*;",
+            "use tokio;",
+            "use tokio::*;",
+            "pub use a::*;",
+            "use b::*;",
+            "pub use deep::gone::*;",
+            "use b as c;",
+            "pub(crate) use c::*;",
+            "pub use b::lost;",
+            "use crate::inner::*;",
+            "#[cfg(test)]\nuse b::*;",
+        ];
+        let mut resolved = 0;
+        for (at, first) in LINES.iter().enumerate() {
+            for (next, second) in LINES.iter().enumerate().skip(at + 1) {
+                for third in &LINES[next + 1..] {
+                    let lines = [*first, *second, *third].join("\n");
+                    let lib = format!(
+                        "{lines}\nmod a;\nmod b;\nmod inner {{ use super::*; \
+                         pub fn h() {{ f(); deep::f(); lost::f(); }} }}\n\
+                         fn run() {{ f(); g(); h(); deep::f(); gone::f(); lost::f(); c::g(); \
+                         tokio::spawn(); Kind::One; One; serde::de::value(); }}\n"
+                    );
+                    let snapshot = snapshot(&[
+                        ("src/lib.rs", &lib),
+                        (
+                            "src/a.rs",
+                            "pub enum Kind { One }\npub fn f() {}\npub fn deep() {}\n\
+                             pub mod deep { pub fn f() {} pub mod gone { pub fn f() {} } }\n",
+                        ),
+                        (
+                            "src/b.rs",
+                            "pub use crate::a::*;\npub fn g() {}\npub mod lost { pub fn f() {} }\n",
+                        ),
+                    ]);
+                    let (cold, _) = resolve_all(&snapshot, false);
+                    let (warm, _) = resolve_all(&snapshot, true);
+                    assert_eq!(warm.len(), cold.len(), "{lines}");
+                    for (warm, cold) in warm.iter().zip(&cold) {
+                        assert!(
+                            warm == cold || cold.strip_suffix(PAST_BOUND) == Some(warm),
+                            "{lines}\n{warm}\n{cold}"
+                        );
+                    }
+                    resolved += warm.iter().filter(|a| a.contains("native")).count();
+                }
+            }
+        }
+        assert!(resolved > 440, "{resolved}");
+    }
+
+    /// #2120: a file's globs are not looked up through each other. Twice the globs, each with
+    /// its own lookups, take at most four times the steps, and five times the globs at most 25
+    /// times. The nested lookups grew by the fourth power, 16 and 625 times, and six globs over
+    /// crates that are not here took more than a whole project's budget.
+    #[test]
+    fn globs_add_work_in_proportion() {
+        let work = |line: &dyn Fn(usize) -> String, globs: usize| {
+            let lines: String = (0..globs).map(line).collect();
+            let lib = format!("{lines}pub fn run(a: Alpha) -> Beta {{\n    make(a)\n}}\n");
+            let (answers, work) = resolve_all(&snapshot(&[("src/lib.rs", &lib)]), true);
+            assert!(
+                answers.iter().filter(|a| a.contains("::*\"")).count() == globs,
+                "{answers:#?}"
+            );
+            work
+        };
+        let kinds: [(&str, &dyn Fn(usize) -> String); 4] = [
+            ("a crate's module", &|i| format!("use dep{i}::part::*;\n")),
+            ("a crate", &|i| format!("use dep{i}::*;\n")),
+            ("a module here", &|i| {
+                format!("mod dep{i} {{ pub fn f{i}() {{}} }}\npub use dep{i}::*;\n")
+            }),
+            ("a module by another name", &|i| {
+                format!("mod dep{i} {{ pub fn f{i}() {{}} }}\nuse dep{i} as d{i};\nuse d{i}::*;\n")
+            }),
+        ];
+        for (kind, line) in kinds {
+            let [six, twelve, thirty] = [6, 12, 30].map(|globs| work(line, globs));
+            assert!(twelve <= 4 * six, "{kind}: {six}, {twelve}");
+            assert!(thirty <= 25 * six, "{kind}: {six}, {thirty}");
+        }
     }
 
     /// A walk is remembered for every scope it passes and a site's answer for the first
