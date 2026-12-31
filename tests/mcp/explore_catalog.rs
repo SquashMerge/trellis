@@ -70,9 +70,8 @@ async fn explore_workspace_1775_startup_failure_schemas() {
     assert!(failed.get("data").is_none());
     let native = session.explore(json!({"schemaVersion":1,"target":".","kind":"directory",
         "aspects":["source"]}));
-    assert_eq!(native["error"]["code"], "index_not_ready");
-    assert!(native["error"].get("indexState").is_none());
-    assert!(native["error"].get("progress").is_none());
+    // #2083: every target says how far the first index is.
+    assert_eq!(native["error"], failed["error"]);
     let invalid =
         session.explore(json!({"schemaVersion":1,"target":".","kind":"workspace","limit":0}));
     assert!(invalid["error"].get("indexState").is_none());
@@ -87,6 +86,14 @@ async fn explore_workspace_1775_startup_failure_schemas() {
         "advertisedSchema":envelope})
         })
         .collect::<Vec<_>>();
+    let show = session.ask(
+        "trellis_show",
+        json!({"schemaVersion":1,"target":"a.js","kind":"file","line":1}),
+    );
+    assert_eq!(show["error"], pairs[0]["structuredContent"]["error"]);
+    pairs.push(json!({"name":"trellis_show","structuredContent":show,
+        "fullSchema":advertised(OutputSchemas::Full)[2]["outputSchema"],
+        "advertisedSchema":advertised(OutputSchemas::Envelope)[2]["outputSchema"]}));
     drop(session);
     // A published head without a core is the distinct architecture building case.
     let temp = tempfile::tempdir().unwrap();

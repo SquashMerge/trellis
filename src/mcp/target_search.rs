@@ -153,6 +153,7 @@ pub fn entry() -> Value {
         &shared,
         ["Failure", "Kind", "Path", "SyntaxId", "Warning"],
     );
+    super::catalog::add_startup_progress(&mut defs);
     let input_basis = json!({"$ref":"#/$defs/Basis","type":"object"});
     let mut input = object(
         json!({"schemaVersion":{"const":1},

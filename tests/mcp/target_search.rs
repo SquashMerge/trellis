@@ -673,6 +673,11 @@ async fn a_search_before_the_index_is_ready_fits_both_schemas() {
                 "{mode}: {failed}"
             );
             assert_eq!(failed["error"]["retryable"], true);
+            assert_eq!(failed["error"]["indexState"], "indexing");
+            assert_eq!(
+                failed["error"]["progress"],
+                json!({"completed":0,"total":null})
+            );
             json!({"name":"trellis_search","structuredContent":failed,
                 "fullSchema":schema(OutputSchemas::Full),
                 "advertisedSchema":schema(OutputSchemas::Envelope)})

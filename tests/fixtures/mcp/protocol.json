@@ -52,7 +52,7 @@
         },
         "watcherDegraded": false,
         "languages": [],
-        "toolVersion": 99,
+        "toolVersion": 100,
         "schemaVersion": 1,
         "apps": {
           "state": "unavailable",
