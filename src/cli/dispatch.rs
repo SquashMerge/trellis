@@ -628,6 +628,7 @@ fn report_producer_run(value: &serde_json::Value) -> Result<()> {
     }
     // One line saying why (#967); the reply on stdout has the stderr lines.
     use std::io::Write;
+    let mut note = String::new();
     if let Ok(Some(failure)) = serde_json::from_value::<Option<trellis::producer::failure::Failure>>(
         value["failure"].clone(),
     ) {
@@ -640,9 +641,14 @@ fn report_producer_run(value: &serde_json::Value) -> Result<()> {
             "{}",
             trellis::producer::failure::cli_line(code, &failure)
         );
+        let producer = value["producer"].as_str().unwrap_or("The producer");
+        if let Some(text) = trellis::producer::failure::import_limit_note(producer, code, &failure)
+        {
+            note = format!(". {text}");
+        }
     }
     anyhow::bail!(
-        "{}: producer run {}",
+        "{}: producer run {}{note}",
         value["errorCode"].as_str().unwrap_or("producer_failed"),
         value["state"].as_str().unwrap_or("failed")
     );

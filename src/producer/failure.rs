@@ -159,3 +159,16 @@ pub fn cli_line(code: &str, failure: &Failure) -> String {
         failure.exit
     )
 }
+
+/// What a run means whose producer succeeded but whose output is over one of Trellis's import
+/// limits (#1747): the producer isn't at fault, and nothing in its own lines says so.
+pub fn import_limit_note(producer: &str, code: &str, failure: &Failure) -> Option<String> {
+    let limit = code.strip_prefix("limit_exceeded: ")?;
+    (failure.exit == "code 0").then(|| {
+        format!(
+            "{producer} finished, but its output is over one of Trellis's limits: {limit}. This \
+             run stored no type checker evidence. Text search and syntax still work. Please \
+             report the limit at https://github.com/SquashMerge/trellis/issues"
+        )
+    })
+}
