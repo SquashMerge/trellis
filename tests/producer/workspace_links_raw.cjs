@@ -1108,28 +1108,34 @@ function ambient() {
 /** #2111: the driver asks for each file's real path once, however many symbols the file names. */
 function realPathsOnce() {
   const remembering = fs.readFileSync(driver, 'utf8');
-  const memory = 'if (!known.has(file)) known.set';
+  const memory = 'known.get(file) ?? real(file, known)';
   assert.equal(remembering.split(memory).length, 2, 'the memory this test removes');
   const asking = path.join(suite, 'asking.cjs');
-  write(asking, remembering.replace(memory, 'known.set'));
-  // Appends every looked-up path and its answer to a file the test reads back.
-  const both = (label, recipe) => [driver, asking].map((script, at) => {
+  write(asking, remembering.replace(memory, 'real(file)'));
+  // Records every looked-up path, its answer and whether the hook asked, for the test to read
+  // back. `missing`: the hook's first lookup of a path with this end fails.
+  const both = (label, recipe, missing) => [driver, asking].map((script, at) => {
     const prepared = prepare(label, { ...recipe, driver: script });
     const log = path.join(prepared.input, `lookups-${at}`);
     const result = run(prepared, `lookups-run-${at}`, {}, `const fs = require('node:fs');
       const native = fs.realpathSync.native;
       const seen = [];
       fs.realpathSync.native = (file, ...rest) => {
+        const hook = new Error().stack.includes('realOnce');
+        if (hook && file.endsWith(${JSON.stringify(missing || '\0')}) && !seen.some((past) => past[0] === file && past[2])) {
+          seen.push([file, null, hook]);
+          throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+        }
         const answer = native(file, ...rest);
-        seen.push([file, answer]);
+        seen.push([file, answer, hook]);
         return answer;
       };
       process.on('exit', () => fs.writeFileSync(${JSON.stringify(log)}, JSON.stringify(seen)));\n`);
     protocol(result);
     return { result, lookups: JSON.parse(fs.readFileSync(log, 'utf8')) };
   });
-  const same = (label, recipe) => {
-    const [once, always] = both(label, recipe);
+  const same = (label, recipe, missing) => {
+    const [once, always] = both(label, recipe, missing);
     assert.ok(once.result.bytes?.length, `${label}: output`);
     assert.deepEqual(once.result.bytes, always.result.bytes, `${label}: SCIP bytes`);
     assert.deepEqual(once.result.reportBytes, always.result.reportBytes, `${label}: report bytes`);
@@ -1150,6 +1156,16 @@ function realPathsOnce() {
     assert.ok(once.result.report.links.bound > 0 || rejected, 'linked');
     assert.equal(once.result.report.links.rejected, rejected, `${id}: rejection`);
   }
+
+  // A failed lookup is not remembered: the hook asks again, and then remembers the real path.
+  const later = combinedRecipe(combinedRows.find((row) => row.id === 'B12'));
+  later.tree['b/src/index.ts'] = 'export { who } from "../alias";\n';
+  later.symlinks = { 'b/alias': 'inner' };
+  const asked = same('once-after-failure', later, '/b/alias/index.ts').lookups
+    .filter(([file, , hook]) => hook && file.endsWith('/b/alias/index.ts'));
+  assert.equal(asked.length, 2, 'one failed lookup and one that succeeded');
+  assert.equal(asked[0][1], null);
+  assert.ok(asked[1][1].endsWith('/b/inner/index.ts'));
 
   const calling = (times) => {
     const recipe = combinedRecipe(combinedRows.find((row) => row.id === 'B04'));
