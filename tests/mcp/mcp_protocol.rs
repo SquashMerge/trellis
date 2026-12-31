@@ -3257,6 +3257,49 @@ fn per_call_linked_worktree_selection_and_closed_failures() {
     }
 }
 
+/// #2082: a question about an ordinary checkout checks its common directory many times, and starts
+/// Git for none of them.
+#[test]
+fn a_question_about_a_linked_worktree_starts_no_git_for_its_common_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let (main, linked) = git_linked_fixture(temp.path());
+    let search = std::env::var_os("PATH").unwrap();
+    let git = std::env::split_paths(&search)
+        .map(|dir| dir.join("git"))
+        .find(|path| path.is_file())
+        .expect("git on PATH");
+    let (bin, log) = (temp.path().join("bin"), temp.path().join("git.log"));
+    fs::create_dir(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+        log.display(),
+        git.display()
+    );
+    fs::write(bin.join("git"), script).unwrap();
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths([bin].into_iter().chain(std::env::split_paths(&search)));
+    let mut peer = Peer::start_with_phase_env(Some(&main), None, &[("PATH", &path.unwrap())]);
+    // The daemon may start Git for other reasons, such as the status of the files.
+    let lookups = || {
+        let calls = fs::read_to_string(&log).unwrap_or_default();
+        calls.matches("--git-common-dir").count()
+    };
+    let answer = explored(&mut peer, false, json!(1), Some(&linked));
+    assert_eq!(
+        answer["result"]["structuredContent"]["workspace"],
+        json!(linked)
+    );
+    assert_eq!(lookups(), 0, "{:?}", fs::read_to_string(&log));
+    // An empty `.git` is left to Git, which shows that the calls are recorded.
+    let unusual = temp.path().canonicalize().unwrap().join("unusual");
+    fs::create_dir_all(unusual.join(".git")).unwrap();
+    let answer = peer.ask(explore_in(false, json!(2), Some(&unusual)));
+    tool(&answer, Some("workspace_selection_failed"), true);
+    assert_ne!(lookups(), 0);
+    peer.assert_success("trellis mcp");
+}
+
 /// #839: a client launched in checkout A may select any verified local Git
 /// checkout B, sharing no Git common directory with A: a separate `git init`
 /// repository and a `git clone --local` copy. Each answer is B's evidence and
@@ -3557,6 +3600,9 @@ fn final_resolved_drift_is_attributed_for_every_tool_and_both_modes() {
 /// Unstalled, the fixture's common-directory lookups are answered as fixed
 /// fixture input, so a selection's own bounded lookups never wait on real Git
 /// startup on a loaded host (#197); other commands run the real Git.
+///
+/// An ordinary checkout's lookup needs no Git (#2082). A process that is to run this one also gets
+/// `GIT_OBJECT_DIRECTORY`, set to where the objects are anyway, which leaves every lookup to Git.
 fn stalling_git_path(
     temp: &Path,
     flag: &Path,
@@ -3772,12 +3818,16 @@ fn a_stalled_final_check_does_not_hold_other_calls() {
     let (main, linked) = git_linked_fixture(temp.path());
     let stalled = temp.path().join("stall-git");
     let path = stalling_git_path(temp.path(), &stalled, false, (&main, &linked));
+    let objects = main.join(".git/objects");
     let socket = temp.path().join("phase.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let mut peer = Peer::start_with_phase_env(
         Some(&main),
         Some(("selected_final", &socket)),
-        &[("PATH", path.as_os_str())],
+        &[
+            ("PATH", path.as_os_str()),
+            ("GIT_OBJECT_DIRECTORY", objects.as_os_str()),
+        ],
     );
     let describe = |id: Value, workspace: Option<&Path>| {
         serde_json::to_string(&explore_in(false, id, workspace)).unwrap()
@@ -4046,6 +4096,7 @@ fn earlier_call_is_decided_while_a_later_final_check_stalls(hold_stage: &'static
     let (main, linked) = git_linked_fixture(temp.path());
     let stalled = temp.path().join("stall-git");
     let path = stalling_git_path(temp.path(), &stalled, false, (&main, &linked));
+    let objects = main.join(".git/objects");
     let socket = temp.path().join("phase.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     // Each pause reports its arrival and waits for its own release.
@@ -4095,6 +4146,7 @@ fn earlier_call_is_decided_while_a_later_final_check_stalls(hold_stage: &'static
         Some(("call_worker,selected_final,final_recheck", &socket)),
         &[
             ("PATH", path.as_os_str()),
+            ("GIT_OBJECT_DIRECTORY", objects.as_os_str()),
             ("TRELLIS_TEST_MCP_RELAY_DEADLINE_MS", "10000".as_ref()),
         ],
     );
