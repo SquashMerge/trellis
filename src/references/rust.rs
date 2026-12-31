@@ -93,10 +93,9 @@ type Name = (u8, String);
 enum Need {
     /// Every name, in both namespaces.
     All,
-    /// The type namespace: what a glob's path names.
+    /// The type namespace, and whether the name is bound at all: what a glob's path names, or
+    /// the module or enum a path goes on from.
     Type,
-    /// The one proved module or enum a path goes on from; an unknown one ends the path.
-    Prefix,
 }
 /// The declarations of the Rust files, by document and range.
 type DeclarationsByRange<'a> = BTreeMap<(usize, usize, usize), Vec<&'a Declaration>>;
@@ -2131,8 +2130,8 @@ impl RustResolver<'_> {
     }
     /// The names `scope` binds as `name`. `exported` says the lookup comes from outside the
     /// module of `scope`, from `site` when that is known: an export set has no one site.
-    /// `need` leaves out what the caller does not read: a type the scope binds itself hides
-    /// every glob's, and one unknown glob makes a prefix unknown (#2120).
+    /// `need` leaves out what the caller does not read: a proved type the scope binds itself
+    /// hides every glob's (#2120).
     #[allow(clippy::too_many_arguments)] // Captured context and route remain explicit.
     fn binding(
         &mut self,
@@ -2201,6 +2200,13 @@ impl RustResolver<'_> {
         let named: Vec<Import> = self.scopes[scope].imports.named(name).cloned().collect();
         self.charge(named.len(), check)?;
         for import in &named {
+            // An import the caller may not see still hides the globs' names, in each
+            // namespace it binds.
+            let need = if exported && !import.visible(context) {
+                Need::All
+            } else {
+                need
+            };
             let namespaces: &[u8] = if import.module_only {
                 &[TYPE]
             } else {
@@ -2271,12 +2277,12 @@ impl RustResolver<'_> {
         );
         let mut star_names = Names::default();
         let types = (TYPE, name.to_owned());
-        let settled = need != Need::All
+        let settled = need == Need::Type
             && self.memos()
             && result
                 .names
                 .get(&types)
-                .is_some_and(|b| b.unknown || !b.candidates.is_empty());
+                .is_some_and(|b| !b.unknown && !b.candidates.is_empty());
         let stars: Vec<Import> = if settled {
             Vec::new()
         } else {
@@ -2296,15 +2302,6 @@ impl RustResolver<'_> {
                 .filter(|((_, spelling), _)| spelling == name)
             {
                 self.merge_bucket(star_names.names.entry(key).or_default(), bucket, check)?;
-            }
-            let unknown =
-                star_names.unknown_set || star_names.names.get(&types).is_some_and(|b| b.unknown);
-            if need == Need::Prefix
-                && self.memos()
-                && unknown
-                && !explicit_namespaces.contains(&TYPE)
-            {
-                break;
             }
         }
         for (key, mut bucket) in star_names.names {
@@ -2583,7 +2580,7 @@ impl RustResolver<'_> {
                     if index + 1 == path.len() {
                         need
                     } else {
-                        Need::Prefix
+                        Need::Type
                     },
                     route,
                     context,
@@ -3073,9 +3070,10 @@ impl RustResolver<'_> {
         if self.execution.module_names.is_none() {
             let mut names = BTreeSet::new();
             for scope in 0..self.scopes.len() {
+                self.step(check)?;
                 let at = &self.scopes[scope];
-                let count = at.explicit.len() + at.imports.named.len();
-                self.charge(count, check)?;
+                let count = at.explicit.values().map(Vec::len).sum::<usize>();
+                self.charge(count + at.imports.named.len(), check)?;
                 let at = &self.catalog.scopes[scope];
                 let modules = at.explicit.iter().filter(|(_, bindings)| {
                     let module =
@@ -6278,18 +6276,25 @@ mod memo_tests {
 
     /// `files` under `MANIFEST`, its documents in key order.
     fn snapshot(files: &[(&str, &str)]) -> Snapshot {
+        snapshot_with(files, &[("Cargo.toml".into(), MANIFEST.into())])
+    }
+
+    /// `files` under the manifests `manifests`, its documents in key order.
+    fn snapshot_with(files: &[(&str, &str)], manifests: &[(String, String)]) -> Snapshot {
         let mut snapshot = snapshot_of(files);
         snapshot.documents.sort_by(|a, b| a.key.cmp(&b.key));
-        snapshot
-            .manifests
-            .push(super::super::external::ManifestInput {
-                source_set_id: snapshot.documents[0].key.source_set_id.clone(),
-                native_revision_id: "native".into(),
-                dependency_hash: "dependencies".into(),
-                path: "Cargo.toml".into(),
-                content_hash: Some(hex::encode(Sha256::digest(MANIFEST.as_bytes()))),
-                bytes: Some(MANIFEST.as_bytes().to_vec()),
-            });
+        for (path, text) in manifests {
+            snapshot
+                .manifests
+                .push(super::super::external::ManifestInput {
+                    source_set_id: snapshot.documents[0].key.source_set_id.clone(),
+                    native_revision_id: "native".into(),
+                    dependency_hash: "dependencies".into(),
+                    path: path.clone(),
+                    content_hash: Some(hex::encode(Sha256::digest(text.as_bytes()))),
+                    bytes: Some(text.as_bytes().to_vec()),
+                });
+        }
         snapshot
     }
 
@@ -6510,9 +6515,39 @@ mod memo_tests {
         assert!(warm.iter().any(|a| a.contains("rust_")), "{warm:#?}");
     }
 
-    /// #2120: what a glob's own lookup leaves out changes no answer: every three of these
-    /// lines in one file, over modules that also offer each other's names. Only a re-export
-    /// that stays unproved may no longer be past the chain bound, as the lookup is shorter.
+    /// The answers `warm`, with the memos, are those without them. Only a re-export that stays
+    /// unproved may no longer be past the chain bound, as the lookup is shorter (#2120).
+    fn assert_agree(warm: &[String], cold: &[String], files: &str) {
+        assert_eq!(warm.len(), cold.len(), "{files}");
+        for (warm, cold) in warm.iter().zip(cold) {
+            assert!(
+                warm == cold || cold.strip_suffix(PAST_BOUND) == Some(warm),
+                "{files}\n{warm}\n{cold}"
+            );
+        }
+    }
+
+    /// `MANIFEST` with a workspace member it depends on, and that member's manifest.
+    fn member_manifests(member: &str, edition: &str) -> [(String, String); 2] {
+        let package = MANIFEST.replace("2021", edition);
+        [
+            (
+                "Cargo.toml".to_owned(),
+                format!(
+                    "{package}{member} = {{ path = '{member}' }}\n\
+                     [workspace]\nmembers = ['{member}']\n"
+                ),
+            ),
+            (
+                format!("{member}/Cargo.toml"),
+                format!("[package]\nname = '{member}'\nversion = '0.1.0'\nedition = '2021'\n"),
+            ),
+        ]
+    }
+
+    /// #2120: what a glob's own lookup leaves out changes no answer: every two of these lines
+    /// in one file, in both orders, over modules that also offer each other's names. Half of
+    /// the files are of edition 2015.
     #[test]
     fn glob_lookups_answer_as_if_nothing_was_left_out() {
         const LINES: &[&str] = &[
@@ -6528,44 +6563,205 @@ mod memo_tests {
             "pub use b::lost;",
             "use crate::inner::*;",
             "#[cfg(test)]\nuse b::*;",
+            "pub use a::Kind::*;",
+            "#[cfg(unix)]\nmod twin { pub mod deep { pub fn f() {} } }\n\
+             #[cfg(windows)]\nmod twin { pub mod deep { pub fn f() {} } }\npub use twin::*;",
+            "some_macro!();",
+            "pub use crate::b::lost as gone;",
+            "mod other { pub mod deep { pub fn g() {} } pub mod lost { pub fn f() {} } }\n\
+             pub use other::*;",
+            "mod p { pub(super) mod deep { pub fn f() {} } \
+             pub(in crate::p) mod gone { pub fn f() {} } }\npub use p::*;",
+            "mod c1 { pub use super::c2::*; }\nmod c2 { pub use super::c3::*; }\n\
+             mod c3 { pub use super::c4::*; }\nmod c4 { pub use super::c5::*; }\n\
+             mod c5 { pub mod far { pub fn f() {} } }\npub use c1::*;\npub use far::*;",
+            "pub use member::*;",
         ];
         let mut resolved = 0;
-        for (at, first) in LINES.iter().enumerate() {
-            for (next, second) in LINES.iter().enumerate().skip(at + 1) {
-                for third in &LINES[next + 1..] {
-                    let lines = [*first, *second, *third].join("\n");
-                    let lib = format!(
-                        "{lines}\nmod a;\nmod b;\nmod inner {{ use super::*; \
-                         pub fn h() {{ f(); deep::f(); lost::f(); }} }}\n\
-                         fn run() {{ f(); g(); h(); deep::f(); gone::f(); lost::f(); c::g(); \
-                         tokio::spawn(); Kind::One; One; serde::de::value(); }}\n"
+        let pairs = LINES
+            .iter()
+            .flat_map(|first| LINES.iter().map(move |second| (first, second)))
+            .filter(|(first, second)| first != second);
+        for (at, (first, second)) in pairs.enumerate() {
+            let lines = [*first, *second].join("\n");
+            let lib = format!(
+                "{lines}\nmod a;\nmod b;\nmod inner {{ use super::*; \
+                 pub fn h() {{ f(); deep::f(); lost::f(); }} }}\n\
+                 fn run() {{ f(); g(); h(); deep::f(); gone::f(); lost::f(); c::g(); \
+                 tokio::spawn(); Kind::One; One; serde::de::value(); }}\n"
+            );
+            let files = [
+                ("src/lib.rs", lib.as_str()),
+                (
+                    "src/a.rs",
+                    "pub enum Kind { One }\npub fn f() {}\npub fn deep() {}\n\
+                     pub mod deep { pub fn f() {} pub mod gone { pub fn f() {} } }\n",
+                ),
+                (
+                    "src/b.rs",
+                    "pub use crate::a::*;\npub fn g() {}\npub mod lost { pub fn f() {} }\n",
+                ),
+                (
+                    "member/src/lib.rs",
+                    "pub mod deep { pub fn f() {} pub mod gone { pub fn f() {} } }\n\
+                     pub fn g() {}\npub use gone::*;\nuse deep::*;\n",
+                ),
+            ];
+            let edition = ["2021", "2015"][at % 2];
+            let snapshot = snapshot_with(&files, &member_manifests("member", edition));
+            let (cold, _) = resolve_all(&snapshot, false);
+            let (warm, _) = resolve_all(&snapshot, true);
+            assert_agree(&warm, &cold, &lib);
+            resolved += warm.iter().filter(|a| a.contains("native")).count();
+        }
+        assert!(resolved > 380, "{resolved}");
+    }
+
+    /// The answers for `lib` as the library of a crate, with `other` as the library of a
+    /// workspace member it depends on, which agree with those without the memos (#2120).
+    fn same_answers(lib: &str, other: &str) -> Vec<String> {
+        let snapshot = snapshot_with(
+            &[("src/lib.rs", lib), ("other/src/lib.rs", other)],
+            &member_manifests("other", "2021"),
+        );
+        let (cold, _) = resolve_all(&snapshot, false);
+        let (warm, _) = resolve_all(&snapshot, true);
+        assert_agree(&warm, &cold, &format!("{lib}\n{other}"));
+        warm
+    }
+
+    /// The one answer among `answers` at a site spelled `spelling`.
+    fn answer<'a>(answers: &'a [String], spelling: &str) -> &'a str {
+        let spelled = format!(" {spelling:?}: ");
+        let mut found = answers.iter().filter(|a| a.contains(&spelled));
+        let answer = found.next().unwrap_or_else(|| panic!("{answers:#?}"));
+        assert!(found.next().is_none(), "{answers:#?}");
+        answer
+    }
+
+    /// #2120 review: an import the caller may not see hides the names of its module's globs,
+    /// also the value of a name whose type settles the lookup. Without that, `mid` seems to
+    /// offer the value `x`, `alias` is no longer a type that may exist, and `real::alias`
+    /// takes its place.
+    #[test]
+    fn an_unseen_import_hides_both_namespaces_from_globs() {
+        // `x` as a type and a value, in one module or through two globs.
+        let targets = [
+            "pub struct x; pub use crate::vals::*;",
+            "pub use crate::vals::*; pub struct x;",
+            "pub use crate::types::*; pub use crate::vals::*;",
+            "pub use crate::vals::*; pub use crate::types::*;",
+            // The type is a module, so `alias` names it wherever the import is seen.
+            "pub mod x { pub fn f() {} } pub use crate::vals::*;",
+            // No type at all: `real::alias` is right wherever the import is seen.
+            "pub use crate::vals::*;",
+        ];
+        let mids = [
+            // One module, or two in a chain.
+            "pub mod mid { IMPORT crate::target::x; pub use crate::other_val::*; }",
+            "pub mod low { pub use crate::target::x; pub use crate::other_val::*; }\n\
+             pub mod mid { IMPORT crate::low::x; pub use crate::other_val::*; }",
+            "pub mod low { IMPORT crate::target::x; pub use crate::other_val::*; }\n\
+             pub mod mid { pub use crate::low::x; pub use crate::other_val::*; }",
+        ];
+        let users = [
+            ("alias::f", "pub fn run() { alias::f(); }"),
+            ("alias::*", "pub use alias::*;"),
+        ];
+        let mut proved = 0;
+        for (at, target) in targets.iter().enumerate() {
+            for mid in mids {
+                for import in ["use", "pub(super) use", "pub(crate) use", "pub use"] {
+                    let modules = format!(
+                        "pub mod vals {{ pub fn x() {{}} }}\n\
+                         pub mod types {{ #[cfg(unix)] pub struct x; }}\n\
+                         pub mod target {{ {target} }}\n\
+                         pub mod other_val {{ pub fn x() {{}} }}\n{}\n",
+                        mid.replace("IMPORT", import)
                     );
-                    let snapshot = snapshot(&[
-                        ("src/lib.rs", &lib),
-                        (
-                            "src/a.rs",
-                            "pub enum Kind { One }\npub fn f() {}\npub fn deep() {}\n\
-                             pub mod deep { pub fn f() {} pub mod gone { pub fn f() {} } }\n",
-                        ),
-                        (
-                            "src/b.rs",
-                            "pub use crate::a::*;\npub fn g() {}\npub mod lost { pub fn f() {} }\n",
-                        ),
-                    ]);
-                    let (cold, _) = resolve_all(&snapshot, false);
-                    let (warm, _) = resolve_all(&snapshot, true);
-                    assert_eq!(warm.len(), cold.len(), "{lines}");
-                    for (warm, cold) in warm.iter().zip(&cold) {
-                        assert!(
-                            warm == cold || cold.strip_suffix(PAST_BOUND) == Some(warm),
-                            "{lines}\n{warm}\n{cold}"
-                        );
+                    for (spelling, line) in users {
+                        let user = |from: &str| {
+                            format!(
+                                "mod real {{ pub mod alias {{ pub fn f() {{}} }} }}\n\
+                                 mod user {{\n    use {from}::mid::x as alias;\n    \
+                                 use crate::real::*;\n    {line}\n}}\n"
+                            )
+                        };
+                        let here = format!("{modules}{}", user("crate"));
+                        let there = same_answers(&user("other"), &modules);
+                        for answers in [same_answers(&here, ""), there] {
+                            let answer = answer(&answers, spelling);
+                            let native = answer.contains("native");
+                            proved += usize::from(native);
+                            // A type that is no module, or an import nobody else may see.
+                            if at < 4 || import == "use" {
+                                assert!(!native, "{here}\n{answer}");
+                            }
+                        }
                     }
-                    resolved += warm.iter().filter(|a| a.contains("native")).count();
                 }
             }
         }
-        assert!(resolved > 440, "{resolved}");
+        assert!(proved > 0);
+    }
+
+    /// #2120 review: a re-export over a chain of globs that is longer than the bound stays
+    /// past the bound, whatever other glob or conditional module stands beside the chain.
+    #[test]
+    fn a_reexport_past_the_chain_bound_stays_past_it() {
+        let chain = "mod m6 { pub mod target { pub fn item() {} pub mod inner {} } }\n\
+             mod m5 { pub use crate::m6::*; }\nmod m4 { pub use crate::m5::*; }\n\
+             mod m3 { pub use crate::m4::*; }\n\
+             mod m2 { pub use crate::m3::*; }\nmod m1 { pub use crate::m2::*; }\n\
+             mod cond { pub fn other() {} }\n";
+        for beside in [
+            "",
+            "#[cfg(unix)]\nuse crate::cond::*;\n",
+            "#[cfg(windows)]\nmod target {}\n",
+            "use serde::*;\n",
+            "use gone::*;\n",
+        ] {
+            for lines in [
+                format!("{beside}use crate::m1::*;\n"),
+                format!("use crate::m1::*;\n{beside}"),
+            ] {
+                let lib =
+                    format!("{chain}{lines}pub use target::item;\npub use target::inner::*;\n");
+                let answers = same_answers(&lib, "");
+                for spelling in ["target::item", "target::inner::*"] {
+                    let answer = answer(&answers, spelling);
+                    assert!(answer.ends_with(PAST_BOUND), "{lib}\n{answer}");
+                }
+            }
+        }
+    }
+
+    /// #2120: globs in blocks, two globs with one name, modules whose globs name each other,
+    /// and a module imported by `self`.
+    #[test]
+    fn glob_lookups_agree_in_blocks_cycles_and_ambiguities() {
+        let modules = "mod a { pub mod z { pub fn f() {} } pub fn z() {} }\n\
+             mod b { pub mod z { pub fn f() {} } }\n\
+             mod p { pub use crate::q::*; pub mod y { pub fn f() {} } }\n\
+             mod q { pub use crate::p::*; pub fn y() {} }\n";
+        let mut resolved = 0;
+        for body in [
+            "use crate::a::*; { use z::*; z::f(); f(); }",
+            "use crate::a as c; { use c::*; use z::*; z::f(); f(); }",
+            "use crate::a::*; use crate::b::*; { use z::*; z::f(); f(); }",
+            "use crate::a::{self}; use a::*; { use z::*; z::f(); }",
+            "use crate::a::z::{self}; use crate::b::*; { use z::*; z::f(); f(); }",
+            "use crate::q::*; { use y::*; y::f(); f(); }",
+            "use crate::p::*; use crate::q::*; { use y::*; y::f(); }",
+            "use other::*; use crate::a::*; { use z::*; z::f(); f(); }",
+        ] {
+            let answers = same_answers(
+                &format!("{modules}fn run() {{ {body} }}\n"),
+                "pub use inner::*;\nmod inner { pub mod z { pub fn f() {} } }\n",
+            );
+            resolved += answers.iter().filter(|a| a.contains("native")).count();
+        }
+        assert!(resolved > 8, "{resolved}");
     }
 
     /// #2120: a file's globs are not looked up through each other. Twice the globs, each with
