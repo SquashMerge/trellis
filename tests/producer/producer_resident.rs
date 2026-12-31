@@ -11,7 +11,7 @@ use std::{
 };
 use trellis::process_info;
 use trellis::producer::GroupStatus;
-use trellis::producer::exec::{Limits, ProducerSpec, ResidentProcess, spawn_resident};
+use trellis::producer::exec::{Limits, Priority, ProducerSpec, ResidentProcess, spawn_resident};
 
 use crate::support::{stub_path, write_mode};
 
@@ -28,6 +28,7 @@ fn start(dir: &tempfile::TempDir) -> ResidentProcess {
         env: BTreeMap::new(),
         artifact: dir.path().join("out"),
         log_dir: Some(dir.path().join("logs")),
+        priority: Priority::Low,
     };
     let limits = Limits {
         grace: Duration::from_millis(200),

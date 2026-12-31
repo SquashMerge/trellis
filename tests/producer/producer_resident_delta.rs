@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::{fs, path::PathBuf};
 
 use crate::producer_auto::{approve, auto_records, restart};
+use crate::producer_exec::lowered;
 use crate::producer_run::{STUB, World};
 use crate::semantic_batch_support::{BatchFixture, DocSpec, edit_scip};
 use crate::support;
@@ -205,6 +206,10 @@ fn the_first_use_is_full_and_the_next_a_delta_on_the_resident_base() {
     let records = ended(&world, 1);
     assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
     assert_eq!(records[0]["resident"], "resident: full (first use)");
+    // An automatic run started the server, and only automatic runs use it (#2102).
+    let server = resident(&world)["processId"].as_i64().unwrap() as i32;
+    let own = trellis::process_info::niceness(0);
+    assert_eq!(trellis::process_info::niceness(server), lowered(own));
     assert_eq!(head_selection(&world).1, None);
     // The resident emitter's identity: its driver entry is in the base's runtime.
     assert_eq!(base_runtime(&world), ["trellis-scip-typescript-driver"]);

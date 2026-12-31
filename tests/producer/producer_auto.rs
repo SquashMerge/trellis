@@ -9,6 +9,7 @@
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
+use crate::producer_exec::lowered;
 use crate::producer_run::{STUB, World, entries, import_inputs, marker_lines, reply, stderr};
 use crate::support::{self, state_dir};
 
@@ -285,6 +286,44 @@ fn edit_triggers_one_auto_run_that_imports() {
     assert_eq!(auto_records(&world).len(), 1);
     assert_eq!(stub_runs(&world), 2);
     assert_eq!(world.stub_entry()["lastRun"]["origin"], "auto");
+}
+
+/// #2102: an automatic run gives way to other work, a manual one doesn't, before or after it.
+#[test]
+fn only_automatic_runs_have_the_lower_priority() {
+    let world = auto_world(&[], FAST);
+    let report = world.hook("niceness");
+    let variant = |n: u32| {
+        world.emitting_variant(n);
+        world.extend_mode("niceness", json!(report));
+    };
+    variant(0);
+    let manual = |world: &World| {
+        let run = reply(&world.run(&[]));
+        assert_eq!(run["outcome"], "imported", "{run}");
+    };
+    manual(&world);
+    edit_head(&world, 1);
+    variant(1);
+    enable(&world);
+    wait_records(&world, "the automatic run", |runs| {
+        runs.iter().any(|run| run["state"] == "done")
+    });
+    wait_auto(&world, "idle");
+    variant(2);
+    manual(&world);
+
+    let values: Vec<i32> = fs::read_to_string(&report)
+        .unwrap()
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect();
+    let [before, auto, after] = values[..] else {
+        panic!("{values:?}");
+    };
+    assert_eq!(before, after);
+    // A daemon that already runs at the lowest priority can't go lower.
+    assert_eq!(auto, lowered(before));
 }
 
 #[test]

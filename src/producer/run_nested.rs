@@ -585,6 +585,7 @@ impl Run<'_> {
             env: command.env.clone(),
             artifact: dir.join(ARTIFACT_PATH),
             log_dir: Some(dir.join("logs")),
+            priority: priority_of(self.active.origin),
         };
         let limits = plan::effective_limits(prepared.limits);
         let outcome = {
@@ -916,6 +917,8 @@ impl Run<'_> {
                     env: command.env,
                     artifact: dir.join("out"),
                     log_dir: Some(dir.join("logs")),
+                    // Only automatic runs use a server.
+                    priority: Priority::Low,
                 })
             })
         };

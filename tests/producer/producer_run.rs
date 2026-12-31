@@ -151,6 +151,14 @@ impl World {
         write_mode(self.stub_dir.path(), "mode.json", &mode);
     }
 
+    /// Set one more key of the stub's current mode.
+    pub(crate) fn extend_mode(&self, key: &str, value: Value) {
+        let path = self.stub_dir.path().join("mode.json");
+        let mut mode: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        mode[key] = value;
+        write_mode(self.stub_dir.path(), "mode.json", &mode);
+    }
+
     /// A stub that emits a valid artifact and exits.
     pub(crate) fn emitting(&self) {
         self.emitting_variant(0);
