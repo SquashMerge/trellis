@@ -285,11 +285,11 @@ impl Peer {
         )
     }
     fn start_with_causal_witness(workspace: Option<&Path>) -> (Self, tokio::net::UnixListener) {
-        Self::start_with_causal_witness_args(workspace, &[])
+        Self::start_with_causal_witness_env(workspace, &[])
     }
-    fn start_with_causal_witness_args(
+    fn start_with_causal_witness_env(
         workspace: Option<&Path>,
-        args: &[&str],
+        env: &[(&str, &std::ffi::OsStr)],
     ) -> (Self, tokio::net::UnixListener) {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
@@ -302,15 +302,7 @@ impl Peer {
             fs::metadata(home.path()).unwrap().permissions().mode() & 0o077,
             0
         );
-        let peer = Self::start_with_fixture_home_args(
-            home,
-            workspace,
-            None,
-            None,
-            Some(&socket),
-            &[],
-            args,
-        );
+        let peer = Self::start_with_fixture_home(home, workspace, None, None, Some(&socket), env);
         (peer, listener)
     }
     fn start_with_fixture_home(
@@ -2862,7 +2854,17 @@ fn ordinary_cancellation_and_eof_without_private_race_hook() {
     let tmp = tempfile::tempdir().unwrap();
     let root = checkout(tmp.path());
     for legacy in [false, true] {
-        let mut peer = Peer::start(Some(&root));
+        // Never released: a cancelled call may not have started the checkout.
+        let held = tempfile::tempdir().unwrap();
+        let startup = DaemonStartupHold::bind(held.path());
+        let mut peer = Peer::start_with_phase_env(
+            Some(&root),
+            None,
+            &[(
+                "TRELLIS_TEST_DAEMON_STARTUP_SOCKET",
+                startup.path.as_os_str(),
+            )],
+        );
         if legacy {
             ready_legacy(&mut peer)
         }
@@ -4265,7 +4267,12 @@ fn capacity_witness_final_drift_refuses_stale_capacity_attribution() {
             "trellis_search",
             json!({"schemaVersion":1,"query":"capacity","workspace":path}),
         ));
-        tool(&reply, Some("index_not_ready"), true);
+        // The second code once its startup has failed five times.
+        let code = &reply["result"]["structuredContent"]["error"]["code"];
+        assert!(
+            code == "index_not_ready" || code == "store_unavailable",
+            "{reply}"
+        );
         assert_eq!(
             reply["result"]["structuredContent"]["workspace"],
             json!(path)
@@ -4476,8 +4483,17 @@ async fn await_settled_golden_h(listener: &tokio::net::UnixListener, root_key: &
 async fn catching_up_reports_pending_work_then_witnessed_readiness_on_same_checkout() {
     let temp = tempfile::tempdir().unwrap();
     let root = checkout(temp.path());
-    let (mut peer, witness) = Peer::start_with_causal_witness(Some(&root));
+    // Held until the first answer is in, or this empty checkout could be indexed before it.
+    let startup = DaemonStartupHold::bind(temp.path());
+    let (mut peer, witness) = Peer::start_with_causal_witness_env(
+        Some(&root),
+        &[(
+            "TRELLIS_TEST_DAEMON_STARTUP_SOCKET",
+            startup.path.as_os_str(),
+        )],
+    );
     let first = peer.ask(explore_in(false, json!(1), None));
+    startup.release();
     tool(&first, Some("index_not_ready"), true);
     // This first true means pending work; without a phase witness it does not
     // distinguish mandatory startup reconciliation from a queued watcher hint.
@@ -8376,6 +8392,15 @@ async fn mcp_declaration_cold_head_precedes_complete_pin_conflict() {
         TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
     let mut registry = CheckoutRegistry::with_roots(topology);
     registry.attach_launch(143, &identity).unwrap();
+    // The call starts the first index; held until the answer is in.
+    let (release, held) = mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    registry.set_next_startup_hook_for_tests(std::sync::Arc::new(move || {
+        let _ = held
+            .lock()
+            .unwrap()
+            .recv_timeout(trellis::testing::HANG_BACKSTOP);
+    }));
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     let (mut client, mut reader, session) = socket_session(&identity, &registry, 143, None);
     writeln!(client, "{}", modern(json!(1), "tools/call", json!({
@@ -8385,6 +8410,7 @@ async fn mcp_declaration_cold_head_precedes_complete_pin_conflict() {
     }))).unwrap();
     let response = next_reply(&mut reader);
     tool(&response, Some("index_not_ready"), true);
+    drop(release);
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
@@ -10042,7 +10068,7 @@ async fn incoming_escaped_javascript_declarations_keep_wire_labels_and_later_cal
         let root_key = trellis::store::topology::WorkspaceIdentity::discover(Some(&root), &root)
             .unwrap()
             .root_key;
-        let (mut peer, witness) = Peer::start_with_causal_witness_args(Some(&root), &[]);
+        let (mut peer, witness) = Peer::start_with_causal_witness(Some(&root));
         explored(&mut peer, false, json!(1), None);
         let pin = await_settled_golden_h(&witness, &root_key).await;
         let find = |peer: &mut Peer, request_id: i64, query: &str| {
@@ -11043,7 +11069,16 @@ fn architecture_catalog_prompt_and_closed_inputs_use_both_protocol_modes() {
     for legacy in [false, true] {
         let temp = tempfile::tempdir().unwrap();
         let root = checkout(temp.path());
-        let mut peer = Peer::start(Some(&root));
+        // The prompt starts the first index; held, so that every answer below comes before it.
+        let startup = DaemonStartupHold::bind(temp.path());
+        let mut peer = Peer::start_with_phase_env(
+            Some(&root),
+            None,
+            &[(
+                "TRELLIS_TEST_DAEMON_STARTUP_SOCKET",
+                startup.path.as_os_str(),
+            )],
+        );
         if legacy {
             ready_legacy(&mut peer);
         }
@@ -11108,6 +11143,7 @@ fn architecture_catalog_prompt_and_closed_inputs_use_both_protocol_modes() {
             ));
             tool(&reply, Some("index_not_ready"), !legacy);
         }
+        startup.release();
         peer.assert_success("trellis mcp");
     }
 }
