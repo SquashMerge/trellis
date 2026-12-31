@@ -112,3 +112,50 @@ fn accepted_work_or_a_stop_ends_the_run() {
         );
     }
 }
+
+/// A wait starts when retention became due, also if that happened during the turn, and a
+/// deferral moves only the due time.
+#[test]
+fn the_wait_starts_when_retention_became_due() {
+    let (_tmp, _store, state, _options) = serving_queue_watch_fixture();
+    let now = Instant::now();
+    *state.test_worker_now.lock().unwrap() = Some(now);
+    let mut waiting = None;
+    *state.retention_last_run.lock().unwrap() = Instant::now() + MAINTENANCE_MAX_WAIT;
+    state.note_retention_due(&mut waiting);
+    assert_eq!(waiting, None, "not due yet");
+    let late = Duration::from_secs(180);
+    *state.retention_last_run.lock().unwrap() = Instant::now() - MAINTENANCE_INTERVAL - late;
+    state.note_retention_due(&mut waiting);
+    let since = waiting.unwrap();
+    assert!(now.duration_since(since) >= late);
+    state.make_maintenance_due();
+    state.note_retention_due(&mut waiting);
+    assert_eq!(waiting, Some(since), "a later due time keeps the wait");
+}
+
+/// The hourly GC follows a retention unit. Its failure is reported, and the unit still counts.
+#[test]
+fn a_failed_gc_keeps_the_outcome_of_the_retention_unit() {
+    use crate::store::MaintenanceOutcome;
+    let (tmp, _store, state, _options) = with_a_due_revision();
+    // A malformed schedule stamp fails every GC pass.
+    std::fs::write(tmp.path().join("state/cache/gc-last-run"), "malformed").unwrap();
+    let unit_with_gc = || {
+        state.make_maintenance_due();
+        *state.gc_last_check.lock().unwrap() = Instant::now() - Duration::from_secs(3600);
+        *state.maintenance_error_limiter.lock().unwrap() = Default::default();
+        let outcome = state.run_maintenance_unit();
+        let reported = state.maintenance_error_limiter.lock().unwrap().last_notice;
+        assert!(reported.is_some(), "the failed GC is reported");
+        outcome
+    };
+    assert_eq!(
+        unit_with_gc(),
+        MaintenanceOutcome::Progress,
+        "{}",
+        seen(&state)
+    );
+    while state.run_maintenance_units(None) != MaintenanceOutcome::Idle {}
+    assert_eq!(unit_with_gc(), MaintenanceOutcome::Idle, "{}", seen(&state));
+}

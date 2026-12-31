@@ -797,6 +797,15 @@ impl DaemonState {
         *self.retention_last_run.lock().unwrap() + MAINTENANCE_INTERVAL
     }
 
+    /// Start retention's wait at the time it became due, also while requests or edits keep it
+    /// from running. A deferral moves the due time, but not the start of a wait (#2109).
+    fn note_retention_due(&self, waiting: &mut Option<Instant>) {
+        let now = self.worker_now();
+        if let Some(late) = Instant::now().checked_duration_since(self.maintenance_due_at()) {
+            waiting.get_or_insert(now.checked_sub(late).unwrap_or(now));
+        }
+    }
+
     /// Make the next retention unit due now; it still waits for its class.
     fn make_maintenance_due(&self) {
         let now = Instant::now();
@@ -1471,12 +1480,7 @@ fn worker_loop_with_wait(
             state.note_state_change();
             return;
         }
-        // The wait counts from when retention became due, also while requests or edits keep it
-        // from running. A deferral moves the due time, but not the start of the wait.
-        let now = state.worker_now();
-        if let Some(late) = Instant::now().checked_duration_since(state.maintenance_due_at()) {
-            retention_waiting.get_or_insert(now.checked_sub(late).unwrap_or(now));
-        }
+        state.note_retention_due(&mut retention_waiting);
         deadline = match step {
             Ok(Ok(())) => {
                 // A submitted `gc --run` follows the foreground step (#1316).
@@ -1487,6 +1491,8 @@ fn worker_loop_with_wait(
                 // is due at once.
                 let mut semantic_due = semantic.run_unit(&state, &inbox.shutdown);
                 if state.maintenance_ready() {
+                    // It may have become due during this turn.
+                    state.note_retention_due(&mut retention_waiting);
                     let waited = retention_waiting
                         .map(|since| state.worker_now().saturating_duration_since(since));
                     if !semantic.advanced() || waited >= Some(MAINTENANCE_MAX_WAIT) {

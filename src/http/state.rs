@@ -638,20 +638,23 @@ impl DaemonState {
             self.maintenance_tick()
         })) {
             Ok(Ok(outcome)) => return outcome,
-            Ok(Err(error)) => Some(maintenance_error_class(&error)),
-            Err(_) => Some(("worker_join", 0)),
+            Ok(Err(error)) => maintenance_error_class(&error),
+            Err(_) => ("worker_join", 0),
         };
-        if let Some((category, code)) = failure
-            && self
-                .maintenance_error_limiter
-                .lock()
-                .unwrap()
-                .permit(Instant::now())
+        self.report_maintenance_failure(failure);
+        crate::store::MaintenanceOutcome::Deferred
+    }
+
+    fn report_maintenance_failure(&self, (category, code): (&'static str, i32)) {
+        if self
+            .maintenance_error_limiter
+            .lock()
+            .unwrap()
+            .permit(Instant::now())
         {
             let notice = maintenance_error_notice(category, code);
             best_effort_queue_stderr(std::io::stderr(), format_args!("{notice}"));
         }
-        crate::store::MaintenanceOutcome::Deferred
     }
 
     /// Why maintenance must yield now, from the worker's own published state
@@ -1012,7 +1015,10 @@ impl DaemonState {
         if self.startup_release_pass.load(Ordering::Acquire) {
             return Ok(outcome);
         }
-        self.gc_tick(&session, &options)?;
+        // A failed GC doesn't change what the retention unit did (#2109).
+        if let Err(error) = self.gc_tick(&session, &options) {
+            self.report_maintenance_failure(maintenance_error_class(&error));
+        }
         Ok(outcome)
     }
 
