@@ -17,7 +17,7 @@ Calls found by name say too little about anything else, so its list is never `co
 
 ## Details
 
-- **Not searchable by name:** a function or method for which Trellis stores no name, such as `[Symbol.iterator]() {}`, `"foo-bar"() {}`, `#run() {}` or a nameless `export default function` in a `.d.ts` file.
+- **Not searchable by name:** a function, method or constructor for which Trellis stores no name.
 - **Not used by a call:** a getter or setter, which is a JavaScript or TypeScript method with `get` or `set`. Trellis doesn't recognize similar forms in other languages, such as Python's `@property` or the elements of a Java `@interface`. They count as methods, so their list can say `complete` although uses without a call exist.
 - **A `const`** has to meet #2016's two conditions on the variable. #2016's checks of its file, for an `export` and for the text `exports`, don't matter here.
 - **A closure** keeps `closureTarget` and the scope `nativeCalls`.
