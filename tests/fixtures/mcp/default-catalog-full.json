@@ -1203,7 +1203,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Find declarations. `auto`: exact names, then meaning. `name`: name/ID substring, no `role`. Pass `target` to trellis_explore; `defaults` has omitted fields.",
+    "description": "Find declarations. `auto`: an exact name, else by meaning. `name`: name/ID substring, no `role`. Pass `target` to trellis_explore as `kind:\"symbol\"`.",
     "inputSchema": {
       "$defs": {
         "Basis": {
@@ -1375,12 +1375,32 @@
             "data": {
               "additionalProperties": false,
               "else": {
+                "else": {
+                  "properties": {
+                    "exactName": {
+                      "properties": {
+                        "status": {
+                          "enum": [
+                            "all",
+                            "more",
+                            "unknown"
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "exactName"
+                  ]
+                },
+                "if": {
+                  "required": [
+                    "searchIndex"
+                  ]
+                },
                 "properties": {
                   "completeness": false
-                },
-                "required": [
-                  "searchIndex"
-                ]
+                }
               },
               "if": {
                 "properties": {
@@ -1447,25 +1467,6 @@
                 "defaults": {
                   "additionalProperties": false,
                   "properties": {
-                    "kind": {
-                      "const": "symbol"
-                    },
-                    "matchedBy": {
-                      "items": {
-                        "enum": [
-                          "name",
-                          "lexical",
-                          "vector"
-                        ]
-                      },
-                      "maxItems": 3,
-                      "minItems": 1,
-                      "type": "array",
-                      "uniqueItems": true
-                    },
-                    "path": {
-                      "$ref": "#/$defs/Path"
-                    },
                     "role": {
                       "enum": [
                         "production",
@@ -1482,30 +1483,35 @@
                 "exactName": {
                   "additionalProperties": false,
                   "properties": {
-                    "note": {
-                      "type": "string"
-                    },
                     "status": {
                       "enum": [
                         "all",
                         "more",
+                        "none",
                         "unknown"
                       ]
                     }
                   },
                   "required": [
-                    "status",
-                    "note"
+                    "status"
                   ],
                   "type": "object"
                 },
                 "hits": {
                   "items": {
                     "additionalProperties": false,
-                    "description": "A field a hit leaves out, except `label`, has its value in `defaults`.",
+                    "description": "A `symbolKind` or `role` left out is in `defaults`. Without `path` or `name`, `target` is a lookup key that starts with the path and ends with the name.",
                     "properties": {
-                      "kind": {
-                        "const": "symbol"
+                      "code": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "codeCut": {
+                        "const": true
+                      },
+                      "endLine": {
+                        "minimum": 1,
+                        "type": "integer"
                       },
                       "label": {
                         "minLength": 1,
@@ -1521,12 +1527,11 @@
                       "matchedBy": {
                         "items": {
                           "enum": [
-                            "name",
                             "lexical",
                             "vector"
                           ]
                         },
-                        "maxItems": 3,
+                        "maxItems": 2,
                         "minItems": 1,
                         "type": "array",
                         "uniqueItems": true
@@ -1545,11 +1550,6 @@
                       "path": {
                         "$ref": "#/$defs/Path"
                       },
-                      "rank": {
-                        "maximum": 50,
-                        "minimum": 1,
-                        "type": "integer"
-                      },
                       "role": {
                         "enum": [
                           "production",
@@ -1560,15 +1560,13 @@
                         "$ref": "#/$defs/Kind"
                       },
                       "target": {
-                        "pattern": "^sid:v1:[0-9a-f]{32}$",
+                        "minLength": 1,
                         "type": "string"
                       }
                     },
                     "required": [
                       "target",
-                      "name",
-                      "line",
-                      "rank"
+                      "line"
                     ],
                     "type": "object"
                   },

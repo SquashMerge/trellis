@@ -356,7 +356,10 @@ fn text_results_carry_the_default_data() {
             "trellis_search",
             json!({"schemaVersion":1,"query":"target","match":"name"}),
         );
-        assert_eq!(found["data"]["hits"][0]["name"], "target", "{found}");
+        assert_eq!(
+            found["data"]["hits"][0]["target"], "src/lib.rs::target",
+            "{found}"
+        );
     }
 }
 

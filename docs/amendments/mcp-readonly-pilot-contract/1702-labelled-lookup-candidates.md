@@ -27,6 +27,8 @@ bounds and its five-candidate limit are unchanged.
 
 *Amended by [#1744: `trellis_search`, and the `preview` tool set](1744-trellis-search.md): its hits carry the same `label`.*
 
+*Amended by [#2103: an exact name answers with exact matches only](2103-exact-name-answers.md).*
+
 ## The type-member candidate
 
 When the literal is an indexed document path, `::` and one further segment with no

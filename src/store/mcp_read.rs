@@ -5,6 +5,8 @@ mod call_targets;
 pub use call_targets::CallTargets;
 use call_targets::{NewCall, new_call};
 mod own_declarations;
+mod target_keys;
+pub use target_keys::McpCode;
 mod uses;
 pub use uses::{McpUse, McpUses};
 

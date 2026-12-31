@@ -5,6 +5,7 @@ mod project;
 mod read;
 mod short;
 mod structure;
+pub(super) use read::rust_module_path;
 pub(super) use read::showable;
 
 use serde_json::{Value, json};

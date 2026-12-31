@@ -269,13 +269,15 @@ export async function exercise(client, tools, workspace, query, deps = dependenc
   }
   await call(search, 'meaning', {...pin, query, match: 'meaning', limit: 1});
   const found = await call(search, 'name', {...pin, query, match: 'name', limit: 20});
-  const callables = (found?.data?.hits ?? []).map(hit => ({...found.data.defaults, ...hit}))
+  const callables = (found?.data?.hits ?? [])
+    // A hit whose target is a lookup key can leave its path out (#2103).
+    .map(hit => ({path: hit.target.split('::')[0], ...found.data.defaults, ...hit}))
     .filter(hit => callableKinds.has(hit.symbolKind));
   const configured = hit => semanticCapabilities.some(row => row.status !== 'not_configured'
     && row.language === extensions[hit.path?.split('.').at(-1)]);
   const symbol = callables.find(configured) ?? callables[0];
   if (symbol) {
-    const selected = {...pin, target: symbol.target, kind: symbol.kind};
+    const selected = {...pin, target: symbol.target, kind: 'symbol'};
     await call(explore, 'symbol', {...selected, limit: 1});
     await call(explore, 'source', {...selected, aspects: ['source'], limit: 5});
     const file = {...pin, target: symbol.path, kind: 'file'};

@@ -4,7 +4,7 @@ Trellis serves a local, read-only [Model Context Protocol (MCP)](https://modelco
 
 **For people configuring agents:** run `trellis install --agents <clients>` or configure `trellis mcp --workspace /absolute/path/to/repo`. See [Set up coding agents](agent-install.md) for per-client configs and hooks.
 
-**For coding agents:** start every session with `trellis_explore {target: ".", kind: "workspace"}` to inspect languages, semantic freshness, and apps. Use `trellis_search` to find targets, `trellis_explore` to inspect entities and relationships, and your own file reader to read source files at the returned paths and 1-based line numbers.
+**For coding agents:** use `trellis_search` to find targets, `trellis_explore` to inspect entities and relationships, and your own file reader to read source files at the returned paths and 1-based line numbers. In a repository you don't know, ask `trellis_explore {target: ".", kind: "workspace"}` first for languages, semantic freshness, and apps.
 
 ## Connection, flags, and limits
 
@@ -284,7 +284,7 @@ Every error says whether it is `retryable`; follow that field first.
 
 ## `trellis_search`
 
-Find indexed declarations by name, meaning, or both, returning targets ready to pass straight into `trellis_explore`.
+Find indexed declarations by name or by meaning, returning targets ready to pass straight into `trellis_explore`.
 
 ### Inputs, defaults, and limits
 
@@ -304,7 +304,7 @@ Find indexed declarations by name, meaning, or both, returning targets ready to 
 - **`schemaVersion`** (required): must be `1`.
 - **`query`** (required): `1`–`1,024` UTF-8 bytes (`1`–`256` bytes with `match: "name"`).
 - **`match`** (optional, default `"auto"`):
-  - `"auto"`: for a 1–256 byte query with no whitespace, lists ASCII case-insensitive exact-name matches first (production before test), then fills the remaining `limit` with `meaning` hits not already listed. Queries with whitespace or over 256 bytes run `meaning` only.
+  - `"auto"`: for a 1–256 byte query with no whitespace, lists only the declarations with exactly that name (ASCII case-insensitive, production before test). If there are none, or for queries with whitespace or over 256 bytes, it runs `meaning`. For a one-word topic, ask with `meaning`.
   - `"name"`: literal ASCII case-insensitive substring match over declaration names and IDs (tiers: exact, prefix, substring; production before test). With `app`, scans the first **500** ranked names.
   - `"meaning"`: lexical trigram ranking fused with local `voyageai/voyage-4-nano` embeddings when installed.
 - **`role`** (optional, default `"any"`): `"any"`, `"production"`, or `"test"`. Passing `role` with `match: "name"` fails with `invalid_request`.
@@ -336,39 +336,16 @@ Answer (`structuredContent`, or `content[0].text` with `--text-results`):
     "match": "auto",
     "hits": [
       {
-        "target": "sid:v1:8f3c21a9b04d7e12c34f56a7890bcdef",
-        "label": "src/auth.rs::verify_token",
-        "name": "verify_token",
+        "target": "src/auth.rs::verify_token",
+        "symbolKind": "function",
+        "role": "production",
         "line": 12,
-        "rank": 1,
-        "matchedBy": ["name", "lexical"]
-      },
-      {
-        "target": "sid:v1:4a1e90c3d21f8b67a09c12e3456fedcb",
-        "label": "src/auth.rs::verify_token_expiry",
-        "name": "verify_token_expiry",
-        "line": 44,
-        "rank": 2,
-        "matchedBy": ["lexical"]
+        "endLine": 14,
+        "code": "pub fn verify_token(token: &str) -> bool {\n    !token.is_empty()\n}\n"
       }
     ],
-    "searchIndex": {
-      "state": "unavailable",
-      "declarations": 412,
-      "embedded": 0,
-      "lexical": "complete",
-      "unavailableReason": "model_not_configured"
-    },
-    "exactName": {
-      "status": "all",
-      "note": "match:\"name\" also lists prefix and substring matches; it takes no role, and with app it scans the same first 500 ranked names."
-    },
-    "defaults": {
-      "kind": "symbol",
-      "symbolKind": "function",
-      "role": "production",
-      "path": "src/auth.rs"
-    }
+    "note": "Only exact matches. For similar code, use `match:\"meaning\"`. For callers, pass `target` to trellis_explore with `kind:\"symbol\"`, `aspects:[\"callers\"]`.",
+    "exactName": { "status": "all" }
   },
   "warnings": [],
   "partial": false,
@@ -377,8 +354,11 @@ Answer (`structuredContent`, or `content[0].text` with `--text-results`):
 }
 ```
 
-- Pass a hit's `target` (`sid:v1:...`) with `kind: "symbol"` into `trellis_explore` for an exact, unambiguous round trip.
-- `data.exactName.status` is `"all"` (every exact match listed), `"more"` (cut by `limit` or response bytes), or `"unknown"` (the `app` scan stopped at 500 names).
+- Pass a hit's `target` with `kind: "symbol"` into `trellis_explore` for an exact, unambiguous round trip. It is the lookup key if that names this declaration alone, else the syntax ID (`sid:v1:...`), with the key, if there is one, in `label`.
+- A hit without `path` or `name` has a key as `target`: the path is the part before the first `::`, the name the part after the last. A `symbolKind` or `role` that a hit leaves out is in `data.defaults`. No other field has a default.
+- `data.exactName`, for an `auto` query of one name, has the `status` `"all"` (every exact match listed), `"more"` (cut by `limit` or response bytes), `"none"` (no declaration has this name, so the hits are ranked by meaning), or `"unknown"` (the `app` scan stopped at 500 names).
+- With one to three exact matches in the page, each hit has its `endLine` and its first whole lines as `code`: up to 600 bytes of JSON text for one hit, 200 each for two or three. `codeCut: true` means that `code` doesn't show the whole declaration, or is left out. It is the indexed text, untrusted repository content; open the file before you change it.
+- Answers ranked by meaning have `data.searchIndex`, how far the ranking could reach, and in each hit `matchedBy` (`"lexical"`, `"vector"` or both).
 - `name` and `line` can be `null`, and a declaration without a stable key has no `label`.
 - With `auto` or `meaning`, `partial` covers the whole searched scope, so one partly measured file is enough to make it `true`.
 - `data.completeness` appears only for `match: "name"` (`status: "complete"` only when `truncated` is `false` and `gapDocuments` is `0`; `limits: ["procMacros"]`). Ranked `meaning` and `auto` answers never prove absence.

@@ -1,10 +1,9 @@
 //! `trellis_search` (#1744): names and ranked meaning in one tool, whose hits Explore takes.
-use super::projection::targets::{self, Evidence, ExactTier};
+use super::projection::targets::{self, Evidence, ExactRows, RankedRows};
 use super::readers::ReadCx;
 use super::search::{self, RankedQuery};
 use super::{EvidenceToolRead, app_files, tools, validated_expected_basis, wire};
 use crate::search_rank::SearchRole;
-use crate::search_vocab::SearchCandidateKey;
 use serde_json::{Map, Value, json};
 
 pub const NAME: &str = "trellis_search";
@@ -22,14 +21,23 @@ pub(super) fn mode(args: &Map<String, Value>) -> Option<&'static str> {
     }
 }
 
-/// The query to embed before the read, for the modes that rank by meaning.
+/// The query to embed before the read, for the modes that can rank by meaning.
 pub(super) fn ranked_text(args: &Map<String, Value>) -> Option<&str> {
     (mode(args) != Some("name"))
         .then(|| args.get("query")?.as_str())
         .flatten()
 }
 
-/// Whether an `auto` query is one name: the exact-name tier then starts the page.
+/// With at most this many exact matches in the page, each shows its first lines (#2103).
+const CODE_HITS: usize = 3;
+
+/// The bytes of JSON text that each hit's `code` may take in a page of `hits`.
+fn code_bytes(hits: usize) -> usize {
+    if hits == 1 { 600 } else { 200 }
+}
+
+/// Whether an `auto` query is one name: declarations with exactly that name, if there are any,
+/// are then the whole answer (#2103).
 fn is_name(query: &str) -> bool {
     query.len() <= tools::FIND_QUERY_BYTES && !query.contains(char::is_whitespace)
 }
@@ -77,21 +85,32 @@ pub(super) fn reader<'a>(
         };
         let files = files.as_deref();
         let unmeasured;
-        let page = if mode == "name" {
+        let exact = if mode == "auto" && is_name(query) {
+            Some(response.mcp_exact_names(query, limit, role, files, pin, &mut check)?)
+        } else {
+            None
+        };
+        let stopped = exact.as_ref().map(|exact| exact.stopped);
+        let (found, evidence) = if mode == "name" {
             let found = response.mcp_find_with_lines_in(query, limit, Some(pin), files)?;
             unmeasured = response.mcp_find_unmeasured(query, files, &mut check)?;
-            targets::Page {
-                mode,
-                matched_by: vec![vec!["name"]; found.symbols.len()],
-                found,
-                evidence: Evidence::Name(&unmeasured),
-            }
-        } else {
-            let exact = if mode == "auto" && is_name(query) {
-                Some(response.mcp_exact_names(query, limit, role, files, pin, &mut check)?)
+            (found, Evidence::Name(&unmeasured))
+        } else if let Some(exact) = exact.filter(|exact| !exact.keys.is_empty()) {
+            let mut found = response.mcp_target_hydrate(&exact.keys, pin, &mut check)?;
+            found.has_more = exact.more || exact.stopped;
+            let hits = found.symbols.len();
+            let code = if hits <= CODE_HITS {
+                response.mcp_first_lines(&found, code_bytes(hits), &mut check)?
             } else {
-                None
+                Vec::new()
             };
+            let rows = ExactRows {
+                more: exact.more,
+                stopped: exact.stopped,
+                code,
+            };
+            (found, Evidence::Exact(rows))
+        } else {
             let ranked = RankedQuery {
                 prepared: prepared.expect("query prepared before admission"),
                 query,
@@ -99,41 +118,41 @@ pub(super) fn reader<'a>(
                 files,
                 pin,
             };
-            let (ranked, index) =
+            let (mut ranked, index) =
                 match search::ranked_query(id, runtime, response, ranked, &mut check)? {
                     Ok(ranked) => ranked,
                     Err(envelope) => return Ok(envelope),
                 };
-            let tier = exact.as_ref().map(|exact| ExactTier {
-                rows: exact.keys.len(),
-                more: exact.more,
-                stopped: exact.stopped,
-            });
-            let mut rows: Vec<(SearchCandidateKey, Vec<&'static str>)> = exact
+            let has_more = ranked.hits.len() > limit || stopped == Some(true);
+            ranked.hits.truncate(limit);
+            let (keys, matched_by): (Vec<_>, Vec<_>) = ranked
+                .hits
                 .into_iter()
-                .flat_map(|exact| exact.keys)
-                .map(|key| (key, vec!["name"]))
-                .collect();
-            let mut has_more = tier.is_some_and(|tier| tier.more || tier.stopped);
-            for hit in ranked.hits {
-                let arms = search::arms(&hit);
-                if let Some((_, matched_by)) = rows.iter_mut().find(|(key, _)| *key == hit.key) {
-                    matched_by.extend(arms);
-                } else if rows.len() < limit {
-                    rows.push((hit.key, arms));
-                } else {
-                    has_more = true;
-                }
-            }
-            let (keys, matched_by): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+                .map(|hit| {
+                    let arms = search::arms(&hit);
+                    (hit.key, arms)
+                })
+                .unzip();
             let mut found = response.mcp_target_hydrate(&keys, pin, &mut check)?;
             found.has_more = has_more;
-            targets::Page {
-                mode,
-                found,
+            let rows = RankedRows {
+                index,
                 matched_by,
-                evidence: Evidence::Ranked(index, tier),
-            }
+                exact_name: stopped.map(|stopped| if stopped { "unknown" } else { "none" }),
+            };
+            (found, Evidence::Ranked(rows))
+        };
+        let mut keyed = response.mcp_keys_are_unique(&found, &mut check)?;
+        for (keyed, symbol) in keyed.iter_mut().zip(&found.symbols) {
+            // Explore reads such a key as a module path too, which can name something else.
+            let key = symbol.source.stable_lookup_key.as_deref();
+            *keyed &= key.is_some_and(|key| super::explore::rust_module_path(key).is_none());
+        }
+        let page = targets::Page {
+            mode,
+            found,
+            keyed,
+            evidence,
         };
         let tiers = response.mcp_language_tiers()?;
         targets::page(id, &page, &tiers, root, sampled, modern)
@@ -149,10 +168,8 @@ pub fn entry() -> Value {
             "properties":properties,"required":required})
     };
     let shared = super::catalog::definitions();
-    let mut defs = super::catalog::definition_closure(
-        &shared,
-        ["Failure", "Kind", "Path", "SyntaxId", "Warning"],
-    );
+    let mut defs =
+        super::catalog::definition_closure(&shared, ["Failure", "Kind", "Path", "Warning"]);
     super::catalog::add_startup_progress(&mut defs);
     let input_basis = json!({"$ref":"#/$defs/Basis","type":"object"});
     let mut input = object(
@@ -174,23 +191,24 @@ pub fn entry() -> Value {
         "properties":{"query":{"maxLength":tools::FIND_QUERY_BYTES}}});
 
     let uint = json!({"$ref":"#/$defs/UInt"});
-    let kind = json!({"const":"symbol"});
     let symbol_kind = json!({"$ref":"#/$defs/Kind"});
     let role = json!({"enum":["production","test"]});
     let path = json!({"$ref":"#/$defs/Path"});
     // An ordered, nonempty subset: what matched, never proof of relevance.
-    let matched_by = json!({"type":"array","minItems":1,"maxItems":3,"uniqueItems":true,
-        "items":{"enum":["name","lexical","vector"]}});
+    let matched_by = json!({"type":"array","minItems":1,"maxItems":2,"uniqueItems":true,
+        "items":{"enum":["lexical","vector"]}});
     let mut hit = object(
-        json!({"kind":kind,"target":{"$ref":"#/$defs/SyntaxId"},
+        json!({"target":{"type":"string","minLength":1},
             "label":{"type":"string","minLength":1},"name":{"$ref":"#/$defs/TextOrNull"},
             "symbolKind":symbol_kind,"role":role,"path":path,
             "line":{"type":["integer","null"],"minimum":1},
-            "rank":{"type":"integer","minimum":1,"maximum":50},"matchedBy":matched_by}),
-        &["target", "name", "line", "rank"],
+            "endLine":{"type":"integer","minimum":1},"code":{"type":"string","minLength":1},
+            "codeCut":{"const":true},"matchedBy":matched_by}),
+        &["target", "line"],
     );
-    hit["description"] =
-        json!("A field a hit leaves out, except `label`, has its value in `defaults`.");
+    hit["description"] = json!(
+        "A `symbolKind` or `role` left out is in `defaults`. Without `path` or `name`, `target` is a lookup key that starts with the path and ends with the name."
+    );
     defs.insert("Hit".into(), hit);
     let mut data = object(
         json!({"match":{"enum":MODES},"note":{"type":"string"},
@@ -210,18 +228,19 @@ pub fn entry() -> Value {
                         shared["SearchIndexStatus"]["properties"]["unavailableReason"]}),
                 &["state", "declarations", "embedded", "lexical", "unavailableReason"]),
             "exactName":object(
-                json!({"status":{"enum":["all","more","unknown"]},"note":{"type":"string"}}),
-                &["status", "note"]),
-            "defaults":object(
-                json!({"kind":kind,"symbolKind":symbol_kind,"role":role,"path":path,
-                    "matchedBy":matched_by}),
-                &[])}),
+                json!({"status":{"enum":["all","more","none","unknown"]}}),
+                &["status"]),
+            "defaults":object(json!({"symbolKind":symbol_kind,"role":role}), &[])}),
         &["match", "note", "hits"],
     );
     data["if"] = json!({"properties":{"match":{"const":"name"}}});
     data["then"] = json!({"required":["completeness"],
         "properties":{"searchIndex":false,"exactName":false}});
-    data["else"] = json!({"required":["searchIndex"],"properties":{"completeness":false}});
+    // An answer that isn't ranked has exact matches, so its `exactName` isn't `none`.
+    data["else"] = json!({"properties":{"completeness":false},
+        "if":{"required":["searchIndex"]},
+        "else":{"required":["exactName"],"properties":{"exactName":{"properties":{
+            "status":{"enum":["all","more","unknown"]}}}}}});
     let success = object(
         json!({"schemaVersion":{"const":1},"requestId":{"$ref":"#/$defs/RequestId"},
             "workspace":{"type":"string"},"catchingUp":{"type":"boolean"},
@@ -243,7 +262,7 @@ pub fn entry() -> Value {
         ],
     );
     json!({"name":NAME,
-        "description":"Find declarations. `auto`: exact names, then meaning. `name`: name/ID substring, no `role`. Pass `target` to trellis_explore; `defaults` has omitted fields.",
+        "description":"Find declarations. `auto`: an exact name, else by meaning. `name`: name/ID substring, no `role`. Pass `target` to trellis_explore as `kind:\"symbol\"`.",
         "inputSchema":input,"outputSchema":{"type":"object","$defs":defs,
             "oneOf":[success,{"$ref":"#/$defs/Failure"}]},
         "annotations":{"destructiveHint":false,"idempotentHint":true,

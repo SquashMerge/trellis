@@ -3,23 +3,25 @@
 use super::*;
 use crate::mcp::search::SearchIndexStatus;
 use crate::mcp::target_search::NAME;
-use crate::store::mcp_read::McpFindWithLines;
+use crate::store::mcp_read::{McpCode, McpFindWithLines};
 use crate::store::unmeasured::Unmeasured;
 
 /// The row fields a value shared by at least two rows is written once for, in `defaults`.
-const HOISTED: [&str; 5] = ["kind", "symbolKind", "role", "path", "matchedBy"];
+const HOISTED: [&str; 2] = ["symbolKind", "role"];
 
-/// #1935: every answer's note. A list of declarations was read as one of call sites. `kind`
+/// #1935: the note of an answer without exact matches. A list of declarations was read as one of call sites. `kind`
 /// keeps the call from waiting for the architecture, as a target of any kind can.
 const NOTE: &str = "Declarations only. For callers, pass `target` to trellis_explore with `kind:\"symbol\"`, `aspects:[\"callers\"]`.";
-const EXACT_NOTE: &str = "match:\"name\" also lists prefix and substring matches; it takes no role, and with app it scans the same first 500 ranked names.";
+/// #2103: the note of an answer that lists only exact matches.
+const EXACT_NOTE: &str = "Only exact matches. For similar code, use `match:\"meaning\"`. For callers, pass `target` to trellis_explore with `kind:\"symbol\"`, `aspects:[\"callers\"]`.";
 
-/// One page before fitting: its rows in order, each with what matched it.
+/// One page before fitting: its rows in order.
 pub struct Page<'a> {
     pub mode: &'static str,
     /// `has_more` when known or possible matches are left out of the rows.
     pub found: McpFindWithLines,
-    pub matched_by: Vec<Vec<&'static str>>,
+    /// For each row, whether its lookup key names it alone, so that the key is its target.
+    pub keyed: Vec<bool>,
     pub evidence: Evidence<'a>,
 }
 
@@ -27,31 +29,46 @@ pub struct Page<'a> {
 pub enum Evidence<'a> {
     /// `name`: the documents whose unmeasured source could hold another match (#1674).
     Name(&'a Unmeasured),
-    /// `meaning` and `auto`: the retrieval status, and the exact-name tier when the query
-    /// took it.
-    Ranked(SearchIndexStatus, Option<ExactTier>),
+    /// `auto` with exact matches: every row is one.
+    Exact(ExactRows),
+    /// `meaning`, and `auto` without an exact match.
+    Ranked(RankedRows),
 }
 
-/// The exact-name tier: the page's first `rows` rows.
-#[derive(Clone, Copy, Debug)]
-pub struct ExactTier {
-    pub rows: usize,
+/// Rows that a ranking found.
+pub struct RankedRows {
+    pub index: SearchIndexStatus,
+    /// What matched each row.
+    pub matched_by: Vec<Vec<&'static str>>,
+    /// The `exactName` status when an `auto` query was one name: `none`, or `unknown` after a
+    /// stopped app scan.
+    pub exact_name: Option<&'static str>,
+}
+
+/// Rows with exactly the asked name.
+pub struct ExactRows {
     pub more: bool,
     pub stopped: bool,
+    /// Each row's first lines of code; empty when the page has too many rows for them.
+    pub code: Vec<McpCode>,
 }
 
-impl ExactTier {
-    /// The tier's coverage once `emitted` rows of the page fit.
-    fn value(self, emitted: usize) -> Value {
-        let status = if self.stopped {
+impl ExactRows {
+    /// The coverage of the exact matches; `clipped` when some rows didn't fit.
+    fn status(&self, clipped: bool) -> &'static str {
+        if self.stopped {
             "unknown"
-        } else if self.more || emitted < self.rows {
+        } else if self.more || clipped {
             "more"
         } else {
             "all"
-        };
-        json!({"status":status,"note":EXACT_NOTE})
+        }
     }
+}
+
+/// The path and the name that a lookup key as a target spells.
+fn spelled(key: &str) -> Option<(&str, &str)> {
+    Some((key.split_once("::")?.0, key.rsplit_once("::")?.1))
 }
 
 fn completeness(unmeasured: &Unmeasured, truncated: bool) -> Value {
@@ -97,7 +114,16 @@ pub fn page(
     modern: bool,
 ) -> Result<Option<Value>, &'static str> {
     let rows = &page.found.symbols;
-    if page.matched_by.len() != rows.len() || page.matched_by.iter().any(Vec::is_empty) {
+    let complete = page.keyed.len() == rows.len()
+        && match &page.evidence {
+            Evidence::Name(_) => true,
+            Evidence::Exact(exact) => exact.code.is_empty() || exact.code.len() == rows.len(),
+            Evidence::Ranked(ranked) => {
+                ranked.matched_by.len() == rows.len()
+                    && !ranked.matched_by.iter().any(Vec::is_empty)
+            }
+        };
+    if !complete {
         return Err("store_unavailable: invalid search match membership");
     }
     for emitted in (0..=rows.len()).rev() {
@@ -120,35 +146,65 @@ fn envelope(
     let found = &page.found;
     let mut hits: Vec<serde_json::Map<String, Value>> = found.symbols[..emitted]
         .iter()
-        .zip(&page.matched_by)
+        .zip(&page.keyed)
         .enumerate()
-        .map(|(index, (symbol, matched_by))| {
+        .map(|(index, (symbol, keyed))| {
             let declaration = &symbol.symbol.declaration;
             let mut hit = serde_json::Map::new();
-            hit.insert("kind".into(), json!("symbol"));
-            hit.insert("target".into(), json!(declaration.syntax_id));
+            let key = symbol.source.stable_lookup_key.as_deref();
+            let target = key.filter(|_| *keyed);
+            hit.insert(
+                "target".into(),
+                json!(target.unwrap_or(&declaration.syntax_id)),
+            );
             // A declaration without a stable key (#1708) has no label.
-            if let Some(label) = &symbol.source.stable_lookup_key {
+            if let (None, Some(label)) = (target, key) {
                 hit.insert("label".into(), json!(label));
             }
-            hit.insert("name".into(), json!(declaration.name));
+            // A key says its path and name itself, unless one of them contains `::`.
+            let (path, name) = target.and_then(spelled).unzip();
+            if path != Some(declaration.document.path.as_str()) {
+                hit.insert("path".into(), json!(declaration.document.path));
+            }
+            if name.is_none() || name != declaration.name.as_deref() {
+                hit.insert("name".into(), json!(declaration.name));
+            }
             hit.insert("symbolKind".into(), json!(declaration.kind));
             hit.insert("role".into(), json!(declaration.role));
-            hit.insert("path".into(), json!(declaration.document.path));
-            hit.insert(
-                "line".into(),
-                json!(symbol.source.lines.map(|lines| lines.start)),
-            );
-            hit.insert("rank".into(), json!(index + 1));
-            hit.insert("matchedBy".into(), json!(matched_by));
+            let lines = symbol.source.lines;
+            hit.insert("line".into(), json!(lines.map(|lines| lines.start)));
+            match &page.evidence {
+                Evidence::Name(_) => {}
+                Evidence::Exact(exact) => {
+                    if let Some(code) = exact.code.get(index) {
+                        if let Some(lines) = lines {
+                            hit.insert("endLine".into(), json!(lines.end));
+                        }
+                        if let Some(text) = &code.text {
+                            hit.insert("code".into(), json!(text));
+                        }
+                        if code.cut {
+                            hit.insert("codeCut".into(), json!(true));
+                        }
+                    }
+                }
+                Evidence::Ranked(ranked) => {
+                    hit.insert("matchedBy".into(), json!(ranked.matched_by[index]));
+                }
+            }
             hit
         })
         .collect();
     let mut defaults = serde_json::Map::new();
     hoist_defaults(hits.iter_mut().collect(), &HOISTED, &mut defaults);
 
-    let truncated = emitted < found.symbols.len() || found.has_more;
-    let mut data = json!({"match":page.mode,"note":NOTE,"hits":hits});
+    let clipped = emitted < found.symbols.len();
+    let truncated = clipped || found.has_more;
+    let note = match &page.evidence {
+        Evidence::Exact(_) => EXACT_NOTE,
+        Evidence::Name(_) | Evidence::Ranked(_) => NOTE,
+    };
+    let mut data = json!({"match":page.mode,"note":note,"hits":hits});
     let (coverage, partial) = match &page.evidence {
         Evidence::Name(unmeasured) => {
             let completeness = completeness(unmeasured, truncated);
@@ -159,13 +215,21 @@ fn envelope(
                 partial,
             )
         }
-        Evidence::Ranked(index, exact) => {
-            // How far the answer's retrieval reached; status and describe name the model.
-            data["searchIndex"] = json!({"state":index.state,"declarations":index.declarations,
-                "embedded":index.embedded,"lexical":index.lexical,
-                "unavailableReason":index.unavailable_reason()});
-            if let Some(exact) = exact {
-                data["exactName"] = exact.value(emitted);
+        evidence => {
+            let exact_name = match evidence {
+                Evidence::Ranked(ranked) => {
+                    // How far the answer's retrieval reached; status and describe name the model.
+                    let index = &ranked.index;
+                    data["searchIndex"] = json!({"state":index.state,
+                        "declarations":index.declarations,"embedded":index.embedded,
+                        "lexical":index.lexical,"unavailableReason":index.unavailable_reason()});
+                    ranked.exact_name
+                }
+                Evidence::Exact(exact) => Some(exact.status(clipped)),
+                Evidence::Name(_) => None,
+            };
+            if let Some(status) = exact_name {
+                data["exactName"] = json!({"status":status});
             }
             let syntax = scope_incomplete(&found.scope);
             let warning = coverage_incomplete(&syntax, &[]);
@@ -194,7 +258,7 @@ fn envelope(
         .into_iter()
         .chain(syntax_only(tiers, languages))
         .collect();
-    let reason = if emitted < found.symbols.len() {
+    let reason = if clipped {
         Some("response_bytes")
     } else {
         found.has_more.then_some("limit")
