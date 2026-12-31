@@ -307,6 +307,24 @@ fn lost_events_and_watcher_errors_switch_the_filter_off() {
     assert!(!f.on());
 }
 
+/// Errors keep #1387's rule. If the folder is no longer ignored later, nothing watches it.
+#[test]
+fn a_read_error_in_an_ignored_folder_still_degrades_the_watcher() {
+    let mut f = fixture();
+    assert!(!f.counts(EDIT, &["cache/deep/entry.js"]), "changes don't");
+    let root = f.root.clone();
+    let denied = move |path: &str| {
+        let kind = notify::ErrorKind::Io(std::io::ErrorKind::PermissionDenied.into());
+        Err(notify::Error::new(kind).add_path(root.join(path)))
+    };
+    f.watch.submit_event(denied("node_modules/m"));
+    f.watch.drain();
+    assert!(!f.watch.degraded, "always excluded");
+    f.watch.submit_event(denied("cache/deep"));
+    f.watch.drain();
+    assert!(f.watch.degraded);
+}
+
 /// A change between the comparison and the installation, or between judging an event and
 /// counting it, is never dropped by rules that no longer hold.
 #[test]
