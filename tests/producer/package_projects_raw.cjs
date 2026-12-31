@@ -832,7 +832,7 @@ Module._load = function (request, ...args) {
       nothingToAdd: 2, skipped: [],
     });
   });
-  check('C22-emission-inputs', 'JSON and actual JSX stay in the program, not the output', () => {
+  check('C22-emission-inputs', 'JSON stays in the program, not the output, and JSX is in both', () => {
     checkCase({
       id: 'C22-emission-inputs',
       tree: two({
@@ -843,10 +843,8 @@ Module._load = function (request, ...args) {
         'a/view.jsx': 'export const view = <div />;\n',
       }),
       table: both,
-      want: { ...ordinary, prefix: true },
+      want: { ...ordinary, docs: ['root.ts', 'a/one.ts', 'a/view.jsx', 'b/two.ts', 'b/use.ts'], prefix: true },
     });
-    assert.ok(fs.existsSync(path.join(suite, 'C22-emission-inputs/a/view.jsx')),
-      'raw proof really materializes JSX, unlike source capture');
   });
   check('C22-nonemittable-only', 'nonemittable roots count only as nothing to add', () => {
     const value = checkCase({
@@ -854,9 +852,8 @@ Module._load = function (request, ...args) {
       tree: two({
         'a/tsconfig.json': {
           compilerOptions: { allowJs: true, jsx: 'preserve', module: 'esnext', moduleResolution: 'bundler' },
-          files: ['package.json', 'view.jsx'],
+          files: ['package.json'],
         },
-        'a/view.jsx': 'export const view = <div />;\n',
       }),
       table: both,
       want: { call: 'b/two.ts', docs: ['root.ts', 'b/two.ts', 'b/use.ts'], ran: 'b', prefix: true },

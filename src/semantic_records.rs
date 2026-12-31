@@ -706,6 +706,29 @@ pub(crate) fn language_group(language: &str) -> &'static [&'static str] {
     }
 }
 
+/// The JavaScript files that a program may run in place of the TypeScript file at `path` when both
+/// are indexed (#2005, #2060): `x.js` and `x.jsx` for `x.ts` and `x.tsx`, `x.mjs` for `x.mts` and
+/// `x.cjs` for `x.cts`. Empty for any other path. [`typescript_twins_sql`] is the way back.
+pub(crate) fn javascript_twins(path: &str) -> Vec<String> {
+    [
+        (".mts", &[".mjs"][..]),
+        (".cts", &[".cjs"]),
+        (".tsx", &[".js", ".jsx"]),
+        (".ts", &[".js", ".jsx"]),
+    ]
+    .into_iter()
+    .find_map(|(from, to)| Some((path.strip_suffix(from)?, to)))
+    .map(|(stem, to)| to.iter().map(|to| format!("{stem}{to}")).collect())
+    .unwrap_or_default()
+}
+
+/// The SQL list of the TypeScript paths that have the JavaScript path in `column` among their
+/// [`javascript_twins`].
+pub(crate) fn typescript_twins_sql(column: &str) -> String {
+    let stem = format!("substr({column},1,length({column})-iif({column} GLOB '*.jsx',3,2))");
+    format!("({stem}||'ts',{stem}||'tsx')")
+}
+
 /// The stable identity of a provenance row (#1310, owner ruling 2026-11-24): a rejoined row's
 /// raw proof and evidence kind, else its literal ID. Unlike a rejoined row's provenance ID, which
 /// also hashes the reading native revision (Decision 0021 D2), it does not change with the

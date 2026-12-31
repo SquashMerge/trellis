@@ -12,13 +12,13 @@ This page describes the revision you are reading. The default branch can be ahea
 
 | Language | Indexed source files | Optional semantic producer |
 | --- | --- | --- |
-| JavaScript | `.js`, `.mjs`, `.cjs` | `scip-typescript` |
+| JavaScript | `.js`, `.mjs`, `.cjs`, `.jsx` | `scip-typescript` |
 | TypeScript | `.ts`, `.tsx`, `.mts`, `.cts` | `scip-typescript` |
 | Rust | `.rs` | `rust-analyzer` |
 | Java | `.java` | `scip-java` |
 | Python | `.py` | `pyrefly` |
 
-The extension list is case-sensitive. `.jsx` is not indexed, even when the surrounding framework is recognized. Files over 2 MiB are skipped by default. For exact producer versions, prerequisites, and installation, use the [producer guide](producers.md#pinned-producers-and-prerequisites). Native indexing does not run repository code; some opt-in [trusted producer runs](producers.md#trust-profiles) do. For example, trusted Java indexing can run Gradle or Maven in your checkout and replace build outputs.
+The extension list is case-sensitive. Files over 2 MiB are skipped by default. For exact producer versions, prerequisites, and installation, use the [producer guide](producers.md#pinned-producers-and-prerequisites). Native indexing does not run repository code; some opt-in [trusted producer runs](producers.md#trust-profiles) do. For example, trusted Java indexing can run Gradle or Maven in your checkout and replace build outputs.
 
 Two limits matter even with a producer: [Rust macro evidence](known-limitations.md#rust-macros) is not the same in batch, resident mode, and Sequence; [Python calls with multiple possible targets](known-limitations.md#python-calls-with-more-than-one-target) can have only one target in the imported evidence. See [Rust support](rust-support.md) and [Java and Python support](java-python-support.md) for language-specific boundaries.
 
@@ -33,7 +33,7 @@ Trellis matches recognized clients and routes by method and path. Ties among the
 | Stack | What Trellis looks for | Fixture tests |
 | --- | --- | --- |
 | Express, Fastify, Koa | Route registrations and supported mounts on recognized apps or routers. A declared router with no readable mount does not count. | [JS/TS routes](../src/interfaces/js_tests.rs) |
-| Next.js | `pages/api` default handlers (`ANY`) and supported HTTP method exports in `app/**/route.*`, under a package that declares `next`. Route files are `.js`, `.mjs`, `.cjs`, `.ts`, or `.tsx`. | [Next.js route conventions](../src/interfaces/js_tests.rs) |
+| Next.js | `pages/api` default handlers (`ANY`) and supported HTTP method exports in `app/**/route.*`, under a package that declares `next`. Route files are `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, or `.tsx`. | [Next.js route conventions](../src/interfaces/js_tests.rs) |
 | Flask, FastAPI | Route decorators and readable blueprint/router mounts, including supported prefixes. | [Flask and FastAPI routes](../src/interfaces/python_tests.rs) |
 | Django | `path` and supported `re_path` patterns under a readable `ROOT_URLCONF`, including resolvable `include` mounts. Routes are listed as `ANY`; Trellis does not infer which HTTP verbs the view accepts. | [Django URL routing](../src/interfaces/python_tests.rs) |
 | aiohttp | Supported handler registrations on a recognized app router and supported `RouteTableDef` forms. Sub-app/domain mounts are not followed. | [aiohttp registrations](../src/interfaces/python_tests.rs) |

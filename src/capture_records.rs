@@ -128,7 +128,7 @@ impl SourceOperations {
 }
 
 /// Every source extension Trellis indexes, with its language. `.d.ts` ends in `ts`, so a
-/// declaration file is TypeScript. `.jsx` is not indexed.
+/// declaration file is TypeScript.
 pub(crate) const SOURCE_EXTENSIONS: &[(&str, &str)] = &[
     ("rs", "rust"),
     ("java", "java"),
@@ -136,6 +136,7 @@ pub(crate) const SOURCE_EXTENSIONS: &[(&str, &str)] = &[
     ("js", "javascript"),
     ("mjs", "javascript"),
     ("cjs", "javascript"),
+    ("jsx", "javascript"),
     ("ts", "typescript"),
     ("tsx", "typescript"),
     ("mts", "typescript"),
@@ -144,7 +145,8 @@ pub(crate) const SOURCE_EXTENSIONS: &[(&str, &str)] = &[
 
 /// The extensions of JavaScript and TypeScript sources: the sources scip-typescript names
 /// relative to the nearest `package.json`.
-pub(crate) const SCRIPT_EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "ts", "tsx", "mts", "cts"];
+pub(crate) const SCRIPT_EXTENSIONS: &[&str] =
+    &["js", "mjs", "cjs", "jsx", "ts", "tsx", "mts", "cts"];
 
 /// The language of a source path by its (case-sensitive) extension, or `None` when Trellis
 /// does not index it.

@@ -243,8 +243,9 @@ snapshot as the rules. It is extracted only when two or more apps are detected (
 detected and authored apps together), with or without a rules file (#851: without one,
 every detected manifest is an app, for MCP `trellis_endpoints`). Documents
 with an evidence gap are skipped. Work is bounded; over the bound the read fails
-`bounded_work`. Routes and calls are read only from indexed source files: `.rs`, `.java`, `.py`, `.js`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts` and `.cts`, in
-lower case. `.jsx` files are not indexed, so their routes and calls are missing.
+`bounded_work`. Routes and calls are read only from indexed source files: `.rs`, `.java`, `.py`, `.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.tsx`, `.mts` and `.cts`, in
+lower case.
+*Amended by [#2060: `.jsx` files are indexed](amendments/0020-typescript-language/2060-index-jsx.md).*
 *Amended by [#1273: endpoint sites for resource rules](amendments/architecture-view/1273-endpoint-sites-for-rules.md): a resource rule also opens extraction, with test calls kept apart from the production calls.*
 
 - **Server routes.** Rust axum `<expr>.route("/literal", <method-router>)` registrations
@@ -493,7 +494,7 @@ lower case. `.jsx` files are not indexed, so their routes and calls are missing.
     `closure`: its own span, inside the named callable around it.
   - **Next.js.** A `package.json` that depends on `next` (in `dependencies`,
     `devDependencies` or `peerDependencies`) makes its directory a Next.js root. Under it, or
-    under its `src/`, two kinds of `.js`, `.mjs`, `.cjs`, `.ts` or `.tsx` file are routes
+    under its `src/`, two kinds of `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts` or `.tsx` file are routes
     (`.d.ts` files are not):
     - `pages/api/**`, whose default export answers `ANY`;
     - `app/**/route.*`, whose exported `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD` and

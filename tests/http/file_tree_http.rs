@@ -217,7 +217,10 @@ async fn reasons_distinguish_languages_pending_files_and_workspace_boundary() {
             "main.tsx",
             "Not indexed yet (may be excluded or size-limited)",
         ),
-        ("main.jsx", "Unsupported source type"),
+        (
+            "main.jsx",
+            "Not indexed yet (may be excluded or size-limited)",
+        ),
         ("README.md", "Unsupported source type"),
         ("no-extension", "Unsupported source type"),
         (
