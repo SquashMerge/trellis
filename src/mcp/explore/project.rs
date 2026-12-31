@@ -67,8 +67,8 @@ pub(super) enum Rows {
         /// syntax ID (#1671).
         keys: BTreeMap<String, String>,
         references: McpReferenceRelation,
-        /// #1966, #2116: the target's uses that its callers by name leave out; `None` for one
-        /// without a name.
+        /// #1966, #2116: the target's uses that its callers by name leave out; `None` for a
+        /// closure.
         uses: Option<Box<McpUses>>,
     },
     Outgoing {

@@ -10,3 +10,12 @@ export class Box {
 }
 export const LIMIT = 3;
 export const priced = (item: Item) => item.count * LIMIT;
+export class Shelf {
+  private kept = 0;
+  get depth(): number {
+    return this.kept;
+  }
+  set depth(depth: number) {
+    this.kept = depth;
+  }
+}

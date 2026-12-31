@@ -365,7 +365,7 @@ impl Sites<'_> {
                 clauses.push(
                     match uses {
                         OtherUses::NotChecked => "not every searched file's uses are listed",
-                        OtherUses::Checked => "unresolved uses aren't listed",
+                        OtherUses::Checked => "some uses may not be resolved or matched",
                     }
                     .into(),
                 );

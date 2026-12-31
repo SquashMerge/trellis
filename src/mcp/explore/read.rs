@@ -1142,12 +1142,12 @@ pub(super) fn attempt(
                 let callable = matches!(
                     declaration.kind.as_str(),
                     "function" | "method" | "constructor"
-                );
+                ) && !declaration.is_js_accessor();
                 // #2059: with the variable's file, what only its text says of it.
                 let constant = own.filter(|_| declaration.kind == "variable");
-                // #2116: any other declaration with a name too, which no call has to name.
+                // #2116: every declaration but a closure, also one that no call has to name.
                 let mut mostly_uses = None;
-                let uses = if callable || declaration.name.is_some() {
+                let uses = if !crate::closures::is_closure(declaration) {
                     let window = reference_window(offset, effective_limit, stream.len());
                     let mut uses =
                         response.mcp_uses(pin, declaration, &sources, &facts, window, check)?;

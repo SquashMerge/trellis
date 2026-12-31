@@ -14,3 +14,6 @@ pub fn sized(size: Size) -> Stock {
 pub fn one() -> Item {
     Item { count: 1 }
 }
+pub fn deep() -> u32 {
+    crate::stock::shelf::DEPTH
+}

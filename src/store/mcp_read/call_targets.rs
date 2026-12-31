@@ -27,9 +27,11 @@ pub struct CallTargets {
 /// How the list of uses stands for a declaration that is mostly used without a call (#2116).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OtherUses {
-    /// A searched file has no current evidence, or there are too many uses (`usesNotChecked`).
+    /// A searched file has no current or whole evidence, a listed use isn't by current evidence, or
+    /// there are too many uses (`usesNotChecked`).
     NotChecked,
-    /// Only a use that the type checker couldn't resolve can be missing (`unresolvedUses`).
+    /// Only a use that the type checker didn't resolve or report, or that Trellis couldn't match,
+    /// can be missing (`unresolvedUses`).
     Checked,
 }
 

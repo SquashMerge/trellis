@@ -55,7 +55,9 @@ The list is a **name match, not proof**. Read each native caller's `bindingMatch
   nothing else: the same target, `aspects`, `paths` and `expectedBasis`. Without
   `expectedBasis`, the status of a later page is `gaps` (`basisNotPinned`).
 - `meta.completeness.status` is about the whole list of calls found by name in the files searched,
-  on every page. It isn't about the `producerCalls`, `references` and `use` rows:
+  on every page. It isn't about the `producerCalls`, `references` and `use` rows. Only with
+  `scope: "callsAndUses"`, as for a type, a field or a constant, it is about the `use` rows too, and
+  never `complete`:
   - `complete`: Trellis found no gap in those files, and every such call in the list is bound.
     Calls proved to go elsewhere are only counted.
   - `listed`: every measured call with this name is listed or counted, and nothing that Trellis
@@ -88,6 +90,10 @@ The list is a **name match, not proof**. Read each native caller's `bindingMatch
     may not be listed.
   - `constructorCalls`: Trellis can't search for the calls that create an object here. Search the
     text for `new X(` or `X(`, with the name of the class.
+  - `usesNotChecked`: some uses couldn't be checked or listed. See `filesNotChecked`, `notFresh` and
+    `notListed` in `meta.uses`, and search the text for the name.
+  - `unresolvedUses`: the type checker may have missed a use. Search the text for the name before
+    you rely on the list being whole.
   - `noFileSelected`: change `paths` so that they include a file in the function's language.
     JavaScript and TypeScript count as one language here.
   - `basisNotPinned`: ask again with the first page's `basis` as `expectedBasis`, or start again
@@ -96,8 +102,7 @@ The list is a **name match, not proof**. Read each native caller's `bindingMatch
   of that file for the name too. It lists at most eight files;
   `gapCandidateCount` counts them all, so compare the two.
 
-At the end come `use` rows: other places that the type checker resolved to this function,
-or to this variable in JavaScript and TypeScript.
+At the end come `use` rows: other places that the type checker resolved to this declaration.
 
 - `use` is `call` (one that the calls above leave out, such as a call by an import's other name),
   `import`, or `reference`: passed on, stored, re-exported with `export`, assigned to or named in

@@ -1,6 +1,6 @@
 #![cfg(feature = "test-support")]
-//! #2116: `callers` lists the uses of types, constants and fields too, and never calls such a list
-//! `complete`. The rows come from real producer output (`tests/fixtures/type_uses`).
+//! #2116: `callers` lists the uses of every declaration but a closure, and calls the list of one
+//! that isn't called like a function never `complete`. The rows come from real producer output (`tests/fixtures/type_uses`).
 use crate::explore_catalog::{Checkout, completeness, reasons};
 use crate::explore_uses::{callers, captured, imported_files, lines};
 use crate::variable_uses::matches;
@@ -88,6 +88,7 @@ async fn rust_types_and_constants_have_uses() {
                 "src/stock.rs::Stock",
                 &["src/order.rs:8 reference", "src/order.rs:1 import"],
             ),
+            ("src/stock.rs::shelf", &["src/order.rs:18 reference"]),
             (
                 "src/stock.rs::LIMIT",
                 &[
@@ -218,4 +219,86 @@ async fn without_evidence_the_list_has_a_gap() {
         assert_eq!(reasons(&section), ["usesNotChecked"], "{section:#}");
         assert_eq!(section["meta"]["uses"]["filesNotChecked"], files);
     }
+}
+
+/// The syntax ID of the declaration that the use of `target` at `line` of `path` is in.
+fn user_of(
+    session: &mut crate::explore_catalog::Session,
+    target: &str,
+    (path, line): (&str, u64),
+) -> String {
+    let section = callers(session, target, json!({"detail":"full"}));
+    crate::explore_catalog::expanded_rows(&section)
+        .iter()
+        .map(|row| &row["row"])
+        .find(|row| row["document"]["path"] == path && row["lines"]["start"] == line)
+        .and_then(|row| row["ownerSyntaxId"].as_str())
+        .unwrap_or_else(|| panic!("{path}:{line}: {section:#}"))
+        .into()
+}
+
+/// A file's module and an `impl` block have no name to search calls by, but the list still says
+/// that it speaks for the uses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declaration_without_a_name_is_never_complete() {
+    let captured: (&[&str], &[u8]) = (&["rust"], include_bytes!("../fixtures/type_uses/rust.scip"));
+    let checkout = imported_files(FILES, "rust-analyzer", captured, None).await;
+    let mut session = checkout.session();
+    let module = user_of(&mut session, "src/stock.rs::Item", ("src/order.rs", 1));
+    let block = user_of(&mut session, "src/stock.rs::Priced", ("src/order.rs", 3));
+    assert_ne!(module, block);
+    let none: &[&str] = &[];
+    for (target, rows) in [(module, &["src/lib.rs:1 reference"][..]), (block, none)] {
+        let section = callers(&mut session, &target, json!({}));
+        assert_eq!(completeness(&section)["status"], "listed", "{section:#}");
+        assert_eq!(completeness(&section)["scope"], "callsAndUses");
+        assert_eq!(reasons(&section), ["unresolvedUses"], "{section:#}");
+        assert_eq!(lines(&section), rows, "{section:#}");
+    }
+}
+
+/// Reading or setting a property isn't a call, so a getter's list is never `complete`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_getter_and_a_setter_are_never_complete() {
+    let captured: (&[&str], &[u8]) = (
+        &["javascript", "typescript"],
+        include_bytes!("../fixtures/type_uses/typescript.scip"),
+    );
+    let checkout = imported_files(FILES, "scip-typescript", captured, None).await;
+    let mut session = checkout.session();
+    let accessors = [16, 19].map(|line| {
+        user_of(
+            &mut session,
+            "ts/stock.ts::Shelf::kept",
+            ("ts/stock.ts", line),
+        )
+    });
+    assert_ne!(accessors[0], accessors[1]);
+    for target in accessors {
+        let section = callers(&mut session, &target, json!({}));
+        assert_eq!(completeness(&section)["status"], "listed", "{section:#}");
+        assert_eq!(completeness(&section)["scope"], "callsAndUses");
+        assert_eq!(reasons(&section), ["unresolvedUses"], "{section:#}");
+    }
+}
+
+/// After an edit to the target's file, its uses are by evidence that isn't current.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_use_that_is_not_fresh_leaves_a_gap() {
+    let captured: (&[&str], &[u8]) = (&["rust"], include_bytes!("../fixtures/type_uses/rust.scip"));
+    let text = format!(
+        "{}// Later.\n",
+        include_str!("../fixtures/type_uses/workspace/src/stock.rs")
+    );
+    let edit = Some(("src/stock.rs", text.as_str()));
+    let checkout = imported_files(FILES, "rust-analyzer", captured, edit).await;
+    let mut session = checkout.session();
+    // `paths` leave out the edited file, which has no evidence now.
+    let only = json!({"paths":["src/order.rs"]});
+    let section = callers(&mut session, "src/stock.rs::Item", only);
+    let uses = &section["meta"]["uses"];
+    assert_eq!(uses["notFresh"], uses["total"], "{section:#}");
+    assert!(uses.get("filesNotChecked").is_none(), "{section:#}");
+    assert_eq!(completeness(&section)["status"], "gaps", "{section:#}");
+    assert_eq!(reasons(&section), ["usesNotChecked"], "{section:#}");
 }
