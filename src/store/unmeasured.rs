@@ -2866,18 +2866,20 @@ fn read_region_bytes<'b>(
     })
 }
 
-/// The most bytes of text [`know_identities`] holds at once, unless one document alone is larger.
+/// The most bytes of text a [`know_identities`] batch holds, unless one document alone is
+/// larger.
 const IDENTITY_BATCH_BYTES: usize = 4 << 20;
 
 /// Compute the [`Identity`] of each Rust document of `documents`, given as version and length,
 /// that is not known yet, on several threads: the first callers question after a start needs
-/// them all. The texts are read and dropped in batches of at most [`IDENTITY_BATCH_BYTES`].
+/// them all. The texts are read and dropped in batches of at most `limit` bytes.
 /// `check` runs before each batch and after each document. A document whose stored length is
 /// wrong is left to the read that reports it.
 fn know_identities(
     db: &Connection,
     facts: &facts::Facts,
     documents: impl Iterator<Item = (i64, usize)>,
+    limit: usize,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
     let workers = crate::parallel::half_workers();
@@ -2890,7 +2892,7 @@ fn know_identities(
         if length == 0 || facts.knows_identity(&hash) || !seen.insert(hash.clone()) {
             continue;
         }
-        if !batch.is_empty() && held + length > IDENTITY_BATCH_BYTES {
+        if !batch.is_empty() && held + length > limit {
             check()?;
             facts.identities(&batch, workers, check)?;
             batch.clear();
@@ -3295,11 +3297,12 @@ impl EvidenceResponse {
     /// accepts, in path order, with its unmeasured source. Two grouped reads find the
     /// documents and the recorded gaps of the kept ones; then each document's regions are read
     /// through one reopened blob handle, visited and dropped before the next, so at most one
-    /// document's source is held, after [`know_identities`] has dropped its batches. `check` runs every [`CHECK_ROWS`] grouped rows and before
-    /// each document, so the call's deadline bounds all of it. With `follow`, for name and
-    /// reference probes, each `include!` target is read too, within [`IncludeScope`]'s bounds.
-    /// With `blockers`, for a probe of Rust names, every [`Blocker`] of the revision is visited
-    /// as well, kept or not, matching every probe at its place (#1802).
+    /// document's source is held. Before that, [`know_identities`] holds up to one batch.
+    /// `check` runs every [`CHECK_ROWS`] grouped rows and before each document, so the call's
+    /// deadline bounds all of it. With `follow`, for name and reference probes, each `include!`
+    /// target is read too, within [`IncludeScope`]'s bounds. With `blockers`, for a probe of
+    /// Rust names, every [`Blocker`] of the revision is visited as well, kept or not, matching
+    /// every probe at its place (#1802).
     pub(crate) fn mcp_scope_each(
         &self,
         selected: &ReadRevision,
@@ -3407,6 +3410,7 @@ impl EvidenceResponse {
                 .iter()
                 .filter(|(key, ..)| key.language == "rust")
                 .map(|&(_, vid, length, ..)| (vid, length)),
+            IDENTITY_BATCH_BYTES,
             &tick,
         )?;
         let mut blob = None;
@@ -4322,6 +4326,59 @@ mod tests {
         assert!((3..all).contains(&first), "{first} of {all}");
         assert_eq!(ask(usize::MAX), (true, all - first));
         assert_eq!(ask(usize::MAX), (true, 0));
+    }
+
+    /// #2139: the listed documents' identities are known afterwards, in one batch or several,
+    /// a second call reads nothing, and a document that was not listed stays unknown.
+    #[test]
+    fn identities_of_the_listed_documents_become_known() {
+        use crate::store::mcp_read::explore_semantic_tests::PublishedFixture;
+        let files = [
+            ("src/a.rs", "fn a() { other!(1); }\n"),
+            (
+                "src/b.rs",
+                "macro_rules! println { () => {} }\nfn b() { println!(); }\n",
+            ),
+            ("src/c.rs", "fn c() { other!(3); }\n"),
+            ("src/unlisted.rs", "fn d() { other!(4); }\n"),
+        ];
+        let fixture = PublishedFixture::new(&files, &[]);
+        let read = fixture.store.evidence_response().unwrap();
+        let version = |path: &str| -> (i64, usize) {
+            read.db
+                .query_row(
+                    "SELECT vid,byte_length FROM document_versions WHERE path=?1",
+                    [path],
+                    |row| Ok((row.get(0)?, row.get::<_, i64>(1)? as usize)),
+                )
+                .unwrap()
+        };
+        let listed = ["src/a.rs", "src/b.rs", "src/c.rs"].map(version);
+        // One check before each batch and one after each document.
+        for (limit, batches) in [(IDENTITY_BATCH_BYTES, 1), (listed[0].1 + listed[1].1, 2)] {
+            let shared = Arc::new(Mutex::new(facts::Memo::new(facts::MEMO_BYTES)));
+            let checks = std::cell::Cell::new(0);
+            let know = |facts: &facts::Facts| {
+                checks.set(0);
+                let check = || {
+                    checks.set(checks.get() + 1);
+                    Ok(())
+                };
+                know_identities(&read.db, facts, listed.into_iter(), limit, &check).unwrap();
+                shared.lock().unwrap().reads()
+            };
+            assert_eq!(know(&facts::Facts::new(shared.clone())), 3);
+            assert_eq!(checks.get(), batches + 3);
+            let next = facts::Facts::new(shared.clone());
+            assert_eq!(know(&next), 3);
+            for ((vid, _), (path, text)) in listed.into_iter().zip(files) {
+                let hash = content_hash(&read.db, vid).unwrap();
+                let known = next.identity(&hash, || panic!("{path}")).unwrap();
+                assert_eq!(*known, Identity::of(text.as_bytes()), "{path}");
+            }
+            let unlisted = content_hash(&read.db, version("src/unlisted.rs").0).unwrap();
+            assert!(!next.knows_identity(&unlisted));
+        }
     }
 
     /// The diagnostic this module keys recorded-only gaps on is the one native extraction

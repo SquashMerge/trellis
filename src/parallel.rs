@@ -20,8 +20,8 @@ pub(crate) fn default_workers() -> usize {
         .clamp(1, MAX_WORKERS)
 }
 
-/// The worker count of a step that answers a question while the daemon may be building: half of
-/// the available parallelism, capped the same way.
+/// The worker count of a step that answers one question while the daemon may be building: per
+/// question, half of the available parallelism, capped the same way.
 pub(crate) fn half_workers() -> usize {
     half_of(std::thread::available_parallelism().map_or(1, |n| n.get()))
 }
