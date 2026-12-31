@@ -1,8 +1,8 @@
-//! `trellis_search`'s exact-name tier (#1744): W2's exact-name rows, by app and then role.
+//! `trellis_search`'s exact names (#1744, #2103): W2's exact-name rows, by app and then role.
 use super::*;
 use crate::search_vocab::{SearchCandidateKey, SearchRole};
 
-/// The exact-name tier of one query, at most `limit` rows in W2's order.
+/// The exact names of one query, at most `limit` rows in W2's order.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ExactNames {
     pub keys: Vec<SearchCandidateKey>,

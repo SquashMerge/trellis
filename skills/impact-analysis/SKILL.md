@@ -14,9 +14,9 @@ uses, then check the architecture rules. Keep the first answer's `basis` and pas
 
 If you know the key (`path::Outer::name`, such as `src/store.rs::Store::read`), use it as the
 `target` of `trellis_explore`. Otherwise call `trellis_search` with `match:"name"` and pass
-the `kind` and `target` of the hit you mean. A key shared by several declarations (trait
-implementations, overloads) returns `candidates`; choose by path and range. The `declaration`
-section confirms the signature and line range.
+the `target` of the hit you mean, with `kind:"symbol"`. A key shared by several declarations
+(trait implementations, overloads) returns `candidates`; choose by path and range. The
+`declaration` section confirms the signature and line range.
 
 ## 2. Callers
 

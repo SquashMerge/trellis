@@ -1,5 +1,5 @@
 #![cfg(feature = "test-support")]
-//! `trellis_search` (#1744): its modes, exact-name tier, app and role filters, and the
+//! `trellis_search` (#1744, #2103): its modes, exact names, app and role filters, and the
 //! round trip of each hit's `target` through Explore.
 use crate::explore_catalog::{Checkout, Session, success};
 use serde_json::{Value, json};
@@ -25,17 +25,29 @@ fn search(session: &mut Session, arguments: Value) -> Value {
     // A session lacks every other tool, so no hint or error may name one (#1744 §5).
     crate::explore_rules::names_only_explore(&answer);
     if answer.get("error").is_none() {
-        // #1935: in every mode, complete or not.
+        // #1935, #2103: in every mode, complete or not.
+        let data = &answer["data"];
+        let ranked = data.get("searchIndex").is_some();
+        let kind = if ranked || data["match"] == "name" {
+            "Declarations only."
+        } else {
+            "Only exact matches. For similar code, use `match:\"meaning\"`."
+        };
         assert_eq!(
-            answer["data"]["note"],
-            "Declarations only. For callers, pass `target` to trellis_explore with \
-             `kind:\"symbol\"`, `aspects:[\"callers\"]`."
+            data["note"],
+            format!(
+                "{kind} For callers, pass `target` to trellis_explore with \
+                 `kind:\"symbol\"`, `aspects:[\"callers\"]`."
+            )
         );
+        for hit in data["hits"].as_array().unwrap() {
+            assert_eq!(hit.get("matchedBy").is_some(), ranked, "{answer}");
+        }
     }
     answer
 }
 
-/// The hits with their `defaults` written back.
+/// The hits with their `defaults`, and the path and name that their keys spell, written back.
 fn hits(answer: &Value) -> Vec<Value> {
     assert!(answer.get("error").is_none(), "{answer}");
     let data = &answer["data"];
@@ -44,7 +56,7 @@ fn hits(answer: &Value) -> Vec<Value> {
         .unwrap()
         .iter()
         .map(|hit| {
-            let mut hit = hit.clone();
+            let mut hit = crate::mcp_protocol::spelled_hit(hit);
             for (key, value) in data["defaults"].as_object().into_iter().flatten() {
                 if hit.get(key).is_none() {
                     hit[key] = value.clone();
@@ -55,11 +67,12 @@ fn hits(answer: &Value) -> Vec<Value> {
         .collect()
 }
 
+/// The exact matches: every hit of an answer that isn't ranked.
 fn exact(answer: &Value) -> Vec<Value> {
+    if answer["data"].get("searchIndex").is_some() {
+        return Vec::new();
+    }
     hits(answer)
-        .into_iter()
-        .filter(|hit| hit["matchedBy"][0] == "name")
-        .collect()
 }
 
 fn status(answer: &Value) -> &str {
@@ -67,7 +80,7 @@ fn status(answer: &Value) -> &str {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn exact_ties_put_production_first_then_ranked_hits_fill_the_page() {
+async fn an_exact_name_lists_only_exact_matches_production_first() {
     let checkout = Checkout::with_files(&[
         ("Cargo.toml", CARGO),
         (
@@ -78,7 +91,6 @@ async fn exact_ties_put_production_first_then_ranked_hits_fill_the_page() {
     .await;
     let mut session = checkout.session();
     let answer = search(&mut session, json!({"query":"render"}));
-    let rows = hits(&answer);
     let exact = exact(&answer);
     let shape: Vec<_> = exact
         .iter()
@@ -93,28 +105,28 @@ async fn exact_ties_put_production_first_then_ranked_hits_fill_the_page() {
         ],
         "{answer}"
     );
-    assert_eq!(rows[..3], exact[..], "the tier starts the page");
     assert_eq!(answer["data"]["match"], "auto");
-    assert_eq!(status(&answer), "all");
+    assert_eq!(answer["data"]["exactName"], json!({"status":"all"}));
     assert_eq!(answer["truncated"], false);
-    // A row both tiers hold is listed once, with every arm.
-    assert_eq!(rows[0]["matchedBy"], json!(["name", "lexical"]), "{answer}");
-    let targets: std::collections::BTreeSet<_> =
-        rows.iter().map(|hit| hit["target"].to_string()).collect();
-    assert_eq!(targets.len(), rows.len());
-    let ranks: Vec<_> = rows
-        .iter()
-        .map(|hit| hit["rank"].as_u64().unwrap())
-        .collect();
-    assert_eq!(ranks, (1..=rows.len() as u64).collect::<Vec<_>>());
+    // The same word by meaning also finds what is like it.
+    let meaning = search(&mut session, json!({"query":"render","match":"meaning"}));
+    assert!(
+        hits(&meaning)
+            .iter()
+            .any(|hit| hit["name"] == "render_page"),
+        "{meaning}"
+    );
 
-    // `role` filters the tier; a query with a space takes no exact tier.
+    // `role` filters the exact matches; a query with a space or without one is ranked.
     let tests = search(&mut session, json!({"query":"render","role":"test"}));
     assert!(
         hits(&tests).iter().all(|hit| hit["role"] == "test"),
         "{tests}"
     );
-    assert_eq!(status(&tests), "all");
+    assert_eq!((hits(&tests).len(), status(&tests)), (1, "all"), "{tests}");
+    let absent = search(&mut session, json!({"query":"page"}));
+    assert_eq!(status(&absent), "none", "{absent}");
+    assert_eq!(hits(&absent)[0]["name"], "render_page", "{absent}");
     let words = search(&mut session, json!({"query":"render page"}));
     assert!(words["data"].get("exactName").is_none(), "{words}");
     assert!(words["data"].get("searchIndex").is_some());
@@ -135,30 +147,25 @@ async fn the_exact_tier_says_whether_the_limit_cut_it() {
     assert_eq!((exact(&more).len(), status(&more)), (3, "more"), "{more}");
     assert_eq!(more["truncated"], true);
     assert_eq!(more["truncationReason"], "limit");
-    let note = more["data"]["exactName"]["note"].as_str().unwrap();
-    for part in ["prefix and substring", "no role", "500"] {
-        assert!(note.contains(part), "{note}");
-    }
 }
 
-/// Exact names that end before the page does, or exactly fill it, are `all`, although the
-/// ranked hits behind them overflow `limit`.
+/// Exact names that end before the page does, or exactly fill it, are whole: other names like
+/// them neither fill the page nor cut it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_exact_tier_is_whole_while_ranked_hits_overflow() {
+async fn other_names_neither_fill_nor_cut_the_exact_matches() {
     let source =
         copies("handle", 2) + "pub fn handle_a() {}\npub fn handle_b() {}\npub fn handle_c() {}\n";
     let checkout = Checkout::with_files(&[("Cargo.toml", CARGO), ("src/lib.rs", &source)]).await;
     let mut session = checkout.session();
     for limit in [3, 2] {
         let answer = search(&mut session, json!({"query":"handle","limit":limit}));
-        assert_eq!(hits(&answer).len(), limit, "{answer}");
         assert_eq!(
             (exact(&answer).len(), status(&answer)),
             (2, "all"),
             "{answer}"
         );
-        assert_eq!(answer["truncated"], true);
-        assert_eq!(answer["truncationReason"], "limit");
+        assert_eq!(answer["truncated"], false);
+        assert_eq!(answer["truncationReason"], Value::Null);
     }
 }
 
@@ -194,7 +201,7 @@ async fn an_app_and_role_select_the_exact_tier() {
             "more",
         ),
         (json!({"app":"srv","role":"test"}), 1, "all"),
-        (json!({"app":"web","role":"test"}), 0, "all"),
+        (json!({"app":"web","role":"test"}), 0, "none"),
     ] {
         let mut call = filters.clone();
         call["query"] = json!("handle");
@@ -316,7 +323,7 @@ async fn a_saturated_app_scan_leaves_the_exact_tier_unknown() {
     );
     assert_eq!(name["data"]["completeness"]["status"], "partial", "{name}");
     assert_eq!(name["data"]["completeness"]["truncated"], true);
-    // Without the app, the tier reads every row.
+    // Without the app, every exact match is read.
     let whole = search(&mut session, json!({"query":"handle"}));
     assert_eq!(status(&whole), "more");
 }
@@ -421,6 +428,8 @@ async fn hits_round_trip_through_explore_and_bases_work_in_both_tools() {
             "src/lib.rs",
             "pub struct A;\nimpl A { pub fn open() {} }\n#[cfg(unix)]\npub fn twin() {}\n#[cfg(windows)]\npub fn twin() {}\n",
         ),
+        // A path with `::` in it, which its row states.
+        ("web/x::y.js", "export function z() {}\n"),
     ])
     .await;
     let mut session = checkout.session();
@@ -432,12 +441,19 @@ async fn hits_round_trip_through_explore_and_bases_work_in_both_tools() {
     assert!(rows.iter().any(|hit| hit["name"].is_null()), "{every}");
     for hit in &rows {
         let answer = session.explore(json!({"schemaVersion":1,"target":hit["target"],
-            "aspects":["declaration"],"expectedBasis":every["evidenceBasis"],"detail":"full"}));
+            "kind":"symbol","aspects":["declaration"],"expectedBasis":every["evidenceBasis"],
+            "detail":"full"}));
         success(&answer);
-        assert_eq!(
-            answer["data"]["resolved"]["identity"]["syntaxId"], hit["target"],
-            "{answer}"
-        );
+        let resolved = &answer["data"]["resolved"];
+        assert_eq!(resolved["path"], hit["path"], "{answer}");
+        // A key names its declaration alone; one that doesn't stays the label of the ID.
+        let target = hit["target"].as_str().unwrap();
+        if target.starts_with("sid:v1:") {
+            assert_eq!(resolved["identity"]["syntaxId"], target, "{answer}");
+        } else {
+            assert_eq!(resolved["lookupKey"], target, "{answer}");
+            assert!(hit.get("label").is_none(), "{hit}");
+        }
         assert_eq!(answer["basis"], every["evidenceBasis"]);
         // The call that the answer's note names.
         success(
@@ -453,6 +469,16 @@ async fn hits_round_trip_through_explore_and_bases_work_in_both_tools() {
     }
     let twins: Vec<_> = rows.iter().filter(|hit| hit["name"] == "twin").collect();
     assert_eq!(twins.len(), 2, "{every}");
+    assert!(
+        rows.iter()
+            .any(|hit| hit["target"] == "src/lib.rs::A::open" && hit["name"] == "open"),
+        "{every}"
+    );
+    assert!(
+        rows.iter()
+            .any(|hit| hit["target"] == "web/x::y.js::z" && hit["path"] == "web/x::y.js"),
+        "{every}"
+    );
     for twin in &twins {
         let Some(label) = twin.get("label") else {
             panic!("no label: {twin}");
@@ -473,6 +499,41 @@ async fn hits_round_trip_through_explore_and_bases_work_in_both_tools() {
     stale["indexRevision"] = json!(stale["indexRevision"].as_u64().unwrap() + 1);
     let conflict = search(&mut session, json!({"query":"twin","expectedBasis":stale}));
     assert_eq!(conflict["error"]["code"], "revision_conflict", "{conflict}");
+}
+
+/// Declarations of two files that spell the same key: each hit gives its ID, with the key as
+/// its label, and Explore resolves the ID to that hit's own file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_that_two_files_spell_is_only_a_label() {
+    const KEY: &str = "web/a.ts::b.ts::f";
+    let checkout = Checkout::with_files(&[
+        ("web/a.ts", "declare module \"b.ts::f\" {}\n"),
+        ("web/a.ts::b.ts", "export function f() {}\n"),
+    ])
+    .await;
+    let mut session = checkout.session();
+    let every = search(&mut session, json!({"query":"sid:v1:","match":"name"}));
+    let named = search(&mut session, json!({"query":"f"}));
+    assert_eq!(status(&named), "all", "{named}");
+    let shared: Vec<_> = hits(&every)
+        .into_iter()
+        .filter(|hit| hit["label"] == KEY)
+        .collect();
+    let mut paths: Vec<_> = shared.iter().map(|hit| hit["path"].clone()).collect();
+    paths.sort_by_key(Value::to_string);
+    assert_eq!(paths, ["web/a.ts", "web/a.ts::b.ts"], "{every}");
+    let one = exact(&named);
+    assert_eq!(one.len(), 1, "{named}");
+    assert_eq!(one[0]["label"], KEY, "{named}");
+    assert_eq!(one[0]["path"], "web/a.ts::b.ts", "{named}");
+    for hit in shared.iter().chain(&one) {
+        let answer = session.explore(json!({"schemaVersion":1,"target":hit["target"],
+            "kind":"symbol","aspects":["declaration"],"detail":"full"}));
+        success(&answer);
+        let resolved = &answer["data"]["resolved"];
+        assert_eq!(resolved["path"], hit["path"], "{answer}");
+        assert_eq!(resolved["identity"]["syntaxId"], hit["target"], "{answer}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -539,6 +600,58 @@ async fn bad_calls_fail_typed() {
     // 257 bytes is past a name's bound, so `auto` ranks by meaning alone.
     let ranked = search(&mut session, json!({"query":long}));
     assert!(ranked["data"].get("exactName").is_none(), "{ranked}");
+}
+
+/// #2103: one to three hits in the page show their first lines, one with 600 bytes and more with
+/// 200 each; a page with more hits, another mode and a ranked answer show none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn up_to_three_exact_matches_show_their_first_lines() {
+    let line = "    let _ = \"padding padding padding\";\n";
+    let long = format!("pub fn long() {{\n{}}}\n", line.repeat(30));
+    let source = copies("handle", 4) + "/// Doc.\npub fn lone() {} pub fn other() {}\n";
+    let checkout = Checkout::with_files(&[
+        ("Cargo.toml", CARGO),
+        ("src/lib.rs", &source),
+        ("src/a.rs", &long),
+        ("src/b.rs", &long),
+    ])
+    .await;
+    let mut session = checkout.session();
+    let lone = search(&mut session, json!({"query":"lone"}));
+    assert_eq!(
+        lone["data"]["hits"],
+        json!([{"target":"src/lib.rs::lone","symbolKind":"function","role":"production",
+            "line":6,"endLine":6,"code":"pub fn lone() {} pub fn other() {}\n"}])
+    );
+    for (limit, count, bytes) in [(1, 1, 550..=600), (10, 2, 150..=200)] {
+        let answer = search(&mut session, json!({"query":"long","limit":limit}));
+        let hits = answer["data"]["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), count, "{answer}");
+        for hit in hits {
+            let code = hit["code"].as_str().unwrap();
+            assert!(long.starts_with(code) && code.ends_with('\n'), "{code}");
+            assert!(bytes.contains(&hit["code"].to_string().len()), "{answer}");
+            assert_eq!(
+                (&hit["line"], &hit["endLine"], &hit["codeCut"]),
+                (&json!(1), &json!(32), &json!(true))
+            );
+        }
+    }
+
+    // What counts is the page, not how many matches exist.
+    for (arguments, shown) in [
+        (json!({"query":"handle","limit":3}), true),
+        (json!({"query":"handle","limit":4}), false),
+        (json!({"query":"lone","match":"name"}), false),
+        (json!({"query":"lone","match":"meaning"}), false),
+    ] {
+        let answer = search(&mut session, arguments);
+        for hit in answer["data"]["hits"].as_array().unwrap() {
+            for field in ["code", "endLine"] {
+                assert_eq!(hit.get(field).is_some(), shown, "{answer}");
+            }
+        }
+    }
 }
 
 /// `structure` and `depth` (#1783) work together with search, at a search's basis and back, and a
@@ -630,6 +743,8 @@ async fn real_answers_fit_both_schemas() {
     let pairs: Vec<Value> = [
         json!({"query":"handle"}),
         json!({"query":"handle","limit":1}),
+        json!({"query":"handle","limit":3}),
+        json!({"query":"handles"}),
         json!({"query":"some handle","role":"test"}),
         json!({"query":"handle","match":"meaning"}),
         json!({"query":"sid:v1:","match":"name","limit":50}),

@@ -12,7 +12,7 @@ const require = createRequire(new URL('./mcp/package.json', import.meta.url));
 const tools = JSON.parse(readFileSync(new URL('./fixtures/mcp/default-catalog-full.json', import.meta.url)));
 const basis = {indexGeneration: '11111111-1111-1111-1111-111111111111', indexRevision: 1};
 const rulesBasis = {...basis, indexRevision: 3};
-const sid = `sid:v1:${'a'.repeat(32)}`;
+const key = 'src/main.rs::main';
 const instance = {rule: '$layers', target: {path: 'src/main.rs'}, destination: {path: 'src/core.rs'}};
 const nextCall = {tool: 'trellis_explore', arguments: {schemaVersion: 1, target: '$layers', kind: 'rule', instance, expectedBasis: rulesBasis}};
 const rust = {language: 'rust', semantic: {producerId: 'rust-analyzer', available: true, freshness: 'fresh'}};
@@ -37,8 +37,8 @@ function response(name, args = {}) {
   if (step === 'workspace') data = section([
     {type: 'workspace_status', row: {indexState: 'ready', watcherDegraded: false}}, {type: 'language', row: rust}]);
   if (step === 'meaning') data = {hits: [], searchIndex: {state: 'complete', unavailableReason: null}};
-  // `kind` and `symbolKind` are shared, so only `defaults` holds them.
-  if (step === 'name') data = {defaults: {kind: 'symbol', symbolKind: 'function'}, hits: [{target: sid, path: 'src/main.rs'}]};
+  // `symbolKind` is shared, so only `defaults` holds it; the key as `target` spells the path.
+  if (step === 'name') data = {defaults: {symbolKind: 'function'}, hits: [{target: key}]};
   // The compact form: the rows share their type, and only a row with evidence left out has a call.
   if (step === 'rules') {
     data = section([{row: {target: {path: 'src/a.rs'}}}, {row: {target: {path: 'src/b.rs'}, nextCall}}]);
@@ -89,7 +89,7 @@ test('the three tools are exercised with discovered targets, one pin and the rul
   const args = step => called(client, step)[0].args;
   const common = {schemaVersion: 1, workspace: '/fixture'};
   assert.deepEqual(args('workspace'), {...common, target: '.', kind: 'workspace', detail: 'full'});
-  assert.deepEqual(args('symbol'), {...common, expectedBasis: basis, target: sid, kind: 'symbol', limit: 1});
+  assert.deepEqual(args('symbol'), {...common, expectedBasis: basis, target: key, kind: 'symbol', limit: 1});
   assert.deepEqual(args('references'), {...common, expectedBasis: basis, target: 'src/main.rs', kind: 'file',
     aspects: ['references'], limit: 1});
   assert.deepEqual(args('rule'), {...nextCall.arguments, workspace: '/fixture'});
@@ -311,7 +311,7 @@ test('the probe prefers a callable in a configured language', async () => {
   });
   const report = await exercise(client, liveTools, '/fixture', 'main');
   assert.equal(report.ok, true, JSON.stringify(report));
-  assert.equal(called(client, 'symbol')[0].args.target, sid);
+  assert.equal(called(client, 'symbol')[0].args.target, key);
   assert.deepEqual(report.semanticCapabilities.find(row => row.language === 'python'), {language: 'python', status: 'not_configured'});
 });
 

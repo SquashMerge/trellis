@@ -34,13 +34,15 @@ Read the evidence-freshness skill before you draw conclusions from a non-`fresh`
 
 `trellis_search` finds declarations. `match` chooses how:
 
-- `auto` (the default) puts exact names first, then ranks by meaning. Use it for a name you
-  know or a question in plain words. Relevance is not proof. `role:"production"` drops tests.
+- `auto` (the default) for one word, lists the declarations with that exact name. Without one,
+  or for several words, it ranks by meaning. For a one-word topic, use `meaning`. Relevance is
+  not proof. `role:"production"` drops tests.
 - `name` finds every declaration whose name or ID contains the query (no regex). It takes no
   `role`.
 - `meaning` only ranks.
 
-Each hit has a `kind` and a `target`: pass both to `trellis_explore`. A field a hit leaves
+Pass a hit's `target` to `trellis_explore` with `kind:"symbol"`. A lookup key as `target`
+starts with the file's path and ends with the name. A `symbolKind` or `role` that a hit leaves
 out is in `defaults`. If you know the key already, such as `src/store.rs::Store::read`, skip
 the search and use the key as the `target`. A key that matches several declarations returns
 `candidates` and no sections; pick one of them.

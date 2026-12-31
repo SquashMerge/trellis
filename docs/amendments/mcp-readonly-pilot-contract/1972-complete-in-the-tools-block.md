@@ -18,3 +18,5 @@ when several modules load the same Rust file
 
 To keep the block short, "a change that crosses directories" becomes "a change across directories".
 The rest is unchanged. A rerun of `trellis install` updates a block written before.
+
+*Amended by [#2103: the installed guide says when Trellis pays off](2103-shorter-guide.md).*

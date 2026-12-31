@@ -126,10 +126,12 @@ For manual **Claude Desktop** config, **Antigravity (`agy`)** config with `--tex
 
 **How agents use Trellis 0.3:**
 
-1. Start with `trellis_explore {target: ".", kind: "workspace"}` to see index status, per-language syntax and semantic coverage, and apps. On a cold checkout, this starts background indexing and returns retryable `index_not_ready` with progress; retry after a few seconds.
-2. Find declarations with `trellis_search` (`match: "auto"` default, `"name"`, or `"meaning"`). Pass a hit's `kind` and `target` into `trellis_explore`.
+1. Find declarations with `trellis_search`. `match: "auto"` (the default) lists the declarations with exactly the name you ask for, or ranks by meaning; `"name"` and `"meaning"` do only one. Pass a hit's `target` into `trellis_explore` with `kind: "symbol"`.
+2. In a repository you don't know, ask `trellis_explore {target: ".", kind: "workspace"}` for index status, per-language syntax and semantic coverage, and apps.
 3. Inspect a symbol, file, directory, endpoint, layer, app, or rule with `trellis_explore` (`declaration`, `callers`, `callees`, `references`, `rules`, `endpoints`, `source`, `metrics`, `structure`). Pass `evidenceBasis` back as `expectedBasis` when paging. Open returned paths and lines with your own file reader.
 4. Use `trellis_show` to display a symbol (`sequence` or `class`) or file (`source` + `line`) in the open browser viewer.
+
+On a cold checkout, the first call of any of the three starts background indexing and returns retryable `index_not_ready` with progress; retry after a few seconds.
 
 A CLI read (`trellis status`, `symbols`, `query`, `references`, `rules check`, or `metrics`) on a cold checkout also starts indexing. Unlike MCP, it waits up to 90 seconds (printing progress to stderr), so you do not need to run `trellis index` first. After that, the command fails with `index_not_ready` while indexing continues; run it again.
 

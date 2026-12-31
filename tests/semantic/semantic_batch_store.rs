@@ -12837,7 +12837,12 @@ forbid = [{{ calls = "helper" }}]
                         let query = json!({"query":"helper","match":by,"limit":1});
                         let small = mcp.success(name, pinned(query));
                         let items = full["data"]["hits"].as_array().unwrap();
-                        assert!(items.iter().any(|item| item["name"] == "helper"), "{full}");
+                        assert!(
+                            items.iter().any(|item| {
+                                item["target"].as_str().unwrap().ends_with("::helper")
+                            }),
+                            "{full}"
+                        );
                         // Hits that agree state a field once, in `data.defaults`.
                         let first = small["data"]["hits"].as_array().unwrap();
                         assert_eq!(first.len(), 1, "{small}");

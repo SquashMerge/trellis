@@ -592,7 +592,8 @@ fn an_mcp_read_replaces_a_corrupt_index() {
         error.is_null()
     });
     let hits = &found["result"]["structuredContent"]["data"]["hits"];
-    assert_eq!(hits[0]["name"], "firstSymbol", "{found}");
+    let target = hits[0]["target"].as_str().unwrap();
+    assert!(target.ends_with("::firstSymbol"), "{found}");
 }
 
 /// #1324: `producer plan` waits for the recreate as the reads wait for a first head, past the

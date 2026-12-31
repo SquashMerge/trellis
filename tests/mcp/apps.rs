@@ -386,7 +386,10 @@ async fn the_app_filter_follows_the_rules_check_assignment() {
             .as_array()
             .unwrap_or_else(|| panic!("{answer}"))
             .iter()
-            .map(|hit| hit["path"].as_str().unwrap().to_owned())
+            .map(|hit| {
+                let hit = crate::mcp_protocol::spelled_hit(hit);
+                hit["path"].as_str().unwrap().to_owned()
+            })
             .collect()
     };
     assert_eq!(search("poll", "name", "console"), ["admin/panel.js"]);

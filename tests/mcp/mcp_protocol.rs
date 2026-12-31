@@ -3326,7 +3326,9 @@ fn per_call_selection_admits_unrelated_checkouts() {
         );
         let symbols = found["data"]["hits"].as_array().unwrap();
         assert!(
-            symbols.iter().any(|symbol| symbol["name"] == only),
+            symbols
+                .iter()
+                .any(|symbol| spelled_hit(symbol)["name"] == only),
             "{found}"
         );
         let missing = ask(
@@ -5573,7 +5575,7 @@ async fn obsolete_cold_index_recovers_over_mcp_without_explicit_options_or_fifo(
     let found = next_reply(&mut reader);
     tool(&found, None, true);
     assert_eq!(
-        found["result"]["structuredContent"]["data"]["hits"][0]["name"],
+        spelled_hit(&found["result"]["structuredContent"]["data"]["hits"][0])["name"],
         "UpgradeTarget"
     );
     drop(reader);
@@ -5919,7 +5921,9 @@ fn repeating_one_call_in_a_never_indexed_checkout_succeeds() {
             tool(&reply, None, true);
             let data = &reply["result"]["structuredContent"]["data"];
             match name {
-                "trellis_search" => assert_eq!(data["hits"][0]["name"], "Alpha", "{reply}"),
+                "trellis_search" => {
+                    assert_eq!(spelled_hit(&data["hits"][0])["name"], "Alpha", "{reply}")
+                }
                 "trellis_show" => assert_eq!(data["outcome"], "no_viewer", "{reply}"),
                 _ => assert_eq!(data["resolved"]["kind"], "file", "{reply}"),
             }
@@ -7023,7 +7027,7 @@ async fn a_search_answers_from_its_admitted_snapshot_while_a_publication_is_pend
     );
     let symbols = envelope["data"]["hits"].as_array().unwrap();
     assert_eq!(symbols.len(), 1, "{reply}");
-    assert_eq!(symbols[0]["name"], "held", "{reply}");
+    assert_eq!(spelled_hit(&symbols[0])["name"], "held", "{reply}");
     worker_gate.open();
     worker.await.unwrap();
     // Once published, a new call answers from the newer revision.
@@ -8029,7 +8033,7 @@ async fn mcp_find_linked_selected_success_cancel_and_final_root() {
     let envelope = &reply["result"]["structuredContent"];
     assert_eq!(envelope["workspace"], json!(linked), "{reply}");
     assert!(envelope["catchingUp"].is_boolean());
-    assert_eq!(envelope["data"]["hits"][0]["name"], "held");
+    assert_eq!(spelled_hit(&envelope["data"]["hits"][0])["name"], "held");
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
@@ -8229,7 +8233,7 @@ async fn mcp_find_cold_coordinator_admits_prior_head_only_under_configured_roots
     tool(&reply, None, true);
     let envelope = &reply["result"]["structuredContent"];
     assert_eq!(envelope["catchingUp"], true);
-    assert_eq!(envelope["data"]["hits"][0]["name"], "Alpha");
+    assert_eq!(spelled_hit(&envelope["data"]["hits"][0])["name"], "Alpha");
     assert_eq!(
         envelope["evidenceBasis"],
         json!({
@@ -8618,7 +8622,10 @@ async fn explored_callees(files: &[(&str, &str)], owner: &str) -> Value {
         json!({"schemaVersion":1,"query":owner,"match":"name"}),
     );
     let hits = found["data"]["hits"].as_array().unwrap();
-    let hit = hits.iter().find(|hit| hit["name"] == owner).unwrap();
+    let hit = hits
+        .iter()
+        .find(|hit| spelled_hit(hit)["name"] == owner)
+        .unwrap();
     session.request(
         "tools/call",
         json!({"name":"trellis_explore","arguments":{"schemaVersion":1,"target":hit["target"],
@@ -10123,6 +10130,7 @@ async fn incoming_escaped_javascript_declarations_keep_wire_labels_and_later_cal
         let (mut peer, witness) = Peer::start_with_causal_witness(Some(&root));
         explored(&mut peer, false, json!(1), None);
         let pin = await_settled_golden_h(&witness, &root_key).await;
+        // The syntax ID of the declaration named `query`, by its search target.
         let find = |peer: &mut Peer, request_id: i64, query: &str| {
             let reply = peer.ask(call(
                 false,
@@ -10131,12 +10139,22 @@ async fn incoming_escaped_javascript_declarations_keep_wire_labels_and_later_cal
                 json!({"schemaVersion":1,"query":query,"match":"name","expectedBasis":pin}),
             ));
             tool(&reply, None, true);
-            reply["result"]["structuredContent"]["data"]["hits"]
+            let target = reply["result"]["structuredContent"]["data"]["hits"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|symbol| symbol["name"] == query)
+                .find(|symbol| spelled_hit(symbol)["name"] == query)
                 .unwrap_or_else(|| panic!("missing published {query}: {reply}"))["target"]
+                .clone();
+            let declaration = peer.ask(call(
+                false,
+                json!(100 + request_id),
+                "trellis_explore",
+                json!({"schemaVersion":1,"target":target,"kind":"symbol","aspects":["declaration"],
+                    "detail":"full","expectedBasis":pin}),
+            ));
+            tool(&declaration, None, true);
+            declaration["result"]["structuredContent"]["data"]["resolved"]["identity"]["syntaxId"]
                 .clone()
         };
         let selected_id = find(&mut peer, 2, selected_name);
@@ -12073,18 +12091,30 @@ impl Drop for SearchMcpFixture {
     }
 }
 
-/// Write `data.defaults` back into each hit, which leaves out what equals it.
+/// A search hit with the path and the name that its lookup key as `target` spells (#2103).
+pub(crate) fn spelled_hit(hit: &Value) -> Value {
+    let mut hit = hit.clone();
+    let target = hit["target"].as_str().unwrap().to_owned();
+    if hit.get("path").is_none() {
+        hit["path"] = json!(target.split_once("::").expect("a lookup key").0);
+    }
+    if hit.get("name").is_none() {
+        hit["name"] = json!(target.rsplit_once("::").expect("a lookup key").1);
+    }
+    hit
+}
+
+/// Write back what each hit leaves out: `data.defaults`, and what its lookup key spells.
 fn hits_with_defaults(reply: &mut Value) {
     let Some(data) = reply.pointer_mut("/result/structuredContent/data") else {
         return; // A failure has no hits.
     };
-    let Some(defaults) = data
+    let defaults = data
         .get("defaults")
         .and_then(|value| value.as_object().cloned())
-    else {
-        return;
-    };
+        .unwrap_or_default();
     for hit in data["hits"].as_array_mut().into_iter().flatten() {
+        *hit = spelled_hit(hit);
         for (field, value) in &defaults {
             if hit.get(field).is_none() {
                 hit[field] = value.clone();
@@ -12187,8 +12217,7 @@ async fn mcp_search_both_modes_use_real_lexical_cards_without_optional_cache() {
             );
             let hits = envelope["data"]["hits"].as_array().unwrap();
             assert_eq!(hits.len(), count, "{reply}");
-            for (index, hit) in hits.iter().enumerate() {
-                assert_eq!(hit["rank"], index + 1);
+            for hit in hits {
                 assert_eq!(hit["matchedBy"], json!(["lexical"]));
                 assert_eq!(hit["path"], "a.js");
             }
@@ -12406,7 +12435,6 @@ mod inline {
             let hits = data["hits"].as_array().unwrap();
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0]["name"], "read_status_for");
-            assert_eq!(hits[0]["rank"], 1);
             assert_eq!(hits[0]["matchedBy"], json!(["lexical"]));
             let expected_role = if role == Some("test") {
                 "test"
@@ -12438,10 +12466,13 @@ mod inline {
             let declaration = next_reply(&mut reader);
             tool(&declaration, None, !legacy);
             let resolved = &declaration["result"]["structuredContent"]["data"]["resolved"];
-            assert_eq!(
-                resolved["identity"]["syntaxId"], hits[0]["target"],
-                "{declaration}"
-            );
+            let target = hits[0]["target"].as_str().unwrap();
+            let spelled = if target.starts_with("sid:") {
+                &resolved["identity"]["syntaxId"]
+            } else {
+                &resolved["lookupKey"]
+            };
+            assert_eq!(spelled, target, "{declaration}");
             let row = &explore_rows(&declaration, "declaration")[0]["value"]["declaration"];
             assert_eq!(row["name"], "read_status_for", "{declaration}");
             assert_eq!(row["role"], expected_role, "{declaration}");
@@ -12736,7 +12767,7 @@ async fn mcp_search_keeps_admitted_head_and_followup_pin_conflicts_after_publica
     let envelope = &reply["result"]["structuredContent"];
     assert_eq!(envelope["evidenceBasis"], SearchMcpFixture::basis(admitted));
     assert_eq!(envelope["data"]["hits"].as_array().unwrap().len(), 1);
-    assert_eq!(envelope["data"]["hits"][0]["name"], "held");
+    assert_eq!(spelled_hit(&envelope["data"]["hits"][0])["name"], "held");
     let target = envelope["data"]["hits"][0]["target"].clone();
     worker_gate.open();
     worker.await.unwrap();
@@ -13133,8 +13164,7 @@ async fn mcp_search_inference_budget_returns_complete_lexical_and_keeps_required
                     names,
                     (0..17).map(|index| format!("orchard{index:02}")).collect()
                 );
-                for (index, hit) in hits.iter().enumerate() {
-                    assert_eq!(hit["rank"], index + 1);
+                for hit in hits {
                     assert_eq!(hit["matchedBy"], json!(["lexical"]));
                 }
                 assert_eq!(envelope["partial"], false);
@@ -13225,9 +13255,8 @@ async fn mcp_search_hybrid_ranks_both_arms_and_vector_only_with_partial_then_com
         let hits = envelope["data"]["hits"].as_array().unwrap();
         assert_eq!(hits.len(), 2);
         let expected_names = ["orchard", "unrelated"];
-        for (index, (hit, name)) in hits.iter().zip(expected_names).enumerate() {
+        for (hit, name) in hits.iter().zip(expected_names) {
             assert_eq!(hit["name"], name);
-            assert_eq!(hit["rank"], index + 1);
             assert_eq!(hit["path"], "a.js");
             assert!(hit.get("score").is_none());
             let matched = if name == "unrelated" {
@@ -13618,8 +13647,7 @@ async fn mcp_search_fill_serves_queued_query_between_real_batches_and_reports_bu
             names,
             (0..17).map(|index| format!("orchard{index:02}")).collect()
         );
-        for (index, hit) in hits.iter().enumerate() {
-            assert_eq!(hit["rank"], index + 1);
+        for hit in hits {
             assert_eq!(hit["matchedBy"], matched);
         }
         assert_eq!(envelope["partial"], false);
@@ -13627,7 +13655,8 @@ async fn mcp_search_fill_serves_queued_query_between_real_batches_and_reports_bu
         assert_eq!(fill.matrix_storage_bytes(), storage_bytes);
         schema_pairs.push(search_schema_pair(&warm));
     }
-    // #1744: `trellis_search` names the vector arm too, alone and beside an exact name.
+    // `auto` ranks by meaning only when no declaration has the name (#2103). Its query is
+    // embedded before the read either way.
     let (mut target_client, mut target_reader, target_session) = served_session(
         &fixture.identity,
         &fixture.registry,
@@ -13638,10 +13667,7 @@ async fn mcp_search_fill_serves_queued_query_between_real_batches_and_reports_bu
     );
     let full = advertised(OutputSchemas::Full)[1]["outputSchema"].clone();
     let small = advertised(OutputSchemas::Envelope)[1]["outputSchema"].clone();
-    for (id, query, first) in [
-        (1, "orchard16", json!(["name", "lexical", "vector"])),
-        (2, "rainfall", json!(["vector"])),
-    ] {
+    for (id, query, exact) in [(1, "orchard16", true), (2, "rainfall", false)] {
         writeln!(
             target_client,
             "{}",
@@ -13655,15 +13681,19 @@ async fn mcp_search_fill_serves_queued_query_between_real_batches_and_reports_bu
         let reply = next_reply(&mut target_reader);
         let envelope = &reply["result"]["structuredContent"];
         let data = &envelope["data"];
-        let hit = &data["hits"][0];
+        let hit = spelled_hit(&data["hits"][0]);
         assert_eq!(hit["name"], "orchard16", "{reply}");
-        let matched = hit
-            .get("matchedBy")
-            .unwrap_or(&data["defaults"]["matchedBy"]);
-        assert_eq!(*matched, first, "{reply}");
-        assert_eq!(data["searchIndex"]["state"], "complete");
-        assert_eq!(data["searchIndex"]["embedded"], 17);
-        assert_eq!(data["exactName"]["status"], "all");
+        if exact {
+            assert_eq!(data["hits"].as_array().unwrap().len(), 1, "{reply}");
+            assert!(hit.get("matchedBy").is_none(), "{reply}");
+            assert!(data.get("searchIndex").is_none(), "{reply}");
+            assert_eq!(data["exactName"], json!({"status":"all"}));
+        } else {
+            assert_eq!(hit["matchedBy"], json!(["vector"]), "{reply}");
+            assert_eq!(data["searchIndex"]["state"], "complete");
+            assert_eq!(data["searchIndex"]["embedded"], 17);
+            assert_eq!(data["exactName"], json!({"status":"none"}));
+        }
         schema_pairs.push(json!({"name":"trellis_search","structuredContent":envelope,
             "fullSchema":full,"advertisedSchema":small}));
     }
@@ -14955,8 +14985,7 @@ async fn mcp_search_cancelled_or_disconnected_query_does_not_withdraw_real_fill(
             names,
             (0..17).map(|index| format!("orchard{index:02}")).collect()
         );
-        for (index, hit) in hits.iter().enumerate() {
-            assert_eq!(hit["rank"], index + 1);
+        for hit in hits {
             assert_eq!(hit["matchedBy"], json!(["vector"]));
         }
         assert_eq!(envelope["partial"], false);
@@ -15088,7 +15117,7 @@ async fn mcp_search_during_startup_defers_background_head_and_serves_valid_prior
     assert_eq!(envelope["catchingUp"], true);
     let hits = envelope["data"]["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0]["name"], "orchard");
+    assert_eq!(spelled_hit(&hits[0])["name"], "orchard");
     assert_eq!(hits[0]["matchedBy"], json!(["lexical"]));
     assert_eq!(envelope["partial"], false);
     assert_eq!(envelope["truncated"], false);
@@ -15291,7 +15320,7 @@ fn typescript_documents_are_first_class() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|hit| hit["name"] == name)
+            .find(|hit| spelled_hit(hit)["name"] == name)
             .unwrap_or_else(|| panic!("no {name}: {envelope}"))["target"]
             .clone()
     };

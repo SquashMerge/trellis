@@ -111,7 +111,7 @@ pub(super) fn in_directory(path: &str, directory: &str) -> bool {
 /// or `crate::a::b::f` without its `crate::`, every segment an ASCII Rust identifier.
 /// `self::` and `super::` paths are relative to a module the literal does not name, and
 /// `mod` is a keyword, never a segment, so they are none. It borrows the literal.
-pub(super) fn rust_module_path(literal: &str) -> Option<&str> {
+pub(in crate::mcp) fn rust_module_path(literal: &str) -> Option<&str> {
     let identifier = |segment: &str| {
         let mut chars = segment.chars();
         chars

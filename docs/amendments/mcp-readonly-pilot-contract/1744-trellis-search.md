@@ -37,6 +37,8 @@ role?:"any"|"production"|"test", app?, limit?:UInt, expectedBasis?}`, closed.
 For equal arguments and an equal explicit `limit`, before fitting to the frame, `name` holds
 `trellis_find_symbols`' rows and `meaning` holds `trellis_search_symbols`' rows, in order.
 
+*Amended by [#2103: an exact name answers with exact matches only](2103-exact-name-answers.md).*
+
 ## Data
 
 `{match, hits, completeness?, searchIndex?, exactName?, defaults?}`, closed. `match` is the
@@ -74,6 +76,10 @@ mode the call asked for.
   `note` says what `match:"name"` adds: prefix and substring matches, without `role`, over the
   same 500-name app scan. It promises no more than that.
 
+*Amended by [#2103: an exact name answers with exact matches only](2103-exact-name-answers.md).*
+
+*Amended by [#2103: up to three exact matches show their first lines](2103-code-in-search.md).*
+
 ## Envelope and bounds
 
 The envelope is the common one, with `evidenceBasis`. Its `coverageIncomplete` and
@@ -95,6 +101,8 @@ The envelope is the common one, with `evidenceBasis`. Its `coverageIncomplete` a
   In place of #851's text, an unknown `app` answers "No app of this checkout has that name or
   manifest path; trellis_explore {target:".",kind:"workspace",aspects:["declaration"]} lists
   them", and a malformed one points to the same call.
+
+*Amended by [#2103: an exact name answers with exact matches only](2103-exact-name-answers.md).*
 
 ## The `preview` set
 

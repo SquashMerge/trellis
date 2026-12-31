@@ -48,3 +48,7 @@ heads ([#1459](../rules/1459-base-workspace.md#answer)). A null destination is l
 > - The skills `trellis:explore-checkout`, `trellis:impact-analysis`, `trellis:evidence-freshness` and `trellis:propose-rules` have the details.
 
 *Amended by [#1972: the installed block says what `complete` doesn't cover](1972-complete-in-the-tools-block.md).*
+
+*Amended by [#2103: an exact name answers with exact matches only](2103-exact-name-answers.md).*
+
+*Amended by [#2103: the installed guide says when Trellis pays off](2103-shorter-guide.md).*
