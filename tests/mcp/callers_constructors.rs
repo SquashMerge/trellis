@@ -3,7 +3,7 @@
 //! where the calls that create an object can't be searched for. The bindings come from real
 //! scip-typescript output (`tests/fixtures/callers_constructors`).
 use crate::explore_catalog::{Checkout, Session, completeness, section, success};
-use crate::explore_uses::{callers, imported_files, lines};
+use crate::explore_uses::{callers, imported_files, lines, stale_warnings};
 use serde_json::{Value, json};
 
 macro_rules! workspace {
@@ -483,4 +483,38 @@ async fn a_java_type_cant_be_searched_for_by_its_name() {
             assert_eq!(status["reasons"], reasons, "{target}: {section:#}");
         }
     }
+}
+
+/// #2088: the callers of a constructor list the `new` calls of its class, so an edit never leaves
+/// one out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_call_is_not_left_out_after_an_edit() {
+    let path = "app/box_ts.ts";
+    let text = FILES.iter().find(|(known, _)| *known == path).unwrap().1;
+    let edited = format!("{text}// edited\n");
+    let only = json!({"paths":[path]});
+    let fresh = imported_with(&[], None).await;
+    let before = first_calls(&mut fresh.session(), &only);
+    assert!(
+        before.contains(&format!("{path}:25 boundHere")),
+        "{before:?}"
+    );
+    let checkout = imported_with(&[], Some((path, &edited))).await;
+    let mut session = checkout.session();
+    let after = first_calls(&mut session, &only);
+    assert!(
+        after
+            .iter()
+            .any(|call| call.starts_with("app/box_ts.ts:25 ")),
+        "{after:?}"
+    );
+    let warnings = stale_warnings(&mut session, BOX, &only);
+    assert!(warnings.concat().is_empty(), "{warnings:?}");
+}
+
+/// The first page of the constructor's calls, as [`matches`] gives them.
+fn first_calls(session: &mut Session, only: &Value) -> Vec<String> {
+    let mut arguments = only.clone();
+    arguments["detail"] = json!("full");
+    matches(&callers(session, BOX, arguments))
 }

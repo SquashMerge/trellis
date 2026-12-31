@@ -79,7 +79,7 @@ pub(super) fn new_call(
 /// `new X()` and `new a.b.X()` are `new` calls. `new Factory().X()`, `new /* x */ X()` and
 /// `new .target.X()` can't be told from the text alone. A character outside ASCII after `new` can
 /// be a space or belong to a name.
-fn is_new(before: &[u8]) -> NewCall {
+pub(super) fn is_new(before: &[u8]) -> NewCall {
     let in_name = |byte: &u8| {
         byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'\\') || !byte.is_ascii()
     };
