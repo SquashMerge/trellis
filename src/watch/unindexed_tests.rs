@@ -192,11 +192,7 @@ fn a_new_folder_is_judged_by_the_same_rules() {
 /// resolved path there.
 #[test]
 fn a_checkout_opened_through_a_link_drops_both_spellings() {
-    let temp = tempfile::tempdir().unwrap();
-    let base = fs::canonicalize(temp.path()).unwrap();
-    fs::create_dir_all(base.join("real/checkout")).unwrap();
-    std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
-    let mut f = fixture_at(temp, base.join("link/checkout"));
+    let (mut f, base) = linked_fixture("real");
     for root in ["link/checkout", "real/checkout"] {
         f.root = base.join(root);
         write(&f.root, ".cache/new.js", "function n() {}\n");
@@ -208,6 +204,62 @@ fn a_checkout_opened_through_a_link_drops_both_spellings() {
         assert!(!f.on(), "{root}");
         f.root = base.join("link/checkout");
         f.compare();
+    }
+}
+
+/// A checkout at `real/checkout` below the folder this returns, opened through a link to `real`.
+fn linked_fixture(real: &str) -> (Fixture, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    fs::create_dir_all(base.join(real).join("checkout")).unwrap();
+    std::os::unix::fs::symlink(base.join(real), base.join("link")).unwrap();
+    (fixture_at(temp, base.join("link/checkout")), base)
+}
+
+/// The resolved root is in a folder whose name is always excluded. It isn't in the checkout.
+#[test]
+fn a_rules_file_wakes_the_worker_through_a_link_to_an_excluded_name() {
+    let (mut f, base) = linked_fixture("target");
+    write(&f.root, ".trellis/rules.toml", "version = 1\n");
+    write(&f.root, "cache/app/.trellis/rules.toml", "version = 1\n");
+    let woken = Arc::new(AtomicUsize::new(0));
+    let count = woken.clone();
+    let waker: Waker = Arc::new(move || {
+        count.fetch_add(1, Ordering::AcqRel);
+    });
+    f.watch.set_waker(waker);
+    f.root = base.join("target/checkout");
+    for (at, path) in [".trellis/rules.toml", "cache/app/.trellis/rules.toml"]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(!f.counts(EDIT, &[path]), "{path}");
+        assert_eq!(woken.load(Ordering::Acquire), at + 1, "{path}");
+    }
+    assert!(!f.counts(EDIT, &["cache/deep/entry.js"]));
+    assert_eq!(woken.load(Ordering::Acquire), 2, "not a rules file");
+}
+
+/// The old rules don't hold for another folder in the checkout's place, with or without the
+/// event that says so.
+#[test]
+fn another_folder_in_the_place_of_a_linked_checkout_counts() {
+    let (mut f, base) = linked_fixture("real");
+    let moved = Event::new(RENAME).add_path(base.join("real"));
+    f.watch.submit_event(Ok(moved));
+    assert!(!f.on(), "a rename above the resolved root");
+
+    f.compare();
+    assert!(!f.counts(EDIT, &["cache/deep/entry.js"]));
+    fs::rename(base.join("real"), base.join("old")).unwrap();
+    write(
+        &base,
+        "real/checkout/cache/deep/entry.js",
+        "function e() {}\n",
+    );
+    for root in ["link/checkout", "real/checkout"] {
+        f.root = base.join(root);
+        assert!(f.counts(EDIT, &["cache/deep/entry.js"]), "{root}");
     }
 }
 
@@ -254,6 +306,10 @@ fn removing_or_renaming_a_walked_folder_switches_the_filter_off() {
         assert!(!f.on(), "{kind:?}");
         f.compare();
     }
+    // A rename that changes only the case. The event names the new spelling.
+    fs::rename(f.root.join("src"), f.root.join("Src")).unwrap();
+    assert!(f.counts(RENAME, &["Src"]));
+    assert!(!f.on(), "another spelling");
 }
 
 #[test]

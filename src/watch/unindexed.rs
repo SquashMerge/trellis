@@ -20,6 +20,8 @@ pub(crate) struct Unindexed {
     /// By path, with device and inode, so that a folder that took the place of one since isn't
     /// taken for it.
     walked: BTreeMap<PathBuf, (u64, u64)>,
+    /// Their paths as [`any_case`] gives them.
+    walked_any_case: HashSet<String>,
     identities: HashSet<(u64, u64)>,
     rules: AdmissionRules,
 }
@@ -41,6 +43,7 @@ impl Unindexed {
         Self {
             roots: [root.to_owned(), resolved.to_owned()],
             identities: walked.values().copied().collect(),
+            walked_any_case: walked.keys().map(|path| any_case(path)).collect(),
             walked,
             rules: capture.admission_rules(),
         }
@@ -48,9 +51,7 @@ impl Unindexed {
 
     /// Whether every path `event` names lies inside a left-out folder.
     pub(crate) fn ignores(&self, event: &Event, executable: Option<&Path>) -> bool {
-        if self.roots.iter().any(|root| whole_checkout(event, root))
-            || !event.paths.iter().all(|path| self.left_out(path))
-        {
+        if self.names_whole_checkout(event) || !event.paths.iter().all(|path| self.left_out(path)) {
             return false;
         }
         // A program that is gone may be the very thing that changed.
@@ -63,15 +64,20 @@ impl Unindexed {
         })
     }
 
-    /// Whether `event` removes or renames a folder the comparison walked. An ignore file in it
-    /// goes without an event of its own.
+    /// [`whole_checkout`] for either path of the root.
+    fn names_whole_checkout(&self, event: &Event) -> bool {
+        self.roots.iter().any(|root| whole_checkout(event, root))
+    }
+
+    /// Whether `event` removes or renames a folder the comparison walked, in any case: a file
+    /// system can ignore it. An ignore file in it goes without an event of its own.
     fn moves_walked_folder(&self, event: &Event) -> bool {
         matches!(
             event.kind,
             EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
         ) && event.paths.iter().any(|path| {
             self.relative(path)
-                .is_some_and(|relative| self.walked.contains_key(relative))
+                .is_some_and(|relative| self.walked_any_case.contains(&any_case(relative)))
         })
     }
 
@@ -95,6 +101,13 @@ impl Unindexed {
             return false;
         };
         let root = &self.roots[1];
+        // Another folder may have taken the checkout's place.
+        let walked_root = self.walked.get(Path::new(""));
+        if !fs::symlink_metadata(root)
+            .is_ok_and(|meta| walked_root == Some(&(meta.dev(), meta.ino())))
+        {
+            return false;
+        }
         let mut current = PathBuf::new();
         let mut inside = false;
         for part in relative.components() {
@@ -140,7 +153,7 @@ impl Unindexed {
                 .iter()
                 .any(|path| self.relative(path).is_some_and(test))
         };
-        let what = if self.roots.iter().any(|root| whole_checkout(event, root)) {
+        let what = if self.names_whole_checkout(event) {
             "lost_events"
         } else if event.paths.iter().all(|path| self.left_out(path)) {
             "left_out_folder"
@@ -161,6 +174,11 @@ impl Unindexed {
         };
         ChangeKind { what, how }
     }
+}
+
+/// `path` without its upper and lower case.
+fn any_case(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
 }
 
 /// Whether `path` names an ignore file, in any case.
@@ -221,14 +239,16 @@ pub(super) fn judge(
     let filter = filter.get();
     match (event, &filter) {
         (Ok(event), Some(unindexed)) if unindexed.ignores(event, executable) => {
-            judged.ingress = if super::changes_rules(event, root) {
+            // An event can name the resolved root, below a folder that is excluded by its name.
+            let rules = |root: &PathBuf| super::changes_rules(event, root);
+            judged.ingress = if unindexed.roots.iter().any(rules) {
                 super::Ingress::Wake
             } else {
                 super::Ingress::Drop
             };
         }
         (Ok(event), Some(unindexed)) => {
-            judged.clears = whole_checkout(event, root)
+            judged.clears = unindexed.names_whole_checkout(event)
                 || unindexed.moves_walked_folder(event)
                 || event
                     .paths
