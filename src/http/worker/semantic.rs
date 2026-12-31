@@ -403,16 +403,17 @@ mod tests {
         state.make_maintenance_due();
         crate::semantic_catchup::set_semantic_step_slice_for_tests(Duration::ZERO);
         let units = || state.maintenance_telemetry.lock().unwrap().successful_units;
-        let mut catching_up = 0;
+        let (mut turns, mut catching_up) = (0, 0);
         super::super::worker_loop_with_wait(
             Arc::downgrade(&state),
             state.inbox.clone(),
             |_deadline| {
                 state.inbox.wait(Some(Instant::now()));
+                turns += 1;
+                assert!(turns < 10_000, "the worker never reached retention");
                 if store.pending_semantic_target().unwrap().is_some() {
                     assert_eq!(units(), 0, "retention ran before the catch-up finished");
                     catching_up += 1;
-                    assert!(catching_up < 10_000);
                 } else if units() > 0 {
                     state.inbox.shut_down();
                 }
