@@ -1278,7 +1278,7 @@ fn changes_in_an_ignored_folder_do_not_stop_an_attempt() {
     fs::write(root.join(".gitignore"), "cache/\n").unwrap();
     fs::write(root.join("cache/kept.js"), "function kept() {}\n").unwrap();
     fs::write(root.join("a.js"), "function a() {}\n").unwrap();
-    let store = Store::open_for_tests(state.path(), root).unwrap();
+    let store = trellis::testing::retry_admission(|| Store::open_for_tests(state.path(), root));
     let options = IndexOptions::new(root.to_owned());
     let cancel = Arc::new(AtomicBool::new(false));
     let owner =
@@ -1345,7 +1345,7 @@ fn a_new_left_out_folder_stops_indexing_once() {
     let root = workspace.path();
     fs::write(root.join(".gitignore"), "out/\n!.storybook\n").unwrap();
     fs::write(root.join("a.js"), "function a() {}\n").unwrap();
-    let store = Store::open_for_tests(state.path(), root).unwrap();
+    let store = trellis::testing::retry_admission(|| Store::open_for_tests(state.path(), root));
     let options = IndexOptions::new(root.to_owned());
     let cancel = Arc::new(AtomicBool::new(false));
     let owner =
@@ -1414,7 +1414,7 @@ fn an_edit_is_published_while_a_hidden_folder_is_written() {
     let root = workspace.path();
     fs::create_dir(root.join(".cache")).unwrap();
     fs::write(root.join("a.js"), "function before() {}\n").unwrap();
-    let store = Store::open_for_tests(state.path(), root).unwrap();
+    let store = trellis::testing::retry_admission(|| Store::open_for_tests(state.path(), root));
     let options = IndexOptions::new(root.to_owned());
     let cancel = Arc::new(AtomicBool::new(false));
     let owner =
