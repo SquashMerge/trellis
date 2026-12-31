@@ -1971,6 +1971,29 @@ fn batch_error(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
+/// The strict basis rule of a generated batch: `pin` has the native revision it is bound to.
+/// An external import has no `basis` and may join a moved head.
+fn holds_basis(store: &Store, basis: Option<&str>, pin: IndexPin) -> Result<bool> {
+    basis.map_or(Ok(true), |basis| {
+        store.with_native_reader(pin, |reader| Ok(reader.header()?.revision.id == basis))
+    })
+}
+
+/// Test hook: the first time it is reached with `variable` set, binds that socket, signals
+/// `.ready` and blocks until the test connects.
+#[cfg(all(feature = "test-support", unix))]
+fn pause_once_for_tests(variable: &str) -> Result<()> {
+    let Some(path) = std::env::var_os(variable).map(std::path::PathBuf::from) else {
+        return Ok(());
+    };
+    if !path.exists() {
+        let listener = std::os::unix::net::UnixListener::bind(&path)?;
+        std::fs::write(path.with_extension("ready"), [])?;
+        let (_stream, _) = listener.accept()?;
+    }
+    Ok(())
+}
+
 fn run_semantic_batch_request(
     store: &Store,
     session: &Arc<WriterSession>,
@@ -2040,76 +2063,90 @@ fn run_semantic_batch_request(
     } else {
         None
     };
+    // Publishes the edits the owning watcher has accepted: whether that took in all of them,
+    // or `None` without that watcher.
+    let drain_watcher = || -> Result<Option<bool>> {
+        let Some(watcher) = watcher else {
+            return Ok(None);
+        };
+        let mut held = watcher.lock().unwrap();
+        let Some((owner, work)) = held.as_mut() else {
+            return Ok(None);
+        };
+        if !owner
+            .upgrade()
+            .is_some_and(|owner| Arc::ptr_eq(&owner, session))
+        {
+            return Ok(None);
+        }
+        work.reconcile_due(store, session, &native_options, cancel, true)
+            .map(Some)
+    };
+    // Fresh generated batches keep their original basis. Retained recovery keeps its
+    // once-validated destination basis. Neither may follow later native movement.
+    let basis = generated_basis.as_deref();
     for _ in 0..8 {
         store.verify_writer_session(session)?;
         let destination_pin = store.index_baseline()?;
         // A busy COMMIT is requeued only against the pin this attempt published from;
         // a watcher publication in an earlier attempt moved the head past the first one.
         *before_publish = Some(Some(destination_pin));
-        // Destination edits apply only once the native revision differs from the captured one.
-        #[cfg(feature = "test-support")]
-        let mutations = {
-            let edits = DestinationMutations::from_env();
-            let destination_revision = store.with_native_reader(destination_pin, |reader| {
-                Ok(reader.header()?.revision.id.clone())
-            })?;
-            if edits.is_empty() || destination_revision == admitted.descriptor().source_revision {
-                DestinationMutations::default()
-            } else {
-                edits
-            }
-        };
-        #[cfg(not(feature = "test-support"))]
-        let mutations = DestinationMutations::default();
-        let joined = join_staged(
-            &mut admitted,
-            store,
-            destination_pin,
-            &limits,
-            &mut budget,
-            &mut counters,
-            mutations,
-            cancel,
-        )
-        .map_err(batch_error)?;
-        timer.mark("join_staged");
-        #[cfg(all(feature = "test-support", unix))]
-        if store.with_native_reader(destination_pin, |reader| {
-            Ok(reader.header()?.revision.id != admitted.descriptor().source_revision)
-        })? && let Some(path) = std::env::var_os("TRELLIS_TEST_SEMANTIC_CUTOFF_SOCKET")
-        {
-            use std::os::unix::net::UnixListener;
-            let path = std::path::PathBuf::from(path);
-            if !path.exists() {
-                let listener = UnixListener::bind(&path)?;
-                std::fs::write(path.with_extension("ready"), [])?;
-                let (_stream, _) = listener.accept()?;
-            }
-        }
-        // The owner drains accepted watcher intent before the import cutoff.
-        if let Some(watcher) = watcher {
-            let mut held = watcher.lock().unwrap();
-            if let Some((owner, work)) = held.as_mut()
-                && owner
-                    .upgrade()
-                    .is_some_and(|owner| Arc::ptr_eq(&owner, session))
+        // A batch whose basis is gone can't publish, so it isn't joined. This attempt still
+        // drains the watcher: an accepted edit may bring the basis back.
+        let joined = if holds_basis(store, basis, destination_pin)? {
+            // Destination edits apply only once the native revision differs from the captured one.
+            #[cfg(feature = "test-support")]
+            let mutations = {
+                let edits = DestinationMutations::from_env();
+                let destination_revision = store.with_native_reader(destination_pin, |reader| {
+                    Ok(reader.header()?.revision.id.clone())
+                })?;
+                if edits.is_empty() || destination_revision == admitted.descriptor().source_revision
+                {
+                    DestinationMutations::default()
+                } else {
+                    edits
+                }
+            };
+            #[cfg(not(feature = "test-support"))]
+            let mutations = DestinationMutations::default();
+            let joined = join_staged(
+                &mut admitted,
+                store,
+                destination_pin,
+                &limits,
+                &mut budget,
+                &mut counters,
+                mutations,
+                cancel,
+            )
+            .map_err(batch_error)?;
+            timer.mark("join_staged");
+            #[cfg(all(feature = "test-support", unix))]
             {
-                work.reconcile_due(store, session, &native_options, cancel, true)?;
+                pause_once_for_tests("TRELLIS_TEST_SEMANTIC_JOINED_SOCKET")?;
+                if store.with_native_reader(destination_pin, |reader| {
+                    Ok(reader.header()?.revision.id != admitted.descriptor().source_revision)
+                })? {
+                    pause_once_for_tests("TRELLIS_TEST_SEMANTIC_CUTOFF_SOCKET")?;
+                }
             }
-        }
+            Some(joined)
+        } else {
+            None
+        };
+        // The owner drains accepted watcher intent before the import cutoff.
+        let drained = drain_watcher()?;
         timer.mark("watcher_reconcile");
         if store.index_baseline()? != destination_pin {
             continue;
         }
-        // Fresh generated batches keep their original basis. Retained recovery keeps its
-        // once-validated destination basis. Neither may follow later native movement.
-        if let Some(basis) = &generated_basis
-            && store.with_native_reader(destination_pin, |reader| {
-                Ok(reader.header()?.revision.id != *basis)
-            })?
-        {
-            anyhow::bail!("stale_basis: head revision changed");
-        }
+        let Some(joined) = joined else {
+            if drained == Some(false) {
+                continue;
+            }
+            anyhow::bail!(crate::producer::run::HEAD_CHANGED);
+        };
         let generation = watcher.and_then(|watcher| {
             watcher
                 .lock()
@@ -2128,16 +2165,8 @@ fn run_semantic_batch_request(
             )?
             || generation.as_ref().map(|g| g.load(Ordering::SeqCst)) != before_generation
         {
-            if let Some(watcher) = watcher {
-                let mut held = watcher.lock().unwrap();
-                if let Some((owner, work)) = held.as_mut()
-                    && owner
-                        .upgrade()
-                        .is_some_and(|owner| Arc::ptr_eq(&owner, session))
-                {
-                    work.reconcile_due(store, session, &native_options, cancel, true)?;
-                    continue;
-                }
+            if drain_watcher()?.is_some() {
+                continue;
             }
             anyhow::bail!("revision conflict: semantic import native reconciliation required");
         }
@@ -2214,6 +2243,10 @@ fn run_semantic_batch_request(
             result => return result.map_err(batch_error),
         }
     }
+    ensure!(
+        holds_basis(store, basis, store.index_baseline()?)?,
+        crate::producer::run::HEAD_CHANGED
+    );
     anyhow::bail!("storage_busy: semantic import retry budget exceeded")
 }
 

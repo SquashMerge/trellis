@@ -22,6 +22,7 @@ const PRESLOT: (&str, &str) = ("TRELLIS_TEST_PRODUCER_PRESLOT_SOCKET", "preslot.
 const SPAWNED: (&str, &str) = ("TRELLIS_TEST_PRODUCER_SPAWNED_SOCKET", "spawned.sock");
 const EXITED: (&str, &str) = ("TRELLIS_TEST_PRODUCER_EXITED_SOCKET", "exited.sock");
 const ENQUEUED: (&str, &str) = ("TRELLIS_TEST_PRODUCER_ENQUEUED_SOCKET", "enqueued.sock");
+const STAGING: (&str, &str) = ("TRELLIS_TEST_SEMANTIC_STAGING_SOCKET", "staging.sock");
 const SUPERSEDE: (&str, &str) = ("TRELLIS_TEST_AUTORUN_SUPERSEDE_SOCKET", "supersede.sock");
 
 /// One in-process checkout with the stub registered as the test producer.
@@ -250,6 +251,21 @@ impl Auto {
         .map_or(0, |count| count as usize)
     }
 
+    /// The error of the newest request, once it has ended with one.
+    fn last_request_error(&self) -> Option<String> {
+        let db = rusqlite::Connection::open_with_flags(
+            self.topology.requests_db(&self.identity),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .ok()?;
+        db.query_row(
+            "SELECT error_code FROM requests ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .ok()?
+    }
+
     /// The checkout has no client: it releases once nothing keeps it active.
     fn try_release(&mut self) -> bool {
         let mut registry = self.registry.try_lock().unwrap();
@@ -432,6 +448,142 @@ async fn edit_during_importing_ends_stale_basis() {
     assert_eq!(runs[1]["outcome"], "imported");
     assert_ne!(runs[1]["sourceRevision"], stale["sourceRevision"]);
     assert_ne!(auto.selected_batches(), before);
+}
+
+/// Undoing the edit that ended an automatic run's import brings the head back to the run's own
+/// revision. The run is lost, and the next one is planned there as usual (#2092).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undone_edit_after_stale_basis_plans_a_new_run() {
+    if !in_own_process("undone_edit_after_stale_basis_plans_a_new_run") {
+        return;
+    }
+    let auto = Auto::start((50, 0, 200));
+    auto.approve(0);
+    let edited = "function edited1() { g(); }\n";
+    auto.write_javascript(0, edited);
+    auto.index().join().unwrap().unwrap();
+    auto.settle();
+    auto.emit(1);
+    let captured = auto.head();
+    let before = auto.selected_batches();
+    auto.hold(&[EXITED, ENQUEUED]);
+    auto.enable();
+
+    // As above: the edit is queued ahead of the import, which joins the queue behind it.
+    auto.wait_hook(EXITED);
+    let scheduler = auto.runtime.browser_scheduler().unwrap();
+    let held = scheduler.hold_worker_for_tests();
+    auto.write_javascript(0, "function edited2() { g(); }\n");
+    let requests = auto.accepted_requests();
+    let index = auto.index();
+    trellis::testing::wait_until("the edit's index request", || {
+        auto.accepted_requests() == requests + 1
+    });
+    auto.release_hook(EXITED);
+    auto.wait_hook(ENQUEUED);
+    drop(held);
+    index.join().unwrap().unwrap();
+    trellis::testing::wait_until("the import to end stale", || {
+        auto.last_request_error().as_deref() == Some("stale_basis: head revision changed")
+    });
+
+    // The edit is undone before the run itself has ended, so no run starts in between.
+    auto.write_javascript(0, edited);
+    auto.index().join().unwrap().unwrap();
+    auto.settle();
+    assert_eq!(auto.head(), captured);
+    assert_eq!(auto.selected_batches(), before);
+    auto.release_hook(ENQUEUED);
+
+    let runs = auto.wait_auto("the next run", |runs| {
+        runs.len() == 2 && runs[1]["state"] == "done"
+    });
+    assert_eq!(runs[0]["outcome"], "stale_basis");
+    assert_eq!(runs[0]["sourceRevision"], captured);
+    assert_eq!(runs[1]["outcome"], "imported");
+    assert_eq!(runs[1]["sourceRevision"], captured);
+    assert_ne!(auto.selected_batches(), before);
+}
+
+/// Runs an automatic run's import at a head that an edit has moved, undoes the edit with
+/// `undo` while the import stages, and asserts that the import still publishes (#2092): it
+/// ends only once every accepted edit is taken in, and the undone one brings its revision back.
+/// `undo` gets the edited file and its former text.
+fn import_survives_an_undone_edit(undo: impl FnOnce(&Auto, PathBuf, &'static str)) {
+    let auto = Auto::start((50, 0, 200));
+    auto.approve(0);
+    let edited = "function edited1() { g(); }\n";
+    auto.write_javascript(0, edited);
+    auto.index().join().unwrap().unwrap();
+    auto.settle();
+    auto.emit(1);
+    let captured = auto.head();
+    let before = auto.selected_batches();
+    auto.hold(&[EXITED, ENQUEUED, STAGING]);
+    auto.enable();
+
+    // The edit is queued ahead of the import, so it is published before the import starts.
+    auto.wait_hook(EXITED);
+    let scheduler = auto.runtime.browser_scheduler().unwrap();
+    let held = scheduler.hold_worker_for_tests();
+    auto.write_javascript(0, "function edited2() { g(); }\n");
+    let requests = auto.accepted_requests();
+    let index = auto.index();
+    trellis::testing::wait_until("the edit's index request", || {
+        auto.accepted_requests() == requests + 1
+    });
+    auto.release_hook(EXITED);
+    auto.wait_hook(ENQUEUED);
+    drop(held);
+    index.join().unwrap().unwrap();
+    auto.wait_hook(STAGING);
+    assert_ne!(auto.head(), captured);
+    undo(&auto, auto.root.join("javascript/u00000.js"), edited);
+    auto.release_hook(STAGING);
+    auto.release_hook(ENQUEUED);
+
+    let runs = auto.wait_auto("the run", |runs| {
+        runs.first()
+            .is_some_and(|run| run["finishedAt"].is_number())
+    });
+    assert_eq!(runs[0]["outcome"], "imported", "{runs:?}");
+    assert_eq!(runs[0]["sourceRevision"], captured);
+    assert_eq!(auto.head(), captured);
+    assert_ne!(auto.selected_batches(), before);
+}
+
+fn modified(path: PathBuf) -> notify::Event {
+    notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Any)).add_path(path)
+}
+
+/// The watcher has accepted the undone edit before the import looks at the head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undone_edit_waiting_at_the_basis_check_keeps_the_import() {
+    if !in_own_process("undone_edit_waiting_at_the_basis_check_keeps_the_import") {
+        return;
+    }
+    import_survives_an_undone_edit(|auto, path, text| {
+        fs::write(&path, text).unwrap();
+        let scheduler = auto.runtime.browser_scheduler().unwrap();
+        assert!(scheduler.submit_watch_event_for_tests(Ok(modified(path))));
+    });
+}
+
+/// The undone edit arrives while the import's drain captures, too late for that drain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undone_edit_arriving_during_the_drain_keeps_the_import() {
+    if !in_own_process("undone_edit_arriving_during_the_drain_keeps_the_import") {
+        return;
+    }
+    import_survives_an_undone_edit(|auto, path, text| {
+        let scheduler = auto.runtime.browser_scheduler().unwrap();
+        assert!(
+            scheduler.set_before_watch_ack_hook_for_tests(move |submit| {
+                fs::write(&path, text).unwrap();
+                submit(modified(path));
+            })
+        );
+    });
 }
 
 /// A schedule that is only waiting out its quiet period holds no lease, so the idle checkout

@@ -967,6 +967,87 @@ fn superseded_and_preempted_are_not_failures() {
     }
 }
 
+/// A run whose head moved is started again after an undone edit brought the head back to the
+/// run's revision, once the usual waits are over, before and after a restart (#2092).
+#[test]
+fn a_changed_head_does_not_block_its_old_revision() {
+    let base = Instant::now();
+    let code = "stale_basis: head revision changed";
+    let ended = run_ended(
+        &serde_json::json!({
+            "runId": "run",
+            "outcome": "stale_basis",
+            "errorCode": code,
+            "sourceRevision": "h1",
+        }),
+        "h1",
+    );
+    let mut s = ready(&[ALPHA], base);
+    let token = activate(&mut s, ALPHA, NOW_MS);
+    s.set_head(head("h2", 2, &[ALPHA]), base);
+    s.apply(tagged(ALPHA, &token, ended), 1, base);
+    s.set_head(head("h1", 3, &[ALPHA]), base + secs(5));
+
+    let seeds = seed_from(&[record(
+        "run",
+        ALPHA,
+        RunOrigin::Auto,
+        NOW_MS,
+        RunState::Failed,
+        Some("stale_basis"),
+        Some(code),
+    )]);
+    let mut restarted = OwnerState::seeded(seeds, NOW_MS, Intervals::default());
+    let fresh = ready(&[ALPHA], base);
+    restarted.first = false;
+    restarted.config = fresh.config;
+    restarted.approvals = fresh.approvals;
+    restarted.set_head(head("rev-run", 3, &[ALPHA]), base + secs(5));
+
+    for s in [&mut s, &mut restarted] {
+        let waiting = at(s, &live(), base, 59);
+        assert_eq!(waiting.action, Action::None, "the minimum interval holds");
+        assert_eq!(waiting.statuses[ALPHA].state, AutoState::Scheduled);
+        assert_eq!(at(s, &live(), base, 60).action, Action::Start(ALPHA.into()));
+    }
+}
+
+/// The same when the owner never read the head that ended the run, because an undo was published
+/// before it looked: the quiet period starts when the run ends, though the minimum interval is
+/// over. An earlier head it did read, and asked the run to stop for, changes nothing.
+#[test]
+fn an_unseen_changed_head_still_waits_for_quiet() {
+    for earlier_head in [false, true] {
+        let base = Instant::now();
+        let mut s = ready(&[ALPHA], base);
+        let token = activate(&mut s, ALPHA, NOW_MS);
+        if earlier_head {
+            s.set_head(head("h2", 2, &[ALPHA]), base + secs(10));
+            assert_eq!(at(&mut s, &live(), base, 10).action, Action::Supersede);
+            s.active.as_mut().unwrap().supersede_requested = true;
+            s.set_head(head("h1", 3, &[ALPHA]), base + secs(11));
+        }
+        let ended = run_ended(
+            &serde_json::json!({
+                "runId": "run",
+                "outcome": "stale_basis",
+                "errorCode": HEAD_CHANGED,
+                "sourceRevision": "h1",
+            }),
+            "h1",
+        );
+        s.apply(tagged(ALPHA, &token, ended), 1, base + secs(210));
+        s.set_head(head("h1", 5, &[ALPHA]), base + secs(211));
+        let waiting = at(&mut s, &live(), base, 219);
+        assert_eq!(waiting.action, Action::None, "the quiet period holds");
+        assert_eq!(waiting.statuses[ALPHA].state, AutoState::Scheduled);
+        assert_eq!(
+            at(&mut s, &live(), base, 220).action,
+            Action::Start(ALPHA.into())
+        );
+    }
+}
+
 #[test]
 fn failure_is_cleared_only_by_an_import() {
     let base = Instant::now();
@@ -1044,9 +1125,15 @@ fn failure_outcomes_follow_sd6() {
         ("cancelled", Some("cancelled"), true),
         ("producer_failed", Some("producer_failed: exit 1"), true),
         ("timed_out", None, true),
+        // The head has already changed; the checkout differing from it is still a failure.
         (
             "stale_basis",
             Some("stale_basis: head revision changed"),
+            false,
+        ),
+        (
+            "stale_basis",
+            Some("stale_basis: the checkout changed during the run"),
             true,
         ),
         // Contention is held, never a failure (owner ruling 2026-11-18, #1216).
@@ -1363,6 +1450,95 @@ fn seed_treats_abandoned_and_superseded_as_not_failures() {
         seed_from(&runs)[ALPHA].failure.as_ref().unwrap().code,
         "cancelled"
     );
+}
+
+/// #2092: a restart knows the failure the running owner knew. A run that neither failed nor
+/// imported keeps an earlier failure, and stays the last start; an import clears it.
+#[test]
+fn a_restart_keeps_the_failure_that_no_later_import_cleared() {
+    let changed = Some(HEAD_CHANGED);
+    let auto = |id: &str, at, state, outcome, code| {
+        record(id, ALPHA, RunOrigin::Auto, at, state, outcome, code)
+    };
+    let head_changed = |id: &str, at| auto(id, at, RunState::Failed, Some("stale_basis"), changed);
+    let failed = |id: &str, at| {
+        auto(
+            id,
+            at,
+            RunState::Failed,
+            Some("producer_failed"),
+            Some("producer_failed: exit 1"),
+        )
+    };
+    let imported = |id: &str, at| auto(id, at, RunState::Done, Some("imported"), None);
+    let superseded = |id: &str, at| {
+        auto(
+            id,
+            at,
+            RunState::Cancelled,
+            Some("cancelled"),
+            Some("cancelled: superseded"),
+        )
+    };
+    let start = NOW_MS - 1000;
+    // Newest first, and the run whose failure still counts.
+    for (runs, kept) in [
+        (vec![head_changed("b", start), failed("a", 700)], Some("a")),
+        (
+            vec![
+                head_changed("d", start),
+                head_changed("c", 900),
+                superseded("b", 800),
+                failed("a", 700),
+            ],
+            Some("a"),
+        ),
+        // The newest failure replaced an older one.
+        (
+            vec![head_changed("c", start), failed("b", 800), failed("a", 700)],
+            Some("b"),
+        ),
+        // An import in between cleared it.
+        (
+            vec![
+                head_changed("c", start),
+                imported("b", 800),
+                failed("a", 700),
+            ],
+            None,
+        ),
+        // The failure's record is no longer retained.
+        (vec![head_changed("c", start), head_changed("b", 800)], None),
+    ] {
+        let base = Instant::now();
+        let ids: Vec<String> = runs.iter().map(|run| run.run_id.clone()).collect();
+        let mut s = OwnerState::seeded(seed_from(&runs), NOW_MS, Intervals::default());
+        s.first = false;
+        s.config = config(&[ALPHA], 10, 60);
+        s.approvals.insert(ALPHA.into(), valid(ALPHA));
+        assert_eq!(s.last_run_id[ALPHA], ids[0]);
+        assert_eq!(s.last_start[ALPHA], start);
+
+        // Back at the revision of the oldest run, with every time long over.
+        let revision = format!("rev-{}", kept.unwrap_or("a"));
+        s.set_head(head(&revision, 1, &[ALPHA]), base);
+        let back = at(&mut s, &live(), base, 3600);
+        // Elsewhere the failure never holds a run back.
+        s.set_head(head("rev-new", 2, &[ALPHA]), base + secs(3600));
+        let elsewhere = at(&mut s, &live(), base, 7200);
+        if kept.is_some() {
+            assert_eq!(back.statuses[ALPHA].state, AutoState::Failed, "{ids:?}");
+            assert_eq!(back.action, Action::None, "{ids:?}");
+        } else {
+            assert_eq!(back.action, Action::Start(ALPHA.into()), "{ids:?}");
+        }
+        assert_ne!(
+            elsewhere.statuses[ALPHA].state,
+            AutoState::Failed,
+            "{ids:?}"
+        );
+        assert_ne!(elsewhere.action, Action::None, "{ids:?}");
+    }
 }
 
 #[test]

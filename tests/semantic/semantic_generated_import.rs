@@ -1183,37 +1183,91 @@ fn generated_import_rejected_when_head_moved() {
     assert_stale(&world, &output, &reply, advanced);
 }
 
-#[test]
-fn generated_import_rejected_when_head_moves_at_cutoff() {
+/// Runs a pickup whose import pauses after its first join, before the watcher drain that
+/// precedes the cutoff; `at_pause` changes the workspace there. The import ends without
+/// joining a head whose native revision differs from the captured one: that join would pause
+/// at the second socket, which fails the test.
+fn pickup_paused_after_join(at_pause: impl FnOnce(&World)) -> (World, IndexPin, Output, Value) {
     let sockets = Builder::new()
-        .prefix("generated-cutoff-")
+        .prefix("generated-joined-")
         .tempdir_in("/tmp")
         .unwrap();
-    let staging = sockets.path().join("stage.sock");
-    let cutoff = sockets.path().join("cutoff.sock");
+    let joined = sockets.path().join("joined.sock");
+    let moved = sockets.path().join("moved.sock");
     let world = world(&[
-        socket_env("TRELLIS_TEST_SEMANTIC_STAGING_SOCKET", &staging),
-        socket_env("TRELLIS_TEST_SEMANTIC_CUTOFF_SOCKET", &cutoff),
+        socket_env("TRELLIS_TEST_SEMANTIC_JOINED_SOCKET", &joined),
+        socket_env("TRELLIS_TEST_SEMANTIC_CUTOFF_SOCKET", &moved),
     ]);
-    let advanced = world.head();
+    let before = world.head();
     let artifact = world.java_artifact(None);
-    let child = world
+    let mut child = world
         .pickup_command(&artifact)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    wait_for(&staging.with_extension("ready"), "the import to stage");
-    edit_rust(&world, "fn u00000() { moved(); }\n");
-    drop(UnixStream::connect(&staging).unwrap());
-    // The first drain published the edit; the retry joined against the moved head and now
-    // waits at the cutoff. A second edit lands there.
-    wait_for(&cutoff.with_extension("ready"), "the cutoff pause");
-    edit_rust(&world, "fn u00000() { moved_again(); }\n");
-    drop(UnixStream::connect(&cutoff).unwrap());
+    wait_for(&joined.with_extension("ready"), "the first join");
+    at_pause(&world);
+    drop(UnixStream::connect(&joined).unwrap());
+    let moved = moved.with_extension("ready");
+    trellis::testing::wait_until("the import to end", || {
+        moved.exists() || child.try_wait().unwrap().is_some()
+    });
+    if moved.exists() {
+        child.kill().unwrap();
+        child.wait().unwrap();
+        panic!("the import joined a head with another native revision");
+    }
     let output = child.wait_with_output().unwrap();
     let reply = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
-    assert_stale(&world, &output, &reply, advanced);
+    (world, before, output, reply)
+}
+
+fn native_revision(world: &World, pin: IndexPin) -> String {
+    world
+        .store
+        .retained_native_snapshot_at(pin)
+        .unwrap()
+        .0
+        .revision
+        .id
+}
+
+/// A head that moves after the join and before publication publishes nothing, and the import
+/// ends without joining the moved head (#2092).
+#[test]
+fn generated_import_rejected_when_head_moves_at_cutoff() {
+    let (world, before, output, reply) = pickup_paused_after_join(|world| {
+        edit_rust(world, "fn u00000() { moved(); }\n");
+    });
+    assert_stale(&world, &output, &reply, before);
+}
+
+/// Only the native revision binds a generated batch: a head that moves to a new pin of the
+/// same revision is joined again and the batch publishes (#2092).
+#[test]
+fn generated_import_follows_a_new_pin_of_the_same_revision() {
+    let (world, before, output, reply) = pickup_paused_after_join(|world| {
+        // Only the modification time changes, which publishes a new pin.
+        let file = fs::File::options()
+            .write(true)
+            .open(world.checkout.root.join("rust/u00000.rs"))
+            .unwrap();
+        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+    });
+    crate::child::assert_cli_success(&output, format_args!("{reply}"));
+    let head = world.head();
+    assert!(
+        head.index_revision >= before.index_revision + 2,
+        "the new pin was published before the batch: {before:?} {head:?}"
+    );
+    assert_eq!(
+        native_revision(&world, head),
+        native_revision(&world, before)
+    );
+    assert_eq!(world.batches(), 1);
+    assert!(complete_documents(&world.store, head, "scip-java") > 0);
 }
 
 #[test]

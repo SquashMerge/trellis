@@ -15,7 +15,7 @@ use super::auto_gate::{self, Gate, Probes};
 use super::detect::DriverCheck;
 use super::profiles::{Stub, Target};
 use super::resident::{ResidentPolicy, Retained};
-use super::run::{AutoCancel, SupersedeToken, test_hook};
+use super::run::{AutoCancel, HEAD_CHANGED, SupersedeToken, test_hook};
 use super::state::{RunOrigin, RunRecord, StateDir, now_millis};
 use crate::model::IndexPin;
 use crate::store::{AutoRunHead, Store};
@@ -141,8 +141,13 @@ pub(crate) enum LaunchOutcome {
 pub(crate) enum AutoOutcome {
     Imported,
     Superseded,
+    /// The head moved while the import could no longer be cancelled (#2092).
+    HeadChanged,
     Preempted,
-    Failed { code: String, basis: String },
+    Failed {
+        code: String,
+        basis: String,
+    },
 }
 
 /// What the newest automatic `run.json` of a producer restores at activation (SD15).
@@ -735,6 +740,16 @@ impl OwnerState {
                         self.last_failure.remove(&producer);
                     }
                     AutoOutcome::Superseded | AutoOutcome::Preempted => {}
+                    AutoOutcome::HeadChanged => {
+                        // An edit undone at once can bring the head back before this owner
+                        // reads it, so the quiet period starts now, not when the owner first
+                        // saw the revision (#2092).
+                        if let Some(head) = &mut self.head
+                            && head.native == active.basis
+                        {
+                            head.seen_at = now;
+                        }
+                    }
                     AutoOutcome::Failed { code, basis } => {
                         self.last_failure
                             .insert(producer.clone(), Failure { code, basis });
@@ -1077,12 +1092,17 @@ fn is_io(error: &anyhow::Error) -> bool {
 }
 
 /// SD6: whether a terminal run that ended `outcome` / `error_code` backs off the next attempt.
-/// Imports, supersession, preemption, root loss, abandonment and contention do not.
+/// Imports, supersession, preemption, root loss, abandonment and contention do not. Nor does a
+/// changed head: the back-off waits for the head to change, and it has, even if it is back at the
+/// run's revision since (#2092).
 pub(crate) fn is_failure(outcome: Option<&str>, error_code: Option<&str>) -> bool {
     let code = error_code.or(outcome).unwrap_or_default();
     let class = code.split(':').next().unwrap_or_default();
     !(outcome == Some("imported")
-        || matches!(code, "cancelled: superseded" | "cancelled: preempted")
+        || matches!(
+            code,
+            "cancelled: superseded" | "cancelled: preempted" | HEAD_CHANGED
+        )
         || matches!(class, "abandoned" | "root_changed")
         || matches!(outcome, Some("abandoned" | "root_changed"))
         || is_contention(code))
@@ -1111,6 +1131,7 @@ pub(crate) fn run_ended(reply: &serde_json::Value, expected: &str) -> LaunchOutc
     let outcome = match error_code.as_deref() {
         _ if outcome.as_deref() == Some("imported") => AutoOutcome::Imported,
         Some("cancelled: superseded") => AutoOutcome::Superseded,
+        Some(HEAD_CHANGED) => AutoOutcome::HeadChanged,
         Some("cancelled: preempted") => AutoOutcome::Preempted,
         Some(code) if is_contention(code) => {
             return LaunchOutcome::Contended {
@@ -1138,8 +1159,14 @@ pub(crate) fn run_ended(reply: &serde_json::Value, expected: &str) -> LaunchOutc
 /// The seed of each producer: its newest automatic run record (§6.6), and the choice between
 /// the server and the batch command from the newest one that has it (#2001). `runs` is newest
 /// first.
+///
+/// The failure is the newest one that no later import cleared, as in the running owner: a run
+/// that neither failed nor imported leaves an earlier failure as it was (#2092). Once retention
+/// has removed that failure's record, a restart knows of none.
 pub(crate) fn seed_from(runs: &[RunRecord]) -> BTreeMap<String, Seed> {
     let mut seeds: BTreeMap<String, Seed> = BTreeMap::new();
+    // Producers whose newest failure or import was met: older records say nothing more about it.
+    let mut settled = BTreeSet::new();
     for record in runs {
         if record.origin != RunOrigin::Auto {
             continue;
@@ -1148,31 +1175,24 @@ pub(crate) fn seed_from(runs: &[RunRecord]) -> BTreeMap<String, Seed> {
             .resident
             .as_deref()
             .map(|note| !super::resident_use::served(note));
-        if let Some(seed) = seeds.get_mut(&record.producer) {
-            seed.fell_back = seed.fell_back.or(fell_back);
-            continue;
-        }
-        let failure = (record.state.is_terminal()
-            && is_failure(record.outcome.as_deref(), record.error_code.as_deref()))
-        .then(|| Failure {
-            code: failure_code(
-                record
-                    .error_code
-                    .as_deref()
-                    .or(record.outcome.as_deref())
-                    .unwrap_or_default(),
-            ),
-            basis: record.source_revision.clone(),
-        });
-        seeds.insert(
-            record.producer.clone(),
-            Seed {
+        let seed = seeds
+            .entry(record.producer.clone())
+            .or_insert_with(|| Seed {
                 run_id: record.run_id.clone(),
                 created_at: record.created_at,
-                failure,
-                fell_back,
-            },
-        );
+                failure: None,
+                fell_back: None,
+            });
+        seed.fell_back = seed.fell_back.or(fell_back);
+        let outcome = record.outcome.as_deref();
+        let failed =
+            record.state.is_terminal() && is_failure(outcome, record.error_code.as_deref());
+        if (failed || outcome == Some("imported")) && settled.insert(&record.producer) && failed {
+            seed.failure = Some(Failure {
+                code: failure_code(record.error_code.as_deref().or(outcome).unwrap_or_default()),
+                basis: record.source_revision.clone(),
+            });
+        }
     }
     seeds
 }
