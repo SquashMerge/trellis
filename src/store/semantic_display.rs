@@ -1372,31 +1372,27 @@ const SITE_COUNTS: &str =
     WHERE c.revision_id=?1 AND c.producer_id=?2 AND c.language=?3 AND c.selected=1
       AND c.state IN ('complete','partial')";
 
+/// The sum of the rows of a [`SITE_COUNTS`] query, each checked before it is added.
 fn read_site_counts(
     db: &Connection,
     sql: &str,
     values: impl rusqlite::Params,
 ) -> Result<SiteCounts> {
-    let row: [f64; 7] = db.prepare_cached(sql)?.query_row(values, |row| {
-        Ok([
-            row.get(0)?,
-            row.get(1)?,
-            row.get(2)?,
-            row.get(3)?,
-            row.get(4)?,
-            row.get(5)?,
-            row.get(6)?,
-        ])
-    })?;
-    let mut counts = [0_u64; 7];
-    for (count, total) in counts.iter_mut().zip(row) {
-        *count = stored_total(total)?;
+    let mut statement = db.prepare_cached(sql)?;
+    let mut rows = statement.query(values)?;
+    let mut sum = SiteCounts::default();
+    while let Some(row) = rows.next()? {
+        let mut counts = [0_u64; 7];
+        for (at, count) in counts.iter_mut().enumerate() {
+            *count = stored_total(row.get(at)?)?;
+        }
+        sum.add(SiteCounts {
+            calls: [counts[0], counts[1]],
+            producer_calls: counts[2],
+            skips: [counts[3], counts[4], counts[5], counts[6]],
+        })?;
     }
-    Ok(SiteCounts {
-        calls: [counts[0], counts[1]],
-        producer_calls: counts[2],
-        skips: [counts[3], counts[4], counts[5], counts[6]],
-    })
+    Ok(sum)
 }
 
 /// A language's site counts over the selected tuples at revision `key`: one row per
@@ -1426,8 +1422,18 @@ fn document_site_counts(
     )
 }
 
+/// Narrows [`SITE_COUNTS`] to the documents that revision `?4` reads as they are at `?1`, one row
+/// each. The order is that of the tuple key, so SQLite does not sort.
+const INHERITED_BY_DOCUMENT: &str = "AND EXISTS(SELECT 1 FROM revision_documents m
+      JOIN semantic_projection_documents d ON d.revision_id=m.revision_id
+        AND d.language=m.language AND d.path=m.path
+      WHERE m.revision_id=?4 AND m.language=c.language AND m.path=c.path
+        AND d.producer_id=c.producer_id AND d.pending=0)
+    GROUP BY c.path";
+
 /// The site counts of all documents of a language that revision `key` reads as they are at its
-/// older `basis`: the sum of their [`document_site_counts`] there (#2065).
+/// older `basis`: the sum of their [`document_site_counts`] there (#2065). One row per document,
+/// so that an invalid count fails even when another document's would make up for it.
 fn inherited_site_counts(
     db: &Connection,
     basis: &str,
@@ -1437,13 +1443,7 @@ fn inherited_site_counts(
 ) -> Result<SiteCounts> {
     read_site_counts(
         db,
-        &format!(
-            "{SITE_COUNTS} AND EXISTS(SELECT 1 FROM revision_documents m
-               JOIN semantic_projection_documents d ON d.revision_id=m.revision_id
-                 AND d.language=m.language AND d.path=m.path
-               WHERE m.revision_id=?4 AND m.language=c.language AND m.path=c.path
-                 AND d.producer_id=c.producer_id AND d.pending=0)"
-        ),
+        &format!("{SITE_COUNTS} {INHERITED_BY_DOCUMENT}"),
         params![basis, producer, language, key],
     )
 }
@@ -4166,6 +4166,111 @@ mod site_tests {
         assert!(
             plan.iter().any(|step| step.contains("SEARCH c USING INDEX")
                 && step.contains("language=? AND path=?")),
+            "{plan:?}"
+        );
+    }
+
+    /// #2065: each document's counts are checked before they are added, so an invalid one fails
+    /// as it does when the documents are read one by one, also when the sum would be valid.
+    #[test]
+    fn an_invalid_inherited_count_fails_whatever_the_others_are() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(CACHE_SCHEMA_V68).unwrap();
+        db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        db.pragma_update(None, "ignore_check_constraints", "ON")
+            .unwrap();
+        // `r` holds `a.rs` and `b.rs`, which `later` reads there; `later` has its own `c.rs`.
+        for (at, revision, path) in [(1, "r", "a.rs"), (2, "r", "b.rs"), (3, "later", "c.rs")] {
+            db.execute("INSERT INTO semantic_payloads(payload_id,producer_id,producer_version,language,path,version_id) VALUES(?1,'p','1','rust',?2,'v')", params![at, path]).unwrap();
+            db.execute("INSERT INTO semantic_coverage VALUES(?1,?2,'p','1','rust',?3,1,1,'partial','x',?1)", params![at, revision, path]).unwrap();
+            db.execute("INSERT INTO semantic_coverage_reasons(payload_id,tuple_id,macro_invocation,attribute_item,macro_definition,other,capped,omitted,captured_diagnostics) VALUES(?1,NULL,0,0,0,0,0,0,0)", [at]).unwrap();
+            db.execute("INSERT INTO revision_documents VALUES('later','rust',?1,?2,1,NULL,NULL,1,1,'complete',NULL,?2,1)", params![path, at]).unwrap();
+            if revision == "r" {
+                db.execute(
+                    "INSERT INTO semantic_projection_documents VALUES('later','p','rust',?1,0)",
+                    [path],
+                )
+                .unwrap();
+            }
+        }
+        let head = || language_site_counts(&db, "later", "p", "rust");
+        let each = || -> Result<SiteCounts> {
+            let mut sum = head()?;
+            for path in ["a.rs", "b.rs"] {
+                sum.add(document_site_counts(&db, "r", "p", "rust", path)?)?;
+            }
+            Ok(sum)
+        };
+        let together = || -> Result<SiteCounts> {
+            let mut sum = head()?;
+            sum.add(inherited_site_counts(&db, "r", "later", "p", "rust")?)?;
+            Ok(sum)
+        };
+        let past = (MAX_SITE_COUNT + 1).to_string();
+        let max = MAX_SITE_COUNT.to_string();
+        for (table, column) in [
+            ("semantic_payloads", "bound_calls"),
+            ("semantic_payloads", "unresolved_calls"),
+            ("semantic_payloads", "producer_calls"),
+            ("semantic_coverage_reasons", "macro_invocation"),
+            ("semantic_coverage_reasons", "attribute_item"),
+            ("semantic_coverage_reasons", "macro_definition"),
+            ("semantic_coverage_reasons", "other"),
+        ] {
+            for (values, valid) in [
+                (["1", "2", "3"], true),
+                (["0", "0", max.as_str()], true),
+                // Two inherited documents that make up for each other.
+                (["-1", "2", "0"], false),
+                (["2", "-1", "0"], false),
+                (["0.5", "0.5", "0"], false),
+                (["'-1'", "2", "0"], false),
+                (["x'2d31'", "2", "0"], false),
+                // An inherited and a fresh one.
+                (["-1", "0", "2"], false),
+                (["2", "0", "-1"], false),
+                (["0.5", "0", "0.5"], false),
+                // Too large alone and together.
+                ([past.as_str(), "-1", "0"], false),
+                ([max.as_str(), "1", "0"], false),
+                ([max.as_str(), "0", "1"], false),
+                // Text that is no number counts as zero in SQLite, in both readings.
+                (["'x'", "2", "0"], true),
+            ] {
+                for (at, value) in (1..).zip(values) {
+                    db.execute(
+                        &format!("UPDATE {table} SET {column}={value} WHERE payload_id=?1"),
+                        [at],
+                    )
+                    .unwrap();
+                }
+                match (each(), together()) {
+                    (Ok(old), Ok(new)) => {
+                        assert!(valid, "{column} {values:?}: {new:?}");
+                        assert_eq!(new, old, "{column} {values:?}");
+                    }
+                    (Err(old), Err(new)) => {
+                        assert!(!valid, "{column} {values:?}: {new:#}");
+                        assert!(new.is::<SelectedIntegrity>(), "{new:#}");
+                        assert_eq!(new.to_string(), old.to_string());
+                    }
+                    (old, new) => panic!("{column} {values:?}: {old:?} became {new:?}"),
+                }
+            }
+            db.execute(&format!("UPDATE {table} SET {column}=0"), [])
+                .unwrap();
+        }
+        let plan: Vec<String> = db
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {SITE_COUNTS} {INHERITED_BY_DOCUMENT}"
+            ))
+            .unwrap()
+            .query_map(params!["r", "p", "rust", "later"], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            !plan.iter().any(|step| step.contains("TEMP B-TREE")),
             "{plan:?}"
         );
     }

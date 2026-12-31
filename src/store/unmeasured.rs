@@ -344,9 +344,9 @@ const KELVIN: &[u8] = "\u{212A}".as_bytes();
 
 /// The first place in `text` that could spell `name` other than byte for byte, under the
 /// language's identifier comparison: any non-ASCII byte for a non-ASCII name, or in Python
-/// (NFKC folds many characters to ASCII); a backslash in Java, JavaScript and TypeScript
-/// (`\u` escapes); in Rust (NFC) the Kelvin sign for a name with a `K`. `fold` also lets a
-/// lowercase `k` count, for the case-insensitive find probe.
+/// (NFKC folds many characters to ASCII); a `\u` escape in Java, JavaScript and TypeScript,
+/// whose identifiers have no other escape (#2080); in Rust (NFC) the Kelvin sign for a name
+/// with a `K`. `fold` also lets a lowercase `k` count, for the case-insensitive find probe.
 fn other_spelling(text: &[u8], language: &str, name: &str, fold: bool) -> Option<usize> {
     let known = matches!(
         language,
@@ -359,9 +359,10 @@ fn other_spelling(text: &[u8], language: &str, name: &str, fold: bool) -> Option
         && name
             .bytes()
             .any(|byte| byte == b'K' || (fold && byte == b'k'));
-    let byte = text
-        .iter()
-        .position(|&byte| (non_ascii && byte >= 0x80) || (escape && byte == b'\\'));
+    let byte = text.iter().enumerate().position(|(at, &byte)| {
+        (non_ascii && byte >= 0x80)
+            || (escape && byte == b'\\' && (!known || text.get(at + 1) == Some(&b'u')))
+    });
     min(
         byte,
         kelvin.then(|| occurrences(text, KELVIN).next()).flatten(),
@@ -3986,6 +3987,33 @@ mod tests {
             first_match(b"KK() Kx()", "rust", true, Probe::Name("K")),
             None
         );
+        // #2080: in Java, JavaScript and TypeScript only a `\u` escape can be part of a name.
+        let foo = [
+            Probe::Name("foo"),
+            Probe::Reference("foo"),
+            Probe::Contains("FOO"),
+        ];
+        for (language, text, at) in [
+            ("typescript", r"/^\/posts(\/my)?/", None),
+            ("typescript", r"'a\nb\\' + `\t${x}\``", None),
+            ("typescript", r"'f\x6fo' \U0066oo", None),
+            ("java", r#"String s = "a\nb";"#, None),
+            // A backslash at the end of the source starts no escape.
+            ("javascript", r"x \", None),
+            ("javascript", r"/\// + foo()", Some(7)),
+            ("typescript", r"/\// + \u0066oo()", Some(7)),
+            ("javascript", r"/\// + f\u{6f}o()", Some(8)),
+            ("java", r"'\n' + \uuu0066oo()", Some(7)),
+            // Java's escaped backslash is a `\u` escape itself.
+            ("java", r"x \u005cu0066oo", Some(2)),
+            // An unknown language could have any escape.
+            ("other", r"x \/", Some(2)),
+        ] {
+            for probe in foo {
+                let found = first_match(text.as_bytes(), language, false, probe);
+                assert_eq!(found, at, "{language} {text} {probe:?}");
+            }
+        }
         // An escaped call to a non-ASCII name is all ASCII: the escape rule still applies.
         assert_eq!(
             first_match(b"x \\u00E9()", "javascript", false, Probe::Name("\u{e9}")),

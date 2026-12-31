@@ -71,6 +71,8 @@ Whether unmeasured source could hold a site is conservative:
   - a backslash in Java, JavaScript and TypeScript (`\u` escapes);
   - in Rust (NFC), the Kelvin sign U+212A for a name with a `K`, the one identifier
     character whose NFC form is ASCII.
+
+  *Amended by [#2080: which backslashes can spell a name](2080-escaped-names.md).*
 - **A call inside a declaration** (outgoing calls, callee graphs): an opaque Rust region
   that overlaps the declaration and holds a `(`, since a Rust call always has one. Any other
   unmeasured region that overlaps it matches.
