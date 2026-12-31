@@ -20,6 +20,16 @@ pub(crate) fn default_workers() -> usize {
         .clamp(1, MAX_WORKERS)
 }
 
+/// The worker count of a step that answers a question while the daemon may be building: half of
+/// the available parallelism, capped the same way.
+pub(crate) fn half_workers() -> usize {
+    half_of(std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
+fn half_of(cores: usize) -> usize {
+    (cores / 2).clamp(1, MAX_WORKERS)
+}
+
 /// Apply `f` to every item on at most `workers` threads. A slot is `None`
 /// only when `cancel` was set before its item started; every started item
 /// runs to completion. With one worker or one item this runs inline.
@@ -249,6 +259,12 @@ impl<R> Drop for ConsumerExit<'_, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_question_takes_at_most_half_the_cores() {
+        let workers = [1, 2, 3, 8, 16, 64].map(half_of);
+        assert_eq!(workers, [1, 1, 1, 4, 8, MAX_WORKERS]);
+    }
 
     /// With two workers, one is held on item 0 until item 2 starts; the
     /// other completes item 1 first. Results still follow input order.

@@ -1182,6 +1182,7 @@ fn rust_regions(regions: Vec<(usize, Vec<u8>)>, path: &str, identity: &Identity)
 /// there could belong to one of them: an untrusted format macro name the document invokes
 /// (`format_untrusted`).
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct Identity {
     untrusted: BTreeSet<Vec<u8>>,
     format_untrusted: bool,
@@ -2865,6 +2866,61 @@ fn read_region_bytes<'b>(
     })
 }
 
+/// The most bytes of text [`know_identities`] holds at once, unless one document alone is larger.
+const IDENTITY_BATCH_BYTES: usize = 4 << 20;
+
+/// Compute the [`Identity`] of each Rust document of `documents`, given as version and length,
+/// that is not known yet, on several threads: the first callers question after a start needs
+/// them all. The texts are read and dropped in batches of at most [`IDENTITY_BATCH_BYTES`].
+/// `check` runs before each batch and after each document. A document whose stored length is
+/// wrong is left to the read that reports it.
+fn know_identities(
+    db: &Connection,
+    facts: &facts::Facts,
+    documents: impl Iterator<Item = (i64, usize)>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    let workers = crate::parallel::half_workers();
+    let mut seen = BTreeSet::new();
+    let mut batch: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut held = 0;
+    let mut blob: Option<rusqlite::blob::Blob<'_>> = None;
+    for (vid, length) in documents {
+        let hash = content_hash(db, vid)?;
+        if length == 0 || facts.knows_identity(&hash) || !seen.insert(hash.clone()) {
+            continue;
+        }
+        if !batch.is_empty() && held + length > IDENTITY_BATCH_BYTES {
+            check()?;
+            facts.identities(&batch, workers, check)?;
+            batch.clear();
+            held = 0;
+        }
+        let handle = match &mut blob {
+            Some(handle) => {
+                handle.reopen(vid)?;
+                handle
+            }
+            None => blob.insert(db.blob_open(
+                rusqlite::MAIN_DB,
+                "document_versions",
+                "source_bytes",
+                vid,
+                true,
+            )?),
+        };
+        if handle.len() != length {
+            continue;
+        }
+        let mut text = vec![0; length];
+        handle.read_at_exact(&mut text, 0)?;
+        held += length;
+        batch.push((hash, text));
+    }
+    check()?;
+    facts.identities(&batch, workers, check)
+}
+
 fn content_hash(db: &Connection, vid: i64) -> Result<String> {
     Ok(db
         .prepare_cached("SELECT content_hash FROM document_versions WHERE vid=?1")?
@@ -3239,7 +3295,7 @@ impl EvidenceResponse {
     /// accepts, in path order, with its unmeasured source. Two grouped reads find the
     /// documents and the recorded gaps of the kept ones; then each document's regions are read
     /// through one reopened blob handle, visited and dropped before the next, so at most one
-    /// document's source is held. `check` runs every [`CHECK_ROWS`] grouped rows and before
+    /// document's source is held, after [`know_identities`] has dropped its batches. `check` runs every [`CHECK_ROWS`] grouped rows and before
     /// each document, so the call's deadline bounds all of it. With `follow`, for name and
     /// reference probes, each `include!` target is read too, within [`IncludeScope`]'s bounds.
     /// With `blockers`, for a probe of Rust names, every [`Blocker`] of the revision is visited
@@ -3344,6 +3400,15 @@ impl EvidenceResponse {
         let mut rest: Vec<_> = rest.into_iter().collect();
         rest.sort_by_cached_key(|(key, _)| order(key));
         let mut rest = rest.into_iter().peekable();
+        know_identities(
+            &self.db,
+            &self.facts,
+            documents
+                .iter()
+                .filter(|(key, ..)| key.language == "rust")
+                .map(|&(_, vid, length, ..)| (vid, length)),
+            &tick,
+        )?;
         let mut blob = None;
         for (key, vid, length, recorded, unread) in documents {
             tick()?;
