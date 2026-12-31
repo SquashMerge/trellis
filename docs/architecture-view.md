@@ -1223,7 +1223,9 @@ an unscoped read and then answers `building`, so it never repeats the build's wo
 
 A build reports its progress as `{phase,completed,total}`. The phases are `reading`,
 `resolving`, `evaluating` and `measuring`. Semantic Read B is part of `resolving`.
-`reading` advances per document; `measuring` may jump over all reused documents in one advance,
+`reading` advances per document. In a full build, `resolving` counts half of a document when it
+is parsed and the other half when its references are resolved (#2100); an incremental build
+reports only the start of this phase. `measuring` may jump over all reused documents in one advance,
 then commits newly measured documents in admitted order. Waits, deadlines, kept errors and
 semantic freshness/current-pin contracts are unchanged.
 

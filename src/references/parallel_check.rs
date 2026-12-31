@@ -7,6 +7,15 @@ pub(crate) struct RequestCheck<'a> {
     callback: Mutex<&'a mut (dyn FnMut() -> Result<()> + Send)>,
     error: Mutex<Option<anyhow::Error>>,
     pub(crate) stopped: AtomicBool,
+    steps: Option<Steps<'a>>,
+}
+
+/// How far a resolution got (#2100). Every document takes two steps: its syntax is parsed, then
+/// its references are resolved.
+struct Steps<'a> {
+    taken: Mutex<usize>,
+    /// Gets the number of documents that the steps so far amount to.
+    report: &'a (dyn Fn(usize) + Sync),
 }
 
 impl<'a> RequestCheck<'a> {
@@ -15,6 +24,38 @@ impl<'a> RequestCheck<'a> {
             callback: Mutex::new(callback),
             error: Mutex::new(None),
             stopped: AtomicBool::new(false),
+            steps: None,
+        }
+    }
+
+    pub(crate) fn reporting(mut self, report: Option<&'a (dyn Fn(usize) + Sync)>) -> Self {
+        self.steps = report.map(|report| Steps {
+            taken: Mutex::new(0),
+            report,
+        });
+        self
+    }
+
+    /// One document was parsed or resolved. The lock covers the report, so the numbers never
+    /// go back.
+    pub(crate) fn step(&self) {
+        if let Some(steps) = &self.steps {
+            let mut taken = steps.taken.lock().unwrap_or_else(|e| e.into_inner());
+            *taken += 1;
+            if taken.is_multiple_of(2) {
+                (steps.report)(*taken / 2);
+            }
+        }
+    }
+
+    /// All `documents` are done, including those that have no references to resolve.
+    pub(crate) fn steps_done(&self, documents: usize) {
+        if let Some(steps) = &self.steps {
+            let mut taken = steps.taken.lock().unwrap_or_else(|e| e.into_inner());
+            if *taken < 2 * documents {
+                *taken = 2 * documents;
+                (steps.report)(documents);
+            }
         }
     }
 

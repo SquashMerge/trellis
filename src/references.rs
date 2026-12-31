@@ -993,7 +993,7 @@ pub fn resolve_all(
     snapshot: &Snapshot,
     check: &mut (impl FnMut() -> Result<()> + Send),
 ) -> Result<ReferenceBase> {
-    Ok(resolve_all_keeping(snapshot, None, check)?.0)
+    Ok(resolve_all_keeping(snapshot, None, None, check)?.0)
 }
 
 /// [`resolve_all`], also keeping its syntax for a later build when `versions` gives each
@@ -1001,9 +1001,10 @@ pub fn resolve_all(
 pub(crate) fn resolve_all_keeping(
     snapshot: &Snapshot,
     versions: Option<&[String]>,
+    progress: Option<&(dyn Fn(usize) + Sync)>,
     check: &mut (impl FnMut() -> Result<()> + Send),
 ) -> Result<(ReferenceBase, Option<incremental::KeptSyntax>)> {
-    let request = parallel_check::RequestCheck::new(check);
+    let request = parallel_check::RequestCheck::new(check).reporting(progress);
     let workers = crate::parallel::default_workers().clamp(1, crate::parallel::MAX_WORKERS);
     let result = resolve_keeping(
         snapshot,
@@ -1103,6 +1104,7 @@ fn resolve_keeping(
         } else {
             syntax_bounds::scan(tree.root_node(), check)?
         };
+        request.step();
         Ok((tree, gap))
     };
     let lanes = lanes(&docs, |_| true);
@@ -1248,6 +1250,7 @@ fn resolve_keeping(
             check,
         )?
     };
+    request.steps_done(docs.len());
     external_packages.validate(&sources)?;
     drop_trees(trees, workers);
     let rust_crates = Arc::new(RustCrates::new(&catalogs, &docs));
@@ -1979,6 +1982,7 @@ fn selected_references(
             );
             sources[source] = Some(Arc::new(found));
             facts[source] = source_facts;
+            request.step();
         }
         catalogs.lazy.clear();
         if let Some((held, _)) = reparse.as_mut() {
