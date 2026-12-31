@@ -115,6 +115,7 @@ mod sequence_read;
 pub mod skipped_config;
 pub(crate) mod skipped_source;
 pub mod source_dir;
+mod source_shapes;
 pub mod sqlite_config;
 pub mod store;
 mod symbol_lookup;

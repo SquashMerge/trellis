@@ -155,7 +155,7 @@ impl JoinFacts for MemoryJoinStore<'_> {
             .bytes_of(document)?
             .context("missing TypeScript source")?;
         let ranges: std::rc::Rc<[_]> =
-            crate::indexer_ts::ambient_ranges(&document.path, &source)?.into();
+            crate::source_shapes::ambient_ranges(&document.path, &source)?.into();
         self.ambient
             .borrow_mut()
             .insert(document.path.clone(), ranges.clone());

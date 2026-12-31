@@ -1286,7 +1286,7 @@ impl JoinFacts for StagedSide<'_> {
             return Ok(ranges.clone());
         }
         let ranges: std::rc::Rc<[_]> =
-            crate::indexer_ts::ambient_ranges(&document.path, group.text.as_bytes())?.into();
+            crate::source_shapes::ambient_ranges(&document.path, group.text.as_bytes())?.into();
         self.charge_reference_work(1 + ranges.len())?;
         Ok(group.ambient.get_or_init(|| ranges).clone())
     }

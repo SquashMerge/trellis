@@ -2,7 +2,7 @@
 //! name.
 use super::super::semantic_display::{CallOf, CallSemantic, CalledAs};
 use super::*;
-use crate::indexer_ts::ClassAround;
+use crate::source_shapes::{ClassAround, classes_around, created_with_new};
 
 /// What the callers of one selected declaration are searched by.
 #[derive(Clone, Debug, Default)]
@@ -157,7 +157,7 @@ impl EvidenceResponse {
             }
             ("java", "constructor") => targets.unsearched = true,
             ("java", "type") => {
-                targets.unsearched = crate::indexer_java::created_with_new(
+                targets.unsearched = created_with_new(
                     source,
                     chosen.name_range.as_ref().map(|name| name.start),
                     check,
@@ -190,7 +190,7 @@ impl EvidenceResponse {
     ) -> Result<()> {
         let beside = self.declarations_beside(chosen, selected)?;
         let name_start = |d: &Declaration| d.name_range.as_ref().map(|name| name.start);
-        let around = crate::indexer_ts::classes_around(
+        let around = classes_around(
             &chosen.document,
             source,
             [chosen]

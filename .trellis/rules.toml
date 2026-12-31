@@ -233,6 +233,7 @@ paths = [
   # Each closure's nearest named function (#1855), which the call graph and storage's
   # outgoing calls go through. Pure over native records.
   "src/closures.rs",
+  "src/source_shapes.rs",
   # The class catalog's composition (S13): the persisted Catalog record, its limits and
   # per-file summaries, the ordered bounded composer, the complete-catalog plan and the fit
   # to the per-document budgets. Pure over model records and evidence_limits. Storage

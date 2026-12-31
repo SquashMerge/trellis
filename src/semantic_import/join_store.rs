@@ -122,7 +122,7 @@ pub(super) trait JoinFacts {
     fn charge_reference_work(&self, _units: usize) -> Result<()> {
         Ok(())
     }
-    /// [`crate::indexer_ts::ambient_ranges`] of a TypeScript document, parsed once.
+    /// [`crate::source_shapes::ambient_ranges`] of a TypeScript document, parsed once.
     fn ambient_ranges(
         &self,
         document: &native::DocumentKey,
