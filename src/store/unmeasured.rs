@@ -2872,9 +2872,10 @@ const IDENTITY_BATCH_BYTES: usize = 4 << 20;
 
 /// Compute the [`Identity`] of each Rust document of `documents`, given as version and length,
 /// that is not known yet, on several threads: the first callers question after a start needs
-/// them all. The texts are read and dropped in batches of at most `limit` bytes.
-/// `check` runs before each batch and after each document. A document whose stored length is
-/// wrong is left to the read that reports it.
+/// them all. The texts are read and dropped in batches of at most `limit` bytes. `check` runs
+/// before each document is looked up or read, before the last batch, and after each identity.
+/// Those are taken in document order, so that check can wait for the slowest one that was
+/// started. A document whose stored length is wrong is left to the read that reports it.
 fn know_identities(
     db: &Connection,
     facts: &facts::Facts,
@@ -2888,12 +2889,12 @@ fn know_identities(
     let mut held = 0;
     let mut blob: Option<rusqlite::blob::Blob<'_>> = None;
     for (vid, length) in documents {
+        check()?;
         let hash = content_hash(db, vid)?;
         if length == 0 || facts.knows_identity(&hash) || !seen.insert(hash.clone()) {
             continue;
         }
         if !batch.is_empty() && held + length > limit {
-            check()?;
             facts.identities(&batch, workers, check)?;
             batch.clear();
             held = 0;
@@ -4354,8 +4355,13 @@ mod tests {
                 .unwrap()
         };
         let listed = ["src/a.rs", "src/b.rs", "src/c.rs"].map(version);
-        // One check before each batch and one after each document.
-        for (limit, batches) in [(IDENTITY_BATCH_BYTES, 1), (listed[0].1 + listed[1].1, 2)] {
+        // One batch, two, and one for each document. The third check is before the third
+        // document while nothing is computed, or after the first document's own batch.
+        for (limit, kept) in [
+            (IDENTITY_BATCH_BYTES, 0),
+            (listed[0].1 + listed[1].1, 0),
+            (1, 1),
+        ] {
             let shared = Arc::new(Mutex::new(facts::Memo::new(facts::MEMO_BYTES)));
             let checks = std::cell::Cell::new(0);
             let know = |facts: &facts::Facts| {
@@ -4368,7 +4374,8 @@ mod tests {
                 shared.lock().unwrap().reads()
             };
             assert_eq!(know(&facts::Facts::new(shared.clone())), 3);
-            assert_eq!(checks.get(), batches + 3);
+            // Before and after each document, and before the last batch.
+            assert_eq!(checks.get(), 7);
             let next = facts::Facts::new(shared.clone());
             assert_eq!(know(&next), 3);
             for ((vid, _), (path, text)) in listed.into_iter().zip(files) {
@@ -4378,6 +4385,22 @@ mod tests {
             }
             let unlisted = content_hash(&read.db, version("src/unlisted.rs").0).unwrap();
             assert!(!next.knows_identity(&unlisted));
+
+            // Out of time at the third check: what was computed is kept.
+            let shared = Arc::new(Mutex::new(facts::Memo::new(facts::MEMO_BYTES)));
+            let checks = std::cell::Cell::new(0);
+            let late = || {
+                checks.set(checks.get() + 1);
+                anyhow::ensure!(checks.get() < 3, "deadline");
+                Ok(())
+            };
+            let first = facts::Facts::new(shared.clone());
+            let ended = know_identities(&read.db, &first, listed.into_iter(), limit, &late);
+            assert!(ended.is_err());
+            assert_eq!(shared.lock().unwrap().reads(), kept);
+            let next = facts::Facts::new(shared.clone());
+            let hash = content_hash(&read.db, listed[0].0).unwrap();
+            assert_eq!(next.knows_identity(&hash), kept == 1);
         }
     }
 
