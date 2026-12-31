@@ -9,6 +9,7 @@
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
+use crate::producer_exec::lowered;
 use crate::producer_run::{STUB, World, entries, import_inputs, marker_lines, reply, stderr};
 use crate::support::{self, state_dir};
 
@@ -322,10 +323,7 @@ fn only_automatic_runs_have_the_lower_priority() {
     };
     assert_eq!(before, after);
     // A daemon that already runs at the lowest priority can't go lower.
-    assert_eq!(
-        auto,
-        (before + 10).min(if cfg!(target_os = "macos") { 20 } else { 19 })
-    );
+    assert_eq!(auto, lowered(before));
 }
 
 #[test]

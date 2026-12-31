@@ -62,14 +62,17 @@ fn lower_priority() {
     }
     // Where Linux groups processes by session (autogroup), a nice value only counts inside its
     // own session, and `setsid` has just made a new one: the session gets the value as well.
-    // Without autogroup the file does not exist.
+    // Linux refuses it when any process has written such a file within the last 100 ms.
     #[cfg(target_os = "linux")]
+    lower_session(c"/proc/self/autogroup");
+}
+
+/// Write the lower priority to a session's `autogroup` file. Without autogroup it does not exist.
+#[cfg(any(target_os = "linux", test))]
+fn lower_session(autogroup: &std::ffi::CStr) {
     // SAFETY: the path is NUL-terminated and the buffer is as long as its length says.
     unsafe {
-        let file = libc::open(
-            c"/proc/self/autogroup".as_ptr(),
-            libc::O_WRONLY | libc::O_CLOEXEC,
-        );
+        let file = libc::open(autogroup.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
         if file >= 0 {
             let value = b"10";
             libc::write(file, value.as_ptr().cast(), value.len());
@@ -767,4 +770,24 @@ pub fn spawn_producer(
             group_status,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    /// #2102: with autogroup, Linux compares sessions first, so the run's own session needs the
+    /// lower priority too. A plain file stands in for the kernel's, which can refuse a write.
+    #[test]
+    fn a_session_gets_the_lower_priority_only_where_the_file_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("autogroup");
+        let name = CString::new(path.to_str().unwrap()).unwrap();
+        lower_session(&name);
+        assert!(!path.exists());
+        fs::write(&path, "").unwrap();
+        lower_session(&name);
+        assert_eq!(fs::read_to_string(&path).unwrap(), LOW_NICE.to_string());
+    }
 }

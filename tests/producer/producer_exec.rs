@@ -421,7 +421,7 @@ fn a_term_ignoring_member_is_killed_and_the_group_proven_empty() {
 }
 
 /// The nice value a low-priority process has when the caller's is `own`.
-fn lowered(own: i32) -> i32 {
+pub(crate) fn lowered(own: i32) -> i32 {
     // The highest nice value: 19 on Linux, 20 on macOS.
     let most = if cfg!(target_os = "macos") { 20 } else { 19 };
     (own + 10).min(most)
@@ -461,36 +461,6 @@ fn a_low_priority_run_lowers_its_whole_group_and_only_that() {
         assert_eq!(values, [expected, expected], "{priority:?}");
     }
     assert_eq!(trellis::process_info::niceness(0), own);
-}
-
-/// #2102: with autogroup, Linux compares sessions first, so the run's own session needs the
-/// lower priority too.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_low_priority_run_lowers_its_session_where_linux_groups_by_session() {
-    if !Path::new("/proc/self/autogroup").exists() {
-        return;
-    }
-    for (priority, expected) in [(Priority::Low, "nice 10"), (Priority::Inherited, "nice 0")] {
-        let run_dir = Run::new();
-        let report = run_dir.path("autogroup");
-        let script = format!(
-            "read -r line < /proc/self/autogroup; echo \"$line\" > '{}'",
-            report.display()
-        );
-        let spec = ProducerSpec {
-            argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
-            priority,
-            ..run_dir.spec(&json!({}))
-        };
-        assert_eq!(run(&spec, &fast()).ending, Ending::Exited);
-        let text = fs::read_to_string(&report).unwrap();
-        // A kernel can have the file and leave sessions ungrouped: then there is nothing to read.
-        if text.trim().is_empty() {
-            return;
-        }
-        assert!(text.trim().ends_with(expected), "{priority:?}: {text}");
-    }
 }
 
 #[test]

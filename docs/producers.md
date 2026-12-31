@@ -108,7 +108,7 @@ Only `enabled = true` is required. Out-of-range values are never clamped: the wh
 - A run starts only when the checkout has been quiet for `quietSecs`, no indexing is pending, no other producer is running, and at least `minIntervalSecs` have passed since the last automatic start.
 - Editing a file during an automatic run cancels it and retries after the later of the next quiet period or `minIntervalSecs` from the cancelled start.
 - A manual `trellis producer run` takes priority over an automatic run that has not reached import.
-- An automatic run's process has a lower CPU priority (`nice` 10), so that other programs go first. A manual run keeps the normal priority. The lower priority doesn't affect the import, memory or disk use.
+- An automatic run's process has a lower CPU priority (`nice` 10), so that other programs go first. A manual run keeps the normal priority. The lower priority is best effort: if the system refuses it, the run continues without it. It doesn't affect the import, memory or disk use.
 - `batteryGate` and `loadGate` are checked at start time only (never interrupting an active run) and re-checked about a minute later. Unknown readings do not block a start.
 - Automatic runs always derive settings from project files and do **not** keep manual overrides such as `--cargo-features`.
 
