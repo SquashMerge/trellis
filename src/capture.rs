@@ -385,6 +385,16 @@ fn nested_package_dirs(root: &Path, sources: &[PathBuf], extensions: &[&str]) ->
         .map(Path::to_path_buf)
         .collect()
 }
+/// Whether a file of this name can be a config input at `path`, relative to the root (#2099).
+pub(crate) fn config_input_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            is_project_config_name(name)
+                || NESTED_CONFIG_INPUTS.iter().any(|(known, _)| *known == name)
+                || path.components().count() == 1 && is_root_input(name)
+        })
+}
 /// A nested config input: a [`NESTED_CONFIG_INPUTS`] name strictly below the root.
 pub(crate) fn nested_config_input(root: &Path, path: &Path) -> bool {
     path.file_name()
@@ -451,7 +461,8 @@ impl PathAdmission {
     }
 }
 
-struct AdmissionRules {
+/// Which paths the walk goes into and admits.
+pub(crate) struct AdmissionRules {
     root: PathBuf,
     /// Per directory, its `.ignore` then its `.gitignore` matcher.
     dirs: HashMap<PathBuf, [ignore::gitignore::Gitignore; 2]>,
@@ -512,6 +523,14 @@ impl IgnoreRules {
 }
 
 impl AdmissionRules {
+    /// Whether the walk would leave out the folder at `path`, relative to the root, once it is in
+    /// its parent folder.
+    pub(crate) fn leaves_out_folder(&self, path: &Path) -> bool {
+        !self
+            .decision(&self.root.join(path), CapturePathKind::Folder)
+            .walked()
+    }
+
     /// Whether `path` is ignored, and whether a whitelist rule names it.
     fn matched(&self, path: &Path, is_dir: bool) -> (bool, bool) {
         let nearest = |kind: usize| {
@@ -1305,23 +1324,42 @@ impl Capture {
     pub(crate) fn physical_root(&self) -> &Path {
         &self.root
     }
-    pub(crate) fn path_qualification(&self) -> PathQualification {
+    /// Each folder the walk went into, the root included, with its device and inode.
+    pub(crate) fn walked_folders(&self) -> impl Iterator<Item = (&Path, (u64, u64))> {
+        self.inventory
+            .iter()
+            .filter(|(_, item)| item.kind == 1)
+            .filter_map(|(path, item)| Some((path.as_path(), identity(item)?)))
+    }
+    /// The rules this capture's walk applied, from its captured ignore files.
+    pub(crate) fn admission_rules(&self) -> AdmissionRules {
         let dirs = self
             .inventory
             .iter()
             .filter(|(_, item)| item.kind == 1)
-            .map(|(dir, _)| {
-                let matchers = [".ignore", ".gitignore"].map(|name| {
-                    let path = dir.join(name);
-                    if self.skipped_inputs.contains(&path) {
-                        ignore::gitignore::Gitignore::empty()
-                    } else {
-                        ignore_matcher(dir, &path, self.bytes(&path).unwrap_or_default())
-                    }
-                });
-                (dir.clone(), matchers)
+            .filter_map(|(dir, _)| {
+                let paths = [".ignore", ".gitignore"].map(|name| dir.join(name));
+                let read = |path: &PathBuf| {
+                    self.bytes(path)
+                        .filter(|_| !self.skipped_inputs.contains(path))
+                };
+                // Most folders have neither file, so no rules of their own.
+                paths.iter().any(|path| read(path).is_some()).then(|| {
+                    let matchers = paths.each_ref().map(|path| {
+                        read(path).map_or_else(ignore::gitignore::Gitignore::empty, |bytes| {
+                            ignore_matcher(dir, path, bytes)
+                        })
+                    });
+                    (dir.clone(), matchers)
+                })
             })
             .collect();
+        AdmissionRules {
+            root: self.root.clone(),
+            dirs,
+        }
+    }
+    pub(crate) fn path_qualification(&self) -> PathQualification {
         let mut skipped = self.skipped_inputs.clone();
         skipped.extend(
             self.files
@@ -1330,10 +1368,7 @@ impl Capture {
                 .map(|file| self.root.join(&file.path)),
         );
         PathQualification {
-            admission: AdmissionRules {
-                root: self.root.clone(),
-                dirs,
-            },
+            admission: self.admission_rules(),
             skipped,
         }
     }

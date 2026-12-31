@@ -2382,12 +2382,13 @@ async fn a_transient_file_under_git_does_not_make_reads_catch_up() {
                 assert_eq!(held.cli_symbols("a", 10).unwrap()["catchingUp"], false);
             }));
         }
-        // A rename that names only its vanished end may have a source at the other.
+        // A rename that names only an end inside the folder: another end elsewhere has its own
+        // event (#2099).
         let unpaired = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
             .add_path(checkout.join(".git/transient"));
         assert!(
             held.hold_worker_with_watch_hint_for_tests(Ok(unpaired), || {
-                assert!(held.catching_up(), "an unpaired rename out of .git");
+                assert!(!held.catching_up(), "an unpaired rename inside .git");
             })
         );
         let gone =

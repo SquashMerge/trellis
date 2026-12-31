@@ -1262,6 +1262,200 @@ fn transient_build_output_during_capture_does_not_hide_concurrent_source() {
     assert!(store.source_at("dist/ignored.js", None).unwrap().is_none());
 }
 
+/// #2099: once a comparison is complete, also one that publishes nothing, writing to an ignored
+/// folder doesn't stop an attempt. A source file does, and so does an ignore file,
+/// after which a file it used to cover is indexed with its newest content.
+#[test]
+fn changes_in_an_ignored_folder_do_not_stop_an_attempt() {
+    use notify::{
+        Event, EventKind,
+        event::{CreateKind, DataChange, ModifyKind},
+    };
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    fs::create_dir(root.join("cache")).unwrap();
+    fs::write(root.join(".gitignore"), "cache/\n").unwrap();
+    fs::write(root.join("cache/kept.js"), "function kept() {}\n").unwrap();
+    fs::write(root.join("a.js"), "function a() {}\n").unwrap();
+    let store = trellis::testing::retry_admission(|| Store::open_for_tests(state.path(), root));
+    let options = IndexOptions::new(root.to_owned());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let owner =
+        index_coordinator::establish_serving_session(&store, Some(&options), &cancel).unwrap();
+    let mut work = WatcherWork::new(&store, &owner, &options).unwrap();
+    work.disable_native_watcher_for_tests();
+    let edit = |path: &str, text: &str| {
+        fs::write(root.join(path), text).unwrap();
+        Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+            .add_path(root.join(path))
+    };
+    // One attempt, during which `change` happens; whether it completed.
+    let mut attempt = |change: &dyn Fn(&trellis::watch::WatchSignals)| {
+        work.reconcile_due_observed(&store, &owner, &options, &cancel, true, |_, watch| {
+            change(watch)
+        })
+        .unwrap()
+    };
+    let head = || store.status().unwrap().revision;
+    let first = head();
+    let noise = |watch: &trellis::watch::WatchSignals| {
+        watch.submit_event(Ok(edit("cache/kept.js", "function kept() { k(); }\n")));
+        fs::write(root.join("cache/new.js"), "function n() {}\n").unwrap();
+        watch.submit_event(Ok(
+            Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("cache/new.js"))
+        ));
+    };
+    assert!(!attempt(&noise), "every change counts before a comparison");
+    assert!(attempt(&|_| {}));
+    assert_eq!(head(), first, "an unchanged comparison");
+
+    edit("a.js", "function b() {}\n");
+    assert!(attempt(&noise));
+    let second = head();
+    assert_ne!(second, first);
+
+    let stopped = |watch: &trellis::watch::WatchSignals| {
+        watch.submit_event(Ok(edit("a.js", "function c() {}\n")));
+    };
+    assert!(!attempt(&stopped));
+    assert_eq!(head(), second);
+    assert!(attempt(&|_| {}));
+
+    let uncovered = |watch: &trellis::watch::WatchSignals| {
+        watch.submit_event(Ok(edit(".gitignore", "")));
+    };
+    assert!(!attempt(&uncovered));
+    let kept = |watch: &trellis::watch::WatchSignals| {
+        watch.submit_event(Ok(edit("cache/kept.js", "function newest() {}\n")));
+    };
+    assert!(!attempt(&kept), "the old rules no longer hold");
+    assert!(attempt(&|_| {}));
+    let (_, file) = store.source_at("cache/kept.js", None).unwrap().unwrap();
+    assert_eq!(file.text, "function newest() {}\n");
+}
+
+/// #2099: a folder created during an attempt, into which something keeps writing, stops
+/// indexing at most once if the ignore rules leave it out. One they let in is indexed.
+#[test]
+fn a_new_left_out_folder_stops_indexing_once() {
+    use notify::{Event, EventKind, event::CreateKind};
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    fs::write(root.join(".gitignore"), "out/\n!.storybook\n").unwrap();
+    fs::write(root.join("a.js"), "function a() {}\n").unwrap();
+    let store = trellis::testing::retry_admission(|| Store::open_for_tests(state.path(), root));
+    let options = IndexOptions::new(root.to_owned());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let owner =
+        index_coordinator::establish_serving_session(&store, Some(&options), &cancel).unwrap();
+    let mut work = WatcherWork::new(&store, &owner, &options).unwrap();
+    work.disable_native_watcher_for_tests();
+    assert!(
+        work.reconcile_due(&store, &owner, &options, &cancel, true)
+            .unwrap()
+    );
+    let files = std::cell::Cell::new(0);
+    for (folder, left_out) in [
+        (".cache", true),
+        ("out", true),
+        (".storybook", false),
+        ("lib", false),
+    ] {
+        fs::write(
+            root.join("a.js"),
+            format!("function a() {{}} // {folder}\n"),
+        )
+        .unwrap();
+        // Every attempt meets one more new file, and the first one the new folder as well.
+        let mut attempt = |writes: bool| {
+            work.reconcile_due_observed(&store, &owner, &options, &cancel, true, |_, watch| {
+                if !writes {
+                    return;
+                }
+                let new = |kind, path: std::path::PathBuf| {
+                    watch.submit_event(Ok(Event::new(EventKind::Create(kind)).add_path(path)));
+                };
+                if !root.join(folder).exists() {
+                    fs::create_dir(root.join(folder)).unwrap();
+                    new(CreateKind::Folder, root.join(folder));
+                }
+                files.set(files.get() + 1);
+                let file = root.join(folder).join(format!("f{}.js", files.get()));
+                fs::write(&file, "function f() {}\n").unwrap();
+                new(CreateKind::File, file);
+            })
+            .unwrap()
+        };
+        assert!(!attempt(true), "{folder}: the folder itself counts");
+        assert_eq!(attempt(true), left_out, "{folder}");
+        if !left_out {
+            assert!(attempt(false), "{folder}");
+        }
+        let (_, source) = store.source_at("a.js", None).unwrap().unwrap();
+        assert!(source.text.contains(folder), "{folder} was not published");
+        let written = format!("{folder}/f{}.js", files.get());
+        assert_eq!(
+            store.source_at(&written, None).unwrap().is_some(),
+            !left_out,
+            "{written}"
+        );
+    }
+}
+
+/// #2099, with the operating system's own events: an edit is published while something keeps
+/// writing new files into a hidden folder. In each attempt the watcher itself has judged such an
+/// event before the attempt goes on.
+#[test]
+fn an_edit_is_published_while_a_hidden_folder_is_written() {
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    fs::create_dir(root.join(".cache")).unwrap();
+    fs::write(root.join("a.js"), "function before() {}\n").unwrap();
+    let store = trellis::testing::retry_admission(|| Store::open_for_tests(state.path(), root));
+    let options = IndexOptions::new(root.to_owned());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let owner =
+        index_coordinator::establish_serving_session(&store, Some(&options), &cancel).unwrap();
+    let mut work = WatcherWork::new(&store, &owner, &options).unwrap();
+    // Late events of the setup above can stop an attempt.
+    trellis::testing::wait_until("the first comparison", || {
+        work.reconcile_due(&store, &owner, &options, &cancel, true)
+            .unwrap()
+    });
+
+    let (judged, events) = std::sync::mpsc::channel();
+    work.report_judged_events_for_tests(judged);
+    fs::write(root.join("a.js"), "function after() {}\n").unwrap();
+    let mut files = 0;
+    trellis::testing::wait_until("the edit is published", || {
+        work.reconcile_due_observed(&store, &owner, &options, &cancel, true, |_, _| {
+            files += 1;
+            let name = format!("f{files}.js");
+            fs::write(root.join(".cache").join(&name), "function f() {}\n").unwrap();
+            loop {
+                let paths = events
+                    .recv_timeout(trellis::testing::HANG_BACKSTOP)
+                    .unwrap();
+                if paths.iter().any(|path| path.ends_with(&name)) {
+                    break;
+                }
+            }
+        })
+        .unwrap();
+        let (_, source) = store.source_at("a.js", None).unwrap().unwrap();
+        source.text.contains("after")
+    });
+    assert!(
+        store
+            .source_at(&format!(".cache/f{files}.js"), None)
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[test]
 fn build_output_filter_preserves_ignore_changes_and_source_renames() {
     use notify::{

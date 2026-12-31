@@ -195,21 +195,17 @@ impl IndexJobCoordinator {
         cancel: &CancelFlag,
         capture: Capture,
         cutoff: impl FnMut() -> Result<()>,
+        mode: &std::sync::Mutex<&'static str>,
     ) -> Result<(IndexPin, PublishPermit)> {
         let diagnostic_incarnation =
             diagnostics_enabled().then(|| self.session.incarnation().to_string());
-        let diagnostic_mode = std::sync::Mutex::new("unknown");
         let pin = self.run_with_capture(
             options,
             cancel,
-            |progress| {
-                if diagnostic_incarnation.is_some() {
-                    match progress.phase.as_str() {
-                        "mode:local" => *diagnostic_mode.lock().unwrap() = "local",
-                        "mode:full" => *diagnostic_mode.lock().unwrap() = "full",
-                        _ => {}
-                    }
-                }
+            |progress| match progress.phase.as_str() {
+                "mode:local" => *mode.lock().unwrap() = "local",
+                "mode:full" => *mode.lock().unwrap() = "full",
+                _ => {}
             },
             |_| {},
             |_, _| {},
@@ -221,7 +217,7 @@ impl IndexJobCoordinator {
             || {},
         )?;
         if let Some(incarnation) = diagnostic_incarnation.as_deref() {
-            let mode = *diagnostic_mode.lock().unwrap();
+            let mode = *mode.lock().unwrap();
             let mut detail = format!(
                 "generation={} revision={} mode={}",
                 pin.index_generation, pin.index_revision, mode
@@ -893,6 +889,16 @@ impl WatcherWork {
         self.watch.submit_event(event);
     }
 
+    /// Learn of each native event once this watcher has counted or dropped it.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn report_judged_events_for_tests(
+        &self,
+        judged: std::sync::mpsc::Sender<Vec<std::path::PathBuf>>,
+    ) {
+        self.watch.report_judged_for_tests(judged);
+    }
+
     /// Model a watcher that lost its event channel without modifying the
     /// workspace capture or publication path. The periodic full inventory
     /// must still discover changes to source and previously absent inputs.
@@ -1128,7 +1134,10 @@ impl WatcherWork {
             "trellis.trigger",
             if periodic { "periodic" } else { "watcher" },
         );
-        let mut unchanged_capture = None;
+        // Unknown until the comparison ends, then `changed` until the update picks one.
+        let index_mode = std::sync::Mutex::new("unknown");
+        let mut unindexed = None;
+        self.watch.begin_attempt(batch.generation);
         // The first post-registration full inventory closes the startup/watch gap.
         // An identical selected capture needs no gratuitous new revision.
         let outcome: Result<PublishPermit> = (|| {
@@ -1152,6 +1161,10 @@ impl WatcherWork {
             // as retry backoff, leaves an armed gate pending.
             self.gate_attempted = true;
             let captured = Capture::admit(options, cancel, &|_| {})?;
+            unindexed = Some(crate::watch::Unindexed::of(
+                &captured,
+                &options.workspace_root,
+            ));
             observe(&captured, &self.watch);
             // Reject a hinted edit before checking the admitted bytes against
             // the selected head, and check again at the publication cutoff.
@@ -1169,7 +1182,7 @@ impl WatcherWork {
             let unchanged = store
                 .selected_capture_unchanged(&captured, session.writer_guard()?, &baseline, cancel)
                 .map_err(|error| store.report_index_failure(error))?;
-            unchanged_capture = Some(unchanged);
+            *index_mode.lock().unwrap() = if unchanged { "unchanged" } else { "changed" };
             if unchanged {
                 cutoff()?;
             } else {
@@ -1181,16 +1194,23 @@ impl WatcherWork {
                     publication,
                 )?;
                 return coordinator
-                    .run_captured_serving(options, cancel, captured, cutoff)
+                    .run_captured_serving(options, cancel, captured, cutoff, &index_mode)
                     .map(|(_, publication)| publication);
             }
             Ok(publication)
         })();
-        if let Some(unchanged) = unchanged_capture {
-            span.label(
-                "trellis.index.mode",
-                if unchanged { "unchanged" } else { "changed" },
-            );
+        let mode = *index_mode.lock().unwrap();
+        if mode != "unknown" {
+            span.label("trellis.index.mode", mode);
+        }
+        if let Err(error) = &outcome
+            && error.is::<CutoffChanged>()
+            && let Some(change) = unindexed
+                .as_ref()
+                .and_then(|unindexed| self.watch.stopped_by(unindexed))
+        {
+            span.label("trellis.index.stopped_by", change.what);
+            span.label("trellis.index.stopped_change", change.how);
         }
         span.outcome(match &outcome {
             Ok(_) => "ok",
@@ -1221,6 +1241,9 @@ impl WatcherWork {
                 if accounted {
                     self.last_accounted_generation = Some(batch.generation);
                     self.last_accounted_pin = witnessed_pin;
+                    if let Some(unindexed) = unindexed {
+                        self.watch.ignore_unindexed(unindexed, batch.generation);
+                    }
                 } else {
                     self.last_accounted_pin = None;
                     // A concurrent event is not part of this selected capture.

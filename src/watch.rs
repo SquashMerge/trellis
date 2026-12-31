@@ -1,5 +1,10 @@
 //! Advisory, bounded filesystem signals for the verified leader's native work stream.
 //! A signal never proves a snapshot: the leader must capture and verify before clearing it.
+mod unindexed;
+
+use unindexed::Filter;
+pub(crate) use unindexed::{ChangeKind, Unindexed};
+
 use notify::{
     Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher,
     event::{AccessKind, AccessMode, MetadataKind, ModifyKind},
@@ -11,7 +16,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        mpsc::{self, Receiver, SyncSender, TryRecvError},
+        mpsc::{self, Receiver, SyncSender},
     },
     time::{Duration, Instant},
 };
@@ -175,8 +180,16 @@ pub struct DirtyBatch {
     pub paths: BTreeSet<PathBuf>,
 }
 
+/// What first raised the generation during an indexing attempt.
+enum StoppedBy {
+    Change(Event),
+    WatcherError,
+    LostEvents,
+}
+
 struct Signal {
     event: notify::Result<Event>,
+    generation: u64,
     received_at: Instant,
 }
 
@@ -341,24 +354,39 @@ fn event_detail(event: &notify::Result<Event>, relevant: bool, classify: Duratio
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only: run once on this thread, between an event's new generation and its place in
+    /// the queue.
+    static PAUSE_ACCEPT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+}
+
 /// Accept an event: bump the generation, queue it, wake the worker. Only short,
-/// non-blocking steps, so a callback may do this under its liveness lock.
+/// non-blocking steps, so a callback may do this under its liveness lock. That lock is held
+/// here, so [`WatchSignals::drain`] never sees one of these steps without the others.
 fn accept(
     sender: &SyncSender<Signal>,
     generation: &AtomicU64,
     overflow: &AtomicBool,
     waker: &std::sync::OnceLock<Waker>,
+    filter: &Filter,
     event: notify::Result<Event>,
 ) {
-    generation.fetch_add(1, Ordering::SeqCst);
+    let generation = generation.fetch_add(1, Ordering::SeqCst) + 1;
+    #[cfg(test)]
+    if let Some(pause) = PAUSE_ACCEPT.take() {
+        pause();
+    }
     if sender
         .try_send(Signal {
             event,
+            generation,
             received_at: Instant::now(),
         })
         .is_err()
     {
         overflow.store(true, Ordering::SeqCst);
+        filter.set(None);
     }
     wake(waker);
 }
@@ -660,6 +688,11 @@ pub struct WatchSignals {
     /// Cleared when the native watcher is released: its callbacks then do
     /// nothing (no health, no events, no wakes).
     live: Arc<std::sync::Mutex<bool>>,
+    /// Drops changes that can't affect the index, while it is on (#2099).
+    filter: Filter,
+    /// The generation the running attempt started from, and what raised it first since.
+    attempt: Option<u64>,
+    stopped_by: Option<StoppedBy>,
     /// The budget this watcher's native slot belongs to.
     budget: Arc<NativeBudget>,
     /// The native callback, for tests to deliver events directly.
@@ -671,9 +704,12 @@ pub struct WatchSignals {
     /// Test-only: run once in this watcher's callback, while classifying.
     #[cfg(test)]
     pause_classify: TestHook,
-    /// Test-only: run once when a release finds a callback holding the lock.
+    /// The paths of each native event, once its effects are complete, dropped events included.
+    #[cfg(feature = "test-support")]
+    judged: Arc<std::sync::OnceLock<mpsc::Sender<Vec<PathBuf>>>>,
+    /// Test-only: run once when a caller finds a callback holding the lock.
     #[cfg(test)]
-    release_waiting: TestHook,
+    ingress_waiting: TestHook,
 }
 
 impl WatchSignals {
@@ -720,6 +756,8 @@ impl WatchSignals {
         let callback_executable = std::env::current_exe().ok();
         let waker = Arc::new(std::sync::OnceLock::new());
         let callback_waker = Arc::clone(&waker);
+        let filter = Filter::default();
+        let callback_filter = filter.clone();
         let epoch = health.begin_epoch();
         let callback_health = Arc::clone(&health);
         let live = Arc::new(std::sync::Mutex::new(true));
@@ -732,6 +770,11 @@ impl WatchSignals {
         let pause_classify: TestHook = Default::default();
         #[cfg(test)]
         let classify_pause = Arc::clone(&pause_classify);
+        #[cfg(feature = "test-support")]
+        let judged_events: Arc<std::sync::OnceLock<mpsc::Sender<Vec<PathBuf>>>> =
+            Default::default();
+        #[cfg(feature = "test-support")]
+        let callback_judged = Arc::clone(&judged_events);
         let callback = Arc::new(move |event: notify::Result<Event>| {
             // Classification may read file metadata: never under the lock.
             #[cfg(test)]
@@ -742,12 +785,21 @@ impl WatchSignals {
                 }
             }
             let classified = Instant::now();
-            let ingress = classify(&event, &callback_root, callback_executable.as_deref());
+            let judged = unindexed::judge(
+                &callback_filter,
+                &event,
+                &callback_root,
+                callback_executable.as_deref(),
+            );
             if crate::diagnostic_markers::diagnostics_enabled() {
                 crate::diagnostic_markers::diagnostic_marker(
                     "-",
                     "watch_event",
-                    &event_detail(&event, ingress != Ingress::Drop, classified.elapsed()),
+                    &event_detail(
+                        &event,
+                        judged.ingress != Ingress::Drop,
+                        classified.elapsed(),
+                    ),
                 );
             }
             // A released watcher has no authority over the checkout. The
@@ -766,7 +818,12 @@ impl WatchSignals {
                     pause();
                 }
             }
-            match ingress {
+            #[cfg(feature = "test-support")]
+            let paths = match &event {
+                Ok(event) => event.paths.clone(),
+                Err(error) => error.paths.clone(),
+            };
+            match judged.settle(&callback_filter) {
                 Ingress::Drop => {}
                 Ingress::Wake => wake(&callback_waker),
                 Ingress::Capture => {
@@ -779,9 +836,14 @@ impl WatchSignals {
                         &callback_generation,
                         &callback_overflow,
                         &callback_waker,
+                        &callback_filter,
                         event,
                     );
                 }
+            }
+            #[cfg(feature = "test-support")]
+            if let Some(judged) = callback_judged.get() {
+                let _ = judged.send(paths);
             }
         });
         // A native watcher first reserves its slot; past the budget none is
@@ -838,6 +900,9 @@ impl WatchSignals {
             epoch,
             waker,
             live,
+            filter,
+            attempt: None,
+            stopped_by: None,
             budget,
             #[cfg(test)]
             callback,
@@ -845,8 +910,10 @@ impl WatchSignals {
             pause_callback,
             #[cfg(test)]
             pause_classify,
+            #[cfg(feature = "test-support")]
+            judged: judged_events,
             #[cfg(test)]
-            release_waiting: Default::default(),
+            ingress_waiting: Default::default(),
         }
     }
 
@@ -854,23 +921,7 @@ impl WatchSignals {
     /// (a callback already past its check finishes first), and its teardown
     /// runs on a reaper (Decision 0009 §§2, 5).
     fn release_native(&mut self) {
-        let mut live = match self.live.try_lock() {
-            Ok(live) => live,
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                // A callback is applying its effects: wait for it.
-                #[cfg(test)]
-                {
-                    let hook = self.release_waiting.lock().unwrap().take();
-                    if let Some(hook) = hook {
-                        hook();
-                    }
-                }
-                self.live
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            }
-        };
+        let mut live = self.lock_ingress();
         *live = false;
         drop(live);
         release_watcher(&self.budget, self.watcher.take());
@@ -890,9 +941,29 @@ impl WatchSignals {
     /// Keep native and synthetic accepted ingress behind the final queue gate
     /// through the durable FIFO claim. Classification happens outside this lock.
     pub(crate) fn lock_ingress(&self) -> std::sync::MutexGuard<'_, bool> {
-        self.live
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        match self.live.try_lock() {
+            Ok(live) => live,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // A callback is applying its effects: wait for it.
+                #[cfg(test)]
+                {
+                    let hook = self.ingress_waiting.lock().unwrap().take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
+                self.live
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            }
+        }
+    }
+
+    /// Send the paths of each native event to `judged` from now on, once it counts or is dropped.
+    #[cfg(feature = "test-support")]
+    pub fn report_judged_for_tests(&self, judged: mpsc::Sender<Vec<PathBuf>>) {
+        let _ = self.judged.set(judged);
     }
 
     pub fn acknowledged_generation(&self) -> u64 {
@@ -944,14 +1015,14 @@ impl WatchSignals {
     /// Feed the same bounded ingress used by notify's actual callback. A
     /// runtime error or a dropped signal forces a full inventory.
     pub fn submit_event(&self, event: notify::Result<Event>) {
-        let ingress = classify(&event, &self.root, self.executable.as_deref());
-        if ingress == Ingress::Drop {
+        let judged = unindexed::judge(&self.filter, &event, &self.root, self.executable.as_deref());
+        if judged.is_noise() {
             return;
         }
         // Fixture ingress uses the callback's claim fence, including
         // after a test disables native delivery. Classification stays outside.
         let _ingress = self.lock_ingress();
-        match ingress {
+        match judged.settle(&self.filter) {
             Ingress::Drop => {}
             Ingress::Wake => wake(&self.waker),
             Ingress::Capture => {
@@ -964,13 +1035,15 @@ impl WatchSignals {
                     &self.generation,
                     &self.overflow,
                     &self.waker,
+                    &self.filter,
                     event,
                 );
             }
         }
     }
 
-    /// Nonblocking, bounded drain: never wait for a continuously active producer.
+    /// Take what is queued now. Waits only for a callback that is applying its short effects,
+    /// never for a continuously active producer.
     /// The caller must drain again before acting on a batch or checking its cutoff.
     pub fn drain(&mut self) -> DirtyBatch {
         // An error this watcher reported may have been dropped as overflow;
@@ -980,28 +1053,38 @@ impl WatchSignals {
         {
             self.fail(reason);
         }
-        for _ in 0..MAX_DIRTY_PATHS {
-            match self.receiver.try_recv() {
-                Ok(Signal { event, received_at }) => match event {
-                    Ok(event) => self.record(&event, received_at),
-                    Err(error) => self.fail(error_reason(&error)),
-                },
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    if !self.degraded {
-                        self.fail(WatcherDegradedReason::Runtime);
-                    }
-                    break;
-                }
+        // Under the lock, so that a new generation comes with the change that raised it, or with
+        // the overflow. No callback can add to the queue meanwhile, so its capacity is the bound.
+        let (signals, overflow, generation) = {
+            let _ingress = self.lock_ingress();
+            (
+                self.receiver.try_iter().collect::<Vec<_>>(),
+                self.overflow.swap(false, Ordering::SeqCst),
+                self.generation.load(Ordering::SeqCst),
+            )
+        };
+        for signal in signals {
+            if self.stopped_by.is_none()
+                && self.attempt.is_some_and(|start| signal.generation > start)
+            {
+                self.stopped_by = Some(match &signal.event {
+                    Ok(event) => StoppedBy::Change(event.clone()),
+                    Err(_) => StoppedBy::WatcherError,
+                });
+            }
+            match signal.event {
+                Ok(event) => self.record(&event, signal.received_at),
+                Err(error) => self.fail(error_reason(&error)),
             }
         }
-        // A bounded drain may leave queued events. Generation checks during
-        // acknowledgment prevent clearing until they are incorporated.
-        if self.overflow.swap(false, Ordering::SeqCst) {
+        if overflow {
             self.pending.full = true;
             self.urgent = true;
+            if self.attempt.is_some() {
+                self.stopped_by.get_or_insert(StoppedBy::LostEvents);
+            }
         }
-        self.pending.generation = self.generation.load(Ordering::SeqCst);
+        self.pending.generation = generation;
         if self.degraded {
             self.pending.full = true;
             self.urgent = true;
@@ -1051,6 +1134,37 @@ impl WatchSignals {
         true
     }
 
+    /// Drop changes that `unindexed` says can't affect the index, from now on. Call it once the
+    /// comparison it comes from is acknowledged at `generation`. A change that arrived since
+    /// keeps the filter as it is: the next comparison brings its own.
+    pub(crate) fn ignore_unindexed(&self, unindexed: Unindexed, generation: u64) {
+        let _ingress = self.lock_ingress();
+        if !self.degraded && self.generation.load(Ordering::SeqCst) == generation {
+            self.filter.set(Some(Arc::new(unindexed)));
+        }
+    }
+
+    /// An indexing attempt starts from `generation`: remember the first change after it.
+    pub(crate) fn begin_attempt(&mut self, generation: u64) {
+        self.attempt = Some(generation);
+        self.stopped_by = None;
+    }
+
+    /// The kind of the first change since the attempt began, as seen from its comparison.
+    pub(crate) fn stopped_by(&self, unindexed: &Unindexed) -> Option<ChangeKind> {
+        Some(match self.stopped_by.as_ref()? {
+            StoppedBy::Change(event) => unindexed.kind(event),
+            StoppedBy::WatcherError => ChangeKind {
+                what: "watcher_error",
+                how: "other",
+            },
+            StoppedBy::LostEvents => ChangeKind {
+                what: "lost_events",
+                how: "other",
+            },
+        })
+    }
+
     fn fail(&mut self, reason: WatcherDegradedReason) {
         if !self.degraded {
             report_degraded(&self.root, reason);
@@ -1072,6 +1186,7 @@ impl WatchSignals {
             return;
         }
         self.generation.fetch_add(1, Ordering::SeqCst);
+        self.filter.set(None);
         self.record(event, Instant::now());
     }
 
@@ -1550,7 +1665,7 @@ mod reaper_tests {
             let _ = resume.recv();
         });
         let (waiting_tx, waiting) = std::sync::mpsc::sync_channel(1);
-        *watched.release_waiting.lock().unwrap() = hook(move || {
+        *watched.ingress_waiting.lock().unwrap() = hook(move || {
             waiting_tx.send(()).unwrap();
         });
         let in_flight = {
@@ -1627,7 +1742,7 @@ mod reaper_tests {
         // Either the release waits on the callback, or it finishes.
         let (outcome_tx, outcome) = std::sync::mpsc::channel();
         let waiting_tx = outcome_tx.clone();
-        *watched.release_waiting.lock().unwrap() = hook(move || {
+        *watched.ingress_waiting.lock().unwrap() = hook(move || {
             let _ = waiting_tx.send("waited");
         });
         let classifying = {
