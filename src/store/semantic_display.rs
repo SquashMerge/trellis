@@ -495,6 +495,8 @@ pub(super) struct SemanticCalls<'a> {
     /// scan. The shortcut decides a call only when every basis its proofs use is in here.
     validated_bases: BTreeSet<(String, String, i64)>,
     /// #2065: the document of the last call. Calls come document by document, so one is enough.
+    /// Its projection also keeps what it looked up for the document's calls, so the memory grows
+    /// with one document, not with the whole list.
     document: Option<CallDocument<'a>>,
     locate: Locate<'a>,
 }
@@ -951,36 +953,84 @@ impl<'a> SemanticCalls<'a> {
     }
 }
 
-pub(super) fn document_projections(
+/// A document that a revision reads from an older one, with the selection and state of its
+/// coverage there, if it has any.
+type ProjectedDocument = (crate::model::DocumentSemanticStatus, Option<(bool, String)>);
+
+/// The documents a revision reads from an older one, by language and path.
+///
+/// This says of each document what [`native_first::semantic_projection_for`] says. #2065: it does
+/// not ask that for each. A producer has one basis at a revision, so the answer depends only on
+/// whether a document is pending and whether it has coverage there: it is asked for the first
+/// document of each kind, and for every document that lacks what an answer needs.
+fn document_projections(
     db: &Connection,
     pin: IndexPin,
     selection: &ProducerSelection,
-) -> Result<Vec<crate::model::DocumentSemanticStatus>> {
+) -> Result<Vec<ProjectedDocument>> {
     let key = semantic_pin_key(pin);
-    let mut statement = db.prepare_cached(
-        "SELECT language,path FROM revision_documents WHERE revision_id=?1 ORDER BY language,path",
-    )?;
-    let mut rows = statement.query([key])?;
+    let languages = db
+        .prepare_cached(
+            "SELECT DISTINCT language FROM revision_documents WHERE revision_id=?1 ORDER BY language",
+        )?
+        .query_map([&key], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
     let mut documents = Vec::new();
-    while let Some(row) = rows.next()? {
-        let language: String = row.get(0)?;
-        let path: String = row.get(1)?;
+    for language in languages {
         let Some(producer) = selection.producer(&language) else {
             continue;
         };
-        if let Some(projection) =
-            native_first::semantic_projection_for(db, pin, producer, &language, &path)?
-        {
-            documents.push(crate::model::DocumentSemanticStatus {
-                producer_id: producer.to_owned(),
-                language,
-                path,
-                projection,
-            });
+        let older: bool = db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM semantic_projection_origins WHERE revision_id=?1 AND producer_id=?2)")?
+            .query_row(params![key, producer], |row| row.get(0))?;
+        if !older {
+            continue;
+        }
+        let mut statement = db.prepare_cached(PROJECTED_DOCUMENTS)?;
+        let mut rows = statement.query(params![key, producer, language])?;
+        let mut answers = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            let coverage = match row.get(2)? {
+                Some(selected) => Some((selected, row.get(3)?)),
+                None => None,
+            };
+            let kind = (row.get::<_, Option<bool>>(1)?, coverage.is_some());
+            let lacks_context: bool = row.get(4)?;
+            if lacks_context || !answers.contains_key(&kind) {
+                let answer =
+                    native_first::semantic_projection_for(db, pin, producer, &language, &path)?;
+                answers.insert(kind, answer);
+            }
+            if let Some(projection) = &answers[&kind] {
+                documents.push((
+                    crate::model::DocumentSemanticStatus {
+                        producer_id: producer.to_owned(),
+                        language: language.clone(),
+                        path,
+                        projection: projection.clone(),
+                    },
+                    coverage,
+                ));
+            }
         }
     }
     Ok(documents)
 }
+
+/// Every document of language `?3` at revision `?1`, in path order: whether producer `?2` has it
+/// pending (null without a disposition), the selection and state of its coverage at the
+/// producer's older basis (null without one), and whether that coverage lacks its context.
+const PROJECTED_DOCUMENTS: &str = "SELECT m.path,d.pending,c.selected,c.state,
+        EXISTS(SELECT 1 FROM semantic_basis WHERE payload_id=c.payload_id)
+          AND NOT EXISTS(SELECT 1 FROM semantic_projection_contexts WHERE payload_id=c.payload_id)
+    FROM revision_documents m
+    LEFT JOIN semantic_projection_documents d ON d.revision_id=m.revision_id
+      AND d.producer_id=?2 AND d.language=m.language AND d.path=m.path
+    LEFT JOIN semantic_projection_origins o ON o.revision_id=m.revision_id AND o.producer_id=?2
+    LEFT JOIN semantic_coverage c ON c.revision_id=o.basis_pin
+      AND c.producer_id=?2 AND c.language=m.language AND c.path=m.path
+    WHERE m.revision_id=?1 AND m.language=?3 ORDER BY m.path";
 
 #[cfg(feature = "test-support")]
 thread_local! {
@@ -1069,7 +1119,7 @@ pub(super) fn status_semantics(
         status.semantic_languages.push(row);
     }
     let selection = select_producers(db, &key, None)?;
-    for document in document_projections(db, status.revision, &selection)? {
+    for (document, _) in document_projections(db, status.revision, &selection)? {
         if let Some(language) = status
             .semantic_languages
             .iter_mut()
@@ -1322,31 +1372,27 @@ const SITE_COUNTS: &str =
     WHERE c.revision_id=?1 AND c.producer_id=?2 AND c.language=?3 AND c.selected=1
       AND c.state IN ('complete','partial')";
 
+/// The sum of the rows of a [`SITE_COUNTS`] query, each checked before it is added.
 fn read_site_counts(
     db: &Connection,
     sql: &str,
     values: impl rusqlite::Params,
 ) -> Result<SiteCounts> {
-    let row: [f64; 7] = db.prepare_cached(sql)?.query_row(values, |row| {
-        Ok([
-            row.get(0)?,
-            row.get(1)?,
-            row.get(2)?,
-            row.get(3)?,
-            row.get(4)?,
-            row.get(5)?,
-            row.get(6)?,
-        ])
-    })?;
-    let mut counts = [0_u64; 7];
-    for (count, total) in counts.iter_mut().zip(row) {
-        *count = stored_total(total)?;
+    let mut statement = db.prepare_cached(sql)?;
+    let mut rows = statement.query(values)?;
+    let mut sum = SiteCounts::default();
+    while let Some(row) = rows.next()? {
+        let mut counts = [0_u64; 7];
+        for (at, count) in counts.iter_mut().enumerate() {
+            *count = stored_total(row.get(at)?)?;
+        }
+        sum.add(SiteCounts {
+            calls: [counts[0], counts[1]],
+            producer_calls: counts[2],
+            skips: [counts[3], counts[4], counts[5], counts[6]],
+        })?;
     }
-    Ok(SiteCounts {
-        calls: [counts[0], counts[1]],
-        producer_calls: counts[2],
-        skips: [counts[3], counts[4], counts[5], counts[6]],
-    })
+    Ok(sum)
 }
 
 /// A language's site counts over the selected tuples at revision `key`: one row per
@@ -1373,6 +1419,32 @@ fn document_site_counts(
         db,
         &format!("{SITE_COUNTS} AND c.path=?4"),
         params![key, producer, language, path],
+    )
+}
+
+/// Narrows [`SITE_COUNTS`] to the documents that revision `?4` reads as they are at `?1`, one row
+/// each. The order is that of the tuple key, so SQLite does not sort.
+const INHERITED_BY_DOCUMENT: &str = "AND EXISTS(SELECT 1 FROM revision_documents m
+      JOIN semantic_projection_documents d ON d.revision_id=m.revision_id
+        AND d.language=m.language AND d.path=m.path
+      WHERE m.revision_id=?4 AND m.language=c.language AND m.path=c.path
+        AND d.producer_id=c.producer_id AND d.pending=0)
+    GROUP BY c.path";
+
+/// The site counts of all documents of a language that revision `key` reads as they are at its
+/// older `basis`: the sum of their [`document_site_counts`] there (#2065). One row per document,
+/// so that an invalid count fails even when another document's would make up for it.
+fn inherited_site_counts(
+    db: &Connection,
+    basis: &str,
+    key: &str,
+    producer: &str,
+    language: &str,
+) -> Result<SiteCounts> {
+    read_site_counts(
+        db,
+        &format!("{SITE_COUNTS} {INHERITED_BY_DOCUMENT}"),
+        params![basis, producer, language, key],
     )
 }
 
@@ -2114,15 +2186,12 @@ impl EvidenceResponse {
             };
         }
         let selection = select_producers(&self.db, &selected.key, None)?;
-        for document in document_projections(&self.db, selected.pin, &selection)? {
+        // The older basis of each language that has one, for its site counts below.
+        let mut bases: [Option<(String, String)>; 5] = Default::default();
+        for (document, coverage) in document_projections(&self.db, selected.pin, &selection)? {
             if let Some(at) = crate::semantic_records::language_order(&document.language) {
                 if document.projection.semantic_status == crate::model::SemanticStatus::OlderBasis {
-                    let basis = semantic_pin_key(document.projection.semantic_basis_pin);
-                    let tuple: Option<(bool,String)> = self.db.query_row(
-                        "SELECT selected,state FROM semantic_coverage WHERE revision_id=?1 AND producer_id=?2 AND language=?3 AND path=?4",
-                        params![basis,document.producer_id,document.language,document.path], |row| Ok((row.get(0)?,row.get(1)?)),
-                    ).optional()?;
-                    let (selected, state) = tuple
+                    let (selected, state) = coverage
                         .context(SelectedIntegrity("missing projected coverage tuple".into()))?;
                     let bucket = match (selected, state.as_str()) {
                         (true, "complete") => Some(1),
@@ -2139,15 +2208,25 @@ impl EvidenceResponse {
                     if tiers[at].freshness != "stale" {
                         tiers[at].freshness = "possiblyStale";
                     }
-                    sites[at].add(document_site_counts(
-                        &self.db,
-                        &basis,
-                        &document.producer_id,
-                        &document.language,
-                        &document.path,
-                    )?)?;
+                    bases[at].get_or_insert_with(|| {
+                        (
+                            semantic_pin_key(document.projection.semantic_basis_pin),
+                            document.producer_id.clone(),
+                        )
+                    });
                 }
                 tiers[at].documents.push(document);
+            }
+        }
+        for ((basis, language), sites) in bases.iter().zip(MCP_LANGUAGES).zip(&mut sites) {
+            if let Some((basis, producer)) = basis {
+                sites.add(inherited_site_counts(
+                    &self.db,
+                    basis,
+                    &selected.key,
+                    producer,
+                    language,
+                )?)?;
             }
         }
         for ((tier, language), sites) in tiers.iter_mut().zip(MCP_LANGUAGES).zip(sites) {
@@ -4046,6 +4125,36 @@ mod site_tests {
             language_site_counts(&db, "r", "q", "rust").unwrap(),
             SiteCounts::default()
         );
+        // #2065: a later revision reads `a.rs` and `b.rs` as they are at `r`; `e.rs` is pending
+        // there, `gone.rs` is not in it and `d.rs` counts nothing.
+        for (path, pending, present) in [
+            ("a.rs", 0, true),
+            ("b.rs", 0, true),
+            ("d.rs", 0, true),
+            ("e.rs", 1, true),
+            ("gone.rs", 0, false),
+        ] {
+            db.execute(
+                "INSERT INTO semantic_projection_documents VALUES('later','p','rust',?1,?2)",
+                params![path, pending],
+            )
+            .unwrap();
+            if present {
+                db.execute("INSERT INTO revision_documents VALUES('later','rust',?1,1,1,NULL,NULL,1,1,'complete',NULL,(SELECT count(*) FROM revision_documents),1)", [path]).unwrap();
+            }
+        }
+        db.execute("INSERT INTO semantic_payloads(payload_id,producer_id,producer_version,language,path,version_id,bound_calls,unresolved_calls) VALUES(6,'p','1','rust','gone.rs','v',13,0)", []).unwrap();
+        db.execute("INSERT INTO semantic_coverage VALUES(6,'r','p','1','rust','gone.rs',1,1,'complete',NULL,6)", []).unwrap();
+        let mut each = SiteCounts::default();
+        for path in ["a.rs", "b.rs", "d.rs"] {
+            each.add(document_site_counts(&db, "r", "p", "rust", path).unwrap())
+                .unwrap();
+        }
+        assert_eq!(each, counts([8, 3], [4, 1, 0, 0]));
+        assert_eq!(
+            inherited_site_counts(&db, "r", "later", "p", "rust").unwrap(),
+            each
+        );
         // One document searches the whole tuple key, never the language's range.
         let plan: Vec<String> = db
             .prepare(&format!("EXPLAIN QUERY PLAN {SITE_COUNTS} AND c.path=?4"))
@@ -4057,6 +4166,111 @@ mod site_tests {
         assert!(
             plan.iter().any(|step| step.contains("SEARCH c USING INDEX")
                 && step.contains("language=? AND path=?")),
+            "{plan:?}"
+        );
+    }
+
+    /// #2065: each document's counts are checked before they are added, so an invalid one fails
+    /// as it does when the documents are read one by one, also when the sum would be valid.
+    #[test]
+    fn an_invalid_inherited_count_fails_whatever_the_others_are() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(CACHE_SCHEMA_V68).unwrap();
+        db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        db.pragma_update(None, "ignore_check_constraints", "ON")
+            .unwrap();
+        // `r` holds `a.rs` and `b.rs`, which `later` reads there; `later` has its own `c.rs`.
+        for (at, revision, path) in [(1, "r", "a.rs"), (2, "r", "b.rs"), (3, "later", "c.rs")] {
+            db.execute("INSERT INTO semantic_payloads(payload_id,producer_id,producer_version,language,path,version_id) VALUES(?1,'p','1','rust',?2,'v')", params![at, path]).unwrap();
+            db.execute("INSERT INTO semantic_coverage VALUES(?1,?2,'p','1','rust',?3,1,1,'partial','x',?1)", params![at, revision, path]).unwrap();
+            db.execute("INSERT INTO semantic_coverage_reasons(payload_id,tuple_id,macro_invocation,attribute_item,macro_definition,other,capped,omitted,captured_diagnostics) VALUES(?1,NULL,0,0,0,0,0,0,0)", [at]).unwrap();
+            db.execute("INSERT INTO revision_documents VALUES('later','rust',?1,?2,1,NULL,NULL,1,1,'complete',NULL,?2,1)", params![path, at]).unwrap();
+            if revision == "r" {
+                db.execute(
+                    "INSERT INTO semantic_projection_documents VALUES('later','p','rust',?1,0)",
+                    [path],
+                )
+                .unwrap();
+            }
+        }
+        let head = || language_site_counts(&db, "later", "p", "rust");
+        let each = || -> Result<SiteCounts> {
+            let mut sum = head()?;
+            for path in ["a.rs", "b.rs"] {
+                sum.add(document_site_counts(&db, "r", "p", "rust", path)?)?;
+            }
+            Ok(sum)
+        };
+        let together = || -> Result<SiteCounts> {
+            let mut sum = head()?;
+            sum.add(inherited_site_counts(&db, "r", "later", "p", "rust")?)?;
+            Ok(sum)
+        };
+        let past = (MAX_SITE_COUNT + 1).to_string();
+        let max = MAX_SITE_COUNT.to_string();
+        for (table, column) in [
+            ("semantic_payloads", "bound_calls"),
+            ("semantic_payloads", "unresolved_calls"),
+            ("semantic_payloads", "producer_calls"),
+            ("semantic_coverage_reasons", "macro_invocation"),
+            ("semantic_coverage_reasons", "attribute_item"),
+            ("semantic_coverage_reasons", "macro_definition"),
+            ("semantic_coverage_reasons", "other"),
+        ] {
+            for (values, valid) in [
+                (["1", "2", "3"], true),
+                (["0", "0", max.as_str()], true),
+                // Two inherited documents that make up for each other.
+                (["-1", "2", "0"], false),
+                (["2", "-1", "0"], false),
+                (["0.5", "0.5", "0"], false),
+                (["'-1'", "2", "0"], false),
+                (["x'2d31'", "2", "0"], false),
+                // An inherited and a fresh one.
+                (["-1", "0", "2"], false),
+                (["2", "0", "-1"], false),
+                (["0.5", "0", "0.5"], false),
+                // Too large alone and together.
+                ([past.as_str(), "-1", "0"], false),
+                ([max.as_str(), "1", "0"], false),
+                ([max.as_str(), "0", "1"], false),
+                // Text that is no number counts as zero in SQLite, in both readings.
+                (["'x'", "2", "0"], true),
+            ] {
+                for (at, value) in (1..).zip(values) {
+                    db.execute(
+                        &format!("UPDATE {table} SET {column}={value} WHERE payload_id=?1"),
+                        [at],
+                    )
+                    .unwrap();
+                }
+                match (each(), together()) {
+                    (Ok(old), Ok(new)) => {
+                        assert!(valid, "{column} {values:?}: {new:?}");
+                        assert_eq!(new, old, "{column} {values:?}");
+                    }
+                    (Err(old), Err(new)) => {
+                        assert!(!valid, "{column} {values:?}: {new:#}");
+                        assert!(new.is::<SelectedIntegrity>(), "{new:#}");
+                        assert_eq!(new.to_string(), old.to_string());
+                    }
+                    (old, new) => panic!("{column} {values:?}: {old:?} became {new:?}"),
+                }
+            }
+            db.execute(&format!("UPDATE {table} SET {column}=0"), [])
+                .unwrap();
+        }
+        let plan: Vec<String> = db
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {SITE_COUNTS} {INHERITED_BY_DOCUMENT}"
+            ))
+            .unwrap()
+            .query_map(params!["r", "p", "rust", "later"], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            !plan.iter().any(|step| step.contains("TEMP B-TREE")),
             "{plan:?}"
         );
     }
@@ -4292,5 +4506,357 @@ mod resident_fallback_tests {
             let error = read(corrupt).unwrap_err();
             assert!(error.is::<SelectedIntegrity>(), "{corrupt}: {error:#}");
         }
+    }
+}
+
+/// #2065: [`document_projections`] against [`native_first::semantic_projection_for`] for each
+/// document.
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    fn pin(revision: u64) -> IndexPin {
+        IndexPin {
+            index_generation: uuid::Uuid::parse_str("11111111-1111-4111-8111-111111111111")
+                .unwrap(),
+            index_revision: revision,
+        }
+    }
+
+    /// Revision 2 reads its documents from revision 1: `a.js` and `d.js` as they are there, `b.js`
+    /// and `c.js` pending, and `more` others.
+    fn fixture(more: i64) -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(CACHE_SCHEMA_V68).unwrap();
+        db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        db.pragma_update(None, "ignore_check_constraints", "ON")
+            .unwrap();
+        db.execute("INSERT INTO semantic_producers VALUES('producer','1','h','semantic','utf8','executable')", []).unwrap();
+        db.execute(
+            "INSERT INTO semantic_producer_languages VALUES('producer','1','javascript',0)",
+            [],
+        )
+        .unwrap();
+        let [old, new] = [1, 2].map(|revision| semantic_pin_key(pin(revision)));
+        for (at, key) in [(1, &old), (2, &new)] {
+            db.execute("INSERT INTO native_revisions VALUES(?1,'source-set','a','a','a',?2,'[]','[]','{}','[]','[]',NULL,'[]',0,'{}','[]',?3)", params![key, format!("native-{at}"), at]).unwrap();
+            db.execute("INSERT INTO semantic_revision_producers(revision_id,id,version,context_mode) VALUES(?1,'producer','1','fullCaptured')", [key]).unwrap();
+        }
+        db.execute(
+            "INSERT INTO semantic_revision_raw_selections VALUES(?1,'producer',1,?1,NULL,NULL,0)",
+            [&new],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO semantic_projection_origins VALUES(?1,'producer',?2)",
+            [&new, &old],
+        )
+        .unwrap();
+        let named = [("a.js", 0), ("b.js", 1), ("c.js", 1), ("d.js", 0)]
+            .map(|(path, pending)| (path.to_owned(), pending));
+        let others = (0..more).map(|at| (format!("more{at}.js"), 0));
+        for (at, (path, pending)) in (1_i64..).zip(named.into_iter().chain(others)) {
+            for key in [&old, &new] {
+                db.execute("INSERT INTO revision_documents VALUES(?1,'javascript',?2,?3,1,NULL,NULL,1,1,'complete',NULL,?3,1)", params![key, path, at]).unwrap();
+            }
+            db.execute("INSERT INTO semantic_coverage VALUES(?1,?2,'producer','1','javascript',?3,1,1,'complete',NULL,?1)", params![at, old, path]).unwrap();
+            db.execute("INSERT INTO semantic_projection_documents VALUES(?1,'producer','javascript',?2,?3)", params![new, path, pending]).unwrap();
+        }
+        db
+    }
+
+    fn selection(producer: &str) -> ProducerSelection {
+        ProducerSelection {
+            explicit: Some((
+                producer.to_owned(),
+                BTreeSet::from(["javascript".to_owned()]),
+            )),
+            defaults: DefaultProducers::default(),
+        }
+    }
+
+    /// The previous reading, document by document, kept as the oracle.
+    fn by_document(db: &Connection, revision: u64, producer: &str) -> Result<Vec<String>> {
+        let paths = db
+            .prepare(
+                "SELECT path FROM revision_documents WHERE revision_id=?1 ORDER BY language,path",
+            )?
+            .query_map([semantic_pin_key(pin(revision))], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(!paths.is_empty());
+        let mut found = Vec::new();
+        for path in paths {
+            let Some(projection) = native_first::semantic_projection_for(
+                db,
+                pin(revision),
+                producer,
+                "javascript",
+                &path,
+            )?
+            else {
+                continue;
+            };
+            let coverage: Option<(bool, String)> = db.query_row(
+                "SELECT selected,state FROM semantic_coverage WHERE revision_id=?1 AND producer_id=?2 AND language='javascript' AND path=?3",
+                params![semantic_pin_key(projection.semantic_basis_pin), producer, path],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?;
+            found.push(format!(
+                "{producer} javascript {path} {projection:?} {coverage:?}"
+            ));
+        }
+        Ok(found)
+    }
+
+    /// How many documents both readings find, or the error that both end with.
+    fn compare(
+        db: &Connection,
+        revision: u64,
+        producer: &str,
+    ) -> std::result::Result<usize, String> {
+        let all = document_projections(db, pin(revision), &selection(producer)).map(|all| {
+            all.iter()
+                .map(|(d, coverage)| {
+                    format!(
+                        "{} {} {} {:?} {coverage:?}",
+                        d.producer_id, d.language, d.path, d.projection
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        match (by_document(db, revision, producer), all) {
+            (Ok(old), Ok(new)) => {
+                assert_eq!(new, old);
+                Ok(new.len())
+            }
+            (Err(old), Err(new)) => {
+                assert!(new.is::<SelectedIntegrity>(), "{new:#}");
+                assert_eq!(new.to_string(), old.to_string());
+                Err(new.to_string())
+            }
+            (old, new) => panic!("{old:?} became {new:?}"),
+        }
+    }
+
+    #[test]
+    fn a_revisions_projections_match_each_documents_own() {
+        const BASIS: &str = "'producer','1','h','h','javascript','s','n','h','h','h','h')";
+        let basis =
+            |payload: i64| format!("INSERT INTO semantic_basis VALUES({payload},{payload},{BASIS}");
+        for (change, expected) in [
+            (String::new(), Ok(4)),
+            ("DELETE FROM semantic_revision_raw_selections".into(), Ok(4)),
+            ("UPDATE semantic_projection_documents SET pending=1-pending".into(), Ok(4)),
+            ("UPDATE semantic_projection_documents SET pending=1".into(), Ok(4)),
+            ("DELETE FROM semantic_coverage WHERE path='a.js'".into(), Ok(4)),
+            ("DELETE FROM semantic_coverage WHERE path='d.js'".into(), Ok(4)),
+            ("DELETE FROM semantic_coverage".into(), Ok(4)),
+            ("UPDATE semantic_coverage SET selected=0,state='omitted',diagnostic='x' WHERE path='d.js'".into(), Ok(4)),
+            ("UPDATE semantic_coverage SET state='partial',diagnostic='x',payload_id=NULL WHERE path='d.js'".into(), Ok(4)),
+            ("DELETE FROM semantic_projection_origins".into(), Ok(0)),
+            ("DELETE FROM semantic_projection_documents WHERE path='a.js'".into(), Err("disposition missing")),
+            ("DELETE FROM semantic_projection_documents WHERE path='d.js'".into(), Err("disposition missing")),
+            ("DELETE FROM native_revisions WHERE id LIKE '%:1'".into(), Err("disposition missing")),
+            ("DELETE FROM semantic_revision_producers WHERE revision_id LIKE '%:1'".into(), Err("producer missing")),
+            (basis(1), Err("association missing")),
+            (basis(3), Err("association missing")),
+            (basis(4), Err("association missing")),
+        ] {
+            let db = fixture(0);
+            assert_eq!(compare(&db, 1, "producer"), Ok(0));
+            if !change.is_empty() {
+                assert!(db.execute(&change, []).unwrap() >= 1, "{change}");
+            }
+            match (compare(&db, 2, "producer"), expected) {
+                (Ok(found), Ok(expected)) => assert_eq!(found, expected, "{change}"),
+                (Err(error), Err(expected)) => assert!(error.contains(expected), "{change}: {error}"),
+                (found, _) => panic!("{change}: {found:?}"),
+            }
+            assert_eq!(compare(&db, 2, "another"), Ok(0), "{change}");
+            // A producer that does not cover the language owes its documents nothing.
+            db.execute("DELETE FROM semantic_producer_languages", []).unwrap();
+            let _ = compare(&db, 2, "producer");
+        }
+        // The first documents lack coverage; the producer is still checked for the last.
+        let db = fixture(0);
+        db.execute("DELETE FROM semantic_coverage WHERE path<>'d.js'", [])
+            .unwrap();
+        db.execute(
+            "DELETE FROM semantic_revision_producers WHERE revision_id LIKE '%:1'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            compare(&db, 2, "producer")
+                .unwrap_err()
+                .contains("producer missing")
+        );
+        // A basis with its context is not missing one.
+        let db = fixture(0);
+        db.execute(&basis(1), []).unwrap();
+        db.execute("INSERT INTO semantic_projection_contexts VALUES(1)", [])
+            .unwrap();
+        assert_eq!(compare(&db, 2, "producer"), Ok(4));
+    }
+
+    /// The finished overview of two languages with a producer each: fresh, and when the revision
+    /// reads its documents from an older one. The status, which reads file by file, has the same
+    /// site counts and documents.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn the_overview_counts_each_language_at_its_own_basis() {
+        use crate::model::SemanticStatus;
+        let js = "function f() { f(); f(); }\n";
+        let files = [
+            ("a.js", js),
+            ("b.js", js),
+            ("c.js", js),
+            ("a.py", "def f():\n    f()\n"),
+            ("b.py", "def f():\n    f()\n"),
+        ]
+        .map(|(path, text)| (path.to_owned(), text.to_owned()));
+        let (_state, workspace, store, older) = mcp_read::find_scope_tests::indexed(&files);
+        std::fs::write(workspace.path().join("c.js"), "function g() {}\n").unwrap();
+        let (pin, _) = crate::index_coordinator::reconcile_workspace(
+            &store,
+            &crate::model::IndexOptions::new(workspace.path().to_owned()),
+            &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            |_| {},
+        )
+        .unwrap();
+        assert_ne!(pin, older);
+        let [older, key] = [older, pin].map(semantic_pin_key);
+        let change = |sql: &[&str]| {
+            let db = store.cache_write().unwrap();
+            db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            for sql in sql {
+                let sql = sql.replace("HEAD", &key).replace("OLD", &older);
+                assert!(db.execute(&sql, []).unwrap() >= 1, "{sql}");
+            }
+            db.pragma_update(None, "foreign_keys", "ON").unwrap();
+        };
+        // By language: producer, tier counts, freshness, bound, unresolved and skipped sites,
+        // and the documents of an older basis.
+        let overview = || {
+            let response = store.evidence_response().unwrap();
+            let tiers = response.mcp_language_tiers().unwrap();
+            let status = response.status().unwrap();
+            [("javascript", "js"), ("python", "py")].map(|(language, producer)| {
+                let at = MCP_LANGUAGES
+                    .iter()
+                    .position(|name| *name == language)
+                    .unwrap();
+                let tier = &tiers[at];
+                let row = status
+                    .semantic_languages
+                    .iter()
+                    .find(|row| row.language == language)
+                    .unwrap();
+                assert_eq!(tier.producer_id.as_deref(), Some(producer));
+                assert_eq!(tier.sites, row.sites, "{language}");
+                assert_eq!(
+                    format!("{:?}", tier.documents),
+                    format!("{:?}", row.documents)
+                );
+                (
+                    tier.counts,
+                    tier.freshness,
+                    [
+                        tier.sites.bound,
+                        tier.sites.unresolved,
+                        tier.sites.opaque_skips.macro_invocation,
+                    ],
+                    tier.documents
+                        .iter()
+                        .map(|d| (d.path.clone(), d.projection.semantic_status))
+                        .collect::<Vec<_>>(),
+                )
+            })
+        };
+        change(&[
+            "INSERT INTO semantic_producers VALUES('js','1',hex(zeroblob(32)),'semantic','utf8','executable'),('py','1',hex(zeroblob(32)),'semantic','utf8','executable')",
+            "INSERT INTO semantic_producer_languages VALUES('js','1','javascript',0),('py','1','python',0)",
+            "INSERT INTO semantic_revision_producers(revision_id,id,version,context_mode) VALUES('HEAD','js','1','fullCaptured'),('HEAD','py','1','fullCaptured')",
+            "INSERT INTO semantic_payloads(payload_id,producer_id,producer_version,language,path,version_id,bound_calls,unresolved_calls) VALUES
+             (1,'js','1','javascript','a.js','v',2,0),(2,'js','1','javascript','b.js','v',1,1),
+             (3,'py','1','python','a.py','v',1,0),(4,'py','1','python','b.py','v',0,1)",
+            "INSERT INTO semantic_coverage VALUES
+             (1,'HEAD','js','1','javascript','a.js',1,1,'complete',NULL,1),
+             (2,'HEAD','js','1','javascript','b.js',1,1,'partial','x',2),
+             (3,'HEAD','js','1','javascript','c.js',1,0,'omitted','x',NULL),
+             (4,'HEAD','py','1','python','a.py',1,1,'complete',NULL,3),
+             (5,'HEAD','py','1','python','b.py',1,1,'complete',NULL,4)",
+            "INSERT INTO semantic_coverage_reasons(payload_id,tuple_id,macro_invocation,attribute_item,macro_definition,other,capped,omitted,captured_diagnostics) VALUES(2,NULL,3,0,0,0,0,0,0)",
+        ]);
+        assert_eq!(
+            overview(),
+            [
+                ([2, 1, 1, 0, 1], "fresh", [3, 1, 3], vec![]),
+                ([2, 2, 0, 0, 0], "fresh", [1, 1, 0], vec![]),
+            ]
+        );
+        // JavaScript's evidence stays at an older revision and `a.js` needs it again. Python's is
+        // current, so it has no older basis.
+        change(&[
+            "INSERT INTO semantic_revision_producers(revision_id,id,version,context_mode) VALUES('OLD','js','1','fullCaptured'),('OLD','py','1','fullCaptured')",
+            "UPDATE semantic_coverage SET revision_id='OLD' WHERE producer_id='js'",
+            "INSERT INTO semantic_projection_origins VALUES('HEAD','js','OLD')",
+            "INSERT INTO semantic_projection_documents VALUES
+             ('HEAD','js','javascript','a.js',1),('HEAD','js','javascript','b.js',0),('HEAD','js','javascript','c.js',0)",
+        ]);
+        let [older, again] = [SemanticStatus::OlderBasis, SemanticStatus::NeedsReimport];
+        let documents = |found: &[(&str, SemanticStatus)]| {
+            found
+                .iter()
+                .map(|(path, status)| ((*path).to_owned(), *status))
+                .collect::<Vec<_>>()
+        };
+        let javascript = (
+            [1, 0, 1, 0, 1],
+            "possiblyStale",
+            [1, 1, 3],
+            documents(&[("a.js", again), ("b.js", older), ("c.js", older)]),
+        );
+        assert_eq!(
+            overview(),
+            [
+                javascript.clone(),
+                ([2, 2, 0, 0, 0], "fresh", [1, 1, 0], vec![]),
+            ]
+        );
+        // Now Python's stays there too, and `b.py` needs it again.
+        change(&[
+            "UPDATE semantic_coverage SET revision_id='OLD' WHERE producer_id='py'",
+            "INSERT INTO semantic_projection_origins VALUES('HEAD','py','OLD')",
+            "INSERT INTO semantic_projection_documents VALUES('HEAD','py','python','a.py',0),('HEAD','py','python','b.py',1)",
+        ]);
+        assert_eq!(
+            overview(),
+            [
+                javascript,
+                (
+                    [1, 1, 0, 0, 0],
+                    "possiblyStale",
+                    [1, 0, 0],
+                    documents(&[("a.py", older), ("b.py", again)]),
+                ),
+            ]
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_revisions_projections_take_no_statement_for_each_document() {
+        let measure = |more: i64| {
+            let db = fixture(more);
+            let (found, ran) = mcp_read::find_scope_tests::statements(&db, || {
+                document_projections(&db, pin(2), &selection("producer")).unwrap()
+            });
+            assert_eq!(found.len() as i64, 4 + more);
+            ran
+        };
+        assert_eq!(measure(0), measure(40));
     }
 }
