@@ -17,6 +17,25 @@ pub const MAX_LINES: usize = 10;
 /// Each kept line is cut to at most this many bytes, on a character boundary.
 pub const MAX_LINE_BYTES: usize = 512;
 
+/// The limits Trellis stops a running producer for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LimitKind {
+    Memory,
+    ArtifactBytes,
+}
+
+impl LimitKind {
+    const ALL: [Self; 2] = [Self::Memory, Self::ArtifactBytes];
+
+    /// The typed reason after `limit_exceeded: `.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Memory => "producer memory",
+            Self::ArtifactBytes => "producer artifact bytes",
+        }
+    }
+}
+
 /// Producers that `node` runs; the test stub stands in for one.
 fn node_launched(producer: &str) -> bool {
     matches!(
@@ -158,4 +177,53 @@ pub fn cli_line(code: &str, failure: &Failure) -> String {
         "producer run failed: {code} ({}, peak RSS {mib} MiB){hint}",
         failure.exit
     )
+}
+
+/// What a run means whose producer succeeded but whose output is over one of Trellis's import
+/// limits (#1747): the producer isn't at fault, and nothing in its own lines says so.
+/// `None` for a limit Trellis stops a running producer for: it can still exit 0 then, which
+/// doesn't say that it finished.
+pub fn import_limit_note(producer: &str, code: &str, failure: &Failure) -> Option<String> {
+    let limit = code.strip_prefix("limit_exceeded: ")?;
+    let stopped = LimitKind::ALL
+        .iter()
+        .any(|kind| limit.starts_with(kind.reason()));
+    (failure.exit == "code 0" && !stopped).then(|| {
+        format!(
+            "{producer} finished, but its output is over one of Trellis's limits: {limit}. This \
+             run stored no type checker evidence. Text search and syntax still work. Please \
+             report the limit at https://github.com/SquashMerge/trellis/issues"
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #2123 review: Trellis can stop a producer over its memory limit in the moment it exits
+    /// with 0. That is no word about its output.
+    #[test]
+    fn only_a_limit_on_the_import_says_that_the_producer_finished() {
+        let failure = Failure {
+            reason: None,
+            exit: "code 0".into(),
+            peak_rss_bytes: 0,
+            stderr_lines: vec![],
+            stdout_lines: vec![],
+        };
+        let note = |code: &str| import_limit_note("scip-java", code, &failure);
+        for code in ["relationships", "candidate facts", "unit expansion"] {
+            let note = note(&format!("limit_exceeded: {code}")).unwrap();
+            assert!(note.contains(&format!("limits: {code}. ")), "{note}");
+        }
+        for code in [
+            "limit_exceeded: producer memory",
+            "limit_exceeded: producer memory over 1 MiB; raise it with --memory-mib",
+            "limit_exceeded: producer artifact bytes",
+            "timed_out",
+        ] {
+            assert_eq!(note(code), None, "{code}");
+        }
+    }
 }

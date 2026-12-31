@@ -923,6 +923,44 @@ fn run_reply_carries_typed_import_error() {
     assert!(only_record_remains(&world.runs_dir().join(run_id)));
 }
 
+/// A producer that succeeded, with output over an import limit (#1747): the error says so, and
+/// what still works. The `producer run failed:` line keeps its form.
+#[test]
+fn an_output_over_an_import_limit_says_what_that_means() {
+    let limits = r#"{"relationships_per_artifact":0}"#;
+    let world = World::with_env(&[], &[("TRELLIS_TEST_SEMANTIC_LIMITS", limits)]);
+    let artifact = world.artifact(|index| {
+        let symbol = &mut index.documents[0].symbols[0];
+        let relationship = scip::types::Relationship {
+            symbol: symbol.symbol.clone(),
+            is_implementation: true,
+            ..Default::default()
+        };
+        symbol.relationships.push(relationship);
+    });
+    world.mode(json!({"emit": artifact}));
+    let output = world.run(&[]);
+    assert!(!output.status.success());
+    let reply = reply(&output);
+    assert_eq!(reply["errorCode"], "limit_exceeded: relationships");
+    assert_eq!(reply["failure"]["exit"], "code 0");
+    let text = stderr(&output);
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("producer run failed:"))
+        .unwrap();
+    assert!(line.ends_with(" MiB)"), "{line}");
+    let note = format!(
+        "limit_exceeded: relationships: producer run failed. {STUB} finished, but its output is \
+         over one of Trellis's limits: relationships. This run stored no type checker evidence."
+    );
+    assert!(text.contains(&note), "{text}");
+
+    // A producer that failed itself gets no such note.
+    world.mode(json!({"exit": 3}));
+    assert!(!stderr(&world.run(&[])).contains("over one of Trellis's limits"));
+}
+
 /// With the group not proven empty, the same artifact is refused by the snapshot preflight's
 /// full admission before anything is queued, with the code the import would report (#624).
 #[test]
