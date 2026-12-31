@@ -1,5 +1,10 @@
 //! Advisory, bounded filesystem signals for the verified leader's native work stream.
 //! A signal never proves a snapshot: the leader must capture and verify before clearing it.
+mod unindexed;
+
+use unindexed::Filter;
+pub(crate) use unindexed::{ChangeKind, Unindexed};
+
 use notify::{
     Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher,
     event::{AccessKind, AccessMode, MetadataKind, ModifyKind},
@@ -175,8 +180,16 @@ pub struct DirtyBatch {
     pub paths: BTreeSet<PathBuf>,
 }
 
+/// What first raised the generation during an indexing attempt.
+enum StoppedBy {
+    Change(Event),
+    WatcherError,
+    LostEvents,
+}
+
 struct Signal {
     event: notify::Result<Event>,
+    generation: u64,
     received_at: Instant,
 }
 
@@ -348,17 +361,20 @@ fn accept(
     generation: &AtomicU64,
     overflow: &AtomicBool,
     waker: &std::sync::OnceLock<Waker>,
+    filter: &Filter,
     event: notify::Result<Event>,
 ) {
-    generation.fetch_add(1, Ordering::SeqCst);
+    let generation = generation.fetch_add(1, Ordering::SeqCst) + 1;
     if sender
         .try_send(Signal {
             event,
+            generation,
             received_at: Instant::now(),
         })
         .is_err()
     {
         overflow.store(true, Ordering::SeqCst);
+        filter.set(None);
     }
     wake(waker);
 }
@@ -660,6 +676,11 @@ pub struct WatchSignals {
     /// Cleared when the native watcher is released: its callbacks then do
     /// nothing (no health, no events, no wakes).
     live: Arc<std::sync::Mutex<bool>>,
+    /// Drops changes that can't affect the index, while it is on (#2099).
+    filter: Filter,
+    /// The generation the running attempt started from, and what raised it first since.
+    attempt: Option<u64>,
+    stopped_by: Option<StoppedBy>,
     /// The budget this watcher's native slot belongs to.
     budget: Arc<NativeBudget>,
     /// The native callback, for tests to deliver events directly.
@@ -720,6 +741,8 @@ impl WatchSignals {
         let callback_executable = std::env::current_exe().ok();
         let waker = Arc::new(std::sync::OnceLock::new());
         let callback_waker = Arc::clone(&waker);
+        let filter = Filter::default();
+        let callback_filter = filter.clone();
         let epoch = health.begin_epoch();
         let callback_health = Arc::clone(&health);
         let live = Arc::new(std::sync::Mutex::new(true));
@@ -742,12 +765,21 @@ impl WatchSignals {
                 }
             }
             let classified = Instant::now();
-            let ingress = classify(&event, &callback_root, callback_executable.as_deref());
+            let judged = unindexed::judge(
+                &callback_filter,
+                &event,
+                &callback_root,
+                callback_executable.as_deref(),
+            );
             if crate::diagnostic_markers::diagnostics_enabled() {
                 crate::diagnostic_markers::diagnostic_marker(
                     "-",
                     "watch_event",
-                    &event_detail(&event, ingress != Ingress::Drop, classified.elapsed()),
+                    &event_detail(
+                        &event,
+                        judged.ingress != Ingress::Drop,
+                        classified.elapsed(),
+                    ),
                 );
             }
             // A released watcher has no authority over the checkout. The
@@ -766,7 +798,7 @@ impl WatchSignals {
                     pause();
                 }
             }
-            match ingress {
+            match judged.settle(&callback_filter, &event) {
                 Ingress::Drop => {}
                 Ingress::Wake => wake(&callback_waker),
                 Ingress::Capture => {
@@ -779,6 +811,7 @@ impl WatchSignals {
                         &callback_generation,
                         &callback_overflow,
                         &callback_waker,
+                        &callback_filter,
                         event,
                     );
                 }
@@ -838,6 +871,9 @@ impl WatchSignals {
             epoch,
             waker,
             live,
+            filter,
+            attempt: None,
+            stopped_by: None,
             budget,
             #[cfg(test)]
             callback,
@@ -944,14 +980,14 @@ impl WatchSignals {
     /// Feed the same bounded ingress used by notify's actual callback. A
     /// runtime error or a dropped signal forces a full inventory.
     pub fn submit_event(&self, event: notify::Result<Event>) {
-        let ingress = classify(&event, &self.root, self.executable.as_deref());
-        if ingress == Ingress::Drop {
+        let judged = unindexed::judge(&self.filter, &event, &self.root, self.executable.as_deref());
+        if judged.is_noise() {
             return;
         }
         // Fixture ingress uses the callback's claim fence, including
         // after a test disables native delivery. Classification stays outside.
         let _ingress = self.lock_ingress();
-        match ingress {
+        match judged.settle(&self.filter, &event) {
             Ingress::Drop => {}
             Ingress::Wake => wake(&self.waker),
             Ingress::Capture => {
@@ -964,6 +1000,7 @@ impl WatchSignals {
                     &self.generation,
                     &self.overflow,
                     &self.waker,
+                    &self.filter,
                     event,
                 );
             }
@@ -982,10 +1019,24 @@ impl WatchSignals {
         }
         for _ in 0..MAX_DIRTY_PATHS {
             match self.receiver.try_recv() {
-                Ok(Signal { event, received_at }) => match event {
-                    Ok(event) => self.record(&event, received_at),
-                    Err(error) => self.fail(error_reason(&error)),
-                },
+                Ok(Signal {
+                    event,
+                    generation,
+                    received_at,
+                }) => {
+                    if self.stopped_by.is_none()
+                        && self.attempt.is_some_and(|start| generation > start)
+                    {
+                        self.stopped_by = Some(match &event {
+                            Ok(event) => StoppedBy::Change(event.clone()),
+                            Err(_) => StoppedBy::WatcherError,
+                        });
+                    }
+                    match event {
+                        Ok(event) => self.record(&event, received_at),
+                        Err(error) => self.fail(error_reason(&error)),
+                    }
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     if !self.degraded {
@@ -1000,6 +1051,9 @@ impl WatchSignals {
         if self.overflow.swap(false, Ordering::SeqCst) {
             self.pending.full = true;
             self.urgent = true;
+            if self.attempt.is_some() {
+                self.stopped_by.get_or_insert(StoppedBy::LostEvents);
+            }
         }
         self.pending.generation = self.generation.load(Ordering::SeqCst);
         if self.degraded {
@@ -1051,6 +1105,37 @@ impl WatchSignals {
         true
     }
 
+    /// Drop changes that `unindexed` says can't affect the index, from now on. Call it once the
+    /// comparison it comes from is acknowledged at `generation`. A change that arrived since
+    /// keeps the filter as it is: the next comparison brings its own.
+    pub(crate) fn ignore_unindexed(&self, unindexed: Unindexed, generation: u64) {
+        let _ingress = self.lock_ingress();
+        if !self.degraded && self.generation.load(Ordering::SeqCst) == generation {
+            self.filter.set(Some(Arc::new(unindexed)));
+        }
+    }
+
+    /// An indexing attempt starts from `generation`: remember the first change after it.
+    pub(crate) fn begin_attempt(&mut self, generation: u64) {
+        self.attempt = Some(generation);
+        self.stopped_by = None;
+    }
+
+    /// The kind of the first change since the attempt began, as seen from its comparison.
+    pub(crate) fn stopped_by(&self, unindexed: &Unindexed) -> Option<ChangeKind> {
+        Some(match self.stopped_by.as_ref()? {
+            StoppedBy::Change(event) => unindexed.kind(event),
+            StoppedBy::WatcherError => ChangeKind {
+                what: "watcher_error",
+                how: "other",
+            },
+            StoppedBy::LostEvents => ChangeKind {
+                what: "lost_events",
+                how: "other",
+            },
+        })
+    }
+
     fn fail(&mut self, reason: WatcherDegradedReason) {
         if !self.degraded {
             report_degraded(&self.root, reason);
@@ -1072,6 +1157,7 @@ impl WatchSignals {
             return;
         }
         self.generation.fetch_add(1, Ordering::SeqCst);
+        self.filter.set(None);
         self.record(event, Instant::now());
     }
 

@@ -385,6 +385,20 @@ fn nested_package_dirs(root: &Path, sources: &[PathBuf], extensions: &[&str]) ->
         .map(Path::to_path_buf)
         .collect()
 }
+/// Whether a file of this name can be a config input somewhere in the checkout. `path` is in
+/// lowercase (#2099).
+pub(crate) fn config_input_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            is_project_config_name(name)
+                || NESTED_CONFIG_INPUTS
+                    .iter()
+                    .any(|(known, _)| known.to_lowercase() == name)
+                || path.components().count() == 1
+                    && root_inputs().any(|known| known.to_lowercase() == name)
+        })
+}
 /// A nested config input: a [`NESTED_CONFIG_INPUTS`] name strictly below the root.
 pub(crate) fn nested_config_input(root: &Path, path: &Path) -> bool {
     path.file_name()
@@ -401,12 +415,13 @@ pub(crate) fn project_config_input(root: &Path, path: &Path) -> bool {
         && path.starts_with(root)
 }
 /// The workspace inventory and its sources, the stamps of ignore files left unread,
-/// and the `tsconfig.<name>.json` files the walk met (#1511).
+/// the `tsconfig.<name>.json` files the walk met (#1511), and the folders it left out (#2099).
 type Walked = (
     BTreeMap<PathBuf, Stamp>,
     Vec<PathBuf>,
     BTreeMap<PathBuf, Stamp>,
     Vec<PathBuf>,
+    BTreeMap<PathBuf, Stamp>,
 );
 
 /// The walk's `.ignore` and `.gitignore` rules (#586). The `ignore` walker reads every ignore
@@ -633,6 +648,8 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
         unread: BTreeMap::new(),
     }));
     let filter_rules = rules.clone();
+    let left_out = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+    let filter_left_out = left_out.clone();
     let mut builder = ignore::WalkBuilder::new(root);
     builder
         .require_git(false)
@@ -654,7 +671,18 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
             };
             let mut rules = filter_rules.lock().unwrap();
             rules.load_parents(e.path());
-            rules.admission.decision(e.path(), kind).walked()
+            let walked = rules.admission.decision(e.path(), kind).walked();
+            if !walked
+                && matches!(kind, CapturePathKind::Folder)
+                && let Ok(Some(item)) = metadata(e.path())
+                && item.kind == 1
+            {
+                filter_left_out
+                    .lock()
+                    .unwrap()
+                    .insert(e.path().to_owned(), item);
+            }
+            walked
         });
     let mut inventory = BTreeMap::new();
     let mut sources = Vec::new();
@@ -722,7 +750,8 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
     }
     let unread = std::mem::take(&mut rules.unread);
     project_configs.sort();
-    Ok((inventory, sources, unread, project_configs))
+    let left_out = std::mem::take(&mut *left_out.lock().unwrap());
+    Ok((inventory, sources, unread, project_configs, left_out))
 }
 
 /// The languages of the sources an index capture of `root` would admit, by the same
@@ -730,7 +759,7 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
 pub fn languages_present(root: &Path) -> Result<BTreeSet<&'static str>> {
     let root = fs::canonicalize(root)?;
     let cancel = CancelFlag::default();
-    let (_, sources, _, _) = walk(
+    let (_, sources, _, _, _) = walk(
         &root,
         crate::skipped_config::CONFIG_INPUT_MAX_BYTES,
         &cancel,
@@ -897,6 +926,8 @@ pub struct Capture {
     root_stamp: Stamp,
     root: PathBuf,
     inventory: BTreeMap<PathBuf, Stamp>,
+    /// The ignored, hidden and always excluded folders the walk met and didn't go into (#2099).
+    left_out: BTreeMap<PathBuf, Stamp>,
     inputs: BTreeMap<PathBuf, Option<Stamp>>,
     pub files: Vec<SourceFile>,
     pub source_operations: BTreeMap<String, SourceOperations>,
@@ -959,7 +990,7 @@ impl Capture {
         let config_cap = options
             .max_config_bytes
             .min(crate::skipped_config::CONFIG_INPUT_MAX_BYTES);
-        let (inventory, sources, unread_ignores, project_configs) =
+        let (inventory, sources, unread_ignores, project_configs, left_out) =
             walk(&root, config_cap, cancel)?;
         ensure!(
             !running_executable.is_some() || !sources.contains(&exe),
@@ -1193,6 +1224,7 @@ impl Capture {
             root_stamp: root_meta,
             root,
             inventory,
+            left_out,
             inputs,
             files,
             source_operations,
@@ -1250,7 +1282,7 @@ impl Capture {
             "workspace root drift"
         );
         check_rules_input_type(&self.root)?;
-        let (inventory, _, unread_ignores, _) = walk(&self.root, self.ignore_cap, cancel)?;
+        let (inventory, _, unread_ignores, _, _) = walk(&self.root, self.ignore_cap, cancel)?;
         if inventory != self.inventory {
             return Err(WorkspaceInventoryDrift.into());
         }
@@ -1304,6 +1336,19 @@ impl Capture {
     }
     pub(crate) fn physical_root(&self) -> &Path {
         &self.root
+    }
+    /// The device and inode of each folder the walk went into, the root included.
+    pub(crate) fn walked_folders(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.inventory
+            .values()
+            .filter(|item| item.kind == 1)
+            .filter_map(identity)
+    }
+    /// Each folder the walk left out, with its device and inode.
+    pub(crate) fn left_out_folders(&self) -> impl Iterator<Item = (&Path, (u64, u64))> {
+        self.left_out
+            .iter()
+            .filter_map(|(path, item)| Some((path.as_path(), identity(item)?)))
     }
     pub(crate) fn path_qualification(&self) -> PathQualification {
         let dirs = self
