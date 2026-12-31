@@ -499,7 +499,9 @@ mod tests {
                 let pending = store.pending_semantic_target().unwrap().is_some();
                 if !edited {
                     // An empty unit puts the next one off by `MAINTENANCE_INTERVAL`.
-                    if state.maintenance_due_at() > Instant::now() + Duration::from_secs(30) {
+                    if state.maintenance_due_at()
+                        > Instant::now() + super::super::MAINTENANCE_INTERVAL / 2
+                    {
                         assert_eq!(units(), 0);
                         worker_now += 2 * super::super::MAINTENANCE_MAX_WAIT;
                         *state.test_worker_now.lock().unwrap() = Some(worker_now);
