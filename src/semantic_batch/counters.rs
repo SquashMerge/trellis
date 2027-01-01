@@ -65,8 +65,9 @@ impl BatchCounters {
     }
 }
 
-/// Lookup work charged by the staged join. One budget serves every attempt of a request, so a
-/// revision-conflict retry cannot spend the limit twice over.
+/// Lookup work charged by the staged join. One budget serves the attempts of a request, so a
+/// revision-conflict retry cannot spend the limit twice over. An attempt that an edit
+/// interrupted is followed by one with a new budget (#2176).
 #[derive(Debug, Clone)]
 pub struct LookupBudget {
     limit: u64,
