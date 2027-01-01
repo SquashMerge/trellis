@@ -3,7 +3,7 @@
 use super::{
     Config, DocumentEvaluation, ExceptionKind, ExplanationGroups, ExternalSelector, RulesBase,
     Targets,
-    apps::{AppScope, LayerMatcher, Scopes, detect_under, effective_apps, validate_apps},
+    apps::{AppScope, LayerMatcher, Scopes, ruled_apps},
     bundle::relocate,
     declarations::package_closure,
     error, glob_matches,
@@ -528,17 +528,14 @@ fn prepare_with_workers(
             .iter()
             .map(|doc| doc.key.path.as_str())
             .collect();
-        let candidates =
-            crate::apps::candidates(&snapshot.manifests, &document_paths, &mut work, check)?;
-        // #1569: absorption and hidden manifests are decided outside in, so the root file's
-        // patterns never judge a manifest a nested app governs.
-        let detected = detect_under(config, &candidates, check)?;
-        (
-            effective_apps(config, detected.apps, &document_paths)?,
-            detected.unread,
-        )
+        ruled_apps(
+            config,
+            &snapshot.manifests,
+            &document_paths,
+            &mut work,
+            check,
+        )?
     };
-    validate_apps(config, &apps.0)?;
     // #1569: the files of a nested app are another scope's, which this file's roles and
     // rules do not select.
     let scopes = Scopes::new(&apps.0);

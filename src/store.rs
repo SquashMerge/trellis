@@ -2711,6 +2711,18 @@ impl EvidenceResponse {
         pin: Option<IndexPin>,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Vec<crate::architecture_inputs::ManifestInput>> {
+        let cargo = |path: &str| path == "Cargo.toml" || path.ends_with("/Cargo.toml");
+        self.manifests_at(pin, &cargo, check)
+    }
+
+    /// The retained build manifests of `pin` whose paths `keep` accepts, bounded as
+    /// [`Self::head_manifests`] bounds the head's.
+    pub(crate) fn manifests_at(
+        &self,
+        pin: Option<IndexPin>,
+        keep: &dyn Fn(&str) -> bool,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Vec<crate::architecture_inputs::ManifestInput>> {
         let selected = self.selected(pin)?;
         check()?;
         let (dependencies, config): (i64, i64) = self.db.query_row(
@@ -2726,8 +2738,7 @@ impl EvidenceResponse {
                 "incompatible_index: invalid retained input length".into(),
             ))?;
         ArchitectureByteLimits::current().check_stored(stored)?;
-        let cargo = |path: &str| path == "Cargo.toml" || path.ends_with("/Cargo.toml");
-        let (manifests, _) = self.retained_manifests(&selected.key, &cargo, check)?;
+        let (manifests, _) = self.retained_manifests(&selected.key, keep, check)?;
         Ok(manifests.into_values().collect())
     }
 

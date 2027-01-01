@@ -33,7 +33,7 @@ pub(crate) use explanation_groups::{ExplanationGroups, GROUP_LIMIT};
 
 pub(crate) use apps::{
     AppAssignment, AppScope, PATH_APPS, UNKNOWN_APP, app_candidates, file_apps, hidden_layer,
-    hidden_layer_paths, path_apps, prompt_apps, unruled_apps,
+    hidden_layer_paths, names_app_or_layer, names_layer, path_apps, prompt_apps, unruled_apps,
 };
 #[cfg(test)]
 use apps::{LayerMatcher, effective_apps, validate_apps};
@@ -525,23 +525,6 @@ impl Config {
             .keys()
             .map(String::as_str)
             .chain(self.nested.layers.keys().map(String::as_str))
-    }
-
-    /// Whether `literal` is an authored app's or layer's name, or ends with `::` and a layer's,
-    /// as a layer is also named after its app.
-    pub(crate) fn may_name_app_or_layer(&self, literal: &str) -> bool {
-        self.apps.iter().any(|app| app.name == literal)
-            || self.nested.files.iter().any(|file| {
-                file.config
-                    .apps
-                    .iter()
-                    .any(|app| file.report(&app.name) == literal)
-            })
-            || self.layer_names().any(|layer| {
-                literal
-                    .strip_suffix(layer)
-                    .is_some_and(|rest| rest.is_empty() || rest.ends_with("::"))
-            })
     }
 
     /// The nested app files this bundle read (#1569, slice 4), in root order.

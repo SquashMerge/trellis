@@ -246,7 +246,7 @@ impl ArchitectureEndpoint {
 /// It owns no connection or lease: the caller retains its original CheckoutEvidence and
 /// uses its normal finish fence. No method builds a core or loads checkout configuration.
 pub struct ArchitectureContext {
-    configuration: ArchitectureConfiguration,
+    configuration: Arc<ArchitectureConfiguration>,
     core: Arc<ArchitectureCore>,
     part: Arc<architecture_core::AppPart>,
     apps: serde_json::Value,
@@ -256,10 +256,11 @@ pub struct ArchitectureContext {
 
 impl ArchitectureContext {
     pub(crate) fn from_published(
-        configuration: ArchitectureConfiguration,
+        configuration: impl Into<Arc<ArchitectureConfiguration>>,
         core: Arc<ArchitectureCore>,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<Self> {
+        let configuration = configuration.into();
         check()?;
         let config = configuration.config.as_ref();
         if core.pin != configuration.pin
@@ -864,6 +865,29 @@ impl EvidenceResponse {
             self.rules_lenient_at(Some(pin))
         };
         Ok(ArchitectureConfiguration { pin, config })
+    }
+
+    /// Whether `literal` names an app or a layer of this admission under `configuration`,
+    /// judged without the core (#2134). `documents` are the admitted revision's.
+    pub(crate) fn names_app_or_layer(
+        &self,
+        configuration: &ArchitectureConfiguration,
+        documents: &[crate::native_records::DocumentKey],
+        literal: &str,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<bool> {
+        let manifests = self.manifests_at(Some(configuration.pin), &|_| true, check)?;
+        let documents = documents
+            .iter()
+            .map(|document| document.path.as_str())
+            .collect();
+        crate::rules::names_app_or_layer(
+            configuration.config(),
+            &manifests,
+            &documents,
+            literal,
+            check,
+        )
     }
 
     /// Core-free governance over an already captured configuration. Composite readers
