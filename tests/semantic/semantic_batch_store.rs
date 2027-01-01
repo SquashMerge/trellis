@@ -7580,7 +7580,7 @@ fn a_read_during_the_prewrite_answers_the_prior_head() {
     // One changed row per pre-write transaction, so the import writes in many of them.
     world
         .store
-        .set_prewrite_limits_for_tests(1, std::time::Duration::ZERO);
+        .set_prewrite_limits_for_tests(1, std::time::Duration::ZERO, u64::MAX);
     let reads = Arc::new(Mutex::new(Vec::new()));
     let (store, seen) = (world.store.clone(), reads.clone());
     world.store.set_batch_prewrite_hook_for_tests(move |stage| {
@@ -7644,7 +7644,7 @@ fn shared_key_claims_are_prewritten_in_claim_ranges() {
     let (world, descriptor) = shared_target_batch(&extra, &[17]);
     world
         .store
-        .set_prewrite_limits_for_tests(1, std::time::Duration::ZERO);
+        .set_prewrite_limits_for_tests(1, std::time::Duration::ZERO, u64::MAX);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (index_db, counts) = (world.index_db.clone(), seen.clone());
     world.store.set_batch_prewrite_hook_for_tests(move |stage| {
@@ -7816,9 +7816,9 @@ fn encoding_a_repeated_basis_once_stores_the_same_rows() {
     assert_eq!(stored[0], stored[1]);
 }
 
-/// #2093: a pre-write transaction commits once it has both enough rows and enough time open.
-/// Either limit alone only moves where transactions end: one batch, written into the same index
-/// under each, stores the same rows, the publishing transaction's included.
+/// #2093: a pre-write transaction commits once it has both enough rows and enough time open, or
+/// the most rows it may have. The limits only move where transactions end: one batch, written
+/// into the same index under each, stores the same rows, the publishing transaction's included.
 #[test]
 fn the_prewrite_limits_decide_only_where_a_transaction_ends() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -7846,16 +7846,18 @@ fn the_prewrite_limits_decide_only_where_a_transaction_ends() {
     let never = Duration::from_secs(24 * 60 * 60);
     let mut stored = Vec::new();
     let mut ended = Vec::new();
-    for (rows, open_at_least) in [
-        (1, Duration::ZERO),
+    for (rows, open_at_least, most_rows) in [
+        (1, Duration::ZERO, u64::MAX),
         // Enough rows, too little time.
-        (1, never),
+        (1, never, u64::MAX),
         // Enough time, too few rows.
-        (u64::MAX, Duration::ZERO),
+        (u64::MAX, Duration::ZERO, u64::MAX),
+        // The most rows, too little time.
+        (1, never, 1),
     ] {
         world
             .store
-            .set_prewrite_limits_for_tests(rows, open_at_least);
+            .set_prewrite_limits_for_tests(rows, open_at_least, most_rows);
         commits.store(0, Ordering::Relaxed);
         let error = world
             .store
@@ -7882,11 +7884,13 @@ fn the_prewrite_limits_decide_only_where_a_transaction_ends() {
         assert!(left.iter().all(|rows| *rows == 0), "{left:?}");
     }
     // With either limit out of reach, only the capture and the raw documents end theirs.
-    assert_eq!(ended[1..], [2, 2], "{ended:?}");
+    assert_eq!(ended[1..3], [2, 2], "{ended:?}");
+    assert_eq!(ended[3], ended[0], "{ended:?}");
     assert!(ended[0] > 4, "{ended:?}");
     assert!(stored[0].len() > 10);
     assert_eq!(stored[0], stored[1]);
     assert_eq!(stored[0], stored[2]);
+    assert_eq!(stored[0], stored[3]);
 }
 
 /// #995: a failure after the pre-write and before the publishing COMMIT leaves the prior head
