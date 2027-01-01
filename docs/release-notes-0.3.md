@@ -12,7 +12,7 @@ Trellis shows which calls to a function are proven, says when a list has gaps, a
 - **Callers and uses in one list.** You see which calls are proven, which ones aren't, and where else the function, type or constant is used. Searching for the exact name of a function already shows its first callers.
 - **Lists that say what they miss.** The callers and callees of a function are `complete`, `listed` or `gaps`, with the reason.
 - **Rules for a change, not only for the whole repository.** You can check a patch before you apply it, and let Trellis check each agent turn.
-- **Evidence that follows your edits.** If you turn it on, Trellis keeps the type checkers running and can start to update call targets two seconds after you stop editing.
+- **Evidence that follows your edits.** If you turn it on, Trellis keeps the type checkers running and starts to update call targets soon after you stop editing.
 - **Less waiting:** [Git status, questions about another worktree, and imports are faster](#faster).
 
 **The upgrade needs some work:** the old MCP tools are gone, Python and Java need new type checkers, and type checker evidence has to be created again. Follow the steps below.
@@ -40,7 +40,7 @@ Trellis shows which calls to a function are proven, says when a list has gaps, a
    - **Without automatic runs:** run each producer [once by hand](producers.md#running-a-producer).
    - **With automatic runs:** a run that is still approved starts by itself, later if the machine is busy or on battery. Python and Java need one run by hand first, because their type checker changed. So does any producer that `trellis producer status` shows as `needsApproval`.
 
-6. **Check your architecture rules,** if you have any, with `trellis rules check`. Wait until the type checkers from step 5 have finished: without them, rules about calls can't be judged. The result can change without a change in your code:
+6. **Check your architecture rules,** if you have any, with `trellis rules check`. If you have `[[rules]]` entries, wait until the type checkers from step 5 have finished. Without them, those rules say `unknown`. The result can change without a change in your code:
    - A rule whose `id` starts with `$` is now an error. Rename it.
    - A Cargo workspace nested inside the repository is now normally an app of its own, and the layers in the root rules file then no longer cover it. See [Several apps](rules-guide.md#several-apps).
    - A `[[rules]]` entry about calls now also counts calls inside closures and unnamed functions. A forbidden call that was missed before can now be reported.
@@ -79,16 +79,16 @@ Each call also needs `schemaVersion: 1`. The [MCP tools reference](mcp-tools.md)
 
 - **Proven calls come first.** A call is proven if current type checker evidence says that it goes to exactly this function. The others say what is known: another body may run, the evidence is out of date, or there is no target.
 - **`complete`, `listed`, or `gaps`.** Every page says how the whole list of calls stands, and why.
-  - `complete`: every call in the list is proven, and Trellis found no gap in the files it searched. This is only about calls by the function's name, not about its other uses.
-  - `listed`: Trellis found no gap, but something is still open, for example a call without a proven target.
+  - `complete`: every call in the list is proven, and Trellis found no gap. For callers, this covers calls by the function's name, not its other uses. For callees, it covers the calls inside the function. If one goes to an interface or trait, it stays open which implementation runs.
+  - `listed`: something is still open, for example a call without a proven target, or a macro that could hide a call.
   - `gaps`: calls or uses may be missing, or there was nothing to search. The answer says what to check, and names files where it can.
 
   Even `complete` [doesn't prove that a function is unused](known-limitations.md#what-complete-leaves-out).
-- **Other uses too.** The callers also show where a function is imported or passed as a value. You can ask for the uses of a type, field, constant or module in the same way; their list is never `complete`. This needs type checker evidence.
+- **Other uses too.** The list of callers also shows where a function is imported or passed as a value. You can ask for the uses of a type, field, constant or module in the same way. Their list is never `complete`, except for a JavaScript or TypeScript constant that holds a function. This needs type checker evidence.
 <!-- OPEN, #2174 (#2172), only if merged: add to the bullet above: "`references` of a symbol gives the same list." -->
 - **First callers in a search.** If `trellis_search` finds exactly one function, method or constructor with the name, the answer can show its first lines of code and up to eight callers. If the callers take too long or don't fit, it says that they were left out.
 - **Exact names.** A search for one word lists only the declarations with exactly that name, if there are any. For similar code, use `match: "meaning"`.
-- **After an edit,** uses in other files stay listed, marked as possibly out of date. Uses in the edited file can be missing until the type checker has run again. The answer warns if it knows of such a use, or of an edit that isn't in the index yet.
+- **After an edit,** uses in unchanged files can stay listed, marked as possibly out of date. Some uses, above all in the edited file, can be missing until the type checker has run again. The answer warns if it knows of such a use, or of an edit that isn't in the index yet.
 - **More calls found.**
   - **JavaScript and TypeScript:** calls between the two languages, `new X()` for the constructor of `X`, and plain calls to a `const` that holds a function, which can now be proven. `.jsx` files are indexed.
   - **TypeScript workspaces:** packages with their own `tsconfig.json` can get type checker evidence too, if there is one at the root. In Yarn workspaces with `nodeLinker: node-modules`, many calls from one package into another can now get a target.
@@ -112,7 +112,7 @@ Each call also needs `schemaVersion: 1`. The [MCP tools reference](mcp-tools.md)
 
 - **Resident servers.** Trellis can keep `rust-analyzer`, `pyrefly`, `scip-typescript`, or `scip-java` running between edits, and import only what changed. This is off by default and uses memory while it runs. See [Resident servers](producers.md#resident-servers).
 - **Not for every project.** Java needs Gradle and a trusted run. A TypeScript project still runs in full each time if its root `tsconfig.json` has `references`, or if it uses the workspace support described above.
-- **When a run starts.** With a resident server, two seconds after your last edit is the earliest. Other limits can delay it, such as the time since the last run, a busy machine, or battery power.
+- **When a run starts.** With a resident server, a run waits by default until you haven't edited for two seconds. Other limits can delay it, such as the time since the last run, a busy machine, or battery power.
 - **Your own programs go first.** Trellis gives the type checker of an automatic run a lower CPU priority.
 - **Edits are handled sooner.** Updating the evidence after an edit now goes before cleaning up old data. An edit during an import ends it early if its result can no longer be used. With automatic runs turned on, a new one is then planned.
 - **Large imports.** One type checker output may have 4,000,000 relationships between symbols instead of 20,000. Above the old limit, the whole import was refused, for example in large Java projects.
