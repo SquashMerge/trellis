@@ -918,6 +918,13 @@ fn a_late_answer_names_paths_only_where_they_narrow() {
         (NAME, json!({"kind":"symbol"}), true),
         (NAME, json!({}), true),
         (NAME, json!({"kind":"file"}), false),
+        (
+            NAME,
+            json!({"kind":"file","aspects":["structure","callers"]}),
+            false,
+        ),
+        (NAME, json!({"kind":"endpoint","aspects":["callers"]}), true),
+        (NAME, json!({"kind":"endpoint"}), false),
         (NAME, json!({"aspects":["callees"]}), false),
         (
             NAME,

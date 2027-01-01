@@ -1396,12 +1396,6 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                             });
                         }
                         envelope = tools::failure_for(id, code, &error);
-                        // A busy index has this code too, but a smaller question won't free it.
-                        if error.to_string().starts_with("deadline_exceeded:")
-                            && explore::paths_would_narrow(&name, arguments.as_ref())
-                        {
-                            explore::name_paths(&mut envelope);
-                        }
                     }
                 }
             }
@@ -2780,7 +2774,8 @@ impl<W: std::io::Write> Connection<W> {
 }
 
 /// A call's `deadline_exceeded` answer, in the resolved shape once read admission sampled
-/// its root.
+/// its root. It can't tell a long read from an index that stayed busy, or from a call that had
+/// nothing to read, so it names `paths` for all of them (#2143).
 fn deadline_answer(call: &InFlight) -> serde_json::Value {
     let envelope = match &*call.resolved.lock().unwrap() {
         Some((root, catching_up)) => {

@@ -7128,8 +7128,8 @@ async fn a_callers_question_out_of_time_says_that_paths_narrows_it() {
     assert_eq!(envelope["error"]["retryable"], true, "{reply}");
     assert_eq!(
         envelope["error"]["message"],
-        "Deadline exceeded. For callers of a widely used name, ask one folder at a time with \
-         `paths`, for example `paths: [\"src/**\"]`",
+        "Deadline exceeded. For callers of a widely used name, ask one folder at a time, for \
+         example `aspects: [\"callers\"], paths: [\"src/**\"]`",
         "{reply}"
     );
     drop(reader);

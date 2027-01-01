@@ -203,18 +203,23 @@ pub(super) fn paths_would_narrow(tool: &str, args: Option<&Value>) -> bool {
         return false;
     };
     let items = |field: &str| args[field].as_array().filter(|items| !items.is_empty());
+    let kind = args["kind"].as_str();
     let callers = match items("aspects") {
-        Some(aspects) => aspects.iter().any(|aspect| aspect == "callers"),
-        None => args["kind"].as_str().is_none_or(|kind| kind == "symbol"),
+        Some(aspects) => {
+            aspects.iter().any(|aspect| aspect == "callers")
+                && kind.is_none_or(|kind| applicable(kind, "callers", true))
+        }
+        None => kind.is_none_or(|kind| kind == "symbol"),
     };
     callers && items("paths").is_none()
 }
 
-/// Adds to a `deadline_exceeded` failure how to ask for less.
+/// Adds to a `deadline_exceeded` failure how to ask for less. It names `aspects` too, because
+/// `paths` also limits the other sections, such as the function's own declaration.
 pub(super) fn name_paths(envelope: &mut Value) {
     envelope["error"]["message"] = json!(format!(
-        "{}. For callers of a widely used name, ask one folder at a time with `paths`, for \
-         example `paths: [\"src/**\"]`",
+        "{}. For callers of a widely used name, ask one folder at a time, for example \
+         `aspects: [\"callers\"], paths: [\"src/**\"]`",
         envelope["error"]["message"].as_str().unwrap_or_default()
     ));
 }
