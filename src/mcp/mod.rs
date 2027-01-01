@@ -1092,6 +1092,8 @@ struct InFlight {
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     resolved: Resolved,
     attempted: serde_json::Value,
+    /// Whether `paths` would narrow this question (#2143).
+    narrows: bool,
     _slot: admission::ActiveSlot,
 }
 
@@ -2458,6 +2460,7 @@ impl<W: std::io::Write> Connection<W> {
         }
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let resolved: Resolved = Default::default();
+        let narrows = explore::paths_would_narrow(&call.name, call.arguments.as_ref());
         let context = CallContext {
             workspace: self.workspace.clone(),
             registry: self.registry.clone(),
@@ -2508,6 +2511,7 @@ impl<W: std::io::Write> Connection<W> {
                 cancel,
                 resolved,
                 attempted: call.attempted,
+                narrows,
                 _slot: slot,
             },
         );
@@ -2770,14 +2774,17 @@ impl<W: std::io::Write> Connection<W> {
 }
 
 /// A call's `deadline_exceeded` answer, in the resolved shape once read admission sampled
-/// its root.
+/// its root. It can't tell a long read from an index that stayed busy, or from a call that had
+/// nothing to read, so it names `paths` for all of them (#2143).
 fn deadline_answer(call: &InFlight) -> serde_json::Value {
     let envelope = match &*call.resolved.lock().unwrap() {
-        Some((root, catching_up)) => tools::attributed_root(
-            tools::failure(&call.id, "deadline_exceeded"),
-            root,
-            *catching_up,
-        ),
+        Some((root, catching_up)) => {
+            let mut failure = tools::failure(&call.id, "deadline_exceeded");
+            if call.narrows {
+                explore::name_paths(&mut failure);
+            }
+            tools::attributed_root(failure, root, *catching_up)
+        }
         None => tools::admission_failure(&call.id, admission::Failure::Deadline, &call.attempted),
     };
     tools::result(&call.name, envelope, call.modern)

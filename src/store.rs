@@ -12418,6 +12418,45 @@ pub(crate) fn read_native_declarations_v8(
     read_native_declarations_v8_inner(db, scope, lookup_key, all_lookup_keys, None)
 }
 
+/// One declaration of the selected version, if it is there. #2065: the callers of a widely used
+/// function are few of their files' declarations. Every row read gets the checks that
+/// [`read_native_declarations_v8`] makes, except the comparison with the file's other
+/// declarations (the stored owner, duplicate keys): those are not read.
+pub(crate) fn read_native_declaration_v8(
+    db: &Connection,
+    scope: &V8NativeScope,
+    syntax_id: &str,
+) -> Result<Option<crate::native_records::Declaration>> {
+    Ok(
+        fetch_native_declarations_v8(db, scope, Some(syntax_id), None)?(
+            None,
+            &scope.row_identity(),
+        )?
+        .pop(),
+    )
+}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    /// Declarations read from native versions on this thread (#2065 tests).
+    static DECLARATIONS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The declarations read on this thread since the last call.
+#[cfg(feature = "test-support")]
+#[allow(dead_code)]
+pub(crate) fn take_declarations_read_for_tests() -> usize {
+    DECLARATIONS_READ.with(|count| count.replace(0))
+}
+
+/// Count declarations read for tests; nothing in production builds.
+fn note_declarations_read(count: usize) {
+    #[cfg(feature = "test-support")]
+    DECLARATIONS_READ.with(|read| read.set(read.get() + count));
+    #[cfg(not(feature = "test-support"))]
+    let _ = count;
+}
+
 fn read_native_declarations_v8_optional(
     db: &Connection,
     scope: &V8NativeScope,
@@ -12433,59 +12472,74 @@ fn read_native_declarations_v8_optional(
 fn fetch_native_declarations_v8(
     db: &Connection,
     scope: &V8NativeScope,
+    only: Option<&str>,
     progress: Option<&dyn Fn() -> bool>,
 ) -> Result<impl DecodeRows<Vec<crate::native_records::Declaration>> + use<>> {
     optional_hint_check(progress)?;
-    let v = &scope.vid;
-    let rows0 = db.prepare_cached("SELECT syntax_id,ordinal,type_name FROM native_version_own_signature_types WHERE vid=?1 ORDER BY syntax_id,ordinal")?
-        .query_map([v],|r|Ok((stored_id_row(r,0,false)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?)))?
+    // #2065: one declaration is read by the key that all these tables have.
+    let one = if only.is_some() {
+        "AND syntax_id=?2"
+    } else {
+        "AND ?2 IS NULL"
+    };
+    let v = params![
+        scope.vid,
+        only.map(|id| {
+            id_codec::encode_sid(id)
+                .context(SelectedIntegrity("invalid native declaration ID".into()))
+        })
+        .transpose()?
+    ];
+    let rows0 = db.prepare_cached(&format!("SELECT syntax_id,ordinal,type_name FROM native_version_own_signature_types WHERE vid=?1 {one} ORDER BY syntax_id,ordinal"))?
+        .query_map(v,|r|Ok((stored_id_row(r,0,false)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?)))?
         .map(|row| -> Result<_> {
             optional_hint_check(progress)?;
             Ok(row?)
         })
         .collect::<Result<Vec<_>>>()?;
-    let rows1 = db.prepare_cached("SELECT syntax_id,ancestor_ordinal,ordinal,type_name FROM native_version_ancestor_signature_types WHERE vid=?1 ORDER BY syntax_id,ancestor_ordinal,ordinal")?
-        .query_map([v],|r|Ok((stored_id_row(r,0,false)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?)))?
+    let rows1 = db.prepare_cached(&format!("SELECT syntax_id,ancestor_ordinal,ordinal,type_name FROM native_version_ancestor_signature_types WHERE vid=?1 {one} ORDER BY syntax_id,ancestor_ordinal,ordinal"))?
+        .query_map(v,|r|Ok((stored_id_row(r,0,false)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?)))?
         .map(|row| -> Result<_> {
             optional_hint_check(progress)?;
             Ok(row?)
         })
         .collect::<Result<Vec<_>>>()?;
-    let rows2 = db.prepare_cached("SELECT syntax_id,ordinal,kind,name,sibling_ordinal,signature_present,type_parameter_count,variadic FROM native_version_declaration_ancestors WHERE vid=?1 ORDER BY syntax_id,ordinal")?
-        .query_map([v],|r|Ok((stored_id_row(r,0,false)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,i64>(4)?,r.get::<_,bool>(5)?,r.get::<_,Option<i64>>(6)?,r.get::<_,Option<bool>>(7)?)))?
+    let rows2 = db.prepare_cached(&format!("SELECT syntax_id,ordinal,kind,name,sibling_ordinal,signature_present,type_parameter_count,variadic FROM native_version_declaration_ancestors WHERE vid=?1 {one} ORDER BY syntax_id,ordinal"))?
+        .query_map(v,|r|Ok((stored_id_row(r,0,false)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,i64>(4)?,r.get::<_,bool>(5)?,r.get::<_,Option<i64>>(6)?,r.get::<_,Option<bool>>(7)?)))?
         .map(|row| -> Result<_> {
             optional_hint_check(progress)?;
             Ok(row?)
         })
         .collect::<Result<Vec<_>>>()?;
-    let rows3 = db.prepare_cached("SELECT syntax_id,kind,name,result_type FROM native_version_headers WHERE vid=?1 ORDER BY syntax_id")?
-        .query_map([v],|r|Ok((stored_id_row(r,0,false)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?)))?
+    let rows3 = db.prepare_cached(&format!("SELECT syntax_id,kind,name,result_type FROM native_version_headers WHERE vid=?1 {one} ORDER BY syntax_id"))?
+        .query_map(v,|r|Ok((stored_id_row(r,0,false)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?)))?
         .map(|row| -> Result<_> {
             optional_hint_check(progress)?;
             Ok(row?)
         })
         .collect::<Result<Vec<_>>>()?;
-    let rows4 = db.prepare_cached("SELECT syntax_id,item_kind,ordinal,value FROM native_version_header_items WHERE vid=?1 ORDER BY syntax_id,item_kind,ordinal")?
-        .query_map([v],|r|Ok((stored_id_row(r,0,false)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?)))?
+    let rows4 = db.prepare_cached(&format!("SELECT syntax_id,item_kind,ordinal,value FROM native_version_header_items WHERE vid=?1 {one} ORDER BY syntax_id,item_kind,ordinal"))?
+        .query_map(v,|r|Ok((stored_id_row(r,0,false)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?)))?
         .map(|row| -> Result<_> {
             optional_hint_check(progress)?;
             Ok(row?)
         })
         .collect::<Result<Vec<_>>>()?;
-    let rows5 = db.prepare_cached("SELECT syntax_id,ordinal,name,type_name,variadic FROM native_version_parameters WHERE vid=?1 ORDER BY syntax_id,ordinal")?
-        .query_map([v],|r|Ok((stored_id_row(r,0,false)?,r.get::<_,i64>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,bool>(4)?)))?
+    let rows5 = db.prepare_cached(&format!("SELECT syntax_id,ordinal,name,type_name,variadic FROM native_version_parameters WHERE vid=?1 {one} ORDER BY syntax_id,ordinal"))?
+        .query_map(v,|r|Ok((stored_id_row(r,0,false)?,r.get::<_,i64>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,bool>(4)?)))?
         .map(|row| -> Result<_> {
             optional_hint_check(progress)?;
             Ok(row?)
         })
         .collect::<Result<Vec<_>>>()?;
-    let rows6 = db.prepare_cached("SELECT syntax_id,owner_syntax_id,kind,role,name,lookup_key,key_signature_present,key_type_parameter_count,key_variadic,key_ordinal,start_byte,end_byte,name_start,name_end FROM native_version_declarations WHERE vid=?1 ORDER BY syntax_id")?
-      .query_map([v],|r|Ok((stored_id_row(r,0,false)?,optional_stored_id_row(r,1,false)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,bool>(6)?,r.get::<_,Option<i64>>(7)?,r.get::<_,Option<bool>>(8)?,r.get::<_,i64>(9)?,r.get::<_,i64>(10)?,r.get::<_,i64>(11)?,r.get::<_,Option<i64>>(12)?,r.get::<_,Option<i64>>(13)?)))?
+    let rows6 = db.prepare_cached(&format!("SELECT syntax_id,owner_syntax_id,kind,role,name,lookup_key,key_signature_present,key_type_parameter_count,key_variadic,key_ordinal,start_byte,end_byte,name_start,name_end FROM native_version_declarations WHERE vid=?1 {one} ORDER BY syntax_id"))?
+      .query_map(v,|r|Ok((stored_id_row(r,0,false)?,optional_stored_id_row(r,1,false)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,bool>(6)?,r.get::<_,Option<i64>>(7)?,r.get::<_,Option<bool>>(8)?,r.get::<_,i64>(9)?,r.get::<_,i64>(10)?,r.get::<_,i64>(11)?,r.get::<_,Option<i64>>(12)?,r.get::<_,Option<i64>>(13)?)))?
         .map(|row| -> Result<_> {
             optional_hint_check(progress)?;
             Ok(row?)
         })
         .collect::<Result<Vec<_>>>()?;
+    let whole = only.is_none();
     Ok(rows_decoder(move |progress, identity| {
         use crate::native_records::{Declaration, Header, Key, Parameter, Range};
         optional_hint_check(progress)?;
@@ -12582,6 +12636,7 @@ fn fetch_native_declarations_v8(
         // One row per declaration: exact capacity, since an Architecture owner keeps these
         // rows between builds (#1313).
         let mut result = Vec::with_capacity(rows6.len());
+        note_declarations_read(rows6.len());
         let mut recorded_owners: BTreeMap<String, Option<String>> = BTreeMap::new();
         for row in rows6 {
             optional_hint_check(progress)?;
@@ -12692,6 +12747,10 @@ fn fetch_native_declarations_v8(
                 && headers.is_empty(),
             "orphan native declaration children"
         );
+        // One declaration comes without its parent, so there is nothing to compare.
+        if !whole {
+            return Ok(result);
+        }
         // Verify stored owner_syntax_id, a column absent from the public DTO. Writer maps parent
         // from serialized ancestor prefix and final Key; compare against complete decoded tree.
         let mut by_key: BTreeMap<(String, String), String> = BTreeMap::new();
@@ -12739,7 +12798,7 @@ fn read_native_declarations_v8_inner(
     progress: Option<&dyn Fn() -> bool>,
 ) -> Result<Vec<crate::native_records::Declaration>> {
     let mut result =
-        fetch_native_declarations_v8(db, scope, progress)?(progress, &scope.row_identity())?;
+        fetch_native_declarations_v8(db, scope, None, progress)?(progress, &scope.row_identity())?;
     if !all_lookup_keys {
         result.retain(|d| d.lookup_key.as_deref() == lookup_key);
     }
@@ -21428,7 +21487,7 @@ impl Store {
             file.hash == hash && file.language == language && file.text.len() == bytes as usize,
             "incompatible_index: selected source identity mismatch"
         );
-        let declarations = fetch_native_declarations_v8(db, &scope, progress)?;
+        let declarations = fetch_native_declarations_v8(db, &scope, None, progress)?;
         optional_hint_check(progress)?;
         let calls = fetch_native_calls_v8(db, &scope, progress)?;
         optional_hint_check(progress)?;

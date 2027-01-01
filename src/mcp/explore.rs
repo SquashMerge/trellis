@@ -195,6 +195,35 @@ pub(super) fn name_waiting(
     envelope["error"]["message"] = json!(message);
 }
 
+/// Whether a question that ran out of time may have spent it on callers that `paths` would
+/// leave out (#2143): it asks for `callers`, or for the defaults of what may be a function,
+/// and gave no `paths`.
+pub(super) fn paths_would_narrow(tool: &str, args: Option<&Value>) -> bool {
+    let Some(args) = args.filter(|_| tool == NAME) else {
+        return false;
+    };
+    let items = |field: &str| args[field].as_array().filter(|items| !items.is_empty());
+    let kind = args["kind"].as_str();
+    let callers = match items("aspects") {
+        Some(aspects) => {
+            aspects.iter().any(|aspect| aspect == "callers")
+                && kind.is_none_or(|kind| applicable(kind, "callers", true))
+        }
+        None => kind.is_none_or(|kind| kind == "symbol"),
+    };
+    callers && items("paths").is_none()
+}
+
+/// Adds to a `deadline_exceeded` failure how to ask for less. It names `aspects` too, because
+/// `paths` also limits the other sections, such as the function's own declaration.
+pub(super) fn name_paths(envelope: &mut Value) {
+    envelope["error"]["message"] = json!(format!(
+        "{}. For callers of a widely used name, ask one folder at a time, for example \
+         `aspects: [\"callers\"], paths: [\"src/**\"]`",
+        envelope["error"]["message"].as_str().unwrap_or_default()
+    ));
+}
+
 pub fn applicable(kind: &str, aspect: &str, handler: bool) -> bool {
     // #1705: a rule answers only its rules section.
     if kind == "rule" {
