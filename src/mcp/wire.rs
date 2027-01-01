@@ -209,6 +209,12 @@ impl ProtocolError {
             data: None,
         }
     }
+    pub(crate) fn oversized_request() -> Self {
+        Self {
+            message: "Request exceeds 16,384 bytes; use fewer or broader `paths` patterns.",
+            ..Self::new(-32600, Value::Null)
+        }
+    }
     pub fn response(&self) -> Value {
         let mut error = json!({"code":self.code,"message":self.message});
         if let Some(data) = &self.data {
@@ -220,7 +226,7 @@ impl ProtocolError {
 pub fn decode(frame: Frame) -> Result<Option<Request>, ProtocolError> {
     let bytes = match frame {
         Frame::Eof => return Ok(None),
-        Frame::Oversized => return Err(ProtocolError::new(-32600, Value::Null)),
+        Frame::Oversized => return Err(ProtocolError::oversized_request()),
         Frame::Line(bytes) => bytes,
     };
     let value: Value =
