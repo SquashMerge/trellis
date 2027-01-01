@@ -1,9 +1,9 @@
 # Amendment (#2172): `references` of a symbol answers with its `callers` list
 
 - **Issue:** [#2172](https://github.com/SquashMerge/trellis/issues/2172)
-- **Owner ruling:** none yet
+- **Owner ruling:** "Yes", for this text (owner, 2027-01-01)
 - **Date:** 2027-01-01
-- **Ratification:** proposed, for the owner's approval of this text
+- **Ratification:** ratified under the owner's ruling above
 - **Amends:** [#1584 applicability and defaults](1584-explore.md#applicability-and-defaults), [#1584 closed output and rows](1584-explore.md#closed-output-and-rows), [#1584 source scope](1584-explore.md#source-scope), [#1584 admission, hints and fit](1584-explore.md#admission-hints-and-fit), [#1744 usage text](1744-usage-text.md#amendment-1744-usage-text-for-explore-search-and-show), [#1852 metadata](1852-short-compact-answers.md#metadata), [#1935 the note](1935-search-answer-note.md#amendment-1935-a-note-in-every-search-answer), [#2103 the note](2103-exact-name-answers.md#the-note), [#2104 texts](2104-callers-in-search.md#texts-that-change-with-it)
 
 ## `references` of a symbol
