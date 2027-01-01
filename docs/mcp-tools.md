@@ -93,6 +93,8 @@ Inspect one literal entity across independently paged sections. Replaces per-ent
 | `layer`, `app` | `declaration`, `references`, `rules`, `endpoints`, `metrics`, `structure` (app + directory views) |
 | `rule` | `rules` |
 
+For a `symbol`, `references` gives the `callers` section, which has its calls and other uses. `omitted` then has an entry with the reason `in_callers`.
+
 An endpoint has `callees` and `source` only when its handler is known. Its `callers` are the HTTP call sites that match it, and carry no `completeness`.
 
 ### Example call and answer
@@ -347,7 +349,7 @@ Answer (`structuredContent`, or `content[0].text` with `--text-results`):
         "callers": { "omitted": "time" }
       }
     ],
-    "note": "Only exact matches. For similar code, use `match:\"meaning\"`. For callers, pass `target` to trellis_explore with `kind:\"symbol\"`, `aspects:[\"callers\"]`.",
+    "note": "Only exact matches. For similar code, use `match:\"meaning\"`. For callers and other uses, pass `target` to trellis_explore with `kind:\"symbol\"`, `aspects:[\"callers\"]`.",
     "exactName": { "status": "all" }
   },
   "warnings": [],

@@ -11,3 +11,5 @@
 `toolVersion` stays **90**, which no release has yet.
 
 *Amended by [#2103: an exact name answers with exact matches only](2103-exact-name-answers.md).*
+
+*Amended by [#2172: `references` of a symbol answers with its `callers` list](2172-references-of-a-symbol.md).*

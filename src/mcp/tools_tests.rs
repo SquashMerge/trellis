@@ -928,6 +928,12 @@ fn a_late_answer_names_paths_only_where_they_narrow() {
         (NAME, json!({"aspects":["callees"]}), false),
         (
             NAME,
+            json!({"kind":"symbol","aspects":["references"]}),
+            true,
+        ),
+        (NAME, json!({"kind":"file","aspects":["references"]}), false),
+        (
+            NAME,
             json!({"aspects":["callers"],"paths":["src/**"]}),
             false,
         ),

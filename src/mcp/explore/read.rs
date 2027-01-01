@@ -912,9 +912,14 @@ pub(super) fn attempt(
             "function" | "method"
         )
     });
-    let requested: Vec<&str> = explicit
+    let mut requested: Vec<&str> = explicit
         .map(|aspects| aspects.iter().filter_map(Value::as_str).collect())
         .unwrap_or_else(|| defaults(kind, callable).to_vec());
+    // #2172: a symbol's references are in its callers section.
+    let in_callers = kind == "symbol" && requested.contains(&"references");
+    if in_callers {
+        requested.push("callers");
+    }
     let has_handler = handler.is_some() && symbol.is_some() && declaration.is_some();
     let members: BTreeSet<DocumentKey> = match kind {
         "symbol" | "file" => target.document.iter().cloned().collect(),
@@ -955,6 +960,11 @@ pub(super) fn attempt(
         check()?;
         if !requested.contains(&aspect) {
             omitted.push(json!({"aspect":aspect,"reason":"not_requested"}));
+            continue;
+        }
+        if aspect == "references" && in_callers {
+            omitted.push(json!({"aspect":aspect,"reason":"in_callers",
+                "note":"The calls and uses that Trellis lists are in `callers`. More can be on the next page or missing, even with status `complete`."}));
             continue;
         }
         if !applicable(kind, aspect, has_handler) {

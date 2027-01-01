@@ -47,6 +47,8 @@ All other answers keep the note of #1935.
 
 *Amended by [#2104: a single exact match also lists its first callers](2104-callers-in-search.md).*
 
+*Amended by [#2172: `references` of a symbol answers with its `callers` list](2172-references-of-a-symbol.md).*
+
 ## Texts that change with it
 
 The description of `trellis_search` becomes:

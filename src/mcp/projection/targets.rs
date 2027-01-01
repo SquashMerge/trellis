@@ -11,9 +11,9 @@ const HOISTED: [&str; 2] = ["symbolKind", "role"];
 
 /// #1935: the note of an answer without exact matches. A list of declarations was read as one of call sites. `kind`
 /// keeps the call from waiting for the architecture, as a target of any kind can.
-const NOTE: &str = "Declarations only. For callers, pass `target` to trellis_explore with `kind:\"symbol\"`, `aspects:[\"callers\"]`.";
+const NOTE: &str = "Declarations only. For callers and other uses, pass `target` to trellis_explore with `kind:\"symbol\"`, `aspects:[\"callers\"]`.";
 /// #2103: the note of an answer that lists only exact matches.
-const EXACT_NOTE: &str = "Only exact matches. For similar code, use `match:\"meaning\"`. For callers, pass `target` to trellis_explore with `kind:\"symbol\"`, `aspects:[\"callers\"]`.";
+const EXACT_NOTE: &str = "Only exact matches. For similar code, use `match:\"meaning\"`. For callers and other uses, pass `target` to trellis_explore with `kind:\"symbol\"`, `aspects:[\"callers\"]`.";
 
 /// #2104: the note of an answer that also lists the first callers. Many clients' models read little
 /// else, so it says how much of the list is there and whether calls can be missing.
