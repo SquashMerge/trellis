@@ -3491,9 +3491,14 @@ fn records(world: &World) -> Vec<Value> {
         Err(error) => panic!("read ordinary run records: {error}"),
     };
     let mut records: Vec<Value> = entries
-        .map(|entry| {
-            serde_json::from_slice(&fs::read(entry.unwrap().path().join("run.json")).unwrap())
-                .unwrap()
+        .filter_map(|entry| {
+            // A new run is built in a folder next to the others and then renamed, so a listed
+            // folder may have no record yet, or may be gone.
+            match fs::read(entry.unwrap().path().join("run.json")) {
+                Ok(record) => Some(serde_json::from_slice(&record).unwrap()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => panic!("read a run record: {error}"),
+            }
         })
         .collect();
     records.sort_by_key(|record| record["createdAt"].as_u64());

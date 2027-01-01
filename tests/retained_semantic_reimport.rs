@@ -1443,8 +1443,36 @@ fn fresh_trellis_run_keeps_strict_basis_without_a_successful_retention_slot() {
 
 #[test]
 fn retained_recovery_does_not_follow_a_later_native_change_at_cutoff() {
+    later_native_change_at_cutoff(AfterDrain::Finished);
+}
+
+/// Nor if each drain after the binding is overtaken by another edit, so that none finishes
+/// before the tries run out (#2176).
+#[test]
+fn retained_recovery_does_not_follow_a_later_native_change_without_a_finished_drain() {
+    later_native_change_at_cutoff(AfterDrain::Overtaken);
+}
+
+/// Contention right after a drain that moved the head doesn't put the request back into the
+/// queue under the same writer (#2176).
+#[test]
+fn retained_recovery_isnt_requeued_by_its_writer_after_a_later_native_change() {
+    later_native_change_at_cutoff(AfterDrain::Busy);
+}
+
+/// What follows once the drain after the binding has published the later change.
+#[derive(PartialEq)]
+enum AfterDrain {
+    Finished,
+    Overtaken,
+    Busy,
+}
+
+fn later_native_change_at_cutoff(after_drain: AfterDrain) {
     let hooks = tempfile::tempdir().unwrap();
     let socket = hooks.path().join("cutoff.sock");
+    let unfinished = hooks.path().join("unfinished");
+    let busy = hooks.path().join("busy");
     let startup_dir = hooks.path().join("after-startup");
     let startup_socket = SocketPaths::new(&startup_dir).socket;
     let world = World::with_named_hook("TRELLIS_TEST_SEMANTIC_CUTOFF_SOCKET", Some(&socket));
@@ -1473,6 +1501,8 @@ fn retained_recovery_does_not_follow_a_later_native_change_at_cutoff() {
     let index = rebuilt_cli()
         .env("TRELLIS_TEST_SEMANTIC_CUTOFF_SOCKET", &socket)
         .env("TRELLIS_TEST_RETAINED_AFTER_STARTUP_DIR", &startup_dir)
+        .env("TRELLIS_TEST_SEMANTIC_ACCEPTED_EDITS", &unfinished)
+        .env("TRELLIS_TEST_SEMANTIC_BUSY_AFTER_DRAIN", &busy)
         .args(["index", "--workspace"])
         .arg(&world.checkout.root)
         .args(["--max-file-bytes", "1048576"])
@@ -1521,6 +1551,25 @@ fn retained_recovery_does_not_follow_a_later_native_change_at_cutoff() {
         "function changed() { later(); }\n",
     )
     .unwrap();
+    // The recovery's state and the writer that holds it.
+    let claim = || -> (String, Option<String>) {
+        Connection::open_with_flags(&world.requests, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row(
+                "SELECT state,claim_incarnation FROM requests WHERE request_kind='semanticImport' ORDER BY seq LIMIT 1 OFFSET 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    };
+    let bound_by = claim().1;
+    match after_drain {
+        AfterDrain::Finished => {}
+        AfterDrain::Overtaken => {
+            fs::write(&unfinished, "published javascript/u00000.js").unwrap();
+        }
+        AfterDrain::Busy => fs::write(&busy, []).unwrap(),
+    }
     std::os::unix::net::UnixStream::connect(&socket).unwrap();
     reply(
         "index during retained cutoff",
@@ -1529,6 +1578,16 @@ fn retained_recovery_does_not_follow_a_later_native_change_at_cutoff() {
     trellis::testing::wait_until("later native change refuses retained request", || {
         world.generated_rows()[1].0 == "failed"
     });
+    match after_drain {
+        AfterDrain::Finished => {}
+        AfterDrain::Overtaken => fs::remove_file(&unfinished).unwrap(),
+        AfterDrain::Busy => {
+            assert!(!busy.exists(), "the contention was injected");
+            assert!(bound_by.is_some());
+            assert_ne!(claim().1, bound_by, "its writer took the request again");
+            return;
+        }
+    }
     // The later native identity can trigger one separate retained attempt under the
     // existing owner policy; it cannot move this terminal request backwards.
     trellis::testing::wait_until(

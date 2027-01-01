@@ -16293,6 +16293,15 @@ impl Store {
         }
         #[cfg(feature = "test-support")]
         if loss.is_none()
+            && std::env::var_os("TRELLIS_TEST_SEMANTIC_COMMIT_LOST").is_some_and(|marker| {
+                let marker = std::path::PathBuf::from(marker);
+                !marker.exists() && std::fs::write(marker, b"semantic commit lost").is_ok()
+            })
+        {
+            loss = Some(CommitLoss::Before);
+        }
+        #[cfg(feature = "test-support")]
+        if loss.is_none()
             && std::env::var_os("TRELLIS_TEST_SEMANTIC_COMMIT_DISK_FULL").is_some_and(|marker| {
                 let marker = std::path::PathBuf::from(marker);
                 !marker.exists() && std::fs::write(marker, b"semantic commit disk full").is_ok()
@@ -16339,7 +16348,7 @@ impl Store {
                     BatchCommitState::Committed => Ok(next),
                     // A rolled-back COMMIT that failed from contention stays typed
                     // `storage_busy`, so the request is requeued rather than re-joined, which
-                    // would charge the shared lookup budget again.
+                    // would be tried again at once.
                     BatchCommitState::RolledBack if transient_storage_contention(&commit_error) => {
                         Err(commit_error)
                     }

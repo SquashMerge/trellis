@@ -22,7 +22,10 @@ const PRESLOT: (&str, &str) = ("TRELLIS_TEST_PRODUCER_PRESLOT_SOCKET", "preslot.
 const SPAWNED: (&str, &str) = ("TRELLIS_TEST_PRODUCER_SPAWNED_SOCKET", "spawned.sock");
 const EXITED: (&str, &str) = ("TRELLIS_TEST_PRODUCER_EXITED_SOCKET", "exited.sock");
 const ENQUEUED: (&str, &str) = ("TRELLIS_TEST_PRODUCER_ENQUEUED_SOCKET", "enqueued.sock");
-const STAGING: (&str, &str) = ("TRELLIS_TEST_SEMANTIC_STAGING_SOCKET", "staging.sock");
+const CLAIMED: (&str, &str) = (
+    "TRELLIS_TEST_SEMANTIC_CRASH_AFTER_CLAIM_SOCKET",
+    "claimed.sock",
+);
 const SUPERSEDE: (&str, &str) = ("TRELLIS_TEST_AUTORUN_SUPERSEDE_SOCKET", "supersede.sock");
 
 /// One in-process checkout with the stub registered as the test producer.
@@ -506,8 +509,9 @@ async fn undone_edit_after_stale_basis_plans_a_new_run() {
 }
 
 /// Runs an automatic run's import at a head that an edit has moved, undoes the edit with
-/// `undo` while the import stages, and asserts that the import still publishes (#2092): it
-/// ends only once every accepted edit is taken in, and the undone one brings its revision back.
+/// `undo` before the import looks at the head, and asserts that the import still publishes
+/// (#2092): it ends only once every accepted edit is taken in, and the undone one brings its
+/// revision back. An import whose edit isn't undone by then ends before it is read (#2176).
 /// `undo` gets the edited file and its former text.
 fn import_survives_an_undone_edit(undo: impl FnOnce(&Auto, PathBuf, &'static str)) {
     let auto = Auto::start((50, 0, 200));
@@ -519,7 +523,7 @@ fn import_survives_an_undone_edit(undo: impl FnOnce(&Auto, PathBuf, &'static str
     auto.emit(1);
     let captured = auto.head();
     let before = auto.selected_batches();
-    auto.hold(&[EXITED, ENQUEUED, STAGING]);
+    auto.hold(&[EXITED, ENQUEUED, CLAIMED]);
     auto.enable();
 
     // The edit is queued ahead of the import, so it is published before the import starts.
@@ -536,10 +540,13 @@ fn import_survives_an_undone_edit(undo: impl FnOnce(&Auto, PathBuf, &'static str
     auto.wait_hook(ENQUEUED);
     drop(held);
     index.join().unwrap().unwrap();
-    auto.wait_hook(STAGING);
+    // This hook has no `.ready` marker. Its `.done` marker lets a later claim pass.
+    let claimed = auto.hook(CLAIMED);
+    trellis::testing::wait_until("the import's claim", || claimed.exists());
     assert_ne!(auto.head(), captured);
     undo(&auto, auto.root.join("javascript/u00000.js"), edited);
-    auto.release_hook(STAGING);
+    fs::write(claimed.with_extension("done"), []).unwrap();
+    auto.release_hook(CLAIMED);
     auto.release_hook(ENQUEUED);
 
     let runs = auto.wait_auto("the run", |runs| {
@@ -569,7 +576,8 @@ async fn undone_edit_waiting_at_the_basis_check_keeps_the_import() {
     });
 }
 
-/// The undone edit arrives while the import's drain captures, too late for that drain.
+/// The undone edit arrives after the capture of the import's drain and before that drain
+/// acknowledges, so it is too late for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn undone_edit_arriving_during_the_drain_keeps_the_import() {
     if !in_own_process("undone_edit_arriving_during_the_drain_keeps_the_import") {
