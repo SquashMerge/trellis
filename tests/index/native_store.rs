@@ -4690,19 +4690,23 @@ fn incoming_read_rejects_mismatched_indexed_call_language() {
     drop(first);
     // The call language must match the selected document, even though source-set IDs
     // are now stored once per index.
-    // A mismatched indexed call must fail typed, not become a false zero hit.
-    store
-        .mcp_rekey_call_language_for_tests(&leader, "foreign.js", "java")
-        .unwrap();
+    // A mismatched indexed call must fail typed, not become a false zero hit, also in the
+    // other searched language and in one that Trellis doesn't know (#2160).
+    for language in ["typescript", "zig", "", "java"] {
+        store
+            .mcp_rekey_call_language_for_tests(&leader, "foreign.js", language)
+            .unwrap();
+        let read = store.evidence_response().unwrap();
+        let error = read
+            .mcp_native_incoming(&target, Some(pin), None, None, &mut || Ok(()))
+            .err()
+            .unwrap();
+        assert!(
+            format!("{error:#}").contains("incoming indexed call scope mismatch"),
+            "{language:?}: {error:#}"
+        );
+    }
     let read = store.evidence_response().unwrap();
-    let error = read
-        .mcp_native_incoming(&target, Some(pin), None, None, &mut || Ok(()))
-        .err()
-        .unwrap();
-    assert!(
-        format!("{error:#}").contains("incoming indexed call scope mismatch"),
-        "{error:#}"
-    );
     // Direct response helpers detect the fault; the public native read owns
     // recovery reporting for the same malformed stored call.
     let caller = store

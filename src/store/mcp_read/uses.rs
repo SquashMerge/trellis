@@ -68,14 +68,16 @@ const SETTLED_USE: &str = "r.site='use' AND r.resolution='resolved'
             AND o.reference_id=r.reference_id AND o.role='definition')";
 
 /// The places of the settled uses of the declaration `?3` of language `?5` at path `?6` by the
-/// selected evidence of the files at the paths `?4`, found through its own index, one file after
-/// the other. A producer's row (#1690) at the same place isn't listed beside it: its reader
-/// leaves out a row that a resolved reference to the same target already proves.
+/// selected evidence of the files at the paths `?4`, one file after the other, without reading the
+/// evidence of files that have none (#2160). A producer's row (#1690) at the same place isn't
+/// listed beside it: its reader leaves out a row that a resolved reference to the same target
+/// already proves.
 ///
-/// Nothing here sorts, collects or reads what a row says, so counting up to a bound costs little.
-fn places_sql() -> String {
+/// Only the files with a use are collected first. The places aren't sorted or collected, and what
+/// a row says isn't read, so counting up to a bound costs little.
+pub(crate) fn places_sql() -> String {
     format!(
-        "{REFERENCE_PAYLOADS}
+        "{TARGET_PAYLOADS}
         SELECT m.vid,m.source_set,m.language,m.path,m.reading,m.tuple_id,m.basis_pin IS NULL,
             r.rowid,r.start_byte,r.end_byte,m.basis_pin IS NOT NULL AND m.source_pending IS NULL
         FROM payloads m
