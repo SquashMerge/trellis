@@ -7817,7 +7817,7 @@ fn encoding_a_repeated_basis_once_stores_the_same_rows() {
 }
 
 /// #2093: a pre-write transaction commits once it has both enough rows and enough time open, or
-/// the most rows it may have. The limits only move where transactions end: one batch, written
+/// rows enough for any time. The limits only move where transactions end: one batch, written
 /// into the same index under each, stores the same rows, the publishing transaction's included.
 /// The clock is the test's: each reading is a second later than the one before.
 #[test]
@@ -7862,20 +7862,21 @@ fn the_prewrite_limits_decide_only_where_a_transaction_ends() {
     let never = Duration::from_secs(24 * 60 * 60);
     let mut stored = Vec::new();
     let mut ended = Vec::new();
-    for (rows, open_at_least, most_rows) in [
+    for (rows, open_at_least, enough_rows) in [
         (1, Duration::ZERO, u64::MAX),
         // Enough rows, too little time.
         (1, never, u64::MAX),
         // Enough time, too few rows.
         (u64::MAX, Duration::ZERO, u64::MAX),
-        // The most rows, too little time.
+        // Rows enough for any time, too little time. One is enough and a document has more: it
+        // is written whole, and its transaction ends right after it.
         (1, never, 1),
         // Enough rows, and enough time at the second look.
         (1, Duration::from_secs(2), u64::MAX),
     ] {
         world
             .store
-            .set_prewrite_limits_for_tests(rows, open_at_least, most_rows);
+            .set_prewrite_limits_for_tests(rows, open_at_least, enough_rows);
         commits.lock().unwrap().clear();
         let error = world
             .store
@@ -7903,7 +7904,12 @@ fn the_prewrite_limits_decide_only_where_a_transaction_ends() {
     }
     // With either limit out of reach, only the capture and the raw documents end theirs.
     assert_eq!([ended[1].len(), ended[2].len()], [2, 2], "{ended:?}");
-    assert_eq!(ended[3].len(), ended[0].len(), "{ended:?}");
+    let payloads = |ended: &[(u64, i64)]| ended.iter().map(|end| end.1).collect::<Vec<_>>();
+    assert_eq!(payloads(&ended[3]), payloads(&ended[0]), "{ended:?}");
+    assert!(
+        payloads(&ended[3]).windows(2).all(|w| w[1] - w[0] <= 1),
+        "{ended:?}"
+    );
     // Transactions end between the documents' evidence too, not only between the raw rows.
     for ended in [&ended[0], &ended[3], &ended[4]] {
         let payloads: std::collections::BTreeSet<i64> = ended.iter().map(|end| end.1).collect();

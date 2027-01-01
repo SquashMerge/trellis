@@ -691,7 +691,7 @@ pub struct Store {
     #[cfg(feature = "test-support")]
     batch_prewrite_hook: Arc<Mutex<Option<BatchPrewriteHook>>>,
     /// Test seam: replaces `PREWRITE_CHUNK_ROWS`, `PREWRITE_OPEN_AT_LEAST` and
-    /// `PREWRITE_MOST_ROWS`.
+    /// `PREWRITE_ENOUGH_ROWS`.
     #[cfg(feature = "test-support")]
     prewrite_limits: Arc<Mutex<Option<(u64, Duration, u64)>>>,
     /// Test seam: the clock `PREWRITE_OPEN_AT_LEAST` is read by.
@@ -8774,10 +8774,12 @@ const PREWRITE_CHUNK_ROWS: u64 = 65_536;
 /// instead of 108, the longest 1.5 s instead of 1.3 s. A limit of 1.3 s saved little more and
 /// slowed the questions further. Where the rows alone take longer, nothing changes.
 const PREWRITE_OPEN_AT_LEAST: Duration = Duration::from_millis(1000);
-/// The changed rows a pre-write transaction commits with however short it has been open, so that
-/// its size doesn't depend on how fast the machine writes. That repository's had about 135,000
-/// on average.
-const PREWRITE_MOST_ROWS: u64 = 4 * PREWRITE_CHUNK_ROWS;
+/// The changed rows that are enough for a pre-write transaction to commit however short it has
+/// been open, so that its size depends less on how fast the machine writes. Not a maximum: the
+/// rows are counted only after a whole claim range, up to `PREWRITE_CHUNK_ROWS` proofs and their
+/// shared keys, or a whole document, and the one that crosses this stays in the transaction.
+/// That repository's had about 135,000 rows on average.
+const PREWRITE_ENOUGH_ROWS: u64 = 4 * PREWRITE_CHUNK_ROWS;
 
 /// Where a batch publication's pre-write is, for a test that reads or fails there (#995).
 #[cfg(feature = "test-support")]
@@ -8806,7 +8808,7 @@ struct PrewriteTransactions<'a> {
     documents: usize,
     chunk_rows: u64,
     open_at_least: Duration,
-    most_rows: u64,
+    enough_rows: u64,
     open: std::cell::RefCell<Option<OpenPrewrite<'a>>>,
     /// The COMMITs so far and the time they took, for the import's diagnostics (#2093).
     commits: std::cell::Cell<(u64, Duration)>,
@@ -8886,12 +8888,12 @@ impl<'a> PrewriteTransactions<'a> {
         self.begin()
     }
     /// [`Self::next`] once the open transaction has changed `chunk_rows` rows and been open for
-    /// `open_at_least`, or has changed `most_rows` rows. The limits decide only where a
+    /// `open_at_least`, or has changed `enough_rows` rows. These decide only where a
     /// transaction ends, never what is written.
     fn next_if_full(&self) -> Result<()> {
         let full = self.open.borrow().as_ref().is_some_and(|open| {
             let rows = self.db.total_changes().saturating_sub(open.changes);
-            rows >= self.most_rows
+            rows >= self.enough_rows
                 || rows >= self.chunk_rows
                     && self.now().duration_since(open.began) >= self.open_at_least
         });
@@ -15873,18 +15875,18 @@ impl Store {
         let limits = (
             PREWRITE_CHUNK_ROWS,
             PREWRITE_OPEN_AT_LEAST,
-            PREWRITE_MOST_ROWS,
+            PREWRITE_ENOUGH_ROWS,
         );
         #[cfg(feature = "test-support")]
         let limits = self.prewrite_limits.lock().unwrap().unwrap_or(limits);
-        let (chunk_rows, open_at_least, most_rows) = limits;
+        let (chunk_rows, open_at_least, enough_rows) = limits;
         PrewriteTransactions {
             db,
             gate: &self.publication_gate,
             documents: 0,
             chunk_rows,
             open_at_least,
-            most_rows,
+            enough_rows,
             open: std::cell::RefCell::new(None),
             commits: std::cell::Cell::default(),
             longest: std::cell::Cell::default(),
@@ -20601,16 +20603,16 @@ impl Store {
     }
 
     /// A batch publication's pre-write transaction commits once it has `rows` changed rows and has
-    /// been open for `open_at_least`, or has `most_rows`.
+    /// been open for `open_at_least`, or has `enough_rows`.
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn set_prewrite_limits_for_tests(
         &self,
         rows: u64,
         open_at_least: Duration,
-        most_rows: u64,
+        enough_rows: u64,
     ) {
-        *self.prewrite_limits.lock().unwrap() = Some((rows, open_at_least, most_rows));
+        *self.prewrite_limits.lock().unwrap() = Some((rows, open_at_least, enough_rows));
     }
 
     /// The clock that says how long a pre-write transaction has been open.
