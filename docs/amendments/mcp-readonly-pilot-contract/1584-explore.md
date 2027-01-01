@@ -110,6 +110,8 @@ Expand once after resolution. Explicit calls on nonfunctions retain native reade
 
 *Proposed amendment [#1705: rule targets](1705-explore-rule-targets.md#rule-targets): a rule answers only `rules`, its default.*
 
+*Amended by [#2172: `references` of a symbol answers with its `callers` list](2172-references-of-a-symbol.md).*
+
 ## Closed output and rows
 
 Success spells its evidence basis `basis`, not `evidenceBasis`, with no duplicate:
@@ -131,6 +133,7 @@ omitted:Omission[],page:Page}`.
 Omission variants are `{aspect,reason:"not_requested"}`, `{aspect,reason:"not_applicable"}`,
 `{aspect,reason:"over_budget",offset:UInt,count:UInt}`, `{aspect,reason:"building"}`.
 *Amended by [#1940: a missing rules file is an answer](1940-missing-rules-file.md): `{aspect:"rules",reason:"rules_not_found"}`.*
+*Amended by [#2172: `references` of a symbol answers with its `callers` list](2172-references-of-a-symbol.md).*
 Building is reserved vocabulary, never a way to hide an attempted failed read.
 Over-budget offset equals section nextOffset and count equals total minus offset.
 Resolved data.page is `{offset:0,nextOffset:null,total:sections.length}`; ambiguous
@@ -292,6 +295,8 @@ are never scoped. An excluded applicable aspect is an empty total-zero section, 
 
 *Amended by [#1744: an app target checks S](1744-explore-parity.md#an-app-targets-check-rows).*
 
+*Amended by [#2172: `references` of a symbol answers with its `callers` list](2172-references-of-a-symbol.md).*
+
 | Kind | declaration | callers | callees | references | rules | endpoints | source |
 |---|---|---|---|---|---|---|---|
 | symbol | doc in S | caller source S | call source S | N/A | governing file in S | either side S | doc in S |
@@ -340,6 +345,8 @@ Architecture pages target24576 bytes (lone larger row allowed). Source pages ret
 complete LF-delimited lines, CRLF and raw UTF-8 guards, ≤200 lines/16384 bytes.
 
 *Amended by [#1852: with `--text-results`, a compact answer stops growing at 9,728 bytes](1852-short-compact-answers.md#the-text-mode-page).*
+
+*Amended by [#2172: `references` of a symbol answers with its `callers` list](2172-references-of-a-symbol.md).*
 
 Fit fixed-order first rows then round-robin, never skip a blocked prefix. A row fitting
 alone but not composite leaves a resumable over_budget descriptor; an oversized-alone

@@ -57,6 +57,9 @@ domain nouns from the README.
   indexed text, ask for `aspects:["source"]`.
 - Go one hop at a time. The next `target` is a caller row's `callerLookupKey`, or the
   `target.syntaxId` of a callee row.
+- For the uses of a type, a field, a constant or a module, ask for `aspects:["callers"]` too.
+  It isn't a default section for them, and the list is never `complete`, except for a
+  JavaScript or TypeScript `const` that holds a function.
 - A callee without a resolved target is a gap, not the end of the code path. Its
   `boundaryReason` says why.
 - `aspects:["endpoints"]` on the workspace, an app, a directory or a file lists HTTP routes

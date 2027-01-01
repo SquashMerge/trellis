@@ -76,4 +76,6 @@ The first two bullets of the installed block become:
 
 The other bullets stay. The output schema of `trellis_search` gets the field. Its description and its input stay. The limits for the installed block, the tool catalog and an answer stay as they are. `docs/mcp-tools.md` follows.
 
+*Amended by [#2172: `references` of a symbol answers with its `callers` list](2172-references-of-a-symbol.md).*
+
 `toolVersion` is **102** (previously 101).

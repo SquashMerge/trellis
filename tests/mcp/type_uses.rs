@@ -375,3 +375,101 @@ async fn a_constant_and_a_type_of_one_name_claim_no_use() {
         assert_eq!(reasons(&section), ["unresolvedUses"], "{section:#}");
     }
 }
+
+/// #2172: `references` of a symbol gives its `callers` section, for a type, a constant and a
+/// function, also in full, on a next page, without `kind` and when both are asked for. Of a
+/// file it still gives the files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn references_of_a_symbol_are_its_callers() {
+    let rust = (
+        &["rust"] as &[&str],
+        include_bytes!("../fixtures/type_uses/rust.scip") as &[u8],
+    );
+    let typescript = (
+        &["javascript", "typescript"] as &[&str],
+        include_bytes!("../fixtures/type_uses/typescript.scip") as &[u8],
+    );
+    let functions = crate::explore_uses::FILES;
+    for (files, producer, captured, targets) in [
+        (
+            FILES,
+            "rust-analyzer",
+            rust,
+            &["src/stock.rs::Item", "src/stock.rs::LIMIT"] as &[&str],
+        ),
+        (
+            FILES,
+            "scip-typescript",
+            typescript,
+            &["ts/stock.ts::Item", "ts/stock.ts::LIMIT"],
+        ),
+        (
+            functions,
+            "rust-analyzer",
+            captured("rust-analyzer"),
+            &["src/rates.rs::flat"],
+        ),
+        (
+            functions,
+            "scip-typescript",
+            captured("scip-typescript"),
+            &["ts/rates.ts::flat"],
+        ),
+    ] {
+        let checkout = imported_files(files, producer, captured, None).await;
+        let mut session = checkout.session();
+        for target in targets {
+            let mut ask = |aspects: serde_json::Value, extra: &serde_json::Value| {
+                let mut call = json!({"schemaVersion":1,"target":target,"aspects":aspects});
+                let extra = extra.as_object().unwrap().clone();
+                call.as_object_mut().unwrap().extend(extra);
+                session.explore(call)
+            };
+            let basis = ask(json!(["callers"]), &json!({}))["basis"].clone();
+            for extra in [
+                json!({}),
+                json!({"kind":"symbol","detail":"full"}),
+                json!({"kind":"symbol","limit":2}),
+                json!({"kind":"symbol","limit":2,"offset":2,"expectedBasis":basis}),
+            ] {
+                let expected = ask(json!(["callers"]), &extra);
+                let rows = expected["data"]["sections"][0]["rows"].as_array().unwrap();
+                assert!(!rows.is_empty(), "{target} {extra}: {expected:#}");
+                let mut asked = vec![json!(["references"])];
+                if extra.get("offset").is_none() {
+                    asked.push(json!(["callers", "references"]));
+                }
+                for aspects in asked {
+                    let answer = ask(aspects, &extra);
+                    assert_eq!(answer["data"]["resolved"], expected["data"]["resolved"]);
+                    assert_eq!(answer["data"]["sections"], expected["data"]["sections"]);
+                    assert_eq!(answer["truncated"], expected["truncated"]);
+                    let omitted = answer["data"]["omitted"].as_array().unwrap();
+                    assert!(
+                        !omitted.iter().any(|entry| entry["aspect"] == "callers"
+                            || entry["aspects"].as_array().is_some_and(|aspects| {
+                                aspects.contains(&json!("callers"))
+                                    || aspects.contains(&json!("references"))
+                            })),
+                        "{omitted:?}"
+                    );
+                    let named: Vec<_> = omitted
+                        .iter()
+                        .filter(|entry| entry["aspect"] == "references")
+                        .collect();
+                    assert_eq!(
+                        named,
+                        [&json!({"aspect":"references","reason":"in_callers",
+                            "note":"The calls and uses that Trellis lists are in `callers`. More can be on the next page or missing, even with status `complete`."})]
+                    );
+                }
+            }
+            let path = target.split_once("::").unwrap().0;
+            let file = session.explore(json!({"schemaVersion":1,"kind":"file","target":path,
+                "aspects":["references"]}));
+            let sections = file["data"]["sections"].as_array().unwrap();
+            assert_eq!(sections.len(), 1, "{file:#}");
+            assert_eq!(sections[0]["aspect"], "references", "{file:#}");
+        }
+    }
+}

@@ -226,8 +226,8 @@ pub(super) fn name_waiting(
 }
 
 /// Whether a question that ran out of time may have spent it on callers that `paths` would
-/// leave out (#2143): it asks for `callers`, or for the defaults of what may be a function,
-/// and gave no `paths`.
+/// leave out (#2143): it asks for `callers` (of a symbol also as `references`, #2172), or for the
+/// defaults of what may be a function, and gave no `paths`.
 pub(super) fn paths_would_narrow(tool: &str, args: Option<&Value>) -> bool {
     let Some(args) = args.filter(|_| tool == NAME) else {
         return false;
@@ -235,10 +235,10 @@ pub(super) fn paths_would_narrow(tool: &str, args: Option<&Value>) -> bool {
     let items = |field: &str| args[field].as_array().filter(|items| !items.is_empty());
     let kind = args["kind"].as_str();
     let callers = match items("aspects") {
-        Some(aspects) => {
-            aspects.iter().any(|aspect| aspect == "callers")
-                && kind.is_none_or(|kind| applicable(kind, "callers", true))
-        }
+        Some(aspects) => aspects.iter().any(|aspect| {
+            aspect == "callers" && kind.is_none_or(|kind| applicable(kind, "callers", true))
+                || aspect == "references" && kind == Some("symbol")
+        }),
         None => kind.is_none_or(|kind| kind == "symbol"),
     };
     callers && items("paths").is_none()
@@ -263,7 +263,8 @@ pub fn applicable(kind: &str, aspect: &str, handler: bool) -> bool {
         "declaration" | "rules" | "endpoints" => true,
         "callers" => matches!(kind, "symbol" | "endpoint"),
         "callees" => kind == "symbol" || (kind == "endpoint" && handler),
-        "references" => matches!(kind, "file" | "directory" | "layer" | "app"),
+        // #2172: a symbol's are its callers section.
+        "references" => matches!(kind, "symbol" | "file" | "directory" | "layer" | "app"),
         "source" => matches!(kind, "symbol" | "file") || (kind == "endpoint" && handler),
         "metrics" => matches!(kind, "workspace" | "file" | "directory" | "layer" | "app"),
         "structure" => matches!(kind, "workspace" | "directory" | "layer" | "app"),

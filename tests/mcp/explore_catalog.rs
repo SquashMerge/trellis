@@ -177,6 +177,22 @@ async fn explore_workspace_1775_startup_failure_schemas() {
             "endpoints",
             Some("callers"),
         ),
+        // #2172: so do a declaration's `references`, which are its `callers`.
+        (
+            "src/lib.rs::caller",
+            "symbol",
+            json!(["references", "endpoints", "structure"]),
+            "endpoints",
+            Some("references"),
+        ),
+        // A Rust module path is itself resolved from the core.
+        (
+            "crate::caller",
+            "symbol",
+            json!(["references", "structure"]),
+            "references",
+            None,
+        ),
         // An app is itself resolved from the core.
         (
             "web/package.json",

@@ -41,7 +41,7 @@ fn search(session: &mut Session, arguments: Value) -> Value {
             assert_eq!(
                 note,
                 format!(
-                    "{kind} For callers, pass `target` to trellis_explore with \
+                    "{kind} For callers and other uses, pass `target` to trellis_explore with \
                      `kind:\"symbol\"`, `aspects:[\"callers\"]`."
                 )
             );
