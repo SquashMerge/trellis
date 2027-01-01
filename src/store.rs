@@ -694,6 +694,9 @@ pub struct Store {
     /// `PREWRITE_MOST_ROWS`.
     #[cfg(feature = "test-support")]
     prewrite_limits: Arc<Mutex<Option<(u64, Duration, u64)>>>,
+    /// Test seam: the clock `PREWRITE_OPEN_AT_LEAST` is read by.
+    #[cfg(feature = "test-support")]
+    prewrite_clock: Arc<Mutex<Option<PrewriteClock>>>,
     /// Test seam: whether writers may key payloads for reuse. Per store, so one process can
     /// hold a reusing store and a non-reusing reference.
     #[cfg(feature = "test-support")]
@@ -8788,6 +8791,8 @@ pub enum BatchPrewriteStage {
 }
 #[cfg(feature = "test-support")]
 type BatchPrewriteHook = Box<dyn FnMut(BatchPrewriteStage) -> Result<()> + Send>;
+#[cfg(feature = "test-support")]
+type PrewriteClock = Box<dyn FnMut() -> Instant + Send>;
 
 /// The short transactions a batch publication writes its unnamed rows in, before the one
 /// transaction that names them (#995): the raw batch, which only a selection makes part of a
@@ -8812,6 +8817,8 @@ struct PrewriteTransactions<'a> {
     largest: std::cell::Cell<u64>,
     #[cfg(feature = "test-support")]
     hook: &'a Mutex<Option<BatchPrewriteHook>>,
+    #[cfg(feature = "test-support")]
+    clock: &'a Mutex<Option<PrewriteClock>>,
 }
 /// The open pre-write transaction.
 struct OpenPrewrite<'a> {
@@ -8830,10 +8837,17 @@ impl<'a> PrewriteTransactions<'a> {
             *open = Some(OpenPrewrite {
                 watch,
                 changes: self.db.total_changes(),
-                began: Instant::now(),
+                began: self.now(),
             });
         }
         Ok(())
+    }
+    fn now(&self) -> Instant {
+        #[cfg(feature = "test-support")]
+        if let Some(clock) = self.clock.lock().unwrap().as_mut() {
+            return clock();
+        }
+        Instant::now()
     }
     /// Marks the open transaction as holding readers out once it has spilled.
     fn check(&self) {
@@ -8878,7 +8892,8 @@ impl<'a> PrewriteTransactions<'a> {
         let full = self.open.borrow().as_ref().is_some_and(|open| {
             let rows = self.db.total_changes().saturating_sub(open.changes);
             rows >= self.most_rows
-                || rows >= self.chunk_rows && open.began.elapsed() >= self.open_at_least
+                || rows >= self.chunk_rows
+                    && self.now().duration_since(open.began) >= self.open_at_least
         });
         if full {
             self.next()?;
@@ -9032,6 +9047,7 @@ fn prewrite_raw_rows(
             // its rollback would have admitted. Rows a revision still names stay, and so does
             // the rejection they cause.
             while collect_unselected_batch_chunk(db, abandoned)? {
+                prewrite.check();
                 gate()?;
                 prewrite.next_if_full()?;
             }
@@ -13510,6 +13526,8 @@ impl Store {
             #[cfg(feature = "test-support")]
             prewrite_limits: Arc::default(),
             #[cfg(feature = "test-support")]
+            prewrite_clock: Arc::default(),
+            #[cfg(feature = "test-support")]
             payload_reuse_disabled: Arc::default(),
             #[cfg(feature = "test-support")]
             payload_join_inputs: Arc::default(),
@@ -15873,6 +15891,8 @@ impl Store {
             largest: std::cell::Cell::default(),
             #[cfg(feature = "test-support")]
             hook: &self.batch_prewrite_hook,
+            #[cfg(feature = "test-support")]
+            clock: &self.prewrite_clock,
         }
     }
 
@@ -20591,6 +20611,13 @@ impl Store {
         most_rows: u64,
     ) {
         *self.prewrite_limits.lock().unwrap() = Some((rows, open_at_least, most_rows));
+    }
+
+    /// The clock that says how long a pre-write transaction has been open.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_prewrite_clock_for_tests(&self, clock: impl FnMut() -> Instant + Send + 'static) {
+        *self.prewrite_clock.lock().unwrap() = Some(Box::new(clock));
     }
 
     #[cfg(feature = "test-support")]

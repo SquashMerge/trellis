@@ -7819,10 +7819,11 @@ fn encoding_a_repeated_basis_once_stores_the_same_rows() {
 /// #2093: a pre-write transaction commits once it has both enough rows and enough time open, or
 /// the most rows it may have. The limits only move where transactions end: one batch, written
 /// into the same index under each, stores the same rows, the publishing transaction's included.
+/// The clock is the test's: each reading is a second later than the one before.
 #[test]
 fn the_prewrite_limits_decide_only_where_a_transaction_ends() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
     use trellis::store::BatchPrewriteStage;
     let extra = ["src/D.js", "src/E.js"];
     let (world, descriptor) = shared_target_batch(&extra, &[17]);
@@ -7835,11 +7836,26 @@ fn the_prewrite_limits_decide_only_where_a_transaction_ends() {
         .unwrap();
     let head = joined.destination_pin();
     let leader = world.store.publication_for_tests().unwrap();
-    let commits = Arc::new(AtomicUsize::new(0));
-    let counted = commits.clone();
+    // For every transaction that ended: how often the clock was read by then, and the payloads
+    // committed so far. Only the part that writes the documents' evidence writes those.
+    let commits = Arc::new(std::sync::Mutex::new(Vec::<(u64, i64)>::new()));
+    let readings = Arc::new(AtomicU64::new(0));
+    let (began, ticks) = (Instant::now(), readings.clone());
+    world.store.set_prewrite_clock_for_tests(move || {
+        began + Duration::from_secs(ticks.fetch_add(1, Ordering::Relaxed))
+    });
+    let (index_db, seen) = (world.index_db.clone(), commits.clone());
     world.store.set_batch_prewrite_hook_for_tests(move |stage| {
         if stage == BatchPrewriteStage::BetweenChunks {
-            counted.fetch_add(1, Ordering::Relaxed);
+            let db = rusqlite::Connection::open_with_flags(
+                &index_db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let payloads = table_counts(&db, &["semantic_payloads"])[0];
+            seen.lock()
+                .unwrap()
+                .push((readings.load(Ordering::Relaxed), payloads));
         }
         Ok(())
     });
@@ -7854,11 +7870,13 @@ fn the_prewrite_limits_decide_only_where_a_transaction_ends() {
         (u64::MAX, Duration::ZERO, u64::MAX),
         // The most rows, too little time.
         (1, never, 1),
+        // Enough rows, and enough time at the second look.
+        (1, Duration::from_secs(2), u64::MAX),
     ] {
         world
             .store
             .set_prewrite_limits_for_tests(rows, open_at_least, most_rows);
-        commits.store(0, Ordering::Relaxed);
+        commits.lock().unwrap().clear();
         let error = world
             .store
             .publish_semantic_batch_observing_for_tests(
@@ -7877,20 +7895,30 @@ fn the_prewrite_limits_decide_only_where_a_transaction_ends() {
             format!("{error:#}").contains("read before the commit"),
             "{error:#}"
         );
-        ended.push(commits.load(Ordering::Relaxed));
+        ended.push(commits.lock().unwrap().clone());
         // The next round writes every row again: nothing of this one is left to reuse.
         world.store.maintain_revisions(&leader).unwrap();
         let left = table_counts(&world.db(), &PREWRITTEN_TABLES);
         assert!(left.iter().all(|rows| *rows == 0), "{left:?}");
     }
     // With either limit out of reach, only the capture and the raw documents end theirs.
-    assert_eq!(ended[1..3], [2, 2], "{ended:?}");
-    assert_eq!(ended[3], ended[0], "{ended:?}");
-    assert!(ended[0] > 4, "{ended:?}");
+    assert_eq!([ended[1].len(), ended[2].len()], [2, 2], "{ended:?}");
+    assert_eq!(ended[3].len(), ended[0].len(), "{ended:?}");
+    // Transactions end between the documents' evidence too, not only between the raw rows.
+    for ended in [&ended[0], &ended[3], &ended[4]] {
+        let payloads: std::collections::BTreeSet<i64> = ended.iter().map(|end| end.1).collect();
+        assert!(payloads.len() > 2, "{ended:?}");
+    }
+    // After those two, each transaction reads the clock when it begins, stays open at the
+    // first look and ends at the second. The next one counts from its own beginning.
+    let looks: Vec<u64> = ended[4][1..].windows(2).map(|w| w[1].0 - w[0].0).collect();
+    assert!(looks.len() > 4, "{ended:?}");
+    assert!(looks.iter().all(|&looks| looks == 3), "{ended:?}");
     assert!(stored[0].len() > 10);
     assert_eq!(stored[0], stored[1]);
     assert_eq!(stored[0], stored[2]);
     assert_eq!(stored[0], stored[3]);
+    assert_eq!(stored[0], stored[4]);
 }
 
 /// #995: a failure after the pre-write and before the publishing COMMIT leaves the prior head
