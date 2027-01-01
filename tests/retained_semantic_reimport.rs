@@ -1443,8 +1443,20 @@ fn fresh_trellis_run_keeps_strict_basis_without_a_successful_retention_slot() {
 
 #[test]
 fn retained_recovery_does_not_follow_a_later_native_change_at_cutoff() {
+    refuse_a_later_native_change_at_cutoff(false);
+}
+
+/// Nor if each drain after the binding is overtaken by another edit, so that none finishes
+/// before the tries run out (#2176).
+#[test]
+fn retained_recovery_does_not_follow_a_later_native_change_without_a_finished_drain() {
+    refuse_a_later_native_change_at_cutoff(true);
+}
+
+fn refuse_a_later_native_change_at_cutoff(overtaken: bool) {
     let hooks = tempfile::tempdir().unwrap();
     let socket = hooks.path().join("cutoff.sock");
+    let unfinished = hooks.path().join("unfinished");
     let startup_dir = hooks.path().join("after-startup");
     let startup_socket = SocketPaths::new(&startup_dir).socket;
     let world = World::with_named_hook("TRELLIS_TEST_SEMANTIC_CUTOFF_SOCKET", Some(&socket));
@@ -1473,6 +1485,7 @@ fn retained_recovery_does_not_follow_a_later_native_change_at_cutoff() {
     let index = rebuilt_cli()
         .env("TRELLIS_TEST_SEMANTIC_CUTOFF_SOCKET", &socket)
         .env("TRELLIS_TEST_RETAINED_AFTER_STARTUP_DIR", &startup_dir)
+        .env("TRELLIS_TEST_SEMANTIC_UNFINISHED_DRAINS", &unfinished)
         .args(["index", "--workspace"])
         .arg(&world.checkout.root)
         .args(["--max-file-bytes", "1048576"])
@@ -1521,6 +1534,9 @@ fn retained_recovery_does_not_follow_a_later_native_change_at_cutoff() {
         "function changed() { later(); }\n",
     )
     .unwrap();
+    if overtaken {
+        fs::write(&unfinished, "published").unwrap();
+    }
     std::os::unix::net::UnixStream::connect(&socket).unwrap();
     reply(
         "index during retained cutoff",
@@ -1529,6 +1545,9 @@ fn retained_recovery_does_not_follow_a_later_native_change_at_cutoff() {
     trellis::testing::wait_until("later native change refuses retained request", || {
         world.generated_rows()[1].0 == "failed"
     });
+    if overtaken {
+        fs::remove_file(&unfinished).unwrap();
+    }
     // The later native identity can trigger one separate retained attempt under the
     // existing owner policy; it cannot move this terminal request backwards.
     trellis::testing::wait_until(

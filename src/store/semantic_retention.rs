@@ -403,6 +403,24 @@ impl Store {
         producer: &str,
         destination: IndexPin,
     ) -> Result<bool> {
+        self.retained_run(options, producer, Some(destination))
+    }
+
+    /// Whether `options` are those of a retained run, whatever head might need it again.
+    pub(crate) fn is_retained_run(
+        &self,
+        options: &crate::store::requests::GeneratedImportOptions,
+        producer: &str,
+    ) -> Result<bool> {
+        self.retained_run(options, producer, None)
+    }
+
+    fn retained_run(
+        &self,
+        options: &crate::store::requests::GeneratedImportOptions,
+        producer: &str,
+        needed_at: Option<IndexPin>,
+    ) -> Result<bool> {
         if options.origin != crate::semantic_batch::origin::GenerationOrigin::TrellisRun {
             return Ok(false);
         }
@@ -412,11 +430,14 @@ impl Store {
             Err(error) if producer_retention::unavailable_catalog(&error) => return Ok(false),
             Err(error) => return Err(error),
         }
-        let needed: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM semantic_reimport WHERE revision_id=?1 AND producer=?2)",
-            params![semantic_pin_key(destination), producer],
-            |row| row.get(0),
-        )?;
+        let needed: bool = match needed_at {
+            Some(pin) => db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM semantic_reimport WHERE revision_id=?1 AND producer=?2)",
+                params![semantic_pin_key(pin), producer],
+                |row| row.get(0),
+            )?,
+            None => true,
+        };
         Ok(needed
             && producer_retention::slots(&db)?
                 .iter()

@@ -7,6 +7,22 @@ use std::{
 };
 
 #[test]
+fn only_an_edit_during_a_capture_counts_as_drift() {
+    use crate::capture::{SourceInputDrift, WorkspaceInventoryDrift};
+    let edits: [anyhow::Error; 2] = [
+        SourceInputDrift("input contents drift").into(),
+        anyhow::Error::from(WorkspaceInventoryDrift).context("reconcile"),
+    ];
+    assert!(edits.iter().all(capture_drifted));
+    let others = [
+        crate::store::topology::StorageBusy.into(),
+        std::io::Error::from(std::io::ErrorKind::PermissionDenied).into(),
+        anyhow::anyhow!("workspace inventory drift"),
+    ];
+    assert!(!others.iter().any(capture_drifted));
+}
+
+#[test]
 fn acquired_leader_cannot_claim_its_own_row_at_precommit_capture_pause() {
     use crate::store::topology::IndexNotReady;
     use std::sync::mpsc;
