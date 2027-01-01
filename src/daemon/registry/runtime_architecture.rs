@@ -65,7 +65,7 @@ fn passive_apps(answer: anyhow::Result<serde_json::Value>) -> anyhow::Result<ser
 
 impl CheckoutRuntime {
     /// Bind one captured configuration to this admission's already published head core.
-    /// Missing or mismatched publication is retryable; this path never submits core work.
+    /// Missing or mismatched publication is retryable; the wait that follows asks for the core.
     pub fn explore_architecture_context(
         &self,
         response: &CheckoutEvidence,
@@ -103,7 +103,7 @@ impl CheckoutRuntime {
     /// #1783: the outbound references of `files` for a directory's structure view, from the
     /// admission's published core. They read no rules, so any core that resolves through this
     /// capture's import mappings answers, as it answers a references read grouped by
-    /// directory; a missing or invalid rules file maps nothing. Never submits core work.
+    /// directory; a missing or invalid rules file maps nothing.
     pub(crate) fn explore_directory_references(
         &self,
         response: &CheckoutEvidence,
@@ -129,8 +129,9 @@ impl CheckoutRuntime {
         crate::architecture_read::structure_references(&core, response, configuration, files, check)
     }
 
-    /// Explore's released-attempt retry wait. The ordinary Architecture wait may ask
-    /// the owner for a core; a published-only composite must use this signal-only path.
+    /// Explore's wait once its attempt has ended: it asks the owner for a core that no build is
+    /// making (#2182). Unlike the ordinary Architecture wait, it never waits for a newer head's
+    /// core: Explore admits that head first.
     pub fn explore_architecture_still_building(
         &self,
         building: &crate::http::architecture::ArchitectureBuilding,
@@ -666,8 +667,9 @@ impl CheckoutRuntime {
         crate::store::EvidenceResponse::app_files(&assignment, &part, &named, check)
     }
 
-    /// Passive workspace inventory from an already captured rules file. No second
-    /// configuration load, owner request or wait is allowed on the composite read.
+    /// Workspace inventory from an already captured rules file. The composite read allows no
+    /// second configuration load and no wait: a missing core is asked for, and the answer says
+    /// `building` (#2182).
     pub fn explore_workspace_apps(
         &self,
         response: &CheckoutEvidence,
@@ -675,43 +677,23 @@ impl CheckoutRuntime {
         check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
     ) -> anyhow::Result<serde_json::Value> {
         let answer = (|| {
-            check()?;
-            let pin = response.selected_pin(None)?;
-            anyhow::ensure!(
-                pin == configuration.pin(),
-                "store_unavailable: architecture admission mismatch"
-            );
-            let config = configuration.config();
-            let core = self.passive_app_core(pin, config, check)?;
-            let (assignment, part) =
-                crate::store::EvidenceResponse::app_assignment_at(config, &core, check)?;
+            let core = self
+                .explore_architecture_core(response, configuration, check)
+                .inspect_err(|error| {
+                    if let (Some(building), Ok(resources)) =
+                        (error.downcast_ref(), self.resources())
+                    {
+                        resources.scheduler.architecture_request(building);
+                    }
+                })?;
+            let (assignment, part) = crate::store::EvidenceResponse::app_assignment_at(
+                configuration.config(),
+                &core,
+                check,
+            )?;
             crate::store::EvidenceResponse::app_inventory(&assignment, &part, check)
         })();
         passive_apps(answer)
-    }
-
-    fn passive_app_core(
-        &self,
-        pin: IndexPin,
-        config: Option<&crate::rules::Config>,
-        check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
-    ) -> anyhow::Result<Arc<crate::architecture_core::ArchitectureCore>> {
-        check()?;
-        let hash = config.map(|config| config.content_hash.as_str());
-        let core = self
-            .resources()?
-            .scheduler
-            .architecture_core_if_available(pin, Duration::ZERO, check)
-            .filter(|core| http::architecture::CoreRules::Exactly(hash).admits(core.rules_hash()));
-        core.ok_or_else(|| {
-            http::architecture::ArchitectureBuilding {
-                pin,
-                progress: None,
-                rules: http::architecture::CoreRules::Exactly(hash).into(),
-                proposal: None,
-            }
-            .into()
-        })
     }
 
     /// The head's core and the rules file it evaluated, for each file's app (#851).

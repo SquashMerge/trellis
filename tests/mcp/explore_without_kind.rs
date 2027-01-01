@@ -1,11 +1,11 @@
 #![cfg(feature = "test-support")]
 //! #1939, #2134: a call without `kind` whose target names a declaration and nothing else
 //! doesn't wait for the architecture build.
-use crate::explore_catalog::{Checkout, files, rows, section, success};
+use crate::explore_catalog::{Checkout, files, hold_build, rows, section, success};
 use crate::mcp_protocol::published_inactive_checkout;
 use crate::rules_revisions::republish;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::Arc;
 
 /// A layer of the npm app `chart.js`, so it is also named `chart.js::load`, as the function of
 /// the file `chart.js` is; and an app named like a declaration.
@@ -16,23 +16,6 @@ const RULES: &str = "version = 1\n\
 /// Rules that parse, for an app the checkout doesn't have.
 const UNFIT_RULES: &str =
     "version = 1\n[layers.web]\napp = \"nosuch\"\norder = 1\npaths = [\"src\"]\n";
-
-/// Holds every following build before its core is published, until the sender is dropped.
-fn hold_build(scheduler: &trellis::http::DaemonState) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
-    let (entered, reached) = mpsc::channel();
-    let (release, held) = mpsc::channel::<()>();
-    let held = Mutex::new(held);
-    scheduler.set_architecture_hook_for_tests(Arc::new(move |point| {
-        if point == "architecture_apps" {
-            let _ = entered.send(());
-            let _ = held
-                .lock()
-                .unwrap()
-                .recv_timeout(trellis::testing::HANG_BACKSTOP);
-        }
-    }));
-    (reached, release)
-}
 
 fn call(target: &str, aspects: Option<&[&str]>) -> Value {
     let mut call = json!({"schemaVersion":1,"target":target});

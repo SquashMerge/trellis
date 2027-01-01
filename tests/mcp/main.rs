@@ -25,6 +25,7 @@ mod callers_constructors;
 mod callers_js_ts;
 mod callers_jsx;
 mod explore_answers;
+mod explore_build_request;
 mod explore_candidate_labels;
 mod explore_catalog;
 mod explore_detail;

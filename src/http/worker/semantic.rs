@@ -1653,6 +1653,44 @@ mod tests {
         assert!(basis.store.pending_semantic_target().unwrap().is_some());
     }
 
+    /// #2182: so does an Explore question's wait, after every edit, while the catch-up of each
+    /// head stays queued.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn an_explore_wait_for_the_deferred_head_builds_it_after_every_edit() {
+        use crate::http::architecture::{ArchitectureBuilding, CoreRules};
+        let (basis, points, first) = deferred_head();
+        let state = &basis.state;
+        let asked = |pin| {
+            let builds = state.architecture_builds_for_tests();
+            let error = state
+                .architecture_published(pin, CoreRules::Exactly(None), &mut || Ok(()))
+                .err()
+                .expect("the deferred head has no core");
+            let building = error.downcast_ref::<ArchitectureBuilding>().unwrap();
+            assert_eq!(state.architecture_builds_for_tests(), builds);
+            let still = state.architecture_published_still_building(
+                building,
+                crate::testing::HANG_BACKSTOP,
+                &mut || Ok(()),
+            );
+            assert!(still.is_none());
+            let core = state
+                .architecture_published(pin, CoreRules::Exactly(None), &mut || Ok(()))
+                .unwrap();
+            assert_eq!(core.pin, pin);
+            state.await_architecture_idle_for_tests();
+            assert_eq!(state.architecture_builds_for_tests(), builds + 1);
+            assert!(basis.store.pending_semantic_target().unwrap().is_some());
+        };
+        asked(first);
+        let second = native_edit(&basis, "function f(){g();} // another edit\n");
+        assert_ne!(second, first);
+        reach(&points, "architecture_deferred_to_catchup");
+        state.await_architecture_idle_for_tests();
+        asked(second);
+    }
+
     /// A recorder of the owner's hook points that holds the owner at `hold`'s first
     /// occurrence until the returned sender is dropped or sent to.
     #[cfg(feature = "test-support")]
@@ -1691,6 +1729,64 @@ mod tests {
             .unwrap()
             .revision
             .unwrap()
+    }
+
+    /// #2182: a requested build never holds the catch-up up, whose publication then replaces it.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_catch_up_publishes_while_the_build_an_explore_question_asked_for_runs() {
+        let basis = semantic_basis();
+        let (points, release) = owner_points_held(&basis.state, "architecture_apps");
+        let native = native_edit(&basis, "function f(){g();} // edit\n");
+        reach(&points, "architecture_deferred_to_catchup");
+        basis.state.architecture_request(&missing(native));
+        reach(&points, "architecture_apps");
+        basis.state.worker_step().unwrap();
+        basis.state.next_wake();
+        basis.state.inbox.wait(Some(Instant::now()));
+        let mut semantic = SemanticMaintenance::default();
+        for _ in 0..10_000 {
+            if basis.store.index_baseline().unwrap() != native {
+                break;
+            }
+            semantic.run_unit(&basis.state, &basis.cancel);
+        }
+        let caught_up = basis.store.index_baseline().unwrap();
+        assert_ne!(caught_up, native);
+        assert!(basis.store.pending_semantic_target().unwrap().is_none());
+        drop(release);
+        basis.state.await_architecture_idle_for_tests();
+        let attempts = basis.state.architecture_attempts_for_tests();
+        let last = attempts.last().unwrap();
+        assert_eq!((last.pin, last.published), (caught_up, true));
+    }
+
+    /// #2182: a request the next edit overtakes before the owner chose its work builds neither
+    /// that head nor the new one, whose own catch-up is queued.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_request_overtaken_by_an_edit_builds_nothing() {
+        let (basis, _points, first) = deferred_head();
+        let (points, release) = owner_points_held(&basis.state, "architecture_step_started");
+        basis.state.architecture_request(&missing(first));
+        reach(&points, "architecture_step_started");
+        let second = native_edit(&basis, "function f(){g();} // another edit\n");
+        assert_ne!(second, first);
+        drop(release);
+        reach(&points, "architecture_deferred_to_catchup");
+        basis.state.await_architecture_idle_for_tests();
+        assert_eq!(basis.state.architecture_builds_for_tests(), 0);
+    }
+
+    /// What an Explore read of `pin` without a rules file finds while its core is missing.
+    #[cfg(feature = "test-support")]
+    fn missing(pin: crate::model::IndexPin) -> crate::http::architecture::ArchitectureBuilding {
+        crate::http::architecture::ArchitectureBuilding {
+            pin,
+            progress: None,
+            rules: crate::http::architecture::CoreRules::Exactly(None).into(),
+            proposal: None,
+        }
     }
 
     /// #1313 T10b review: a read of an older retained pin after a read of the head must not

@@ -105,6 +105,7 @@ async fn explore_workspace_1775_startup_failure_schemas() {
         .await
         .runtime(&checkout.identity.root_key)
         .unwrap();
+    let (_reached, _build) = hold_build(&runtime.browser_scheduler().unwrap());
     let clock = runtime.clone();
     runtime.set_mcp_building_gate_for_tests(Arc::new(move || {
         clock.advance_mcp_clock_for_tests(std::time::Duration::from_secs(60));
@@ -248,6 +249,26 @@ async fn explore_workspace_1775_startup_failure_schemas() {
     crate::mcp_protocol::validate_structured_content(&pairs);
 }
 
+/// Holds every following build before its core is published, until the sender is dropped.
+pub(super) fn hold_build(
+    scheduler: &trellis::http::DaemonState,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    use std::sync::{Mutex, mpsc};
+    let (entered, reached) = mpsc::channel();
+    let (release, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    scheduler.set_architecture_hook_for_tests(Arc::new(move |point| {
+        if point == "architecture_apps" {
+            let _ = entered.send(());
+            let _ = held
+                .lock()
+                .unwrap()
+                .recv_timeout(trellis::testing::HANG_BACKSTOP);
+        }
+    }));
+    (reached, release)
+}
+
 pub(super) struct Checkout {
     _temp: tempfile::TempDir,
     pub identity: trellis::store::topology::WorkspaceIdentity,
@@ -340,8 +361,8 @@ impl Checkout {
     }
 
     /// Have the owner build the core of the current head and rules files, and wait for it. A
-    /// test's watcher has no OS delivery, and an Explore read starts no build, so nothing else
-    /// need build the core of a rules file the test changed.
+    /// test's watcher has no OS delivery, so nothing else need build the core of a rules file the test
+    /// changed before a read asks for it.
     pub async fn built(&self) {
         architecture_built(&self.registry, &self.identity).await;
     }

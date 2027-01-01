@@ -11,17 +11,23 @@ async fn explore_workspace_1775_declaration_states() {
         &crate::explore_catalog::files(),
     );
     let (checkout, _release) = Checkout::held(temp, identity, topology).await;
+    let scheduler = checkout.runtime().await.browser_scheduler().unwrap();
+    let (reached, build) = crate::explore_catalog::hold_build(&scheduler);
+    let mut build = Some(build);
     let mut explore = checkout.session();
     for expected in ["building", "ready", "invalidRules"] {
         if expected == "ready" {
-            let runtime = checkout
-                .registry
-                .lock()
-                .await
-                .runtime(&checkout.identity.root_key)
+            // #2182: the first answer asked for the build without waiting for it.
+            reached
+                .recv_timeout(trellis::testing::HANG_BACKSTOP)
                 .unwrap();
-            let scheduler = runtime.browser_scheduler().unwrap();
-            scheduler.architecture_hint();
+            // Asking again while it runs starts no other.
+            let again = explore.explore(json!({"schemaVersion":1,"target":".","kind":"workspace"}));
+            let apps = &section(&again, "declaration")["meta"]["workspace"]["apps"];
+            assert_eq!(apps["state"], "building", "{again}");
+            assert_eq!(scheduler.architecture_builds_for_tests(), 1);
+            drop(build.take());
+            let scheduler = scheduler.clone();
             tokio::task::spawn_blocking(move || scheduler.await_architecture_idle_for_tests())
                 .await
                 .unwrap();

@@ -333,6 +333,15 @@ impl OwnerState {
         }
     }
 
+    /// A read wants `pin`'s own core: a head whose catch-up is queued is built rather than
+    /// left to the catch-up (#1313 T10b, #934).
+    fn demand(&mut self, pin: IndexPin) {
+        self.ask_for(pin);
+        if self.deferred == Some(pin) {
+            self.deferred = None;
+        }
+    }
+
     /// Whether a turn skips building `head` for a queued semantic catch-up (#1313 T10b): the
     /// catch-up targets this same head, nothing asked for this head (a read, or a unit of
     /// its catch-up that ended without publishing it), and no unit ended since the turn
@@ -361,6 +370,17 @@ impl OwnerState {
             .collect();
         bases.sort_by_key(|core| std::cmp::Reverse(core.pin.index_revision));
         bases
+    }
+
+    /// Whether nothing answers a read of `pin` under `rules`, no build is making its core, and
+    /// the head has not moved past it.
+    fn needs_asking(&self, pin: IndexPin, rules: CoreRules<'_>) -> bool {
+        !self.shutdown
+            && !self.passed(pin)
+            && self.answer(pin, rules).is_none()
+            && !self.running.as_ref().is_some_and(|running| {
+                running.pin == pin && rules.admits(running.rules_hash.as_deref())
+            })
     }
 
     fn answer(&self, pin: IndexPin, rules: CoreRules<'_>) -> Option<&Published> {
@@ -1066,12 +1086,7 @@ impl DaemonState {
             let progress = running.and_then(|running| running.progress);
             if running.is_none() && !submitted {
                 submitted = true;
-                // A read of a head whose catch-up is queued wants that head's own core: the
-                // owner builds it rather than wait for the catch-up (#1313 T10b, #934).
-                state.ask_for(pin);
-                if state.deferred == Some(pin) {
-                    state.deferred = None;
-                }
+                state.demand(pin);
                 state.ask();
                 self.start_architecture_owner(&mut state);
                 owner.changed.notify_all();
@@ -1096,6 +1111,29 @@ impl DaemonState {
             }
             state = self.wait_for_owner(state, remaining, check)?;
         }
+    }
+
+    /// Ask for the core Explore found missing, without waiting for it (#2182). Unlike another
+    /// read's request it leaves the owner's retries as they are: a published failure keeps its
+    /// next attempt's time, and a retry budget that ran out does not start over. Asking again
+    /// changes nothing while a build of it is asked for or runs.
+    pub(crate) fn architecture_request(self: &Arc<Self>, building: &ArchitectureBuilding) {
+        let mut state = self.architecture.0.state.lock().unwrap();
+        self.request_missing(&mut state, building);
+    }
+
+    fn request_missing(self: &Arc<Self>, state: &mut OwnerState, building: &ArchitectureBuilding) {
+        if !state.needs_asking(building.pin, building.rules.core_rules()) {
+            return;
+        }
+        #[cfg(feature = "test-support")]
+        {
+            state.demanded = true;
+        }
+        state.demand(building.pin);
+        state.hinted |= state.retry_at.is_none();
+        self.start_architecture_owner(state);
+        self.architecture.0.changed.notify_all();
     }
 
     /// Ask the owner for an older retained revision a page is showing, after the head.
@@ -1174,11 +1212,12 @@ impl DaemonState {
         self.architecture_published(pin, rules, check)
     }
 
-    /// Wait only for owner-published outcomes, without asking for a core. The caller
-    /// has released its admission first. `None` means re-admit (an outcome, shutdown
-    /// or failed check); `Some` is the still-missing core or the owner's newer head.
+    /// Wait for the owner's outcome, and ask for the core once if no build is making it
+    /// (#2182). The caller has released its admission first. `None` means re-admit (an
+    /// outcome, shutdown or failed check); `Some` is the still-missing core or the owner's
+    /// newer head.
     pub(crate) fn architecture_published_still_building(
-        &self,
+        self: &Arc<Self>,
         building: &ArchitectureBuilding,
         wait: Duration,
         check: &mut impl FnMut() -> anyhow::Result<()>,
@@ -1190,8 +1229,18 @@ impl DaemonState {
         let owner = &self.architecture.0;
         let rules = building.rules.core_rules();
         let mut state = owner.state.lock().unwrap();
+        self.request_missing(&mut state, building);
+        let observed = state.observed;
         loop {
             if state.answer(building.pin, rules).is_some() || state.shutdown {
+                return None;
+            }
+            // The rules file changed since the caller read it: no build of its rules is coming.
+            if state.observed != observed
+                && state.live.as_ref().is_some_and(|live| {
+                    live.key.pin == building.pin && !rules.admits(live.key.rules_hash.as_deref())
+                })
+            {
                 return None;
             }
             let pin = if state.passed(building.pin) {
@@ -2196,11 +2245,6 @@ mod tests {
         let building = error.downcast_ref::<ArchitectureBuilding>().unwrap();
         assert_eq!(building.pin, pin);
         assert_eq!(building.rules, WantedRules::Exactly(None));
-        assert!(
-            state
-                .architecture_published_still_building(building, Duration::ZERO, &mut || Ok(()),)
-                .is_some()
-        );
         let owner = state.architecture.0.state.lock().unwrap();
         assert_eq!(
             (
@@ -2287,8 +2331,10 @@ mod tests {
         assert_eq!(state.architecture_builds_for_tests(), builds);
     }
 
+    /// #2182: Explore's wait asks for a core that no build is making, and ends with it. A core
+    /// that is published is not asked for again.
     #[test]
-    fn explore_context_core_published_wait_uses_owner_signal_without_requesting() {
+    fn explore_context_core_wait_asks_for_a_missing_core_once() {
         let (_tmp, _store, state, _roots, _identity) =
             crate::http::exceptional_recovery_tests::fixture();
         reconcile_without_architecture(&state);
@@ -2299,34 +2345,6 @@ mod tests {
             rules: WantedRules::Exactly(None),
             proposal: None,
         };
-        let (entered, waiting) = mpsc::channel();
-        state.set_architecture_hook_for_tests(Arc::new(move |point| {
-            if point == "architecture_published_waiting" {
-                entered.send(()).unwrap();
-            }
-        }));
-        let publisher = state.clone();
-        let published = std::thread::spawn(move || {
-            waiting.recv_timeout(crate::testing::HANG_BACKSTOP).unwrap();
-            let failure = anyhow::anyhow!("bounded_work: published fixture");
-            publisher
-                .architecture
-                .0
-                .state
-                .lock()
-                .unwrap()
-                .published
-                .push(Published {
-                    key: CoreKey {
-                        pin,
-                        rules_hash: None,
-                    },
-                    outcome: Err(CoreFailure::of(&failure)),
-                    report_once: false,
-                    specifiers: Vec::new(),
-                });
-            publisher.architecture.0.changed.notify_all();
-        });
         assert!(
             state
                 .architecture_published_still_building(
@@ -2336,14 +2354,77 @@ mod tests {
                 )
                 .is_none()
         );
-        published.join().unwrap();
-        let error = state
+        let core = state
             .architecture_published(pin, CoreRules::Exactly(None), &mut || Ok(()))
-            .err()
             .unwrap();
-        assert_eq!(error.to_string(), "bounded_work: published fixture");
+        assert_eq!(core.pin, pin);
+        state.architecture_request(&building);
+        state.await_architecture_idle_for_tests();
+        assert_eq!(state.architecture_builds_for_tests(), 1);
+    }
+
+    /// #2182: a wait for rules the owner finds replaced ends, so the caller reads the new ones.
+    #[test]
+    fn explore_context_core_wait_ends_when_its_rules_are_replaced() {
+        let (_tmp, _store, state, _roots, _identity) =
+            crate::http::exceptional_recovery_tests::fixture();
+        reconcile_without_architecture(&state);
+        let building = ArchitectureBuilding {
+            pin: head(&state),
+            progress: None,
+            rules: WantedRules::Exactly(Some("replaced".into())),
+            proposal: None,
+        };
+        let still = state.architecture_published_still_building(
+            &building,
+            crate::testing::HANG_BACKSTOP,
+            &mut || Ok(()),
+        );
+        assert!(still.is_none());
+    }
+
+    /// #2182: while a temporary failure is published, asking leaves it, the time of its next
+    /// attempt and the owner's retry budget as they are.
+    #[test]
+    fn explore_context_core_request_keeps_the_owners_retries() {
+        let (_tmp, _store, state, _roots, _identity) =
+            crate::http::exceptional_recovery_tests::fixture();
+        reconcile_without_architecture(&state);
+        let pin = head(&state);
+        let building = ArchitectureBuilding {
+            pin,
+            progress: None,
+            rules: WantedRules::Exactly(None),
+            proposal: None,
+        };
+        let key = CoreKey {
+            pin,
+            rules_hash: None,
+        };
+        let due = {
+            let mut owner = state.architecture.0.state.lock().unwrap();
+            owner.retries = CONTENTION_RETRIES;
+            owner.publish_passing(
+                key,
+                CoreFailure::of(&anyhow::anyhow!("storage_busy: test")),
+                Vec::new(),
+            );
+            owner.later.as_ref().unwrap().due
+        };
+        for _ in 0..3 {
+            state.architecture_request(&building);
+            let error = state
+                .architecture_published(pin, CoreRules::Exactly(None), &mut || Ok(()))
+                .err()
+                .expect("the failure stays published");
+            assert!(error.is::<BuildMayPass>(), "{error:#}");
+        }
+        let owner = state.architecture.0.state.lock().unwrap();
+        assert!(!owner.hinted);
+        assert_eq!(owner.retries, CONTENTION_RETRIES);
+        assert_eq!(owner.later.as_ref().unwrap().due, due);
+        drop(owner);
         assert_eq!(state.architecture_builds_for_tests(), 0);
-        assert!(state.architecture.0.state.lock().unwrap().asked.is_empty());
     }
 
     #[test]

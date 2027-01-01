@@ -1773,6 +1773,9 @@ When a caller's binding is stale, possibly stale or absent, the [#724](#amendmen
 - **When it builds.** No timer or poll drives any of these cases.
   - **On the catch-up's publication.** The catch-up's owner signals the Architecture owner when each catch-up unit ends. A published catch-up moves the head, and the owner builds the new head at once.
   - **On a read.** A read of the skipped head asks the owner for it, which builds it at once. So `trellis_references`, `trellis_rules_check` and `trellis_rules_explain` still answer at the catch-up head, labelled as catching up (#934), under the #798 wait and `building` rules.
+
+    *Amended by [#2182: Explore asks for the architecture build it needs](amendments/mcp-readonly-pilot-contract/2182-explore-asks-for-the-build.md).*
+
   - **On a unit that does not publish.** A catch-up unit that ends without publishing (deferred, failed or idle) makes the owner build the skipped head.
 
   A head built for a read or after such a unit is not skipped again.
