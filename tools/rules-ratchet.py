@@ -260,6 +260,7 @@ INDEX_ATTEMPTS = 20
 # `trellis rules check` waits 30 s for the architecture build, so 20 reads are at most
 # 10 minutes of waiting.
 RULES_ATTEMPTS = 20
+CATCH_UP_SECS, CATCH_UP_POLL_SECS = 10 * 60, 5
 # The CLI prints a failure as `Error: <code>: <message>` and exits 1; this is the code.
 ERROR_CODE = re.compile(r"^Error: ([a-z_]+)(?::|$)", re.MULTILINE)
 # Hang backstops for the cleanup: `daemon stop` and the daemon's exit after it, then
@@ -869,18 +870,26 @@ def error_code(done):
     return codes[-1] if codes else None
 
 
-def rules_check(trellis):
+def rules_check(trellis, *, deadline=None):
     """The `rules check` reply. After an import the daemon computes the architecture
     for the new revision; a read waits 30 s for it and then fails with the typed
-    `deadline_exceeded` (docs/architecture-view.md). Only that is asked again."""
+    `deadline_exceeded` (docs/architecture-view.md). Only that is asked again.
+    During catch-up, return None if the shared deadline leaves no time for a reply."""
     for attempt in range(RULES_ATTEMPTS):
-        check = trellis.run("rules", "check")
+        timeout = None
+        if deadline is not None:
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                return None
+        check = trellis.run("rules", "check", timeout=timeout)
         if error_code(check) != "deadline_exceeded":
             break
     # Exit 1 with a reply only says deviations exist.
     try:
         return json.loads(check.stdout)
     except ValueError:
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
         raise Failed(f"rules check (exit {check.returncode}): "
                      f"{check.stderr.strip()[-2000:]}") from None
 
@@ -907,14 +916,32 @@ def measure(trellis, daemon):
             raise Failed(f"producer run {name}: state {run.get('state')}, outcome "
                          f"{run.get('outcome')}, {run.get('errorCode')}")
     reply = rules_check(trellis)
-    payload = reply.get("payload")
-    if payload is None:
-        raise Failed(f"rules check: {json.dumps(reply)[:2000]}")
-    stale = {key: value for key, value in payload["semanticDocumentStatus"].items() if value}
-    if reply.get("catchingUp") or payload["partial"] or stale:
-        raise Failed(f"rules check did not run on fresh, whole evidence: catchingUp "
-                     f"{reply.get('catchingUp')}, partial {payload['partial']}, {stale}")
-    return payload
+    deadline = None
+    while True:
+        payload = reply.get("payload")
+        if payload is None:
+            raise Failed(f"rules check: {json.dumps(reply)[:2000]}")
+        catching_up, partial = reply.get("catchingUp"), payload["partial"]
+        stale = {key: value for key, value in payload["semanticDocumentStatus"].items() if value}
+        # Rules check marks documents that are still catching up as partial.
+        catch_up_only = (partial and catching_up and len(stale) == 1
+                         and stale.get("catchingUp", 0) > 0)
+        if (partial or stale) and not catch_up_only:
+            break
+        if not catching_up:
+            return payload
+        if deadline is None:
+            deadline = time.monotonic() + CATCH_UP_SECS
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(CATCH_UP_POLL_SECS, remaining))
+        Signals.check()
+        reply = rules_check(trellis, deadline=deadline)
+        if reply is None:
+            break
+    raise Failed(f"rules check did not run on fresh, whole evidence: catchingUp "
+                 f"{catching_up}, partial {partial}, {stale}")
 
 
 def build(target_dir):
