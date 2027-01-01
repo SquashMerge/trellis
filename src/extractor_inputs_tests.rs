@@ -139,6 +139,10 @@ const NON_NATIVE_SOURCE_PARSERS: &[(&str, &str)] = &[
     ),
     ("src/metrics.rs", "read-time code metrics"),
     (
+        "src/module_files.rs",
+        "where each `mod name;` leads, looked up by every publication of an index (#2154)",
+    ),
+    (
         "src/own_names.rs",
         "read-time comparison of external names (#1982): Rust items and a Java file's package line",
     ),

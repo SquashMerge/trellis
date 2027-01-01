@@ -2462,6 +2462,109 @@ fn remaining_blockers_keep_their_scope_and_path_order() {
     assert_eq!(textual.outside, 1, "{textual:?}");
 }
 
+/// The documents that leave any list of `Target`'s callers with a gap, at `pin`: their first
+/// place and its cause. `searched`: the documents the answer searches, or all.
+fn blocking(
+    store: &crate::store::Store,
+    pin: crate::model::IndexPin,
+    searched: Option<&[&str]>,
+) -> Vec<(String, u64, &'static str)> {
+    let read = store.evidence_response().unwrap();
+    let selected = read.selected(Some(pin)).unwrap();
+    let mut unmeasured = crate::store::unmeasured::Unmeasured {
+        textual: Some(Default::default()),
+        ..Default::default()
+    };
+    read.mcp_scope_each(
+        &selected,
+        &|key: &crate::native_records::DocumentKey| {
+            searched.is_none_or(|paths| paths.contains(&key.path.as_str()))
+        },
+        true,
+        true,
+        &mut || Ok(()),
+        &mut |_, document| {
+            read.mcp_classify_unmeasured(document, &["Target".into()], &mut unmeasured)
+        },
+    )
+    .unwrap();
+    let textual = unmeasured.textual.unwrap();
+    textual
+        .blocking
+        .iter()
+        .map(|gap| (gap.path.clone(), gap.line, gap.cause))
+        .collect::<Vec<_>>()
+}
+
+/// #2154: a publication that only adds evidence keeps what the publication of its captured
+/// files found for their modules. The next publication of an index looks again.
+#[test]
+#[cfg(feature = "test-support")]
+fn evidence_alone_keeps_what_was_found_for_the_modules() {
+    use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
+    let fixture = ReferenceFixture::split_with_module(|root| {
+        // A second candidate for `mod endpoint;` that isn't indexed.
+        std::fs::create_dir_all(root.join("src/endpoint/mod.rs")).unwrap();
+    });
+    assert_ne!(fixture.pin, fixture.native_pin);
+    assert_eq!(
+        fixture.native_revision(fixture.native_pin),
+        fixture.native_revision(fixture.pin)
+    );
+    assert_eq!(blocking(&fixture.store, fixture.native_pin, None), []);
+    assert_eq!(blocking(&fixture.store, fixture.pin, None), []);
+    let next = fixture.advance();
+    assert_ne!(
+        fixture.native_revision(next),
+        fixture.native_revision(fixture.pin)
+    );
+    let line = fixture.source_text().lines().count() as u64;
+    assert_eq!(
+        blocking(&fixture.store, next, None),
+        [("src/lib.rs".to_owned(), line, "include")]
+    );
+}
+
+/// #2154: a `mod name;` whose file exists but isn't indexed could hide a caller, so the list
+/// has a gap at it, also if `paths` leaves its file out. What is found is stored with the
+/// publication: an answer at its basis doesn't change when the file goes away, and the next
+/// publication looks again.
+#[test]
+fn a_module_whose_file_is_not_indexed_is_a_gap() {
+    let (_state, workspace, store, pin) = native_store(
+        &[
+            (".gitignore", b"hidden.rs\n"),
+            ("src/target.rs", b"pub fn Target() {}\n"),
+            ("src/lib.rs", b"mod target;\nmod hidden;\n"),
+            ("src/hidden.rs", b"fn h() { crate::target::Target(); }\n"),
+            ("src/hidden/mod.rs", b"// another candidate, indexed\n"),
+        ],
+        None,
+        &[],
+    );
+    let gap = [("src/lib.rs".to_owned(), 2, "include")];
+    assert_eq!(blocking(&store, pin, None), gap);
+    assert_eq!(blocking(&store, pin, Some(&["src/target.rs"])), gap);
+
+    std::fs::remove_file(workspace.path().join("src/hidden.rs")).unwrap();
+    assert_eq!(blocking(&store, pin, None), gap, "the basis is fixed");
+    // An edit of another file publishes again, and that looks again.
+    std::fs::write(
+        workspace.path().join("src/target.rs"),
+        "pub fn Target() {}\n\n",
+    )
+    .unwrap();
+    let (next, _owner) = crate::index_coordinator::reconcile_workspace(
+        &store,
+        &crate::indexer::IndexOptions::new(workspace.path().to_owned()),
+        &crate::model::CancelFlag::default(),
+        |_| {},
+    )
+    .unwrap();
+    assert_ne!(next, pin);
+    assert_eq!(blocking(&store, next, None), []);
+}
+
 /// #1802: a direct `include!` whose leading `..` steps out of a captured document's real
 /// directory is followed to a document the answer searches, and is a gap otherwise.
 #[test]

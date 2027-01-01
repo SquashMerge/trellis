@@ -4592,30 +4592,36 @@ pub(crate) mod producer_reference_tests {
 
     impl ReferenceFixture {
         pub(crate) fn new() -> Self {
-            Self::publish(&REFERENCE_GAP, false, "")
+            Self::publish(&REFERENCE_GAP, false, "", |_| {})
         }
 
         /// #1793: the fixture whose Rust gaps hold uses of `Present` that the producer never
         /// emits. `caller` is `qualified`, whose use it does emit.
         pub(crate) fn unemitted() -> Self {
-            Self::publish(&UNEMITTED, false, "")
+            Self::publish(&UNEMITTED, false, "", |_| {})
         }
 
         /// A synthetic two-document variant of the fixture. Move only the target's SCIP
         /// definition; leave the source's measured call without a cross-document binding.
         pub(crate) fn split() -> Self {
-            Self::publish(&REFERENCE_GAP, true, "")
+            Self::publish(&REFERENCE_GAP, true, "", |_| {})
         }
 
         /// The fixture with `filler` appended to the source document after the captured
         /// text, which the capture's ranges never reach (#1743).
         pub(crate) fn with_source_suffix(filler: &str) -> Self {
-            Self::publish(&REFERENCE_GAP, false, filler)
+            Self::publish(&REFERENCE_GAP, false, filler, |_| {})
         }
 
         /// The split fixture with `filler` appended to the source document (#1788).
         pub(crate) fn split_with_source_suffix(filler: &str) -> Self {
-            Self::publish(&REFERENCE_GAP, true, filler)
+            Self::publish(&REFERENCE_GAP, true, filler, |_| {})
+        }
+
+        /// The split fixture whose source declares the endpoint as its module. `between` gets
+        /// the checkout between the publication of the index and that of the evidence (#2154).
+        pub(crate) fn split_with_module(between: impl FnOnce(&std::path::Path)) -> Self {
+            Self::publish(&REFERENCE_GAP, true, "mod endpoint;\n", between)
         }
 
         /// The source document's text as written.
@@ -4623,7 +4629,12 @@ pub(crate) mod producer_reference_tests {
             fs::read_to_string(self._root.path().join(PATH)).unwrap()
         }
 
-        fn publish(fixture: &Capture, split: bool, filler: &str) -> Self {
+        fn publish(
+            fixture: &Capture,
+            split: bool,
+            filler: &str,
+            between: impl FnOnce(&std::path::Path),
+        ) -> Self {
             let state = tempfile::tempdir().unwrap();
             let root = tempfile::tempdir().unwrap();
             let physical = root.path().canonicalize().unwrap();
@@ -4667,6 +4678,7 @@ pub(crate) mod producer_reference_tests {
                     &cancel,
                 )
                 .unwrap();
+            between(&physical);
             let producer = crate::scip_admission::pinned_producer_by_id("rust-analyzer").unwrap();
             let mut artifact = scip::types::Index {
                 metadata: Some(scip::types::Metadata {
@@ -4781,6 +4793,18 @@ pub(crate) mod producer_reference_tests {
             )
             .unwrap();
             self.serve(self.pin)
+        }
+
+        /// The captured files and settings that the publication `pin` is about.
+        pub(crate) fn native_revision(&self, pin: IndexPin) -> String {
+            Connection::open(self.store.index_db_path_for_tests())
+                .unwrap()
+                .query_row(
+                    "SELECT native_revision_id FROM native_revisions WHERE id=?1",
+                    [semantic_pin_key(pin)],
+                    |row| row.get(0),
+                )
+                .unwrap()
         }
 
         fn serve(&self, prior: IndexPin) -> IndexPin {
@@ -4984,7 +5008,7 @@ pub(crate) mod producer_reference_tests {
                  INSERT INTO revision_documents
                  SELECT d.revision_id,d.language,'gen/'||n.i||'.rs',d.vid,d.gid,d.cid,
                      d.capture_stat,d.coverage_requested,d.coverage_selected,d.coverage_state,
-                     d.coverage_diagnostic,1000000+n.i,d.class_complete
+                     d.coverage_diagnostic,1000000+n.i,d.class_complete,d.unclear_module
                  FROM revision_documents d, n
                  WHERE d.revision_id=?1 AND d.language='rust' AND d.path='src/lib.rs'",
                 params![selected.key, existing, count - 1],
@@ -9797,7 +9821,7 @@ pub(crate) mod find_scope_tests {
         damage(
             &store,
             "INSERT INTO revision_documents SELECT 'older',language,path,vid,gid,cid,capture_stat,
-             0,1,'complete',NULL,ordinal,class_complete FROM revision_documents",
+             0,1,'complete',NULL,ordinal,class_complete,unclear_module FROM revision_documents",
         );
         let target = document_key(&store, "javascript", "target.js");
         let some = BTreeSet::from([
@@ -9903,7 +9927,7 @@ pub(crate) mod find_scope_tests {
             &store,
             "INSERT INTO revision_documents SELECT 'another',language,path,vid,gid,cid,capture_stat,
              coverage_requested,coverage_selected,coverage_state,coverage_diagnostic,ordinal,
-             class_complete FROM revision_documents WHERE path='quiet.ts'",
+             class_complete,unclear_module FROM revision_documents WHERE path='quiet.ts'",
         );
         assert_eq!(count(&store, pin), 2);
         damage(

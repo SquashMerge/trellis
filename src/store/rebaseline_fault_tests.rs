@@ -2609,6 +2609,8 @@ fn local_class_only_refresh_writes_new_class_rows_and_rolls_back_atomically() {
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .unwrap();
+    // As the publication that this writes a part of does first (#2154).
+    capture.look_for_modules(&cancel).unwrap();
     let mut immutable = ImmutableAppend::default();
     let components =
         crate::native_evidence::captured_components(&capture, &native.producer.executable_hash)

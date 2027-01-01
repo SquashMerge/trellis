@@ -67,6 +67,7 @@ pub mod metrics_read;
 mod metrics_records;
 pub mod model;
 pub mod model_management;
+mod module_files;
 #[cfg(feature = "test-support")]
 pub mod native_capture;
 pub mod native_evidence;

@@ -43,6 +43,8 @@
    the name; the text, not the measurement, is accounted for there;
 9. `macroText`.
 
+*Amended by [#2154: a module's file must be indexed](2154-module-files.md).*
+
 **`unverifiedInclude` (owner ruling 10).** It is an all-name gap for `complete`, as #1802
 has it. For `textual` it doesn't block, under these conditions:
 

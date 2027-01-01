@@ -579,7 +579,7 @@ const FORMAT_MACROS: &[&[u8]] = &[
 
 /// One token of Rust text as the region scanner reads it. Whitespace is never a token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Lexeme {
+pub(crate) enum Lexeme {
     Comment,
     Char,
     /// A string literal, with its text's range and whether it is raw.
@@ -598,7 +598,7 @@ enum Lexeme {
 /// tokenizer cannot be sure of a token boundary (a literal or comment it cannot close, a quote
 /// it cannot classify, a word directly before a quote that is not a literal prefix), it stops
 /// and sets `uncertain`: the rest of the text is unread.
-struct Lexer<'t> {
+pub(crate) struct Lexer<'t> {
     text: &'t [u8],
     at: usize,
     uncertain: bool,
@@ -607,13 +607,18 @@ struct Lexer<'t> {
 }
 
 impl<'t> Lexer<'t> {
-    fn new(text: &'t [u8]) -> Self {
+    pub(crate) fn new(text: &'t [u8]) -> Self {
         Self {
             text,
             at: 0,
             uncertain: false,
             stopped: None,
         }
+    }
+
+    /// Whether the tokenizer stopped before the end.
+    pub(crate) fn uncertain(&self) -> bool {
+        self.uncertain
     }
 
     fn stop(&mut self) -> Option<(usize, usize, Lexeme)> {
@@ -2995,7 +3000,8 @@ fn rust_blockers(
     {
         let mut statement = db.prepare_cached(
             "SELECT s.id,m.path,m.vid,d.byte_length,m.coverage_diagnostic,d.content_hash,
-                    typeof(d.source_bytes)='blob' AND length(d.source_bytes)=d.byte_length
+                    typeof(d.source_bytes)='blob' AND length(d.source_bytes)=d.byte_length,
+                    m.unclear_module
              FROM revision_documents m
              JOIN native_revisions r ON r.id=m.revision_id
              JOIN native_source_sets s ON s.id=r.source_set_id
@@ -3024,6 +3030,7 @@ fn rust_blockers(
                 unread,
                 row.get::<_, String>(5)?,
                 row.get::<_, bool>(6)?,
+                row.get::<_, Option<i64>>(7)?,
             ));
         }
     }
@@ -3033,7 +3040,7 @@ fn rust_blockers(
     // so no one SQLite step scans the whole inventory (trellisbot on #1805).
     let mut holds =
         db.prepare_cached("SELECT instr(source_bytes,?2)>0 FROM document_versions WHERE vid=?1")?;
-    for (key, vid, length, unread, hash, intact) in candidates {
+    for (key, vid, length, unread, hash, intact, module) in candidates {
         check()?;
         if unread {
             blockers.insert(
@@ -3073,7 +3080,9 @@ fn rust_blockers(
             handle.read_at_exact(&mut text, 0)?;
             Ok(include_rename(&text))
         })?;
-        if let Some(at) = rename {
+        // #2154: a module's file may not be indexed, so it could hold any call.
+        let module = module.map(usize::try_from).transpose()?;
+        if let Some(at) = min(rename, module) {
             blockers.insert(
                 key,
                 Blocker {

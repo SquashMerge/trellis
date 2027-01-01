@@ -26,7 +26,7 @@ use std::{
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Stamp {
+pub(crate) struct Stamp {
     kind: u8,
     len: u64,
     #[cfg(unix)]
@@ -40,6 +40,12 @@ struct Stamp {
 }
 
 impl Stamp {
+    pub(crate) fn is_folder(&self) -> bool {
+        self.kind == 1
+    }
+    pub(crate) fn is_file(&self) -> bool {
+        self.kind == 2
+    }
     fn persisted(&self) -> CaptureStat {
         CaptureStat {
             version: 1,
@@ -106,7 +112,7 @@ fn check(cancel: &CancelFlag) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "indexing cancelled");
     Ok(())
 }
-fn metadata(path: &Path) -> Result<Option<Stamp>> {
+pub(crate) fn metadata(path: &Path) -> Result<Option<Stamp>> {
     match fs::symlink_metadata(path) {
         Ok(m) => Ok(Some(stamp(&m))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -933,6 +939,9 @@ pub struct Capture {
     /// The ignore-file cap the walk used; verification re-walks with it (#586).
     ignore_cap: u64,
     reconcile_options: crate::indexer::ReconcileOptions,
+    /// Whether each Rust module's file is among `files` (#2154). Empty until a publication
+    /// asks for it.
+    module_files: crate::module_files::ModuleFiles,
 }
 impl Capture {
     pub fn admit(
@@ -1225,6 +1234,7 @@ impl Capture {
             skipped_inputs,
             ignore_cap: config_cap,
             reconcile_options: crate::indexer::ReconcileOptions::from(options),
+            module_files: Default::default(),
         };
         capture.verify(cancel)?;
         Ok(capture)
@@ -1311,8 +1321,19 @@ impl Capture {
                 }
             }
         }
+        self.module_files.look_again(&self.root);
         check(cancel)?;
         Ok(())
+    }
+    /// The first look for the files of this capture's Rust modules (#2154), for a capture that
+    /// will be published. [`Self::verify`] looks again.
+    pub(crate) fn look_for_modules(&self, cancel: &CancelFlag) -> Result<()> {
+        self.module_files.look(&self.root, &self.files, cancel)
+    }
+    /// Where the source at `relative` has its first `mod name;` whose file may not be indexed
+    /// (#2154).
+    pub(crate) fn unclear_module(&self, relative: &str) -> Result<Option<usize>> {
+        self.module_files.unclear(&self.root, relative)
     }
     fn input_cap(&self, path: &Path) -> u64 {
         if path == self.executable_path {
@@ -1606,6 +1627,12 @@ impl crate::store::admitted_capture::AdmittedCapture for Capture {
     }
     fn source_stat(&self, relative: &str) -> Result<CaptureStat> {
         Capture::source_stat(self, relative)
+    }
+    fn look_for_modules(&self, cancel: &CancelFlag) -> Result<()> {
+        Capture::look_for_modules(self, cancel)
+    }
+    fn unclear_module(&self, relative: &str) -> Result<Option<usize>> {
+        Capture::unclear_module(self, relative)
     }
     fn files(&self) -> &[SourceFile] {
         &self.files

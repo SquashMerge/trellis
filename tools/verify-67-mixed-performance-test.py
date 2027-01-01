@@ -301,7 +301,7 @@ class SchemaParity(unittest.TestCase):
                        (pin, source_set, HEX, HEX, HEX, natives[name], inventory(natives[name]),
                         int(pin[-1])))
         for ordinal, (language, path) in enumerate(paths):
-            db.execute("INSERT INTO revision_documents VALUES(?,?,?,?,?,NULL,NULL,1,1,'complete',NULL,?,0)",
+            db.execute("INSERT INTO revision_documents VALUES(?,?,?,?,?,NULL,NULL,1,1,'complete',NULL,?,0,NULL)",
                        (pins["r2"], language, path, ordinal + 1, ordinal + 1, ordinal))
         header = RUNNER.capture_header(db, pins["r1"], 4)
         covered = [row for row in header["source_rows"] if row["relativePath"] == "js/a.js"]
