@@ -1223,6 +1223,58 @@ fn pickup_paused_after_join(at_pause: impl FnOnce(&World)) -> (World, IndexPin, 
     (world, before, output, reply)
 }
 
+/// How often the import of the last request was claimed and its result read, from the daemon's
+/// diagnostics, once that request has ended.
+fn claims_and_reads(world: &World) -> (usize, usize) {
+    let id = world.queue().last().unwrap().0.clone();
+    let mut log = String::new();
+    trellis::testing::wait_until("the request's last marker", || {
+        log = fs::read_to_string(world.checkout.daemon_stderr()).unwrap_or_default();
+        log.contains(&format!("request_terminal detail=id={id}"))
+    });
+    (
+        log.matches(&format!("request_claimed detail=id={id}"))
+            .count(),
+        log.matches("scope=request phase=stage_batch").count(),
+    )
+}
+
+/// An edit while the import takes in an earlier one neither sends its request back to the queue
+/// nor has the result read again (#2176).
+#[test]
+fn generated_import_is_read_once_when_an_edit_interrupts_the_drain() {
+    let sockets = Builder::new()
+        .prefix("generated-drift-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let joined = sockets.path().join("joined.sock");
+    let verify = sockets.path().join("verify.sock");
+    let world = world(&[
+        socket_env("TRELLIS_TEST_SEMANTIC_JOINED_SOCKET", &joined),
+        socket_env("TRELLIS_TEST_NATIVE_VERIFY_SOCKET", &verify),
+        ("TRELLIS_INDEX_DIAGNOSTICS".to_owned(), "1".to_owned()),
+    ]);
+    let before = world.head();
+    let artifact = world.java_artifact(None);
+    let child = world
+        .pickup_command(&artifact)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&joined.with_extension("ready"), "the join");
+    edit_rust(&world, "fn u00000() { moved(); }\n");
+    drop(UnixStream::connect(&joined).unwrap());
+    // The first edit is being published. Its capture no longer matches after the second.
+    wait_for(&verify.with_extension("ready"), "the edit's publication");
+    edit_rust(&world, "fn u00000() { moved_again(); }\n");
+    drop(UnixStream::connect(&verify).unwrap());
+    let output = child.wait_with_output().unwrap();
+    let reply = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    assert_stale(&world, &output, &reply, before);
+    assert_eq!(claims_and_reads(&world), (1, 1));
+}
+
 fn native_revision(world: &World, pin: IndexPin) -> String {
     world
         .store

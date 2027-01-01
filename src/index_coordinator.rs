@@ -336,6 +336,8 @@ impl IndexJobCoordinator {
             });
             report("compose", phase_start.elapsed());
             phase_start = std::time::Instant::now();
+            #[cfg(all(feature = "test-support", unix))]
+            pause_once_for_tests("TRELLIS_TEST_NATIVE_VERIFY_SOCKET")?;
             capture.verify(cancel)?;
             observe(&capture);
             ensure!(!cancel.load(Ordering::Acquire), "index cancelled");
