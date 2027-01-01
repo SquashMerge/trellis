@@ -45,6 +45,31 @@ const CALLERS: usize = 8;
 const CALLERS_TIME: Duration = Duration::from_secs(2);
 const TIME_LEFT: Duration = Duration::from_secs(1);
 
+/// What a search shows of Explore's `answer`. An answer that is an error comes back as the inner
+/// `Err`, and one without the section fails.
+fn shown(mut answer: Value) -> anyhow::Result<Result<Value, Value>> {
+    if answer.get("error").is_some() {
+        return Ok(Err(answer));
+    }
+    let section = answer
+        .pointer_mut("/data/sections/0")
+        .map(Value::take)
+        .unwrap_or_default();
+    let mut found = json!({});
+    for field in ["rows", "meta", "page"] {
+        found[field] = section
+            .get(field)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("store_unavailable: callers without a section"))?;
+    }
+    for field in ["warnings", "semanticStatus"] {
+        if let Some(value) = answer.get_mut(field) {
+            found[field] = value.take();
+        }
+    }
+    Ok(Ok(found))
+}
+
 /// #2104: the first callers of the only exact match, as `trellis_explore` lists them in the same
 /// read, or why they are missing. Every other failure is the search's own: its error, or its
 /// typed answer as the inner `Err`.
@@ -85,23 +110,13 @@ fn callers(
             hook,
         )
     });
-    // A list that came too late is left out too.
-    let answer = answer.and_then(|answer| in_time().map(|()| answer));
-    let error = match answer {
-        Ok(answer) if answer.get("error").is_some() => return Ok(Err(answer)),
-        Ok(mut answer) => {
-            let mut section = answer["data"]["sections"][0].take();
-            let mut found = json!({});
-            for field in ["rows", "meta", "page"] {
-                found[field] = section[field].take();
-            }
-            for field in ["warnings", "semanticStatus"] {
-                if let Some(value) = answer.get_mut(field) {
-                    found[field] = value.take();
-                }
-            }
-            return Ok(Ok(found));
-        }
+    let error = match answer.and_then(shown) {
+        Ok(Err(envelope)) => return Ok(Err(envelope)),
+        // A list that came too late is left out too.
+        Ok(Ok(found)) => match in_time() {
+            Ok(()) => return Ok(Ok(found)),
+            Err(error) => error,
+        },
         Err(error) => error,
     };
     let (code, failed) = match super::explore::failed(cx.id, error) {
@@ -111,13 +126,20 @@ fn callers(
         ),
         Err(error) => (super::evidence_failure_code(&error).to_owned(), Err(error)),
     };
-    let reason = match code.as_str() {
-        "deadline_exceeded" if late.load(Ordering::Relaxed) => "time",
-        "range_too_large" => "response_bytes",
-        "bounded_work" | "input_bounds_exceeded" | "unsupported_encoding" => &code,
-        _ => return failed,
-    };
-    Ok(Ok(json!({"omitted":reason})))
+    match reason(&code, late.load(Ordering::Relaxed)) {
+        Some(reason) => Ok(Ok(json!({"omitted":reason}))),
+        None => failed,
+    }
+}
+
+/// Why the callers are left out after Explore's error `code`, or `None` if the search fails.
+fn reason(code: &str, late: bool) -> Option<&str> {
+    match code {
+        "deadline_exceeded" if late => Some("time"),
+        "range_too_large" => Some("response_bytes"),
+        "bounded_work" | "input_bounds_exceeded" | "unsupported_encoding" => Some(code),
+        _ => None,
+    }
 }
 
 /// Whether an `auto` query is one name: declarations with exactly that name, if there are any,
@@ -409,4 +431,48 @@ pub fn entry() -> Value {
             "oneOf":[success,{"$ref":"#/$defs/Failure"}]},
         "annotations":{"destructiveHint":false,"idempotentHint":true,
             "openWorldHint":false,"readOnlyHint":true}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An error comes back whole, and an answer without the section is never an empty list.
+    #[test]
+    fn only_a_whole_section_is_shown() {
+        let failed = json!({"error":{"code":"not_found"}});
+        assert_eq!(shown(failed.clone()).unwrap(), Err(failed));
+        for answer in [
+            json!({"data":{"candidates":[]}}),
+            json!({"data":{"sections":[]}}),
+            json!({"data":{"sections":[{"rows":[],"meta":{}}]}}),
+        ] {
+            let error = shown(answer).unwrap_err();
+            assert_eq!(
+                super::super::evidence_failure_code(&error),
+                "store_unavailable"
+            );
+        }
+    }
+
+    #[test]
+    fn only_these_errors_leave_the_callers_out() {
+        for (code, late, expected) in [
+            ("deadline_exceeded", true, Some("time")),
+            ("deadline_exceeded", false, None),
+            ("range_too_large", false, Some("response_bytes")),
+            ("bounded_work", false, Some("bounded_work")),
+            (
+                "input_bounds_exceeded",
+                false,
+                Some("input_bounds_exceeded"),
+            ),
+            ("unsupported_encoding", false, Some("unsupported_encoding")),
+            ("store_unavailable", true, None),
+            ("storage_busy", true, None),
+            ("not_found", false, None),
+        ] {
+            assert_eq!(reason(code, late), expected, "{code} {late}");
+        }
+    }
 }

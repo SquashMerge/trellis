@@ -146,7 +146,7 @@ async fn a_long_list_says_that_it_goes_on() {
 /// Only an `auto` answer with one exact match, a function, method or constructor that calls name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_a_single_exact_match_that_is_called_has_callers() {
-    let script = "export class Box {\n  constructor() {}\n  get width() { return 1 }\n  \
+    let script = "export class Box {\n  constructor() {}\n  get width() { return 1 }\n  set height(value) {}\n  \
         open() {}\n}\nexport const arrow = () => 1;\n";
     let checkout = Checkout::with_files(&[
         (
@@ -182,6 +182,7 @@ async fn only_a_single_exact_match_that_is_called_has_callers() {
         ("Shape", json!({}), false),
         ("SIZE", json!({}), false),
         ("width", json!({}), false),
+        ("height", json!({}), false),
         ("arrow", json!({}), false),
         ("popular", json!({"match":"name"}), false),
         ("popular", json!({"match":"meaning"}), false),
@@ -272,6 +273,56 @@ async fn callers_that_take_too_long_are_left_out() {
     assert_eq!(hit(&near)["callers"], json!({"omitted":"time"}));
     let failed = paused(trellis::mcp::CALL_DEADLINE).await;
     assert_eq!(failed["error"]["code"], "deadline_exceeded", "{failed:#}");
+}
+
+/// A read that is retried doesn't give the callers their two seconds again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retried_read_keeps_its_time() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let checkout = Checkout::with_files(&[("src/lib.rs", SOURCE)]).await;
+    let runtime = checkout.runtime().await;
+    let mut hooks = crate::mcp_protocol::paused_clock_hooks(&runtime);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    hooks.explore = Some(Arc::new(move |stage| {
+        if stage == trellis::mcp::explore::Stage::Captured {
+            // Contention right after the first read of the callers has started.
+            if count.fetch_add(1, Ordering::Relaxed) == 0 {
+                runtime.mcp_busy_reads_for_tests(1).unwrap();
+            }
+            runtime.advance_mcp_clock_for_tests(Duration::from_millis(1_500));
+        }
+    }));
+    let answer = search(&mut checkout.hooked(hooks), "popular", json!({}));
+    assert_eq!(hit(&answer)["callers"], json!({"omitted":"time"}));
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+}
+
+/// The callers are those of the hit, also when a module is named like its syntax ID.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_module_named_like_the_syntax_id_changes_nothing() {
+    let files = [(
+        "src/a.ts",
+        "export function greet() {}\nexport function caller() { greet(); }\n",
+    )];
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, topology) =
+        crate::mcp_protocol::published_inactive_checkout(temp.path(), &files);
+    let republish = || crate::rules_revisions::republish(temp.path(), &identity.root).1;
+    let greet = crate::graph_fixtures::syntax_id(&republish(), "greet");
+    let module = format!("declare module \"{greet}\" {{}}\n");
+    std::fs::write(identity.root.join("src/ambient.d.ts"), module).unwrap();
+    republish();
+    let checkout = Checkout::published(temp, identity, topology).await;
+    let mut session = checkout.session();
+    // The ID alone names both declarations.
+    let both = session.explore(json!({"schemaVersion":1,"kind":"symbol","target":greet,
+        "aspects":["callers"]}));
+    assert!(both["data"]["resolved"].is_null(), "{both:#}");
+    let answer = search(&mut session, "greet", json!({}));
+    let hit = hit(&answer);
+    assert_eq!(hit["callers"]["page"]["total"], 1, "{answer:#}");
+    assert_eq!(hit["callers"], explored(&mut session, &hit["target"]));
 }
 
 /// A bound that Explore fails on leaves the callers out, and the search lists its hit.

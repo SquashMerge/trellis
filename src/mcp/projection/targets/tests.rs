@@ -277,6 +277,23 @@ fn callers_that_do_not_fit_are_left_out() {
     }
 }
 
+/// The limit for the text is only for an answer that has callers: another reason stays.
+#[test]
+fn a_long_answer_keeps_why_the_callers_are_missing() {
+    let names = ["a".repeat(crate::mcp::explore::TEXT_PAGE_BYTES)];
+    for reason in ["time", "bounded_work", "input_bounds_exceeded"] {
+        let mut page = exact(&names, false, false);
+        page.callers = Some(json!({"omitted":reason}));
+        for text_results in [false, true] {
+            let answer = answer_for(&page, false, text_results);
+            assert_eq!(
+                answer["data"]["hits"][0]["callers"],
+                json!({"omitted":reason})
+            );
+        }
+    }
+}
+
 /// The note never lets an empty or cut list pass for all calls.
 #[test]
 fn the_note_says_what_can_be_missing() {

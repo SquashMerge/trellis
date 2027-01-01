@@ -161,13 +161,16 @@ pub fn page(
     };
     if let Some(callers) = &page.callers
         && let Some(envelope) = fits(rows.len(), Some(callers))?
-        // A client that shows its model the text may cut a longer one (#1852).
+        // A client that shows its model the text may cut a longer one (#1852). Only the callers
+        // are kept from it: an answer without them has the limit it always had.
         && (!text_results
+            || callers.get("rows").is_none()
             || serde_json::to_vec(&envelope)
                 .is_ok_and(|text| text.len() <= crate::mcp::explore::TEXT_PAGE_BYTES))
     {
         return Ok(Some(envelope));
     }
+    // Also in place of another reason that is a few bytes longer and doesn't fit.
     let left_out = json!({"omitted":"response_bytes"});
     for emitted in (0..=rows.len()).rev() {
         let callers = page.callers.as_ref().map(|_| &left_out);
