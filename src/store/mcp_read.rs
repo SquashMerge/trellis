@@ -4286,7 +4286,8 @@ const SAME_NAME_DECLARATIONS: &str = "SELECT count(*)
 /// Whether a call by the name `?4` or `?5` in a document of the revision `?1` has another language
 /// than the document, which is `?2` or `?3`, at one of the paths `?6`, or anywhere if that is null.
 /// The index begins with the language, so each one that is stored is looked up, known or not:
-/// without it SQLite reads the calls of every document (#2160).
+/// without it SQLite reads the calls of every document (#2160). If only `?2` is searched, its own
+/// calls can't be wrong, so they aren't read.
 pub(crate) const MISMATCHED_CALL: &str = "
     WITH RECURSIVE stored(language) AS (
         SELECT min(language) FROM native_version_calls
@@ -4297,7 +4298,8 @@ pub(crate) const MISMATCHED_CALL: &str = "
         CROSS JOIN native_version_calls c
           ON c.language=l.language AND c.callee_lookup_key IN (?4,?5)
         CROSS JOIN revision_documents m ON m.vid=c.vid AND m.revision_id=?1
-        WHERE c.language<>m.language AND m.language IN (?2,?3)
+        WHERE (?3 IS NOT NULL OR l.language<>?2)
+          AND c.language<>m.language AND m.language IN (?2,?3)
           AND (?6 IS NULL OR m.path IN (SELECT value FROM json_each(?6))))";
 
 /// The selected same-name candidate relation of incoming calls, ranked.
@@ -5623,6 +5625,47 @@ pub(crate) mod producer_reference_tests {
         };
         // One check for every 1,000 steps of SQLite, and one for each row.
         let (few, many) = (checks(200, 10), checks(20_000, 30_000));
+        assert!(many <= few + 5, "{few} to {many}");
+    }
+
+    /// #2160: uses in evidence that the read leaves out, such as that of an older revision, aren't
+    /// gone through one by one.
+    #[test]
+    fn uses_in_other_evidence_are_skipped_together() {
+        let checks = |others: usize| {
+            let fixture = ReferenceFixture::new();
+            let native = fixture.native();
+            fixture.add_uses(3, 3);
+            fixture.edit(&format!(
+                "PRAGMA foreign_keys=OFF;
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{others})
+                 INSERT INTO semantic_references(
+                     payload_id,reference_id,ordinal,owner_id,start_byte,end_byte,spelling,
+                     lookup_key,site,resolution,declared_kind,declared_internal_syntax_id,
+                     declared_internal_language,declared_internal_path,provenance_ordinal)
+                   SELECT -1,CAST(printf('%016d',i) AS BLOB),i,owner_id,2*i,1+2*i,'target','target',
+                     'use','resolved','internal',target_id,target_language,target_path,0
+                   FROM semantic_producer_references,n;"
+            ));
+            let read = fixture.store.evidence_response().unwrap();
+            let here = BTreeSet::from([(*fixture.target.document).clone()]);
+            let mut checks = 0;
+            let uses = read.mcp_uses(
+                fixture.pin,
+                &fixture.target,
+                &here,
+                &native,
+                ReferenceWindow::ALL,
+                &mut || {
+                    checks += 1;
+                    Ok(())
+                },
+            );
+            assert_eq!(uses.unwrap().total, 3);
+            checks
+        };
+        // One check for every 1,000 steps of SQLite, and one for each row.
+        let (few, many) = (checks(10), checks(50_000));
         assert!(many <= few + 5, "{few} to {many}");
     }
 
@@ -9761,12 +9804,20 @@ macro_rules! reference_payloads {
 const REFERENCE_PAYLOADS: &str = reference_payloads!("revision_documents d");
 
 /// [`REFERENCE_PAYLOADS`] of only the documents whose evidence, at any revision, has a use of the
-/// declaration `?3`: found from its ID, not by reading every document's evidence (#2160).
+/// declaration `?3`: found from its ID, not by reading every document's evidence (#2160). It steps
+/// from one payload to the next, because `DISTINCT` would read every use.
 const TARGET_PAYLOADS: &str = reference_payloads!(
-    "(SELECT DISTINCT used.language,used.path FROM (
-                SELECT DISTINCT payload_id
+    "(WITH RECURSIVE named(payload_id) AS (
+                SELECT min(payload_id)
                 FROM semantic_references INDEXED BY semantic_references_target
-                WHERE declared_internal_syntax_id=?3 AND site='use') named
+                WHERE declared_internal_syntax_id=?3 AND site='use'
+                UNION ALL
+                SELECT (SELECT min(next.payload_id)
+                  FROM semantic_references next INDEXED BY semantic_references_target
+                  WHERE next.declared_internal_syntax_id=?3 AND next.site='use'
+                    AND next.payload_id>named.payload_id)
+                FROM named WHERE named.payload_id IS NOT NULL)
+              SELECT DISTINCT used.language,used.path FROM named
               CROSS JOIN semantic_coverage used INDEXED BY semantic_coverage_payload
                 ON used.payload_id=named.payload_id) used
             CROSS JOIN revision_documents d ON d.language=used.language AND d.path=used.path"

@@ -606,10 +606,44 @@ fn uses_start_from_the_used_declaration() {
         &plan,
         &[
             "SEARCH semantic_references USING COVERING INDEX semantic_references_target",
+            "SEARCH next USING COVERING INDEX semantic_references_target (declared_internal_syntax_id=? AND payload_id>?)",
             "SEARCH used USING INDEX semantic_coverage_payload (payload_id=?)",
             "SEARCH d USING INDEX sqlite_autoindex_revision_documents_1 (revision_id=? AND language=? AND path=?)",
             "SEARCH c USING INDEX sqlite_autoindex_semantic_coverage_1 (revision_id=? AND producer_id=? AND language=? AND path=?)",
             "SEARCH r USING INDEX semantic_references_target",
         ],
     );
+}
+
+/// Without a second language, calls of a common name in the searched one aren't read (#2160).
+#[test]
+fn a_common_name_costs_the_language_check_nothing() {
+    let steps = |calls: u32| {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(CACHE_SCHEMA_V68).unwrap();
+        db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        // SQLite skips a join with an empty table, so there is one document.
+        db.execute(
+            "INSERT INTO revision_documents(revision_id,language,path,vid,gid,coverage_requested,
+                 coverage_selected,coverage_state,ordinal,class_complete)
+             VALUES('pin','rust','a.rs',1,1,1,1,'complete',0,1)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+             INSERT INTO native_version_calls(vid,id,owner_syntax_id,ordinal,start_byte,end_byte,
+                 language,callee_lookup_key)
+             SELECT 1,CAST(i AS BLOB),x'00',i,0,1,'rust','new' FROM n",
+            [calls],
+        )
+        .unwrap();
+        let none = None::<&str>;
+        let mut check = db.prepare(mcp_read::MISMATCHED_CALL).unwrap();
+        let values = rusqlite::params!["pin", "rust", none, "new", none, none];
+        let mismatched: bool = check.query_row(values, |row| row.get(0)).unwrap();
+        assert!(!mismatched);
+        check.get_status(rusqlite::StatementStatus::VmStep)
+    };
+    assert_eq!(steps(10), steps(1000));
 }
