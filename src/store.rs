@@ -690,9 +690,9 @@ pub struct Store {
     /// Test seam: runs between a batch publication's pre-write transactions (#995).
     #[cfg(feature = "test-support")]
     batch_prewrite_hook: Arc<Mutex<Option<BatchPrewriteHook>>>,
-    /// Test seam: rows per pre-write transaction; zero keeps `PREWRITE_CHUNK_ROWS`.
+    /// Test seam: replaces `PREWRITE_CHUNK_ROWS` and `PREWRITE_OPEN_AT_LEAST`.
     #[cfg(feature = "test-support")]
-    prewrite_chunk_rows: Arc<AtomicU64>,
+    prewrite_limits: Arc<Mutex<Option<(u64, Duration)>>>,
     /// Test seam: whether writers may key payloads for reuse. Per store, so one process can
     /// hold a reusing store and a non-reusing reference.
     #[cfg(feature = "test-support")]
@@ -8757,13 +8757,19 @@ struct DeltaPublication {
     deltas_on_base: i64,
 }
 
-/// Changed rows per pre-write transaction of a batch publication (#995). Such a transaction still
-/// spills past the 16 MiB batch writer cache, but holds readers out for about two seconds at
-/// most, which a read waits out. Measured on a rust-analyzer import of this repository: 8,192
-/// rows made about 390 transactions and multiplied the write time by 7 (each one rewrote and
-/// journaled the random index pages it touched); 65,536 rows made about 73, each held at most
-/// 1.9 s, and the import's wall time stayed within 12% of one transaction's.
+/// The fewest changed rows a pre-write transaction of a batch publication commits with (#995).
+/// Such a transaction still spills past the 16 MiB batch writer cache, but holds readers out for
+/// about two seconds at most, which a read waits out. Measured on a rust-analyzer import of this
+/// repository: 8,192 rows made about 390 transactions and multiplied the write time by 7 (each
+/// one rewrote and journaled the random index pages it touched); 65,536 rows made about 73, each
+/// held at most 1.9 s, and the import's wall time stayed within 12% of one transaction's.
 const PREWRITE_CHUNK_ROWS: u64 = 65_536;
+/// How long a pre-write transaction also stays open before it commits (#2093). Each COMMIT syncs
+/// every page its transaction changed, and on a quiet machine 65,536 rows take well under this.
+/// On a repository with 15,419 files, with one session asking questions, it made 53 transactions
+/// instead of 108, the longest 1.5 s instead of 1.3 s. A limit of 1.3 s saved little more and
+/// slowed the questions further. Where the rows alone take longer, nothing changes.
+const PREWRITE_OPEN_AT_LEAST: Duration = Duration::from_millis(1000);
 
 /// Where a batch publication's pre-write is, for a test that reads or fails there (#995).
 #[cfg(feature = "test-support")]
@@ -8789,12 +8795,22 @@ struct PrewriteTransactions<'a> {
     gate: &'a PublicationGate,
     documents: usize,
     chunk_rows: u64,
-    /// The open transaction's watch and the connection's change count when it began.
-    open: std::cell::RefCell<Option<(ReadersBlockedWatch<'a>, u64)>>,
+    open_at_least: Duration,
+    open: std::cell::RefCell<Option<OpenPrewrite<'a>>>,
     /// The COMMITs so far and the time they took, for the import's diagnostics (#2093).
     commits: std::cell::Cell<(u64, Duration)>,
+    /// The longest transaction so far, the raw rows' included, from its BEGIN to the end of its
+    /// COMMIT.
+    longest: std::cell::Cell<Duration>,
     #[cfg(feature = "test-support")]
     hook: &'a Mutex<Option<BatchPrewriteHook>>,
+}
+/// The open pre-write transaction.
+struct OpenPrewrite<'a> {
+    watch: ReadersBlockedWatch<'a>,
+    /// The connection's change count when it began.
+    changes: u64,
+    began: Instant,
 }
 impl<'a> PrewriteTransactions<'a> {
     fn begin(&self) -> Result<()> {
@@ -8803,24 +8819,29 @@ impl<'a> PrewriteTransactions<'a> {
             // Declared before the transaction so it drops after it.
             let watch = ReadersBlockedWatch::new(self.gate, self.documents);
             storage_result(self.db.execute_batch("BEGIN IMMEDIATE"))?;
-            *open = Some((watch, self.db.total_changes()));
+            *open = Some(OpenPrewrite {
+                watch,
+                changes: self.db.total_changes(),
+                began: Instant::now(),
+            });
         }
         Ok(())
     }
     /// Marks the open transaction as holding readers out once it has spilled.
     fn check(&self) {
-        if let Some((watch, _)) = self.open.borrow_mut().as_mut() {
-            watch.check(self.db);
+        if let Some(open) = self.open.borrow_mut().as_mut() {
+            open.watch.check(self.db);
         }
     }
     fn commit(&self) -> Result<()> {
         let mut open = self.open.borrow_mut();
-        if let Some((watch, _)) = open.as_mut() {
+        if let Some(OpenPrewrite { watch, began, .. }) = open.as_mut() {
             watch.check(self.db);
             let started = Instant::now();
             storage_result(self.db.execute_batch("COMMIT"))?;
             let (count, spent) = self.commits.get();
             self.commits.set((count + 1, spent + started.elapsed()));
+            self.longest.set(self.longest.get().max(began.elapsed()));
             // COMMIT released the lock: the watch clears its mark only now.
             *open = None;
         }
@@ -8835,12 +8856,13 @@ impl<'a> PrewriteTransactions<'a> {
         }
         self.begin()
     }
-    /// [`Self::next`] once the open transaction has changed `chunk_rows` rows.
+    /// [`Self::next`] once the open transaction has changed `chunk_rows` rows and been open for
+    /// `open_at_least`. The clock decides only where a transaction ends, never what is written.
     fn next_if_full(&self) -> Result<()> {
-        let full =
-            self.open.borrow().as_ref().is_some_and(|(_, at)| {
-                self.db.total_changes().saturating_sub(*at) >= self.chunk_rows
-            });
+        let full = self.open.borrow().as_ref().is_some_and(|open| {
+            self.db.total_changes().saturating_sub(open.changes) >= self.chunk_rows
+                && open.began.elapsed() >= self.open_at_least
+        });
         if full {
             self.next()?;
         }
@@ -8925,12 +8947,13 @@ impl StagedSemanticTimes {
             "import",
             "staged_semantic",
             &format!(
-                "read_back_us={} prepare_us={} insert_us={} commit_us={} commits={} documents={} rows_written={} provenance={provenance} symbols={symbols} declaration_bindings={declarations} references={references} call_bindings={calls} type_relationships={types} producer_references={uses}",
+                "read_back_us={} prepare_us={} insert_us={} commit_us={} commits={} longest_transaction_us={} documents={} rows_written={} provenance={provenance} symbols={symbols} declaration_bindings={declarations} references={references} call_bindings={calls} type_relationships={types} producer_references={uses}",
                 read_back.as_micros(),
                 self.prepare.as_micros(),
                 self.insert.as_micros(),
                 commit.as_micros(),
                 commits - self.commits.0,
+                prewrite.longest.get().as_micros(),
                 self.documents,
                 prewrite.db.total_changes().saturating_sub(self.changes),
             ),
@@ -9065,8 +9088,8 @@ fn prewrite_raw_rows(
     gate()?;
     db.execute(&with_capture_ids(&values, RAW_PROOF_DOCUMENTS_SQL), [])?;
     prewrite.next()?;
-    // Proofs, and the claims of shared keys (#1611), in claim ranges of one pre-write
-    // transaction each.
+    // Proofs, and the claims of shared keys (#1611), in claim ranges. A pre-write transaction
+    // ends only between two of them.
     let (first, last): (Option<i64>, Option<i64>) = db.query_row(
         "SELECT min(claim_id),max(claim_id) FROM stage.claims",
         [],
@@ -9081,7 +9104,7 @@ fn prewrite_raw_rows(
             db.execute(&with_capture_ids(&values, RAW_SHARED_KEYS_SQL), [low, high])?;
             prewrite.check();
             gate()?;
-            prewrite.next()?;
+            prewrite.next_if_full()?;
             low = high;
         }
     }
@@ -13467,7 +13490,7 @@ impl Store {
             #[cfg(feature = "test-support")]
             batch_prewrite_hook: Arc::default(),
             #[cfg(feature = "test-support")]
-            prewrite_chunk_rows: Arc::default(),
+            prewrite_limits: Arc::default(),
             #[cfg(feature = "test-support")]
             payload_reuse_disabled: Arc::default(),
             #[cfg(feature = "test-support")]
@@ -15811,22 +15834,19 @@ impl Store {
 
     /// The pre-write transactions of one batch publication on writer connection `db` (#995).
     fn prewrite_transactions<'a>(&'a self, db: &'a Connection) -> PrewriteTransactions<'a> {
-        #[allow(unused_mut)]
-        let mut chunk_rows = PREWRITE_CHUNK_ROWS;
+        let limits = (PREWRITE_CHUNK_ROWS, PREWRITE_OPEN_AT_LEAST);
         #[cfg(feature = "test-support")]
-        {
-            let rows = self.prewrite_chunk_rows.load(Ordering::Acquire);
-            if rows > 0 {
-                chunk_rows = rows;
-            }
-        }
+        let limits = self.prewrite_limits.lock().unwrap().unwrap_or(limits);
+        let (chunk_rows, open_at_least) = limits;
         PrewriteTransactions {
             db,
             gate: &self.publication_gate,
             documents: 0,
             chunk_rows,
+            open_at_least,
             open: std::cell::RefCell::new(None),
             commits: std::cell::Cell::default(),
+            longest: std::cell::Cell::default(),
             #[cfg(feature = "test-support")]
             hook: &self.batch_prewrite_hook,
         }
@@ -20536,11 +20556,12 @@ impl Store {
         *self.batch_prewrite_hook.lock().unwrap() = Some(Box::new(hook));
     }
 
-    /// Rows per pre-write transaction of a batch publication; zero restores the default.
+    /// The changed rows and the time open after which a batch publication's pre-write
+    /// transaction commits.
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
-    pub fn set_prewrite_chunk_rows_for_tests(&self, rows: u64) {
-        self.prewrite_chunk_rows.store(rows, Ordering::Release);
+    pub fn set_prewrite_limits_for_tests(&self, rows: u64, open_at_least: Duration) {
+        *self.prewrite_limits.lock().unwrap() = Some((rows, open_at_least));
     }
 
     #[cfg(feature = "test-support")]
