@@ -3227,6 +3227,88 @@ fn a_new_destination_clears_the_destination_tables() {
     assert_eq!(provenance_after, provenance);
 }
 
+/// Every row of every table of a joined stage, and the names of its indexes. `join_state` is
+/// read without its attempt, which counts the joins of the process.
+fn whole_stage(admitted: &mut AdmittedBatch) -> Vec<(String, Vec<String>)> {
+    let conn = admitted.stage_mut().conn().unwrap();
+    let names = |kind: &str| -> Vec<String> {
+        conn.prepare("SELECT name FROM sqlite_schema WHERE type=?1 ORDER BY name")
+            .unwrap()
+            .query_map([kind], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let mut whole = vec![("indexes".to_owned(), names("index"))];
+    for table in names("table") {
+        let read = match table.as_str() {
+            "join_state" => "generation, revision",
+            _ => "*",
+        };
+        let mut statement = conn
+            .prepare(&format!("SELECT {read} FROM {table}"))
+            .unwrap();
+        let columns = statement.column_count();
+        let mut rows = statement.query([]).unwrap();
+        let mut stored = vec![];
+        while let Some(row) = rows.next().unwrap() {
+            let values: Vec<_> = (0..columns).map(|n| row.get_ref(n).unwrap()).collect();
+            stored.push(format!("{values:?}"));
+        }
+        whole.push((table, stored));
+    }
+    whole
+}
+
+/// Building the indexes after the rows (#2093) is only an order of work: a batch stages and
+/// joins to the same rows, with the same IDs in the same order, as with every index kept up to
+/// date row by row. That holds for a join in one go and for one continued in units.
+#[test]
+fn late_stage_indexes_give_the_same_stage_as_indexes_kept_from_the_start() {
+    let world = definitions_world();
+    let (a, b) = definitions_docs();
+    let descriptor = one_artifact_per_language(&world, vec![("javascript", vec![a, b])]);
+    for changed in [false, true] {
+        if changed {
+            write_files(&world.root, &[("src/C.js", "function other(){ }\n")]);
+            world.republish();
+        }
+        for mode in ["fused", "separate", "continued"] {
+            testing::separate_settlement(mode == "separate");
+            let mut stages = [true, false].map(|first| {
+                testing::index_stage_first(first);
+                let built = testing::late_stage_indexes();
+                let limits = &BatchLimits::PRODUCTION;
+                let mut admitted = if mode == "continued" {
+                    let mut admitted = world.admit(&descriptor).unwrap();
+                    testing::continue_staged_join(
+                        &mut admitted,
+                        &world.store,
+                        limits,
+                        &world.cancel,
+                    )
+                    .unwrap();
+                    admitted
+                } else {
+                    world
+                        .join_with(&descriptor, limits, DestinationMutations::default())
+                        .unwrap()
+                        .0
+                };
+                assert_eq!(testing::late_stage_indexes() - built, u64::from(!first));
+                whole_stage(&mut admitted)
+            });
+            testing::separate_settlement(false);
+            let late = std::mem::take(&mut stages[1]);
+            assert!(
+                late.iter()
+                    .any(|(table, rows)| table == "out_references" && rows.len() > 1)
+            );
+            assert_eq!(stages[0], late, "changed {changed}, {mode}");
+        }
+    }
+}
+
 #[test]
 fn streaming_join_charges_only_its_retained_owners_and_each_output_row_once() {
     let world = definitions_world();

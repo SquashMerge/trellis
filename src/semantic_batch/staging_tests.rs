@@ -3,12 +3,21 @@ use crate::scip_raw::{
     CapturedClaim, CapturedScipFactV1, ClaimSink, ScipCaptureError, UnitDocument,
 };
 use crate::store::staging::{
-    Stage, StageClaimSink, lookup_assigned, remove_abandoned_semantic_stages, stage_dir_name,
+    REPEATED_CLAIM, Stage, StageClaimSink, build_claim_indexes, build_output_indexes,
+    lookup_assigned, remove_abandoned_semantic_stages, stage_dir_name,
 };
 use rusqlite::params;
 
 fn seeded(parent: &std::path::Path, incarnation: &str) -> Stage {
-    let mut stage = Stage::create(parent, "request", incarnation).unwrap();
+    seed(Stage::create(parent, "request", incarnation).unwrap())
+}
+
+/// A stage whose claim and output indexes come after the rows (#2093).
+fn seeded_for_load(parent: &std::path::Path, incarnation: &str) -> Stage {
+    seed(Stage::create_for_load(parent, "request", incarnation).unwrap())
+}
+
+fn seed(mut stage: Stage) -> Stage {
     let conn = stage.conn().unwrap();
     conn.execute_batch(
         "INSERT INTO sources VALUES(0,'java','a.java','h',1),(1,'java','b.java','h',1);
@@ -196,6 +205,208 @@ fn claim_sink_types_a_proof_id_clash_as_non_unique_proof() {
         ScipCaptureError::NonUniqueProof,
         "a different claim under an existing proof ID is not a digest collision"
     );
+}
+
+fn index_names(conn: &rusqlite::Connection) -> Vec<String> {
+    conn.prepare("SELECT name FROM sqlite_schema WHERE type='index' ORDER BY name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Stages `claims` of one document in a stage made for loading, then builds its claim indexes.
+fn load_then_index(stage: &mut Stage, claims: Vec<CapturedClaim>) -> anyhow::Result<u64> {
+    let budget = stage.budget(&BatchLimits::PRODUCTION);
+    let conn = stage.conn().unwrap();
+    let mut sink = StageClaimSink::new(conn, &budget, 0);
+    sink.begin_document(&unit("a.java")).unwrap();
+    for claim in claims {
+        sink.claim(claim).unwrap();
+    }
+    sink.end_document().unwrap();
+    let staged = sink.finish().unwrap().claims;
+    build_claim_indexes(conn, &mut || Ok(()))?;
+    Ok(staged)
+}
+
+#[test]
+fn late_claim_indexes_keep_repeats_single_and_give_the_stage_every_index() {
+    let parent = tempfile::tempdir().unwrap();
+    let mut stage = seeded_for_load(parent.path(), "late");
+    let staged = load_then_index(
+        &mut stage,
+        vec![
+            claim(b"one", "d1", "p1"),
+            claim(b"two", "d2", "p2"),
+            claim(b"one", "d1", "p1"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(staged, 2);
+    let conn = stage.conn().unwrap();
+    let stored: i64 = conn
+        .query_row("SELECT COUNT(*) FROM claims", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(stored, 2);
+    build_output_indexes(conn, &mut || Ok(())).unwrap();
+    // A second join of the same stage finds them there.
+    build_output_indexes(conn, &mut || Ok(())).unwrap();
+    let mut ordinary = seeded(parent.path(), "ordinary");
+    assert_eq!(index_names(conn), index_names(ordinary.conn().unwrap()));
+}
+
+#[test]
+fn late_claim_indexes_type_a_digest_collision_and_a_proof_clash_as_the_insert_does() {
+    let parent = tempfile::tempdir().unwrap();
+    for (incarnation, second, expected) in [
+        (
+            "digest",
+            // The digest is part of the proof ID, so both are the same.
+            claim(b"two", "d1", "p1"),
+            ScipCaptureError::DigestCollision,
+        ),
+        (
+            "proof",
+            claim(b"two", "d2", "p1"),
+            ScipCaptureError::NonUniqueProof,
+        ),
+    ] {
+        let first = claim(b"one", "d1", "p1");
+        let mut ordinary = seeded(parent.path(), &format!("{incarnation}-first"));
+        let budget = ordinary.budget(&BatchLimits::PRODUCTION);
+        let mut sink = StageClaimSink::new(ordinary.conn().unwrap(), &budget, 0);
+        sink.begin_document(&unit("a.java")).unwrap();
+        sink.claim(first.clone()).unwrap();
+        assert_eq!(sink.claim(second.clone()).unwrap_err(), expected);
+        let mut late = seeded_for_load(parent.path(), &format!("{incarnation}-late"));
+        let error = load_then_index(&mut late, vec![first, second]).unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&expected), "{error:#}");
+    }
+}
+
+#[test]
+fn late_output_indexes_report_a_duplicate_as_the_insert_does() {
+    let parent = tempfile::tempdir().unwrap();
+    for (table, rows) in [
+        (
+            "out_provenance",
+            [
+                "INSERT INTO out_provenance VALUES(0,0,1,0,x'01')",
+                "INSERT INTO out_provenance VALUES(1,0,2,0,x'01')",
+            ],
+        ),
+        (
+            "out_references",
+            [
+                "INSERT INTO out_references VALUES(0,0,'r',x'01','{}')",
+                "INSERT INTO out_references VALUES(1,0,'r',x'02','{}')",
+            ],
+        ),
+    ] {
+        let mut ordinary = seeded(parent.path(), &format!("{}-first", &table[4..]));
+        let conn = ordinary.conn().unwrap();
+        conn.execute(rows[0], []).unwrap();
+        let inserted = anyhow::Error::new(conn.execute(rows[1], []).unwrap_err());
+        let mut late = seeded_for_load(parent.path(), &format!("{}-late", &table[4..]));
+        let conn = late.conn().unwrap();
+        for row in rows {
+            conn.execute(row, []).unwrap();
+        }
+        let built = build_output_indexes(conn, &mut || Ok(())).unwrap_err();
+        assert_eq!(format!("{built:#}"), format!("{inserted:#}"), "{table}");
+    }
+}
+
+/// A full disk, a cancellation or a limit while the indexes are built ends the operation with
+/// that error, and a crash then leaves what any crash leaves: a directory the sweep removes.
+#[test]
+fn a_failed_or_crashed_late_index_build_discards_the_stage() {
+    let parent = tempfile::tempdir().unwrap();
+    let rows = || (0..200).map(|n| claim(&[n; 64], &format!("d{n}"), &format!("p{n}")));
+    let staged = |incarnation: &str| {
+        let mut stage = seeded_for_load(parent.path(), incarnation);
+        let budget = stage.budget(&BatchLimits::PRODUCTION);
+        let mut sink = StageClaimSink::new(stage.conn().unwrap(), &budget, 0);
+        sink.begin_document(&unit("a.java")).unwrap();
+        rows().for_each(|row| sink.claim(row).unwrap());
+        sink.end_document().unwrap();
+        sink.finish().unwrap();
+        stage
+    };
+    let mut stage = staged("full-disk");
+    let dir = stage.dir().to_owned();
+    let conn = stage.conn().unwrap();
+    let pages: i64 = conn
+        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .unwrap();
+    conn.query_row(&format!("PRAGMA max_page_count={pages}"), [], |_| Ok(()))
+        .unwrap();
+    let error = build_claim_indexes(conn, &mut || Ok(())).unwrap_err();
+    let error = crate::store::typed_storage_full(error);
+    assert!(error.is::<crate::store::StorageFull>(), "{error:#}");
+    drop(stage);
+    assert!(!dir.exists());
+
+    // The check runs before each of the three indexes and once after them.
+    for stop in 1..=4 {
+        let mut stage = staged(&format!("stop-{stop}"));
+        let mut calls = 0;
+        let error = build_claim_indexes(stage.conn().unwrap(), &mut || {
+            calls += 1;
+            anyhow::ensure!(calls < stop, ScipCaptureError::Cancelled);
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(calls, stop);
+        assert_eq!(error.downcast_ref(), Some(&ScipCaptureError::Cancelled));
+    }
+
+    // So it does for the two output indexes.
+    for stop in 1..=3 {
+        let mut stage = staged(&format!("output-stop-{stop}"));
+        let mut calls = 0;
+        let error = build_output_indexes(stage.conn().unwrap(), &mut || {
+            calls += 1;
+            anyhow::ensure!(calls < stop, ScipCaptureError::Cancelled);
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(calls, stop);
+        assert_eq!(error.downcast_ref(), Some(&ScipCaptureError::Cancelled));
+    }
+
+    // A crash runs no destructor.
+    let stage = staged("crash");
+    let dir = stage.dir().to_owned();
+    std::mem::forget(stage);
+    assert!(dir.join("stage.db").exists());
+    assert_eq!(remove_abandoned_semantic_stages(parent.path()), 1);
+    assert!(!dir.exists());
+}
+
+#[test]
+fn a_repeated_claim_is_looked_up_by_the_document_order_in_every_stage() {
+    let parent = tempfile::tempdir().unwrap();
+    for mut stage in [
+        seeded(parent.path(), "first"),
+        seeded_for_load(parent.path(), "late"),
+    ] {
+        let plan: Vec<String> = stage
+            .conn()
+            .unwrap()
+            .prepare(&format!("EXPLAIN QUERY PLAN {REPEATED_CLAIM}"))
+            .unwrap()
+            .query_map(params![0, b"one", "d1"], |row| row.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter().all(|step| step.contains("claims_order")),
+            "{plan:?}"
+        );
+    }
 }
 
 #[test]

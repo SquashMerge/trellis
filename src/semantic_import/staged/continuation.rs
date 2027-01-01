@@ -306,6 +306,10 @@ impl JoinContinuation {
             }
         } else {
             // Empty-table index creation does no whole-corpus work.
+            crate::store::staging::build_output_indexes(conn, &mut || {
+                join.ctx.check_cancel()?;
+                join.ctx.check_output()
+            })?;
             for table in &OUTPUT_TABLES[1..] {
                 conn.execute_batch(&format!(
                     "CREATE INDEX IF NOT EXISTS continuation_{table}_doc ON {table}(doc)"
