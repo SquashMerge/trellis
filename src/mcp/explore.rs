@@ -263,7 +263,8 @@ pub fn applicable(kind: &str, aspect: &str, handler: bool) -> bool {
         "declaration" | "rules" | "endpoints" => true,
         "callers" => matches!(kind, "symbol" | "endpoint"),
         "callees" => kind == "symbol" || (kind == "endpoint" && handler),
-        "references" => matches!(kind, "file" | "directory" | "layer" | "app"),
+        // #2172: a symbol's are its callers section.
+        "references" => matches!(kind, "symbol" | "file" | "directory" | "layer" | "app"),
         "source" => matches!(kind, "symbol" | "file") || (kind == "endpoint" && handler),
         "metrics" => matches!(kind, "workspace" | "file" | "directory" | "layer" | "app"),
         "structure" => matches!(kind, "workspace" | "directory" | "layer" | "app"),
