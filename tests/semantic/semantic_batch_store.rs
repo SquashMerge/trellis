@@ -3227,7 +3227,8 @@ fn a_new_destination_clears_the_destination_tables() {
     assert_eq!(provenance_after, provenance);
 }
 
-/// Every row of every table of a joined stage, and the names of its indexes.
+/// Every row of every table of a joined stage, and the names of its indexes. `join_state` is
+/// read without its attempt, which counts the joins of the process.
 fn whole_stage(admitted: &mut AdmittedBatch) -> Vec<(String, Vec<String>)> {
     let conn = admitted.stage_mut().conn().unwrap();
     let names = |kind: &str| -> Vec<String> {
@@ -3240,7 +3241,13 @@ fn whole_stage(admitted: &mut AdmittedBatch) -> Vec<(String, Vec<String>)> {
     };
     let mut whole = vec![("indexes".to_owned(), names("index"))];
     for table in names("table") {
-        let mut statement = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
+        let read = match table.as_str() {
+            "join_state" => "generation, revision",
+            _ => "*",
+        };
+        let mut statement = conn
+            .prepare(&format!("SELECT {read} FROM {table}"))
+            .unwrap();
         let columns = statement.column_count();
         let mut rows = statement.query([]).unwrap();
         let mut stored = vec![];
@@ -3255,7 +3262,7 @@ fn whole_stage(admitted: &mut AdmittedBatch) -> Vec<(String, Vec<String>)> {
 
 /// Building the indexes after the rows (#2093) is only an order of work: a batch stages and
 /// joins to the same rows, with the same IDs in the same order, as with every index kept up to
-/// date row by row.
+/// date row by row. That holds for a join in one go and for one continued in units.
 #[test]
 fn late_stage_indexes_give_the_same_stage_as_indexes_kept_from_the_start() {
     let world = definitions_world();
@@ -3266,18 +3273,28 @@ fn late_stage_indexes_give_the_same_stage_as_indexes_kept_from_the_start() {
             write_files(&world.root, &[("src/C.js", "function other(){ }\n")]);
             world.republish();
         }
-        for separate in [false, true] {
-            testing::separate_settlement(separate);
+        for mode in ["fused", "separate", "continued"] {
+            testing::separate_settlement(mode == "separate");
             let mut stages = [true, false].map(|first| {
                 testing::index_stage_first(first);
                 let built = testing::late_stage_indexes();
-                let (mut admitted, _, _) = world
-                    .join_with(
-                        &descriptor,
-                        &BatchLimits::PRODUCTION,
-                        DestinationMutations::default(),
+                let limits = &BatchLimits::PRODUCTION;
+                let mut admitted = if mode == "continued" {
+                    let mut admitted = world.admit(&descriptor).unwrap();
+                    testing::continue_staged_join(
+                        &mut admitted,
+                        &world.store,
+                        limits,
+                        &world.cancel,
                     )
                     .unwrap();
+                    admitted
+                } else {
+                    world
+                        .join_with(&descriptor, limits, DestinationMutations::default())
+                        .unwrap()
+                        .0
+                };
                 assert_eq!(testing::late_stage_indexes() - built, u64::from(!first));
                 whole_stage(&mut admitted)
             });
@@ -3287,7 +3304,7 @@ fn late_stage_indexes_give_the_same_stage_as_indexes_kept_from_the_start() {
                 late.iter()
                     .any(|(table, rows)| table == "out_references" && rows.len() > 1)
             );
-            assert_eq!(stages[0], late, "changed {changed}, separate {separate}");
+            assert_eq!(stages[0], late, "changed {changed}, {mode}");
         }
     }
 }

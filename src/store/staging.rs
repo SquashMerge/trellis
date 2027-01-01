@@ -145,10 +145,10 @@ const CLAIM_INDEXES: [(&str, Option<ScipCaptureError>); 3] = [
 
 /// The unique indexes of the join's output rows. `IF NOT EXISTS`: a stage has them from the
 /// start, or from an earlier attempt to join it.
-const OUTPUT_INDEXES: &str = "\
-CREATE UNIQUE INDEX IF NOT EXISTS out_provenance_id ON out_provenance(id);
-CREATE UNIQUE INDEX IF NOT EXISTS out_references_id ON out_references(reference_id);
-";
+const OUTPUT_INDEXES: [&str; 2] = [
+    "CREATE UNIQUE INDEX IF NOT EXISTS out_provenance_id ON out_provenance(id);",
+    "CREATE UNIQUE INDEX IF NOT EXISTS out_references_id ON out_references(reference_id);",
+];
 
 /// Builds the claims' indexes of a [`Stage::create_for_load`] stage once all its claims are
 /// staged (#2093), and with them finds what inserting a claim would have found in an ordinary
@@ -175,9 +175,17 @@ pub(crate) fn build_claim_indexes(
 }
 
 /// Gives the join's output rows their unique indexes, if they don't have them, before the
-/// closure checks read by them. A duplicate is the error its insert would have been.
-pub(crate) fn build_output_indexes(conn: &Connection) -> Result<()> {
-    Ok(conn.execute_batch(OUTPUT_INDEXES)?)
+/// closure checks read by them. A duplicate is the error its insert would have been. `check`
+/// runs as in [`build_claim_indexes`].
+pub(crate) fn build_output_indexes(
+    conn: &Connection,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    for sql in OUTPUT_INDEXES {
+        check()?;
+        conn.execute_batch(sql)?;
+    }
+    check()
 }
 
 /// A delta's optional copy analysis (#1656) keeps its scratch in an in-memory database each
@@ -488,7 +496,7 @@ impl Stage {
         CLAIM_INDEXES
             .iter()
             .for_each(|(sql, _)| schema.push_str(sql));
-        schema.push_str(OUTPUT_INDEXES);
+        schema.extend(OUTPUT_INDEXES);
         Self::create_with(index_dir, request_id, incarnation, &schema)
     }
 
@@ -496,7 +504,7 @@ impl Stage {
     /// digest, proof ID or symbol (#2093). Keeping those indexes up to date row by row costs
     /// more than building them at the end, since their keys are hashes. The owner runs
     /// [`build_claim_indexes`] after the last claim, and the join [`build_output_indexes`]
-    /// after the last output row.
+    /// after the last output row, or before the first if it runs in units.
     pub(crate) fn create_for_load(
         index_dir: &Path,
         request_id: &str,

@@ -1591,6 +1591,36 @@ fn a_resident_runs_expansion_sidecar_is_admitted_and_stored_with_its_capture() {
     assert_eq!(sha256(&bytes), extension.sha256);
 }
 
+/// #2093: a sidecar's check looks claims up by digest, so a batch with one has its stage's
+/// indexes from the start. The same batch without one builds them after its rows.
+#[test]
+fn a_batch_with_a_sidecar_keeps_its_stage_indexes_from_the_start() {
+    for with_sidecar in [false, true] {
+        let world = inproc();
+        let (dir, descriptor, sha) = world
+            .write_run_with(
+                rust_row(),
+                &["rust"],
+                RUN_ID,
+                |worktree| world.rust_artifact(worktree, "1.99.1 (58cf8f9c 2026-10-13)"),
+                |dir| {
+                    with_sidecar
+                        .then(|| validated_handoff(&world.root, dir, &|_, sha| sha))
+                        .flatten()
+                },
+            )
+            .unwrap();
+        let input =
+            StageInput::generated(&world.root, GenerationOrigin::TrellisRun, RUN_ID, &dir).unwrap();
+        let built = trellis::semantic_batch::testing::late_stage_indexes();
+        world.stage(&input, &descriptor, &sha).unwrap();
+        assert_eq!(
+            trellis::semantic_batch::testing::late_stage_indexes() - built,
+            u64::from(!with_sidecar)
+        );
+    }
+}
+
 /// The authoritative check in staged admission (#1690 B2, point 2): a sidecar that does not
 /// describe the captured texts fails the import as a typed producer-output failure.
 #[test]

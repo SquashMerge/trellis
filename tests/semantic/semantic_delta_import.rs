@@ -624,6 +624,20 @@ fn a_delta_imports_its_effective_batch() {
     assert_eq!(world.held(), base.sha);
 }
 
+/// #2093: a delta looks claims up by digest and symbol while it stages, so its stage has those
+/// indexes from the start. A full batch builds them after its rows.
+#[test]
+fn a_delta_keeps_its_stage_indexes_from_the_start() {
+    let world = world();
+    let base = world.full();
+    let built = testing::late_stage_indexes();
+    world.import(&base).unwrap();
+    assert_eq!(testing::late_stage_indexes(), built + 1);
+    world.edit(&[("src/b.js", Some(B_EDITED))]);
+    world.stage(&world.delta(&["src/b.js"])).unwrap();
+    assert_eq!(testing::late_stage_indexes(), built + 1);
+}
+
 /// R1: an inherited document whose D4 key matches reuses its base payload; one whose key
 /// misses (a dependency term differs at N) is settled again and keyed by the delta, as is every
 /// re-emitted document.

@@ -250,9 +250,9 @@ fn late_claim_indexes_keep_repeats_single_and_give_the_stage_every_index() {
         .query_row("SELECT COUNT(*) FROM claims", [], |row| row.get(0))
         .unwrap();
     assert_eq!(stored, 2);
-    build_output_indexes(conn).unwrap();
+    build_output_indexes(conn, &mut || Ok(())).unwrap();
     // A second join of the same stage finds them there.
-    build_output_indexes(conn).unwrap();
+    build_output_indexes(conn, &mut || Ok(())).unwrap();
     let mut ordinary = seeded(parent.path(), "ordinary");
     assert_eq!(index_names(conn), index_names(ordinary.conn().unwrap()));
 }
@@ -263,7 +263,8 @@ fn late_claim_indexes_type_a_digest_collision_and_a_proof_clash_as_the_insert_do
     for (incarnation, second, expected) in [
         (
             "digest",
-            claim(b"two", "d1", "p2"),
+            // The digest is part of the proof ID, so both are the same.
+            claim(b"two", "d1", "p1"),
             ScipCaptureError::DigestCollision,
         ),
         (
@@ -313,7 +314,7 @@ fn late_output_indexes_report_a_duplicate_as_the_insert_does() {
         for row in rows {
             conn.execute(row, []).unwrap();
         }
-        let built = build_output_indexes(conn).unwrap_err();
+        let built = build_output_indexes(conn, &mut || Ok(())).unwrap_err();
         assert_eq!(format!("{built:#}"), format!("{inserted:#}"), "{table}");
     }
 }
@@ -353,6 +354,20 @@ fn a_failed_or_crashed_late_index_build_discards_the_stage() {
         let mut stage = staged(&format!("stop-{stop}"));
         let mut calls = 0;
         let error = build_claim_indexes(stage.conn().unwrap(), &mut || {
+            calls += 1;
+            anyhow::ensure!(calls < stop, ScipCaptureError::Cancelled);
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(calls, stop);
+        assert_eq!(error.downcast_ref(), Some(&ScipCaptureError::Cancelled));
+    }
+
+    // So it does for the two output indexes.
+    for stop in 1..=3 {
+        let mut stage = staged(&format!("output-stop-{stop}"));
+        let mut calls = 0;
+        let error = build_output_indexes(stage.conn().unwrap(), &mut || {
             calls += 1;
             anyhow::ensure!(calls < stop, ScipCaptureError::Cancelled);
             Ok(())
