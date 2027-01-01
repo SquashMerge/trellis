@@ -6546,8 +6546,8 @@ mod memo_tests {
     }
 
     /// #2120: what a glob's own lookup leaves out changes no answer: every two of these lines
-    /// in one file, in both orders, over modules that also offer each other's names. Half of
-    /// the files are of edition 2015.
+    /// in one file, in both orders, over modules that also offer each other's names, in
+    /// editions 2021 and 2015.
     #[test]
     fn glob_lookups_answer_as_if_nothing_was_left_out() {
         const LINES: &[&str] = &[
@@ -6581,8 +6581,9 @@ mod memo_tests {
         let pairs = LINES
             .iter()
             .flat_map(|first| LINES.iter().map(move |second| (first, second)))
-            .filter(|(first, second)| first != second);
-        for (at, (first, second)) in pairs.enumerate() {
+            .filter(|(first, second)| first != second)
+            .flat_map(|pair| ["2021", "2015"].map(|edition| (pair, edition)));
+        for ((first, second), edition) in pairs {
             let lines = [*first, *second].join("\n");
             let lib = format!(
                 "{lines}\nmod a;\nmod b;\nmod inner {{ use super::*; \
@@ -6607,14 +6608,13 @@ mod memo_tests {
                      pub fn g() {}\npub use gone::*;\nuse deep::*;\n",
                 ),
             ];
-            let edition = ["2021", "2015"][at % 2];
             let snapshot = snapshot_with(&files, &member_manifests("member", edition));
             let (cold, _) = resolve_all(&snapshot, false);
             let (warm, _) = resolve_all(&snapshot, true);
             assert_agree(&warm, &cold, &lib);
             resolved += warm.iter().filter(|a| a.contains("native")).count();
         }
-        assert!(resolved > 380, "{resolved}");
+        assert!(resolved > 760, "{resolved}");
     }
 
     /// The answers for `lib` as the library of a crate, with `other` as the library of a
@@ -6653,8 +6653,10 @@ mod memo_tests {
             "pub use crate::vals::*; pub use crate::types::*;",
             // The type is a module, so `alias` names it wherever the import is seen.
             "pub mod x { pub fn f() {} } pub use crate::vals::*;",
-            // No type at all: `real::alias` is right wherever the import is seen.
+            // No type at all, or a private one: `real::alias` is right wherever the import is
+            // seen.
             "pub use crate::vals::*;",
+            "mod x {} pub use crate::vals::*;",
         ];
         let mids = [
             // One module, or two in a chain.
@@ -6737,13 +6739,16 @@ mod memo_tests {
     }
 
     /// #2120: globs in blocks, two globs with one name, modules whose globs name each other,
-    /// and a module imported by `self`.
+    /// a module imported by `self`, and names that are a type in one file and a value in
+    /// another.
     #[test]
     fn glob_lookups_agree_in_blocks_cycles_and_ambiguities() {
         let modules = "mod a { pub mod z { pub fn f() {} } pub fn z() {} }\n\
              mod b { pub mod z { pub fn f() {} } }\n\
              mod p { pub use crate::q::*; pub mod y { pub fn f() {} } }\n\
-             mod q { pub use crate::p::*; pub fn y() {} }\n";
+             mod q { pub use crate::p::*; pub fn y() {} }\n\
+             mod t { pub mod v { pub fn f() {} } pub use other::*; }\n\
+             mod w { pub use crate::t::v; }\n";
         let mut resolved = 0;
         for body in [
             "use crate::a::*; { use z::*; z::f(); f(); }",
@@ -6753,11 +6758,15 @@ mod memo_tests {
             "use crate::a::z::{self}; use crate::b::*; { use z::*; z::f(); f(); }",
             "use crate::q::*; { use y::*; y::f(); f(); }",
             "use crate::p::*; use crate::q::*; { use y::*; y::f(); }",
+            "use crate::q::y::*; f(); crate::q::y::f();",
+            "use crate::t::v; v(); v::f(); crate::t::v();",
+            "use crate::w::v; v(); v::f(); crate::w::v();",
+            "use crate::w::*; { use v::*; v(); v::f(); f(); }",
             "use other::*; use crate::a::*; { use z::*; z::f(); f(); }",
         ] {
             let answers = same_answers(
                 &format!("{modules}fn run() {{ {body} }}\n"),
-                "pub use inner::*;\nmod inner { pub mod z { pub fn f() {} } }\n",
+                "pub use inner::*;\npub fn v() {}\nmod inner { pub mod z { pub fn f() {} } }\n",
             );
             resolved += answers.iter().filter(|a| a.contains("native")).count();
         }
