@@ -298,31 +298,57 @@ async fn a_retried_read_keeps_its_time() {
     assert_eq!(reads.load(Ordering::Relaxed), 2);
 }
 
-/// The callers are those of the hit, also when a module is named like its syntax ID.
+/// A syntax ID names its declaration alone, also when a module is named like it (#2159). So the
+/// callers are those of the hit, and the note leads to the next ones when `target` is the ID.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_module_named_like_the_syntax_id_changes_nothing() {
-    let files = [(
-        "src/a.ts",
-        "export function greet() {}\nexport function caller() { greet(); }\n",
-    )];
+    let mut source = "export function greet() {}\n".to_owned();
+    for caller in 0..10 {
+        source += &format!("export function caller{caller}() {{ greet(); }}\n");
+    }
     let temp = tempfile::tempdir().unwrap();
+    let files = [("src/a.ts", source.as_str())];
     let (identity, topology) =
         crate::mcp_protocol::published_inactive_checkout(temp.path(), &files);
     let republish = || crate::rules_revisions::republish(temp.path(), &identity.root).1;
     let greet = crate::graph_fixtures::syntax_id(&republish(), "greet");
-    let module = format!("declare module \"{greet}\" {{}}\n");
-    std::fs::write(identity.root.join("src/ambient.d.ts"), module).unwrap();
+    // One is named like the lookup key, so that only the ID is left as `target`. The last one
+    // only looks like an ID.
+    let other = format!("sid:v1:{}", "0".repeat(32));
+    let modules =
+        ["src/a.ts::greet", &greet, &other].map(|name| format!("declare module \"{name}\" {{}}\n"));
+    std::fs::write(identity.root.join("src/ambient.d.ts"), modules.concat()).unwrap();
     republish();
     let checkout = Checkout::published(temp, identity, topology).await;
     let mut session = checkout.session();
-    // The ID alone names both declarations.
-    let both = session.explore(json!({"schemaVersion":1,"kind":"symbol","target":greet,
-        "aspects":["callers"]}));
-    assert!(both["data"]["resolved"].is_null(), "{both:#}");
     let answer = search(&mut session, "greet", json!({}));
     let hit = hit(&answer);
-    assert_eq!(hit["callers"]["page"]["total"], 1, "{answer:#}");
+    assert_eq!(hit["target"], greet, "{answer:#}");
+    assert_eq!(hit["callers"]["page"]["total"], 10, "{answer:#}");
     assert_eq!(hit["callers"], explored(&mut session, &hit["target"]));
+    let note = answer["data"]["note"].as_str().unwrap();
+    assert!(note.contains("`offset:8`"), "{note}");
+    let next = session.explore(
+        json!({"schemaVersion":1,"kind":"symbol","target":hit["target"],
+        "aspects":["callers"],"offset":8,"expectedBasis":answer["evidenceBasis"]}),
+    );
+    let rows = &crate::explore_catalog::section(&next, "callers")["rows"];
+    let callers: Vec<_> = rows.as_array().unwrap().iter().collect();
+    assert_eq!(callers.len(), 2, "{next:#}");
+    let listed = hit["callers"]["rows"].as_array().unwrap();
+    assert!(callers.iter().all(|row| !listed.contains(row)), "{next:#}");
+    // The names are still found where no declaration has them as its ID.
+    let named = |session: &mut Session, target: &str| {
+        session.explore(json!({"schemaVersion":1,"kind":"symbol","target":target,
+            "aspects":["declaration"]}))
+    };
+    let module = named(&mut session, &other);
+    assert_eq!(
+        module["data"]["resolved"]["path"], "src/ambient.d.ts",
+        "{module:#}"
+    );
+    let both = named(&mut session, "src/a.ts::greet");
+    assert!(both["data"]["resolved"].is_null(), "{both:#}");
 }
 
 /// A bound that Explore fails on leaves the callers out, and the search lists its hit.

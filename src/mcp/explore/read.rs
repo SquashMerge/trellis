@@ -671,7 +671,6 @@ pub(super) fn attempt(
     response: &CheckoutEvidence,
     sampled: bool,
     pin: crate::model::IndexPin,
-    by_id: bool,
     check: &mut (impl FnMut() -> Result<()> + Send),
     #[cfg(feature = "test-support")] hook: Option<&super::TestHook>,
 ) -> Result<Value> {
@@ -812,9 +811,6 @@ pub(super) fn attempt(
         endpoint_inventory.as_ref(),
         check,
     )?;
-    if by_id {
-        targets.retain(|target| target.symbol.as_deref() == Some(literal));
-    }
     if let Some(route) = route {
         let ordinal = crate::mcp::wire::uint(&route["ordinal"]);
         targets.retain(|target| target.ordinal.map(|ordinal| ordinal as u64) == ordinal);

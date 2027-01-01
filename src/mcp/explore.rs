@@ -86,7 +86,6 @@ pub(super) fn reader<'a>(
             response,
             sampled,
             pin,
-            false,
             &mut check,
             #[cfg(feature = "test-support")]
             hook,
@@ -100,8 +99,7 @@ pub(super) fn reader<'a>(
 }
 
 /// #2104: the whole answer to a call for the first `limit` callers of the declaration `target`,
-/// a syntax ID, as this tool would give it in the same read. Nothing else that is spelled like the
-/// ID counts, such as a TypeScript `declare module "sid:v1:…"`.
+/// a syntax ID, as this tool would give it in the same read.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn callers(
     cx: super::readers::ReadCx<'_>,
@@ -123,7 +121,6 @@ pub(super) fn callers(
         response,
         sampled,
         pin,
-        true,
         check,
         #[cfg(feature = "test-support")]
         hook,

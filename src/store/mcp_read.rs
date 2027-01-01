@@ -2247,6 +2247,11 @@ impl EvidenceResponse {
                     id_codec::decode_sid(&row.get::<_, Vec<u8>>(1)?)?,
                 ));
             }
+            // A syntax ID names its declaration alone, whatever else has it as a name, such as
+            // a TypeScript `declare module "sid:v1:…"` (#2159).
+            if hits.iter().any(|(_, id)| id == literal) {
+                hits.retain(|(_, id)| id == literal);
+            }
         }
         for (version, document) in &scope.scopes {
             check()?;
