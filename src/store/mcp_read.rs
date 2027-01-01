@@ -5655,7 +5655,10 @@ pub(crate) mod producer_reference_tests {
                 &fixture.target,
                 &here,
                 &native,
-                ReferenceWindow::ALL,
+                ReferenceWindow {
+                    offset: 0,
+                    limit: 0,
+                },
                 &mut || {
                     checks += 1;
                     Ok(())
