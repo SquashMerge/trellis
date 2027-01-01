@@ -34,6 +34,13 @@ slow-timeout = { period = "60s", terminate-after = 15 }
 filter = 'binary_id(=trellis::producer) & test(/^package_projects_raw::ported_driver_cases(_strict)?$/)'
 slow-timeout = { period = "60s", terminate-after = 15 }
 
+# This test runs the real type checker many times. In thirteen full verifies on a
+# busy Mac it took from 128 to more than 300 seconds, so the default five-minute
+# backstop would act as a speed limit.
+[[profile.default.overrides]]
+filter = 'binary_id(=trellis::producer) & test(/^package_projects_e2e::c14_shared_identities_skip_without_wrong_targets(_strict)?$/)'
+slow-timeout = { period = "60s", terminate-after = 15 }
+
 # The nightly runs each generated-history property at 256 cases in one test. On
 # a GitHub runner these take from about 3 to 12 minutes, and the same test can
 # take nearly twice as long on a slower runner (#874), so the default
