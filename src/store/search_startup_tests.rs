@@ -4,30 +4,24 @@ use crate::indexer::{IndexOptions, index_workspace_bundle};
 use std::{fs, os::unix::fs::MetadataExt, path::PathBuf};
 
 struct Fixture {
-    _root: tempfile::TempDir,
+    _temp: tempfile::TempDir,
     store: Store,
     pin: IndexPin,
 }
 
 impl Fixture {
     fn published(state: &Path, age: u64) -> Self {
-        let root = tempfile::tempdir().unwrap();
-        crate::testing::git(root.path(), &["init", "-q"]);
-        fs::write(
-            root.path().join("orchard.rs"),
-            "fn orchard() { apple(); }\n",
-        )
-        .unwrap();
-        fs::write(root.path().join("steady.rs"), "fn steady() {}\n").unwrap();
-        let store = Store::open_for_tests(state, root.path()).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("checkout");
+        fs::create_dir(&root).unwrap();
+        crate::testing::git(&root, &["init", "-q"]);
+        fs::write(root.join("orchard.rs"), "fn orchard() { apple(); }\n").unwrap();
+        fs::write(root.join("steady.rs"), "fn steady() {}\n").unwrap();
+        let store = Store::open_for_tests(state, &root).unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
-        let (graph, native, capture) = index_workspace_bundle(
-            &IndexOptions::new(root.path().to_owned()),
-            store.root_id(),
-            &cancel,
-            |_| {},
-        )
-        .unwrap();
+        let (graph, native, capture) =
+            index_workspace_bundle(&IndexOptions::new(root), store.root_id(), &cancel, |_| {})
+                .unwrap();
         let pin = store
             .publish_native(
                 &graph,
@@ -47,7 +41,7 @@ impl Fixture {
             )
             .unwrap();
         Self {
-            _root: root,
+            _temp: temp,
             store,
             pin,
         }
@@ -305,6 +299,4 @@ fn checkout_replaced_during_head_read_is_refused_without_writes() {
     assert_eq!(tree(state.path()), before_state);
     assert_eq!(tree(&checkout.root), before_root);
     assert_eq!(tree(&moved), before_moved);
-    fs::remove_dir(&checkout.root).unwrap();
-    fs::rename(&moved, &checkout.root).unwrap();
 }

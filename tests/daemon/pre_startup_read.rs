@@ -1,6 +1,9 @@
 //! Daemon-local selected reads use a validated committed head during mandatory startup reconciliation.
 //! The retired cross-process predecessor permit and leader lock are not read gates.
-use std::sync::{Arc, atomic::AtomicBool};
+use std::{
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicBool},
+};
 use trellis::{
     index_coordinator::{self, IndexJobCoordinator},
     indexer::IndexOptions,
@@ -8,25 +11,20 @@ use trellis::{
     store::Store,
 };
 
-fn fixture() -> (
-    tempfile::TempDir,
-    tempfile::TempDir,
-    Store,
-    IndexOptions,
-    CancelFlag,
-) {
+fn fixture() -> (tempfile::TempDir, PathBuf, Store, IndexOptions, CancelFlag) {
     let state = tempfile::tempdir().unwrap();
-    let work = tempfile::tempdir().unwrap();
-    std::fs::write(work.path().join("a.js"), "function oldHead() {}\n").unwrap();
-    let store = Store::open_for_tests(state.path(), work.path()).unwrap();
-    let options = IndexOptions::new(work.path().to_owned());
+    let work = state.path().join("workspace");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("a.js"), "function oldHead() {}\n").unwrap();
+    let store = Store::open_for_tests(state.path(), &work).unwrap();
+    let options = IndexOptions::new(work.clone());
     let cancel = Arc::new(AtomicBool::new(false));
     (state, work, store, options, cancel)
 }
 
 fn published() -> (
     tempfile::TempDir,
-    tempfile::TempDir,
+    PathBuf,
     Store,
     IndexOptions,
     CancelFlag,
@@ -56,7 +54,7 @@ fn cold_head_has_no_valid_selected_revision() {
 #[test]
 fn local_startup_keeps_validated_prior_head_readable_until_commit_then_selects_new_head() {
     let (_state, work, store, options, cancel, first) = published();
-    std::fs::write(work.path().join("a.js"), "function newHead() {}\n").unwrap();
+    std::fs::write(work.join("a.js"), "function newHead() {}\n").unwrap();
     let coordinator = IndexJobCoordinator::prepare(&store, None).unwrap();
     let session = coordinator.session();
     let prior = store.evidence_response_daemon_local().unwrap();
@@ -129,15 +127,12 @@ fn selected_result_refuses_lost_root_even_after_materialization() {
     let (_state, work, store, _options, _cancel, first) = published();
     let selected = store.evidence_response_daemon_local().unwrap();
     assert_eq!(selected.status().unwrap().revision, first);
-    let moved = work.path().with_extension("moved");
-    std::fs::rename(work.path(), &moved).unwrap();
-    std::fs::create_dir(work.path()).unwrap();
+    std::fs::rename(&work, work.with_extension("moved")).unwrap();
+    std::fs::create_dir(&work).unwrap();
     let failure = selected.finish(()).unwrap_err();
     assert!(
         format!("{failure:#}").contains("root_changed"),
         "{failure:#}"
     );
     assert!(store.evidence_response_daemon_local().is_err());
-    std::fs::remove_dir(work.path()).unwrap();
-    std::fs::rename(moved, work.path()).unwrap();
 }
