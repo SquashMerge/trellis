@@ -144,7 +144,7 @@ const REASONS: [(&str, Option<&str>); 17] = [
     ("closureTarget", None),
     (CONSTRUCTOR, None),
     (NOT_CHECKED, None),
-    ("basisNotPinned", None),
+    (UNPINNED, None),
     (NO_FILE, None),
     ("unprovenSites", Some("unprovenSites")),
     ("gapCandidates", None),
@@ -156,11 +156,16 @@ const REASONS: [(&str, Option<&str>); 17] = [
     (OBSERVED, None),
 ];
 const CONSTRUCTOR: &str = "constructorCalls";
+const UNPINNED: &str = "basisNotPinned";
 const NO_FILE: &str = "noFileSelected";
 const EXPORTED: &str = "exportNotFollowed";
 const NOT_CHECKED: &str = "usesNotChecked";
 const UNRESOLVED: &str = "unresolvedUses";
 const OBSERVED: &str = "observedOnly";
+
+/// #2154: the fields of a compact summary alone that name the files Trellis couldn't read or
+/// follow, and count the others.
+pub const UNREAD_PLACES: [&str; 2] = ["unreadPlaces", "unreadPlacesMore"];
 
 /// How a call list stands by its reasons.
 fn word(reasons: &[(&'static str, u64)]) -> &'static str {
@@ -209,7 +214,7 @@ impl Sites<'_> {
             found.extend([
                 (
                     "unprovenMentions",
-                    count(&[Cause::Name, Cause::Alias, Cause::Bounds]),
+                    count(&[Cause::Name, Cause::Alias, Cause::Bounds]) + textual.other_mentions,
                 ),
                 ("unreadSource", count(&[Cause::Unread, Cause::Include])),
                 // What #1795's text search allows, but doesn't see through.
@@ -232,7 +237,7 @@ impl Sites<'_> {
         found.push((CONSTRUCTOR, unsearched.into()));
         // The request didn't check that the earlier pages were read at this basis.
         let unpinned = self.page.offset > 0 && !self.page.pinned;
-        found.push(("basisNotPinned", unpinned.into()));
+        found.push((UNPINNED, unpinned.into()));
         let exported = self.exported_in_value && !self.page.no_file;
         found.push((EXPORTED, exported.into()));
         if let Some(uses) = self.mostly_uses.filter(|_| !self.page.no_file) {
@@ -426,6 +431,22 @@ impl Sites<'_> {
                 .collect();
             value["gapCandidates"] = textual.candidates.iter().map(|row| row.value()).collect();
             value["unverifiedIncludes"] = json!(textual.unverified_includes);
+            // #2154: whatever the status, which also speaks of files that weren't read.
+            if textual.calls_accounted()
+                && self.mostly_uses.is_none()
+                && !reasons
+                    .iter()
+                    .any(|(code, _)| [NO_FILE, UNPINNED, "closureTarget"].contains(code))
+            {
+                value["callsInText"] = json!("accounted");
+            }
+            let (places, more) = textual.unread_places();
+            if !places.is_empty() {
+                value[UNREAD_PLACES[0]] = places.into();
+            }
+            if more > 0 {
+                value[UNREAD_PLACES[1]] = json!(more);
+            }
             // Every document that has a candidate, or would without the list's bounds.
             let spelled: u64 = [Cause::Name, Cause::Alias, Cause::Bounds, Cause::Literal]
                 .into_iter()

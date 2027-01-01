@@ -985,6 +985,14 @@ impl Section {
         // #1852: last, so that every fit measures the short form.
         if self.compact {
             super::short::section(&mut section);
+        } else if let Some(completeness) = section
+            .pointer_mut("/meta/native/incoming/completeness")
+            .and_then(Value::as_object_mut)
+        {
+            // #2154: a full answer samples the same files in `gaps`.
+            for field in projection::completeness::UNREAD_PLACES {
+                completeness.remove(field);
+            }
         }
         // #1957: after the warning codes, which take a cut as the reason for `partial`. Here
         // `partial` is only about evidence, and keeps its own code.

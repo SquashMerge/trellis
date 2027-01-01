@@ -94,6 +94,8 @@ otherwise. One reason of the first group makes the status `gaps`.
 
 *Amended by [#2154: a module's file must be indexed](2154-module-files.md).*
 
+*Amended by [#2154: when a text search finds no further call](2154-calls-in-text.md).*
+
 **Numbers.** `boundSites`, `unprovenSites` and `gapDocuments` are always there, also at 0. The other
 number fields are there only with their reason, except that a full answer always has
 `unverifiedIncludes` for callers.

@@ -45,6 +45,8 @@
 
 *Amended by [#2154: a module's file must be indexed](2154-module-files.md).*
 
+*Amended by [#2154: when a text search finds no further call](2154-calls-in-text.md).*
+
 **`unverifiedInclude` (owner ruling 10).** It is an all-name gap for `complete`, as #1802
 has it. For `textual` it doesn't block, under these conditions:
 

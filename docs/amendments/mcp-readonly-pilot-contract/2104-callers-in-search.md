@@ -31,6 +31,8 @@ trellis_explore {target: <the declaration>, kind: "symbol", aspects: ["callers"]
 
 It holds the section's `rows`, `meta` and `page` unchanged: the same rows in the same order, with the same proof labels, `completeness` and `uses`. It also holds that answer's `warnings` and `semanticStatus`, if it has them. The warnings have the compact form of #1852, only a `code` and sometimes a `count`. `editsNotIndexed` can be one of them. Trellis copies these warnings into `callers` only. The search answer keeps its own `warnings` unchanged.
 
+*Amended by [#2154: when a text search finds no further call](2154-calls-in-text.md).*
+
 - **At most 8 rows,** or fewer if Explore's page ends earlier because of its size. `page.total` is the number of rows in Explore's whole list, with the uses it lists. Uses that it can't list aren't counted. `meta.uses` reports limits, and `warnings` may flag stale evidence. `page.nextOffset` is `null` if every row is here. Otherwise it is the `offset` for the next page from `trellis_explore`, with the search answer's `evidenceBasis` as `expectedBasis`.
 - **`completeness` is about the whole list, not about the rows shown.** `complete` means what it means in `trellis_explore`: the list has the measured calls by this name in the searched files at this basis, except those proved to go elsewhere, which `boundElsewhereOmitted` and `pointsElsewhereOmitted` count. It doesn't mean that every row is shown here, or that every other call or use was found.
 - The field doesn't change `partial`, `truncated` or `truncationReason` of the search answer.

@@ -164,11 +164,64 @@ pub struct Textual {
     /// [`SAMPLES`] + 1 blocking ones.
     pub candidates_full: bool,
     pub blocking_full: bool,
+    /// #2154: the answer is the list of a Rust function or method that has a name.
+    pub rust_calls: bool,
+    /// The same for any Rust declaration.
+    pub rust: bool,
+    /// The searched documents whose code spells the name, but that count for another cause.
+    pub other_mentions: u64,
+    /// A searched document has the name in a string a macro keeps, or wasn't read, or a bound
+    /// stopped the search of one.
+    pub unaccounted: bool,
+    /// The first [`PLACES`] documents that count in `unreadSource`, and those that only hold
+    /// an unverified `OUT_DIR` include, in path order, and how many there are of both.
+    pub places: [Vec<UnreadPlace>; 2],
+    pub unread_documents: u64,
 }
+
+/// #2154: one file that couldn't be read or followed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadPlace {
+    pub path: String,
+    pub line: u64,
+    pub kind: &'static str,
+}
+
+/// #2154: how many of them a compact answer names, and their encoded bytes.
+pub const PLACES: usize = 8;
+pub const PLACE_BYTES: usize = 1024;
 
 impl Textual {
     pub fn count(&self, cause: Cause) -> u64 {
         self.causes.get(cause.code()).copied().unwrap_or(0)
+    }
+
+    /// #2154: whether every direct call by the name in the searched documents is in the list
+    /// or in its omitted counts: no code, string or call without a name key has it besides.
+    pub fn calls_accounted(&self) -> bool {
+        self.rust_calls
+            && !self.unaccounted
+            && self.other_mentions == 0
+            && [Cause::Name, Cause::Alias, Cause::Bounds, Cause::Literal]
+                .iter()
+                .all(|cause| self.count(*cause) == 0)
+    }
+
+    /// #2154: the rows of `unreadPlaces`, those of `OUT_DIR` last, and how many documents have
+    /// none.
+    pub fn unread_places(&self) -> (Vec<serde_json::Value>, u64) {
+        let mut rows = Vec::new();
+        let mut sizes = Vec::new();
+        for place in self.places.iter().flatten().take(PLACES) {
+            let row = serde_json::json!({"path":place.path,"line":place.line,"kind":place.kind});
+            sizes.push(encoded(&row));
+            if list_bytes(sizes.iter().copied()) > PLACE_BYTES {
+                break;
+            }
+            rows.push(row);
+        }
+        let more = self.unread_documents - rows.len() as u64;
+        (rows, more)
     }
 
     /// Whether no gap document keeps the answer `partial`.
@@ -2012,6 +2065,9 @@ pub(crate) struct DocumentRegions {
     /// #1802: the document renames the built-in `include` (or is an unread Rust document of the
     /// revision), so every probe matches here, whether or not its regions do.
     any_at: Option<usize>,
+    /// #2154: the document's first `mod name;` whose file may not be indexed. Every probe
+    /// matches here too.
+    module_at: Option<usize>,
     /// #1795: a Rust document unmeasured whole, read as one recorded region: the same token
     /// scan, identity and include shape check, so it holds what a recorded region holds, by
     /// the same causes and with the same `OUT_DIR` disclosure. Its regions still match by name
@@ -2020,6 +2076,9 @@ pub(crate) struct DocumentRegions {
     /// Whether the answer searches this document: false for a revision-wide blocker it does
     /// not (#1795).
     searched: bool,
+    /// #2154: where a measured call without a name key spells the answer's name, as in
+    /// `(target)()`. No list has that call, so the document could hold another site.
+    called_at: Option<usize>,
 }
 
 /// #1795: one gap document's cause, its first place, the kind of region that holds it, and
@@ -2030,6 +2089,13 @@ struct Class {
     at: usize,
     region: &'static str,
     unverified: Option<usize>,
+    /// The first place of an [`Cause::Include`] that is no `mod name;` (#2154).
+    include: Option<usize>,
+    /// What the document holds besides its cause (#2154): the name in code, or in a string a
+    /// macro keeps, or a bound that stopped the search for either.
+    mentions: bool,
+    literal: bool,
+    limited: bool,
 }
 
 /// The kind of a gap region, from its leading tokens (#1795).
@@ -2149,6 +2215,8 @@ enum Include {
     /// Unknown: the argument is not one plain literal, or its path does not name a captured
     /// document. It could hold any site.
     Gap,
+    /// [`Self::Gap`] because a bound of [`IncludeScope`] stopped the search (#2154).
+    Limit,
     /// #1795 (owner ruling 10): a direct, proved-built-in
     /// `include!(concat!(env!("OUT_DIR"), "/a/b.rs"))` whose suffix only descends. Its bytes are
     /// unverified build output: it could hold any site, as a gap could, and `textual` names it
@@ -2178,6 +2246,8 @@ enum Include {
 #[derive(Default)]
 struct Spelled {
     unknown: bool,
+    /// A bound stopped the search somewhere below (#2154).
+    limited: bool,
     literal: bool,
     calls: Words,
     references: Words,
@@ -2250,6 +2320,7 @@ impl Spelled {
             for (_, include) in &masks.includes {
                 match include {
                     // An unverified output in included text is an include like any other.
+                    Include::Limit => (spelled.unknown, spelled.limited) = (true, true),
                     Include::Gap | Include::OutDir | Include::Path { .. } => spelled.unknown = true,
                     Include::Text(inner, _) => {
                         if !merged.insert(Arc::as_ptr(inner) as usize) {
@@ -2257,6 +2328,7 @@ impl Spelled {
                         }
                         (scope.check)()?;
                         spelled.unknown |= inner.unknown;
+                        spelled.limited |= inner.limited;
                         spelled.literal |= inner.literal;
                         let mut walk = scope.walk.borrow_mut();
                         walk.words = walk.words.saturating_add(
@@ -2265,7 +2337,7 @@ impl Spelled {
                                 + inner.named.len(),
                         );
                         if walk.words > INCLUDE_WORDS {
-                            spelled.unknown = true;
+                            (spelled.unknown, spelled.limited) = (true, true);
                             continue;
                         }
                         spelled.calls.merge(&inner.calls);
@@ -2283,7 +2355,7 @@ impl Include {
     /// Whether the included text could hold a site of a name or reference probe.
     fn could_hold(&self, probe: Probe<'_>) -> bool {
         match self {
-            Include::Gap | Include::OutDir | Include::Path { .. } => true,
+            Include::Gap | Include::Limit | Include::OutDir | Include::Path { .. } => true,
             Include::Text(text, _) => {
                 text.unknown
                     || text.literal
@@ -2381,17 +2453,35 @@ impl DocumentRegions {
                 at: 0,
                 region: "document",
                 unverified: None,
+                include: None,
+                mentions: false,
+                literal: false,
+                limited: false,
             });
         }
+        let (mut include_at, mut limited) = (None, false);
+        let (mut mentions, mut literal) = (false, false);
         let mut best: Option<(Cause, usize, &'static str)> = None;
         let mut unverified = None;
+        if let Some(at) = self.module_at {
+            best = Some((Cause::Include, at, "document"));
+        }
         let mut note = |cause: Cause, at: usize, region: &'static str| {
+            match cause {
+                Cause::Name | Cause::Alias => mentions = true,
+                Cause::Literal => literal = true,
+                Cause::Include => include_at = min(include_at, Some(at)),
+                _ => {}
+            }
             if best.is_none_or(|(c, a, _)| (cause, at) < (c, a)) {
                 best = Some((cause, at, region));
             }
         };
         if let Some(at) = self.any_at {
             note(Cause::Include, at, "document");
+        }
+        if let Some(at) = self.called_at {
+            note(Cause::Name, at, "document");
         }
         for region in self.regions.iter().chain(&self.whole) {
             let start = region.start;
@@ -2440,8 +2530,12 @@ impl DocumentRegions {
                 let at = start + at;
                 match include {
                     Include::OutDir => unverified = min(unverified, Some(at)),
-                    Include::Gap | Include::Path { .. } => note(Cause::Include, at, "include"),
+                    Include::Gap | Include::Limit | Include::Path { .. } => {
+                        limited |= matches!(include, Include::Limit);
+                        note(Cause::Include, at, "include");
+                    }
                     Include::Text(text, searched) => {
+                        limited |= text.limited;
                         if text.unknown {
                             note(Cause::Include, at, "include");
                         } else if text.calls.could_spell(name) || text.named.contains(name) {
@@ -2464,27 +2558,22 @@ impl DocumentRegions {
                 note(Cause::MacroText, start + at, kind);
             }
         }
-        match (best, unverified) {
-            (Some((cause, at, region)), _) if cause < Cause::UnverifiedInclude => Some(Class {
-                cause,
-                at,
-                region,
-                unverified,
-            }),
-            (_, Some(at)) => Some(Class {
-                cause: Cause::UnverifiedInclude,
-                at,
-                region: "include",
-                unverified,
-            }),
-            (Some((cause, at, region)), None) => Some(Class {
-                cause,
-                at,
-                region,
-                unverified,
-            }),
-            (None, None) => None,
-        }
+        let (cause, at, region) = match (best, unverified) {
+            (Some(best), _) if best.0 < Cause::UnverifiedInclude => best,
+            (_, Some(at)) => (Cause::UnverifiedInclude, at, "include"),
+            (Some(best), None) => best,
+            (None, None) => return None,
+        };
+        Some(Class {
+            cause,
+            at,
+            region,
+            unverified,
+            include: include_at,
+            mentions,
+            literal,
+            limited,
+        })
     }
 
     /// The first byte offset where `probe` could match, conservatively.
@@ -2567,13 +2656,14 @@ impl DocumentRegions {
             self.whole.as_ref().and_then(region_first),
         );
         // A place that holds any name counts for a probe only inside the probe's range.
-        let any = self.any_at.filter(|&at| match probe {
+        let any = min(self.any_at, self.module_at).filter(|&at| match probe {
             Probe::CallWithin(from, to) | Probe::Within(from, to) => from <= at && at < to,
             Probe::Name(_) | Probe::Reference(_) => true,
             // Find reads no include (#1738), and its probe is unchanged.
             Probe::Contains(_) => false,
         });
-        min(found, any)
+        let called = self.called_at.filter(|_| matches!(probe, Probe::Name(_)));
+        min(min(found, any), called)
     }
 }
 
@@ -2654,7 +2744,7 @@ fn included(
     // so a cached target never carries a deeper walk than this edge may take.
     let depth = scope.depth.get();
     if depth == 0 {
-        return Ok(Include::Gap);
+        return Ok(Include::Limit);
     }
     // #1802: a leading `..` is anchored only in the probed document's own captured directory,
     // and is followed only to a document the answer searches.
@@ -2677,7 +2767,7 @@ fn included(
         // Every lookup counts, found or not, before it is made; past the bound no lookup is
         // made or kept, and the include is a gap.
         if walk.documents >= INCLUDE_DOCUMENTS {
-            return Ok(Include::Gap);
+            return Ok(Include::Limit);
         }
         walk.documents += 1;
     }
@@ -2709,14 +2799,17 @@ fn included(
     let mut walk = scope.walk.borrow_mut();
     let readable = row.and_then(|(vid, length, diagnostic)| {
         let length = usize::try_from(length).ok()?;
-        (!unread(diagnostic.as_deref()) && walk.bytes.saturating_add(length) <= INCLUDE_BYTES)
-            .then_some((vid, length))
+        (!unread(diagnostic.as_deref())).then_some((vid, length))
     });
     // A gap until it is read, so a cycle is a gap.
     walk.seen.insert(seen.clone(), Include::Gap);
     let Some((vid, length)) = readable else {
         return Ok(Include::Gap);
     };
+    if walk.bytes.saturating_add(length) > INCLUDE_BYTES {
+        walk.seen.insert(seen, Include::Limit);
+        return Ok(Include::Limit);
+    }
     walk.bytes += length;
     drop(walk);
     scope.depth.set(depth - 1);
@@ -2877,6 +2970,8 @@ fn read_region_bytes<'b>(
         any_at: None,
         whole,
         searched: true,
+        called_at: None,
+        module_at: None,
     })
 }
 
@@ -2959,8 +3054,14 @@ fn whole_region(text: &[u8], path: &str, identity: &Identity) -> Region {
 /// was admitted without its text (#576), so it could hold such a rename anywhere.
 struct Blocker {
     vid: i64,
-    at: usize,
+    /// Where every probe matches, at most one of the two for an unread document; neither for
+    /// a document that is here only for `called`.
+    at: Option<usize>,
+    /// #2154: see [`DocumentRegions::module_at`].
+    module: Option<usize>,
     unread: bool,
+    /// #2154: see [`DocumentRegions::called_at`].
+    called: Option<usize>,
 }
 
 /// The first place in Rust `text` that renames `include`: the token run `include` `as` name,
@@ -3056,8 +3157,10 @@ fn rust_blockers(
                 key,
                 Blocker {
                     vid,
-                    at: 0,
+                    at: Some(0),
+                    module: None,
                     unread: true,
+                    called: None,
                 },
             );
             continue;
@@ -3091,13 +3194,15 @@ fn rust_blockers(
         })?;
         // #2154: a module's file may not be indexed, so it could hold any call.
         let module = module.map(usize::try_from).transpose()?;
-        if let Some(at) = min(rename, module) {
+        if rename.is_some() || module.is_some() {
             blockers.insert(
                 key,
                 Blocker {
                     vid,
-                    at,
+                    at: rename,
+                    module,
                     unread: false,
+                    called: None,
                 },
             );
         }
@@ -3120,11 +3225,118 @@ impl Blocker {
             language: key.language.clone(),
             rust_opaque: false,
             regions: Vec::new(),
-            any_at: Some(self.at),
+            any_at: self.at,
+            module_at: self.module,
             whole: None,
             searched,
+            called_at: self.called,
         }
     }
+}
+
+/// #2154: where measured Rust calls without a name key spell a name, by document, each with
+/// its version.
+pub(crate) type NamelessCalls = BTreeMap<crate::native_records::DocumentKey, (i64, usize)>;
+
+/// The measured Rust calls of revision `?1` without a name key: the callee is an expression,
+/// whose text is `spelling` from the call's start on. The last column says whether the
+/// captured source has it there. The calls are read first, by their index: they are few, and
+/// each document's path is then a key.
+const CALLS_WITHOUT_A_NAME: &str = "SELECT s.id,m.path,c.vid,c.start_byte,c.spelling,
+            substr(d.source_bytes,c.start_byte+1,length(CAST(c.spelling AS BLOB)))
+              =CAST(c.spelling AS BLOB)
+     FROM native_version_calls c
+     CROSS JOIN document_versions d ON d.vid=c.vid
+     CROSS JOIN revision_documents m
+       ON m.revision_id=?1 AND m.language=d.language AND m.path=d.path AND m.vid=d.vid
+     CROSS JOIN native_revisions r ON r.id=m.revision_id
+     CROSS JOIN native_source_sets s ON s.id=r.source_set_id
+     WHERE c.language='rust' AND c.callee_lookup_key IS NULL
+       AND m.coverage_selected=1 AND m.coverage_state IN ('complete','partial')
+     ORDER BY m.path,s.id,c.start_byte,c.end_byte";
+
+impl EvidenceResponse {
+    /// #2154: the calls of `keep`'s documents whose callee has no name key but spells one of
+    /// `names`, each document at its first such place. A place that is itself the callee of a
+    /// call with a name key doesn't count: that call is found by its name. `check` runs every
+    /// [`CHECK_ROWS`] rows and before each document that holds a name.
+    pub(crate) fn mcp_calls_without_a_name(
+        &self,
+        selected: &ReadRevision,
+        keep: &dyn Fn(&crate::native_records::DocumentKey) -> bool,
+        names: &[String],
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<NamelessCalls> {
+        let mut statement = self.db.prepare_cached(CALLS_WITHOUT_A_NAME)?;
+        let mut keyed = self.db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM native_version_calls
+             WHERE vid=?1 AND callee_start=?2 AND callee_lookup_key IS NOT NULL)",
+        )?;
+        let mut found = NamelessCalls::new();
+        let mut rows = statement.query([&selected.key])?;
+        let mut read = 0_usize;
+        while let Some(row) = rows.next()? {
+            read += 1;
+            if read.is_multiple_of(CHECK_ROWS) {
+                check()?;
+            }
+            let key = crate::native_records::DocumentKey {
+                source_set_id: row.get(0)?,
+                language: "rust".into(),
+                path: row.get(1)?,
+            };
+            if found.contains_key(&key) || !keep(&key) {
+                continue;
+            }
+            let (vid, start): (i64, i64) = (row.get(2)?, row.get(3)?);
+            let (spelling, aligned): (Option<String>, Option<bool>) = (row.get(4)?, row.get(5)?);
+            let start = usize::try_from(start)?;
+            let Some(spelling) = spelling.filter(|_| aligned == Some(true)) else {
+                // Without its callee's text, the call could be of any name.
+                found.insert(key, (vid, start));
+                continue;
+            };
+            let mut places: Vec<usize> = names
+                .iter()
+                .flat_map(|name| identifier_places(spelling.as_bytes(), name))
+                .collect();
+            places.sort_unstable();
+            for at in places {
+                check()?;
+                // A raw identifier's `r#` is part of the callee's token.
+                let at = start + at;
+                if !keyed.query_row(params![vid, i64::try_from(at)?], |row| row.get(0))? {
+                    found.insert(key, (vid, at));
+                    break;
+                }
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// Every place in the Rust expression `text` that is the identifier `name`, compared as a
+/// name key is (without `r#`, in NFC), outside comments and literals. Where the tokenizer
+/// stops unsure of a boundary, the rest counts from there if it could spell the name.
+fn identifier_places(text: &[u8], name: &str) -> Vec<usize> {
+    let mut lexer = Lexer::new(text);
+    let mut places = Vec::new();
+    let mut read = 0;
+    for (at, end, lexeme) in lexer.by_ref() {
+        read = end;
+        if lexeme == Lexeme::Word
+            && std::str::from_utf8(&text[at..end])
+                .ok()
+                .and_then(|word| crate::native_records::lookup("rust", word).ok())
+                .is_some_and(|word| word == name)
+        {
+            places.push(at);
+        }
+    }
+    if lexer.uncertain && first_match(&text[read..], "rust", false, Probe::Name(name)).is_some() {
+        places.push(read);
+    }
+    places
 }
 
 impl EvidenceResponse {
@@ -3150,9 +3362,18 @@ impl EvidenceResponse {
         unmeasured: &mut Unmeasured,
     ) -> Result<()> {
         // #2006: a document counts once, for the most serious cause any of the names gives it.
-        let Some((name, class)) = names
+        let classes: Vec<_> = names
             .iter()
             .filter_map(|name| Some((name, document.classify(name)?)))
+            .collect();
+        let any = |fact: fn(&Class) -> bool| classes.iter().any(|(_, class)| fact(class));
+        let (mentions, literal, limited) = (
+            any(|class| class.mentions),
+            any(|class| class.literal),
+            any(|class| class.limited),
+        );
+        let Some((name, class)) = classes
+            .into_iter()
             .min_by_key(|(_, class)| (class.cause, class.at))
         else {
             return Ok(());
@@ -3253,6 +3474,30 @@ impl EvidenceResponse {
                 });
             }
         }
+        if document.searched {
+            textual.other_mentions +=
+                u64::from(mentions && !matches!(class.cause, Cause::Name | Cause::Alias));
+            textual.unaccounted |= literal || limited || class.cause == Cause::Unread;
+        }
+        if textual.rust
+            && let Some((last, kind, at)) = match class.cause {
+                Cause::Unread => Some((0, "unread", 0)),
+                Cause::Include => match (class.include, document.module_at) {
+                    (Some(at), _) => Some((0, "include", at)),
+                    (None, at) => Some((0, "module", at.unwrap_or(class.at))),
+                },
+                _ => class.unverified.map(|at| (1, "outDir", at)),
+            }
+        {
+            textual.unread_documents += 1;
+            if textual.places[last].len() < PLACES {
+                textual.places[last].push(UnreadPlace {
+                    path: document.path.clone(),
+                    line: line(at)?,
+                    kind,
+                });
+            }
+        }
         *textual.causes.entry(cause.code()).or_default() += 1;
         Ok(())
     }
@@ -3319,15 +3564,15 @@ impl EvidenceResponse {
     /// document's source is held. Before that, [`know_identities`] holds up to one batch.
     /// `check` runs every [`CHECK_ROWS`] grouped rows and before each document, so the call's
     /// deadline bounds all of it. With `follow`, for name and reference probes, each `include!`
-    /// target is read too, within [`IncludeScope`]'s bounds. With `blockers`, for a probe of
-    /// Rust names, every [`Blocker`] of the revision is visited as well, kept or not, matching
-    /// every probe at its place (#1802).
+    /// target is read too, within [`IncludeScope`]'s bounds. With `calls`, for a probe of Rust
+    /// names, every [`Blocker`] of the revision is visited as well, kept or not, matching every
+    /// probe at its place (#1802), and each of these calls with its document (#2154).
     pub(crate) fn mcp_scope_each(
         &self,
         selected: &ReadRevision,
         keep: &dyn Fn(&crate::native_records::DocumentKey) -> bool,
         follow: bool,
-        blockers: bool,
+        calls: Option<NamelessCalls>,
         check: &mut dyn FnMut() -> Result<()>,
         visit: &mut dyn FnMut(&crate::native_records::DocumentKey, &DocumentRegions) -> Result<()>,
     ) -> Result<()> {
@@ -3401,11 +3646,21 @@ impl EvidenceResponse {
             (*check)()
         };
         let scope = follow.then(|| IncludeScope::new(&selected.key, &tick, Some(keep)));
-        let found = if blockers {
+        let mut found = if calls.is_some() {
             rust_blockers(&self.db, &self.facts, selected, &tick)?
         } else {
             BTreeMap::new()
         };
+        for (key, (vid, at)) in calls.unwrap_or_default() {
+            let blocker = found.entry(key).or_insert(Blocker {
+                vid,
+                at: None,
+                module: None,
+                unread: false,
+                called: None,
+            });
+            blocker.called = Some(at);
+        }
         // A blocker of a visited document joins it; the rest are visited between the
         // documents, so every document is visited in the same path order.
         let order = |key: &crate::native_records::DocumentKey| {
@@ -3455,7 +3710,9 @@ impl EvidenceResponse {
             )?;
             regions.unread = unread;
             if let Some(blocker) = found.remove(&key) {
-                regions.any_at = min(regions.any_at, Some(blocker.at));
+                regions.any_at = min(regions.any_at, blocker.at);
+                regions.module_at = blocker.module;
+                regions.called_at = blocker.called;
             }
             visit(&key, &regions)?;
         }
@@ -3662,7 +3919,10 @@ impl EvidenceResponse {
                 include_scope.as_ref(),
             )?;
             document.unread = unread;
-            document.any_at = min(document.any_at, blocker.map(|blocker| blocker.at));
+            document.any_at = min(
+                document.any_at,
+                blocker.and_then(|blocker| min(blocker.at, blocker.module)),
+            );
             self.mcp_probe_any(&document, probes, &mut unmeasured)?;
         }
         for (key, blocker) in found {
@@ -3971,7 +4231,7 @@ impl EvidenceResponse {
             Probe::Contains(query)
         };
         let mut unmeasured = Unmeasured::default();
-        self.mcp_scope_each(&selected, &keep, false, false, check, &mut |_, document| {
+        self.mcp_scope_each(&selected, &keep, false, None, check, &mut |_, document| {
             self.mcp_probe_unmeasured(document, probe, &mut unmeasured)
         })?;
         Ok(unmeasured)
@@ -4486,6 +4746,8 @@ mod tests {
             any_at: None,
             whole: None,
             searched: true,
+            called_at: None,
+            module_at: None,
         }
     }
 
@@ -4617,6 +4879,8 @@ mod tests {
             any_at: None,
             whole: None,
             searched: true,
+            called_at: None,
+            module_at: None,
         };
         let class = whole.classify("open_store").unwrap();
         assert_eq!((class.cause, class.region), (Name, "document"));
@@ -4665,6 +4929,8 @@ mod tests {
                 &Identity::of(text.as_bytes()),
             )),
             searched: true,
+            called_at: None,
+            module_at: None,
         }
     }
 
@@ -5515,6 +5781,8 @@ mod tests {
             any_at: None,
             whole: None,
             searched: true,
+            called_at: None,
+            module_at: None,
         };
         let literal = Some(start + gap.find('"').unwrap());
         assert_eq!(regions.first(Probe::Name("target")), literal);

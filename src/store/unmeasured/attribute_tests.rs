@@ -16,6 +16,8 @@ fn opaque(text: &str) -> DocumentRegions {
         any_at: None,
         whole: None,
         searched: true,
+        called_at: None,
+        module_at: None,
     }
 }
 

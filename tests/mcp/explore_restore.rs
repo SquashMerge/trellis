@@ -714,6 +714,12 @@ fn expected_meta(short: &Value, whole: &Value) -> Value {
         .find(|direction| direction.is_object());
     if let Some(direction) = direction {
         meta["completeness"] = summary(direction);
+        // #2154: only a compact answer names these files.
+        for field in ["unreadPlaces", "unreadPlacesMore"] {
+            if let Some(value) = short["meta"]["completeness"].get(field) {
+                meta["completeness"][field] = value.clone();
+            }
+        }
         // #1966: beside the calls' summary, without its note.
         if direction["uses"].is_object() {
             meta["uses"] = direction["uses"].clone();

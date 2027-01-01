@@ -33,6 +33,8 @@ fn probe(document: &str, gap: &str, probe: Probe<'_>) -> Option<usize> {
         any_at: None,
         whole: None,
         searched: true,
+        called_at: None,
+        module_at: None,
     };
     regions.first(probe).map(|at| at - start)
 }
