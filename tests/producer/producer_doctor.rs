@@ -12,7 +12,7 @@ use std::{
 };
 use trellis::producer::{ProducerName, doctor, install};
 
-/// A Mach-O header: resolution accepts it as a native `node` without running it.
+/// A Mach-O header: resolution accepts it as a native `node`, but it cannot report a version.
 const MACHO: [u8; 8] = [0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0];
 const TS_INSTALL: &str = "npm install -g @sourcegraph/scip-typescript@0.4.0";
 
@@ -282,6 +282,143 @@ fn a_pinned_package_is_ready_and_needs_no_command() {
     assert_eq!(entry["state"], "ready", "{entry}");
     assert_eq!(entry["installCommand"], Value::Null);
     assert_eq!(entry["reason"], Value::Null);
+}
+
+/// The native fake can answer --version or stand in for the checker. An earlier Node on PATH
+/// must not be probed when resolution prefers the one beside the npm launcher.
+#[cfg(feature = "test-support")]
+#[test]
+fn typescript_node_preflight_matches_doctor_and_checks_before_launch() {
+    use crate::semantic_batch_support::{BatchFixture, edit_scip};
+    use crate::support::{start_checkout, stub_path, write_mode};
+
+    let host = Host::new(&[]);
+    host.npm_package("scip-typescript", "0.4.0");
+    let preferred = host.bin().join("node");
+    fs::copy(stub_path(), &preferred).unwrap();
+    let first = host.root().join("first-on-path");
+    let wrong_probe = first.join("probed");
+    fs::create_dir(&first).unwrap();
+    fs::hard_link(&preferred, first.join("node")).unwrap();
+    write_mode(
+        &first,
+        "node.version.json",
+        &json!({"stdoutText": "v22.0.0\n", "marker": wrong_probe}),
+    );
+    let path = format!("{}:{}:/usr/bin:/bin", first.display(), host.bin().display());
+
+    let checker_mode = host.root().join("checker.json");
+    let checkout = start_checkout(
+        |root| {
+            fs::create_dir(root.join(".git")).unwrap();
+            fs::write(root.join("a.ts"), "export const a = 1;\n").unwrap();
+        },
+        &[(
+            "TRELLIS_TEST_PACKAGE_PROCESS".into(),
+            checker_mode.display().to_string(),
+        )],
+    );
+    let fixture =
+        BatchFixture::from_published(&crate::producer_pickup::index_db(&checkout), &checkout.root)
+            .reference("scip-typescript");
+    let artifact = host.root().join("index.scip");
+    fs::write(
+        &artifact,
+        edit_scip(
+            &fixture.scip_bytes("typescript", &fixture.paths("typescript")),
+            |index| index.metadata.as_mut().unwrap().project_root.clear(),
+        ),
+    )
+    .unwrap();
+
+    let cli = |args: &[&str]| {
+        checkout
+            .cli()
+            .env("PATH", &path)
+            .current_dir(&checkout.root)
+            .arg("producer")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let probe_marker = host.root().join("probe");
+    let checker_marker = host.root().join("checker");
+    let attempt = |mut probe: Value, emit| {
+        probe["marker"] = json!(probe_marker);
+        write_mode(&host.bin(), "node.version.json", &probe);
+        let checker = if emit {
+            json!({"marker": checker_marker, "emit": artifact})
+        } else {
+            json!({"marker": checker_marker, "exit": 23})
+        };
+        write_mode(&host.root(), "checker.json", &checker);
+        let plan = crate::child::cli_json(
+            &cli(&["plan", "--producer", "scip-typescript"]),
+            "TypeScript plan",
+        );
+        assert_eq!(plan["command"]["argv"][0], preferred.to_str().unwrap());
+        assert!(!probe_marker.exists(), "planning must not run Node");
+
+        let report = crate::child::cli_json(&cli(&["doctor", "--json"]), "producer doctor");
+        let warning = entry(&report, "scip-typescript")["buildWarning"].clone();
+        assert!(text(&fs::read(&probe_marker).unwrap()).ends_with(" --version\n"));
+        fs::remove_file(&probe_marker).unwrap();
+        let output = cli(&[
+            "run",
+            "--producer",
+            "scip-typescript",
+            "--plan-sha256",
+            plan["planSha256"].as_str().unwrap(),
+        ]);
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+            panic!(
+                "{}",
+                crate::child::failure("TypeScript run", &output, Some(&checkout.daemon_stderr()))
+            )
+        });
+        assert!(text(&fs::read(&probe_marker).unwrap()).ends_with(" --version\n"));
+        fs::remove_file(&probe_marker).unwrap();
+        assert!(!wrong_probe.exists(), "the earlier Node must not be probed");
+        let launched = checker_marker.exists();
+        if launched {
+            fs::remove_file(&checker_marker).unwrap();
+        }
+        (warning, output, reply, launched)
+    };
+
+    for version in ["v16.20.2", "v18.13.0", "v19.3.0"] {
+        let (warning, output, reply, launched) =
+            attempt(json!({"stdoutText": format!("{version}\n")}), false);
+        assert!(!launched, "{version}: {reply}");
+        assert!(!output.status.success(), "{version}: {reply}");
+        assert_eq!(reply["state"], "failed", "{reply}");
+        assert_eq!(reply["outcome"], "producer_failed", "{reply}");
+        assert_eq!(warning["code"], "producer_failed", "{warning}");
+        let message = warning["message"].as_str().unwrap();
+        assert!(message.contains(version), "{message}");
+        assert!(message.contains("18.14.0"), "{message}");
+        assert!(message.contains("19.4.0"), "{message}");
+        assert_eq!(reply["errorCode"], format!("producer_failed: {message}"));
+        assert!(text(&output.stderr).contains(message));
+    }
+
+    let (warning, output, reply, launched) = attempt(json!({"stdoutText": "v18.14.0\n"}), true);
+    assert!(launched, "{reply}");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(reply["outcome"], "imported", "{reply}");
+    assert_eq!(warning, Value::Null);
+
+    for probe in [
+        json!({"stdoutText": "v19.4.0\n"}),
+        json!({"stdoutText": "unknown\n"}),
+        json!({"stdoutText": "v16.20.2\n", "exit": 2}),
+        json!({"stdoutText": "v16.20.2\n", "sleep": true}),
+    ] {
+        let (warning, _, reply, launched) = attempt(probe.clone(), false);
+        assert!(launched, "{probe}: {reply}");
+        assert_eq!(reply["diagnostics"]["exit"]["code"], 23, "{probe}: {reply}");
+        assert_eq!(warning, Value::Null, "{probe}");
+    }
 }
 
 /// The resident driver loads the pinned package's own modules (#1417): a package without one

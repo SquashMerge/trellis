@@ -903,7 +903,7 @@ async fn main() -> Result<()> {
 /// `producer doctor` (#880): runs in the CLI process against the environment the CLI would
 /// declare to `producer plan`, so it needs no daemon or index.
 fn producer_doctor(args: &ProducerDoctorArgs) -> Result<()> {
-    use trellis::producer::{detect, doctor};
+    use trellis::producer::{detect, doctor, exec};
     // Operational failures become typed fields of the report, so doctor always reports and
     // exits 0; only invalid command-line usage (clap) fails.
     let declared = detect::Environment::from_process()
@@ -926,6 +926,7 @@ fn producer_doctor(args: &ProducerDoctorArgs) -> Result<()> {
             .map(Option::as_deref)
             .map_err(Clone::clone),
         declared.as_ref().map_err(Clone::clone),
+        &exec::unsupported_typescript_node,
     );
     if let Ok(Some(root)) = &workspace {
         doctor::add_checkout_coverage(&mut report, root);

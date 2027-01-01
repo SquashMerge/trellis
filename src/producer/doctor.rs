@@ -2,9 +2,9 @@
 //! `producer plan` verification finds, through the same declared environment and
 //! [`detect::resolve`], the prerequisites, and the pinned install command for one that is not
 //! ready. Every check is a file read or a hash; nothing here executes anything, and nothing
-//! here installs. `ready` therefore means a plan for the producer will verify. The one probe,
-//! the version of the `bash` a trusted scip-java Maven build would run (#1755), is the caller's:
-//! [`add_maven_bash_warning`] takes it as a function.
+//! here installs. `ready` therefore means a plan for the producer will verify. The CLI
+//! provides the probes for Node and for the `bash` a trusted scip-java Maven build would run
+//! (#1755).
 
 use super::detect::{self, Declared, UnavailableKind};
 use super::profiles::{self, Target};
@@ -82,8 +82,7 @@ pub struct ProducerReport {
     /// The low-coverage warning of the producer's newest imported run in this checkout
     /// (#1511), or `null`.
     pub coverage_warning: Option<String>,
-    /// A typed warning about the checkout's build under this producer, or `null`: for
-    /// scip-java, [`SCIP_JAVA_BASH_UNSUPPORTED`] (#1755).
+    /// A typed warning about running this producer, or `null`.
     pub build_warning: Option<Diagnostic>,
 }
 
@@ -445,6 +444,14 @@ fn check_profile(target: Target) -> TrustProfile {
 
 /// The doctor entry for one producer, with `relevant` set.
 pub fn check(producer: ProducerName, declared: &Declared) -> ProducerReport {
+    check_with_node_probe(producer, declared, &|_| None)
+}
+
+fn check_with_node_probe(
+    producer: ProducerName,
+    declared: &Declared,
+    node_probe: &dyn Fn(&Path) -> Option<String>,
+) -> ProducerReport {
     let target = Target::Real(producer);
     let trust = check_profile(target);
     let mut prerequisites = prerequisites(producer, declared);
@@ -454,6 +461,7 @@ pub fn check(producer: ProducerName, declared: &Declared) -> ProducerReport {
         .as_ref()
         .map(|pin| pin.version.clone())
         .unwrap_or_default();
+    let mut build_warning = None;
     let (state, found, reason) = match &pin {
         None => (
             State::Unverifiable,
@@ -463,6 +471,14 @@ pub fn check(producer: ProducerName, declared: &Declared) -> ProducerReport {
         // The same resolution `producer plan` verifies with (no `--executable`).
         Some(pin) => match detect::resolve(target, trust, pin, declared, None, None) {
             Ok(resolution) => {
+                build_warning = resolution
+                    .node
+                    .as_ref()
+                    .and_then(|node| node_probe(&node.path))
+                    .map(|message| Diagnostic {
+                        code: "producer_failed",
+                        message,
+                    });
                 prerequisites.extend(resident_driver_modules(producer, &resolution));
                 match prerequisites.iter().find(|need| {
                     !need.present
@@ -530,7 +546,7 @@ pub fn check(producer: ProducerName, declared: &Declared) -> ProducerReport {
         hint,
         prerequisites,
         coverage_warning: None,
-        build_warning: None,
+        build_warning,
     }
 }
 
@@ -732,6 +748,7 @@ pub fn add_maven_bash_warning(
 pub fn report(
     workspace: Result<Option<&Path>, String>,
     declared: Result<&Declared, String>,
+    node_probe: &dyn Fn(&Path) -> Option<String>,
 ) -> Report {
     let (workspace, workspace_error) = match workspace {
         Ok(found) => (found, None),
@@ -764,7 +781,7 @@ pub fn report(
     let producers = ProducerName::ALL
         .into_iter()
         .filter_map(|producer| {
-            let mut entry = check(producer, declared?);
+            let mut entry = check_with_node_probe(producer, declared?, node_probe);
             entry.relevant = languages.as_ref().is_none_or(|present| {
                 entry
                     .languages

@@ -10,7 +10,7 @@ Trellis accepts only these exact producer versions. It never bundles producers a
 
 | Language | Producer | Pinned version | Install command | Prerequisites |
 | --- | --- | --- | --- | --- |
-| JavaScript, TypeScript | `scip-typescript` | `0.4.0` | `npm install -g @sourcegraph/scip-typescript@0.4.0` | `node`, `npm` |
+| JavaScript, TypeScript | `scip-typescript` | `0.4.0` | `npm install -g @sourcegraph/scip-typescript@0.4.0` | Node 18.14.0 or newer, except Node 19.0–19.3; `npm` |
 | Python | `pyrefly` | `1.6.0-dev.2` | `trellis producer install pyrefly` | `curl`, `tar`, `gzip` (install only; binary has no runtime prerequisite) |
 | Java | `scip-java` | `0.14.2` (reports `0.0.0-SNAPSHOT`) | `trellis producer install scip-java` | `curl` (install); JDK 17+ (`JAVA_HOME` or on `PATH`) to run |
 | Rust | `rust-analyzer` | `1.99.1` | `rustup component add rust-analyzer --toolchain 1.99.1` | `rustup` and Rust toolchain `1.99.1` (`rustup toolchain install 1.99.1 --component rust-analyzer`) |
@@ -22,6 +22,21 @@ Trellis accepts only these exact producer versions. It never bundles producers a
 - For a trusted Gradle run whose root build file declares a toolchain (such as `JavaLanguageVersion.of(21)`), that JDK version must be available via `JAVA_HOME` or `PATH`.
 
 For exact SHA-256 pins and E2E verification details, see [Producer provisioning](semantic-evidence/producer-provisioning.md).
+
+### Use a different Node for Trellis
+
+Put the supported Node installation's `bin` directory first on `PATH` for the command,
+without changing your shell or project's default Node:
+
+```sh
+PATH="/opt/node22/bin:$PATH" trellis producer doctor
+```
+
+Use the same prefix on both `producer plan` and `producer run`. Trellis normally prefers a
+`node` beside the `scip-typescript` launcher, if present. If that Node is too old, pass
+`--executable /path/to/bin/scip-typescript` on both `plan` and `run` to use the first `node`
+on your command's `PATH` instead. Doctor and run report the detected version when it is
+unsupported.
 
 ## Running a producer
 
