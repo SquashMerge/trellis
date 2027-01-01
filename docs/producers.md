@@ -29,13 +29,13 @@ Put the supported Node installation's `bin` directory first on `PATH` for the co
 without changing your shell or project's default Node:
 
 ```sh
-PATH="/opt/node22/bin:$PATH" trellis producer doctor
+PATH="/opt/node22/bin:$PATH" trellis producer plan --producer scip-typescript
 ```
 
 Use the same prefix on both `producer plan` and `producer run`. Trellis normally prefers a
 `node` beside the `scip-typescript` launcher, if present. If that Node is too old, pass
 `--executable /path/to/bin/scip-typescript` on both `plan` and `run` to use the first `node`
-on your command's `PATH` instead. Doctor and run report the detected version when it is
+on your command's `PATH` instead. `producer run` reports the detected version when it is
 unsupported.
 
 ## Running a producer

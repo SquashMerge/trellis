@@ -1475,7 +1475,7 @@ fn doctor_reports_the_newest_imported_runs_coverage_warning() {
         ..Environment::default()
     })
     .unwrap();
-    let mut report = doctor::report(Ok(None), Ok(&declared), &|_| None);
+    let mut report = doctor::report(Ok(None), Ok(&declared));
     let mut warned = record(1, RunState::Done, other_daemon());
     warned.outcome = Some("imported".into());
     warned.coverage = Some(crate::producer_records::Coverage::of(1, 6, "tsconfig.json"));

@@ -288,7 +288,7 @@ fn a_pinned_package_is_ready_and_needs_no_command() {
 /// must not be probed when resolution prefers the one beside the npm launcher.
 #[cfg(feature = "test-support")]
 #[test]
-fn typescript_node_preflight_matches_doctor_and_checks_before_launch() {
+fn typescript_node_preflight_is_run_only() {
     use crate::semantic_batch_support::{BatchFixture, edit_scip};
     use crate::support::{start_checkout, stub_path, write_mode};
 
@@ -360,9 +360,14 @@ fn typescript_node_preflight_matches_doctor_and_checks_before_launch() {
         assert!(!probe_marker.exists(), "planning must not run Node");
 
         let report = crate::child::cli_json(&cli(&["doctor", "--json"]), "producer doctor");
-        let warning = entry(&report, "scip-typescript")["buildWarning"].clone();
-        assert!(text(&fs::read(&probe_marker).unwrap()).ends_with(" --version\n"));
-        fs::remove_file(&probe_marker).unwrap();
+        assert_eq!(
+            entry(&report, "scip-typescript").get("buildWarning"),
+            Some(&Value::Null)
+        );
+        assert!(
+            !probe_marker.exists() && !wrong_probe.exists(),
+            "doctor must not probe either Node"
+        );
         let output = cli(&[
             "run",
             "--producer",
@@ -383,30 +388,27 @@ fn typescript_node_preflight_matches_doctor_and_checks_before_launch() {
         if launched {
             fs::remove_file(&checker_marker).unwrap();
         }
-        (warning, output, reply, launched)
+        (output, reply, launched)
     };
 
     for version in ["v16.20.2", "v18.13.0", "v19.3.0"] {
-        let (warning, output, reply, launched) =
+        let (output, reply, launched) =
             attempt(json!({"stdoutText": format!("{version}\n")}), false);
         assert!(!launched, "{version}: {reply}");
         assert!(!output.status.success(), "{version}: {reply}");
         assert_eq!(reply["state"], "failed", "{reply}");
         assert_eq!(reply["outcome"], "producer_failed", "{reply}");
-        assert_eq!(warning["code"], "producer_failed", "{warning}");
-        let message = warning["message"].as_str().unwrap();
-        assert!(message.contains(version), "{message}");
-        assert!(message.contains("18.14.0"), "{message}");
-        assert!(message.contains("19.4.0"), "{message}");
+        let message = format!(
+            "scip-typescript detected Node {version}; requires Node 18.14.0 or newer (Node 19 requires 19.4.0+)"
+        );
         assert_eq!(reply["errorCode"], format!("producer_failed: {message}"));
-        assert!(text(&output.stderr).contains(message));
+        assert!(text(&output.stderr).contains(&message));
     }
 
-    let (warning, output, reply, launched) = attempt(json!({"stdoutText": "v18.14.0\n"}), true);
+    let (output, reply, launched) = attempt(json!({"stdoutText": "v18.14.0\n"}), true);
     assert!(launched, "{reply}");
     assert!(output.status.success(), "{output:?}");
     assert_eq!(reply["outcome"], "imported", "{reply}");
-    assert_eq!(warning, Value::Null);
 
     for probe in [
         json!({"stdoutText": "v19.4.0\n"}),
@@ -414,10 +416,9 @@ fn typescript_node_preflight_matches_doctor_and_checks_before_launch() {
         json!({"stdoutText": "v16.20.2\n", "exit": 2}),
         json!({"stdoutText": "v16.20.2\n", "sleep": true}),
     ] {
-        let (warning, _, reply, launched) = attempt(probe.clone(), false);
+        let (_, reply, launched) = attempt(probe.clone(), false);
         assert!(launched, "{probe}: {reply}");
         assert_eq!(reply["diagnostics"]["exit"]["code"], 23, "{probe}: {reply}");
-        assert_eq!(warning, Value::Null, "{probe}");
     }
 }
 
