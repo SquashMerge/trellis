@@ -157,9 +157,15 @@ trellis producer plan --producer scip-java --trust trusted --java-build-tool gra
 
 ## Upgrading Trellis
 
-When a Trellis upgrade changes the index schema or native extractor, Trellis rebuilds the native index automatically. It retains the input directory of the last successful `producer run` per producer in place and attempts to re-import that batch through normal validation and joining without re-running the producer.
+Trellis keeps the input directory of the last successful `producer run` per producer. When it has to, it tries to import that run again, through normal validation and without running the producer. Whether that works depends on what the upgrade does to the index:
 
-- If retained inputs are missing or incompatible with the new capture or pin, status, the web app, and MCP report **semantic evidence needs re-import** with a per-language reason. Re-run the producer (or refresh your configured pickup file) to clear the warning.
+- **The upgrade creates the index again,** because the index schema changed, as from 0.2.4 to 0.3: the import is refused, and the evidence is gone until the producer has run again ([#2170](https://github.com/SquashMerge/trellis/issues/2170)). The stored run belongs to an index revision that includes the hash of the old `trellis` program, and the new index doesn't have it. A run with approved [automatic re-runs](#automatic-re-runs) starts by itself; otherwise run the producer once by hand.
+- **The upgrade keeps the index:** the import works if the files, the project settings and the producer are unchanged.
+- **The index is created again by the same `trellis`,** for example because it was damaged: the import works under the same conditions.
+
+Also:
+
+- If the import is refused, or the stored inputs are missing, status, the web app, and MCP report **semantic evidence needs re-import** with a per-language reason. Re-run the producer (or refresh your configured pickup file) to clear the warning.
 - Languages that never had a producer remain `not_configured`.
 - Retained inputs are disposable caches and may be removed by garbage collection; keep any archival artifacts outside Trellis.
 - Upgrading from an older version that did not retain run inputs requires one fresh producer run per configured language.

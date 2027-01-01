@@ -224,7 +224,7 @@ Resident mode supports all four producers (`rust-analyzer`, `pyrefly`, `scip-typ
 
 From 0.2, follow [the steps in the 0.3 release notes](release-notes-0.3.md): most MCP tools have new names.
 
-When a Trellis upgrade rebuilds the native index, Trellis keeps the last successful `producer run` input directory per producer and tries to re-import it without re-running the producer. If retained inputs are missing or incompatible, status, the web app, and MCP report **semantic evidence needs re-import**; run the producer again to clear it. See [Semantic producers: Upgrading Trellis](producers.md#upgrading-trellis).
+When a Trellis upgrade creates the index again, as from 0.2.4 to 0.3, type checker evidence is gone until the producers have run again ([#2170](https://github.com/SquashMerge/trellis/issues/2170)). Approved automatic runs start by themselves. Otherwise status, the web app, and MCP report **semantic evidence needs re-import**; run the producer once by hand to clear it. See [Semantic producers: Upgrading Trellis](producers.md#upgrading-trellis).
 
 ## 6. Architecture rules
 

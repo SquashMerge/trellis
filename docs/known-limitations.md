@@ -144,7 +144,9 @@ Calls that may return early stay visible. **Show all steps** restores admitted d
 
 ### Semantic evidence after an upgrade
 
-An index rebuild does not make retained producer evidence fresh by itself. Trellis retries the last successful `producer run` batch through normal validated import; missing inputs, changed native capture, or incompatible pins leave a typed **semantic evidence needs re-import** reason across status, web app, and MCP. Trellis re-runs the producer automatically only if you opted into [automatic re-runs](#automatic-re-runs).
+**An upgrade that creates the index again loses the type checker evidence** until the producer has run again ([#2170](https://github.com/SquashMerge/trellis/issues/2170)). That happens whenever the index schema changes, as from 0.2.4 to 0.3. Trellis tries to import the last successful `producer run` again, but refuses it, because the run belongs to a revision of the old index.
+
+The import can work if the upgrade keeps the index, or if the same `trellis` creates it again. The files, the project settings and the producer must be unchanged. A refused import or missing inputs leave a typed **semantic evidence needs re-import** reason across status, web app, and MCP. Trellis re-runs the producer automatically only if you opted into [automatic re-runs](#automatic-re-runs).
 
 - Upgrading from older versions that deleted successful run inputs requires one fresh re-import for each previously covered language; languages that never had a producer stay `not_configured`.
 - There is no old-index migration. At most one successful run's inputs are retained per producer in place, and GC may remove them (this is not an archive). See [Upgrading Trellis](producers.md#upgrading-trellis).
