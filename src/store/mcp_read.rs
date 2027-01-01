@@ -7,7 +7,7 @@ use call_targets::{NewCall, new_call};
 mod own_declarations;
 mod target_keys;
 pub use target_keys::McpCode;
-mod uses;
+pub(crate) mod uses;
 pub use uses::{McpUse, McpUses};
 
 use crate::{
@@ -4007,22 +4007,14 @@ impl EvidenceResponse {
             same_name_declarations = u64::try_from(count)?;
             // A selected indexed call with a denormalized key that disagrees
             // with its selected version is corrupt, not a negative name match.
-            let mismatched: bool = self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM revision_documents m
-                 JOIN native_version_calls c ON c.vid=m.vid
-                 JOIN native_source_sets s ON s.id=?2
-                  WHERE m.revision_id=?1 AND m.language IN (?3,?6)
-                    AND c.callee_lookup_key IN (?4,?7)
-                    AND (?5 IS NULL OR m.path IN (SELECT value FROM json_each(?5)))
-                    AND c.language<>m.language)",
+            let mismatched: bool = self.db.prepare_cached(MISMATCHED_CALL)?.query_row(
                 params![
                     selected.key,
-                    selected_key.source_set_id,
                     selected_key.language,
-                    lookup,
-                    source_paths,
                     other_language,
-                    class
+                    lookup,
+                    class,
+                    source_paths
                 ],
                 |r| r.get(0),
             )?;
@@ -4299,6 +4291,25 @@ const SAME_NAME_DECLARATIONS: &str = "SELECT count(*)
       ON m.vid=n.vid AND m.revision_id=?1
     WHERE n.lookup_key IN (?4,?5) AND n.name IS NOT NULL AND m.language IN (?2,?3)
       AND m.coverage_state IN ('complete','partial')";
+
+/// Whether a call by the name `?4` or `?5` in a document of the revision `?1` has another language
+/// than the document, which is `?2` or `?3`, at one of the paths `?6`, or anywhere if that is null.
+/// The index begins with the language, so each one that is stored is looked up, known or not:
+/// without it SQLite reads the calls of every document (#2160). If only `?2` is searched, its own
+/// calls can't be wrong, so they aren't read.
+pub(crate) const MISMATCHED_CALL: &str = "
+    WITH RECURSIVE stored(language) AS (
+        SELECT min(language) FROM native_version_calls
+        UNION ALL
+        SELECT (SELECT min(c.language) FROM native_version_calls c WHERE c.language>s.language)
+        FROM stored s WHERE s.language IS NOT NULL)
+    SELECT EXISTS(SELECT 1 FROM stored l
+        CROSS JOIN native_version_calls c
+          ON c.language=l.language AND c.callee_lookup_key IN (?4,?5)
+        CROSS JOIN revision_documents m ON m.vid=c.vid AND m.revision_id=?1
+        WHERE (?3 IS NOT NULL OR l.language<>?2)
+          AND c.language<>m.language AND m.language IN (?2,?3)
+          AND (?6 IS NULL OR m.path IN (SELECT value FROM json_each(?6))))";
 
 /// The selected same-name candidate relation of incoming calls, ranked.
 /// `?7` is a JSON array of caller document paths to keep, or null for all of them. `?3` and `?8`
@@ -5623,6 +5634,50 @@ pub(crate) mod producer_reference_tests {
         };
         // One check for every 1,000 steps of SQLite, and one for each row.
         let (few, many) = (checks(200, 10), checks(20_000, 30_000));
+        assert!(many <= few + 5, "{few} to {many}");
+    }
+
+    /// #2160: uses in evidence that the read leaves out, such as that of an older revision, aren't
+    /// gone through one by one.
+    #[test]
+    fn uses_in_other_evidence_are_skipped_together() {
+        let checks = |others: usize| {
+            let fixture = ReferenceFixture::new();
+            let native = fixture.native();
+            fixture.add_uses(3, 3);
+            fixture.edit(&format!(
+                "PRAGMA foreign_keys=OFF;
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{others})
+                 INSERT INTO semantic_references(
+                     payload_id,reference_id,ordinal,owner_id,start_byte,end_byte,spelling,
+                     lookup_key,site,resolution,declared_kind,declared_internal_syntax_id,
+                     declared_internal_language,declared_internal_path,provenance_ordinal)
+                   SELECT -1,CAST(printf('%016d',i) AS BLOB),i,owner_id,2*i,1+2*i,'target','target',
+                     'use','resolved','internal',target_id,target_language,target_path,0
+                   FROM semantic_producer_references,n;"
+            ));
+            let read = fixture.store.evidence_response().unwrap();
+            let here = BTreeSet::from([(*fixture.target.document).clone()]);
+            let mut checks = 0;
+            let uses = read.mcp_uses(
+                fixture.pin,
+                &fixture.target,
+                &here,
+                &native,
+                ReferenceWindow {
+                    offset: 0,
+                    limit: 0,
+                },
+                &mut || {
+                    checks += 1;
+                    Ok(())
+                },
+            );
+            assert_eq!(uses.unwrap().total, 3);
+            checks
+        };
+        // One check for every 1,000 steps of SQLite, and one for each row.
+        let (few, many) = (checks(10), checks(50_000));
         assert!(many <= few + 5, "{few} to {many}");
     }
 
@@ -9923,15 +9978,18 @@ pub(crate) mod find_scope_tests {
     }
 }
 
-/// The selected producer payloads a reference read joins: `?1` is the selected revision,
-/// `?2` the JSON map of selected producers by language and `?4`, when not null, the JSON
-/// array of source paths a display read selects (#1743).
-const REFERENCE_PAYLOADS: &str = "WITH payloads AS (
+/// [`REFERENCE_PAYLOADS`] of the documents `d` that the SQL `$documents` gives.
+macro_rules! reference_payloads {
+    ($documents:literal) => {
+        concat!(
+            "WITH payloads AS (
             SELECT d.vid,v.id AS version_id,v.content_hash,d.language,d.path,
                 n.source_set_id AS source_set,c.payload_id,c.tuple_id,c.producer_id,
                 c.revision_id AS reading,b.native_revision_id AS native,o.basis_pin,
                 b.published_index_revision AS basis_revision,pd.pending AS source_pending
-            FROM revision_documents d
+            FROM ",
+            $documents,
+            "
             JOIN native_revisions n ON n.id=d.revision_id
             JOIN document_versions v ON v.vid=d.vid
             JOIN json_each(?2) producer ON producer.key=d.language
@@ -9947,7 +10005,35 @@ const REFERENCE_PAYLOADS: &str = "WITH payloads AS (
               AND c.state IN ('complete','partial') AND pd.pending IS NOT 1
               AND ((d.coverage_selected=1 AND p.version_id=v.id)
                 OR (o.basis_pin IS NOT NULL AND pd.pending IS NULL))
-        )";
+        )"
+        )
+    };
+}
+
+/// The selected producer payloads a reference read joins: `?1` is the selected revision,
+/// `?2` the JSON map of selected producers by language and `?4`, when not null, the JSON
+/// array of source paths a display read selects (#1743).
+const REFERENCE_PAYLOADS: &str = reference_payloads!("revision_documents d");
+
+/// [`REFERENCE_PAYLOADS`] of only the documents whose evidence, at any revision, has a use of the
+/// declaration `?3`: found from its ID, not by reading every document's evidence (#2160). It steps
+/// from one payload to the next, because `DISTINCT` would read every use.
+const TARGET_PAYLOADS: &str = reference_payloads!(
+    "(WITH RECURSIVE named(payload_id) AS (
+                SELECT min(payload_id)
+                FROM semantic_references INDEXED BY semantic_references_target
+                WHERE declared_internal_syntax_id=?3 AND site='use'
+                UNION ALL
+                SELECT (SELECT min(next.payload_id)
+                  FROM semantic_references next INDEXED BY semantic_references_target
+                  WHERE next.declared_internal_syntax_id=?3 AND next.site='use'
+                    AND next.payload_id>named.payload_id)
+                FROM named WHERE named.payload_id IS NOT NULL)
+              SELECT DISTINCT used.language,used.path FROM named
+              CROSS JOIN semantic_coverage used INDEXED BY semantic_coverage_payload
+                ON used.payload_id=named.payload_id) used
+            CROSS JOIN revision_documents d ON d.language=used.language AND d.path=used.path"
+);
 
 /// #1690: an index-served bound on a directional read's matching rows, before any sort: at
 /// most `?6` rows of `filter` (its subjects in `?3`) are visited, with no ORDER BY. `?4` and

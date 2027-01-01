@@ -558,26 +558,92 @@ fn native_reference_reads_use_owner_ordered_primary_key() {
     }
 }
 
-/// The callers' search starts from the called name in each of its languages, not from the
-/// documents: otherwise a common name took seconds instead of milliseconds in a large
-/// repository (#2005).
-#[test]
-fn incoming_calls_start_from_the_called_name() {
+/// The steps of the plan for `sql`, with nulls for its `values` values.
+fn plan_with_nulls(sql: &str, values: usize) -> Vec<String> {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(CACHE_SCHEMA_V68).unwrap();
-    let plan: Vec<String> = db
-        .prepare(&format!(
-            "EXPLAIN QUERY PLAN {}",
-            mcp_read::RANKED_INCOMING_CALLS
-        ))
-        .unwrap()
-        .query_map([rusqlite::types::Null; 9], |row| row.get(3))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    let position = |prefix: &str| plan.iter().position(|step| step.starts_with(prefix));
-    let calls = position(
-        "SEARCH c USING INDEX native_version_calls_incoming (language=? AND callee_lookup_key=?)",
+    let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    let nulls = rusqlite::params_from_iter(vec![rusqlite::types::Null; values]);
+    let steps = plan.query_map(nulls, |row| row.get(3)).unwrap();
+    steps.map(Result::unwrap).collect()
+}
+
+/// Asserts that the steps that begin with `steps` are all there, in this order.
+fn assert_order(plan: &[String], steps: &[&str]) {
+    let at = |prefix: &&str| plan.iter().position(|step| step.starts_with(*prefix));
+    let found: Vec<_> = steps.iter().map(at).collect();
+    assert!(
+        found.iter().all(Option::is_some) && found.is_sorted(),
+        "{plan:#?}"
     );
-    assert!(calls.is_some() && calls < position("SEARCH m"), "{plan:?}");
+}
+
+/// The callers' search starts from the called name in each of its languages, not from the
+/// documents: otherwise a common name took seconds instead of milliseconds in a large
+/// repository (#2005). So does its check for calls of another language (#2160).
+#[test]
+fn incoming_calls_start_from_the_called_name() {
+    let calls =
+        "SEARCH c USING INDEX native_version_calls_incoming (language=? AND callee_lookup_key=?)";
+    let ranked = plan_with_nulls(mcp_read::RANKED_INCOMING_CALLS, 9);
+    assert_order(&ranked, &[calls, "SEARCH m"]);
+    let mismatched = plan_with_nulls(mcp_read::MISMATCHED_CALL, 6);
+    assert_order(
+        &mismatched,
+        &[
+            "SEARCH c USING COVERING INDEX native_version_calls_incoming (language>?)",
+            calls,
+            "SEARCH m USING INDEX revision_documents_version (vid=? AND revision_id=?)",
+        ],
+    );
+}
+
+/// The uses of a declaration start from its ID, and only the files with one are looked up (#2160).
+#[test]
+fn uses_start_from_the_used_declaration() {
+    let plan = plan_with_nulls(&mcp_read::uses::places_sql(), 6);
+    assert_order(
+        &plan,
+        &[
+            "SEARCH semantic_references USING COVERING INDEX semantic_references_target",
+            "SEARCH next USING COVERING INDEX semantic_references_target (declared_internal_syntax_id=? AND payload_id>?)",
+            "SEARCH used USING INDEX semantic_coverage_payload (payload_id=?)",
+            "SEARCH d USING INDEX sqlite_autoindex_revision_documents_1 (revision_id=? AND language=? AND path=?)",
+            "SEARCH c USING INDEX sqlite_autoindex_semantic_coverage_1 (revision_id=? AND producer_id=? AND language=? AND path=?)",
+            "SEARCH r USING INDEX semantic_references_target",
+        ],
+    );
+}
+
+/// Without a second language, calls of a common name in the searched one aren't read (#2160).
+#[test]
+fn a_common_name_costs_the_language_check_nothing() {
+    let steps = |calls: u32| {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(CACHE_SCHEMA_V68).unwrap();
+        db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        // SQLite skips a join with an empty table, so there is one document.
+        db.execute(
+            "INSERT INTO revision_documents(revision_id,language,path,vid,gid,coverage_requested,
+                 coverage_selected,coverage_state,ordinal,class_complete)
+             VALUES('pin','rust','a.rs',1,1,1,1,'complete',0,1)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+             INSERT INTO native_version_calls(vid,id,owner_syntax_id,ordinal,start_byte,end_byte,
+                 language,callee_lookup_key)
+             SELECT 1,CAST(i AS BLOB),x'00',i,0,1,'rust','new' FROM n",
+            [calls],
+        )
+        .unwrap();
+        let none = None::<&str>;
+        let mut check = db.prepare(mcp_read::MISMATCHED_CALL).unwrap();
+        let values = rusqlite::params!["pin", "rust", none, "new", none, none];
+        let mismatched: bool = check.query_row(values, |row| row.get(0)).unwrap();
+        assert!(!mismatched);
+        check.get_status(rusqlite::StatementStatus::VmStep)
+    };
+    assert_eq!(steps(10), steps(1000));
 }
