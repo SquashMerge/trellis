@@ -48,7 +48,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
 sha2 = "0.11"
 # Text diffs of the Git reads. Not 3.x, whose heuristics follow Git's xdiff (LGPL).
-similar = { version = "=2.7.0", default-features = false }
+similar = { version = "=3.3.0", default-features = false }
 strsim = "0.11"
 subtle = "2"
 tempfile = "3"
