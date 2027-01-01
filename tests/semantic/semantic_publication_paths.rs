@@ -1260,6 +1260,11 @@ fn rebuilt_executable_retains_semantic_head_context_without_reusing_evidence() {
     use std::io::Write;
 
     let (state, root, store, cancel, options) = setup();
+    // A module whose other candidate Git ignores (#2154): absent now, there at the rebuild.
+    let text = "fn hello() { hello(); }\nmod hello;\n";
+    fs::write(root.path().join("hello.rs"), text).unwrap();
+    fs::write(root.path().join(".gitignore"), "hello/\n").unwrap();
+    fs::create_dir(root.path().join("hello")).unwrap();
     let (graph, native, capture) =
         index_workspace_bundle(&options, store.root_id(), &cancel, |_| {}).unwrap();
     let (semantic, captured) = evidence(&native, root.path());
@@ -1280,6 +1285,7 @@ fn rebuilt_executable_retains_semantic_head_context_without_reusing_evidence() {
     assert_eq!(prior.coverage[0].state, s::CoverageState::Complete);
     drop(leader);
     drop(store);
+    fs::write(root.path().join("hello/mod.rs"), "").unwrap();
 
     // A fresh process must observe a genuinely different running executable,
     // while its extractor hash and every repository input remain unchanged.
@@ -1394,6 +1400,11 @@ fn rebuilt_executable_retains_semantic_head_context_without_reusing_evidence() {
         let previous = rows(table, columns, &first_key);
         assert!(!previous.is_empty(), "{table}");
         assert_eq!(rows(table, columns, &second_key), previous, "{table}");
+    }
+    // The facts are kept, but the rebuild looked for the module's files itself.
+    for (key, unclear) in [(&first_key, None), (&second_key, text.find("mod"))] {
+        let found = rows("revision_documents", "path,unclear_module", key);
+        assert_eq!(found, [json!(["hello.rs", unclear]).to_string()]);
     }
     let (revision_id, toolchain_hash): (String, String) = db
         .query_row(

@@ -168,73 +168,15 @@ impl SourceDir {
         offset: usize,
         limit: usize,
     ) -> io::Result<(Vec<Entry>, Option<usize>, bool)> {
-        use std::{
-            ffi::{CStr, CString},
-            os::fd::{AsRawFd, FromRawFd, OwnedFd},
-        };
         // Opening "." gives each request its own directory offset (dup would share it).
-        let mut directory = None::<OwnedFd>;
-        for component in std::iter::once(".").chain(path.split('/').filter(|s| !s.is_empty())) {
-            let name = CString::new(component).unwrap();
-            let parent = directory
-                .as_ref()
-                .map_or(self.directory.as_raw_fd(), AsRawFd::as_raw_fd);
-            let fd = unsafe {
-                libc::openat(
-                    parent,
-                    name.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-            };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            directory = Some(unsafe { OwnedFd::from_raw_fd(fd) });
+        let mut folder = OpenFolder::below(&self.directory, c".")?;
+        for component in path.split('/').filter(|s| !s.is_empty()) {
+            folder = folder.child(component)?;
         }
-        use std::os::fd::IntoRawFd;
-        let fd = directory.unwrap().into_raw_fd();
-        let stream = unsafe { libc::fdopendir(fd) };
-        if stream.is_null() {
-            let error = io::Error::last_os_error();
-            unsafe {
-                libc::close(fd);
-            }
-            return Err(error);
-        }
-        struct Stream(*mut libc::DIR);
-        impl Drop for Stream {
-            fn drop(&mut self) {
-                unsafe {
-                    libc::closedir(self.0);
-                }
-            }
-        }
-        let stream = Stream(stream);
         let mut entries = Vec::new();
         let mut scanned = 0;
         let mut truncated = false;
-        loop {
-            // readdir uses errno to distinguish EOF from failure.
-            #[cfg(target_os = "macos")]
-            unsafe {
-                *libc::__error() = 0;
-            }
-            #[cfg(target_os = "linux")]
-            unsafe {
-                *libc::__errno_location() = 0;
-            }
-            let raw = unsafe { libc::readdir(stream.0) };
-            if raw.is_null() {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error().unwrap_or(0) != 0 {
-                    return Err(error);
-                }
-                break;
-            }
-            let raw_name = unsafe { CStr::from_ptr((*raw).d_name.as_ptr()) };
-            if raw_name.to_bytes() == b"." || raw_name.to_bytes() == b".." {
-                continue;
-            }
+        while let Some((raw_name, _)) = folder.next_entry()? {
             if scanned == SCAN_LIMIT {
                 truncated = true;
                 break;
@@ -249,24 +191,11 @@ impl SourceDir {
                 truncated = true;
                 continue;
             }
-            let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
-            if unsafe {
-                libc::fstatat(
-                    fd,
-                    raw_name.as_ptr(),
-                    metadata.as_mut_ptr(),
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            } != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            let mode = unsafe { metadata.assume_init() }.st_mode & libc::S_IFMT;
-            let kind = match mode {
-                libc::S_IFDIR => "directory",
-                libc::S_IFREG => "file",
-                libc::S_IFLNK => "symlink",
-                _ => "other",
+            let kind = match folder.kind(&raw_name)? {
+                Kind::Folder => "directory",
+                Kind::File => "file",
+                Kind::Link => "symlink",
+                Kind::Other => "other",
             };
             entries.push(Entry {
                 name: name.into(),
@@ -290,5 +219,159 @@ impl SourceDir {
             next,
             truncated,
         ))
+    }
+}
+
+/// What a folder's entry is, never what a link there leads to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Folder,
+    File,
+    Link,
+    Other,
+}
+
+/// An open folder, whose names can be read once. It is opened from its parent without
+/// following a link, so an entry replaced meanwhile never leads elsewhere.
+#[cfg(unix)]
+pub(crate) struct OpenFolder(*mut libc::DIR);
+
+#[cfg(unix)]
+impl Drop for OpenFolder {
+    fn drop(&mut self) {
+        // SAFETY: the stream is open, and closed only here.
+        unsafe {
+            libc::closedir(self.0);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl OpenFolder {
+    /// The folder at the absolute `path`.
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let folder = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        Self::from_fd(folder.into())
+    }
+
+    pub(crate) fn child(&self, name: &str) -> io::Result<Self> {
+        Self::below(self, &std::ffi::CString::new(name)?)
+    }
+
+    fn below(parent: &impl std::os::fd::AsRawFd, name: &std::ffi::CStr) -> io::Result<Self> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: `parent` is open and `name` ends with a zero byte.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the descriptor is new, and nothing else owns it.
+        Self::from_fd(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn from_fd(fd: std::os::fd::OwnedFd) -> io::Result<Self> {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        // SAFETY: the descriptor is open; the stream owns it once there is one.
+        let stream = unsafe { libc::fdopendir(fd.as_raw_fd()) };
+        if stream.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let _ = fd.into_raw_fd();
+        Ok(Self(stream))
+    }
+
+    pub(crate) fn metadata(&self) -> io::Result<std::fs::Metadata> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        // SAFETY: the stream keeps the descriptor, so the file isn't dropped.
+        let folder =
+            std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(self.as_raw_fd()) });
+        folder.metadata()
+    }
+
+    /// The next entry but `.` and `..`, with its kind if the folder itself says it.
+    pub(crate) fn next_entry(&mut self) -> io::Result<Option<(std::ffi::CString, Option<Kind>)>> {
+        loop {
+            // readdir uses errno to distinguish EOF from failure.
+            #[cfg(target_os = "macos")]
+            unsafe {
+                *libc::__error() = 0;
+            }
+            #[cfg(target_os = "linux")]
+            unsafe {
+                *libc::__errno_location() = 0;
+            }
+            // SAFETY: the stream is open.
+            let raw = unsafe { libc::readdir(self.0) };
+            if raw.is_null() {
+                let error = io::Error::last_os_error();
+                return match error.raw_os_error().unwrap_or(0) {
+                    0 => Ok(None),
+                    _ => Err(error),
+                };
+            }
+            // SAFETY: the entry is valid until the next read, and its name ends with a zero.
+            let (name, kind) = unsafe {
+                (
+                    std::ffi::CStr::from_ptr((*raw).d_name.as_ptr()),
+                    (*raw).d_type,
+                )
+            };
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            let kind = match kind {
+                libc::DT_DIR => Some(Kind::Folder),
+                libc::DT_REG => Some(Kind::File),
+                libc::DT_LNK => Some(Kind::Link),
+                libc::DT_UNKNOWN => None,
+                _ => Some(Kind::Other),
+            };
+            return Ok(Some((name.to_owned(), kind)));
+        }
+    }
+
+    /// The kind of the entry `name`.
+    pub(crate) fn kind(&self, name: &std::ffi::CStr) -> io::Result<Kind> {
+        use std::os::fd::AsRawFd;
+        let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: the folder is open, `name` ends with a zero byte, and `metadata` has room.
+        if unsafe {
+            libc::fstatat(
+                self.as_raw_fd(),
+                name.as_ptr(),
+                metadata.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the call above succeeded, so it has filled `metadata`.
+        Ok(
+            match unsafe { metadata.assume_init() }.st_mode & libc::S_IFMT {
+                libc::S_IFDIR => Kind::Folder,
+                libc::S_IFREG => Kind::File,
+                libc::S_IFLNK => Kind::Link,
+                _ => Kind::Other,
+            },
+        )
+    }
+}
+
+#[cfg(unix)]
+impl std::os::fd::AsRawFd for OpenFolder {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        // SAFETY: the stream is open.
+        unsafe { libc::dirfd(self.0) }
     }
 }

@@ -56,11 +56,11 @@ fn unclear(files: &[(&str, &str)], indexed: &[&str]) -> Vec<(String, usize)> {
     let modules = ModuleFiles::default();
     let cancel = CancelFlag::default();
     modules.look(dir.path(), &sources, &cancel).unwrap();
-    modules.look_again(dir.path());
+    modules.settle(dir.path(), &cancel).unwrap();
     sources
         .iter()
         .filter_map(|file| {
-            let at = modules.unclear(dir.path(), &file.path).unwrap()?;
+            let at = modules.unclear(&file.path).unwrap()?;
             Some((file.path.clone(), at))
         })
         .collect()
@@ -156,6 +156,164 @@ fn a_name_is_the_indexed_one_only_if_it_is_spelled_the_same() {
         ("src/caf\u{e9}.rs", X),
     ];
     assert_eq!(unclear(&files, &["src/a.rs", "src/caf\u{e9}.rs"]).len(), 1);
+    // Also if another candidate is indexed, and for a folder on the way.
+    for (module, file, decoy) in [
+        ("mod x;", "src/x.rs", "src/a/X/mod.rs"),
+        ("mod x;", "src/x.rs", "src/a/X.rs"),
+        ("mod x;", "src/x.rs", "src/A/x.rs"),
+        ("mod caf\u{e9};", "src/caf\u{e9}.rs", "src/a/cafe\u{301}.rs"),
+        (
+            "mod caf\u{e9};",
+            "src/caf\u{e9}.rs",
+            "src/a/cafe\u{301}/mod.rs",
+        ),
+        ("mod stra\u{df}e;", "src/stra\u{df}e.rs", "src/a/STRASSE.rs"),
+    ] {
+        let files = [("src/a.rs", module), (file, X), (decoy, X)];
+        assert_eq!(unclear(&files, &["src/a.rs", file]).len(), 1, "{decoy}");
+    }
+}
+
+/// A byte order mark belongs to no word, and shifts no place.
+#[test]
+fn a_byte_order_mark_hides_no_module() {
+    for (text, expected) in [
+        ("\u{feff}mod gone;", vec![3]),
+        ("\u{feff}mod x;", vec![]),
+        ("\u{feff}mod x;\nmod gone;", vec![10]),
+        ("\u{feff}mod x; fn broken( {", vec![3]),
+    ] {
+        let found = unclear(
+            &[("src/a.rs", text), ("src/x.rs", X)],
+            &["src/a.rs", "src/x.rs"],
+        );
+        let places: Vec<_> = found.into_iter().map(|(_, at)| at).collect();
+        assert_eq!(places, expected, "{text:?}");
+    }
+}
+
+/// The tree finds a `mod name;` wherever the tokenizer would have stopped, or not seen it.
+#[test]
+fn a_mod_after_a_form_the_tokenizer_does_not_know_is_found() {
+    for before in [
+        "macro_rules! m { ($n:literal $s:literal) => {}; }\nm!(0\"a\");\n",
+        "macro_rules! m { () => { extern\"C\" fn f() {} }; }\n",
+        "#[doc = \"mod a {\"]\n",
+    ] {
+        for (module, file) in [
+            ("mod x;", "src/x.rs"),
+            ("#[path = \"x.rs\"] mod r#\u{3b1};", "src/x.rs"),
+            ("mod r#\u{3b1};", "src/\u{3b1}.rs"),
+            ("mod\n// {\nx;", "src/x.rs"),
+        ] {
+            let text = format!("{before}{module}");
+            let at = before.len() + module.find("mod").unwrap();
+            let files = [("src/a.rs", text.as_str()), (file, X)];
+            assert_eq!(unclear(&files, &["src/a.rs", file]), [], "{text}");
+            let found = unclear(&files, &["src/a.rs"]);
+            assert_eq!(found, [("src/a.rs".to_owned(), at)], "{text}");
+        }
+    }
+}
+
+/// A file whose parse is given up has no clear `mod name;`.
+#[test]
+fn a_file_past_the_parser_limit_is_unclear() {
+    let text = format!("mod x;\nfn f() {{ {} }}", "] * ".repeat(40_000));
+    assert!(matches!(
+        crate::measured_parse::parse(&text, None).unwrap(),
+        crate::measured_parse::Parse::Beyond
+    ));
+    let files = [("src/a.rs", text.as_str()), ("src/x.rs", X)];
+    assert_eq!(
+        unclear(&files, &["src/a.rs", "src/x.rs"]),
+        [("src/a.rs".to_owned(), 0)]
+    );
+}
+
+/// `..` after a link would lead elsewhere than the path says, and after nothing nowhere.
+#[test]
+fn a_parent_is_followed_from_a_real_folder_only() {
+    let text = "#[path = \"b/../x.rs\"] mod y;";
+    for (folder, expected) in [("folder", 0), ("-> ../other", 1), ("a file", 1)] {
+        let files = [
+            ("src/a.rs", text),
+            ("src/x.rs", X),
+            ("other/note", ""),
+            ("src/b", folder),
+        ];
+        let found = unclear(&files, &["src/a.rs", "src/x.rs"]);
+        assert_eq!(found.len(), expected, "{folder}");
+    }
+    let files = [("src/a.rs", text), ("src/x.rs", X)];
+    assert_eq!(unclear(&files, &["src/a.rs", "src/x.rs"]).len(), 1);
+}
+
+/// Inline modules whose path is too long leave a `mod` in them unclear, at no growing cost.
+#[test]
+fn deep_inline_modules_are_unclear() {
+    let depth = PATH_BYTES;
+    let text = format!("{}mod x;{}", "mod a {".repeat(depth), "}".repeat(depth));
+    let files = [("src/a.rs", text.as_str())];
+    assert_eq!(unclear(&files, &["src/a.rs"]).len(), 1);
+}
+
+/// A folder that is replaced by a link after its parent was read is never followed.
+#[test]
+fn a_folder_replaced_by_a_link_is_not_followed() {
+    let files = [("src/a.rs", "mod x;"), ("src/x.rs", X), ("src/a/note", "")];
+    let (dir, sources) = checkout(&files, &["src/a.rs", "src/x.rs"]);
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir(outside.path().join("x")).unwrap();
+    let root = dir.path().to_owned();
+    let target = outside.path().to_owned();
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let modules = ModuleFiles::default();
+    let cancel = CancelFlag::default();
+    with_look_hook(
+        {
+            let opened = opened.clone();
+            move |path| {
+                if path == "src/a" && opened.borrow().iter().all(|at| at != path) {
+                    std::fs::rename(root.join("src/a"), root.join("src/moved")).unwrap();
+                    std::os::unix::fs::symlink(&target, root.join("src/a")).unwrap();
+                }
+                opened.borrow_mut().push(path.to_owned());
+            }
+        },
+        || {
+            modules.look(dir.path(), &sources, &cancel).unwrap();
+            modules.settle(dir.path(), &cancel).unwrap();
+        },
+    );
+    assert_eq!(modules.unclear("src/a.rs").unwrap(), Some(0));
+    assert!(!opened.borrow().contains(&"src/a/x".to_owned()));
+}
+
+/// A folder that can't be read says nothing of what is in it.
+#[test]
+fn a_folder_that_cannot_be_read_is_unclear() {
+    use std::os::unix::fs::PermissionsExt;
+    let files = [("src/a.rs", "mod x;"), ("src/x.rs", X), ("src/a/x", "")];
+    let (dir, sources) = checkout(&files, &["src/a.rs", "src/x.rs"]);
+    let folder = dir.path().join("src/a");
+    std::fs::remove_file(folder.join("x")).unwrap();
+    let result = |mode| {
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        let modules = ModuleFiles::default();
+        let cancel = CancelFlag::default();
+        modules.look(dir.path(), &sources, &cancel).unwrap();
+        modules.settle(dir.path(), &cancel).unwrap();
+        modules.unclear("src/a.rs").unwrap()
+    };
+    assert_eq!(result(0o755), None);
+    // A process with every right, as root in a container, can still read it.
+    let denied = {
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::read_dir(&folder).is_err()
+    };
+    assert_eq!(result(0o000), denied.then_some(0));
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// Every form of `mod name;` the rule doesn't read, each with every file indexed it could
@@ -183,6 +341,9 @@ fn a_form_of_mod_the_rule_does_not_read_is_unclear() {
         "static V: u8 = { mod x; 1 };",
         "mod x; fn broken( {",
         "mod x; const S: &str = \"open",
+        "mod r#\u{3b1}; fn broken( {",
+        // The tokenizer stops in the macro.
+        "m!(0\"a\"); mod x; fn broken( {",
     ] {
         let files = [
             ("src/a.rs", text),
@@ -207,6 +368,8 @@ fn a_mod_in_a_macro_or_text_is_left_to_its_own_rules() {
         "#[doc(mod x;)] fn f() {}",
         "mod x { fn f() {} }",
         "fn r#mod(x: u8) {}",
+        // Also in a file with a syntax error elsewhere.
+        "macro_rules! m { () => { mod x; } }\nfn broken( {",
     ] {
         assert_eq!(unclear(&[("src/a.rs", text)], &["src/a.rs"]), [], "{text}");
     }
@@ -227,7 +390,7 @@ fn each_file_has_its_first_unclear_place() {
     );
 }
 
-/// Renames `from` to `to` in `root` before the entry `at` is looked at for the `nth` time, for
+/// Renames `from` to `to` in `root` before the folder `at` is opened for the `nth` time, for
 /// each of `moves`.
 type Move = (&'static str, usize, &'static str, &'static str);
 fn moving(root: &Path, moves: &[Move]) -> impl FnMut(&str) + use<> {
@@ -254,11 +417,15 @@ fn moving(root: &Path, moves: &[Move]) -> impl FnMut(&str) + use<> {
 fn a_file_that_moves_between_two_lookups_is_noticed() {
     const A: &str = "src/a/x.rs";
     const B: &str = "src/a/x/mod.rs";
-    // Each look reads `src/x.rs`, `src/x`, `src/a`, A, `src/a/x`, then B.
+    // Each look reads `src/a` with A, then `src/a/x` with B.
     for moves in [
         // At B while A is read, at A while B is read.
-        vec![(B, 1, B, A)],
-        vec![(B, 1, B, A), ("src/a", 2, A, B), (B, 2, B, A)],
+        vec![("src/a/x", 1, B, A)],
+        vec![
+            ("src/a/x", 1, B, A),
+            ("src/a", 2, A, B),
+            ("src/a/x", 2, B, A),
+        ],
     ] {
         let files = [
             ("src/a.rs", "mod x;"),
@@ -270,13 +437,9 @@ fn a_file_that_moves_between_two_lookups_is_noticed() {
         let cancel = CancelFlag::default();
         with_look_hook(moving(dir.path(), &moves), || {
             modules.look(dir.path(), &sources, &cancel).unwrap();
-            modules.look_again(dir.path());
+            modules.settle(dir.path(), &cancel).unwrap();
         });
-        assert_eq!(
-            modules.unclear(dir.path(), "src/a.rs").unwrap(),
-            Some(0),
-            "{moves:?}"
-        );
+        assert_eq!(modules.unclear("src/a.rs").unwrap(), Some(0), "{moves:?}");
     }
 }
 
@@ -290,8 +453,8 @@ fn a_change_that_settles_leaves_the_module_clear() {
         .look(dir.path(), &sources, &CancelFlag::default())
         .unwrap();
     std::fs::rename(dir.path().join("src/note"), dir.path().join("src/other")).unwrap();
-    modules.look_again(dir.path());
-    assert_eq!(modules.unclear(dir.path(), "src/a.rs").unwrap(), None);
+    modules.settle(dir.path(), &CancelFlag::default()).unwrap();
+    assert_eq!(modules.unclear("src/a.rs").unwrap(), None);
 
     // Changes that go on past the last look aren't settled.
     let modules = ModuleFiles::default();
@@ -299,7 +462,7 @@ fn a_change_that_settles_leaves_the_module_clear() {
     let mut count = 0;
     with_look_hook(
         move |path| {
-            if path == "src/x.rs" {
+            if path == "src" {
                 count += 1;
                 std::fs::write(root.join(format!("src/new{count}")), "").unwrap();
             }
@@ -308,10 +471,10 @@ fn a_change_that_settles_leaves_the_module_clear() {
             modules
                 .look(dir.path(), &sources, &CancelFlag::default())
                 .unwrap();
-            modules.look_again(dir.path());
+            modules.settle(dir.path(), &CancelFlag::default()).unwrap();
         },
     );
-    assert_eq!(modules.unclear(dir.path(), "src/a.rs").unwrap(), Some(0));
+    assert_eq!(modules.unclear("src/a.rs").unwrap(), Some(0));
 }
 
 /// A file past the number of modules looked up is unclear at its first.
@@ -323,4 +486,60 @@ fn a_bound_leaves_a_module_unclear() {
         unclear(&files, &["src/a.rs", "src/x.rs"]),
         [("src/a.rs".to_owned(), 0)]
     );
+}
+
+/// Two looks open each folder twice, however many modules there are, and no folder that no
+/// candidate leads through.
+#[test]
+fn a_look_opens_each_folder_once() {
+    let names: Vec<_> = (0..500).map(|n| format!("m{n}")).collect();
+    let text: String = names.iter().map(|name| format!("mod {name};\n")).collect();
+    let paths: Vec<_> = names.iter().map(|name| format!("src/{name}.rs")).collect();
+    let mut files = vec![("src/lib.rs", text.as_str()), ("other/note", "")];
+    files.extend(paths.iter().map(|path| (path.as_str(), X)));
+    let mut indexed = vec!["src/lib.rs"];
+    indexed.extend(paths.iter().map(String::as_str));
+    let (dir, sources) = checkout(&files, &indexed);
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let modules = ModuleFiles::default();
+    let cancel = CancelFlag::default();
+    with_look_hook(
+        {
+            let opened = opened.clone();
+            move |path| opened.borrow_mut().push(path.to_owned())
+        },
+        || {
+            modules.look(dir.path(), &sources, &cancel).unwrap();
+            modules.settle(dir.path(), &cancel).unwrap();
+        },
+    );
+    assert_eq!(modules.unclear("src/lib.rs").unwrap(), None);
+    assert_eq!(*opened.borrow(), ["", "src", "", "src"]);
+}
+
+/// A look that reaches a limit leaves the modules it didn't come to unclear; a path that
+/// leads too deep is unclear, and as deep as allowed is not.
+#[test]
+fn a_limit_of_a_look_leaves_a_module_unclear() {
+    let files = [("src/a.rs", "mod x;"), ("src/x.rs", X)];
+    let (dir, sources) = checkout(&files, &["src/a.rs", "src/x.rs"]);
+    // Two folders, with one name and two.
+    for (folders, names, expected) in [(2, 3, None), (1, 3, Some(0)), (2, 2, Some(0))] {
+        let modules = ModuleFiles::default();
+        let cancel = CancelFlag::default();
+        let limits = Limits { folders, names };
+        modules
+            .look_within(dir.path(), &sources, limits, &cancel)
+            .unwrap();
+        modules.settle(dir.path(), &cancel).unwrap();
+        let found = modules.unclear("src/a.rs").unwrap();
+        assert_eq!(found, expected, "{folders} {names}");
+    }
+    for (depth, expected) in [(DEPTH, 0), (DEPTH + 1, 1)] {
+        let folder = vec!["d"; depth].join("/");
+        let text = format!("#[path = \"{folder}/x.rs\"] mod x;");
+        let file = format!("{folder}/x.rs");
+        let files = [("a.rs", text.as_str()), (&file, X)];
+        assert_eq!(unclear(&files, &["a.rs", &file]).len(), expected, "{depth}");
+    }
 }

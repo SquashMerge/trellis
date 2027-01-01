@@ -17955,6 +17955,7 @@ impl Store {
         };
         capture.look_for_modules(cancel)?;
         capture.verify(cancel)?;
+        capture.settle_modules(cancel)?;
         leader.verify()?;
         self.identity.verify()?;
         // Decision 0005 (2026-10 amendment): a rebuilt executable with an
@@ -19283,6 +19284,8 @@ impl Store {
         check_cancel(cancel)?;
         leader.belongs_to(&self.identity)?;
         self.identity.verify()?;
+        // The last look before any row is written (#2154).
+        capture.settle_modules(cancel)?;
         let publication = (|| {
             // Declared before the connection and its transaction, so it drops after both.
             let _intent = matches!(target, PublicationTarget::Live).then(|| self.write_intent());

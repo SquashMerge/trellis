@@ -311,7 +311,7 @@ impl IndexJobCoordinator {
                 .map_err(|error| self.store.report_index_failure(error))?;
             return Ok(pin);
         }
-        // Before the files are measured; each verification of the capture looks again (#2154).
+        // Before the files are measured; the publication looks again (#2154).
         capture.look_for_modules(cancel)?;
         let root = std::fs::canonicalize(&options.workspace_root)?;
         if let Some(prepared) =

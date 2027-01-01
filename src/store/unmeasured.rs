@@ -405,7 +405,10 @@ fn first_match(text: &[u8], language: &str, rust_opaque: bool, probe: Probe<'_>)
 
 /// Every offset where `needle` (not empty) starts in `text`: a scan for its first byte, then
 /// a comparison only where that byte occurs.
-fn occurrences<'t>(text: &'t [u8], needle: &'t [u8]) -> impl Iterator<Item = usize> + 't {
+pub(crate) fn occurrences<'t>(
+    text: &'t [u8],
+    needle: &'t [u8],
+) -> impl Iterator<Item = usize> + 't {
     let first = needle[0];
     text.iter()
         .enumerate()
@@ -608,9 +611,15 @@ pub(crate) struct Lexer<'t> {
 
 impl<'t> Lexer<'t> {
     pub(crate) fn new(text: &'t [u8]) -> Self {
+        // A byte order mark that starts a file is no part of its first word.
+        let at = if text.starts_with("\u{feff}".as_bytes()) {
+            3
+        } else {
+            0
+        };
         Self {
             text,
-            at: 0,
+            at,
             uncertain: false,
             stopped: None,
         }

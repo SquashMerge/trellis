@@ -4592,36 +4592,40 @@ pub(crate) mod producer_reference_tests {
 
     impl ReferenceFixture {
         pub(crate) fn new() -> Self {
-            Self::publish(&REFERENCE_GAP, false, "", |_| {})
+            Self::publish(&REFERENCE_GAP, false, "", |_| {}, |_| {})
         }
 
         /// #1793: the fixture whose Rust gaps hold uses of `Present` that the producer never
         /// emits. `caller` is `qualified`, whose use it does emit.
         pub(crate) fn unemitted() -> Self {
-            Self::publish(&UNEMITTED, false, "", |_| {})
+            Self::publish(&UNEMITTED, false, "", |_| {}, |_| {})
         }
 
         /// A synthetic two-document variant of the fixture. Move only the target's SCIP
         /// definition; leave the source's measured call without a cross-document binding.
         pub(crate) fn split() -> Self {
-            Self::publish(&REFERENCE_GAP, true, "", |_| {})
+            Self::publish(&REFERENCE_GAP, true, "", |_| {}, |_| {})
         }
 
         /// The fixture with `filler` appended to the source document after the captured
         /// text, which the capture's ranges never reach (#1743).
         pub(crate) fn with_source_suffix(filler: &str) -> Self {
-            Self::publish(&REFERENCE_GAP, false, filler, |_| {})
+            Self::publish(&REFERENCE_GAP, false, filler, |_| {}, |_| {})
         }
 
         /// The split fixture with `filler` appended to the source document (#1788).
         pub(crate) fn split_with_source_suffix(filler: &str) -> Self {
-            Self::publish(&REFERENCE_GAP, true, filler, |_| {})
+            Self::publish(&REFERENCE_GAP, true, filler, |_| {}, |_| {})
         }
 
         /// The split fixture whose source declares the endpoint as its module. `between` gets
         /// the checkout between the publication of the index and that of the evidence (#2154).
-        pub(crate) fn split_with_module(between: impl FnOnce(&std::path::Path)) -> Self {
-            Self::publish(&REFERENCE_GAP, true, "mod endpoint;\n", between)
+        /// `before` runs before the files are captured, and `between` before the evidence.
+        pub(crate) fn split_with_module(
+            before: impl FnOnce(&std::path::Path),
+            between: impl FnOnce(&std::path::Path),
+        ) -> Self {
+            Self::publish(&REFERENCE_GAP, true, "mod endpoint;\n", before, between)
         }
 
         /// The source document's text as written.
@@ -4633,6 +4637,7 @@ pub(crate) mod producer_reference_tests {
             fixture: &Capture,
             split: bool,
             filler: &str,
+            before: impl FnOnce(&std::path::Path),
             between: impl FnOnce(&std::path::Path),
         ) -> Self {
             let state = tempfile::tempdir().unwrap();
@@ -4658,6 +4663,7 @@ pub(crate) mod producer_reference_tests {
                 fs::write(physical.join(PATH), format!("{}{filler}", fixture.text)).unwrap();
             }
             fs::write(physical.join("Cargo.toml"), fixture.manifest).unwrap();
+            before(&physical);
             let store = Store::open_for_tests(state.path(), &physical).unwrap();
             let cancel = Arc::new(AtomicBool::new(false));
             let (graph, native, capture) = crate::indexer::index_workspace_bundle(

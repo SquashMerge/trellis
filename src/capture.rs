@@ -40,12 +40,6 @@ pub(crate) struct Stamp {
 }
 
 impl Stamp {
-    pub(crate) fn is_folder(&self) -> bool {
-        self.kind == 1
-    }
-    pub(crate) fn is_file(&self) -> bool {
-        self.kind == 2
-    }
     fn persisted(&self) -> CaptureStat {
         CaptureStat {
             version: 1,
@@ -84,7 +78,7 @@ impl Stamp {
     }
 }
 
-fn stamp(meta: &fs::Metadata) -> Stamp {
+pub(crate) fn stamp(meta: &fs::Metadata) -> Stamp {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     Stamp {
@@ -112,7 +106,7 @@ fn check(cancel: &CancelFlag) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "indexing cancelled");
     Ok(())
 }
-pub(crate) fn metadata(path: &Path) -> Result<Option<Stamp>> {
+fn metadata(path: &Path) -> Result<Option<Stamp>> {
     match fs::symlink_metadata(path) {
         Ok(m) => Ok(Some(stamp(&m))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -1321,19 +1315,23 @@ impl Capture {
                 }
             }
         }
-        self.module_files.look_again(&self.root);
         check(cancel)?;
         Ok(())
     }
     /// The first look for the files of this capture's Rust modules (#2154), for a capture that
-    /// will be published. [`Self::verify`] looks again.
+    /// will be published.
     pub(crate) fn look_for_modules(&self, cancel: &CancelFlag) -> Result<()> {
         self.module_files.look(&self.root, &self.files, cancel)
     }
-    /// Where the source at `relative` has its first `mod name;` whose file may not be indexed
-    /// (#2154).
+    /// The second look, and a few more if they differ. What changes after it counts from the
+    /// next publication on.
+    pub(crate) fn settle_modules(&self, cancel: &CancelFlag) -> Result<()> {
+        self.module_files.settle(&self.root, cancel)
+    }
+    /// Where the source at `relative` has its first `mod name;` whose file may not be indexed,
+    /// by the last two looks.
     pub(crate) fn unclear_module(&self, relative: &str) -> Result<Option<usize>> {
-        self.module_files.unclear(&self.root, relative)
+        self.module_files.unclear(relative)
     }
     fn input_cap(&self, path: &Path) -> u64 {
         if path == self.executable_path {
@@ -1630,6 +1628,9 @@ impl crate::store::admitted_capture::AdmittedCapture for Capture {
     }
     fn look_for_modules(&self, cancel: &CancelFlag) -> Result<()> {
         Capture::look_for_modules(self, cancel)
+    }
+    fn settle_modules(&self, cancel: &CancelFlag) -> Result<()> {
+        Capture::settle_modules(self, cancel)
     }
     fn unclear_module(&self, relative: &str) -> Result<Option<usize>> {
         Capture::unclear_module(self, relative)

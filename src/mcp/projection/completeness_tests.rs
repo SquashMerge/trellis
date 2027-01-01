@@ -2502,27 +2502,91 @@ fn blocking(
 #[cfg(feature = "test-support")]
 fn evidence_alone_keeps_what_was_found_for_the_modules() {
     use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
-    let fixture = ReferenceFixture::split_with_module(|root| {
-        // A second candidate for `mod endpoint;` that isn't indexed.
-        std::fs::create_dir_all(root.join("src/endpoint/mod.rs")).unwrap();
-    });
-    assert_ne!(fixture.pin, fixture.native_pin);
-    assert_eq!(
-        fixture.native_revision(fixture.native_pin),
-        fixture.native_revision(fixture.pin)
-    );
-    assert_eq!(blocking(&fixture.store, fixture.native_pin, None), []);
-    assert_eq!(blocking(&fixture.store, fixture.pin, None), []);
-    let next = fixture.advance();
-    assert_ne!(
-        fixture.native_revision(next),
-        fixture.native_revision(fixture.pin)
-    );
-    let line = fixture.source_text().lines().count() as u64;
-    assert_eq!(
-        blocking(&fixture.store, next, None),
-        [("src/lib.rs".to_owned(), line, "include")]
-    );
+    // A second candidate for `mod endpoint;` that isn't indexed.
+    const DECOY: &str = "src/endpoint/mod.rs";
+    let add = |root: &std::path::Path| std::fs::create_dir_all(root.join(DECOY)).unwrap();
+    let remove = |root: &std::path::Path| std::fs::remove_dir(root.join(DECOY)).unwrap();
+    for gap_first in [false, true] {
+        let fixture = if gap_first {
+            ReferenceFixture::split_with_module(add, remove)
+        } else {
+            ReferenceFixture::split_with_module(|_| {}, add)
+        };
+        assert_ne!(fixture.pin, fixture.native_pin);
+        assert_eq!(
+            fixture.native_revision(fixture.native_pin),
+            fixture.native_revision(fixture.pin)
+        );
+        let line = fixture.source_text().lines().count() as u64;
+        let gap = [("src/lib.rs".to_owned(), line, "include")];
+        let expected = |gapped: bool| if gapped { gap.to_vec() } else { Vec::new() };
+        let first = expected(gap_first);
+        assert_eq!(blocking(&fixture.store, fixture.native_pin, None), first);
+        assert_eq!(blocking(&fixture.store, fixture.pin, None), first);
+        let next = fixture.advance();
+        assert_ne!(
+            fixture.native_revision(next),
+            fixture.native_revision(fixture.pin)
+        );
+        assert_eq!(blocking(&fixture.store, next, None), expected(!gap_first));
+    }
+}
+
+/// #2154: the last look is before a publication writes its rows. A file that appears or goes
+/// away after it counts from the next publication on, for a local and for a full one. It is in
+/// an ignored folder: a change in a captured one stops the publication.
+#[test]
+fn a_module_file_that_changes_before_the_commit_counts_from_the_next_publication() {
+    for full in [false, true] {
+        let (_state, workspace, store, pin) = native_store(
+            &[
+                (".gitignore", b"src/lib/\n"),
+                ("src/lib/note", b""),
+                ("src/target.rs", b"pub fn Target() {}\n"),
+                ("src/lib.rs", b"mod target;\nmod hidden;\n"),
+                ("src/hidden/mod.rs", b"// the indexed candidate\n"),
+            ],
+            None,
+            &[],
+        );
+        assert_eq!(blocking(&store, pin, None), []);
+        let gap = [("src/lib.rs".to_owned(), 2, "include")];
+        let hidden = workspace.path().join("src/lib/hidden.rs");
+        let publish = |text: &str| {
+            std::fs::write(workspace.path().join("src/target.rs"), text).unwrap();
+            let mut options = crate::indexer::IndexOptions::new(workspace.path().to_owned());
+            if full {
+                // Other options than the head's allow no local publication.
+                options.max_file_bytes -= text.len() as u64;
+            }
+            let (next, _owner) = crate::index_coordinator::reconcile_workspace(
+                &store,
+                &options,
+                &crate::model::CancelFlag::default(),
+                |_| {},
+            )
+            .unwrap();
+            next
+        };
+        let at = hidden.clone();
+        store.set_publication_before_commit_hook_for_tests(move || {
+            std::fs::write(at, "fn h() { crate::target::Target(); }\n").unwrap();
+        });
+        let first = publish("pub fn Target() {}\n\n");
+        assert!(hidden.exists());
+        assert_eq!(blocking(&store, first, None), [], "{full}");
+
+        let at = hidden.clone();
+        store.set_publication_before_commit_hook_for_tests(move || {
+            std::fs::remove_file(at).unwrap();
+        });
+        let second = publish("pub fn Target() {}\n\n\n");
+        assert!(!hidden.exists());
+        assert_eq!(blocking(&store, second, None), gap, "{full}");
+
+        let third = publish("pub fn Target() {}\n");
+        assert_eq!(blocking(&store, third, None), [], "{full}");
+    }
 }
 
 /// #2154: a `mod name;` whose file exists but isn't indexed could hide a caller, so the list
