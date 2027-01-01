@@ -7082,6 +7082,7 @@ async fn a_deadline_after_read_admission_keeps_the_resolved_shape() {
     gate.open();
     let envelope = &reply["result"]["structuredContent"];
     assert_eq!(envelope["error"]["code"], "deadline_exceeded", "{reply}");
+    assert_eq!(envelope["error"]["message"], "Deadline exceeded", "{reply}");
     assert_eq!(
         envelope["workspace"],
         json!(identity.root),
@@ -7090,6 +7091,45 @@ async fn a_deadline_after_read_admission_keeps_the_resolved_shape() {
     assert!(envelope["catchingUp"].is_boolean(), "{reply}");
     assert!(
         envelope["error"].get("attemptedWorkspace").is_none(),
+        "{reply}"
+    );
+    drop(reader);
+    drop(client);
+    session.join().unwrap().unwrap();
+}
+
+/// #2143: the answer itself says how to ask for less, not only the documentation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_callers_question_out_of_time_says_that_paths_narrows_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, registry, runtime) = ready_registry(temp.path(), 82).await;
+    let gate = ReadGate::default();
+    runtime.set_mcp_admitted_gate_for_tests(gate.hook());
+    let (mut client, mut reader, session) =
+        hooked_session(&identity, &registry, 82, None, paused_clock_hooks(&runtime));
+    let question =
+        json!({"schemaVersion":1,"target":"Alpha","kind":"symbol","aspects":["callers"]});
+    let call = modern(
+        json!(1),
+        "tools/call",
+        json!({"name":"trellis_explore","arguments":question}),
+    );
+    writeln!(client, "{call}").unwrap();
+    let waiter = gate.clone();
+    tokio::task::spawn_blocking(move || waiter.await_held(1))
+        .await
+        .unwrap();
+    // The read is still held, so only the coordinator can answer the expired call.
+    let wake = modern(json!(2), "tools/list", json!({}));
+    let reply = expire_held_call(&runtime, &mut client, &mut reader, &wake);
+    gate.open();
+    let envelope = &reply["result"]["structuredContent"];
+    assert_eq!(envelope["error"]["code"], "deadline_exceeded", "{reply}");
+    assert_eq!(envelope["error"]["retryable"], true, "{reply}");
+    assert_eq!(
+        envelope["error"]["message"],
+        "Deadline exceeded. For callers of a widely used name, ask one folder at a time with \
+         `paths`, for example `paths: [\"src/**\"]`",
         "{reply}"
     );
     drop(reader);

@@ -12409,7 +12409,8 @@ pub(crate) fn read_native_declarations_v8(
 
 /// One declaration of the selected version, if it is there. #2065: the callers of a widely used
 /// function are few of their files' declarations. Every row read gets the checks that
-/// [`read_native_declarations_v8`] makes; the file's other declarations are not read.
+/// [`read_native_declarations_v8`] makes, except the comparison with the file's other
+/// declarations (the stored owner, duplicate keys): those are not read.
 pub(crate) fn read_native_declaration_v8(
     db: &Connection,
     scope: &V8NativeScope,

@@ -903,3 +903,34 @@ fn messages_of_the_listed_tools_name_only_listed_tools() {
         }
     }
 }
+
+/// #2143: only a question about callers without `paths` is told to narrow by them.
+#[test]
+fn a_late_answer_names_paths_only_where_they_narrow() {
+    use super::super::explore::{NAME, paths_would_narrow};
+    for (tool, args, narrows) in [
+        (NAME, json!({"aspects":["callers"]}), true),
+        (
+            NAME,
+            json!({"kind":"symbol","aspects":["callees","callers"],"paths":[]}),
+            true,
+        ),
+        (NAME, json!({"kind":"symbol"}), true),
+        (NAME, json!({}), true),
+        (NAME, json!({"kind":"file"}), false),
+        (NAME, json!({"aspects":["callees"]}), false),
+        (
+            NAME,
+            json!({"aspects":["callers"],"paths":["src/**"]}),
+            false,
+        ),
+        ("trellis_search", json!({"query":"callers"}), false),
+    ] {
+        assert_eq!(
+            paths_would_narrow(tool, Some(&args)),
+            narrows,
+            "{tool} {args}"
+        );
+    }
+    assert!(!paths_would_narrow(NAME, None));
+}
