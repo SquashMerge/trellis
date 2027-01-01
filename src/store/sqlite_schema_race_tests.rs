@@ -1,10 +1,10 @@
 use super::*;
 use crate::indexer::{IndexOptions, index_workspace_bundle};
-use std::{cell::RefCell, fs, os::unix::fs::MetadataExt, sync::atomic::AtomicBool};
+use std::{cell::RefCell, fs, os::unix::fs::MetadataExt, path::PathBuf, sync::atomic::AtomicBool};
 
 fn ready() -> (
     tempfile::TempDir,
-    tempfile::TempDir,
+    PathBuf,
     Store,
     Graph,
     crate::capture::Capture,
@@ -14,15 +14,12 @@ fn ready() -> (
     Arc<topology::WriterSession>,
 ) {
     let state = tempfile::tempdir().unwrap();
-    let work = tempfile::tempdir().unwrap();
-    fs::write(
-        work.path().join("flow.js"),
-        "function go() { measured(); }\n",
-    )
-    .unwrap();
-    let store = Store::open_for_tests(state.path(), work.path()).unwrap();
+    let work = state.path().join("work");
+    fs::create_dir(&work).unwrap();
+    fs::write(work.join("flow.js"), "function go() { measured(); }\n").unwrap();
+    let store = Store::open_for_tests(state.path(), &work).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
-    let options = IndexOptions::new(work.path().to_owned());
+    let options = IndexOptions::new(work.clone());
     let (graph, native, capture) =
         index_workspace_bundle(&options, store.root_id(), &cancel, |_| {}).unwrap();
     let session = store.writer_session().unwrap();
@@ -121,18 +118,9 @@ fn retained_two_revision_tree_survives_partial_third_publication_rollback() {
         .unwrap();
     assert_eq!(second.index_generation, first.index_generation);
     assert_eq!(second.index_revision, first.index_revision + 1);
-    fs::write(
-        work.path().join("flow.js"),
-        "function go() { changed(); }\n",
-    )
-    .unwrap();
-    let (edited_graph, edited_native, edited_capture) = index_workspace_bundle(
-        &IndexOptions::new(work.path().to_owned()),
-        store.root_id(),
-        &cancel,
-        |_| {},
-    )
-    .unwrap();
+    fs::write(work.join("flow.js"), "function go() { changed(); }\n").unwrap();
+    let (edited_graph, edited_native, edited_capture) =
+        index_workspace_bundle(&IndexOptions::new(work), store.root_id(), &cancel, |_| {}).unwrap();
     let path = store.roots.index_db(&store.identity);
     let before = fs::read(&path).unwrap();
     let named = fs::symlink_metadata(&path).unwrap();
@@ -216,8 +204,7 @@ fn retained_two_revision_tree_survives_partial_third_publication_rollback() {
 
 #[test]
 fn response_post_fence_discards_none_and_empty_results_on_root_loss() {
-    let (_state, work, store, _graph, _capture, _native, _pin, _cancel, _session) = ready();
-    let original = work.path().to_owned();
+    let (_state, original, store, _graph, _capture, _native, _pin, _cancel, _session) = ready();
     let moved = original.with_extension("moved-after-none");
     let none = store.with_evidence_hook(
         |_db| Ok(None::<IndexStatus>),
@@ -229,8 +216,7 @@ fn response_post_fence_discards_none_and_empty_results_on_root_loss() {
     );
     assert!(none.is_err(), "post-fence failure must discard None");
 
-    let (_state, work, store, _graph, _capture, _native, _pin, _cancel, _session) = ready();
-    let original = work.path().to_owned();
+    let (_state, original, store, _graph, _capture, _native, _pin, _cancel, _session) = ready();
     let moved = original.with_extension("moved-after-empty");
     let empty = store.with_evidence_hook(
         |_db| Ok(Vec::<Symbol>::new()),
@@ -248,8 +234,7 @@ fn response_post_fence_discards_none_and_empty_results_on_root_loss() {
 
 #[test]
 fn direct_response_pre_fence_rejects_root_change() {
-    let (_state, work, store, _graph, _capture, _native, _pin, _cancel, _session) = ready();
-    let original = work.path().to_owned();
+    let (_state, original, store, _graph, _capture, _native, _pin, _cancel, _session) = ready();
     let moved = original.with_extension("moved-before-read");
     std::fs::rename(&original, &moved).unwrap();
     std::fs::create_dir(&original).unwrap();
@@ -262,8 +247,7 @@ fn direct_response_pre_fence_rejects_root_change() {
 
 #[test]
 fn response_fences_root_and_error_results_before_release() {
-    let (_state, work, store, _graph, _capture, _native, _pin, _cancel, _session) = ready();
-    let original = work.path().to_owned();
+    let (_state, original, store, _graph, _capture, _native, _pin, _cancel, _session) = ready();
     let moved = original.with_extension("moved-for-fence");
     let root_error = store
         .with_evidence_hook(
@@ -280,8 +264,7 @@ fn response_fences_root_and_error_results_before_release() {
         "{root_error:#}"
     );
 
-    let (_state, work, store, _graph, _capture, _native, _pin, _cancel, _session) = ready();
-    let original = work.path().to_owned();
+    let (_state, original, store, _graph, _capture, _native, _pin, _cancel, _session) = ready();
     let moved = original.with_extension("moved-for-error");
     let finish_observed = std::cell::Cell::new(false);
     let error = store
@@ -307,7 +290,7 @@ fn response_fences_root_and_error_results_before_release() {
 
 #[test]
 fn tree_metadata_applies_no_overlay_before_post_fence() {
-    let (_state, work, store, _graph, _capture, _native, _pin, _cancel, _session) = ready();
+    let (_state, original, store, _graph, _capture, _native, _pin, _cancel, _session) = ready();
     let mut entries = vec![crate::source_dir::Entry {
         name: "flow.js".into(),
         path: "flow.js".into(),
@@ -316,10 +299,9 @@ fn tree_metadata_applies_no_overlay_before_post_fence() {
         method_count: None,
         unindexed_reason: None,
     }];
-    let original = work.path().to_owned();
     let moved = original.with_extension("moved-after-tree-read");
     let error = store
-        .tree_metadata_with_finish_hook(work.path(), &mut entries, || {
+        .tree_metadata_with_finish_hook(&original, &mut entries, || {
             std::fs::rename(&original, &moved)?;
             std::fs::create_dir(&original)?;
             Ok(())
@@ -471,7 +453,7 @@ fn persisted_scan_classifies_same_size_preserved_mtime_edit_by_ctime() {
     use std::os::unix::fs::MetadataExt;
 
     let (_state, work, store, _graph, _capture, _native, _pin, cancel, _session) = ready();
-    let path = work.path().join("flow.js");
+    let path = work.join("flow.js");
     let before_meta = fs::metadata(&path).unwrap();
     let before_stat: crate::capture_records::CaptureStat = {
         let db = store.cache().unwrap();
@@ -500,7 +482,7 @@ fn persisted_scan_classifies_same_size_preserved_mtime_edit_by_ctime() {
         unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) },
         0
     );
-    let options = IndexOptions::new(work.path().to_owned());
+    let options = IndexOptions::new(work);
     let (_next, _native, capture) =
         index_workspace_bundle(&options, store.root_id(), &cancel, |_| {}).unwrap();
     let after_stat = capture.source_stat("flow.js").unwrap();

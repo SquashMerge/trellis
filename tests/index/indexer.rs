@@ -889,7 +889,9 @@ fn stable_capture_counts_one_open_read_hash_per_source_and_verifies_unchanged() 
 fn declared_inputs_and_root_refuse_cutoff_drift() {
     for scenario in ["root", "root-replaced", "toolchain", "config", "ignore"] {
         let d = tempfile::tempdir().unwrap();
-        let root = d.path();
+        let root = d.path().join("workspace");
+        fs::create_dir(&root).unwrap();
+        let root = root.as_path();
         write(root, "main.js", "f();");
         write(root, "rust-toolchain", "stable\n");
         write(root, "package.json", "{}\n");
@@ -913,13 +915,6 @@ fn declared_inputs_and_root_refuse_cutoff_drift() {
             }
         })
         .unwrap_err();
-        if scenario == "root" {
-            fs::rename(&moved, root).unwrap();
-        }
-        if scenario == "root-replaced" {
-            fs::remove_dir(root).unwrap();
-            fs::rename(&moved, root).unwrap();
-        }
         assert!(error.to_string().contains("drift"), "{scenario}: {error:#}");
     }
 }

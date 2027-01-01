@@ -555,7 +555,6 @@ fn two_document_case(change_b: &str) {
                     "REPEATED_STDERR={}",
                     String::from_utf8_lossy(&output.stderr)
                 );
-                let _ = temp.keep();
                 panic!("recovery CLI stuck");
             }
             std::thread::sleep(Duration::from_millis(10));

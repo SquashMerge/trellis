@@ -288,13 +288,16 @@ fn commit_after_open_before_snapshot_cannot_hit_old_admission() {
 
 #[test]
 fn warm_admission_does_not_bypass_the_root_finish_fence() {
-    let (state, root, store) = selected_read_once_tests::published_store(1);
+    let state = tempfile::tempdir().unwrap();
+    let root = state.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    let store = selected_read_once_tests::publish_store_at(state.path(), &root, 1);
     store.status().unwrap();
     let before = counts();
     let response = store.evidence_response().unwrap();
     assert_eq!(counts(), before, "response uses the warm admission");
-    fs::rename(root.path(), state.path().join("displaced-root")).unwrap();
-    fs::create_dir(root.path()).unwrap();
+    fs::rename(&root, state.path().join("displaced-root")).unwrap();
+    fs::create_dir(&root).unwrap();
     let error = response.finish(()).unwrap_err();
     assert!(error.to_string().contains("root_changed"), "{error:#}");
 }

@@ -13,8 +13,12 @@ fn put(root: &Path, path: &str, text: &str) {
     fs::write(path, text).unwrap();
 }
 fn setup() -> (TempDir, TempDir, CatalogOptions) {
-    let workspace = TempDir::new().unwrap();
     let home = TempDir::new().unwrap();
+    let (workspace, options) = setup_with_cargo_home(home.path());
+    (workspace, home, options)
+}
+fn setup_with_cargo_home(home: &Path) -> (TempDir, CatalogOptions) {
+    let workspace = TempDir::new().unwrap();
     put(
         workspace.path(),
         "Cargo.toml",
@@ -25,12 +29,12 @@ fn setup() -> (TempDir, TempDir, CatalogOptions) {
         "Cargo.lock",
         "version=4\n[[package]]\nname='app'\nversion='1.0.0'\n[[package]]\nname='dep'\nversion='1.2.3'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n",
     );
-    cached(home.path(), "cache", "dep", "1.2.3");
+    cached(home, "cache", "dep", "1.2.3");
     let options = CatalogOptions {
-        cargo_home: Some(home.path().into()),
+        cargo_home: Some(home.into()),
         rust_library: None,
     };
-    (workspace, home, options)
+    (workspace, options)
 }
 fn cached(home: &Path, cache: &str, name: &str, version: &str) {
     let base = format!("registry/src/{cache}/{name}-{version}");
@@ -248,13 +252,14 @@ fn symlink_package_manifest_and_sources_never_followed() {
 #[cfg(unix)]
 #[test]
 fn source_capability_pins_original_root_after_root_replacement() {
-    let (ws, home, options) = setup();
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("cargo-home");
+    let (ws, options) = setup_with_cargo_home(&home);
     let c = build(ws.path(), &options);
     let source = c.sources.values().next().unwrap();
-    let moved = home.path().with_extension("moved");
-    fs::rename(home.path(), &moved).unwrap();
-    fs::create_dir(home.path()).unwrap();
-    put(home.path(), &source.path, "pub struct Attacker;");
+    fs::rename(&home, temp.path().join("moved")).unwrap();
+    fs::create_dir(&home).unwrap();
+    put(&home, &source.path, "pub struct Attacker;");
     assert!(
         source
             .directory
@@ -262,7 +267,6 @@ fn source_capability_pins_original_root_after_root_replacement() {
             .unwrap()
             .contains("Widget")
     );
-    fs::remove_dir_all(moved).unwrap();
 }
 #[test]
 fn per_package_file_bound_is_partial() {

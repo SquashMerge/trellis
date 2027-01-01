@@ -6,17 +6,22 @@ use std::{fs, sync::atomic::AtomicBool};
 pub(crate) fn published_store(files: usize) -> (tempfile::TempDir, tempfile::TempDir, Store) {
     let state = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
+    let store = publish_store_at(state.path(), root.path(), files);
+    (state, root, store)
+}
+
+pub(super) fn publish_store_at(state: &Path, root: &Path, files: usize) -> Store {
     for n in 0..files {
         fs::write(
-            root.path().join(format!("f{n}.js")),
+            root.join(format!("f{n}.js")),
             format!("function f{n}(x) {{ if (x) {{ return g(x); }} return {n}; }}\n"),
         )
         .unwrap();
     }
-    let store = Store::open_for_tests(state.path(), root.path()).unwrap();
+    let store = Store::open_for_tests(state, root).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let (graph, native, capture) = index_workspace_bundle(
-        &IndexOptions::new(root.path().into()),
+        &IndexOptions::new(root.into()),
         store.root_id(),
         &cancel,
         |_| {},
@@ -32,7 +37,7 @@ pub(crate) fn published_store(files: usize) -> (tempfile::TempDir, tempfile::Tem
             &cancel,
         )
         .unwrap();
-    (state, root, store)
+    store
 }
 
 /// Counts for one whole request: response admission plus the read itself.
