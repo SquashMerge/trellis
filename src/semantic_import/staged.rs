@@ -3487,6 +3487,7 @@ struct LanguageTally {
 
 impl StagedJoin<'_> {
     fn closure(&self) -> Result<()> {
+        crate::store::staging::build_output_indexes(self.conn())?;
         self.ctx.check_output()?;
         let conn = self.conn();
         let count = |sql: &str| -> Result<i64> { Ok(conn.query_row(sql, [], |row| row.get(0))?) };

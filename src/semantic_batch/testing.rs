@@ -90,6 +90,30 @@ pub(crate) fn settlement_separated() -> bool {
     SEPARATE_SETTLEMENT.with(Cell::get)
 }
 
+thread_local! {
+    static STAGE_INDEXES_FIRST: Cell<bool> = const { Cell::new(false) };
+    static LATE_STAGE_INDEXES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Makes the next batches staged on this thread keep every index up to date row by row, as a
+/// delta's stage does, instead of building them after the rows (#2093).
+pub fn index_stage_first(first: bool) {
+    STAGE_INDEXES_FIRST.with(|slot| slot.set(first));
+}
+
+pub(crate) fn stage_indexes_first() -> bool {
+    STAGE_INDEXES_FIRST.with(Cell::get)
+}
+
+pub(crate) fn note_late_stage_indexes() {
+    LATE_STAGE_INDEXES.with(|slot| slot.set(slot.get() + 1));
+}
+
+/// How many batches staged on this thread had their claim indexes built after the rows.
+pub fn late_stage_indexes() -> u64 {
+    LATE_STAGE_INDEXES.with(Cell::get)
+}
+
 type ClosureHook = Box<dyn FnOnce(&Connection)>;
 
 type RowHook = Box<dyn FnMut(&str, &mut serde_json::Value)>;

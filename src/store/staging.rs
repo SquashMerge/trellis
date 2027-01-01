@@ -64,6 +64,9 @@ const STAGE_DB: &str = "stage.db";
 /// content hash, basis, freshness) are stored once, as a template on its coverage row; a
 /// provenance row holds only its raw claim, evidence kind and ID. Fact bodies store an empty
 /// `provenanceId`; the row's `provenance_id` column is authoritative.
+///
+/// The indexes of `claims`, `out_provenance` and `out_references` are apart: [`Stage::create`]
+/// makes them with the tables, [`Stage::create_for_load`] leaves them for after the rows.
 const STAGE_SCHEMA: &str = "
 CREATE TABLE header(singleton INTEGER PRIMARY KEY CHECK(singleton=1), descriptor_sha256 TEXT NOT NULL, descriptor_bytes BLOB NOT NULL);
 CREATE TABLE sources(ord INTEGER PRIMARY KEY, language TEXT NOT NULL, path TEXT NOT NULL, content_hash TEXT NOT NULL, byte_length INTEGER NOT NULL, UNIQUE(language,path));
@@ -74,10 +77,7 @@ CREATE TABLE artifacts(ordinal INTEGER PRIMARY KEY, path TEXT NOT NULL, language
 CREATE TABLE delta_base(singleton INTEGER PRIMARY KEY CHECK(singleton=1), batch_id INTEGER NOT NULL, descriptor_sha256 TEXT NOT NULL, descriptor_bytes BLOB NOT NULL, captured_revision TEXT NOT NULL, captured_generation TEXT NOT NULL, captured_index_revision INTEGER NOT NULL);
 CREATE TABLE base_documents(language TEXT NOT NULL, path TEXT NOT NULL, content_hash TEXT, byte_length INTEGER, artifact INTEGER, exclusion TEXT, PRIMARY KEY(language, path)) WITHOUT ROWID;
 CREATE TABLE documents(source_ord INTEGER PRIMARY KEY, artifact INTEGER NOT NULL, path TEXT NOT NULL, wire_digest TEXT NOT NULL, capped INTEGER NOT NULL CHECK(capped IN (0,1,2,3,4)), UNIQUE(artifact,path));
-CREATE TABLE claims(claim_id INTEGER PRIMARY KEY, artifact INTEGER NOT NULL, source_ord INTEGER NOT NULL, record_kind TEXT NOT NULL, fact_digest TEXT NOT NULL, proof_id TEXT NOT NULL, canonical_bytes BLOB NOT NULL, symbol TEXT, presence INTEGER NOT NULL, target_root INTEGER, target_lib INTEGER NOT NULL DEFAULT 0, target_package TEXT, target_version TEXT, UNIQUE(artifact,fact_digest));
-CREATE INDEX claims_order ON claims(source_ord, canonical_bytes);
-CREATE UNIQUE INDEX claims_proof ON claims(proof_id);
-CREATE INDEX claims_symbol ON claims(symbol, presence, target_root) WHERE symbol IS NOT NULL;
+CREATE TABLE claims(claim_id INTEGER PRIMARY KEY, artifact INTEGER NOT NULL, source_ord INTEGER NOT NULL, record_kind TEXT NOT NULL, fact_digest TEXT NOT NULL, proof_id TEXT NOT NULL, canonical_bytes BLOB NOT NULL, symbol TEXT, presence INTEGER NOT NULL, target_root INTEGER, target_lib INTEGER NOT NULL DEFAULT 0, target_package TEXT, target_version TEXT);
 CREATE TABLE lost_definitions(symbol TEXT PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE info_keys(artifact INTEGER NOT NULL, symbol TEXT NOT NULL, scope INTEGER NOT NULL, claims INTEGER NOT NULL, PRIMARY KEY(artifact, symbol, scope)) WITHOUT ROWID;
 CREATE TABLE info_symbols(artifact INTEGER NOT NULL, symbol TEXT NOT NULL, global INTEGER NOT NULL, total INTEGER NOT NULL, PRIMARY KEY(artifact, symbol)) WITHOUT ROWID;
@@ -102,10 +102,10 @@ CREATE INDEX g_methods_source ON g_methods(side,symbol,owner_doc);
 CREATE INDEX g_methods_target ON g_methods(side,symbol,local_doc);
 CREATE TABLE w_docs(source_ord INTEGER PRIMARY KEY, requested INTEGER NOT NULL, failed INTEGER NOT NULL, eligible INTEGER NOT NULL, unsupported INTEGER NOT NULL, unsupported_claims INTEGER NOT NULL, claims INTEGER NOT NULL, gaps_macro_invocation INTEGER NOT NULL, gaps_attribute_item INTEGER NOT NULL, gaps_macro_definition INTEGER NOT NULL, gaps_other INTEGER NOT NULL);
 CREATE TABLE out_coverage(ord INTEGER PRIMARY KEY, language TEXT NOT NULL, path TEXT NOT NULL, body TEXT NOT NULL, provenance TEXT, reference_relevant INTEGER NOT NULL DEFAULT 0 CHECK(reference_relevant IN (0,1)));
-CREATE TABLE out_provenance(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, claim_id INTEGER NOT NULL, kind INTEGER NOT NULL, id BLOB NOT NULL UNIQUE);
+CREATE TABLE out_provenance(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, claim_id INTEGER NOT NULL, kind INTEGER NOT NULL, id BLOB NOT NULL);
 CREATE TABLE out_symbols(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
 CREATE TABLE out_declaration_bindings(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
-CREATE TABLE out_references(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, reference_id TEXT NOT NULL UNIQUE, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
+CREATE TABLE out_references(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, reference_id TEXT NOT NULL, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
 CREATE TABLE out_call_bindings(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
 CREATE TABLE out_type_relationships(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
 CREATE TABLE out_producer_references(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
@@ -119,6 +119,66 @@ CREATE TABLE out_settlements(ord INTEGER PRIMARY KEY, language TEXT NOT NULL, pa
 CREATE TABLE delta_affected(source_ord INTEGER PRIMARY KEY);
 CREATE TABLE delta_copies(source_ord INTEGER PRIMARY KEY, tuple_id INTEGER NOT NULL, payload_id INTEGER NOT NULL, freshness TEXT NOT NULL);
 ";
+
+/// The claims in (source, canonical bytes) order, as the join reads them.
+const CLAIMS_ORDER: &str = "CREATE INDEX claims_order ON claims(source_ord, canonical_bytes);";
+/// The same order while no other index can tell a repeated claim. A claim's canonical bytes give
+/// its fact digest and name its document, so a repeat has the same source and the same bytes.
+const CLAIMS_ORDER_UNIQUE: &str =
+    "CREATE UNIQUE INDEX claims_order ON claims(source_ord, canonical_bytes);";
+
+/// The other indexes of `claims`, each with the error a duplicate in it is.
+const CLAIM_INDEXES: [(&str, Option<ScipCaptureError>); 3] = [
+    (
+        "CREATE UNIQUE INDEX claims_fact ON claims(artifact, fact_digest);",
+        Some(ScipCaptureError::DigestCollision),
+    ),
+    (
+        "CREATE UNIQUE INDEX claims_proof ON claims(proof_id);",
+        Some(ScipCaptureError::NonUniqueProof),
+    ),
+    (
+        "CREATE INDEX claims_symbol ON claims(symbol, presence, target_root) WHERE symbol IS NOT NULL;",
+        None,
+    ),
+];
+
+/// The unique indexes of the join's output rows. `IF NOT EXISTS`: a stage has them from the
+/// start, or from an earlier attempt to join it.
+const OUTPUT_INDEXES: &str = "\
+CREATE UNIQUE INDEX IF NOT EXISTS out_provenance_id ON out_provenance(id);
+CREATE UNIQUE INDEX IF NOT EXISTS out_references_id ON out_references(reference_id);
+";
+
+/// Builds the claims' indexes of a [`Stage::create_for_load`] stage once all its claims are
+/// staged (#2093), and with them finds what inserting a claim would have found in an ordinary
+/// stage: two facts with one digest, or two claims with one proof ID. `check` runs before each
+/// index and after the last, for cancellation and the stage's limits. After an error the stage
+/// may only be dropped.
+pub(crate) fn build_claim_indexes(
+    conn: &Connection,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    for (sql, duplicate) in CLAIM_INDEXES {
+        check()?;
+        match (conn.execute_batch(sql), duplicate) {
+            (Ok(()), _) => {}
+            (Err(rusqlite::Error::SqliteFailure(error, _)), Some(duplicate))
+                if error.code == ErrorCode::ConstraintViolation =>
+            {
+                return Err(duplicate.into());
+            }
+            (Err(error), _) => return Err(anyhow::Error::new(error).context("stage write")),
+        }
+    }
+    check()
+}
+
+/// Gives the join's output rows their unique indexes, if they don't have them, before the
+/// closure checks read by them. A duplicate is the error its insert would have been.
+pub(crate) fn build_output_indexes(conn: &Connection) -> Result<()> {
+    Ok(conn.execute_batch(OUTPUT_INDEXES)?)
+}
 
 /// A delta's optional copy analysis (#1656) keeps its scratch in an in-memory database each
 /// stage connection attaches as `scratch`, never in the stage's files, so it is outside the
@@ -424,6 +484,34 @@ fn open_connection(path: &Path) -> Result<Connection> {
 impl Stage {
     /// Creates the stage directory under `index_dir` and `stage.db` with its full schema.
     pub fn create(index_dir: &Path, request_id: &str, incarnation: &str) -> Result<Self> {
+        let mut schema = [STAGE_SCHEMA, CLAIMS_ORDER].concat();
+        CLAIM_INDEXES
+            .iter()
+            .for_each(|(sql, _)| schema.push_str(sql));
+        schema.push_str(OUTPUT_INDEXES);
+        Self::create_with(index_dir, request_id, incarnation, &schema)
+    }
+
+    /// [`Self::create`] for a batch whose rows are all written before anything reads them by a
+    /// digest, proof ID or symbol (#2093). Keeping those indexes up to date row by row costs
+    /// more than building them at the end, since their keys are hashes. The owner runs
+    /// [`build_claim_indexes`] after the last claim, and the join [`build_output_indexes`]
+    /// after the last output row.
+    pub(crate) fn create_for_load(
+        index_dir: &Path,
+        request_id: &str,
+        incarnation: &str,
+    ) -> Result<Self> {
+        let schema = [STAGE_SCHEMA, CLAIMS_ORDER_UNIQUE].concat();
+        Self::create_with(index_dir, request_id, incarnation, &schema)
+    }
+
+    fn create_with(
+        index_dir: &Path,
+        request_id: &str,
+        incarnation: &str,
+        schema: &str,
+    ) -> Result<Self> {
         let dir = index_dir.join(stage_dir_name(request_id, incarnation)?);
         let baseline = index_files_bytes(index_dir);
         std::fs::create_dir(&dir).context("stage directory")?;
@@ -435,7 +523,7 @@ impl Stage {
             batched: false,
         };
         let conn = open_connection(&stage.db_path())?;
-        conn.execute_batch(STAGE_SCHEMA).context("stage schema")?;
+        conn.execute_batch(schema).context("stage schema")?;
         stage.conn = Some(conn);
         Ok(stage)
     }
@@ -1096,9 +1184,9 @@ pub struct SinkTotals {
     pub claims: u64,
 }
 
-/// Stages one artifact's claims. `UNIQUE(artifact, fact_digest)` deduplicates; an ignored
-/// insert compares the stored canonical bytes so a digest collision stays typed, and a proof ID
-/// clash with no matching digest is `NonUniqueProof`.
+/// Stages one artifact's claims. A repeated claim is staged once. A digest collision and a
+/// proof ID clash stay typed: here in a stage with all its indexes, in [`build_claim_indexes`]
+/// in one made by [`Stage::create_for_load`].
 pub struct StageClaimSink<'c> {
     conn: &'c Connection,
     budget: &'c StageBudget,
@@ -1187,6 +1275,10 @@ impl<'c> StageClaimSink<'c> {
         Ok(self.totals)
     }
 }
+
+/// Whether the document already has this claim.
+pub(crate) const REPEATED_CLAIM: &str =
+    "SELECT 1 FROM claims WHERE source_ord=?1 AND canonical_bytes=?2 AND fact_digest=?3";
 
 impl ClaimSink for StageClaimSink<'_> {
     fn skipped_document(
@@ -1284,6 +1376,16 @@ impl ClaimSink for StageClaimSink<'_> {
             ])
         });
         if self.record(changed)? == 0 {
+            // Every stage can look up a repeat by `claims_order`.
+            let repeated = self
+                .conn
+                .prepare_cached(REPEATED_CLAIM)
+                .and_then(|mut statement| {
+                    statement.exists(params![ord, claim.canonical_bytes, claim.fact_digest])
+                });
+            if self.record(repeated)? {
+                return Ok(());
+            }
             let stored = self.conn.prepare_cached(
                 "SELECT canonical_bytes FROM claims WHERE artifact=?1 AND fact_digest=?2",
             );
@@ -1294,8 +1396,8 @@ impl ClaimSink for StageClaimSink<'_> {
                     })
                     .optional()
             });
-            // An ignored insert is a repeat of the same claim, a digest collision, or a proof
-            // ID already held by a different claim (`claims_proof`), as the in-memory path types.
+            // Any other ignored insert is a digest collision, or a proof ID already held by a
+            // different claim (`claims_proof`), as the in-memory path types.
             match self.record(stored)? {
                 Some(bytes) if bytes == claim.canonical_bytes => {}
                 Some(_) => return Err(ScipCaptureError::DigestCollision),

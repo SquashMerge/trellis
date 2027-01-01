@@ -1382,7 +1382,17 @@ pub fn stage_batch(
     descriptor.check_paths(root)?;
     let native_config = store.retained_native_components_at(captured)?.1;
     let module_roots = scip_raw::ModuleRoots::from_native_config(&native_config);
-    let mut stage = Stage::create(
+    // Staging a full batch without a sidecar reads no claim by digest, proof ID or symbol, so
+    // those indexes are built after the rows (#2093). A delta and a sidecar's check read by them.
+    let indexes_last = descriptor.delta.is_none() && descriptor.extensions.is_none();
+    #[cfg(feature = "test-support")]
+    let indexes_last = indexes_last && !super::testing::stage_indexes_first();
+    let create = if indexes_last {
+        Stage::create_for_load
+    } else {
+        Stage::create
+    };
+    let mut stage = create(
         &store.semantic_stage_parent()?,
         owner.request_id,
         owner.incarnation,
@@ -1452,6 +1462,15 @@ pub fn stage_batch(
         }
         Ok(())
     })?;
+    if indexes_last {
+        crate::store::staging::build_claim_indexes(stage.conn()?, &mut || {
+            check_cancel(cancel)?;
+            Ok(passes.budget.check()?)
+        })?;
+        #[cfg(feature = "test-support")]
+        super::testing::note_late_stage_indexes();
+        timer.mark("claim_indexes");
+    }
     Ok(AdmittedBatch::new(
         AdmissionProof::admitted(),
         stage,
