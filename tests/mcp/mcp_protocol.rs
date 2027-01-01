@@ -2597,6 +2597,38 @@ fn workspace_selection_startup_side_effects_and_final_identity() {
 }
 
 #[test]
+fn oversized_request_reports_limit_and_keeps_connection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = checkout(tmp.path());
+    let mut peer = Peer::start(Some(&root));
+    let mut request = serde_json::to_vec(&modern(json!(1), "server/discover", json!({}))).unwrap();
+    request.resize(16_385, b' ');
+    peer.send_raw(&request);
+    assert_eq!(
+        peer.reply(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": {
+                "code": -32600,
+                "message": "Request exceeds 16,384 bytes; use fewer or broader `paths` patterns."
+            }
+        })
+    );
+
+    peer.send_raw(&request[..16_384]);
+    let reply = peer.reply();
+    assert_eq!(reply["id"], 1, "{reply}");
+    assert_eq!(reply["result"]["resultType"], "complete", "{reply}");
+
+    peer.send_raw(b"[1]");
+    let reply = peer.reply();
+    error(&reply, -32600, Value::Null);
+    assert_eq!(reply["error"]["message"], "Invalid Request");
+    peer.assert_success("trellis mcp");
+}
+
+#[test]
 fn exact_frames_split_utf8_crlf_and_eof() {
     let tmp = tempfile::tempdir().unwrap();
     let root = checkout(tmp.path());

@@ -1532,8 +1532,7 @@ impl<W: std::io::Write> Relay<'_, W> {
                 return Ok(());
             }
             wire::Frame::Oversized => {
-                return self
-                    .write(&wire::ProtocolError::new(-32600, serde_json::Value::Null).response());
+                return self.write(&wire::ProtocolError::oversized_request().response());
             }
             wire::Frame::Line(line) => line,
         };
