@@ -6767,6 +6767,42 @@ mod memo_tests {
         }
     }
 
+    /// #2120: the lookup of a dependency's glob can go past the chain bound too, as a private
+    /// glob beside it is read for the dependency's name. Each later read of that glob, here at
+    /// another depth, says so again.
+    #[test]
+    fn a_remembered_dependency_glob_stays_past_the_chain_bound() {
+        let lib = "mod m6 { pub fn item() {} }\nmod m5 { pub use crate::m6::*; }\n\
+             mod m4 { pub use crate::m5::*; }\nmod m3 { pub use crate::m4::*; }\n\
+             mod m2 { pub use crate::m3::*; }\nmod m1 { pub use crate::m2::*; }\n\
+             mod m { use crate::m1::*; pub use serde::*; }\nmod n { pub use crate::m::*; }\n\
+             pub use m::x;\npub use n::y;\n";
+        let answers = same_answers(lib, "");
+        for spelling in ["m::x", "n::y"] {
+            let answer = answer(&answers, spelling);
+            assert!(answer.ends_with(PAST_BOUND), "{answer}");
+        }
+    }
+
+    /// #2120: a glob over a workspace crate or a module that is renamed once or more, when no
+    /// module has any of those names.
+    #[test]
+    fn a_glob_over_renamed_crates_and_modules_is_looked_up() {
+        for origin in ["other", "crate::a::z"] {
+            let answers = same_answers(
+                &format!(
+                    "mod a {{ pub mod z {{ pub fn g() {{}} }} }}\n\
+                     mod one {{ pub use {origin} as o; }}\nmod two {{ pub use crate::one::o as p; }}\n\
+                     mod user {{ use crate::two::p as q; pub use q::*; }}\n\
+                     fn run() {{ user::g(); }}\n"
+                ),
+                "pub fn g() {}\n",
+            );
+            let answer = answer(&answers, "q::*");
+            assert!(answer.contains("native"), "{origin}\n{answer}");
+        }
+    }
+
     /// #2120: globs in blocks, two globs with one name, modules whose globs name each other,
     /// a module imported by `self`, by way of other imports or by a raw name, an enum, a name
     /// only a macro could bring in, and names that are a type in one file and a value in
