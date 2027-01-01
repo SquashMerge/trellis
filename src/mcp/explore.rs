@@ -2,6 +2,7 @@
 pub(super) mod compact;
 mod lookup_failure;
 mod project;
+pub(super) use project::TEXT_PAGE_BYTES;
 mod read;
 mod short;
 mod structure;
@@ -95,6 +96,35 @@ pub(super) fn reader<'a>(
         check()?;
         Ok(answer)
     }))
+}
+
+/// #2104: the whole answer to a call for the first `limit` callers of the declaration `target`,
+/// a syntax ID, as this tool would give it in the same read.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn callers(
+    cx: super::readers::ReadCx<'_>,
+    target: &str,
+    limit: usize,
+    runtime: &crate::daemon::registry::CheckoutRuntime,
+    response: &crate::daemon::registry::CheckoutEvidence,
+    sampled: bool,
+    pin: crate::model::IndexPin,
+    check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
+    #[cfg(feature = "test-support")] hook: Option<&TestHook>,
+) -> anyhow::Result<Value> {
+    let args = json!({"schemaVersion":1,"kind":"symbol","target":target,
+        "aspects":["callers"],"limit":limit});
+    read::attempt(
+        cx,
+        args.as_object().expect("callers arguments"),
+        runtime,
+        response,
+        sampled,
+        pin,
+        check,
+        #[cfg(feature = "test-support")]
+        hook,
+    )
 }
 
 /// The typed answer of an error Explore's resolution or sections end with; any other error, and

@@ -14,6 +14,8 @@ The bullets of the `trellis:tools` block become:
 > - If `.trellis/rules.toml` exists: before finishing a change across directories, read the rules: `target:"."`, `kind:"workspace"`, `aspects:["rules"]`.
 > - The skills `trellis:explore-checkout`, `trellis:impact-analysis`, `trellis:evidence-freshness` and `trellis:propose-rules` have the details.
 
+*Amended by [#2104: a single exact match also lists its first callers](2104-callers-in-search.md).*
+
 Two things leave the block: the overview as the first step, and the sentence about the file-reading tool. The skills keep both.
 
 `docs/mcp-tools.md` and `docs/quickstart.md` no longer tell agents to start every session with the overview. They name it for a repository that the agent doesn't know.

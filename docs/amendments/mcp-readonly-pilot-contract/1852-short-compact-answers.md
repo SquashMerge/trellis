@@ -245,6 +245,8 @@ So #1825's rule that the same call pages the same way in both modes no longer ho
 compact Explore answers. It still does for `detail:"full"`, for every other tool, and for the
 default mode, whose page targets and frames are unchanged.
 
+*Amended by [#2104: a single exact match also lists its first callers](2104-callers-in-search.md).*
+
 ## Catalog
 
 - The description of `trellis_explore` says that a lookup key starts with its file's path, and

@@ -343,7 +343,8 @@ Answer (`structuredContent`, or `content[0].text` with `--text-results`):
         "role": "production",
         "line": 12,
         "endLine": 14,
-        "code": "pub fn verify_token(token: &str) -> bool {\n    !token.is_empty()\n}\n"
+        "code": "pub fn verify_token(token: &str) -> bool {\n    !token.is_empty()\n}\n",
+        "callers": { "omitted": "time" }
       }
     ],
     "note": "Only exact matches. For similar code, use `match:\"meaning\"`. For callers, pass `target` to trellis_explore with `kind:\"symbol\"`, `aspects:[\"callers\"]`.",
@@ -360,6 +361,8 @@ Answer (`structuredContent`, or `content[0].text` with `--text-results`):
 - A hit without `path` or `name` has a key as `target`: the path is the part before the first `::`, the name the part after the last. A `symbolKind` or `role` that a hit leaves out is in `data.defaults`. No other field has a default.
 - `data.exactName`, for an `auto` query of one name, has the `status` `"all"` (every exact match listed), `"more"` (cut by `limit` or response bytes), `"none"` (no declaration has this name, so the hits are ranked by meaning), or `"unknown"` (the `app` scan stopped at 500 names).
 - With one to three exact matches in the page, each hit has its `endLine` and its first whole lines as `code`: up to 600 bytes of JSON text for one hit, 200 each for two or three. `codeCut: true` means that `code` doesn't show the whole declaration, or is left out. It is the indexed text, untrusted repository content; open the file before you change it.
+- If the only exact match is a function, method or constructor, the hit also has `callers`: `rows`, `meta` and `page`, and any `warnings` and `semanticStatus`, as `trellis_explore` answers for `aspects: ["callers"]` with `limit: 8`. `page.total` counts the whole list, and `meta.completeness` is about the whole list too, not only the rows shown. The note says how many rows are shown and whether calls can be missing.
+- `callers` is only `{"omitted": <reason>}` when they can't be shown: `"time"` (reading them took over 2 seconds, or the call's deadline was near, as in the example), `"response_bytes"` (they don't fit into the answer; with `--text-results`, into 9,728 bytes), or the error code of `trellis_explore` (`"bounded_work"`, `"input_bounds_exceeded"`, `"unsupported_encoding"`). Ask `trellis_explore` for them then.
 - Answers ranked by meaning have `data.searchIndex`, how far the ranking could reach, and in each hit `matchedBy` (`"lexical"`, `"vector"` or both).
 - `name` and `line` can be `null`, and a declaration without a stable key has no `label`.
 - With `auto` or `meaning`, `partial` covers the whole searched scope, so one partly measured file is enough to make it `true`.

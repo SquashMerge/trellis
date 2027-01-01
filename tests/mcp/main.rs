@@ -63,6 +63,7 @@ mod reference_paging;
 mod removed_tool_names;
 mod rules_revisions;
 mod rust_module_paths;
+mod search_callers;
 mod sequence_callbacks;
 mod sequence_columns;
 mod sequence_incidental;

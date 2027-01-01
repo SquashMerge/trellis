@@ -1236,7 +1236,7 @@ pub(super) const FULL_FRAME_BYTES: usize = 49_152;
 /// The answer text a compact page grows to for a `--text-results` client (#1852). Such a client
 /// may cut a tool result it shows inline at 10,240 bytes; the rest leaves room for what the
 /// client writes around it.
-pub(super) const TEXT_PAGE_BYTES: usize = 9_728;
+pub(in crate::mcp) const TEXT_PAGE_BYTES: usize = 9_728;
 
 /// #2046: a warning of the whole answer. It isn't one of a section's codes, so it explains no
 /// section's `partial`.

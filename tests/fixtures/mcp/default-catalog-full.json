@@ -1431,6 +1431,7 @@
                     "hits": {
                       "items": {
                         "properties": {
+                          "callers": false,
                           "code": false,
                           "codeCut": false,
                           "endLine": false
@@ -1550,6 +1551,79 @@
                     "additionalProperties": false,
                     "description": "A `symbolKind` or `role` left out is in `defaults`. Without `path` or `name`, `target` is a lookup key that starts with the path and ends with the name.",
                     "properties": {
+                      "callers": {
+                        "additionalProperties": false,
+                        "oneOf": [
+                          {
+                            "properties": {
+                              "omitted": false
+                            },
+                            "required": [
+                              "rows",
+                              "meta",
+                              "page"
+                            ]
+                          },
+                          {
+                            "maxProperties": 1,
+                            "required": [
+                              "omitted"
+                            ]
+                          }
+                        ],
+                        "properties": {
+                          "meta": {
+                            "type": "object"
+                          },
+                          "omitted": {
+                            "enum": [
+                              "time",
+                              "bounded_work",
+                              "input_bounds_exceeded",
+                              "unsupported_encoding",
+                              "response_bytes"
+                            ]
+                          },
+                          "page": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "nextOffset": {
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              },
+                              "offset": {
+                                "$ref": "#/$defs/UInt"
+                              },
+                              "total": {
+                                "$ref": "#/$defs/UInt"
+                              }
+                            },
+                            "required": [
+                              "offset",
+                              "nextOffset",
+                              "total"
+                            ],
+                            "type": "object"
+                          },
+                          "rows": {
+                            "items": {
+                              "type": "object"
+                            },
+                            "maxItems": 8,
+                            "type": "array"
+                          },
+                          "semanticStatus": {
+                            "type": "array"
+                          },
+                          "warnings": {
+                            "type": "array"
+                          }
+                        },
+                        "required": [],
+                        "type": "object"
+                      },
                       "code": {
                         "minLength": 1,
                         "type": "string"
@@ -1686,6 +1760,7 @@
                   "hits": {
                     "items": {
                       "properties": {
+                        "callers": false,
                         "code": false,
                         "codeCut": false,
                         "endLine": false,
