@@ -12,7 +12,7 @@ Trellis runs one background daemon per OS user (`trellis daemon`). That daemon i
 trellis daemon stop
 ```
 
-`trellis daemon stop` waits for accepted indexing or import work to finish and for the old daemon to release its socket and election lock. It can take longer than a minute and has no completion read timeout. If no daemon is running, it succeeds without starting one.
+`trellis daemon stop` cancels indexing, imports and producer runs that are still going, and waits until the daemon has released its socket and election lock. Queued requests stay queued, and a cancelled first index starts again the next time. The command has no timeout. If no daemon is running, it succeeds without starting one.
 
 ## Running `trellis serve`
 

@@ -79,7 +79,7 @@ Open **http://127.0.0.1:8877/**. Paste the token (`cat ~/.trellis-private/token`
 trellis daemon stop
 ```
 
-`trellis daemon stop` waits for accepted indexing or import work to finish and has no completion timeout. For detached `serve` recipes (`nohup setsid` / macOS Python `os.setsid()`), browser token details, and `trellis gc`, see [Daemon, web server, and storage operations](daemon-operations.md).
+`trellis daemon stop` cancels indexing, imports and producer runs that are still going, and waits until the daemon has stopped. Wait for an import first if you want it to finish. For detached `serve` recipes (`nohup setsid` / macOS Python `os.setsid()`), browser token details, and `trellis gc`, see [Daemon, web server, and storage operations](daemon-operations.md).
 
 ## 3. What each view shows
 
@@ -224,7 +224,7 @@ Resident mode supports all four producers (`rust-analyzer`, `pyrefly`, `scip-typ
 
 From 0.2, follow [the steps in the 0.3 release notes](release-notes-0.3.md): most MCP tools have new names.
 
-When a Trellis upgrade creates the index again, as from 0.2.4 to 0.3, type checker evidence is gone until the producers have run again ([#2170](https://github.com/SquashMerge/trellis/issues/2170)). Approved automatic runs start by themselves. Otherwise status, the web app, and MCP report **semantic evidence needs re-import**; run the producer once by hand to clear it. See [Semantic producers: Upgrading Trellis](producers.md#upgrading-trellis).
+When a Trellis upgrade creates the index again, as from 0.2.4 to 0.3, type checker evidence is gone until the producers have run again ([#2170](https://github.com/SquashMerge/trellis/issues/2170)). Automatic runs that are still approved start by themselves. Otherwise status, the web app, and MCP report **semantic evidence needs re-import**; run the producer once by hand to clear it. See [Semantic producers: Upgrading Trellis](producers.md#upgrading-trellis).
 
 ## 6. Architecture rules
 
