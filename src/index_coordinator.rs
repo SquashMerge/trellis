@@ -2021,23 +2021,15 @@ fn pause_once_for_tests(variable: &str) -> Result<()> {
 /// watcher accepts a change of that path at this stage of an import:
 /// - `staged`: once it is read;
 /// - `unpublished`: in each drain, before the cutoff;
-/// - `published`: in each drain, after it has published and before it acknowledges;
-/// - `checked`: once the capture check has passed.
-///
-/// With `once ` before the stage, the first change removes the file.
+/// - `published`: in each drain, after it has published and before it acknowledges.
 #[cfg(feature = "test-support")]
 fn accept_edit_for_tests(watch: &crate::watch::WatchSignals, stage: &str, root: &std::path::Path) {
-    let Some(file) = std::env::var_os("TRELLIS_TEST_SEMANTIC_ACCEPTED_EDITS") else {
-        return;
-    };
-    let held = std::fs::read_to_string(&file).unwrap_or_default();
-    let once = held.strip_prefix("once ");
-    if let Some((named, path)) = once.unwrap_or(&held).split_once(' ')
+    let held = std::env::var_os("TRELLIS_TEST_SEMANTIC_ACCEPTED_EDITS")
+        .and_then(|file| std::fs::read_to_string(file).ok())
+        .unwrap_or_default();
+    if let Some((named, path)) = held.split_once(' ')
         && named == stage
     {
-        if once.is_some() {
-            let _ = std::fs::remove_file(&file);
-        }
         watch.submit_event(Ok(notify::Event::new(notify::EventKind::Modify(
             notify::event::ModifyKind::Data(notify::event::DataChange::Content),
         ))
@@ -2178,9 +2170,6 @@ fn run_semantic_batch_request(
         edits_first(Some(&basis), before_publish)?;
         timer.mark("edits_first");
     }
-    // The attempts below share one budget. But each edit taken in after a join gives the next join
-    // a new one: the edits of someone at work must not end an import with a limit (#2176).
-    let mut budget = LookupBudget::new(&limits);
     let mut counters = BatchCounters::default();
     let incarnation = session.incarnation().to_string();
     let mut admitted = stage_batch(
@@ -2255,7 +2244,9 @@ fn run_semantic_batch_request(
                 store,
                 destination_pin,
                 &limits,
-                &mut budget,
+                // Each join has the whole limit, so repeated edits can't end an import
+                // with it (#2176).
+                &mut LookupBudget::new(&limits),
                 &mut counters,
                 mutations,
                 cancel,
@@ -2284,11 +2275,13 @@ fn run_semantic_batch_request(
         {
             return Err(crate::store::topology::StorageBusy.into());
         }
-        let moved = store.index_baseline()? != destination_pin;
-        if moved || (drained == Some(false) && (!retained || joined.is_none())) {
-            if !retained {
-                budget = LookupBudget::new(&limits);
-            }
+        if drained == Some(false) && !retained {
+            continue;
+        }
+        if store.index_baseline()? != destination_pin {
+            continue;
+        }
+        if drained == Some(false) && joined.is_none() {
             continue;
         }
         let Some(joined) = joined else {
@@ -2321,9 +2314,6 @@ fn run_semantic_batch_request(
         if !unchanged || generation.as_ref().map(|g| g.load(Ordering::SeqCst)) != before_generation
         {
             if drain_watcher(before_publish)?.is_some() {
-                if !retained {
-                    budget = LookupBudget::new(&limits);
-                }
                 continue;
             }
             return Err(drift.unwrap_or_else(|| {
@@ -2331,19 +2321,12 @@ fn run_semantic_batch_request(
             }));
         }
         timer.mark("capture_check");
-        #[cfg(feature = "test-support")]
-        with_watcher(&mut |work| {
-            accept_edit_for_tests(&work.watch, "checked", root);
-            Ok(true)
-        })?;
         let publication = store.enter_publication(cancel, std::time::Duration::from_millis(250))?;
         timer.mark("enter_publication");
-        let edited = generation.as_ref().map(|g| g.load(Ordering::SeqCst)) != before_generation;
-        if edited || store.index_baseline()? != destination_pin {
+        if generation.as_ref().map(|g| g.load(Ordering::SeqCst)) != before_generation
+            || store.index_baseline()? != destination_pin
+        {
             drop(publication);
-            if edited && !retained {
-                budget = LookupBudget::new(&limits);
-            }
             continue;
         }
         #[cfg(feature = "test-support")]

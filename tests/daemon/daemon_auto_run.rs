@@ -576,7 +576,8 @@ async fn undone_edit_waiting_at_the_basis_check_keeps_the_import() {
     });
 }
 
-/// The undone edit arrives while the import's drain captures, too late for that drain.
+/// The undone edit arrives after the capture of the import's drain and before that drain
+/// acknowledges, so it is too late for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn undone_edit_arriving_during_the_drain_keeps_the_import() {
     if !in_own_process("undone_edit_arriving_during_the_drain_keeps_the_import") {

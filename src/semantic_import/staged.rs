@@ -3772,9 +3772,8 @@ fn emit_ledger_diagnostic(ctx: &JoinCtx<'_>, lookup_steps: u64) {
 }
 
 /// Joins an admitted batch against the captured revision and `destination`, writing only
-/// validated rows to the stage's `out_*` tables. The lookup budget and the counters outlive the
-/// call, so a retry after a destination change keeps charging the same budget. Destination
-/// edits apply only when the two revisions differ.
+/// validated rows to the stage's `out_*` tables. The caller reads the lookup budget and the
+/// counters after the call. Destination edits apply only when the two revisions differ.
 #[allow(clippy::too_many_arguments)]
 pub fn join_staged(
     admitted: &mut AdmittedBatch,

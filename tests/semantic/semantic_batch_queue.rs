@@ -594,20 +594,19 @@ fn commit_contention_requeues_the_request_instead_of_rejoining_or_failing() {
         .unwrap();
     let marker = home_marker.path().join("commit-busy.marker");
     // The first COMMIT fails from contention and rolls back; the request is requeued typed
-    // `storage_busy` instead of being re-joined (which would charge the lookup budget again).
-    // This fixture costs 376 lookup steps per join. A limit of 631 admits one join but
-    // not two, so an in-request re-join after the failed COMMIT hits `limit_exceeded`.
-    let world = World::new(
-        four_language_workspace,
-        &[
-            ("TRELLIS_TEST_SEMANTIC_COMMIT_BUSY", marker.as_path()),
-            (
-                "TRELLIS_TEST_SEMANTIC_LIMITS",
-                Path::new(r#"{"lookup_steps":631}"#),
-            ),
-        ],
-    );
+    // `storage_busy` instead of being re-joined, so it is claimed twice.
+    let world = World::new(four_language_workspace, &[]);
     let (descriptor, sha) = four_language_batch(&world);
+    world.stop_daemon();
+    let log = world._temp.path().join("daemon.log");
+    let _daemon = LoggedDaemon::start(
+        &world.home,
+        &log,
+        &[(
+            "TRELLIS_TEST_SEMANTIC_COMMIT_BUSY",
+            marker.to_str().unwrap(),
+        )],
+    );
     let before = world.head();
     let imported = succeeded(&world.import(&descriptor, &sha));
     assert!(marker.exists(), "the COMMIT failed from contention once");
@@ -619,6 +618,9 @@ fn commit_contention_requeues_the_request_instead_of_rejoining_or_failing() {
         queue.iter().all(|row| row.1 == "done" && row.2.is_none()),
         "contention is never a failed request: {queue:?}"
     );
+    let claimed = format!("request_claimed detail=id={}", queue.last().unwrap().0);
+    let log = fs::read_to_string(&log).unwrap();
+    assert_eq!(log.matches(&claimed).count(), 2, "{log}");
     assert_eq!(world.count("SELECT count(*) FROM semantic_raw_batches"), 1);
 }
 
@@ -1676,16 +1678,15 @@ fn watcher_cutoff_edit_after_staging_rejoins_against_new_destination() {
     assert!(queue.iter().all(|row| row.1 == "done" && row.2.is_none()));
 }
 
-/// Each join has to fit the lookup limit, but not both together: an edit after the first one
-/// must not end the import (#2176).
+/// Each join of a request has to fit the lookup limit, but not all of them together (#2176).
 #[test]
-fn a_cutoff_edit_gives_the_rejoin_a_new_lookup_budget() {
+fn each_join_of_a_request_has_its_own_lookup_budget() {
     let marker = Builder::new()
         .prefix("semantic-cutoff-budget-")
         .tempdir_in("/tmp")
         .unwrap();
     let socket = marker.path().join("cutoff.sock");
-    // This fixture costs 355 lookup steps before the late edit and 326 afterwards: 681 together.
+    // An edit after the first join. The fixture costs 355 lookup steps before the late edit and 326 afterwards: 681 together.
     let (world, output, advanced, _, _) = import_with_cutoff_edit(
         &[
             ("TRELLIS_TEST_SEMANTIC_CUTOFF_SOCKET", &socket),
@@ -1707,6 +1708,23 @@ fn a_cutoff_edit_gives_the_rejoin_a_new_lookup_budget() {
     let published: IndexPin =
         serde_json::from_value(imported["publishedRevision"].clone()).unwrap();
     assert!(published.index_revision >= advanced.index_revision + 2);
+    assert_eq!(world.count("SELECT count(*) FROM semantic_raw_batches"), 1);
+
+    // A publication conflict without an edit. Each of the two joins costs 376 steps.
+    let lost = marker.path().join("commit-lost.marker");
+    let world = World::new(
+        four_language_workspace,
+        &[
+            ("TRELLIS_TEST_SEMANTIC_COMMIT_LOST", &lost),
+            (
+                "TRELLIS_TEST_SEMANTIC_LIMITS",
+                Path::new(r#"{"lookup_steps":631}"#),
+            ),
+        ],
+    );
+    let (descriptor, sha) = four_language_batch(&world);
+    succeeded(&world.import(&descriptor, &sha));
+    assert!(lost.exists(), "the first COMMIT was lost");
     assert_eq!(world.count("SELECT count(*) FROM semantic_raw_batches"), 1);
 
     // One join alone over the limit still ends the import.
