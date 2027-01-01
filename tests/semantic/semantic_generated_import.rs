@@ -1314,7 +1314,9 @@ fn generated_import_interrupted_after_its_join_is_joined_again_with_a_new_budget
     let cases = [
         // The capture check finds the touched file.
         ("TRELLIS_TEST_SEMANTIC_CAPTURE_SOCKET", true, None),
-        // The drain publishes the touched file at a new pin, but another change overtakes it.
+        // The drain publishes the touched file at a new pin.
+        (joined, true, None),
+        // It does too, but another change overtakes it.
         (joined, true, Some("once published rust/u00000.rs")),
         // The last check before the publication finds the change.
         (joined, false, Some("once checked rust/u00000.rs")),

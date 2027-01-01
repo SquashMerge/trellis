@@ -2178,10 +2178,8 @@ fn run_semantic_batch_request(
         edits_first(Some(&basis), before_publish)?;
         timer.mark("edits_first");
     }
-    // One budget serves every attempt below, so a destination change cannot spend it twice. Only
-    // a join that an edit interrupted starts anew, as it did when the request was claimed again:
-    // the edits of someone at work must not end an import with a limit (#2176). That includes an
-    // edit that a check before the publication finds, also if the next drain then moves the head.
+    // The attempts below share one budget. But each edit taken in after a join gives the next join
+    // a new one: the edits of someone at work must not end an import with a limit (#2176).
     let mut budget = LookupBudget::new(&limits);
     let mut counters = BatchCounters::default();
     let incarnation = session.incarnation().to_string();
@@ -2286,14 +2284,11 @@ fn run_semantic_batch_request(
         {
             return Err(crate::store::topology::StorageBusy.into());
         }
-        if drained == Some(false) && !retained {
-            budget = LookupBudget::new(&limits);
-            continue;
-        }
-        if store.index_baseline()? != destination_pin {
-            continue;
-        }
-        if drained == Some(false) && joined.is_none() {
+        let moved = store.index_baseline()? != destination_pin;
+        if moved || (drained == Some(false) && (!retained || joined.is_none())) {
+            if !retained {
+                budget = LookupBudget::new(&limits);
+            }
             continue;
         }
         let Some(joined) = joined else {

@@ -1676,15 +1676,16 @@ fn watcher_cutoff_edit_after_staging_rejoins_against_new_destination() {
     assert!(queue.iter().all(|row| row.1 == "done" && row.2.is_none()));
 }
 
+/// Each join has to fit the lookup limit, but not both together: an edit after the first one
+/// must not end the import (#2176).
 #[test]
-fn lookup_budget_spans_the_rejoin_after_a_cutoff_edit() {
+fn a_cutoff_edit_gives_the_rejoin_a_new_lookup_budget() {
     let marker = Builder::new()
         .prefix("semantic-cutoff-budget-")
         .tempdir_in("/tmp")
         .unwrap();
     let socket = marker.path().join("cutoff.sock");
-    // This fixture costs 355 lookup steps before the late edit and 326 afterwards. The
-    // limit admits either join alone, but not their cumulative in-request work (681).
+    // This fixture costs 355 lookup steps before the late edit and 326 afterwards: 681 together.
     let (world, output, advanced, _, _) = import_with_cutoff_edit(
         &[
             ("TRELLIS_TEST_SEMANTIC_CUTOFF_SOCKET", &socket),
@@ -1702,6 +1703,22 @@ fn lookup_budget_spans_the_rejoin_after_a_cutoff_edit() {
             .unwrap();
         },
     );
+    let imported = succeeded(&output);
+    let published: IndexPin =
+        serde_json::from_value(imported["publishedRevision"].clone()).unwrap();
+    assert!(published.index_revision >= advanced.index_revision + 2);
+    assert_eq!(world.count("SELECT count(*) FROM semantic_raw_batches"), 1);
+
+    // One join alone over the limit still ends the import.
+    let world = World::new(
+        four_language_workspace,
+        &[(
+            "TRELLIS_TEST_SEMANTIC_LIMITS",
+            Path::new(r#"{"lookup_steps":200}"#),
+        )],
+    );
+    let (descriptor, sha) = four_language_batch(&world);
+    let output = world.import(&descriptor, &sha);
     assert!(!output.status.success());
     let row = world.queue().pop().unwrap();
     assert_eq!(row.1, "failed");
@@ -1711,11 +1728,6 @@ fn lookup_budget_spans_the_rejoin_after_a_cutoff_edit() {
         &output.stderr,
     );
     assert_eq!(world.count("SELECT count(*) FROM semantic_raw_batches"), 0);
-    // The request can fail on a watcher generation change before the watcher has published the
-    // late edit; the watcher publishes it afterwards, and the durable head shows when it has.
-    trellis::testing::wait_until("late edit published by the watcher", || {
-        world.head().index_revision > advanced.index_revision
-    });
 }
 
 #[test]
