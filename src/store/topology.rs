@@ -450,10 +450,7 @@ impl WorkspaceIdentity {
     /// fsyncing the marker. A missing marker means no published workspace.
     pub fn attach_existing_marker_readonly(mut self) -> Result<Self> {
         if let Some(git) = &self.git_dir {
-            ensure!(
-                metadata(git)?.uid() == owner() && metadata(git)?.is_dir(),
-                "unsafe Git directory"
-            );
+            check_marker_git_dir(git)?;
             let path = git.join("trellis/workspace-id");
             let marker = read_marker_readonly(&path).map_err(|error| {
                 if error
@@ -778,9 +775,36 @@ fn parse_git_pointer(path: &Path) -> Result<PathBuf> {
         );
     }
     let m = metadata(&normalized)?;
-    ensure!(m.is_dir() && m.uid() == owner(), "unsafe Git directory");
+    check_git_dir_type(&normalized, &m)?;
+    check_git_dir_owner(&normalized, m.uid(), owner())?;
     Ok(normalized)
 }
+
+fn check_marker_git_dir(path: &Path) -> Result<()> {
+    check_git_dir_owner(path, metadata(path)?.uid(), owner())?;
+    check_git_dir_type(path, &metadata(path)?)
+}
+
+fn check_git_dir_type(path: &Path, metadata: &fs::Metadata) -> Result<()> {
+    ensure!(
+        metadata.is_dir(),
+        "unsafe Git directory: {} is not a directory",
+        path.display()
+    );
+    Ok(())
+}
+
+fn check_git_dir_owner(path: &Path, owner_uid: u32, current_uid: u32) -> Result<()> {
+    ensure!(
+        owner_uid == current_uid,
+        "unsafe Git directory: {} is owned by UID {owner_uid}, but Trellis's effective UID is \
+         {current_uid}; run Trellis as the directory owner or correct the directory's ownership \
+         if appropriate",
+        path.display()
+    );
+    Ok(())
+}
+
 /// Stages exposed only to integration fixtures; no production behavior depends on a hook.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarkerStage {
@@ -884,10 +908,7 @@ fn durable_marker(
     private_file(path, file).context("workspace_id_not_durable")
 }
 fn marker_at(git: &Path, hook: &mut impl FnMut(MarkerStage) -> Result<()>) -> Result<Uuid> {
-    ensure!(
-        metadata(git)?.uid() == owner() && metadata(git)?.is_dir(),
-        "unsafe Git directory"
-    );
+    check_marker_git_dir(git)?;
     let trellis = git.join("trellis");
     make_private(&trellis)?;
     let path = trellis.join("workspace-id");
@@ -2102,6 +2123,56 @@ pub fn assert_topology_fixture(store: &crate::store::Store, state: &Path) {
         UseGuard::acquire_existing(&roots.index_use_lock(&identity), false, false).unwrap();
     assert!(UseGuard::acquire_existing(&roots.index_use_lock(&identity), true, true).is_err());
     drop(shared);
+}
+
+#[cfg(test)]
+mod git_directory_tests {
+    use super::*;
+
+    #[test]
+    fn ownership_mismatch_names_path_uids_and_remedy() {
+        let path = Path::new("/checkout/.git");
+        let error = check_git_dir_owner(path, 1234, 5678).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsafe Git directory: /checkout/.git is owned by UID 1234, but Trellis's effective \
+             UID is 5678; run Trellis as the directory owner or correct the directory's ownership \
+             if appropriate"
+        );
+        assert!(check_git_dir_owner(path, 1234, 1234).is_ok());
+    }
+
+    #[test]
+    fn git_directory_checks_name_non_directory_target() {
+        let checkout = tempfile::tempdir().unwrap();
+        let root = checkout.path().canonicalize().unwrap();
+        let git = root.join("git-dir");
+        fs::create_dir(&git).unwrap();
+        fs::write(root.join(".git"), "gitdir: git-dir\n").unwrap();
+        let identity = WorkspaceIdentity::discover_unattached(Some(&root), &root).unwrap();
+
+        fs::remove_dir(&git).unwrap();
+        File::create(&git).unwrap();
+
+        let expected = format!("unsafe Git directory: {} is not a directory", git.display());
+        assert_eq!(
+            WorkspaceIdentity::discover_unattached(Some(&root), &root)
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+        assert_eq!(
+            identity
+                .attach_existing_marker_readonly()
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+        assert_eq!(
+            marker_at(&git, &mut |_| Ok(())).unwrap_err().to_string(),
+            expected
+        );
+    }
 }
 
 #[cfg(test)]
