@@ -482,7 +482,13 @@ mod tests {
             let mut rows = statement.query([&invalid]).unwrap();
             let row = rows.next().unwrap().unwrap();
             let mut reservation = denied.reserve(0).unwrap();
-            decode_reserved_claim(row, &denied, &mut reservation).unwrap_err()
+            decode_reserved_claim(
+                row,
+                &denied,
+                &mut reservation,
+                &mut denied.reserve(0).unwrap(),
+            )
+            .unwrap_err()
         };
         assert!(
             matches!(error.downcast_ref::<ScipCaptureError>(),Some(ScipCaptureError::LimitExceeded(name)) if name == "unit expansion")
@@ -493,18 +499,42 @@ mod tests {
             let mut rows = statement.query([&invalid]).unwrap();
             let row = rows.next().unwrap().unwrap();
             let mut reservation = allowed.reserve(0).unwrap();
-            let error = decode_reserved_claim(row, &allowed, &mut reservation).unwrap_err();
+            let error = decode_reserved_claim(
+                row,
+                &allowed,
+                &mut reservation,
+                &mut allowed.reserve(0).unwrap(),
+            )
+            .unwrap_err();
             assert!(error.downcast_ref::<ScipCaptureError>().is_none());
         }
         {
             let mut rows = statement.query([canonical.as_slice()]).unwrap();
             let row = rows.next().unwrap().unwrap();
             let mut reservation = allowed.reserve(0).unwrap();
-            let claim = decode_reserved_claim(row, &allowed, &mut reservation).unwrap();
+            let claim = decode_reserved_claim(
+                row,
+                &allowed,
+                &mut reservation,
+                &mut allowed.reserve(0).unwrap(),
+            )
+            .unwrap();
             assert_eq!(claim.envelope.record_kind, "symbolInformation");
             assert_eq!(claim.envelope.raw["kind"], 17);
         }
         drop(allowed.reserve(limit).unwrap());
+        // #1747: an empty slot of the claim list pays for the claim's own slot from the start.
+        let slot = size_of::<CapturedClaim>() as u64;
+        for (limit, fits) in [(limit, true), (limit - 1, false)] {
+            let budget = LiveBudget::new(limit);
+            let mut rows = statement.query([canonical.as_slice()]).unwrap();
+            let row = rows.next().unwrap().unwrap();
+            let mut reservation = budget.reserve(0).unwrap();
+            let mut spare = budget.reserve(slot).unwrap();
+            let claim = decode_reserved_claim(row, &budget, &mut reservation, &mut spare);
+            assert_eq!(claim.is_ok(), fits);
+            assert_eq!(spare.bytes(), 0);
+        }
     }
     /// Canonical claims of the shapes rust-analyzer produces, as staging stores them.
     fn rust_analyzer_claims() -> Vec<Vec<u8>> {

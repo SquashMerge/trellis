@@ -50,7 +50,7 @@ fn production_limits_match_approved_policy() {
     assert_eq!(external_symbols, 10_000);
     assert_eq!(signature_occurrences, 10_000);
     assert_eq!(message_depth, 16);
-    assert_eq!(relationships_per_artifact, 20_000);
+    assert_eq!(relationships_per_artifact, 4_000_000);
     assert_eq!(staged_rows, 8_000_000);
     assert_eq!(output_bytes, 8 * GIB);
     assert_eq!(lookup_steps, 100_000_000);

@@ -64,20 +64,11 @@ pub(super) fn method_target_owner_matches<S: JoinStore, I: DocumentJoinState>(
             && method.ancestors.last() == Some(&owner.key)
             && owner.range.start <= method.range.start
             && method.range.end <= owner.range.end
+            && index
+                .single_type_use(&owner.document, name.start, name.end)?
+                .is_some_and(|key| key.strip_suffix('#') == Some(owner_symbol))
         {
-            let mut keys_operation = store.operation()?;
-            store.reserve_operation(&mut keys_operation, || {
-                index.type_uses_clone_bytes(&owner.document, name.start, name.end)
-            })?;
-            let keys = index.type_uses(&owner.document, name.start, name.end)?;
-            if keys.len() == 1
-                && keys
-                    .iter()
-                    .next()
-                    .is_some_and(|key| key.strip_suffix('#') == Some(owner_symbol))
-            {
-                matching += 1;
-            }
+            matching += 1;
         }
     }
     Ok(matching == 1)
@@ -129,6 +120,8 @@ pub(super) fn discover_relationship_claims<S: JoinStore, I: DocumentJoinState>(
         if claim.envelope.record_kind != "relationship" {
             continue;
         }
+        // A step and a check for a stop for each, in every language (#1747).
+        store.charge(1)?;
         let (language, path) = (&claim.language, &claim.envelope.relative_path);
         let source = claim.envelope.raw["sourceSymbol"].as_str();
         let target = claim.envelope.raw["targetSymbol"].as_str();
@@ -189,13 +182,10 @@ pub(super) fn emit_type_relationships<S: JoinStore, I: DocumentJoinState, K: Joi
             continue;
         };
         let java_bases = java_base_ranges(store, doc, &bases, &mut relationship_operation)?;
-        store.reserve_operation(&mut relationship_operation, || {
-            index.relationships_clone_bytes(&doc.language, &doc.path)
-        })?;
-        let document_relationships = index.relationships(&doc.language, &doc.path)?;
         emit_base_relationships(store, index, out, doc, bases)?;
         if doc.language == "java" {
-            emit_java_overrides(store, index, out, doc, &document_relationships, &java_bases)?;
+            let document_relationships = index.relationships(&doc.language, &doc.path)?;
+            emit_java_overrides(store, index, out, doc, document_relationships, &java_bases)?;
             emit_java_enum_extends(
                 store,
                 index,
@@ -203,7 +193,7 @@ pub(super) fn emit_type_relationships<S: JoinStore, I: DocumentJoinState, K: Joi
                 doc,
                 bytes,
                 revision_id,
-                &document_relationships,
+                document_relationships,
             )?;
         }
     }
@@ -498,6 +488,8 @@ fn emit_java_overrides<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
     java_bases: &BTreeMap<(usize, usize), native::Range>,
 ) -> Result<()> {
     for claim in document_relationships {
+        // A step and a check for a stop on every path (#1747).
+        store.charge(1)?;
         let mut operation = store.operation()?;
         let (Some(source_symbol), Some(target_symbol)) = (
             claim.source_symbol.as_deref(),
@@ -533,11 +525,8 @@ fn emit_java_overrides<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
             continue;
         }
         let target_method = target_methods.first();
-        let base_uses =
-            direct_base_uses(store, index, doc, source_method, java_bases, &mut operation)?;
-        let direct_base = (base_uses.len() == 1)
-            .then(|| base_uses.iter().next())
-            .flatten();
+        let direct_base =
+            direct_base_use(store, index, doc, source_method, java_bases, &mut operation)?;
         let target_owner_key = target_symbol.rsplit_once('#').map(|(owner, _)| owner);
         let direct_owner = direct_base.and_then(|base| base.strip_suffix('#'));
         let method_descriptor_matches =
@@ -587,16 +576,16 @@ fn emit_java_overrides<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
     Ok(())
 }
 
-/// The symbols used at the direct base of the one type that owns `source_method`; empty when
-/// that owner or its base is not exact.
-fn direct_base_uses<S: JoinStore, I: DocumentJoinState>(
+/// The one symbol used at the direct base of the one type that owns `source_method`; `None`
+/// when that owner, its base or the symbol is not exact.
+fn direct_base_use<'i, S: JoinStore, I: DocumentJoinState>(
     store: &S,
-    index: &I,
+    index: &'i I,
     doc: &native::DocumentKey,
     source_method: &MethodSummary,
     java_bases: &BTreeMap<(usize, usize), native::Range>,
     operation: &mut S::Operation,
-) -> Result<BTreeSet<String>> {
+) -> Result<Option<&'i str>> {
     let source_owner = source_method.ancestors.last();
     let owner_bytes = source_owner
         .map(|key| reserved_key_bytes(store, key, operation))
@@ -606,6 +595,8 @@ fn direct_base_uses<S: JoinStore, I: DocumentJoinState>(
         .map(|key| store.declarations_with_key(doc, key, operation))
         .transpose()?;
     let mut owner_declarations = owner_rows.unwrap_or_default();
+    // Read again for every relationship of the method, however many share the key (#1747).
+    store.charge(owner_declarations.len())?;
     owner_declarations.retain(|d| {
         *d.document == *doc
             && d.kind == "type"
@@ -613,20 +604,17 @@ fn direct_base_uses<S: JoinStore, I: DocumentJoinState>(
             && d.range.start <= source_method.range.start
             && source_method.range.end <= d.range.end
     });
-    let base_uses = match (owner_declarations.len() == 1)
-        .then(|| &owner_declarations[0])
-        .and_then(|owner| owner.name_range.as_ref())
+    let [owner] = owner_declarations.as_slice() else {
+        return Ok(None);
+    };
+    match owner
+        .name_range
+        .as_ref()
         .and_then(|r| java_bases.get(&(r.start, r.end)))
     {
-        Some(range) => {
-            store.reserve_operation(operation, || {
-                index.type_uses_clone_bytes(doc, range.start, range.end)
-            })?;
-            index.type_uses(doc, range.start, range.end)?
-        }
-        None => BTreeSet::new(),
-    };
-    Ok(base_uses)
+        Some(range) => index.single_type_use(doc, range.start, range.end),
+        None => Ok(None),
+    }
 }
 
 /// The overridden method's target: its one declaration, or an external symbol when no
@@ -676,20 +664,42 @@ fn emit_java_enum_extends<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
     document_relationships: &[RelationshipRow],
 ) -> Result<()> {
     let mut operation = store.operation()?;
+    // The document's relationships to `Enum`, by source symbol and in their order: read once,
+    // not once for each enum (#1747).
+    let bases = || {
+        document_relationships.iter().filter(|claim| {
+            claim.source_symbol.is_some()
+                && claim
+                    .target_symbol
+                    .as_deref()
+                    .is_some_and(|symbol| symbol.ends_with("java/lang/Enum#"))
+        })
+    };
+    store.charge(document_relationships.len())?;
+    let count = bases().count();
+    // The list, and as much again for the stable sort.
+    store.reserve_operation(&mut operation, || {
+        Ok((2 * count * std::mem::size_of::<&RelationshipRow>()) as u64)
+    })?;
+    let mut enum_bases = Vec::with_capacity(count);
+    enum_bases.extend(bases());
+    enum_bases.sort_by_key(|claim| claim.source_symbol.as_deref());
     let document_types: Vec<_> = store
         .document_declarations(doc, &mut operation)?
         .into_iter()
         .filter(|d| d.kind == "type")
         .collect();
+    let Ok(source) = std::str::from_utf8(bytes) else {
+        return Ok(());
+    };
     for declaration in document_types.iter().filter(|d| {
-        std::str::from_utf8(bytes).ok().is_some_and(|source| {
-            d.name_range
-                .as_ref()
-                .and_then(|r| source.get(..r.start))
-                .and_then(|prefix| prefix.rsplit(['{', '}', ';']).next())
-                .is_some_and(|prefix| prefix.split_whitespace().last() == Some("enum"))
-        })
+        d.name_range
+            .as_ref()
+            .and_then(|r| source.get(..r.start))
+            .and_then(|prefix| prefix.rsplit(['{', '}', ';']).next())
+            .is_some_and(|prefix| prefix.split_whitespace().last() == Some("enum"))
     }) {
+        store.charge(1)?;
         let mut enum_operation = store.operation()?;
         let Some(name) = &declaration.name_range else {
             continue;
@@ -708,12 +718,13 @@ fn emit_java_enum_extends<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
         {
             continue;
         }
-        for claim in document_relationships.iter().filter(|c| {
-            c.source_symbol.as_deref() == Some(source_symbol.as_str())
-                && c.target_symbol
-                    .as_deref()
-                    .is_some_and(|s| s.ends_with("java/lang/Enum#"))
-        }) {
+        let source_symbol = Some(source_symbol.as_str());
+        let first =
+            enum_bases.partition_point(|claim| claim.source_symbol.as_deref() < source_symbol);
+        for claim in enum_bases[first..]
+            .iter()
+            .take_while(|claim| claim.source_symbol.as_deref() == source_symbol)
+        {
             let key = claim.target_symbol.as_deref().unwrap();
             let mut output_operation = store.operation()?;
             store.reserve_operation(&mut output_operation, || {

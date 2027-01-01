@@ -1888,6 +1888,41 @@ fn over_symbol_cap_document_is_excluded_and_the_rest_imports() {
     assert!(claims_of(&both, "src/B.js").is_empty());
 }
 
+/// #1747: the relationships of one symbol are still limited to 20,000, not those of a whole
+/// output. Over it, only the symbol's document is excluded. An external symbol belongs to no
+/// document, so it refuses the artifact.
+#[test]
+fn relationships_are_limited_for_each_symbol() {
+    let related = |symbol: &str, count: usize| {
+        let relationships = (0..count).flat_map(|n| {
+            let target = message(1, format!("T{n}#").as_bytes());
+            message(4, &[target, vec![0x18, 1]].concat())
+        });
+        let mut fields = [message(1, symbol.as_bytes()), vec![0x28, 17]].concat();
+        fields.extend(relationships);
+        message(3, &fields)
+    };
+    let decode = |b: &[Vec<u8>], extra: &[Vec<u8>]| {
+        decode_two(&two_documents(b, extra), &BatchLimits::PRODUCTION)
+    };
+    let most = decode(&[related("H#", 20_000), related("I#", 1)], &[]).unwrap();
+    assert!(most.capped_documents.is_empty());
+    let relationships = claims_of(&most, "src/B.js")
+        .into_iter()
+        .filter(|claim| claim.envelope.record_kind == "relationship");
+    assert_eq!(relationships.count(), 20_001);
+
+    let over = decode(&[related("H#", 20_001)], &[]).unwrap();
+    assert_eq!(over.capped_documents, excluded_b());
+    assert!(claims_of(&over, "src/B.js").is_empty());
+    assert_eq!(claims_of(&over, "src/A.js").len(), 4);
+
+    assert_eq!(
+        decode(&b_fields(), &[related("ext#", 20_001)]).unwrap_err(),
+        limit("repeated field")
+    );
+}
+
 /// Owner ruling 2026-11-03 (#652): a document with a reversed range and an empty
 /// non-marker range is admitted with no claims under `invalid_range`; the other document's
 /// claims are unchanged. Over the symbol cap too, the range reason wins.

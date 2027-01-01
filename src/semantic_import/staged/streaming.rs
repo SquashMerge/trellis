@@ -26,14 +26,17 @@ fn eligible(sql: &str, owner: &str, filtered: bool) -> String {
     }
 }
 
+/// Whether a row counts, as a column: a lookup charges the rows it leaves out too (#1747).
+fn counts(owner: &str, filtered: bool) -> String {
+    eligible("1", owner, filtered)
+}
+
 fn definitions_sql(filtered: bool) -> String {
-    eligible(
-        &format!(
-            "SELECT s.language, s.path, g.syntax_id FROM g_definitions g JOIN sources s ON s.ord=g.owner_doc \
-             WHERE g.side=?1 AND g.symbol=?2 AND g.local_doc={LOCAL_DOC} AND g.common_compatible=1"
-        ),
-        "g.owner_doc",
-        filtered,
+    format!(
+        "SELECT s.language, s.path, g.syntax_id, g.common_compatible=1 AND {} \
+         FROM g_definitions g JOIN sources s ON s.ord=g.owner_doc \
+         WHERE g.side=?1 AND g.symbol=?2 AND g.local_doc={LOCAL_DOC}",
+        counts("g.owner_doc", filtered)
     )
 }
 
@@ -58,14 +61,9 @@ fn methods_sql(target: bool, filtered: bool) -> String {
         "owner_doc=(SELECT ord FROM sources WHERE language=?3 AND path=?4)".to_owned()
     };
     format!(
-        "{} ORDER BY ord",
-        eligible(
-            &format!(
-                "SELECT body,body_bytes,decoded_bytes FROM g_methods WHERE side=?1 AND symbol=?2 AND {key}"
-            ),
-            "owner_doc",
-            filtered,
-        )
+        "SELECT body,body_bytes,decoded_bytes,{} FROM g_methods \
+         WHERE side=?1 AND symbol=?2 AND {key} ORDER BY ord",
+        counts("owner_doc", filtered)
     )
 }
 
@@ -188,7 +186,8 @@ impl<'a> CompletedGlobal<'a> {
         Self::new(self.ctx, self.side, true, &self.source_set_id)
     }
 
-    /// One query over the matching methods; each row is charged and admitted before decode.
+    /// One query over the matching methods, up to the second that counts; each row is charged,
+    /// a long one by its size, and admitted before decode.
     fn methods(
         &self,
         document: &native::DocumentKey,
@@ -209,7 +208,13 @@ impl<'a> CompletedGlobal<'a> {
         reserve(std::mem::size_of::<Vec<MethodSummary>>() as u64)?;
         while let Some(row) = rows.next()? {
             self.ctx.charge(1)?;
+            self.ctx.check_cancel()?;
+            // SQLite reads the body of a row that doesn't count, too.
             let body_bytes = u64::try_from(row.get::<_, i64>(1)?)?;
+            self.ctx.charge(usize::try_from(body_bytes / 1024)?)?;
+            if !row.get::<_, bool>(3)? {
+                continue;
+            }
             let decoded = u64::try_from(row.get::<_, i64>(2)?)?
                 .checked_sub(std::mem::size_of::<MethodSummary>() as u64)
                 .context("corrupt staged method size")?;
@@ -228,6 +233,9 @@ impl<'a> CompletedGlobal<'a> {
                 let _scratch = self.ctx.live.reserve(scratch)?;
                 Ok(serde_json::from_slice(row.get_ref(0)?.as_bytes()?)?)
             })?;
+            if result.len() == 2 {
+                break;
+            }
         }
         Ok(result)
     }
@@ -255,6 +263,10 @@ impl GlobalJoinReads for CompletedGlobal<'_> {
         reserve(std::mem::size_of::<Vec<(native::DocumentKey, String)>>() as u64)?;
         while let Some(row) = rows.next()? {
             self.ctx.charge(1)?;
+            self.ctx.check_cancel()?;
+            if !row.get::<_, bool>(3)? {
+                continue;
+            }
             let bytes = sizes::sum(&[
                 self.source_set_id.len() as u64,
                 row.get_ref(0)?.as_str()?.len() as u64,
@@ -758,6 +770,42 @@ pub(super) fn append_reserved_with<T>(
     Ok(())
 }
 
+/// Charges a row of `bytes`, its own slot included, before the row is made. An empty slot of
+/// `spare` pays for that slot, so no slot is charged twice, not even for a moment.
+pub(super) fn charge_row<T>(
+    bytes: u64,
+    retained: &mut Reservation,
+    spare: &mut Reservation,
+) -> Result<()> {
+    let slot = spare.bytes().min(std::mem::size_of::<T>() as u64);
+    spare.transfer_to(retained, slot)?;
+    retained.grow(bytes - slot)
+}
+
+/// Pushes a row that [`charge_row`] charged. The buffer grows by an eighth, because a
+/// file can have hundreds of thousands of claims (#1747), and `spare` holds exactly its empty
+/// slots. The old buffer is charged too while the rows move.
+pub(super) fn push_charged<T>(
+    rows: &mut Vec<T>,
+    row: T,
+    spare: &mut Reservation,
+    live: &Rc<LiveBudget>,
+) -> Result<()> {
+    let slots = |count: usize| {
+        (count as u64)
+            .checked_mul(std::mem::size_of::<T>() as u64)
+            .ok_or_else(|| ScipCaptureError::LimitExceeded("unit expansion".into()))
+    };
+    if rows.len() == rows.capacity() {
+        let more = (rows.len() / 8).max(1);
+        let _old_buffer = live.reserve(slots(rows.capacity())?)?;
+        spare.grow(slots(more - 1)?)?;
+        rows.reserve_exact(more);
+    }
+    rows.push(row);
+    Ok(())
+}
+
 struct DocumentIndex<'g, 'a> {
     global: &'g CompletedGlobal<'a>,
     document: native::DocumentKey,
@@ -841,7 +889,10 @@ impl GlobalJoinReads for DocumentIndex<'_, '_> {
         reserve: RowReserve<'_>,
     ) -> Result<Vec<(native::DocumentKey, String)>> {
         if let Some(rows) = self.reads.borrow().declarations.get(key) {
-            // The caller's copy is admitted exactly as a fetched result would be.
+            // The caller's copy is counted and admitted as a fetched result's rows would be
+            // (#1747).
+            self.global.ctx.charge(rows.len())?;
+            self.global.ctx.check_cancel()?;
             reserve(sizes::sum(&[
                 std::mem::size_of::<Vec<(native::DocumentKey, String)>>() as u64,
                 (rows.len() as u64)
@@ -898,6 +949,8 @@ impl GlobalJoinReads for DocumentIndex<'_, '_> {
     }
     fn defining_targets(&self, symbol: &str) -> Result<Vec<ClaimTarget>> {
         if let Some(found) = self.reads.borrow().targets.get(symbol) {
+            self.global.ctx.charge(found.len())?;
+            self.global.ctx.check_cancel()?;
             return Ok(found.clone());
         }
         let found = self.global.defining_targets(symbol)?;
@@ -1009,6 +1062,20 @@ impl DocumentJoinState for DocumentIndex<'_, '_> {
         crate::semantic_import::work::note_copied_symbols(symbols.len());
         Ok(symbols)
     }
+    fn single_type_use(
+        &self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
+    ) -> Result<Option<&str>> {
+        self.check_document(&document.language, &document.path)?;
+        Ok(self
+            .type_uses
+            .get(&(start, end))
+            .filter(|symbols| symbols.len() == 1)
+            .and_then(|symbols| symbols.first())
+            .map(String::as_str))
+    }
     fn only_type_use(
         &self,
         document: &native::DocumentKey,
@@ -1071,16 +1138,9 @@ impl DocumentJoinState for DocumentIndex<'_, '_> {
         let payload = sizes::relationship(&row)? - std::mem::size_of::<RelationshipRow>() as u64;
         append_reserved(&mut self.relationships, row, payload, &mut self.retained)
     }
-    fn relationships_clone_bytes(&self, language: &str, path: &str) -> Result<u64> {
+    fn relationships(&self, language: &str, path: &str) -> Result<&[RelationshipRow]> {
         self.check_document(language, path)?;
-        self.relationships.iter().try_fold(
-            std::mem::size_of::<Vec<RelationshipRow>>() as u64,
-            |total, row| sizes::sum(&[total, sizes::relationship(row)?]),
-        )
-    }
-    fn relationships(&self, language: &str, path: &str) -> Result<Vec<RelationshipRow>> {
-        self.check_document(language, path)?;
-        Ok(self.relationships.clone())
+        Ok(&self.relationships)
     }
     fn put_relationship_endpoint(
         &mut self,
@@ -1130,17 +1190,19 @@ impl DocumentJoinState for DocumentIndex<'_, '_> {
         target: &str,
     ) -> Result<u64> {
         self.check_document(language, path)?;
-        self.endpoints
+        let ordinals = self
+            .endpoints
             .get(source)
-            .and_then(|targets| targets.get(target))
-            .into_iter()
-            .flatten()
-            .try_fold(
-                std::mem::size_of::<Vec<RelationshipRow>>() as u64,
-                |total, ordinal| {
-                    sizes::sum(&[total, sizes::relationship(&self.relationships[*ordinal])?])
-                },
-            )
+            .and_then(|targets| targets.get(target));
+        // Counted before they are sized and copied (#1747).
+        self.global.ctx.charge(ordinals.map_or(0, Vec::len))?;
+        self.global.ctx.check_cancel()?;
+        ordinals.into_iter().flatten().try_fold(
+            std::mem::size_of::<Vec<RelationshipRow>>() as u64,
+            |total, ordinal| {
+                sizes::sum(&[total, sizes::relationship(&self.relationships[*ordinal])?])
+            },
+        )
     }
     fn relationship_endpoints(
         &self,
@@ -1870,6 +1932,12 @@ mod reservation_tests {
             )
             .unwrap();
         }
+        // More than one is never told apart, so a third is neither read nor charged (#1747).
+        conn.execute(
+            "INSERT INTO g_methods VALUES(2,0,'pkg Té#',-1,0,'not read',8,8)",
+            [],
+        )
+        .unwrap();
         let ctx = row_context(&conn, BatchLimits::PRODUCTION);
         let global = local_global(&ctx);
         let document = first.method.document.clone();
@@ -2088,14 +2156,18 @@ mod reservation_tests {
                 .target_methods(&document, "pkg S#", &mut |_| Ok(()))
                 .unwrap()
                 .len(),
-            3
+            2,
+            "no more than two are read"
         );
+        let before = ctx.budget.borrow().used();
         assert_eq!(
             view.target_methods(&document, "pkg S#", &mut |_| Ok(()))
                 .unwrap()
                 .len(),
             1
         );
+        // The query and the three rows, two of them left out (#1747).
+        assert_eq!(ctx.budget.borrow().used() - before, 4);
         // Presence is the claims' own: all of them captured, the eligible ones in the view.
         assert_eq!(captured.presence("pkg D#", None).unwrap(), (true, true));
         assert_eq!(view.presence("pkg D#", None).unwrap(), (false, false));
@@ -2122,6 +2194,43 @@ mod reservation_tests {
             source_set_id: "source".into(),
             _source_reservation: ctx.live.reserve(0).unwrap(),
         }
+    }
+
+    /// #1747: the claims of a direct base's two endpoints count before they are copied.
+    #[test]
+    fn relationship_endpoints_count_before_they_are_copied() {
+        let conn = Connection::open_in_memory().unwrap();
+        let ctx = row_context(&conn, BatchLimits::PRODUCTION);
+        let global = local_global(&ctx);
+        let document = native::DocumentKey {
+            source_set_id: "source".into(),
+            language: "typescript".into(),
+            path: "a.ts".into(),
+        };
+        let mut index = DocumentIndex::new(&global, &document).unwrap();
+        for claim in 0..5 {
+            let row = RelationshipRow {
+                proof_id: format!("p{claim}"),
+                source_symbol: Some("s".into()),
+                target_symbol: Some("t".into()),
+            };
+            index
+                .put_relationship("typescript", "a.ts", row.clone())
+                .unwrap();
+            index
+                .put_relationship_endpoint("typescript", "a.ts", "s", "t", &row)
+                .unwrap();
+        }
+        let size = || index.relationship_endpoints_clone_bytes("typescript", "a.ts", "s", "t");
+        let before = ctx.budget.borrow().used();
+        size().unwrap();
+        assert_eq!(ctx.budget.borrow().used() - before, 5);
+        ctx.cancel.store(true, Ordering::Relaxed);
+        let error = size().unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<ScipCaptureError>(),
+            Some(ScipCaptureError::Cancelled)
+        ));
     }
 
     #[test]
@@ -2275,6 +2384,29 @@ mod reservation_tests {
         drop(rows);
         drop(retained);
         drop(budget.reserve(12 * slot).unwrap());
+    }
+
+    /// #1747: past two growth steps by two slots, every slot is charged once, and the old buffer
+    /// only while the rows move, whether the last buffer ends up full or not.
+    #[test]
+    fn charged_rows_pay_each_slot_once_across_growth() {
+        let slot = std::mem::size_of::<usize>() as u64;
+        // The most is held when the 19th row grows the buffer from 18 slots to 20.
+        let most = 18 + 20;
+        let push = |limit: u64, count: usize| -> Result<_> {
+            let budget = LiveBudget::new(limit * slot);
+            let (mut own, mut spare) = (budget.reserve(0)?, budget.reserve(0)?);
+            let mut rows = Vec::new();
+            for row in 0..count {
+                charge_row::<usize>(slot, &mut own, &mut spare)?;
+                push_charged(&mut rows, row, &mut spare, &budget)?;
+            }
+            assert_eq!(own.bytes() + spare.bytes(), rows.capacity() as u64 * slot);
+            Ok((rows.len(), rows.capacity()))
+        };
+        assert_eq!(push(most, 19).unwrap(), (19, 20));
+        assert_eq!(push(most, 20).unwrap(), (20, 20));
+        assert!(push(most - 1, 19).is_err());
     }
 
     fn row_context(conn: &Connection, limits: BatchLimits) -> JoinCtx<'_> {
@@ -2506,7 +2638,8 @@ mod reservation_tests {
         index.declarations(&key, &mut |_| Ok(())).unwrap();
         let before = used(&ctx);
         index.declarations(&key, &mut |_| Ok(())).unwrap();
-        assert_eq!(used(&ctx), before, "cached once the budget has room");
+        // A step for the copied row, and none for a query.
+        assert_eq!(used(&ctx) - before, 1, "cached once the budget has room");
     }
 
     #[test]

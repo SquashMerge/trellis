@@ -728,6 +728,7 @@ fn decode_reserved_claim(
     row: &rusqlite::Row<'_>,
     live: &Rc<LiveBudget>,
     reservation: &mut Reservation,
+    spare: &mut Reservation,
 ) -> Result<CapturedClaim> {
     let canonical = row.get_ref(2)?.as_blob()?;
     let metadata = sizes::sum(&[
@@ -737,7 +738,7 @@ fn decode_reserved_claim(
         row.get_ref(6)?.as_str()?.len() as u64,
     ])?;
     let size = claim_size::measure(canonical, metadata)?;
-    reservation.grow(size.retained)?;
+    streaming::charge_row::<CapturedClaim>(size.retained, reservation, spare)?;
     let _scratch = live.reserve(size.scratch)?;
     build_claim(row)
 }
@@ -863,10 +864,12 @@ impl DocumentClaims {
         let mut claims = Vec::new();
         let mut symbol_kinds = BTreeMap::new();
         let mut by_proof = BTreeMap::new();
+        let mut spare = side.ctx.live.reserve(0)?;
         while let Some(row) = rows.next()? {
             side.ctx.charge(1)?;
+            side.ctx.check_cancel()?;
             let claim_id: i64 = row.get(0)?;
-            let claim = decode_reserved_claim(row, &side.ctx.live, &mut reservation)?;
+            let claim = decode_reserved_claim(row, &side.ctx.live, &mut reservation, &mut spare)?;
             if claim.envelope.record_kind == "symbolInformation"
                 && let Some(symbol) = claim.envelope.raw["symbol"].as_str()
             {
@@ -891,16 +894,10 @@ impl DocumentClaims {
             by_proof
                 .entry(claim.captured_proof_id.clone())
                 .or_insert((claims.len(), claim_id));
-            if claims.len() == claims.capacity() {
-                // New slots are covered by retained claim roots; old slots overlap the move.
-                let overlap = (claims.capacity() as u64)
-                    .checked_mul(std::mem::size_of::<CapturedClaim>() as u64)
-                    .ok_or_else(|| ScipCaptureError::LimitExceeded("unit expansion".into()))?;
-                let _old_buffer = side.ctx.live.reserve(overlap)?;
-                claims.reserve_exact(1);
-            }
-            claims.push(claim);
+            streaming::push_charged(&mut claims, claim, &mut spare, &side.ctx.live)?;
         }
+        let unfilled = spare.bytes();
+        spare.transfer_to(&mut reservation, unfilled)?;
         let mut extensions = BTreeMap::new();
         side.ctx.charge(1)?;
         let mut statement = side

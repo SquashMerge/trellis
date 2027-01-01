@@ -586,8 +586,11 @@ impl GlobalJoinReads for MemoryJoinIndex {
         Ok(self
             .source_methods
             .get(&(document.clone(), symbol.to_owned()))
+            .into_iter()
+            .flatten()
+            .take(2)
             .cloned()
-            .unwrap_or_default())
+            .collect())
     }
 
     fn target_methods(
@@ -602,8 +605,11 @@ impl GlobalJoinReads for MemoryJoinIndex {
                 document.source_set_id.clone(),
                 super::scoped_key(symbol, document),
             ))
+            .into_iter()
+            .flatten()
+            .take(2)
             .cloned()
-            .unwrap_or_default())
+            .collect())
     }
 }
 
@@ -629,11 +635,28 @@ impl DocumentJoinState for MemoryJoinIndex {
         start: usize,
         end: usize,
     ) -> Result<BTreeSet<String>> {
-        Ok(self
+        let symbols = self
             .type_uses
             .get(&(document.clone(), start, end))
             .cloned()
-            .unwrap_or_default())
+            .unwrap_or_default();
+        #[cfg(feature = "test-support")]
+        super::work::note_copied_symbols(symbols.len());
+        Ok(symbols)
+    }
+
+    fn single_type_use(
+        &self,
+        document: &native::DocumentKey,
+        start: usize,
+        end: usize,
+    ) -> Result<Option<&str>> {
+        Ok(self
+            .type_uses
+            .get(&(document.clone(), start, end))
+            .filter(|symbols| symbols.len() == 1)
+            .and_then(|symbols| symbols.first())
+            .map(String::as_str))
     }
 
     fn only_type_use(
@@ -694,11 +717,11 @@ impl DocumentJoinState for MemoryJoinIndex {
         Ok(())
     }
 
-    fn relationships(&self, language: &str, path: &str) -> Result<Vec<RelationshipRow>> {
+    fn relationships(&self, language: &str, path: &str) -> Result<&[RelationshipRow]> {
         Ok(self
             .relationships
             .get(&(language.to_owned(), path.to_owned()))
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default())
     }
 

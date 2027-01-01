@@ -3042,6 +3042,40 @@ fn lookup_staged_row_and_output_limits_are_typed() {
     assert_eq!(detail(&error), "lookup steps");
 }
 
+/// #1747: a relationship counts in a language other than Java too, and without a direct base.
+#[test]
+fn relationships_of_a_javascript_file_count_as_lookup_steps() {
+    let steps = |relationships: usize| {
+        let world = world(|root| write_files(root, &[("src/a.js", "class A { }\n")]));
+        let targets: Vec<_> = (0..relationships).map(|n| format!("pkg T{n}#")).collect();
+        let targets: Vec<_> = targets.iter().map(String::as_str).collect();
+        let doc = DocSpec::new("src/a.js")
+            .occurrence(&[0, 6, 7], &[], "pkg A#", 1)
+            .symbol("pkg A#", 7, &targets);
+        let descriptor = one_artifact_per_language(&world, vec![("javascript", vec![doc])]);
+        let mut counters = BatchCounters::default();
+        let mut admitted = world
+            .stage(&descriptor, &BatchLimits::PRODUCTION, &mut counters)
+            .unwrap();
+        let mut budget = LookupBudget::new(&BatchLimits::PRODUCTION);
+        join_staged(
+            &mut admitted,
+            &world.store,
+            world.store.index_baseline().unwrap(),
+            &BatchLimits::PRODUCTION,
+            &mut budget,
+            &mut counters,
+            DestinationMutations::default(),
+            &world.cancel,
+        )
+        .unwrap();
+        budget.used()
+    };
+    let (few, many) = (steps(10), steps(40));
+    // One of the seven is the relationship's own; the others are for reading and storing its claim.
+    assert_eq!(many - few, 30 * 7, "{few}, {many}");
+}
+
 /// #1979: both join stores leave the uses of a made-up name without a target, also in the document
 /// that defines it, and agree on the count and on the gap of `box["solo"]()`. A file that was
 /// edited or deleted since the run counts no uses.

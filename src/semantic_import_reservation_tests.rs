@@ -8,7 +8,7 @@ use super::super::{
 };
 use super::case;
 use crate::{capture::Capture, indexer::IndexOptions, scip_raw::ScipCaptureError};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
@@ -31,6 +31,8 @@ struct Metered<'s, 'a> {
     log: RefCell<Vec<(usize, u64)>>,
     /// The reservation, by its place in `log`, at which the budget runs out.
     deny: Option<usize>,
+    /// The lookup steps charged (#1747).
+    steps: Cell<usize>,
 }
 
 impl<'s, 'a> Metered<'s, 'a> {
@@ -40,6 +42,7 @@ impl<'s, 'a> Metered<'s, 'a> {
             operations: Cell::new(0),
             log: RefCell::default(),
             deny,
+            steps: Cell::new(0),
         }
     }
 }
@@ -211,6 +214,7 @@ impl JoinStore for Metered<'_, '_> {
         self.inner.role_sites(document)
     }
     fn charge(&self, units: usize) -> Result<()> {
+        self.steps.set(self.steps.get() + units);
         self.inner.charge(units)
     }
 }
@@ -260,11 +264,54 @@ fn assert_budget_denied(error: &anyhow::Error) {
     );
 }
 
+/// A definition or use of `symbol` at `name`, which starts at `at` in the only line.
+fn occurrence(at: usize, name: &str, symbol: &str, roles: u64) -> (&'static str, Value) {
+    (
+        "occurrence",
+        json!({
+            "range": {"encoding": "legacy", "values": [0, at, at + name.len()]},
+            "enclosingRange": null, "symbol": symbol, "symbolRoles": roles, "syntaxKind": 0,
+        }),
+    )
+}
+
+fn information(symbol: &str, kind: u64) -> (&'static str, Value) {
+    ("symbolInformation", json!({"symbol": symbol, "kind": kind}))
+}
+
+fn relationship(source: &str, target: &str) -> (&'static str, Value) {
+    (
+        "relationship",
+        json!({"sourceSymbol": source, "targetSymbol": target}),
+    )
+}
+
+const ENUM_BASE: &str = "scip-java maven jdk 17 java/lang/Enum#";
+
 /// One Java document: `A` implements `I`, and the enum `E` has only its implicit base.
 fn java_fixture() -> Fixture {
+    let source = "interface I {} class A implements I {} enum E { X }";
+    let (i, a, e) = ("scip-java pkg I#", "scip-java pkg A#", "scip-java pkg E#");
+    java_document(
+        source,
+        vec![
+            occurrence(source.find("I {").unwrap(), "I", i, 1),
+            occurrence(source.find("A ").unwrap(), "A", a, 1),
+            occurrence(source.rfind("I {").unwrap(), "I", i, 8),
+            occurrence(source.find("E {").unwrap(), "E", e, 1),
+            information(i, 21),
+            information(a, 7),
+            information(e, 11),
+            relationship(a, i),
+            relationship(e, ENUM_BASE),
+        ],
+    )
+}
+
+/// One Java document of one line, with these facts in this order.
+fn java_document(source: &str, facts: Vec<(&'static str, Value)>) -> Fixture {
     let root = tempfile::tempdir().unwrap();
     let physical = fs::canonicalize(root.path()).unwrap();
-    let source = "interface I {} class A implements I {} enum E { X }";
     fs::write(physical.join("A.java"), source).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let capture = Capture::admit(&IndexOptions::new(physical.clone()), &cancel, &|_| {}).unwrap();
@@ -273,64 +320,35 @@ fn java_fixture() -> Fixture {
     let native = native::from_capture(&capture, &physical, &identity.record_id, &cancel).unwrap();
     let document = native.revision.documents[0].key.clone();
     let sources = BTreeMap::from([(document, source.as_bytes().to_vec())]);
-    let (i, a, e) = ("scip-java pkg I#", "scip-java pkg A#", "scip-java pkg E#");
-    let enum_base = "scip-java maven jdk 17 java/lang/Enum#";
-    let occurrence = |at: usize, symbol: &str, roles: u64| {
-        (
-            "occurrence",
-            json!({
-                "range": {"encoding": "legacy", "values": [0, at, at + 1]},
-                "enclosingRange": null, "symbol": symbol, "symbolRoles": roles, "syntaxKind": 0,
-            }),
-        )
-    };
-    let information =
-        |symbol: &str, kind: u64| ("symbolInformation", json!({"symbol": symbol, "kind": kind}));
-    let relationship = |source: &str, target: &str| {
-        (
-            "relationship",
-            json!({"sourceSymbol": source, "targetSymbol": target}),
-        )
-    };
-    let claims = [
-        occurrence(source.find("I {").unwrap(), i, 1),
-        occurrence(source.find("A ").unwrap(), a, 1),
-        occurrence(source.rfind("I {").unwrap(), i, 8),
-        occurrence(source.find("E {").unwrap(), e, 1),
-        information(i, 21),
-        information(a, 7),
-        information(e, 11),
-        relationship(a, i),
-        relationship(e, enum_base),
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(ordinal, (kind, raw))| {
-        let envelope = crate::scip_raw::CapturedScipFactV1 {
-            format_version: 1,
-            record_kind: kind.into(),
-            relative_path: "A.java".into(),
-            position_encoding: 1,
-            raw,
-            cargo_target: None,
-        };
-        let canonical_bytes = native_ids::canonical(&json!({
-            "formatVersion": 1, "recordKind": kind, "relativePath": "A.java",
-            "positionEncoding": 1, "raw": envelope.raw,
-        }));
-        CapturedClaim {
-            fact_digest: native_ids::digest(b"trellis.semantic-fact.v1\0", &canonical_bytes),
-            captured_proof_id: native_ids::digest(
-                b"reservation-fixture",
-                ordinal.to_string().as_bytes(),
-            ),
-            canonical_bytes,
-            envelope,
-            language: "java".into(),
-            artifact_hash: "0".repeat(64),
-        }
-    })
-    .collect();
+    let claims = facts
+        .into_iter()
+        .enumerate()
+        .map(|(ordinal, (kind, raw))| {
+            let envelope = crate::scip_raw::CapturedScipFactV1 {
+                format_version: 1,
+                record_kind: kind.into(),
+                relative_path: "A.java".into(),
+                position_encoding: 1,
+                raw,
+                cargo_target: None,
+            };
+            let canonical_bytes = native_ids::canonical(&json!({
+                "formatVersion": 1, "recordKind": kind, "relativePath": "A.java",
+                "positionEncoding": 1, "raw": envelope.raw,
+            }));
+            CapturedClaim {
+                fact_digest: native_ids::digest(b"trellis.semantic-fact.v1\0", &canonical_bytes),
+                captured_proof_id: native_ids::digest(
+                    b"reservation-fixture",
+                    ordinal.to_string().as_bytes(),
+                ),
+                canonical_bytes,
+                envelope,
+                language: "java".into(),
+                artifact_hash: "0".repeat(64),
+            }
+        })
+        .collect();
     let inventory = CapturedScipInventory {
         artifact_hashes: vec!["0".repeat(64)],
         decoder_version: crate::scip_raw::DECODER_VERSION.into(),
@@ -405,9 +423,8 @@ fn a_reference_target_is_reserved_before_it_is_claimed() {
     });
 }
 
-/// A document's relationship operation holds its direct bases, the Java base map with one
-/// entry per owner, and the document's relationship rows (zero bytes from the in-memory
-/// index). When the budget runs out at the base map, `emit_type_relationships` fails typed
+/// A document's relationship operation holds its direct bases and the Java base map with one
+/// entry per owner. When the budget runs out at the base map, `emit_type_relationships` fails typed
 /// with no relationship and no diagnostic emitted.
 #[test]
 fn a_java_document_reserves_its_base_map_before_any_relationship() {
@@ -442,12 +459,12 @@ fn a_java_document_reserves_its_base_map_before_any_relationship() {
             (std::mem::size_of::<Vec<DirectBase>>() + std::mem::size_of::<DirectBase>()) as u64;
         let map = std::mem::size_of::<BTreeMap<(usize, usize), native::Range>>() as u64;
         let entry = staged::sizes::map_entries::<(usize, usize), native::Range>(1).unwrap();
-        let mut expected = vec![bases, map, entry, 0];
+        let mut expected = vec![bases, map, entry];
         own.sort_unstable();
         expected.sort_unstable();
         assert_eq!(
             own, expected,
-            "one direct base, the base map, its one owner and the relationship rows"
+            "one direct base, the base map and its one owner"
         );
 
         let denied = log.iter().position(|row| *row == (0, map)).unwrap();
@@ -479,4 +496,91 @@ fn a_join_denied_at_any_reservation_fails_typed_and_returns_no_facts() {
             assert_budget_denied(&error);
         }
     });
+}
+
+/// #1747: each of many enums finds its own base among many relationships in any order. Every
+/// relationship and every enum counts as a step.
+#[test]
+fn many_enums_find_their_bases_among_many_counted_relationships() {
+    let steps = |enums: usize| {
+        let mut source = String::new();
+        let mut facts = vec![];
+        for n in 0..enums {
+            let (name, symbol) = (format!("E{n}"), format!("scip-java pkg E{n}#"));
+            source.push_str("enum ");
+            facts.push(occurrence(source.len(), &name, &symbol, 1));
+            facts.push(information(&symbol, 11));
+            source.push_str(&format!("{name} {{ X }} "));
+        }
+        // Not in the order of the enums, and with others between them.
+        for n in (0..enums).rev() {
+            let symbol = format!("scip-java pkg E{n}#");
+            for other in 0..4 {
+                facts.push(relationship(&symbol, &format!("scip-java pkg O{other}#")));
+            }
+            facts.push(relationship(&symbol, ENUM_BASE));
+        }
+        with_store(&java_document(&source, facts), 1, |memory| {
+            let mut index = build_join_index(1, memory).unwrap();
+            discover_join_methods(memory, &mut index).unwrap();
+            discover_relationship_claims(memory, &mut index).unwrap();
+            let store = Metered::new(memory, None);
+            let mut sink = MemoryJoinSink::default();
+            emit_type_relationships(&store, &index, &mut sink).unwrap();
+            let facts = sink.into_facts();
+            let rows = &facts.type_relationships;
+            let sources: BTreeSet<_> = rows
+                .iter()
+                .map(|row| serde_json::to_string(&row.source).unwrap())
+                .collect();
+            assert_eq!((rows.len(), sources.len()), (enums, enums));
+            store.steps.get()
+        })
+    };
+    let (few, many) = (steps(20), steps(80));
+    assert!(few >= 20 * 5 + 20, "{few} steps");
+    assert!(many <= 5 * few, "{few} steps, then {many}");
+}
+
+/// #1747: one method can have many relationships, and its class's base many names. What is
+/// read for a relationship doesn't grow with either: the names are copied at most once each.
+#[cfg(feature = "test-support")]
+#[test]
+fn many_relationships_of_one_method_add_steps_in_proportion() {
+    use super::super::join_store::GlobalJoinReads;
+    let steps = |many: usize| {
+        let source = "class B { void m() {} } class C extends B { void m() {} }";
+        let (c, method) = ("scip-java pkg C#", "scip-java pkg C#m().");
+        let mut facts = vec![
+            occurrence(source.find("C ").unwrap(), "C", c, 1),
+            occurrence(source.rfind("m()").unwrap(), "m", method, 1),
+            information(c, 7),
+            information(method, 26),
+        ];
+        for n in 0..many {
+            let base = format!("scip-java pkg B{n}#");
+            facts.push(occurrence(source.rfind("B ").unwrap(), "B", &base, 8));
+            facts.push(relationship(method, &format!("{base}m().")));
+        }
+        with_store(&java_document(source, facts), 1, |memory| {
+            let mut index = build_join_index(1, memory).unwrap();
+            discover_join_methods(memory, &mut index).unwrap();
+            discover_relationship_claims(memory, &mut index).unwrap();
+            let document = memory.documents().next().unwrap().unwrap();
+            let methods = index.source_methods(&document, method, &mut |_| Ok(()));
+            assert_eq!(methods.unwrap().len(), 1, "the relationships have a method");
+            let store = Metered::new(memory, None);
+            let mut sink = MemoryJoinSink::default();
+            take_copied_symbols_for_tests();
+            emit_type_relationships(&store, &index, &mut sink).unwrap();
+            let copied = take_copied_symbols_for_tests();
+            assert!(copied <= 2 * many, "{copied} copied of {many} names");
+            // Which of the names the base has isn't known.
+            assert!(sink.into_facts().type_relationships.is_empty());
+            store.steps.get()
+        })
+    };
+    let (few, many) = (steps(20), steps(80));
+    assert!(few >= 20, "{few} steps");
+    assert!(many <= 5 * few, "{few} steps, then {many}");
 }
