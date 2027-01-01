@@ -804,6 +804,8 @@ pub struct CheckoutEvidence {
     _lease: http::AdmissionLease,
     selection: Option<SelectedCheckout>,
     edits_not_indexed: bool,
+    /// The architecture owner's reads of the head that had begun before this one (#2182).
+    architecture_reads: u64,
 }
 impl CheckoutEvidence {
     /// #2046: before this evidence was read, a check of the files on disk was still due. The
@@ -1296,6 +1298,7 @@ impl CheckoutRuntime {
         // Before the snapshot opens: a hint is acknowledged only after what it led to is
         // published, so the snapshot has the edit of a hint that is acknowledged here.
         let edits_not_indexed = resources.scheduler.edits_not_indexed(phase);
+        let architecture_reads = resources.scheduler.architecture_reads();
         #[cfg(feature = "test-support")]
         {
             let hook = self.evidence_sampled_hook.lock().unwrap().take();
@@ -1314,6 +1317,7 @@ impl CheckoutRuntime {
                 _lease: lease,
                 selection: None,
                 edits_not_indexed,
+                architecture_reads,
             },
             catching_up,
         ))

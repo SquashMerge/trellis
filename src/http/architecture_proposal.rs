@@ -111,6 +111,7 @@ impl ProposalKey {
             progress,
             rules: CoreRules::Exactly(self.rules_hash.as_deref()).into(),
             proposal: Some(self.digest.clone()),
+            since: None,
         }
     }
 }
@@ -290,7 +291,11 @@ impl DaemonState {
             Err(error) if contention(&error) => {
                 requeue(&mut state);
                 drop(state);
-                owner.retry_later();
+                let key = super::CoreKey {
+                    pin: head,
+                    rules_hash: live.map(|config| config.content_hash.clone()),
+                };
+                owner.retry_later(Some(key), &error);
                 return;
             }
             Err(error) => {

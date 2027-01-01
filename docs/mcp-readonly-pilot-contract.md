@@ -1513,7 +1513,7 @@ Request cap 16384 bytes counts UTF-8 JSON-RPC line excluding delimiter. Response
   *Amended by [#1599](amendments/mcp-readonly-pilot-contract/1599-queue-concurrent-calls.md): Calls now wait in a bounded FIFO.*
 - **The send decision:** the daemon rechecks cancellation, then the deadline, then selected-root identity. The relay decides each call's client-facing outcome by its own acceptance plus five seconds. The bound covers that decision, not a client that stops reading stdout.
   *Amended by [#1599](amendments/mcp-readonly-pilot-contract/1599-queue-concurrent-calls.md): The relay backstop is 15 seconds from frame receipt.*
-- **After the deadline:** if mandatory call/read work exceeds it, return `deadline_exceeded` with no partial evidence unless cancellation suppresses output. Optional hint work and the optional search vector arm stop at their separate budgets instead of failing the mandatory answer; search reports `unavailableReason:"vector_budget_exceeded"`.
+- **After the deadline:** if mandatory call/read work exceeds it, return `deadline_exceeded` with no partial evidence unless cancellation suppresses output. *Amended by [#2182: Explore asks for the architecture build it needs](amendments/mcp-readonly-pilot-contract/2182-explore-asks-for-the-build.md).* Optional hint work and the optional search vector arm stop at their separate budgets instead of failing the mandatory answer; search reports `unavailableReason:"vector_budget_exceeded"`.
 
 Before read admission has sampled `catchingUp`, a `too_many_requests` or `deadline_exceeded` uses the pre-resolution failure shape:
 

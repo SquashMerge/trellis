@@ -535,6 +535,47 @@ pub(super) fn waits_for_core(kind: &str, literal: &str, aspect: &str, ruled: boo
     }
 }
 
+/// Whether a call reads the core before it resolves `literal`, with or without a rules file.
+/// Without a kind, a declaration may still be answered without it (#2134).
+fn needs_core(
+    kind: Option<&str>,
+    literal: &str,
+    aspects: Option<&Vec<Value>>,
+    ruled: bool,
+) -> bool {
+    match (kind, aspects) {
+        // A directory's `structure` takes the core itself, whatever its rules file says.
+        (Some(kind), Some(aspects)) => aspects.iter().filter_map(Value::as_str).any(|aspect| {
+            !(kind == "directory" && aspect == "structure")
+                && waits_for_core(kind, literal, aspect, ruled)
+        }),
+        (Some("symbol"), None) => rust_module_path(literal).is_some(),
+        _ => true,
+    }
+}
+
+/// Whether the arguments of a call prove without a read that it needs the core, with or
+/// without a rules file (#2182). A file counts as still indexed. A name without a kind may be a
+/// declaration (#2134), and an endpoint's `instance` belongs to one rules file, so only a read
+/// can tell for these.
+pub(in crate::mcp) fn always_needs_core(
+    args: &serde_json::Map<String, Value>,
+    ruled: bool,
+) -> bool {
+    let Some(target) = args.get("target").and_then(Value::as_str) else {
+        return false;
+    };
+    let aspects = args.get("aspects").and_then(Value::as_array);
+    let instance = args.contains_key("instance");
+    match args.get("kind").and_then(Value::as_str) {
+        Some("endpoint") if instance => false,
+        Some("rule") => ruled,
+        _ if instance => ruled,
+        Some("workspace") if aspects.is_none() => false,
+        kind => needs_core(kind.or(Some("symbol")), target, aspects, ruled),
+    }
+}
+
 /// Whether `literal`, which names a declaration, may name something else too (#2134), judged
 /// without the core: a file or directory, an endpoint, an app or a layer. What cannot be judged,
 /// a work bound or rules that do not fit the checkout, may: the build reports it.
@@ -720,15 +761,7 @@ pub(super) fn attempt(
     if kind == Some("file") && !documents.iter().any(|document| document.path == literal) {
         return prospective_attempt(cx, args, response, sampled, pin, literal, check);
     }
-    let needs_core = |kind: Option<&str>, ruled: bool| match (kind, explicit) {
-        // A directory's `structure` takes the core itself, whatever its rules file says.
-        (Some(kind), Some(aspects)) => aspects.iter().filter_map(Value::as_str).any(|aspect| {
-            !(kind == "directory" && aspect == "structure")
-                && waits_for_core(kind, literal, aspect, ruled)
-        }),
-        (Some("symbol"), None) => rust_module_path(literal).is_some(),
-        _ => true,
-    };
+    let needs_core = |kind: Option<&str>, ruled: bool| needs_core(kind, literal, explicit, ruled);
     let strict = needs_core(kind, true)
         || explicit.is_some_and(|aspects| aspects.iter().any(|aspect| aspect == "rules"));
     let configuration = response.capture_architecture_configuration(strict)?;
@@ -757,7 +790,7 @@ pub(super) fn attempt(
         // A core can be published with a part that failed, so all this read needs of it is
         // read before a missing one is judged (#2134).
         let published = runtime
-            .explore_architecture_core(response, &configuration, check)
+            .explore_architecture_core(response, &configuration, false, check)
             .and_then(|core| {
                 let context =
                     ArchitectureContext::from_published(configuration.clone(), core, check)?;
@@ -2219,4 +2252,101 @@ fn reference_rows(
         ));
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    /// #2182: what the arguments alone prove about the need for the core.
+    #[test]
+    fn only_arguments_that_settle_it_always_need_the_core() {
+        let needs = |arguments: serde_json::Value, ruled| {
+            super::always_needs_core(arguments.as_object().unwrap(), ruled)
+        };
+        for (arguments, with_rules, without) in [
+            (
+                serde_json::json!({"target":"src","kind":"directory"}),
+                true,
+                true,
+            ),
+            (
+                serde_json::json!({"target":"src","kind":"directory","aspects":["rules"]}),
+                true,
+                false,
+            ),
+            (
+                serde_json::json!({"target":"src","kind":"directory","aspects":["structure"]}),
+                false,
+                false,
+            ),
+            (
+                serde_json::json!({"target":"a.rs","kind":"file","aspects":["references"]}),
+                true,
+                true,
+            ),
+            (
+                serde_json::json!({"target":"a.rs","kind":"file","aspects":["rules"]}),
+                true,
+                false,
+            ),
+            (
+                serde_json::json!({"target":"a.rs","kind":"file","aspects":["source"]}),
+                false,
+                false,
+            ),
+            (
+                serde_json::json!({"target":".","kind":"workspace"}),
+                false,
+                false,
+            ),
+            (
+                serde_json::json!({"target":".","kind":"workspace","aspects":["rules"]}),
+                true,
+                false,
+            ),
+            (
+                serde_json::json!({"target":".","kind":"workspace","aspects":["structure"]}),
+                true,
+                true,
+            ),
+            (serde_json::json!({"target":"web","kind":"app"}), true, true),
+            (
+                serde_json::json!({"target":"no-calls","kind":"rule"}),
+                true,
+                false,
+            ),
+            (
+                serde_json::json!({"target":"no-calls","instance":{}}),
+                true,
+                false,
+            ),
+            (
+                serde_json::json!({"target":"GET /a","kind":"endpoint"}),
+                true,
+                true,
+            ),
+            (
+                serde_json::json!({"target":"GET /a","kind":"endpoint","instance":{}}),
+                false,
+                false,
+            ),
+            (serde_json::json!({"target":"run"}), false, false),
+            (
+                serde_json::json!({"target":"run","kind":"symbol"}),
+                false,
+                false,
+            ),
+            (
+                serde_json::json!({"target":"run","aspects":["endpoints"]}),
+                true,
+                true,
+            ),
+            (serde_json::json!({"target":"outside::run"}), true, true),
+        ] {
+            let found = (
+                needs(arguments.clone(), true),
+                needs(arguments.clone(), false),
+            );
+            assert_eq!(found, (with_rules, without), "{arguments}");
+        }
+    }
 }

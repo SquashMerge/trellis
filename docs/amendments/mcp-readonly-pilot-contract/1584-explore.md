@@ -383,6 +383,8 @@ fails `revision_conflict`, and an unpinned call's `building` carries the basis o
 it was admitted at. This holds until the call's deadline: the final answer reserve shortens
 only the wait for the owner, never the re-admission.
 
+*Amended by [#2182: Explore asks for the architecture build it needs](2182-explore-asks-for-the-build.md).*
+
 A published core whose owner kept no app part (#1562: a failure the owner does not
 keep) gets its app part computed at first use from that core, as ordinary reads do, rather
 than answering `building` until the deadline.

@@ -1664,7 +1664,7 @@ mod tests {
         let asked = |pin| {
             let builds = state.architecture_builds_for_tests();
             let error = state
-                .architecture_published(pin, CoreRules::Exactly(None), &mut || Ok(()))
+                .architecture_look_up(pin, CoreRules::Exactly(None))
                 .err()
                 .expect("the deferred head has no core");
             let building = error.downcast_ref::<ArchitectureBuilding>().unwrap();
@@ -1676,7 +1676,7 @@ mod tests {
             );
             assert!(still.is_none());
             let core = state
-                .architecture_published(pin, CoreRules::Exactly(None), &mut || Ok(()))
+                .architecture_look_up(pin, CoreRules::Exactly(None))
                 .unwrap();
             assert_eq!(core.pin, pin);
             state.await_architecture_idle_for_tests();
@@ -1739,7 +1739,7 @@ mod tests {
         let (points, release) = owner_points_held(&basis.state, "architecture_apps");
         let native = native_edit(&basis, "function f(){g();} // edit\n");
         reach(&points, "architecture_deferred_to_catchup");
-        basis.state.architecture_request(&missing(native));
+        basis.state.architecture_note(&missing(native));
         reach(&points, "architecture_apps");
         basis.state.worker_step().unwrap();
         basis.state.next_wake();
@@ -1759,6 +1759,12 @@ mod tests {
         let attempts = basis.state.architecture_attempts_for_tests();
         let last = attempts.last().unwrap();
         assert_eq!((last.pin, last.published), (caught_up, true));
+        assert!(
+            attempts
+                .iter()
+                .all(|attempt| attempt.pin != native || !attempt.published),
+            "the replaced build publishes nothing"
+        );
     }
 
     /// #2182: a request the next edit overtakes before the owner chose its work builds neither
@@ -1768,7 +1774,7 @@ mod tests {
     fn a_request_overtaken_by_an_edit_builds_nothing() {
         let (basis, _points, first) = deferred_head();
         let (points, release) = owner_points_held(&basis.state, "architecture_step_started");
-        basis.state.architecture_request(&missing(first));
+        basis.state.architecture_note(&missing(first));
         reach(&points, "architecture_step_started");
         let second = native_edit(&basis, "function f(){g();} // another edit\n");
         assert_ne!(second, first);
@@ -1786,6 +1792,7 @@ mod tests {
             progress: None,
             rules: crate::http::architecture::CoreRules::Exactly(None).into(),
             proposal: None,
+            since: None,
         }
     }
 

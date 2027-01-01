@@ -72,15 +72,17 @@ impl CheckoutRuntime {
         configuration: super::ArchitectureConfiguration,
         check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
     ) -> anyhow::Result<super::ArchitectureContext> {
-        let core = self.explore_architecture_core(response, &configuration, check)?;
+        let core = self.explore_architecture_core(response, &configuration, false, check)?;
         super::ArchitectureContext::from_published(configuration, core, check)
     }
 
-    /// The published core of this admission and configuration.
+    /// The published core of this admission and configuration. `ask` asks for a missing one
+    /// at once; otherwise the wait for it does (#2182).
     pub(crate) fn explore_architecture_core(
         &self,
         response: &CheckoutEvidence,
         configuration: &super::ArchitectureConfiguration,
+        ask: bool,
         check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
     ) -> anyhow::Result<std::sync::Arc<crate::architecture_core::ArchitectureCore>> {
         check()?;
@@ -96,6 +98,8 @@ impl CheckoutRuntime {
         self.resources()?.scheduler.architecture_published(
             pin,
             crate::http::architecture::CoreRules::Exactly(hash),
+            response.architecture_reads,
+            ask,
             check,
         )
     }
@@ -124,6 +128,7 @@ impl CheckoutRuntime {
             crate::http::architecture::CoreRules::Exactly(
                 config.map(|config| config.content_hash.as_str()),
             ),
+            response.architecture_reads,
             check,
         )?;
         crate::architecture_read::structure_references(&core, response, configuration, files, check)
@@ -142,6 +147,18 @@ impl CheckoutRuntime {
             .ok()?
             .scheduler
             .architecture_published_still_building(building, wait, check)
+    }
+
+    /// What a call that waited for `building` answers when its new read is not finished at the
+    /// deadline (#2182).
+    pub(crate) fn explore_architecture_overdue(
+        &self,
+        building: &crate::http::architecture::ArchitectureBuilding,
+        expected: Option<IndexPin>,
+        needed: impl FnOnce(bool) -> bool,
+    ) -> Option<crate::http::architecture::Overdue> {
+        let scheduler = self.resources().ok()?.scheduler.clone();
+        scheduler.architecture_overdue(building, expected, needed)
     }
 
     /// Explore has already resolved membership at this admission. Reuse measured rows
@@ -677,15 +694,7 @@ impl CheckoutRuntime {
         check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
     ) -> anyhow::Result<serde_json::Value> {
         let answer = (|| {
-            let core = self
-                .explore_architecture_core(response, configuration, check)
-                .inspect_err(|error| {
-                    if let (Some(building), Ok(resources)) =
-                        (error.downcast_ref(), self.resources())
-                    {
-                        resources.scheduler.architecture_request(building);
-                    }
-                })?;
+            let core = self.explore_architecture_core(response, configuration, true, check)?;
             let (assignment, part) = crate::store::EvidenceResponse::app_assignment_at(
                 configuration.config(),
                 &core,
@@ -693,7 +702,17 @@ impl CheckoutRuntime {
             )?;
             crate::store::EvidenceResponse::app_inventory(&assignment, &part, check)
         })();
-        passive_apps(answer)
+        match answer {
+            // The head or the rules file changed meanwhile: read the new ones.
+            Err(error)
+                if error
+                    .downcast_ref::<http::architecture::ArchitectureBuilding>()
+                    .is_some_and(|building| building.since.is_none()) =>
+            {
+                Err(error)
+            }
+            answer => passive_apps(answer),
+        }
     }
 
     /// The head's core and the rules file it evaluated, for each file's app (#851).
@@ -1242,6 +1261,7 @@ mod workspace_inventory_tests {
             progress: None,
             rules: http::architecture::CoreRules::Exactly(None).into(),
             proposal: None,
+            since: None,
         };
         assert_eq!(
             passive_apps(Err(building.into())).unwrap()["state"],

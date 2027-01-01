@@ -545,6 +545,7 @@ mod tests {
             }),
             rules: crate::http::architecture::WantedRules::Any,
             proposal: None,
+            since: None,
         });
         let rules = crate::rules::parse("[layers").err().unwrap();
         let mut invalid_workspace = failure(&id, "invalid_request");
