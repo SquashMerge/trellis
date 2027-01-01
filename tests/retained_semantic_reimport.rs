@@ -1501,7 +1501,7 @@ fn later_native_change_at_cutoff(after_drain: AfterDrain) {
     let index = rebuilt_cli()
         .env("TRELLIS_TEST_SEMANTIC_CUTOFF_SOCKET", &socket)
         .env("TRELLIS_TEST_RETAINED_AFTER_STARTUP_DIR", &startup_dir)
-        .env("TRELLIS_TEST_SEMANTIC_UNFINISHED_DRAINS", &unfinished)
+        .env("TRELLIS_TEST_SEMANTIC_ACCEPTED_EDITS", &unfinished)
         .env("TRELLIS_TEST_SEMANTIC_BUSY_AFTER_DRAIN", &busy)
         .args(["index", "--workspace"])
         .arg(&world.checkout.root)
