@@ -16,6 +16,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 LANE = "node tools/semantic-contract/test/run.mjs"  # what `--lane semantic` runs
@@ -101,9 +102,9 @@ class VerifyHeavyLease(unittest.TestCase):
         return path
 
     def env(self, **extra):
-        """The environment of a run with no lease configured."""
+        """The environment of a run with no inherited lease configuration."""
         env = {key: value for key, value in os.environ.items()
-               if not key.startswith(("MIMIR_HEAVY_", "HEAVY_TEST_"))}
+               if not key.startswith(("MIMIR_HEAVY_", "HEAVY_TEST_", "WORKLINK_LEASE_"))}
         return {**env, "PATH": f"{self.bin}:/usr/bin:/bin", "TMPDIR": str(self.dir),
                 "HEAVY_TEST_DIR": str(self.dir), **extra}
 
@@ -195,6 +196,21 @@ class VerifyHeavyLease(unittest.TestCase):
         self.assertEqual(self.lane_call(), LANE + "|held=1|lease=present|mark=two words")
         self.assertIn("==> verify lane semantic (exit 0)", done.stdout)
         self.assert_released()
+
+    def test_inherited_worklink_settings_do_not_route_verify_to_relay(self):
+        # Any relay attempt would fail immediately: this socket does not exist.
+        with patch.dict(os.environ, {
+            "WORKLINK_LEASE_SOCKET": str(self.dir / "unexpected-controller.sock"),
+            "WORKLINK_LEASE_AUTH": "dummy-auth",
+            "WORKLINK_LEASE_FUTURE_SETTING": "dummy-setting",
+        }):
+            env = self.leased(HEAVY_TEST_ID="local", HEAVY_TEST_HOLD="1")
+        self.assertEqual(sorted(key for key in env if key.startswith("WORKLINK_LEASE_")), [])
+
+        run = self.start(env, "--lane", "semantic")
+        self.wait_for(lambda: self.events() == ["start local"], run)
+        self.assertEqual(self.holders(), {"lease": "medium"})
+        self.finish_all(run)
 
     def test_the_default_lanes_run_under_the_lease(self):
         # The stubs make some lanes fail (nothing is built); only where they ran matters.
