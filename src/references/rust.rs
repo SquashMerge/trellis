@@ -304,8 +304,8 @@ pub(super) struct RustExecution {
     /// `import_target`'s answers, by the import's scope and start and the imports followed
     /// (#1270).
     import_targets: BTreeMap<(usize, usize, usize), Option<ExternalPath>>,
-    /// The names that could name a module somewhere: those of the modules and of the named
-    /// imports (#2120). A glob passes a name on unchanged, so it offers no other module.
+    /// The names that could name a module somewhere (#2120): those of the modules and of the
+    /// named imports of one. A glob passes a name on unchanged, so it offers no other module.
     module_names: Option<BTreeSet<String>>,
     /// Whether a glob's path is into an external package, by the glob's scope and range, and
     /// whether that lookup stopped at [`FOLLOW`], reported again on a hit (#2120).
@@ -2921,7 +2921,7 @@ impl RustResolver<'_> {
                 ..Names::default()
             });
         }
-        if !self.may_name_module(scope, &import.path, check)? {
+        if !self.may_name_module(&import.path, check)? {
             return Ok(Names {
                 unknown_set: true,
                 ..Names::default()
@@ -3053,13 +3053,11 @@ impl RustResolver<'_> {
         self.execution.external_stars.insert(key, (external, cut));
         Ok(external)
     }
-    /// Whether the glob path `path` of `scope` could name a module of the checkout (#2120):
-    /// its first segment is a keyword, a workspace member's library, or a name some module
-    /// or named import of the checkout has. No lookup finds a module for any other, however
-    /// many globs it goes through.
+    /// Whether the glob path `path` could name a module of the checkout (#2120): its first
+    /// segment is one of [`Self::possible_modules`]. No lookup finds a module for any other,
+    /// however many globs it goes through.
     fn may_name_module(
         &mut self,
-        scope: usize,
         path: &[String],
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<bool> {
@@ -3068,36 +3066,60 @@ impl RustResolver<'_> {
         }
         self.step(check)?;
         if self.execution.module_names.is_none() {
-            let mut names = BTreeSet::new();
-            for scope in 0..self.scopes.len() {
-                self.step(check)?;
-                let at = &self.scopes[scope];
-                let count = at.explicit.values().map(Vec::len).sum::<usize>();
-                self.charge(count + at.imports.named.len(), check)?;
-                let at = &self.catalog.scopes[scope];
-                let modules = at.explicit.iter().filter(|(_, bindings)| {
-                    let module =
-                        |b: &Binding| b.candidate.as_ref().is_some_and(|c| c.module.is_some());
-                    bindings.iter().any(module)
-                });
-                names.extend(modules.map(|((_, name), _)| name.clone()));
-                names.extend(at.imports.named.keys().cloned());
-            }
-            self.execution.module_names = Some(names);
+            self.execution.module_names = Some(self.possible_modules(check)?);
         }
-        let Some(first) = path.first() else {
-            return Ok(false);
-        };
-        Ok(matches!(first.as_str(), "crate" | "self" | "super")
-            || self
-                .root(scope)
-                .and_then(|root| self.externs.get(&root))
-                .is_some_and(|externs| externs.contains_key(first))
-            || self
-                .execution
-                .module_names
-                .as_ref()
-                .is_some_and(|names| names.contains(first)))
+        let names = self.execution.module_names.as_ref();
+        Ok(path
+            .first()
+            .is_some_and(|first| names.is_some_and(|names| names.contains(first))))
+    }
+    /// The names that could name a module, whatever the scope: the keywords, every module and
+    /// workspace member's library, and what a named import binds if each segment of its path
+    /// is such a name, as a path that ends in a module goes through modules only.
+    fn possible_modules(
+        &mut self,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<BTreeSet<String>> {
+        let mut names = BTreeSet::from(["crate", "self", "super"].map(str::to_owned));
+        let count = self.externs.values().map(BTreeMap::len).sum();
+        self.charge(count, check)?;
+        names.extend(self.externs.values().flat_map(BTreeMap::keys).cloned());
+        // The name each import binds, with the number of its segments not yet among `names`,
+        // and the imports that wait for a name, once per segment.
+        let mut imports: Vec<(String, usize)> = Vec::new();
+        let mut waiting: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for scope in 0..self.scopes.len() {
+            self.step(check)?;
+            let at = &self.scopes[scope];
+            let items = at.explicit.values().map(Vec::len).sum::<usize>();
+            let segments = at.imports.all.iter().map(|i| 1 + i.path.len());
+            let count = items + segments.sum::<usize>();
+            self.charge(count, check)?;
+            let at = &self.catalog.scopes[scope];
+            let module = |b: &Binding| b.candidate.as_ref().is_some_and(|c| c.module.is_some());
+            let modules = at.explicit.iter().filter(|(_, b)| b.iter().any(module));
+            names.extend(modules.map(|((_, name), _)| name.clone()));
+            for import in &at.imports.all {
+                if let Some(name) = import.binding_name() {
+                    for segment in &import.path {
+                        let waits = waiting.entry(segment.clone()).or_default();
+                        waits.push(imports.len());
+                    }
+                    imports.push((name.to_owned(), import.path.len()));
+                }
+            }
+        }
+        let mut found: Vec<String> = names.iter().cloned().collect();
+        while let Some(name) = found.pop() {
+            for index in waiting.remove(&name).unwrap_or_default() {
+                let (binds, left) = &mut imports[index];
+                *left -= 1;
+                if *left == 0 && names.insert(binds.clone()) {
+                    found.push(binds.clone());
+                }
+            }
+        }
+        Ok(names)
     }
     fn copy_names(
         &mut self,
@@ -6576,6 +6598,7 @@ mod memo_tests {
              mod c3 { pub use super::c4::*; }\nmod c4 { pub use super::c5::*; }\n\
              mod c5 { pub mod far { pub fn f() {} } }\npub use c1::*;\npub use far::*;",
             "pub use member::*;",
+            "use tokio::part as t1;\nuse t1::*;\nuse gone as t2;\npub use t2::*;",
         ];
         let mut resolved = 0;
         let pairs = LINES
@@ -6612,9 +6635,15 @@ mod memo_tests {
             let (cold, _) = resolve_all(&snapshot, false);
             let (warm, _) = resolve_all(&snapshot, true);
             assert_agree(&warm, &cold, &lib);
+            // A chain that is longer than the bound is past it for both.
+            let chains = |answers: &[String]| -> Vec<String> {
+                let chain = answers.iter().filter(|a| a.contains(" \"far::*\": "));
+                chain.cloned().collect()
+            };
+            assert_eq!(chains(&warm), chains(&cold), "{lib}");
             resolved += warm.iter().filter(|a| a.contains("native")).count();
         }
-        assert!(resolved > 760, "{resolved}");
+        assert!(resolved > 840, "{resolved}");
     }
 
     /// The answers for `lib` as the library of a crate, with `other` as the library of a
@@ -6739,7 +6768,8 @@ mod memo_tests {
     }
 
     /// #2120: globs in blocks, two globs with one name, modules whose globs name each other,
-    /// a module imported by `self`, and names that are a type in one file and a value in
+    /// a module imported by `self`, by way of other imports or by a raw name, an enum, a name
+    /// only a macro could bring in, and names that are a type in one file and a value in
     /// another.
     #[test]
     fn glob_lookups_agree_in_blocks_cycles_and_ambiguities() {
@@ -6748,7 +6778,10 @@ mod memo_tests {
              mod p { pub use crate::q::*; pub mod y { pub fn f() {} } }\n\
              mod q { pub use crate::p::*; pub fn y() {} }\n\
              mod t { pub mod v { pub fn f() {} } pub use other::*; }\n\
-             mod w { pub use crate::t::v; }\n";
+             mod w { pub use crate::t::v; }\n\
+             mod kinds { pub enum Kind { One } }\n\
+             mod prelude { pub use crate::a::*; pub use crate::a::z as z2; }\n\
+             mod r#type { pub mod r#in { pub fn f() {} } }\n";
         let mut resolved = 0;
         for body in [
             "use crate::a::*; { use z::*; z::f(); f(); }",
@@ -6757,6 +6790,18 @@ mod memo_tests {
             "use crate::a::{self}; use a::*; { use z::*; z::f(); }",
             "use crate::a::z::{self}; use crate::b::*; { use z::*; z::f(); f(); }",
             "use crate::q::*; { use y::*; y::f(); f(); }",
+            "use crate::a as c; use c as d; { use d::z as e; use e::*; e::f(); f(); }",
+            "use crate::{self as me}; { use me::a::*; { use z::*; z::f(); f(); } }",
+            "mod k { use super as up; use up::a::z::*; fn r() { f(); } }",
+            "use other as o; { use o::*; { use z::*; z::f(); f(); } }",
+            "use crate::kinds::Kind as K; { use K::*; One; f(); K::One; }",
+            "use crate::kinds::Kind as K; use K as L; { use L::*; use crate::b::*; One; z::f(); }",
+            "use crate::prelude::*; use z as i; { use i::*; i::f(); f(); }",
+            "use crate::prelude::*; use z2 as i; { use i::*; i::f(); f(); }",
+            "use crate::r#type as t; { use t::r#in as n; use n::*; n::f(); f(); }",
+            "use crate::r#type::r#in as r#mod; { use r#mod::*; r#mod::f(); f(); }",
+            "some_macro!(); use made as m; { use m::*; use crate::b::*; z::f(); f(); }",
+            "use crate::made as m; { use m::*; use crate::b::*; z::f(); f(); }",
             "use crate::p::*; use crate::q::*; { use y::*; y::f(); }",
             "use crate::q::y::*; f(); crate::q::y::f();",
             "use crate::t::v; v(); v::f(); crate::t::v();",
@@ -6779,17 +6824,25 @@ mod memo_tests {
     /// crates that are not here took more than a whole project's budget.
     #[test]
     fn globs_add_work_in_proportion() {
-        let work = |line: &dyn Fn(usize) -> String, globs: usize| {
+        let work = |line: &dyn Fn(usize) -> String, declared: bool, globs: usize| {
             let lines: String = (0..globs).map(line).collect();
             let lib = format!("{lines}pub fn run(a: Alpha) -> Beta {{\n    make(a)\n}}\n");
-            let (answers, work) = resolve_all(&snapshot(&[("src/lib.rs", &lib)]), true);
+            let mut manifest = MANIFEST.to_owned();
+            if declared {
+                manifest.extend((0..globs).map(|i| format!("dep{i} = '1'\n")));
+            }
+            let snapshot = snapshot_with(
+                &[("src/lib.rs", &lib)],
+                &[("Cargo.toml".to_owned(), manifest)],
+            );
+            let (answers, work) = resolve_all(&snapshot, true);
             assert!(
                 answers.iter().filter(|a| a.contains("::*\"")).count() == globs,
                 "{answers:#?}"
             );
             work
         };
-        let kinds: [(&str, &dyn Fn(usize) -> String); 4] = [
+        let kinds: [(&str, &dyn Fn(usize) -> String); 6] = [
             ("a crate's module", &|i| format!("use dep{i}::part::*;\n")),
             ("a crate", &|i| format!("use dep{i}::*;\n")),
             ("a module here", &|i| {
@@ -6798,11 +6851,17 @@ mod memo_tests {
             ("a module by another name", &|i| {
                 format!("mod dep{i} {{ pub fn f{i}() {{}} }}\nuse dep{i} as d{i};\nuse d{i}::*;\n")
             }),
+            ("a crate by another name", &|i| {
+                format!("use dep{i} as d{i};\nuse d{i}::*;\n")
+            }),
+            ("a crate's module by another name", &|i| {
+                format!("use dep{i}::part as d{i};\nuse d{i}::*;\n")
+            }),
         ];
-        for (kind, line) in kinds {
-            let [six, twelve, thirty] = [6, 12, 30].map(|globs| work(line, globs));
-            assert!(twelve <= 4 * six, "{kind}: {six}, {twelve}");
-            assert!(thirty <= 25 * six, "{kind}: {six}, {thirty}");
+        for ((kind, line), declared) in kinds.iter().flat_map(|k| [(k, false), (k, true)]) {
+            let [six, twelve, thirty] = [6, 12, 30].map(|globs| work(line, declared, globs));
+            assert!(twelve <= 4 * six, "{kind}, {declared}: {six}, {twelve}");
+            assert!(thirty <= 25 * six, "{kind}, {declared}: {six}, {thirty}");
         }
     }
 
