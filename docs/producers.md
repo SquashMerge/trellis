@@ -116,7 +116,7 @@ loadGate = true         # defer starts when 1-minute load >= CPU count (default 
 
 Only `enabled = true` is required. Out-of-range values are never clamped: the whole file is rejected and `trellis producer status` reports `invalidConfig` with the reason.
 
-**Approval rule:** `.trellis/producers.toml` alone starts nothing. Each producer also requires an approval written by a manual `trellis producer run` that ended `imported`. That approval records the trust profile, resource limits, executable, and environment of the manual run. To change an automatic run's memory limit or adopt a new default, run the producer manually again. If the toolchain changes or the checkout index is garbage-collected or replaced, `trellis producer status` reports `needsApproval` until you run it manually again.
+**Approval rule:** `.trellis/producers.toml` alone starts nothing. Each producer also requires an approval written by a manual `trellis producer run` that ended `imported`. That approval records the trust profile, resource limits, executable, and environment of the manual run. To change an automatic run's memory limit or adopt a new default, run the producer manually again. If the producer or its runtime (such as Node) no longer match the approval, the checkout's index is garbage-collected, or the checkout's folder is replaced, a new manual run is needed; `trellis producer status` then usually reports `needsApproval`. Building the index again doesn't end an approval.
 
 **Scheduling and gates:**
 
@@ -172,9 +172,15 @@ trellis producer plan --producer scip-java --trust trusted --java-build-tool gra
 
 ## Upgrading Trellis
 
-When a Trellis upgrade changes the index schema or native extractor, Trellis rebuilds the native index automatically. It retains the input directory of the last successful `producer run` per producer in place and attempts to re-import that batch through normal validation and joining without re-running the producer.
+Trellis keeps the input directory of the last successful full run per producer. For a [resident server](#resident-servers), that can be older than its latest import. If an upgrade or a new index loses the evidence, Trellis tries once to import that run again, through normal validation and without running the producer. Whether that works depends on what the upgrade does to the index:
 
-- If retained inputs are missing or incompatible with the new capture or pin, status, the web app, and MCP report **semantic evidence needs re-import** with a per-language reason. Re-run the producer (or refresh your configured pickup file) to clear the warning.
+- **The upgrade creates the index again,** because the index schema changed, as from 0.2.4 to 0.3: the import is refused, and the evidence is gone until the producer has run again ([#2170](https://github.com/SquashMerge/trellis/issues/2170)). The stored run belongs to an index revision that includes the hash of the old `trellis` program, and the new index doesn't have it. A run with approved [automatic re-runs](#automatic-re-runs) starts by itself; otherwise run the producer once by hand, or import a current artifact.
+- **The upgrade keeps the index:** the import can work if the index still has the revision that the run was made from, and the files, the project settings, the toolchain and the producer are unchanged.
+- **The index is created again by the same `trellis` executable,** for example because it was damaged: the import can work if nothing else changed, because the new index then has the same revision.
+
+Also:
+
+- If the import is refused, or the stored inputs are missing, status, the web app, and MCP report **semantic evidence needs re-import** with a per-language reason. While an automatic run is scheduled or running, `trellis status` and MCP say **catching up** instead; the web app doesn't. Re-run the producer (or refresh your configured pickup file) to clear the warning.
 - Languages that never had a producer remain `not_configured`.
 - Retained inputs are disposable caches and may be removed by garbage collection; keep any archival artifacts outside Trellis.
 - Upgrading from an older version that did not retain run inputs requires one fresh producer run per configured language.
