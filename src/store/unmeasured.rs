@@ -3270,13 +3270,13 @@ pub(crate) struct NamelessCalls {
     pub(crate) found: BTreeMap<crate::native_records::DocumentKey, (i64, usize)>,
     /// The callee of one couldn't be read to its end.
     pub(crate) unfinished: bool,
-    /// How many calls were read, with and without a name key.
+    /// How many calls were read, with and without a name key, in every query.
     pub(crate) read: usize,
 }
 
-/// Up to this many searched documents are each read for their calls. For more, one pass over
-/// the calls without a name key, which are few, first says which documents have any.
-const EACH_CALLS: usize = 16;
+/// The calls of one document that have no name key. Their index holds only such calls.
+pub(super) const CALLS_WITHOUT_A_NAME: &str = "SELECT start_byte,spelling
+    FROM native_version_calls WHERE vid=?1 AND callee_lookup_key IS NULL ORDER BY start_byte";
 
 impl EvidenceResponse {
     /// #2154: the calls of `keep`'s documents whose callee has no name key but spells one of
@@ -3320,22 +3320,10 @@ impl EvidenceResponse {
                 }
             }
         }
-        if documents.len() > EACH_CALLS {
-            let mut with = BTreeSet::new();
-            let mut statement = self.db.prepare_cached(
-                "SELECT vid FROM native_version_calls
-                 WHERE language='rust' AND callee_lookup_key IS NULL",
-            )?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                each(check)?;
-                with.insert(row.get::<_, i64>(0)?);
-            }
-            documents.retain(|(_, vid)| with.contains(vid));
-        }
-        let mut calls = self.db.prepare_cached(
-            "SELECT start_byte,spelling,callee_start,callee_lookup_key IS NULL
-             FROM native_version_calls WHERE vid=?1",
+        let mut calls = self.db.prepare_cached(CALLS_WITHOUT_A_NAME)?;
+        let mut callees = self.db.prepare_cached(
+            "SELECT callee_start FROM native_version_calls
+             WHERE vid=?1 AND callee_lookup_key IS NOT NULL AND callee_start IS NOT NULL",
         )?;
         let mut source = self
             .db
@@ -3344,21 +3332,17 @@ impl EvidenceResponse {
         for (key, vid) in documents {
             check()?;
             let mut nameless: Vec<(usize, Option<String>)> = Vec::new();
-            let mut keyed = BTreeSet::new();
             let mut rows = calls.query([vid])?;
             while let Some(row) = rows.next()? {
                 each(check)?;
                 result.read += 1;
-                if row.get(3)? {
-                    nameless.push((usize::try_from(row.get::<_, i64>(0)?)?, row.get(1)?));
-                } else if let Some(start) = row.get::<_, Option<i64>>(2)? {
-                    keyed.insert(usize::try_from(start)?);
-                }
+                nameless.push((usize::try_from(row.get::<_, i64>(0)?)?, row.get(1)?));
             }
             if nameless.is_empty() {
                 continue;
             }
-            nameless.sort_unstable();
+            // Where the callees of the document's other calls start, read once it matters.
+            let mut keyed: Option<BTreeSet<usize>> = None;
             let text: Vec<u8> = source.query_row([vid], |row| row.get(0))?;
             for (start, spelling) in nameless {
                 check()?;
@@ -3372,6 +3356,22 @@ impl EvidenceResponse {
                 };
                 let (places, finished) = identifier_places(callee.as_bytes(), names);
                 result.unfinished |= !finished;
+                if places.is_empty() {
+                    continue;
+                }
+                let keyed = match &mut keyed {
+                    Some(keyed) => keyed,
+                    None => {
+                        let mut starts = BTreeSet::new();
+                        let mut rows = callees.query([vid])?;
+                        while let Some(row) = rows.next()? {
+                            each(check)?;
+                            result.read += 1;
+                            starts.insert(usize::try_from(row.get::<_, i64>(0)?)?);
+                        }
+                        keyed.insert(starts)
+                    }
+                };
                 let mut places = places.into_iter().map(|at| start + at);
                 if let Some(at) = places.find(|at| !keyed.contains(at)) {
                     result.found.insert(key, (vid, at));

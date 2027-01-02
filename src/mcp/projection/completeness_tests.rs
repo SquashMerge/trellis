@@ -1702,48 +1702,65 @@ fn a_macro_shadowed_in_another_spelling_keeps_its_string() {
     }
 }
 
-/// #2154: an answer over one file reads only that file's calls; one over many reads those of
-/// the files that have a call without a name key.
+/// #2154: looking for calls without a name key reads only those of the searched files at this
+/// basis, and a file's other calls only if one of them spells the name: never those of other
+/// files or of a file's earlier version, however many files are searched.
 #[test]
 fn only_the_searched_files_are_read_for_calls_without_a_name_key() {
-    let nested = format!("fn f() {{ {} }}\n", "(target())(); ".repeat(40));
+    let nested = |calls: usize| format!("fn f() {{ {} }}\n", "(target())(); ".repeat(calls));
     let plain = format!("fn g() {{ {} }}\n", "target(); ".repeat(30));
+    let lib = "pub fn target() {}\nfn h() { target(); (target)(); }\n";
+    let other = "fn k() { target(); (other)(); }\n";
+    let old = nested(50);
     let mut files = vec![
-        (
-            "src/lib.rs".to_owned(),
-            "pub fn target() {}\nfn h() { target(); (target)(); }\n".to_owned(),
-        ),
-        ("src/nested.rs".to_owned(), nested),
+        ("src/lib.rs".to_owned(), lib),
+        ("src/nested.rs".to_owned(), old.as_str()),
+        ("src/other.rs".to_owned(), other),
     ];
-    files.extend((0..20).map(|n| (format!("src/p{n:02}.rs"), plain.clone())));
-    let files: Vec<(&str, &str)> = files
+    files.extend((0..20).map(|n| (format!("src/p{n:02}.rs"), plain.as_str())));
+    let files: Vec<(&str, &[u8])> = files
         .iter()
-        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .map(|(path, text)| (path.as_str(), text.as_bytes()))
         .collect();
-    let fixture = PublishedFixture::new(&files, &[]);
-    let read = fixture.store.evidence_response().unwrap();
-    let selected = read.selected(Some(fixture.pin)).unwrap();
-    for (searched, calls) in [
-        (Some("src/lib.rs"), 2),
-        (Some("src/p00.rs"), 30),
-        // Each inner call has a name key, and each outer one has none.
-        (Some("src/nested.rs"), 80),
-        (None, 82),
-    ] {
+    let (_state, workspace, store, earlier) = native_store(&files, None, &[]);
+    std::fs::write(workspace.path().join("src/nested.rs"), nested(40)).unwrap();
+    let (pin, _owner) = crate::index_coordinator::reconcile_workspace(
+        &store,
+        &crate::indexer::IndexOptions::new(workspace.path().to_owned()),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        |_| {},
+    )
+    .unwrap();
+    let read = store.evidence_response().unwrap();
+    let selected = read.selected(Some(pin)).unwrap();
+    let count = |selected, keep: &dyn Fn(&str) -> bool, calls: usize, paths: &[&str]| {
         let found = read
             .mcp_calls_without_a_name(
-                &selected,
-                &|key| searched.is_none_or(|path| key.path == path),
+                selected,
+                &|key| keep(&key.path),
                 &["target".to_owned()],
                 &mut || Ok(()),
             )
             .unwrap();
-        assert_eq!(found.read, calls, "{searched:?}");
+        assert_eq!(found.read, calls);
         assert!(!found.unfinished);
-        let paths: Vec<_> = found.found.keys().map(|key| key.path.as_str()).collect();
-        let expected = searched.is_none_or(|path| path == "src/lib.rs");
-        assert_eq!(paths, ["src/lib.rs"][..expected as usize], "{searched:?}");
-    }
+        let found: Vec<_> = found.found.keys().map(|key| key.path.as_str()).collect();
+        assert_eq!(found, paths);
+    };
+    // The earlier version is still there.
+    let before = read.selected(Some(earlier)).unwrap();
+    count(&before, &|path| path == "src/nested.rs", 100, &[]);
+    let counted = |keep: &dyn Fn(&str) -> bool, calls, paths: &[&str]| {
+        count(&selected, keep, calls, paths);
+    };
+    counted(&|path| path == "src/p00.rs", 0, &[]);
+    counted(&|path| path == "src/other.rs", 1, &[]);
+    counted(&|path| path == "src/lib.rs", 2, &["src/lib.rs"]);
+    // Each inner call has a name key, and each outer one has none.
+    counted(&|path| path == "src/nested.rs", 80, &[]);
+    // 22 files, and all 23.
+    counted(&|path| path != "src/nested.rs", 3, &["src/lib.rs"]);
+    counted(&|_| true, 83, &["src/lib.rs"]);
 }
 
 /// #2154: every file that counts in `unreadSource` or `unverifiedIncludes` is named once, for
