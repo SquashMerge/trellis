@@ -1,8 +1,9 @@
 //! Test-support stand-in for a semantic producer. Its behavior comes from a
 //! JSON mode file named by `--mode-file <abs>`, or by the first argument when
 //! that ends in `.json` (the stub then stands in for `node`, which consumes a leading
-//! `--max-old-space-size=` V8 flag before its script, as the stub does). Keys, all
-//! optional, run in this order:
+//! `--max-old-space-size=` V8 flag before its script, as the stub does). For `--version`,
+//! an adjacent `<executable>.version.json` supplies a separate mode. Keys, all optional,
+//! run in this order:
 //!
 //! - `marker`: file that receives argv before anything else;
 //! - `niceness`: file to which this run appends its nice value (#2102);
@@ -105,6 +106,10 @@ fn main() {
     );
     let mode_file = match args.get(first).map(String::as_str) {
         Some("--mode-file") => args.get(first + 1).cloned(),
+        Some("--version") => {
+            let mode = Path::new(&args[0]).with_extension("version.json");
+            mode.is_file().then(|| mode.to_string_lossy().into_owned())
+        }
         Some(first) if first.ends_with(".json") => Some(first.to_owned()),
         _ => None,
     };
