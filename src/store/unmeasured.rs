@@ -3,6 +3,7 @@
 //! diagnostic, its stored gap ranges, and the document's captured bytes. Nothing is
 //! re-measured, and a document is read only when its tuple is partial or failed.
 use super::*;
+use std::borrow::Cow;
 
 #[cfg(test)]
 mod attribute_tests;
@@ -1097,7 +1098,9 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
                         }
                         if bang
                             && let Some(&(from, to)) = path.last()
-                            && identity.module_macros.contains(stripped(&text[from..to]))
+                            && identity
+                                .module_macros
+                                .contains(&*macro_name(&text[from..to]))
                         {
                             // C4: the macro's body could load a module file here.
                             scan.signal.get_or_insert(path[0].0);
@@ -1178,6 +1181,16 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
 /// A word as a name: a raw identifier's name without its `r#`.
 fn stripped(word: &[u8]) -> &[u8] {
     word.strip_prefix(b"r#").unwrap_or(word)
+}
+
+/// [`stripped`], in NFC as Rust compares names: two spellings of a macro's name are one macro.
+fn macro_name(word: &[u8]) -> Cow<'_, [u8]> {
+    let name = stripped(word);
+    std::str::from_utf8(name)
+        .ok()
+        .filter(|name| !name.is_ascii())
+        .and_then(|name| crate::native_records::lookup("rust", name).ok())
+        .map_or(Cow::Borrowed(name), |name| Cow::Owned(name.into_bytes()))
 }
 
 /// #1738: the masks of one document's opaque Rust regions, given which [`LITERAL_MACROS`]

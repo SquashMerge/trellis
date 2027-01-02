@@ -1672,6 +1672,19 @@ fn a_tokenizer_that_stops_is_not_accounted() {
     }
 }
 
+/// #2154: a string passed to a macro that another spelling of its name shadows is kept, so the
+/// field is absent.
+#[test]
+fn a_macro_shadowed_in_another_spelling_keeps_its_string() {
+    let caller = "macro_rules! r#\u{e9}cho { ($s:literal) => { $s }; }\n\
+        macro_rules! e\u{301}cho { ($s:literal) => { include!($s) }; }\n\
+        pub fn caller() { let _ = r#\u{e9}cho!(\"target\"); }\n";
+    let completeness =
+        target_completeness(&[("src/lib.rs", "pub fn target() {}\n"), ("src/a.rs", caller)]);
+    assert_eq!(completeness["status"], "gaps", "{completeness}");
+    assert!(completeness.get("callsInText").is_none(), "{completeness}");
+}
+
 /// #2154: an answer over one file reads only that file's calls; one over many reads those of
 /// the files that have a call without a name key.
 #[test]

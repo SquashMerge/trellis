@@ -81,7 +81,7 @@ The list is a **name match, not proof**. Read each native caller's `bindingMatch
     bring in more calls. Find out where it leads, or report that this wasn't checked.
   - For a Rust target, `unreadPlaces` names up to eight of the files for `unreadSource` and
     `unverifiedInclude`, and `unreadPlacesMore` counts the others. Only compact answers have
-    them, and a full answer names no more files.
+    them. A full answer doesn't list the rest: its `gaps` are a separate, limited sample.
   - For another language, ask again with `detail:"full"` at the same `basis` and read `gaps`. It is
     only a sample and can be empty.
   - If an answer names fewer files than the reason counts, look at the other includes that matter
