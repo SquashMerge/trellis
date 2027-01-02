@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn selected_capture_and_reconcile_use_the_revision_index() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V70).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V71).unwrap();
     for (label, sql) in [
         ("capture", SELECTED_CAPTURE_SNAPSHOT_SQL),
         ("reconcile", SELECTED_RECONCILE_FILES_SQL),
@@ -37,7 +37,7 @@ fn selected_capture_and_reconcile_use_the_revision_index() {
 #[test]
 fn raw_proof_release_starts_from_unselected_captures() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V70).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V71).unwrap();
     let plan: Vec<String> = db
         .prepare(&format!("EXPLAIN QUERY PLAN {RAW_PROOF_RELEASE_SQL}"))
         .unwrap()
@@ -60,7 +60,7 @@ fn raw_proof_release_starts_from_unselected_captures() {
 #[test]
 fn raw_proof_release_probes_provenance_by_index() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V70).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V71).unwrap();
     let plan = |sql: &str| -> Vec<String> {
         db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
             .unwrap()
@@ -97,7 +97,7 @@ fn raw_proof_release_probes_provenance_by_index() {
 #[test]
 fn chunked_deletes_find_their_rows_by_key() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V70).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V71).unwrap();
     let mut statements: Vec<String> = Vec::new();
     for (table, filter) in semantic_payload::PAYLOAD_CHILDREN {
         statements.push(semantic_payload::payload_chunk_sql(table, filter));
@@ -144,7 +144,7 @@ fn chunked_deletes_find_their_rows_by_key() {
 #[test]
 fn incomplete_current_schema_is_rejected() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V70).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V71).unwrap();
     db.pragma_update(None, "user_version", DATABASE_SCHEMA_VERSION)
         .unwrap();
     validate_cache_shape(&db).unwrap();
@@ -162,7 +162,7 @@ fn incomplete_current_schema_is_rejected() {
 #[test]
 fn per_file_manifest_lookup_uses_the_path_index() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V70).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V71).unwrap();
     db.pragma_update(None, "user_version", DATABASE_SCHEMA_VERSION)
         .unwrap();
     validate_cache_shape(&db).unwrap();
@@ -190,7 +190,7 @@ fn per_file_manifest_lookup_uses_the_path_index() {
 #[test]
 fn header_and_changing_manifest_plan_avoid_wide_revision_scans() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V70).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V71).unwrap();
     db.pragma_update(None, "user_version", DATABASE_SCHEMA_VERSION)
         .unwrap();
     validate_cache_shape(&db).unwrap();
@@ -533,7 +533,7 @@ fn hot_pair_check_skips_stable_history_but_admission_checks_it() {
 #[test]
 fn native_reference_reads_use_owner_ordered_primary_key() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V70).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V71).unwrap();
     for sql in [
         "SELECT id,owner_syntax_id,ordinal,start_byte,end_byte,spelling,COALESCE(lookup_key,spelling) FROM native_version_references WHERE vid=1 ORDER BY owner_syntax_id,ordinal",
         "SELECT EXISTS(SELECT 1 FROM native_version_references WHERE vid=1 AND owner_syntax_id=X'00')",
@@ -561,7 +561,7 @@ fn native_reference_reads_use_owner_ordered_primary_key() {
 /// The steps of the plan for `sql`, with nulls for its `values` values.
 fn plan_with_nulls(sql: &str, values: usize) -> Vec<String> {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V70).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V71).unwrap();
     let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
     let nulls = rusqlite::params_from_iter(vec![rusqlite::types::Null; values]);
     let steps = plan.query_map(nulls, |row| row.get(3)).unwrap();
@@ -630,7 +630,7 @@ fn uses_start_from_the_used_declaration() {
 fn a_common_name_costs_the_language_check_nothing() {
     let steps = |calls: u32| {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V70).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V71).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         // SQLite skips a join with an empty table, so there is one document.
         db.execute(
@@ -654,6 +654,131 @@ fn a_common_name_costs_the_language_check_nothing() {
         let mismatched: bool = check.query_row(values, |row| row.get(0)).unwrap();
         assert!(!mismatched);
         check.get_status(rusqlite::StatementStatus::VmStep)
+    };
+    assert_eq!(steps(10), steps(1000));
+}
+
+/// SQLite looks up the children of every row it deletes. Without an index that has all columns
+/// of the key, it reads more of the child table than the children, often all of it: each deleted
+/// graph node read all classes (#2192). The keys without one are here, with why that is cheap.
+#[test]
+fn every_foreign_key_finds_its_children_by_index() {
+    const KEPT: &str = "the parent is deleted only with the whole index, after its children";
+    const QUEUE: &str = "the child table holds one small row for each file now being cleaned up";
+    const FEW: &str = "the child table has at most a few rows for each type checker";
+    // For these, an index finds the rows of one file, payload or revision.
+    const GONE: &str = "those rows are deleted before the parent";
+    const SHARED: &str = "they are one row for each revision that still has the file";
+    let expected: BTreeMap<&str, &str> = [
+        ("native_source_set_dependencies(dependency_id)", KEPT),
+        (
+            "document_versions(producer_id,producer_version,language)",
+            KEPT,
+        ),
+        ("semantic_revision_producers(id,version)", KEPT),
+        (
+            "semantic_payloads(producer_id,producer_version,language)",
+            KEPT,
+        ),
+        (
+            "semantic_coverage(producer_id,producer_version,language)",
+            KEPT,
+        ),
+        ("native_release_candidate_versions(vid)", QUEUE),
+        ("native_release_candidate_graphs(gid)", QUEUE),
+        ("native_release_candidate_classes(cid)", QUEUE),
+        ("semantic_release_candidate_payloads(payload_id)", QUEUE),
+        ("semantic_pending_target(revision_id)", KEPT),
+        ("semantic_pending_selections(base_captured_pin)", KEPT),
+        ("semantic_pending_selections(base_batch_id)", FEW),
+        ("semantic_pending_selections(basis_pin)", KEPT),
+        ("semantic_pending_selections(captured_pin)", KEPT),
+        ("semantic_pending_selections(batch_id)", FEW),
+        ("semantic_catchup_commits(target_revision_id)", KEPT),
+        ("graph_projections(vid,language)", GONE),
+        ("classes(cid,gid)", GONE),
+        ("native_version_call_regions(vid,region_id)", GONE),
+        ("semantic_coverage(revision_id,language,path)", GONE),
+        (
+            "semantic_coverage(revision_id,producer_id,producer_version)",
+            GONE,
+        ),
+        ("semantic_provenance(payload_id,basis_id)", GONE),
+        ("semantic_symbols(payload_id,provenance_ordinal)", GONE),
+        (
+            "semantic_declaration_bindings(payload_id,provenance_ordinal)",
+            GONE,
+        ),
+        ("semantic_references(payload_id,provenance_ordinal)", GONE),
+        (
+            "semantic_producer_references(payload_id,provenance_ordinal)",
+            GONE,
+        ),
+        (
+            "semantic_call_bindings(payload_id,provenance_ordinal)",
+            GONE,
+        ),
+        (
+            "semantic_type_relationships(payload_id,provenance_ordinal)",
+            GONE,
+        ),
+        ("revision_documents(cid,gid)", SHARED),
+        ("revision_documents(gid,vid)", SHARED),
+        ("revision_documents(vid,language,path)", SHARED),
+    ]
+    .into();
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(CACHE_SCHEMA_V71).unwrap();
+    let keys: Vec<(String, String)> = db
+        .prepare(
+            "SELECT t.name,group_concat(f.\"from\" ORDER BY f.seq)
+             FROM sqlite_schema t, pragma_foreign_key_list(t.name) f
+             WHERE t.type='table' GROUP BY t.name,f.id",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(keys.len() > 100, "{}", keys.len());
+    let mut scanned = BTreeSet::new();
+    for (table, key) in keys {
+        let by: Vec<String> = key.split(',').map(|column| format!("{column}=?")).collect();
+        let sql = format!("SELECT 1 FROM {table} WHERE {}", by.join(" AND "));
+        let plan = plan_with_nulls(&sql, by.len());
+        // The step ends with the columns it searches by, as in `(gid=? AND id=?)`. SQLite calls
+        // an INTEGER PRIMARY KEY `rowid`.
+        let searched: BTreeSet<&str> = plan[0]
+            .rsplit_once('(')
+            .map(|(_, columns)| columns.trim_end_matches(')').split(" AND ").collect())
+            .unwrap_or_default();
+        if !searched.contains("rowid=?") && !by.iter().all(|by| searched.contains(by.as_str())) {
+            scanned.insert(format!("{table}({key})"));
+        }
+    }
+    let expected: BTreeSet<String> = expected.into_keys().map(str::to_owned).collect();
+    assert_eq!(scanned, expected);
+}
+
+/// Deleting a graph node costs the same with 10 classes of other files as with 1,000 (#2192).
+#[test]
+fn deleting_a_graph_node_reads_no_other_class() {
+    let steps = |classes: u32| {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(CACHE_SCHEMA_V71).unwrap();
+        db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        db.execute_batch(&format!(
+            "INSERT INTO graph_nodes(gid,id,name,kind) VALUES(1,x'01','node','function');
+             INSERT INTO graph_node_trigrams(rowid,name) SELECT rowid,name FROM graph_nodes;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{classes})
+             INSERT INTO classes(cid,gid,id,name,qualified_name,path,payload)
+             SELECT 2,2,CAST(i AS BLOB),'C','C','c.rs','{{}}' FROM n;"
+        ))
+        .unwrap();
+        db.pragma_update(None, "foreign_keys", "ON").unwrap();
+        let mut delete = db.prepare("DELETE FROM graph_nodes WHERE gid=1").unwrap();
+        assert_eq!(delete.execute([]).unwrap(), 1);
+        delete.get_status(rusqlite::StatementStatus::VmStep)
     };
     assert_eq!(steps(10), steps(1000));
 }

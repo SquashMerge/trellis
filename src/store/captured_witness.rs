@@ -195,7 +195,7 @@ mod tests {
     #[test]
     fn orphan_witness_chunk_invalidates_marker_and_allows_complete_rebuild() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V70).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V71).unwrap();
         db.pragma_update(None, "foreign_keys", "ON").unwrap();
         db.execute(
             "INSERT INTO semantic_raw_batches VALUES(1,'producer','1','profile',
@@ -268,7 +268,7 @@ mod tests {
     #[test]
     fn a_witness_loses_its_header_with_its_first_document() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V70).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V71).unwrap();
         db.pragma_update(None, "foreign_keys", "ON").unwrap();
         for (batch, documents) in [
             (1, WITNESS_DOCUMENT_ROWS - 10),
@@ -309,7 +309,7 @@ mod tests {
     #[test]
     fn orphan_witness_cleanup_defers_batches_past_the_header_chunk() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V70).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V71).unwrap();
         db.pragma_update(None, "foreign_keys", "ON").unwrap();
         let hash = "a".repeat(64);
         // One more header and one more proof than their release chunks take: the first batch
