@@ -80,10 +80,12 @@ The list is a **name match, not proof**. Read each native caller's `bindingMatch
   - `unverifiedInclude`: Trellis couldn't check where an `include!` with `OUT_DIR` leads; it may
     bring in more calls. Find out where it leads, or report that this wasn't checked.
   - For a Rust target, `unreadPlaces` names up to eight of the files for `unreadSource` and
-    `unverifiedInclude`, and `unreadPlacesMore` counts the others. Only compact answers have them.
-  - To find more of them, or for another language, ask again with `detail:"full"`
-    at the same `basis` and read `gaps`. It is only a sample and can be empty. If it names fewer
-    files than the reason counts, look at the other includes that matter and at what they include.
+    `unverifiedInclude`, and `unreadPlacesMore` counts the others. Only compact answers have
+    them, and a full answer names no more files.
+  - For another language, ask again with `detail:"full"` at the same `basis` and read `gaps`. It is
+    only a sample and can be empty.
+  - If an answer names fewer files than the reason counts, look at the other includes that matter
+    and at what they include.
     For `unreadSource`, the file can be outside `paths`. For `unverifiedInclude`, look for includes
     with `OUT_DIR`. Report what you couldn't check.
   - No answer names the files for `included` and `macroText`. Search the searched files for

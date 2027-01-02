@@ -1482,6 +1482,13 @@ fn other_calls_without_a_name_key_leave_the_list_complete() {
     let completeness = &page["data"]["completeness"];
     assert_eq!(completeness["gapDocuments"], 0, "{page}");
     assert_eq!(completeness["callsInText"], "accounted", "{page}");
+    // The `r` of a raw name is no name.
+    for call in ["(r#\u{e9})()", "(r#other)()"] {
+        let lib = format!("pub fn r() {{}}\npub fn caller() {{ {call}; }}\n");
+        let fixture = PublishedFixture::new(&[("src/lib.rs", &lib)], &[]);
+        let page = incoming_page(&fixture, ("src/lib.rs", "r"), 50);
+        assert_eq!(page["data"]["completeness"]["gapDocuments"], 0, "{page}");
+    }
 
     let files = [
         ("src/lib.rs", "pub fn target() {}\n"),
@@ -1625,32 +1632,43 @@ fn a_bound_that_stops_an_include_is_not_accounted() {
 }
 
 /// #2154: where the tokenizer stops, what follows isn't checked, so the field is absent: here
-/// a string with the name escaped. It is the same in an included text, and where the included
-/// text has no such string.
+/// a string or an attribute with the name escaped. It is the same in an included text.
 #[test]
 fn a_tokenizer_that_stops_is_not_accounted() {
-    let lib = |body: &str| format!("pub fn target() {{}}\npub fn caller() {{\n    {body}\n}}\n");
-    for (stopped, expected) in [
+    for (body, expected) in [
+        // A word before a quote, as an edition before 2021 reads them.
         (r#"relay!(prefix"ignored", "\x74arget");"#, false),
-        (r#"relay!(prefix"ignored", "other");"#, false),
+        (r#"relay!('a: loop { break'a; } "\x74arget");"#, false),
+        (
+            r#"relay!('a: loop { break'a; } #[serde(deserialize_with = "\x74arget")] struct S;);"#,
+            false,
+        ),
+        // A syntax error.
+        (r#"let _ = '\z'; relay!("\x74arget");"#, false),
+        // An include that isn't followed stops no check.
         (r#"relay!(include, "other");"#, true),
     ] {
-        let completeness = target_completeness(&[("src/lib.rs", &lib(stopped))]);
-        assert_eq!(completeness["status"], "gaps", "{stopped} {completeness}");
-        let field = completeness.get("callsInText");
-        assert_eq!(field.is_some(), expected, "{stopped} {completeness}");
-
-        let text = lib("let _ = include!(\"piece.inc.rs\");");
-        let piece = format!("fn piece() {{ {stopped} }}\n");
-        let fixture =
-            PublishedFixture::new(&[("src/lib.rs", &text), ("src/piece.inc.rs", &piece)], &[]);
-        // Only the file with the `include!` is searched.
-        let searched = ["src/lib.rs"];
-        let page = incoming_page_in(&fixture, ("src/lib.rs", "target"), 50, Some(&searched));
-        let completeness = &page["data"]["completeness"];
-        assert_eq!(completeness["status"], "gaps", "{stopped} {page}");
-        let field = completeness.get("callsInText");
-        assert_eq!(field.is_some(), expected, "{stopped} {page}");
+        let caller = format!("pub fn caller() {{ {body} }}\n");
+        let lib = "pub fn target() {}\n";
+        let include = "const _: () = include!(\"piece.rs\");\n";
+        for (files, searched) in [
+            (vec![("src/lib.rs", lib), ("src/a.rs", &caller)], None),
+            (
+                vec![
+                    ("src/lib.rs", lib),
+                    ("src/a.rs", include),
+                    ("src/piece.rs", &caller),
+                ],
+                Some(&["src/lib.rs", "src/a.rs"][..]),
+            ),
+        ] {
+            let fixture = PublishedFixture::new(&files, &[]);
+            let page = incoming_page_in(&fixture, ("src/lib.rs", "target"), 50, searched);
+            let completeness = &page["data"]["completeness"];
+            assert_eq!(completeness["status"], "gaps", "{body} {page}");
+            let field = completeness.get("callsInText");
+            assert_eq!(field.is_some(), expected, "{body} {page}");
+        }
     }
 }
 

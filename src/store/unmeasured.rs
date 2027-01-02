@@ -748,10 +748,7 @@ impl Iterator for Lexer<'_> {
                             None => return self.stop(),
                         }
                     } else {
-                        if prefix == b"r"
-                            && hashes == 1
-                            && next.is_some_and(|&byte| identifier_byte(byte))
-                        {
+                        if prefix == b"r" && hashes == 1 && identifier_starts(text, word + 1) {
                             // A raw identifier, `r#name`, is one token.
                             word = word_end(text, word + 1);
                         }
@@ -1850,6 +1847,16 @@ fn word_end(text: &[u8], from: usize) -> usize {
         at += 1;
     }
     at
+}
+
+/// Whether an identifier or a number starts at `at`, also outside ASCII.
+fn identifier_starts(text: &[u8], at: usize) -> bool {
+    let Some(rest) = text.get(at..).filter(|rest| !rest.is_empty()) else {
+        return false;
+    };
+    let first = rest[..rest.len().min(4)].utf8_chunks().next();
+    let first = first.and_then(|chunk| chunk.valid().chars().next());
+    identifier_byte(rest[0]) || first.is_some_and(unicode_ident::is_xid_start)
 }
 
 /// Write every non-ASCII or vertical-tab Rust whitespace character in `mask`, a run of token
@@ -3370,27 +3377,16 @@ impl EvidenceResponse {
 fn identifier_places(text: &[u8], names: &[String]) -> (Vec<usize>, bool) {
     let mut lexer = Lexer::new(text);
     let mut places = Vec::new();
-    // Where a raw identifier's `r` and `#` start, just before this token: the tokenizer joins
-    // them only with an ASCII name. They are part of the callee's token.
-    let (mut r, mut raw) = (None, None);
     let mut read = 0;
     for (at, end, lexeme) in lexer.by_ref() {
-        let word = &text[at..end];
-        let start = raw.take().filter(|_| read == at).unwrap_or(at);
-        raw = r.take().filter(|_| read == at && word == b"#");
         read = end;
-        if lexeme != Lexeme::Word {
-            continue;
-        }
-        if word == b"r" {
-            r = Some(at);
-        }
-        if std::str::from_utf8(word)
-            .ok()
-            .and_then(|word| crate::native_records::lookup("rust", word).ok())
-            .is_some_and(|word| names.contains(&word))
+        if lexeme == Lexeme::Word
+            && std::str::from_utf8(&text[at..end])
+                .ok()
+                .and_then(|word| crate::native_records::lookup("rust", word).ok())
+                .is_some_and(|word| names.contains(&word))
         {
-            places.push(start);
+            places.push(at);
         }
     }
     let rest = &text[read..];
