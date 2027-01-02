@@ -364,6 +364,27 @@ fn a_folder_that_cannot_be_read_is_unclear() {
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// A `#[path]` whose value isn't its text is unclear, even if a file of that text is indexed:
+/// Rust loads the other one. A line break without a carriage return is as written.
+#[test]
+fn a_path_that_rust_reads_differently_is_unclear() {
+    for (literal, written, loaded) in [
+        ("\"a\r\nb.rs\"", "src/a\r\nb.rs", "src/a\nb.rs"),
+        ("r\"a\r\nb.rs\"", "src/a\r\nb.rs", "src/a\nb.rs"),
+        ("\"a\\\n b.rs\"", "src/a\\\n b.rs", "src/ab.rs"),
+    ] {
+        let text = format!("#[path = {literal}] mod x;");
+        let files = [("src/a.rs", text.as_str()), (written, X), (loaded, X)];
+        let found = unclear(&files, &["src/a.rs", written]);
+        assert_eq!(found.len(), 1, "{literal:?}");
+    }
+    let files = [
+        ("src/a.rs", "#[path = \"a\nb.rs\"] mod x;"),
+        ("src/a\nb.rs", X),
+    ];
+    assert_eq!(unclear(&files, &["src/a.rs", "src/a\nb.rs"]), []);
+}
+
 /// Every form of `mod name;` the rule doesn't read, each with every file indexed it could
 /// mean.
 #[test]
