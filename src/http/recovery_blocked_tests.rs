@@ -18,6 +18,29 @@ fn assert_queued(store: &Store, accepted: &crate::store::requests::Request) {
 }
 
 #[test]
+fn startup_sqlite_full_reports_recovery_blocked() {
+    let (_tmp, store, state, _roots, _identity) = super::exceptional_recovery_tests::fixture();
+    let accepted = store.current_request().unwrap().unwrap();
+
+    for _ in 0..5 {
+        *state.test_startup_error.lock().unwrap() = Some(
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                None,
+            )
+            .into(),
+        );
+        next_attempt(&state).unwrap_err();
+    }
+
+    let expected = Some("recovery_blocked: database or disk is full");
+    assert_eq!(state.recovery_blocker().as_deref(), expected);
+    let row = store.request_by_id(&accepted.id).unwrap().unwrap();
+    assert_eq!(row.state, "failed");
+    assert_eq!(row.error_code.as_deref(), expected);
+}
+
+#[test]
 fn persistent_recreation_fault_fails_accepted_work_then_recovers_without_replaying_it() {
     let (_tmp, store, state, roots, identity) = super::exceptional_recovery_tests::fixture();
     let q0 = store.current_request().unwrap().unwrap();
