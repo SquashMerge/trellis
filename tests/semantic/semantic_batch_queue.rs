@@ -594,20 +594,19 @@ fn commit_contention_requeues_the_request_instead_of_rejoining_or_failing() {
         .unwrap();
     let marker = home_marker.path().join("commit-busy.marker");
     // The first COMMIT fails from contention and rolls back; the request is requeued typed
-    // `storage_busy` instead of being re-joined (which would charge the lookup budget again).
-    // This fixture costs 376 lookup steps per join. A limit of 631 admits one join but
-    // not two, so an in-request re-join after the failed COMMIT hits `limit_exceeded`.
-    let world = World::new(
-        four_language_workspace,
-        &[
-            ("TRELLIS_TEST_SEMANTIC_COMMIT_BUSY", marker.as_path()),
-            (
-                "TRELLIS_TEST_SEMANTIC_LIMITS",
-                Path::new(r#"{"lookup_steps":631}"#),
-            ),
-        ],
-    );
+    // `storage_busy` instead of being re-joined, so it is claimed twice.
+    let world = World::new(four_language_workspace, &[]);
     let (descriptor, sha) = four_language_batch(&world);
+    world.stop_daemon();
+    let log = world._temp.path().join("daemon.log");
+    let _daemon = LoggedDaemon::start(
+        &world.home,
+        &log,
+        &[(
+            "TRELLIS_TEST_SEMANTIC_COMMIT_BUSY",
+            marker.to_str().unwrap(),
+        )],
+    );
     let before = world.head();
     let imported = succeeded(&world.import(&descriptor, &sha));
     assert!(marker.exists(), "the COMMIT failed from contention once");
@@ -619,6 +618,7 @@ fn commit_contention_requeues_the_request_instead_of_rejoining_or_failing() {
         queue.iter().all(|row| row.1 == "done" && row.2.is_none()),
         "contention is never a failed request: {queue:?}"
     );
+    assert_eq!(claims_and_joins(&world, &log).0, 2);
     assert_eq!(world.count("SELECT count(*) FROM semantic_raw_batches"), 1);
 }
 
@@ -1676,22 +1676,40 @@ fn watcher_cutoff_edit_after_staging_rejoins_against_new_destination() {
     assert!(queue.iter().all(|row| row.1 == "done" && row.2.is_none()));
 }
 
+/// How often the import of the last request was claimed and joined, from its daemon's
+/// diagnostics in `log`, once that request has ended.
+fn claims_and_joins(world: &World, log: &Path) -> (usize, usize) {
+    let id = world.queue().pop().unwrap().0;
+    let mut text = String::new();
+    trellis::testing::wait_until("the request's last marker", || {
+        text = fs::read_to_string(log).unwrap_or_default();
+        text.contains(&format!("request_terminal detail=id={id}"))
+    });
+    (
+        text.matches(&format!("request_claimed detail=id={id}"))
+            .count(),
+        text.matches("semantic-join-ledger ").count(),
+    )
+}
+
+/// Each join of a request has to fit the lookup limit, but not all of them together (#2176).
 #[test]
-fn lookup_budget_spans_the_rejoin_after_a_cutoff_edit() {
+fn each_join_of_a_request_has_its_own_lookup_budget() {
     let marker = Builder::new()
         .prefix("semantic-cutoff-budget-")
         .tempdir_in("/tmp")
         .unwrap();
     let socket = marker.path().join("cutoff.sock");
-    // This fixture costs 355 lookup steps before the late edit and 326 afterwards. The
-    // limit admits either join alone, but not their cumulative in-request work (681).
+    let limit = Path::new(r#"{"lookup_steps":631}"#);
+    let log = marker.path().join("edit.log");
+    // An edit after the first join. The fixture costs 355 lookup steps before the late edit and
+    // 326 afterwards: 681 together.
     let (world, output, advanced, _, _) = import_with_cutoff_edit(
         &[
             ("TRELLIS_TEST_SEMANTIC_CUTOFF_SOCKET", &socket),
-            (
-                "TRELLIS_TEST_SEMANTIC_LIMITS",
-                Path::new(r#"{"lookup_steps":631}"#),
-            ),
+            ("TRELLIS_TEST_SEMANTIC_LIMITS", limit),
+            ("TRELLIS_INDEX_DIAGNOSTICS", Path::new("1")),
+            ("TRELLIS_TEST_DAEMON_STDERR", &log),
         ],
         &socket,
         |world| {
@@ -1702,6 +1720,45 @@ fn lookup_budget_spans_the_rejoin_after_a_cutoff_edit() {
             .unwrap();
         },
     );
+    let imported = succeeded(&output);
+    let published: IndexPin =
+        serde_json::from_value(imported["publishedRevision"].clone()).unwrap();
+    assert!(published.index_revision >= advanced.index_revision + 2);
+    assert_eq!(world.count("SELECT count(*) FROM semantic_raw_batches"), 1);
+    // A new claim would have a new budget anyway. A late event of the watcher for the same edit
+    // can cause one more join.
+    let (claims, joins) = claims_and_joins(&world, &log);
+    assert!(claims == 1 && joins >= 2, "{claims} claims, {joins} joins");
+
+    // A publication conflict without an edit. Each of the two joins costs 376 steps.
+    let lost = marker.path().join("commit-lost.marker");
+    let log = marker.path().join("conflict.log");
+    let world = World::new(
+        four_language_workspace,
+        &[
+            ("TRELLIS_TEST_SEMANTIC_COMMIT_LOST", &lost),
+            ("TRELLIS_TEST_SEMANTIC_LIMITS", limit),
+            ("TRELLIS_INDEX_DIAGNOSTICS", Path::new("1")),
+            ("TRELLIS_TEST_DAEMON_STDERR", &log),
+        ],
+    );
+    let (descriptor, sha) = four_language_batch(&world);
+    succeeded(&world.import(&descriptor, &sha));
+    assert!(lost.exists(), "the first COMMIT was lost");
+    assert_eq!(world.count("SELECT count(*) FROM semantic_raw_batches"), 1);
+    let (claims, joins) = claims_and_joins(&world, &log);
+    assert!(claims == 1 && joins >= 2, "{claims} claims, {joins} joins");
+
+    // One join alone over the limit still ends the import.
+    let world = World::new(
+        four_language_workspace,
+        &[(
+            "TRELLIS_TEST_SEMANTIC_LIMITS",
+            Path::new(r#"{"lookup_steps":200}"#),
+        )],
+    );
+    let (descriptor, sha) = four_language_batch(&world);
+    let output = world.import(&descriptor, &sha);
     assert!(!output.status.success());
     let row = world.queue().pop().unwrap();
     assert_eq!(row.1, "failed");
@@ -1711,11 +1768,6 @@ fn lookup_budget_spans_the_rejoin_after_a_cutoff_edit() {
         &output.stderr,
     );
     assert_eq!(world.count("SELECT count(*) FROM semantic_raw_batches"), 0);
-    // The request can fail on a watcher generation change before the watcher has published the
-    // late edit; the watcher publishes it afterwards, and the durable head shows when it has.
-    trellis::testing::wait_until("late edit published by the watcher", || {
-        world.head().index_revision > advanced.index_revision
-    });
 }
 
 #[test]

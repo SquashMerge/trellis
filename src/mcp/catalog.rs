@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 /// the rule codes and diagnostic too), documents, ranges and semantic freshness.
 const DEFINITIONS: &str = include_str!("definitions.json");
 
-pub const TOOL_VERSION: u64 = 103;
+pub const TOOL_VERSION: u64 = 104;
 
 /// The tools `trellis mcp` advertises and accepts (#1744), in listed order.
 pub const NAMES: [&str; 3] = [

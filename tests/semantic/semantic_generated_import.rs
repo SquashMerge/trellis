@@ -1127,6 +1127,16 @@ fn edit_rust(world: &World, text: &str) {
     fs::write(world.checkout.root.join("rust/u00000.rs"), text).unwrap();
 }
 
+/// Changes only the file's modification time, which publishes a new pin of the same revision.
+fn touch_rust(world: &World) {
+    let file = fs::File::options()
+        .write(true)
+        .open(world.checkout.root.join("rust/u00000.rs"))
+        .unwrap();
+    file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+        .unwrap();
+}
+
 /// Runs a pickup whose import pauses while staged; `at_pause` edits the workspace and may
 /// release further pauses. Returns the reply once the pickup has finished.
 fn stale_pickup(world: &World, staging: &Path, at_stage: impl FnOnce(&World)) -> (Output, Value) {
@@ -1223,6 +1233,341 @@ fn pickup_paused_after_join(at_pause: impl FnOnce(&World)) -> (World, IndexPin, 
     (world, before, output, reply)
 }
 
+/// How often the import of the last request was claimed and its result read, from the daemon's
+/// diagnostics, once that request has ended.
+fn claims_and_reads(world: &World) -> (usize, usize) {
+    let id = world.queue().last().unwrap().0.clone();
+    let mut log = String::new();
+    trellis::testing::wait_until("the request's last marker", || {
+        log = fs::read_to_string(world.checkout.daemon_stderr()).unwrap_or_default();
+        log.contains(&format!("request_terminal detail=id={id}"))
+    });
+    (
+        log.matches(&format!("request_claimed detail=id={id}"))
+            .count(),
+        log.matches("scope=request phase=stage_batch").count(),
+    )
+}
+
+/// An edit while the import takes in an earlier one neither sends its request back to the queue
+/// nor has the result read again (#2176).
+#[test]
+fn generated_import_is_read_once_when_an_edit_interrupts_the_drain() {
+    let sockets = Builder::new()
+        .prefix("generated-drift-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let joined = sockets.path().join("joined.sock");
+    let verify = sockets.path().join("verify.sock");
+    let world = world(&[
+        socket_env("TRELLIS_TEST_SEMANTIC_JOINED_SOCKET", &joined),
+        socket_env("TRELLIS_TEST_NATIVE_VERIFY_SOCKET", &verify),
+        ("TRELLIS_INDEX_DIAGNOSTICS".to_owned(), "1".to_owned()),
+    ]);
+    let before = world.head();
+    let artifact = world.java_artifact(None);
+    let child = world
+        .pickup_command(&artifact)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&joined.with_extension("ready"), "the join");
+    edit_rust(&world, "fn u00000() { moved(); }\n");
+    drop(UnixStream::connect(&joined).unwrap());
+    // The first edit is being published. Its capture no longer matches after the second.
+    wait_for(&verify.with_extension("ready"), "the edit's publication");
+    edit_rust(&world, "fn u00000() { moved_again(); }\n");
+    drop(UnixStream::connect(&verify).unwrap());
+    let output = child.wait_with_output().unwrap();
+    let reply = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    assert_stale(&world, &output, &reply, before);
+    assert_eq!(claims_and_reads(&world), (1, 1));
+}
+
+/// How often the daemon has joined an import, from its diagnostics.
+fn joins(world: &World) -> usize {
+    fs::read_to_string(world.checkout.daemon_stderr())
+        .unwrap()
+        .matches("semantic-join-ledger ")
+        .count()
+}
+
+/// An edit during the capture check after the join neither sends the request back to the queue
+/// nor has the result read again. The result is only joined again (#2176).
+#[test]
+fn generated_import_is_read_once_when_an_edit_interrupts_the_capture_check() {
+    let sockets = Builder::new()
+        .prefix("generated-check-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let check = sockets.path().join("check.sock");
+    let world = world(&[
+        socket_env("TRELLIS_TEST_SEMANTIC_CAPTURE_SOCKET", &check),
+        ("TRELLIS_INDEX_DIAGNOSTICS".to_owned(), "1".to_owned()),
+    ]);
+    let before = world.head();
+    let artifact = world.java_artifact(None);
+    let child = world
+        .pickup_command(&artifact)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&check.with_extension("ready"), "the capture check");
+    touch_rust(&world);
+    drop(UnixStream::connect(&check).unwrap());
+    let output = child.wait_with_output().unwrap();
+    crate::child::assert_cli_success(&output, "the pickup");
+    assert_eq!(claims_and_reads(&world), (1, 1));
+    assert_eq!(joins(&world), 2);
+    let head = world.head();
+    // The touched file is published at a pin of its own, before the batch.
+    assert!(head.index_revision >= before.index_revision + 2);
+    assert_eq!(
+        native_revision(&world, head),
+        native_revision(&world, before)
+    );
+    assert!(complete_documents(&world.store, head, "scip-java") > 0);
+}
+
+/// An edit during the reading of an external import is published before the join, so the import
+/// is joined only once, at the new head (#2176).
+#[test]
+fn external_import_takes_in_waiting_edits_before_it_is_joined() {
+    let sockets = Builder::new()
+        .prefix("external-read-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let staging = sockets.path().join("stage.sock");
+    let accepted = sockets.path().join("accepted");
+    fs::write(&accepted, "staged rust/u00000.rs").unwrap();
+    let world = world(&[
+        socket_env("TRELLIS_TEST_SEMANTIC_STAGING_SOCKET", &staging),
+        ("TRELLIS_INDEX_DIAGNOSTICS".to_owned(), "1".to_owned()),
+        socket_env("TRELLIS_TEST_SEMANTIC_ACCEPTED_EDITS", &accepted),
+    ]);
+    let (descriptor, sha) = external_batch(&world);
+    let before = native_revision(&world, world.head());
+    let output = std::thread::scope(|scope| {
+        let import = scope.spawn(|| import(&world, &descriptor, &sha));
+        wait_for(&staging.with_extension("ready"), "the import to stage");
+        edit_rust(&world, "fn u00000() { moved(); }\n");
+        drop(UnixStream::connect(&staging).unwrap());
+        import.join().unwrap()
+    });
+    crate::child::assert_cli_success(&output, "the import");
+    assert_ne!(native_revision(&world, world.head()), before);
+    assert_eq!(claims_and_reads(&world), (1, 1));
+    assert_eq!(joins(&world), 1);
+}
+
+/// Runs a pickup that is claimed only after an edit made the head outdated for it: an external
+/// import ahead of it in the queue publishes the edit. `at_claim` runs while the pickup is
+/// claimed but not started, with the edited file's old text; `released` once it goes on.
+fn pickup_behind_an_edit(
+    env: &[(String, String)],
+    at_claim: impl FnOnce(&World, &str),
+    released: impl FnOnce(&World),
+) -> (World, Output, Value) {
+    let sockets = Builder::new()
+        .prefix("generated-behind-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let claim = sockets.path().join("claim.sock");
+    let mut all = vec![
+        socket_env("TRELLIS_TEST_SEMANTIC_CRASH_AFTER_CLAIM_SOCKET", &claim),
+        ("TRELLIS_INDEX_DIAGNOSTICS".to_owned(), "1".to_owned()),
+    ];
+    all.extend_from_slice(env);
+    let world = world(&all);
+    let original = fs::read_to_string(world.checkout.root.join("rust/u00000.rs")).unwrap();
+    let (descriptor, sha) = external_batch(&world);
+    let artifact = world.java_artifact(None);
+    let rows = world.queue().len();
+    let pickup = std::thread::scope(|scope| {
+        let ahead = scope.spawn(|| import(&world, &descriptor, &sha));
+        wait_for(&claim, "the external import's claim");
+        let pickup = world
+            .pickup_command(&artifact)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        trellis::testing::wait_until("the pickup's request", || world.queue().len() == rows + 2);
+        edit_rust(&world, "fn u00000() { moved(); }\n");
+        // The pickup's claim then pauses at a socket of its own.
+        let first = claim.with_extension("first");
+        fs::rename(&claim, &first).unwrap();
+        drop(UnixStream::connect(&first).unwrap());
+        crate::child::assert_cli_success(&ahead.join().unwrap(), "the import ahead");
+        pickup
+    });
+    wait_for(&claim, "the pickup's claim");
+    at_claim(&world, &original);
+    fs::write(claim.with_extension("done"), []).unwrap();
+    drop(UnixStream::connect(&claim).unwrap());
+    released(&world);
+    let output = pickup.wait_with_output().unwrap();
+    let reply = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    (world, output, reply)
+}
+
+/// An import whose basis is gone when it starts ends without being read (#2176). Only its
+/// descriptor is checked before that.
+#[test]
+fn generated_import_outdated_at_its_start_is_not_read() {
+    /// Overwrites the files of the pickup's batch that `select` picks by name.
+    fn damage(world: &World, select: fn(&str) -> bool) {
+        let mut dirs = vec![cache_dir(&world.checkout.home).join("producers")];
+        let mut damaged = 0;
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap().map(Result::unwrap) {
+                let name = entry.file_name().into_string().unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    dirs.push(entry.path());
+                } else if entry
+                    .path()
+                    .components()
+                    .any(|part| part.as_os_str() == "batch")
+                    && select(&name)
+                {
+                    fs::write(entry.path(), "damaged").unwrap();
+                    damaged += 1;
+                }
+            }
+        }
+        assert!(damaged > 0);
+    }
+    type AtClaim = fn(&World, &str);
+    let cases: [(AtClaim, &str); 3] = [
+        (|_, _| {}, "stale_basis"),
+        (
+            |world, _| damage(world, |name| name != "descriptor.json"),
+            "stale_basis",
+        ),
+        (
+            |world, _| damage(world, |name| name == "descriptor.json"),
+            "invalid_request",
+        ),
+    ];
+    for (at_claim, code) in cases {
+        let (world, output, reply) = pickup_behind_an_edit(&[], at_claim, |_| {});
+        assert!(!output.status.success());
+        let error = reply["errorCode"].as_str().unwrap();
+        assert_eq!(error.split(':').next(), Some(code), "{error}");
+        assert_eq!(
+            claims_and_reads(&world),
+            (1, 1),
+            "only the import ahead was read"
+        );
+        assert_eq!(world.batches(), 1);
+    }
+}
+
+/// An undone edit that waits when an outdated import starts brings its basis back (#2092).
+#[test]
+fn generated_import_takes_in_an_undone_edit_before_it_is_read() {
+    let (world, output, reply) = pickup_behind_an_edit(&[], edit_rust, |_| {});
+    crate::child::assert_cli_success(&output, format_args!("{reply}"));
+    assert_eq!(claims_and_reads(&world), (1, 2));
+    // The evidence of the import ahead follows the edits on its own.
+    let head = trellis::testing::wait_until_caught_up(&world.store);
+    assert!(complete_documents(&world.store, head, "scip-java") > 0);
+}
+
+/// Edits that keep interrupting the drain can't decide that the basis is gone: the request goes
+/// back to the queue under the same writer, until the undone edit is taken in (#2176).
+#[test]
+fn generated_import_waits_in_the_queue_while_no_drain_finishes() {
+    let hooks = tempfile::tempdir().unwrap();
+    let unfinished = hooks.path().join("unfinished");
+    let incarnations = |world: &World| -> Vec<Option<String>> {
+        let db = rusqlite::Connection::open_with_flags(
+            world.store.request_db_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let mut rows = db
+            .prepare("SELECT claim_incarnation FROM requests ORDER BY seq DESC LIMIT 2")
+            .unwrap();
+        rows.query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let (world, output, reply) = pickup_behind_an_edit(
+        &[socket_env(
+            "TRELLIS_TEST_SEMANTIC_ACCEPTED_EDITS",
+            &unfinished,
+        )],
+        |world, original| {
+            edit_rust(world, original);
+            fs::write(&unfinished, "unpublished rust/u00000.rs").unwrap();
+        },
+        |world| {
+            let id = world.queue().last().unwrap().0.clone();
+            let claims = || {
+                fs::read_to_string(world.checkout.daemon_stderr())
+                    .unwrap_or_default()
+                    .matches(&format!("request_claimed detail=id={id}"))
+                    .count()
+            };
+            // First no drain publishes, then each one does and is overtaken by another edit.
+            for stage in ["unpublished", "published"] {
+                // Renamed into place, so a drain never sees it empty.
+                let next = unfinished.with_extension("next");
+                fs::write(&next, format!("{stage} rust/u00000.rs")).unwrap();
+                fs::rename(&next, &unfinished).unwrap();
+                let before = claims();
+                trellis::testing::wait_until("the request to be claimed again", || {
+                    claims() >= before + 2
+                });
+                assert_ne!(world.queue().last().unwrap().1, "failed");
+            }
+            let log = fs::read_to_string(world.checkout.daemon_stderr()).unwrap();
+            assert_eq!(
+                log.matches("scope=request phase=stage_batch").count(),
+                1,
+                "only the import ahead was read"
+            );
+            fs::remove_file(&unfinished).unwrap();
+        },
+    );
+    crate::child::assert_cli_success(&output, format_args!("{reply}"));
+    // The evidence of the import ahead follows the edits on its own.
+    let head = trellis::testing::wait_until_caught_up(&world.store);
+    assert!(complete_documents(&world.store, head, "scip-java") > 0);
+    let rows = incarnations(&world);
+    assert!(rows[0].is_some() && rows[0] == rows[1], "{rows:?}");
+}
+
+/// An edit during the reading is published before the join, which then doesn't start (#2176).
+#[test]
+fn generated_import_edited_while_read_is_not_joined() {
+    let sockets = Builder::new()
+        .prefix("generated-read-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let staging = sockets.path().join("stage.sock");
+    let joined = sockets.path().join("joined.sock");
+    let accepted = sockets.path().join("accepted");
+    fs::write(&accepted, "staged rust/u00000.rs").unwrap();
+    let world = world(&[
+        socket_env("TRELLIS_TEST_SEMANTIC_STAGING_SOCKET", &staging),
+        socket_env("TRELLIS_TEST_SEMANTIC_JOINED_SOCKET", &joined),
+        ("TRELLIS_INDEX_DIAGNOSTICS".to_owned(), "1".to_owned()),
+        socket_env("TRELLIS_TEST_SEMANTIC_ACCEPTED_EDITS", &accepted),
+    ]);
+    let before = world.head();
+    let (output, reply) = stale_pickup(&world, &staging, |world| {
+        edit_rust(world, "fn u00000() { moved(); }\n");
+    });
+    assert!(!joined.exists(), "the import was joined");
+    assert_stale(&world, &output, &reply, before);
+    assert_eq!(claims_and_reads(&world), (1, 1));
+}
+
 fn native_revision(world: &World, pin: IndexPin) -> String {
     world
         .store
@@ -1247,15 +1592,7 @@ fn generated_import_rejected_when_head_moves_at_cutoff() {
 /// same revision is joined again and the batch publishes (#2092).
 #[test]
 fn generated_import_follows_a_new_pin_of_the_same_revision() {
-    let (world, before, output, reply) = pickup_paused_after_join(|world| {
-        // Only the modification time changes, which publishes a new pin.
-        let file = fs::File::options()
-            .write(true)
-            .open(world.checkout.root.join("rust/u00000.rs"))
-            .unwrap();
-        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
-            .unwrap();
-    });
+    let (world, before, output, reply) = pickup_paused_after_join(touch_rust);
     crate::child::assert_cli_success(&output, format_args!("{reply}"));
     let head = world.head();
     assert!(

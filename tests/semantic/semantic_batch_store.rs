@@ -3013,33 +3013,6 @@ fn lookup_staged_row_and_output_limits_are_typed() {
         .map(|_| ())
         .expect_err("output bytes");
     assert_eq!(detail(&error), "output bytes", "{error:#}");
-    let mut counters = BatchCounters::default();
-    let mut admitted = world
-        .stage(&descriptor, &BatchLimits::PRODUCTION, &mut counters)
-        .unwrap();
-    let head = world.store.index_baseline().unwrap();
-    let mut join = |limits: &BatchLimits, budget: &mut LookupBudget| {
-        join_staged(
-            &mut admitted,
-            &world.store,
-            head,
-            limits,
-            budget,
-            &mut counters,
-            DestinationMutations::default(),
-            &world.cancel,
-        )
-    };
-    let mut probe = LookupBudget::new(&BatchLimits::PRODUCTION);
-    join(&BatchLimits::PRODUCTION, &mut probe).unwrap();
-    let one_attempt = probe.used();
-    assert!(one_attempt > 0);
-    let mut limits = BatchLimits::PRODUCTION;
-    limits.lookup_steps = one_attempt + one_attempt / 2;
-    let mut budget = LookupBudget::new(&limits);
-    join(&limits, &mut budget).unwrap();
-    let error = join(&limits, &mut budget).map(|_| ()).unwrap_err();
-    assert_eq!(detail(&error), "lookup steps");
 }
 
 /// #1747: a relationship counts in a language other than Java too, and without a direct base.
@@ -8302,7 +8275,7 @@ fn ambiguous_commit_is_resolved_from_durable_state() {
     );
     assert_nothing_published(&world, head);
     // A COMMIT that fails from contention and rolls back stays typed `storage_busy`. A revision
-    // conflict would re-join the batch and charge the shared lookup budget a second time.
+    // conflict would re-join the batch at once.
     let error = publish(&mut admitted, BatchPublishFault::CommitBusyBeforeCommit).unwrap_err();
     assert!(
         format!("{error:#}").starts_with("storage_busy"),

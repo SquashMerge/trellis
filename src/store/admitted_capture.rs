@@ -25,6 +25,13 @@ pub trait AdmittedCapture {
     fn source_operations(&self) -> &BTreeMap<String, SourceOperations>;
     /// The admitted stat of one source, by relative path.
     fn source_stat(&self, relative: &str) -> Result<CaptureStat>;
+    /// Looks for the files of the capture's Rust modules, if it hasn't yet.
+    fn look_for_modules(&self, cancel: &CancelFlag) -> Result<()>;
+    /// Looks again and settles the result: once, just before a publication writes its rows.
+    fn settle_modules(&self, cancel: &CancelFlag) -> Result<()>;
+    /// The first byte of one source's first `mod name;` whose file may not be indexed, by
+    /// relative path, by the last two looks.
+    fn unclear_module(&self, relative: &str) -> Result<Option<usize>>;
 
     // Called by publication and by the indexing functions it hands the capture to.
 

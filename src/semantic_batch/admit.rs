@@ -1335,6 +1335,26 @@ impl StageInput {
     }
 }
 
+/// Reads the descriptor at `path` and checks it against its hash, `input`'s origin and the
+/// pinned producers. Nothing else of the batch is read.
+pub(crate) fn read_descriptor(
+    input: &StageInput,
+    path: &Path,
+    sha256: &str,
+    limits: &BatchLimits,
+) -> Result<(Descriptor, PinnedProducer, Vec<u8>)> {
+    let (file, len) = open_semantic_input(&input.input_root, path)?;
+    if len > limits.descriptor_bytes {
+        return Err(ScipCaptureError::LimitExceeded("descriptor bytes".into()).into());
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(len + 1).read_to_end(&mut bytes)?;
+    let descriptor = Descriptor::parse_admitted(&bytes, sha256, limits)?;
+    descriptor.check_origin(input.origin, input.generation_id.as_deref())?;
+    let producer = descriptor.check_producer()?;
+    Ok((descriptor, producer, bytes))
+}
+
 /// Admits the batch named by `descriptor_path` into a new stage. The descriptor and every
 /// page and artifact are read under the input root; the captured revision is read from the
 /// store.
@@ -1354,15 +1374,8 @@ pub fn stage_batch(
     let mut timer = crate::diagnostic_markers::PhaseTimer::new("stage");
     check_cancel(cancel)?;
     let root = input.input_root.as_path();
-    let (file, len) = open_semantic_input(root, descriptor_path)?;
-    if len > limits.descriptor_bytes {
-        return Err(ScipCaptureError::LimitExceeded("descriptor bytes".into()).into());
-    }
-    let mut bytes = Vec::with_capacity(len as usize);
-    file.take(len + 1).read_to_end(&mut bytes)?;
-    let descriptor = Descriptor::parse_admitted(&bytes, descriptor_sha256, limits)?;
-    descriptor.check_origin(input.origin, input.generation_id.as_deref())?;
-    let producer = descriptor.check_producer()?;
+    let (descriptor, producer, bytes) =
+        read_descriptor(input, descriptor_path, descriptor_sha256, limits)?;
     let captured: IndexPin = store
         .retained_native_pin_for(&descriptor.source_revision, &descriptor.source_set.id)
         .map_err(|error| {

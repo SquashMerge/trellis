@@ -10,7 +10,7 @@ fn pin(revision: u64) -> IndexPin {
 }
 fn fixture() -> Connection {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V68).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V69).unwrap();
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
     db.execute(
         "INSERT INTO semantic_producers VALUES('producer','1',?1,'semantic','utf8','executable')",
@@ -32,7 +32,7 @@ fn fixture() -> Connection {
             } else {
                 vid
             };
-            db.execute("INSERT INTO revision_documents VALUES(?1,'javascript',?2,?3,1,NULL,NULL,1,1,'complete',NULL,?4,1)",params![semantic_pin_key(pin(revision)),path,vid,ordinal]).unwrap();
+            db.execute("INSERT INTO revision_documents VALUES(?1,'javascript',?2,?3,1,NULL,NULL,1,1,'complete',NULL,?4,1,NULL)",params![semantic_pin_key(pin(revision)),path,vid,ordinal]).unwrap();
         }
     }
     let key = semantic_pin_key(pin(1));
@@ -332,7 +332,7 @@ fn controlled_fixture() -> (Connection, Vec<serde_json::Value>) {
     let current = config("31", "32");
     header(&db, 0, "a");
     header(&db, 4, "a");
-    db.execute("INSERT INTO revision_documents SELECT ?1,language,path,vid,gid,cid,capture_stat,coverage_requested,coverage_selected,coverage_state,coverage_diagnostic,ordinal,class_complete FROM revision_documents WHERE revision_id=?2",
+    db.execute("INSERT INTO revision_documents SELECT ?1,language,path,vid,gid,cid,capture_stat,coverage_requested,coverage_selected,coverage_state,coverage_diagnostic,ordinal,class_complete,unclear_module FROM revision_documents WHERE revision_id=?2",
         params![semantic_pin_key(pin(4)), semantic_pin_key(pin(3))]).unwrap();
     for (revision, entries) in [
         (0, &captured),

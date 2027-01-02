@@ -26,7 +26,7 @@ use std::{
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Stamp {
+pub(crate) struct Stamp {
     kind: u8,
     len: u64,
     #[cfg(unix)]
@@ -78,7 +78,7 @@ impl Stamp {
     }
 }
 
-fn stamp(meta: &fs::Metadata) -> Stamp {
+pub(crate) fn stamp(meta: &fs::Metadata) -> Stamp {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     Stamp {
@@ -933,6 +933,9 @@ pub struct Capture {
     /// The ignore-file cap the walk used; verification re-walks with it (#586).
     ignore_cap: u64,
     reconcile_options: crate::indexer::ReconcileOptions,
+    /// Whether each Rust module's file is among `files` (#2154). Empty until a publication
+    /// asks for it.
+    module_files: crate::module_files::ModuleFiles,
 }
 impl Capture {
     pub fn admit(
@@ -1225,6 +1228,7 @@ impl Capture {
             skipped_inputs,
             ignore_cap: config_cap,
             reconcile_options: crate::indexer::ReconcileOptions::from(options),
+            module_files: Default::default(),
         };
         capture.verify(cancel)?;
         Ok(capture)
@@ -1313,6 +1317,21 @@ impl Capture {
         }
         check(cancel)?;
         Ok(())
+    }
+    /// The first look for the files of this capture's Rust modules (#2154), for a capture that
+    /// will be published.
+    pub(crate) fn look_for_modules(&self, cancel: &CancelFlag) -> Result<()> {
+        self.module_files.look(&self.root, &self.files, cancel)
+    }
+    /// The second look, and a few more if they differ. What changes after it counts from the
+    /// next publication on.
+    pub(crate) fn settle_modules(&self, cancel: &CancelFlag) -> Result<()> {
+        self.module_files.settle(&self.root, cancel)
+    }
+    /// Where the source at `relative` has its first `mod name;` whose file may not be indexed,
+    /// by the last two looks.
+    pub(crate) fn unclear_module(&self, relative: &str) -> Result<Option<usize>> {
+        self.module_files.unclear(relative)
     }
     fn input_cap(&self, path: &Path) -> u64 {
         if path == self.executable_path {
@@ -1606,6 +1625,15 @@ impl crate::store::admitted_capture::AdmittedCapture for Capture {
     }
     fn source_stat(&self, relative: &str) -> Result<CaptureStat> {
         Capture::source_stat(self, relative)
+    }
+    fn look_for_modules(&self, cancel: &CancelFlag) -> Result<()> {
+        Capture::look_for_modules(self, cancel)
+    }
+    fn settle_modules(&self, cancel: &CancelFlag) -> Result<()> {
+        Capture::settle_modules(self, cancel)
+    }
+    fn unclear_module(&self, relative: &str) -> Result<Option<usize>> {
+        Capture::unclear_module(self, relative)
     }
     fn files(&self) -> &[SourceFile] {
         &self.files

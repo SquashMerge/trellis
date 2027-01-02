@@ -14,6 +14,7 @@ pub(crate) mod retained;
 pub mod testing;
 
 pub use crate::store::batch_input::{AdmittedBatch, JoinedBatch};
+pub(crate) use admit::read_descriptor;
 pub use admit::{StageInput, StageOwner, stage_batch};
 pub use counters::{BatchCounters, LookupBudget};
 pub use limits::BatchLimits;

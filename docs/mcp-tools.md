@@ -202,7 +202,7 @@ Every page of `callers` and `callees` says how the whole list of calls stands, e
 | Reason | Meaning, and what to do | Number |
 | --- | --- | --- |
 | `unprovenMentions` (gaps) | `callers`: source that Trellis didn't measure has the name, or another spelling of it, or a string that may spell it didn't fit in `gapCandidates`. Read the [candidate files](#files-to-check-yourself). | `unprovenMentions` |
-| `unreadSource` (gaps) | `callers`: a file couldn't be read, or an include may bring in source that the search didn't account for. Look at the [affected files and includes](#files-to-check-yourself); a text search doesn't cover a file that can't be read. | `unreadSource` |
+| `unreadSource` (gaps) | `callers`: a file couldn't be read, or an include may bring in source that the search didn't account for, or a Rust `mod name;` leads to a file that may not be indexed. Look at the [affected files and includes](#files-to-check-yourself); a text search doesn't cover a file that can't be read. | `unreadSource` |
 | `unmeasuredSource` (gaps) | `callees`: part of the declaration wasn't measured. Read its source. | `gapDocuments` |
 | `closureCallsLeftOut` (gaps) | `callees`: calls in closures that no named function links to the target aren't listed. Read the declaration and its closures. | `closureCallsLeftOut` |
 | `closureTarget` (gaps) | `callers`: the target is a closure, which has no name to search for. Ask about the function that contains it, if there is one. | |
