@@ -8,9 +8,9 @@
 
 ## The default sections of a large folder
 
-If a question on a directory has no `aspects`, and more than **200** files are selected, the answer has one section, `declaration`. This changes "files/directories declaration/references/rules" in #1584 for those directories only.
+If a question on a directory has no `aspects`, and more than **120** files are selected, the answer has one section, `declaration`. This changes "files/directories declaration/references/rules" in #1584 for those directories only.
 
-- **What counts:** the indexed files in the directory and all directories below it, at the answer's `basis`. If the question has `paths`, only the files that match them. A file counts once.
+- **What counts:** the indexed files in the directory and all directories below it, at the answer's `basis`. If the question's `paths` has entries, only the files that match them; missing or empty `paths` leave out none. A file counts once.
 - **`aspects` in the question:** all of them are read, as before, whatever the size.
 - **Other targets:** files, symbols, endpoints, layers, apps, rules and the workspace keep their defaults.
 
@@ -18,7 +18,7 @@ If a question on a directory has no `aspects`, and more than **200** files are s
 
 `references` and `rules` are in `data.omitted` with the existing reason `not_requested`, and a `note`:
 
-> More than 200 files are selected, so only `declaration` was read. Ask for another section with `aspects`, one at a time, or select fewer files with `paths`.
+> More than 120 files are selected, so only `declaration` was read. Ask for another section with `aspects`, one at a time, or select at most 120 files with `paths`.
 
 - **`detail:"full"`:** the entries of `references` and `rules` both have the note: `{aspect, reason:"not_requested", note}`. The other entries stay.
 - **Compact:** the one entry for everything that wasn't asked for has it: `{reason:"not_requested", aspects:[…], note}`.
@@ -28,7 +28,7 @@ No other `not_requested` entry has a `note`. The note counts toward the size of 
 
 ## What follows from it
 
-- **The same question at the same `basis`** always has the same sections, because the count comes from that basis. At another basis, a folder can pass the limit in either direction.
+- **The same question at the same `basis`** always has the same count, and so the same result of this rule. At another basis, a folder can pass the limit in either direction.
 - **Pages:** a request with an `offset` names exactly one aspect, so it is never changed by this rule. The `declaration` section pages as before.
 - **`nextCall`** doesn't change. None asks for a directory without `aspects`.
 - **Waiting for the architecture** doesn't change: `declaration` of a directory needs it too.
