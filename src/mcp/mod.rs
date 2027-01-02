@@ -1153,6 +1153,14 @@ impl Reread {
             .scheduler
             .architecture_overdue(&self.waited, expected, need)?;
         let (mut envelope, pin) = match overdue {
+            Overdue::Ended => {
+                let mut envelope = tools::failure(id, "deadline_exceeded");
+                envelope["error"]["message"] = serde_json::json!(
+                    "The architecture build this call waited for has ended, but there was no \
+                     time left to read its result. Ask again."
+                );
+                return Some(envelope);
+            }
             Overdue::Moved(pin) if !explores => {
                 return Some(show_target::stale(id, &self.arguments, pin));
             }
