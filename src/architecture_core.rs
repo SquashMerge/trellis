@@ -491,6 +491,7 @@ impl ArchitectureCore {
         &self,
         response: &EvidenceResponse,
         selection: &crate::references::DisplaySelection<'_>,
+        documents: &mut crate::references::DisplayDocuments,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<Projection> {
         let keep = selection.source_filter(check)?;
@@ -503,6 +504,7 @@ impl ArchitectureCore {
         let mut projection = self.references.select_display(
             selection,
             rows,
+            documents,
             |key| response.architecture_reference_document(self.pin, key),
             check,
         )?;

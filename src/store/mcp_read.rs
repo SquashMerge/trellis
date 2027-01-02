@@ -2325,6 +2325,25 @@ impl EvidenceResponse {
         expected: Option<IndexPin>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<McpFindWithLines> {
+        let (_, found) =
+            self.mcp_native_declaration_rows(documents, top_level, 0..usize::MAX, expected, check)?;
+        Ok(found)
+    }
+
+    /// The rows of [`Self::mcp_native_declarations_in`], with one row for each document before
+    /// its declarations: how many declarations each document has, and only those whose row is in
+    /// `window`. No other declaration's document or source is read (#2183).
+    pub fn mcp_native_declaration_rows(
+        &self,
+        documents: &BTreeSet<crate::native_records::DocumentKey>,
+        top_level: bool,
+        window: std::ops::Range<usize>,
+        expected: Option<IndexPin>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<(
+        BTreeMap<crate::native_records::DocumentKey, usize>,
+        McpFindWithLines,
+    )> {
         let selected = self.selected(None)?;
         ensure!(
             expected.is_none_or(|pin| pin == selected.pin),
@@ -2333,26 +2352,36 @@ impl EvidenceResponse {
         check()?;
         let scope = self.mcp_find_scope_in(&selected, Some(documents), check)?;
         let mut hits = Vec::new();
-        let mut selected_documents: Vec<_> = scope
+        let mut counts = BTreeMap::new();
+        let versions: BTreeMap<_, _> = scope
             .scopes
             .iter()
-            .filter(|(_, native)| documents.contains(&native.key))
+            .map(|(version, native)| (&native.key, (version, native)))
             .collect();
-        selected_documents.sort_by(|a, b| a.1.key.cmp(&b.1.key));
-        for (version, native) in selected_documents {
+        let mut position = 0;
+        let mut statement = self.db.prepare(DECLARATIONS_SQL)?;
+        for document in documents {
             check()?;
-            let mut statement = self.db.prepare(DECLARATIONS_SQL)?;
+            position += 1;
+            let Some((version, native)) = versions.get(document) else {
+                continue;
+            };
+            let first = position;
             let mut rows = statement.query(params![native.vid, top_level])?;
             while let Some(row) = rows.next()? {
                 check()?;
-                hits.push((
-                    version.clone(),
-                    id_codec::decode_sid(&row.get::<_, Vec<u8>>(0)?)?,
-                ));
+                if window.contains(&position) {
+                    hits.push((
+                        (*version).clone(),
+                        id_codec::decode_sid(&row.get::<_, Vec<u8>>(0)?)?,
+                    ));
+                }
+                position += 1;
             }
+            counts.insert(document.clone(), position - first);
         }
         let found = self.mcp_hydrate_find(&selected, &scope, hits, false, check)?;
-        self.mcp_find_lines(found, check)
+        Ok((counts, self.mcp_find_lines(found, check)?))
     }
 
     /// Load only an included source; callers decide scope before invoking this method.
@@ -7614,6 +7643,42 @@ mod enriched_read_tests {
         assert!(batch.symbols.windows(2).all(|pair| {
             pair[0].symbol.declaration.document <= pair[1].symbol.declaration.document
         }));
+        // #2183: a window of the rows reads only its own documents, and counts every one.
+        let ids = |found: &[McpFindSymbolWithLines]| {
+            found
+                .iter()
+                .map(|found| found.symbol.declaration.syntax_id.clone())
+                .collect::<Vec<_>>()
+        };
+        // Rows 0 to 2 are `a.js` and its two declarations, 3 and 4 `b.js` and its one.
+        for (window, symbols, documents_read) in [
+            (0..1, 0..0, 0),
+            (1..3, 0..2, 1),
+            (4..8, 2..5, 2),
+            (40..50, 0..0, 0),
+        ] {
+            let read = store.evidence_response().unwrap();
+            crate::store::take_selected_read_counts();
+            let (counts, page) = read
+                .mcp_native_declaration_rows(
+                    &documents.iter().cloned().collect(),
+                    true,
+                    window.clone(),
+                    Some(pin),
+                    &mut || Ok(()),
+                )
+                .unwrap();
+            assert_eq!(counts.values().copied().collect::<Vec<_>>(), [2, 1, 23]);
+            assert_eq!(
+                ids(&page.symbols),
+                ids(&batch.symbols[symbols]),
+                "{window:?}"
+            );
+            assert_eq!(page.scope, batch.scope);
+            assert_eq!(page.provenance.len(), documents_read, "{window:?}");
+            let reads = crate::store::take_selected_read_counts();
+            assert_eq!(reads.source_reads, documents_read, "{window:?}");
+        }
         std::fs::remove_file(workspace.path().join("src::part/a.js")).unwrap();
         std::fs::write(workspace.path().join("unindexed.js"), "function New() {}").unwrap();
         assert_eq!(
