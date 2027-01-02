@@ -91,7 +91,8 @@ fn path_attribute(attribute: &[u8]) -> PathAttribute {
         && attribute[at] == b'"'
         && let Ok(path) = std::str::from_utf8(&attribute[from..to])
         && !path.starts_with('/')
-        && !path.contains(['\\', '\0'])
+        // Rust reads CRLF in a literal as LF, and decodes what follows a backslash.
+        && !path.contains(['\\', '\0', '\r'])
     {
         return PathAttribute::Plain(path.to_owned());
     }
