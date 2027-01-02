@@ -2462,6 +2462,187 @@ fn remaining_blockers_keep_their_scope_and_path_order() {
     assert_eq!(textual.outside, 1, "{textual:?}");
 }
 
+/// The documents that leave any list of `Target`'s callers with a gap, at `pin`: their first
+/// place and its cause. `searched`: the documents the answer searches, or all.
+fn blocking(
+    store: &crate::store::Store,
+    pin: crate::model::IndexPin,
+    searched: Option<&[&str]>,
+) -> Vec<(String, u64, &'static str)> {
+    let read = store.evidence_response().unwrap();
+    let selected = read.selected(Some(pin)).unwrap();
+    let mut unmeasured = crate::store::unmeasured::Unmeasured {
+        textual: Some(Default::default()),
+        ..Default::default()
+    };
+    read.mcp_scope_each(
+        &selected,
+        &|key: &crate::native_records::DocumentKey| {
+            searched.is_none_or(|paths| paths.contains(&key.path.as_str()))
+        },
+        true,
+        true,
+        &mut || Ok(()),
+        &mut |_, document| {
+            read.mcp_classify_unmeasured(document, &["Target".into()], &mut unmeasured)
+        },
+    )
+    .unwrap();
+    let textual = unmeasured.textual.unwrap();
+    textual
+        .blocking
+        .iter()
+        .map(|gap| (gap.path.clone(), gap.line, gap.cause))
+        .collect::<Vec<_>>()
+}
+
+/// #2154: a publication that only adds evidence keeps what the publication of its captured
+/// files found for their modules. The next publication of an index looks again.
+#[test]
+#[cfg(feature = "test-support")]
+fn evidence_alone_keeps_what_was_found_for_the_modules() {
+    use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
+    // A second candidate for `mod endpoint;` that isn't indexed.
+    const DECOY: &str = "src/endpoint/mod.rs";
+    let add = |root: &std::path::Path| std::fs::create_dir_all(root.join(DECOY)).unwrap();
+    let remove = |root: &std::path::Path| std::fs::remove_dir(root.join(DECOY)).unwrap();
+    for gap_first in [false, true] {
+        let fixture = if gap_first {
+            ReferenceFixture::split_with_module(add, remove)
+        } else {
+            ReferenceFixture::split_with_module(|_| {}, add)
+        };
+        assert_ne!(fixture.pin, fixture.native_pin);
+        assert_eq!(
+            fixture.native_revision(fixture.native_pin),
+            fixture.native_revision(fixture.pin)
+        );
+        let line = fixture.source_text().lines().count() as u64;
+        let gap = [("src/lib.rs".to_owned(), line, "include")];
+        let expected = |gapped: bool| if gapped { gap.to_vec() } else { Vec::new() };
+        let first = expected(gap_first);
+        assert_eq!(blocking(&fixture.store, fixture.native_pin, None), first);
+        assert_eq!(blocking(&fixture.store, fixture.pin, None), first);
+        let next = fixture.advance();
+        assert_ne!(
+            fixture.native_revision(next),
+            fixture.native_revision(fixture.pin)
+        );
+        assert_eq!(blocking(&fixture.store, next, None), expected(!gap_first));
+    }
+}
+
+/// #2154: the last look is before a publication writes its rows. A file that appears or goes
+/// away between the looks counts at once, and after them from the next publication on, for a local and for a full one. It is in
+/// an ignored folder: a change in a captured one stops the publication.
+#[test]
+fn a_module_file_that_changes_before_the_commit_counts_from_the_next_publication() {
+    for full in [false, true] {
+        let (_state, workspace, store, pin) = native_store(
+            &[
+                (".gitignore", b"src/lib/\n"),
+                ("src/lib/note", b""),
+                ("src/target.rs", b"pub fn Target() {}\n"),
+                ("src/lib.rs", b"mod target;\nmod hidden;\n"),
+                ("src/hidden/mod.rs", b"// the indexed candidate\n"),
+            ],
+            None,
+            &[],
+        );
+        assert_eq!(blocking(&store, pin, None), []);
+        let gap = [("src/lib.rs".to_owned(), 2, "include")];
+        let hidden = workspace.path().join("src/lib/hidden.rs");
+        // `between` runs after the first look and before the last.
+        let publish = |text: &str, between: &(dyn Fn() + Sync)| {
+            std::fs::write(workspace.path().join("src/target.rs"), text).unwrap();
+            let mut options = crate::indexer::IndexOptions::new(workspace.path().to_owned());
+            if full {
+                // Other options than the head's allow no local publication.
+                options.max_file_bytes -= text.len() as u64;
+            }
+            let (next, _owner) = crate::index_coordinator::reconcile_workspace(
+                &store,
+                &options,
+                &crate::model::CancelFlag::default(),
+                |progress| {
+                    if progress.phase.starts_with("mode:") {
+                        let mode = if full { "mode:full" } else { "mode:local" };
+                        assert_eq!(progress.phase, mode);
+                        between();
+                    }
+                },
+            )
+            .unwrap();
+            next
+        };
+        let at = hidden.clone();
+        store.set_publication_before_commit_hook_for_tests(move || {
+            std::fs::write(at, "fn h() { crate::target::Target(); }\n").unwrap();
+        });
+        let first = publish("pub fn Target() {}\n\n", &|| {});
+        assert!(hidden.exists());
+        assert_eq!(blocking(&store, first, None), [], "{full}");
+
+        let at = hidden.clone();
+        store.set_publication_before_commit_hook_for_tests(move || {
+            std::fs::remove_file(at).unwrap();
+        });
+        let second = publish("pub fn Target() {}\n\n\n", &|| {});
+        assert!(!hidden.exists());
+        assert_eq!(blocking(&store, second, None), gap, "{full}");
+
+        let third = publish("pub fn Target() {}\n", &|| {});
+        assert_eq!(blocking(&store, third, None), [], "{full}");
+
+        let add = || std::fs::write(&hidden, "").unwrap();
+        let fourth = publish("pub fn Target() {}\n\n", &add);
+        assert_eq!(blocking(&store, fourth, None), gap, "{full}");
+        let remove = || std::fs::remove_file(&hidden).unwrap();
+        let fifth = publish("pub fn Target() {}\n", &remove);
+        assert_eq!(blocking(&store, fifth, None), [], "{full}");
+    }
+}
+
+/// #2154: a `mod name;` whose file exists but isn't indexed could hide a caller, so the list
+/// has a gap at it, also if `paths` leaves its file out. What is found is stored with the
+/// publication: an answer at its basis doesn't change when the file goes away, and the next
+/// publication looks again.
+#[test]
+fn a_module_whose_file_is_not_indexed_is_a_gap() {
+    let (_state, workspace, store, pin) = native_store(
+        &[
+            (".gitignore", b"hidden.rs\n"),
+            ("src/target.rs", b"pub fn Target() {}\n"),
+            ("src/lib.rs", b"mod target;\nmod hidden;\n"),
+            ("src/hidden.rs", b"fn h() { crate::target::Target(); }\n"),
+            ("src/hidden/mod.rs", b"// another candidate, indexed\n"),
+        ],
+        None,
+        &[],
+    );
+    let gap = [("src/lib.rs".to_owned(), 2, "include")];
+    assert_eq!(blocking(&store, pin, None), gap);
+    assert_eq!(blocking(&store, pin, Some(&["src/target.rs"])), gap);
+
+    std::fs::remove_file(workspace.path().join("src/hidden.rs")).unwrap();
+    assert_eq!(blocking(&store, pin, None), gap, "the basis is fixed");
+    // An edit of another file publishes again, and that looks again.
+    std::fs::write(
+        workspace.path().join("src/target.rs"),
+        "pub fn Target() {}\n\n",
+    )
+    .unwrap();
+    let (next, _owner) = crate::index_coordinator::reconcile_workspace(
+        &store,
+        &crate::indexer::IndexOptions::new(workspace.path().to_owned()),
+        &crate::model::CancelFlag::default(),
+        |_| {},
+    )
+    .unwrap();
+    assert_ne!(next, pin);
+    assert_eq!(blocking(&store, next, None), []);
+}
+
 /// #1802: a direct `include!` whose leading `..` steps out of a captured document's real
 /// directory is followed to a document the answer searches, and is a gap otherwise.
 #[test]

@@ -1443,7 +1443,7 @@ mod tests {
     #[test]
     fn writer_rejects_dependency_endpoint_missing_from_revision() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V68).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V69).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         db.execute("INSERT INTO native_revisions VALUES('key','set',?1,?1,?1,'native','[]','[]','{}','[]','[]',NULL,'[]',0,'{}','[]',1)", ["a".repeat(64)]).unwrap();
         let (_, mut publication) = every_endpoint();
@@ -1457,7 +1457,7 @@ mod tests {
         });
         // The document itself is in the revision; its dependencies are not.
         db.execute("INSERT INTO document_versions(vid,id,language,path,content_hash,extraction_context,producer_id,producer_version,byte_length,source_bytes,native_witness) VALUES(1,'v','javascript','main.js',?1,?1,'p','1',0,x'',?1)", ["b".repeat(64)]).unwrap();
-        db.execute("INSERT INTO revision_documents VALUES('key','javascript','main.js',1,1,NULL,NULL,1,1,'complete',NULL,0,1)", []).unwrap();
+        db.execute("INSERT INTO revision_documents VALUES('key','javascript','main.js',1,1,NULL,NULL,1,1,'complete',NULL,0,1,NULL)", []).unwrap();
         let error = write_import_coverage(
             &db,
             "key",
@@ -1478,7 +1478,7 @@ mod tests {
     #[test]
     fn unbatched_payload_records_null_terms_and_no_targets() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V68).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V69).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         db.execute("INSERT INTO native_revisions VALUES('key','set',?1,?1,?1,'native','[]','[]','{}','[]','[]',NULL,'[]',0,'{}','[]',1)", ["a".repeat(64)]).unwrap();
         let (_, mut publication) = every_endpoint();
@@ -1502,7 +1502,7 @@ mod tests {
         for (vid, path) in paths.iter().enumerate() {
             let vid = vid as i64 + 1;
             db.execute("INSERT INTO document_versions(vid,id,language,path,content_hash,extraction_context,producer_id,producer_version,byte_length,source_bytes,native_witness) VALUES(?1,?2,'javascript',?3,?4,?4,'p','1',0,x'',?4)", params![vid, format!("v{vid}"), path, format!("{vid:064}")]).unwrap();
-            db.execute("INSERT INTO revision_documents VALUES('key','javascript',?1,?2,1,NULL,NULL,1,1,'complete',NULL,?2,1)", params![path, vid]).unwrap();
+            db.execute("INSERT INTO revision_documents VALUES('key','javascript',?1,?2,1,NULL,NULL,1,1,'complete',NULL,?2,1,NULL)", params![path, vid]).unwrap();
         }
         write_import_coverage(
             &db,
@@ -1523,7 +1523,7 @@ mod tests {
     }
 
     fn payload_with_children(db: &Connection, key: Option<&str>, symbols: usize) {
-        db.execute_batch(CACHE_SCHEMA_V68).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V69).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         db.execute(
             "INSERT INTO semantic_payloads(payload_id,payload_key,producer_id,producer_version,language,path,version_id,batch_id) VALUES(1,?1,'p','1','javascript','a.js','v',1)",
@@ -1781,12 +1781,12 @@ mod tests {
     /// hash `1…` at `same` and `2…` at `edited`.
     fn bound_call(bound: bool, captured: Option<&str>) -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V68).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V69).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for (tuple, revision) in [(1, "same"), (2, "edited")] {
             db.execute("INSERT INTO native_revisions VALUES(?1,'set',?2,?2,?2,?1,'[]','[]','{}','[]','[]',NULL,'[]',0,'{}','[]',?3)", params![revision, "a".repeat(64), tuple]).unwrap();
             db.execute("INSERT INTO document_versions(vid,id,language,path,content_hash,extraction_context,producer_id,producer_version,byte_length,source_bytes,native_witness) VALUES(?1,?2,'javascript','d.js',?3,?3,'p','1',0,x'',?3)", params![tuple, format!("v{tuple}"), tuple.to_string().repeat(64)]).unwrap();
-            db.execute("INSERT INTO revision_documents VALUES(?1,'javascript','d.js',?2,1,NULL,NULL,1,1,'complete',NULL,0,1)", params![revision, tuple]).unwrap();
+            db.execute("INSERT INTO revision_documents VALUES(?1,'javascript','d.js',?2,1,NULL,NULL,1,1,'complete',NULL,0,1,NULL)", params![revision, tuple]).unwrap();
             db.execute("INSERT INTO semantic_coverage VALUES(?1,?2,'p','1','javascript','a.js',1,1,'complete',NULL,1)", params![tuple, revision]).unwrap();
         }
         db.execute("INSERT INTO semantic_projection_dependencies(payload_id,language,path,term,captured_hash) VALUES(1,'javascript','d.js',NULL,?1)", [captured]).unwrap();
