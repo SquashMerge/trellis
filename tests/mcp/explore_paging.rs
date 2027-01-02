@@ -480,8 +480,6 @@ async fn explore_paging_sections_continue_independently() {
     assert_eq!(section(&first, "declaration")["page"]["nextOffset"], 2);
 }
 
-/// `offset` needs exactly one explicit aspect; an offset at the total is an empty last page
-/// and one past it fails `range_too_large`.
 /// #2183: a page of a folder's declarations reads only the files on it. A file whose stored source
 /// is damaged fails the page it is on, as before, and no page is ever a part of an answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -531,6 +529,8 @@ async fn explore_declaration_pages_fail_only_on_a_damaged_file_of_their_own() {
     assert!(failed.get("data").is_none(), "{failed}");
 }
 
+/// `offset` needs exactly one explicit aspect; an offset at the total is an empty last page
+/// and one past it fails `range_too_large`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_paging_offset_rules() {
     let checkout = Checkout::new().await;

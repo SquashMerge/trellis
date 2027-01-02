@@ -225,31 +225,52 @@ pub(super) fn name_waiting(
     envelope["error"]["message"] = json!(message);
 }
 
-/// Whether a question that ran out of time may have spent it on callers that `paths` would
-/// leave out (#2143): it asks for `callers` (of a symbol also as `references`, #2172), or for the
-/// defaults of what may be a function, and gave no `paths`.
-pub(super) fn paths_would_narrow(tool: &str, args: Option<&Value>) -> bool {
-    let Some(args) = args.filter(|_| tool == NAME) else {
-        return false;
-    };
+/// What a question that ran out of time may have spent it on that `paths` would leave out, as
+/// the sentence its failure adds. A question that gave `paths` gets none, and one without a `kind`
+/// may be about either.
+///
+/// - #2143: `callers` (of a symbol also as `references`, #2172), or the defaults of what may be a
+///   function. The sentence names `aspects` too, because `paths` also limits the other sections,
+///   such as the function's own declaration.
+/// - #2183: `references` of a folder, also as one of its defaults.
+pub(super) fn narrower(tool: &str, args: Option<&Value>) -> Option<&'static str> {
+    let args = args.filter(|_| tool == NAME)?;
     let items = |field: &str| args[field].as_array().filter(|items| !items.is_empty());
+    if items("paths").is_some() {
+        return None;
+    }
     let kind = args["kind"].as_str();
-    let callers = match items("aspects") {
-        Some(aspects) => aspects.iter().any(|aspect| {
-            aspect == "callers" && kind.is_none_or(|kind| applicable(kind, "callers", true))
-                || aspect == "references" && kind == Some("symbol")
-        }),
+    let aspects = items("aspects");
+    let names = |name: &str| aspects.is_some_and(|aspects| aspects.iter().any(|x| x == name));
+    let callers = match aspects {
+        Some(_) => {
+            names("callers") && kind.is_none_or(|kind| applicable(kind, "callers", true))
+                || names("references") && kind == Some("symbol")
+        }
         None => kind.is_none_or(|kind| kind == "symbol"),
     };
-    callers && items("paths").is_none()
+    let folder = match aspects {
+        Some(_) => names("references") && kind.is_none_or(|kind| kind == "directory"),
+        None => kind == Some("directory"),
+    };
+    if callers {
+        Some(
+            "For callers of a widely used name, ask one folder at a time, for example \
+             `aspects: [\"callers\"], paths: [\"src/**\"]`",
+        )
+    } else if folder {
+        Some(
+            "For `references` of a large folder, ask for a smaller folder, or limit it with `paths`",
+        )
+    } else {
+        None
+    }
 }
 
-/// Adds to a `deadline_exceeded` failure how to ask for less. It names `aspects` too, because
-/// `paths` also limits the other sections, such as the function's own declaration.
-pub(super) fn name_paths(envelope: &mut Value) {
+/// Adds to a `deadline_exceeded` failure how to ask for less, from [`narrower`].
+pub(super) fn name_narrower(envelope: &mut Value, narrower: &str) {
     envelope["error"]["message"] = json!(format!(
-        "{}. For callers of a widely used name, ask one folder at a time, for example \
-         `aspects: [\"callers\"], paths: [\"src/**\"]`",
+        "{}. {narrower}",
         envelope["error"]["message"].as_str().unwrap_or_default()
     ));
 }

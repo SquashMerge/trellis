@@ -1092,8 +1092,8 @@ struct InFlight {
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     resolved: Resolved,
     attempted: serde_json::Value,
-    /// Whether `paths` would narrow this question (#2143).
-    narrows: bool,
+    /// How a narrower question would be asked, if this one runs out of time (#2143).
+    narrower: Option<&'static str>,
     _slot: admission::ActiveSlot,
 }
 
@@ -2465,7 +2465,7 @@ impl<W: std::io::Write> Connection<W> {
         }
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let resolved: Resolved = Default::default();
-        let narrows = explore::paths_would_narrow(&call.name, call.arguments.as_ref());
+        let narrower = explore::narrower(&call.name, call.arguments.as_ref());
         let context = CallContext {
             workspace: self.workspace.clone(),
             registry: self.registry.clone(),
@@ -2516,7 +2516,7 @@ impl<W: std::io::Write> Connection<W> {
                 cancel,
                 resolved,
                 attempted: call.attempted,
-                narrows,
+                narrower,
                 _slot: slot,
             },
         );
@@ -2785,8 +2785,8 @@ fn deadline_answer(call: &InFlight) -> serde_json::Value {
     let envelope = match &*call.resolved.lock().unwrap() {
         Some((root, catching_up)) => {
             let mut failure = tools::failure(&call.id, "deadline_exceeded");
-            if call.narrows {
-                explore::name_paths(&mut failure);
+            if let Some(narrower) = call.narrower {
+                explore::name_narrower(&mut failure, narrower);
             }
             tools::attributed_root(failure, root, *catching_up)
         }
