@@ -483,6 +483,55 @@ async fn explore_paging_sections_continue_independently() {
 
 /// `offset` needs exactly one explicit aspect; an offset at the total is an empty last page
 /// and one past it fails `range_too_large`.
+/// #2183: a page of a folder's declarations reads only the files on it. A file whose stored source
+/// is damaged fails the page it is on, as before, and no page is ever a part of an answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_declaration_pages_fail_only_on_a_damaged_file_of_their_own() {
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, topology) = crate::mcp_protocol::published_inactive_checkout(
+        temp.path(),
+        &[
+            ("src/a.js", "function a() {}\n"),
+            ("src/b.js", "function b() {}\n"),
+            ("src/z.js", "function z() {}\n"),
+        ],
+    );
+    let index = topology.index_db(&identity);
+    let checkout = Checkout::published(temp, identity, topology).await;
+    let mut session = checkout.session();
+    // Each file is a membership row and its declaration.
+    let mut page = |offset: u64, detail: &str| {
+        session.explore(json!({"schemaVersion":1,"target":"src","kind":"directory",
+            "aspects":["declaration"],"offset":offset,"limit":2,"detail":detail}))
+    };
+    let whole = page(0, "full");
+    success(&whole);
+    assert_eq!(section(&whole, "declaration")["page"]["total"], 6);
+    let db = rusqlite::Connection::open(&index).unwrap();
+    db.busy_timeout(trellis::testing::HANG_BACKSTOP).unwrap();
+    let damaged = db
+        .execute(
+            "UPDATE document_versions SET source_bytes=zeroblob(byte_length) WHERE path='src/z.js'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(damaged, 1);
+    drop(db);
+    for detail in ["full", "compact"] {
+        let first = page(0, detail);
+        success(&first);
+        let shown = section(&first, "declaration");
+        assert_eq!(shown["page"]["total"], 6, "{first}");
+        assert_eq!(shown["page"]["nextOffset"], 2, "{first}");
+        if detail == "full" {
+            assert_eq!(first["data"], whole["data"]);
+        }
+    }
+    let failed = page(4, "full");
+    assert_eq!(failed["error"]["code"], "store_unavailable", "{failed}");
+    assert!(failed.get("data").is_none(), "{failed}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_paging_offset_rules() {
     let checkout = Checkout::new().await;

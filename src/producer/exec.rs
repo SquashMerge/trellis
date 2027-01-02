@@ -9,9 +9,10 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
+    os::fd::AsRawFd,
     os::unix::{fs::OpenOptionsExt, process::CommandExt, process::ExitStatusExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc, Mutex,
@@ -469,10 +470,10 @@ fn sigchld_auto_reaps() -> bool {
 }
 
 /// Start `spec` as the leader of a new session and process group, with `env_clear` plus
-/// `spec.env` as its whole environment, its stdout and stderr piped and `stdin` as given.
-/// The one place a producer process is created: a batch run and a resident server (#1420)
-/// both come through here.
-fn spawn_group(spec: &ProducerSpec, stdin: Stdio) -> Result<Child> {
+/// `spec.env` as its whole environment, its stdout piped and `stdin` and `stderr` as given.
+/// The one place a producer process is created: runtime probes, batch runs and resident
+/// servers (#1420) all come through here.
+fn spawn_group(spec: &ProducerSpec, stdin: Stdio, stderr: Stdio) -> Result<Child> {
     ensure!(!spec.argv.is_empty(), "producer argv is empty");
     let low = spec.priority == Priority::Low;
     let mut command = Command::new(&spec.argv[0]);
@@ -483,7 +484,7 @@ fn spawn_group(spec: &ProducerSpec, stdin: Stdio) -> Result<Child> {
         .current_dir(&spec.cwd)
         .stdin(stdin)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(stderr);
     // A new session makes the child its own group leader (group ID == PID), so
     // killpg reaches every descendant that stays in the group. Core dumps of a
     // killed producer must not fill the disk.
@@ -512,6 +513,79 @@ fn spawn_group(spec: &ProducerSpec, stdin: Stdio) -> Result<Child> {
     command
         .spawn()
         .with_context(|| format!("spawn {}", spec.argv[0].to_string_lossy()))
+}
+
+/// Probe the exact native Node selected by producer resolution. An unknown version is
+/// advisory only: preserve the existing run behavior unless we can identify an old release.
+pub fn unsupported_typescript_node(node: &Path) -> Option<String> {
+    let output = node_version_output(node)?;
+    let version = std::str::from_utf8(&output).ok()?.trim();
+    let numbers = version.strip_prefix('v').unwrap_or(version);
+    let mut parts = numbers.split('.');
+    let mut number = || -> Option<u32> {
+        let part = parts.next()?;
+        part.bytes().all(|b| b.is_ascii_digit()).then_some(())?;
+        part.parse().ok()
+    };
+    let (major, minor) = (number()?, number()?);
+    number()?; // Read the patch number too; a partial version is not known.
+    if parts.next().is_some() {
+        return None;
+    }
+    // The package driver uses node:buffer's isUtf8, backported to Node 18.14.0 and 19.4.0.
+    ((major, minor) < (18, 14) || (major == 19 && minor < 4)).then(|| {
+        format!(
+            "scip-typescript detected Node {version}; requires Node 18.14.0 or newer (Node 19 requires 19.4.0+)"
+        )
+    })
+}
+
+fn node_version_output(node: &Path) -> Option<Vec<u8>> {
+    const TIMEOUT: Duration = Duration::from_secs(2);
+    const MAX_BYTES: u64 = 128;
+    let spec = ProducerSpec {
+        argv: vec![node.into(), "--version".into()],
+        cwd: PathBuf::from("/"),
+        env: BTreeMap::new(),
+        artifact: PathBuf::new(),
+        log_dir: None,
+        priority: Priority::Inherited,
+    };
+    let deadline = Instant::now() + TIMEOUT;
+    let child = spawn_group(&spec, Stdio::null(), Stdio::null()).ok()?;
+    let mut leader = Leader {
+        pgid: child.id() as i32,
+        child,
+        released: false,
+        kill_wait: Duration::from_millis(250),
+        on_signal: None,
+    };
+    let stdout = leader.child.stdout.take()?;
+    // One deadline covers output and exit, even if a descendant holds the pipe open.
+    if unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+        return None;
+    }
+    let mut stdout = stdout.take(MAX_BYTES + 1);
+    let mut output = Vec::new();
+    loop {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        match stdout.read_to_end(&mut output) {
+            Ok(_) => break,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if stdout.limit() == 0 || !leader.wait_exit(remaining) {
+        return None;
+    }
+    // End any remaining group members before reaping the leader; early returns do this on drop.
+    let _ = leader.signal(libc::SIGKILL);
+    leader.reap()?.success().then_some(output)
 }
 
 /// A resident server's process (#1420): the group's leader, held unreaped like a run's, with
@@ -577,7 +651,7 @@ impl ResidentProcess {
 /// and kill wait and the log cap; the owner samples the memory bound itself.
 pub fn spawn_resident(spec: &ProducerSpec, limits: &Limits) -> Result<ResidentProcess> {
     let stderr_log = open_log(spec, "stderr")?;
-    let mut child = spawn_group(spec, Stdio::piped())?;
+    let mut child = spawn_group(spec, Stdio::piped(), Stdio::piped())?;
     let pgid = child.id() as i32;
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
@@ -658,7 +732,7 @@ pub fn spawn_producer(
     let stdout_log = open_log(spec, "stdout")?;
     let stderr_log = open_log(spec, "stderr")?;
     let started = Instant::now();
-    let child = spawn_group(spec, Stdio::null())?;
+    let child = spawn_group(spec, Stdio::null(), Stdio::piped())?;
     let pgid = child.id() as i32;
     // From here every return or unwind leaves through the leader's owner.
     let mut leader = Leader {

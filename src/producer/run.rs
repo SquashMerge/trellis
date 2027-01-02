@@ -785,6 +785,19 @@ impl Run<'_> {
         if self.cancelled() {
             return Ok(self.cancel_finish(None));
         }
+        // Batch and resident TypeScript commands both use this resolution's Node.
+        if let Some(node) = &prepared.resolution.node {
+            let unsupported = exec::unsupported_typescript_node(&node.path);
+            if self.cancelled() {
+                return Ok(self.cancel_finish(None));
+            }
+            if let Some(message) = unsupported {
+                return Ok(Finish::failed(
+                    "producer_failed",
+                    format!("producer_failed: {message}"),
+                ));
+            }
+        }
         if let Err(error) = self.plan_nested() {
             return Ok(self.finish_from_error(&error, None));
         }

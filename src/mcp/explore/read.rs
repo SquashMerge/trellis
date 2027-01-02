@@ -1102,16 +1102,19 @@ pub(super) fn attempt(
                     let context = context
                         .as_ref()
                         .context("store_unavailable: declaration membership context absent")?;
-                    let found = response.mcp_native_declarations_in(
+                    // #2183: a page shows at most `effective_limit` rows, and a blocked row's
+                    // continuation probes one more, so only these are read.
+                    let window = offset..offset.saturating_add(effective_limit + 1);
+                    let (counts, found) = response.mcp_native_declaration_rows(
                         &included,
                         kind != "file",
+                        window.clone(),
                         None,
                         check,
                     )?;
                     if !included.is_empty() {
                         scope = Some(found.scope);
                     }
-                    let mut by_document = BTreeMap::<DocumentKey, Vec<_>>::new();
                     for symbol in found.symbols {
                         let selected = McpDeclaration {
                             coverage: vec![symbol.symbol.coverage],
@@ -1127,22 +1130,21 @@ pub(super) fn attempt(
                             content_hash: symbol.symbol.content_hash,
                             pin: found.pin,
                         };
-                        by_document
-                            .entry((*selected.declaration.document).clone())
-                            .or_default()
-                            .push(McpDeclarationWithLines {
-                                selected,
-                                source: symbol.source,
-                                body: None,
-                            });
+                        declarations.push(McpDeclarationWithLines {
+                            selected,
+                            source: symbol.source,
+                            body: None,
+                        });
                     }
+                    let mut read = 0;
                     for document in &included {
                         rows.push(tagged("membership", membership(context, document)));
                         indices.push(None);
-                        for declaration in by_document.remove(document).unwrap_or_default() {
+                        for _ in 0..counts.get(document).copied().unwrap_or(0) {
+                            let shown = window.contains(&rows.len());
+                            indices.push(shown.then_some(read));
+                            read += usize::from(shown);
                             rows.push(tagged("declaration", json!({"document":document})));
-                            indices.push(Some(declarations.len()));
-                            declarations.push(declaration);
                         }
                     }
                     meta["rules"] = configured_meta(descriptor.clone());
@@ -1335,6 +1337,7 @@ pub(super) fn attempt(
                 let context = context
                     .as_ref()
                     .context("store_unavailable: references context absent")?;
+                let mut documents = crate::references::DisplayDocuments::new(true);
                 let (mut out, mut incoming) =
                     crate::references::mark_recovered_display_sites(|| {
                         context.display_references(
@@ -1342,6 +1345,7 @@ pub(super) fn attempt(
                             &source_paths,
                             &member_paths,
                             limit.unwrap_or(5),
+                            &mut documents,
                             check,
                         )
                     })?;
@@ -1375,6 +1379,7 @@ pub(super) fn attempt(
                     } else {
                         None
                     },
+                    documents,
                 ))
             }
             "rules" => {

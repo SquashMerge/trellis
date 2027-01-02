@@ -514,6 +514,12 @@ impl PickupOwner {
         producer: &str,
         force: bool,
     ) -> Result<Value> {
+        // A trigger that waited behind an import the stop ended: that import's request is no
+        // longer recorded, so this one would queue the same bytes again.
+        ensure!(
+            !self.closed.load(std::sync::atomic::Ordering::Acquire),
+            "{INDEX_NOT_READY}: checkout is closing"
+        );
         let mut config = state
             .read_pickup_config()?
             .ok_or_else(|| anyhow::anyhow!("{}: no pickup configured", super::NOT_FOUND))?;

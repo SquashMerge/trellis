@@ -5774,6 +5774,13 @@ fn feature_gate(attribute: &str) -> Option<String> {
     feature_name(name).then(|| name.to_owned())
 }
 
+/// Whether [`site_marks`] could find a mark for any site of a file, judged without the syntax tree
+/// (#2183). A mark is an attribute with one of these words, and this deliberately looks no closer:
+/// not at what is an attribute, nor at where it is.
+pub(super) fn may_be_marked(text: &str) -> bool {
+    text.contains('#') && (text.contains("test") || text.contains("feature"))
+}
+
 /// The marks of the syntax at `start..end` and of everything enclosing it: whether an
 /// attribute marks test code under Decision 0011, and otherwise the features that gate it
 /// (#988). The pinned grammar attaches an attribute in one of three shapes, and every
@@ -5848,6 +5855,85 @@ fn child_path(directory: &str, name: &str) -> String {
         name.to_owned()
     } else {
         format!("{directory}/{name}")
+    }
+}
+
+#[cfg(test)]
+mod mark_tests {
+    use super::*;
+
+    /// #2183: a file whose syntax marks a site is never ruled out without it.
+    #[test]
+    fn a_file_is_ruled_out_only_if_its_syntax_marks_no_site() {
+        // Each attribute, and whether it marks a site in the item after it.
+        for (attribute, marked) in [
+            ("#[cfg(test)]", true),
+            ("# [ cfg ( test ) ]", true),
+            ("#[cfg(\n    test\n)]", true),
+            ("#[cfg(all(unix, test))]", true),
+            ("#[cfg(all(a[0], test))]", true),
+            ("#[cfg(all(feature = \"a]\", test))]", true),
+            ("#[cfg(/* ] */ test)]", true),
+            ("#/* c */[cfg(test)]", true),
+            ("#[test]", true),
+            ("#[tokio::test(flavor = \"current_thread\")]", true),
+            ("#[tokio :: test]", true),
+            ("#[cfg(feature = \"extra\")]", true),
+            ("#[cfg(any(test, feature = \"extra\"))]", true),
+            ("#[cfg(not(test))]", false),
+            ("#[cfg_attr(test, allow(dead_code))]", false),
+            ("#[cfg(unix)]", false),
+        ] {
+            let text = format!("mod outer {{\n{attribute}\nfn user() {{ target; }}\n}}\n");
+            judge(&text, marked);
+            judge(&format!("\u{feff}{text}"), marked);
+        }
+        // What marks a site can follow it.
+        for (text, marked) in [
+            ("#![doc = docs::target!()]\n#![cfg(test)]\n", true),
+            ("//! See [`target`].\n#![cfg(feature = \"extra\")]\n", true),
+            (
+                "fn f(x: u8) { match x { #[target] #[cfg(test)] _ => {} } }\n",
+                true,
+            ),
+            (
+                "fn f() -> S { S { #[target] #[cfg(test)] field: 1 } }\n",
+                true,
+            ),
+            ("#![doc = docs::target!()]\n#![allow(dead_code)]\n", false),
+            ("fn f() { target; }\n#[cfg(test)]\nmod tests {}\n", false),
+        ] {
+            judge(text, marked);
+        }
+        assert!(!may_be_marked("#[derive(Clone)]\nstruct S;\n"));
+        assert!(!may_be_marked("/// A test of a feature.\nstruct S;\n"));
+    }
+
+    /// Checks whether the file's syntax marks its `target`, and that then the file is parsed.
+    fn judge(text: &str, marked: bool) {
+        let doc = DocumentInput {
+            key: DocumentKey {
+                source_set_id: "set".into(),
+                language: "rust".into(),
+                path: "src/a.rs".into(),
+            },
+            file: crate::model::SourceFile {
+                path: "src/a.rs".into(),
+                language: "rust".into(),
+                text: text.into(),
+                hash: String::new(),
+            },
+            declarations: Vec::new(),
+            calls: Vec::new(),
+            semantic: Default::default(),
+        };
+        let start = text.find("target").unwrap();
+        let check = &mut || Ok(());
+        let tree = parse(&doc, check).unwrap();
+        let mut work = Work::new(usize::MAX);
+        let marks = site_marks(&doc, &tree, start, start + 6, &mut work, check).unwrap();
+        assert_eq!(marks.test || !marks.features.is_empty(), marked, "{text}");
+        assert!(!marked || may_be_marked(text), "{text}");
     }
 }
 

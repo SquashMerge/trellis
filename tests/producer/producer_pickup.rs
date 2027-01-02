@@ -731,6 +731,17 @@ fn stat_check_repairs_a_corrupt_head_before_any_read() {
 /// stays `running` with its batch in place, and the next daemon completes it.
 #[test]
 fn a_stop_during_a_pickup_import_leaves_its_request_for_the_next_daemon() {
+    stop_during_a_pickup_import(false);
+}
+
+/// The same with a watch event during the import. Its trigger waits behind the import that the
+/// stop ends, and must not queue the same bytes as a second request.
+#[test]
+fn a_stop_during_a_pickup_import_drops_the_trigger_waiting_behind_it() {
+    stop_during_a_pickup_import(true);
+}
+
+fn stop_during_a_pickup_import(watch_event: bool) {
     let gate = Builder::new().prefix("stop-").tempdir_in("/tmp").unwrap();
     let claim = gate.path().join("claim.sock");
     let stop_path = gate.path().join("stop.sock");
@@ -755,6 +766,11 @@ fn a_stop_during_a_pickup_import_leaves_its_request_for_the_next_daemon() {
         .unwrap();
     // The worker has claimed the import and holds it at the hook.
     trellis::testing::wait_until("the pickup import's claim", || claim.exists());
+    let (id, _, _) = request_rows(&checkout).pop().unwrap();
+    if watch_event {
+        fs::write(&artifact, java_bytes(&checkout, None)).unwrap();
+        std::thread::sleep(SETTLE);
+    }
     let stop = support::stop_reaching_runtimes(&checkout.home, &stop_hook);
     drop(UnixStream::connect(&claim).unwrap());
     let stopped = support::output_within_backstop(stop, "daemon stop");
@@ -766,8 +782,9 @@ fn a_stop_during_a_pickup_import_leaves_its_request_for_the_next_daemon() {
         "the import cannot complete in a stopping daemon"
     );
     // Not settled: the claimed request is still running for the next activation.
-    let (id, state, _) = request_rows(&checkout).pop().unwrap();
-    assert_eq!(state, "running");
+    let rows = request_rows(&checkout);
+    let (last, state, _) = rows.last().unwrap();
+    assert_eq!((last, state.as_str()), (&id, "running"), "{rows:?}");
 
     // The next daemon reclaims and completes it from the batch the stop left in place.
     crate::child::run_cli(

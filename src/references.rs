@@ -866,6 +866,140 @@ pub(crate) struct DisplaySelection<'a> {
     pub completeness: bool,
 }
 
+/// The documents a display read loads, shared by its directions, so each is loaded and parsed
+/// at most once (#2183).
+pub(crate) struct DisplayDocuments<D = DocumentInput> {
+    documents: BTreeMap<DocumentKey, DisplayDocument<D>>,
+    /// Producer sites get no owner lookup key: the caller adds those of the rows it shows, with
+    /// [`Self::add_lookup_keys`], or shows none.
+    keys_later: bool,
+}
+
+struct DisplayDocument<D> {
+    input: D,
+    /// Whether a producer site starts in it, not only ends.
+    source: bool,
+    tree: std::sync::OnceLock<Tree>,
+    keys: std::sync::OnceLock<BTreeMap<String, String>>,
+}
+
+impl<D: std::borrow::Borrow<DocumentInput>> DisplayDocuments<D> {
+    pub(crate) fn new(keys_later: bool) -> Self {
+        Self {
+            documents: BTreeMap::new(),
+            keys_later,
+        }
+    }
+
+    fn load(
+        &mut self,
+        key: &DocumentKey,
+        document: &mut impl FnMut(&DocumentKey) -> Result<D>,
+    ) -> Result<()> {
+        if !self.documents.contains_key(key) {
+            self.documents.insert(
+                key.clone(),
+                DisplayDocument {
+                    input: document(key)?,
+                    source: false,
+                    tree: Default::default(),
+                    keys: Default::default(),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Keeps what [`Self::add_lookup_keys`] can need once every direction is selected: the
+    /// documents that sites start in, without their trees.
+    pub(crate) fn finish(&mut self) {
+        self.documents.retain(|_, document| document.source);
+        for document in self.documents.values_mut() {
+            document.tree.take();
+        }
+    }
+
+    /// Adds the owner lookup keys that [`Self::keys_later`] left out of an edge's producer sites.
+    /// Such a site has the marker of [`mark_recovered_display_sites`]. Any other row stays as it is.
+    pub(crate) fn add_lookup_keys(
+        &self,
+        edge: &mut Value,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let source = edge.get("source").cloned().unwrap_or_default();
+        let field = |name: &str| source[name].as_str().unwrap_or_default().to_owned();
+        let sites = edge.get_mut("sites").and_then(Value::as_array_mut);
+        for site in sites.into_iter().flatten() {
+            if !site[RECOVERED_DISPLAY_SITE].is_object() || site["owner"].is_null() {
+                continue;
+            }
+            let key = DocumentKey {
+                source_set_id: field("sourceSetId"),
+                language: field("language"),
+                path: field("path"),
+            };
+            let document = self
+                .documents
+                .get(&key)
+                .context("store_unavailable: reference display source absent")?;
+            let keys = match document.keys.get() {
+                Some(keys) => keys,
+                None => {
+                    #[cfg(test)]
+                    count_display_parses(0, 1);
+                    let keys = callers::lookup_keys(document.input.borrow(), check)?;
+                    document.keys.get_or_init(|| keys)
+                }
+            };
+            let owner = site["owner"]["syntaxId"].as_str().unwrap_or_default();
+            site["owner"]["stableLookupKey"] = json!(keys.get(owner));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl DisplayDocuments {
+    /// One loaded document without lookup keys yet, and an edge from it whose site needs one.
+    pub(crate) fn without_keys() -> (Self, Value) {
+        let text = "pub struct S;\nimpl S { pub fn user() {} }\n";
+        let document = parallel_tests::snapshot_of(&[("src/a.rs", text)])
+            .documents
+            .remove(0);
+        let owner = document
+            .declarations
+            .iter()
+            .find(|decl| decl.name.as_deref() == Some("user"))
+            .unwrap();
+        let edge = json!({"source":document.key,"semanticSites":1,"sites":[{
+            (RECOVERED_DISPLAY_SITE):{},"provenanceId":"proof",
+            "owner":{"syntaxId":owner.syntax_id,"name":"user","stableLookupKey":null}}]});
+        let (key, mut document) = (document.key.clone(), Some(document));
+        let mut documents = Self::new(true);
+        documents
+            .load(&key, &mut |_| Ok(document.take().unwrap()))
+            .unwrap();
+        (documents, edge)
+    }
+}
+#[cfg(test)]
+thread_local! {
+    /// The documents display reads on this thread parsed for their syntax tree, and those they
+    /// derived lookup keys for (#2183).
+    static DISPLAY_PARSES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+#[cfg(test)]
+fn count_display_parses(trees: usize, keys: usize) {
+    DISPLAY_PARSES.with(|counts| {
+        let before = counts.get();
+        counts.set((before.0 + trees, before.1 + keys));
+    });
+}
+#[cfg(all(test, feature = "test-support"))]
+fn take_display_parses() -> (usize, usize) {
+    DISPLAY_PARSES.take()
+}
+
 impl<'a> DisplaySelection<'a> {
     fn sources(&self) -> Sources<'_> {
         Sources {
@@ -929,6 +1063,7 @@ pub(crate) fn project_display(
     base.select_display(
         selection,
         rows,
+        &mut DisplayDocuments::new(false),
         |key| {
             documents
                 .get(key)
@@ -2545,6 +2680,7 @@ impl ReferenceBase {
         &self,
         selection: &DisplaySelection<'_>,
         rows: Vec<McpProducerReference>,
+        documents: &mut DisplayDocuments<D>,
         mut document: impl FnMut(&DocumentKey) -> Result<D>,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<Projection> {
@@ -2576,60 +2712,88 @@ impl ReferenceBase {
                     .copied()
                     .context("store_unavailable: reference display identity absent")
             };
-            let mut native = BTreeMap::new();
+            let mut used = BTreeSet::new();
             let mut bytes = 0usize;
             for row in &rows {
                 for key in [&row.fact.document, &row.fact.target_document] {
                     check()?;
-                    if let std::collections::btree_map::Entry::Vacant(entry) = native.entry(key) {
-                        let doc = document(key)?;
-                        let length = doc.borrow().file.text.len();
+                    if used.insert(key) {
+                        documents.load(key, &mut document)?;
+                        let length = documents.documents[key].input.borrow().file.text.len();
                         bytes = bytes.saturating_add(length);
                         ensure!(
                             bytes <= TOTAL_BYTES,
                             "bounded_work: reference display source bytes"
                         );
-                        entry.insert(doc);
                     }
                 }
+                let source = documents.documents.get_mut(&row.fact.document);
+                source.expect("loaded above").source = true;
             }
+            let keys_later = documents.keys_later;
+            let native: BTreeMap<_, _> = used
+                .into_iter()
+                .map(|key| (key, &documents.documents[key]))
+                .collect();
             let declarations: BTreeMap<_, _> = native
                 .iter()
-                .map(|(&key, doc)| (key, TargetDocument::new(doc.borrow())))
+                .map(|(&key, doc)| (key, TargetDocument::new(doc.input.borrow())))
                 .collect();
             let mut work = Work::new(work::reference_limit(native.len(), bytes));
             // Each source document's syntax and lookup keys are pure per-document work, so
             // prepare them on the reference workers before the sequential merge (#1743).
-            let mut order = Vec::new();
-            let mut seen = BTreeSet::new();
+            // #2183: a document is parsed only if one of its sites has no owner that is test code
+            // already, and an attribute could mark it.
+            let mut unmarked: BTreeMap<&DocumentKey, bool> = BTreeMap::new();
             for row in &rows {
                 check()?;
-                if seen.insert(&row.fact.document) {
-                    order.push(&row.fact.document);
+                let owner = declarations[&row.fact.document].owner(&row.fact)?;
+                *unmarked.entry(&row.fact.document).or_default() |=
+                    owner.is_none_or(|owner| owner.role != DeclarationRole::Test);
+            }
+            let mut order = Vec::new();
+            for (key, unmarked) in unmarked {
+                check()?;
+                let (shared, doc) = (native[key], native[key].input.borrow());
+                let tree = unmarked
+                    && doc.key.language == "rust"
+                    && shared.tree.get().is_none()
+                    && rust::may_be_marked(&doc.file.text);
+                let keys = !keys_later && shared.keys.get().is_none();
+                if tree || keys {
+                    order.push((key, tree, keys));
                 }
             }
-            let mut prepared: BTreeMap<_, _> = {
+            #[cfg(test)]
+            for (_, tree, keys) in &order {
+                count_display_parses(usize::from(*tree), usize::from(*keys));
+            }
+            {
                 let request = parallel_check::RequestCheck::new(check);
                 let workers = crate::parallel::default_workers();
-                let result = map_all(&order, workers, &request, |&key| {
+                let result = map_all(&order, workers, &request, |&(key, tree, keys)| {
                     let check = &mut request.worker();
-                    let doc = native[key].borrow();
-                    let tree = if doc.key.language == "rust" {
-                        Some(syntax(doc, false, check)?.0)
-                    } else {
-                        None
-                    };
-                    Ok((tree, callers::lookup_keys(doc, check)?))
+                    let (shared, doc) = (native[key], native[key].input.borrow());
+                    if tree {
+                        let tree = syntax(doc, false, check)?.0;
+                        shared.tree.get_or_init(|| tree);
+                    }
+                    if keys {
+                        let keys = callers::lookup_keys(doc, check)?;
+                        shared.keys.get_or_init(|| keys);
+                    }
+                    Ok(())
                 });
-                order.iter().copied().zip(request.result(result)?).collect()
-            };
+                request.result(result)?;
+            }
             let mut sources = BTreeMap::new();
             for row in rows.iter() {
                 owner_step(&mut work, check)?;
                 let source = index(&row.fact.document)?;
                 let target = index(&row.fact.target_document)?;
-                let doc = native[&row.fact.document].borrow();
-                let (tree, keys, ordinal) = match sources.entry(source) {
+                let shared = native[&row.fact.document];
+                let doc = shared.input.borrow();
+                let ordinal = match sources.entry(source) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
                         let base = self.sources[source]
@@ -2640,17 +2804,14 @@ impl ReferenceBase {
                         // site's ordinal.
                         let ordinal = completeness::next_ordinal(base);
                         display.insert(source, base.clone());
-                        let (tree, keys) = prepared
-                            .remove(&row.fact.document)
-                            .context("store_unavailable: reference display source unprepared")?;
-                        entry.insert((tree, keys, ordinal))
+                        entry.insert(ordinal)
                     }
                 };
                 let site = producer_site(
                     doc,
                     &declarations[&doc.key],
-                    tree.as_ref(),
-                    keys,
+                    shared.tree.get(),
+                    shared.keys.get(),
                     &declarations[&row.fact.target_document],
                     row,
                     *ordinal,
@@ -3182,7 +3343,7 @@ fn producer_site(
     doc: &DocumentInput,
     source: &TargetDocument<'_>,
     tree: Option<&Tree>,
-    keys: &BTreeMap<String, String>,
+    keys: Option<&BTreeMap<String, String>>,
     target: &TargetDocument<'_>,
     row: &McpProducerReference,
     ordinal: usize,
@@ -3194,18 +3355,7 @@ fn producer_site(
         .by_sid
         .get(fact.target_syntax_id.as_str())
         .context("store_unavailable: reference display target absent")?;
-    let owner = fact
-        .owner_syntax_id
-        .as_deref()
-        .map(|id| {
-            let measured = source.by_sid.get(id);
-            source
-                .unnamed
-                .get(id)
-                .or(measured)
-                .context("store_unavailable: reference display owner absent")
-        })
-        .transpose()?;
+    let owner = source.owner(fact)?;
     let (start, end) = (fact.range.start, fact.range.end);
     let spelling = doc
         .file
@@ -3275,7 +3425,7 @@ fn producer_site(
         owner: owner.map(|d| SiteOwner {
             syntax_id: d.syntax_id.clone(),
             name: (d.kind != "module").then(|| d.name.clone()).flatten(),
-            stable_lookup_key: keys.get(&d.syntax_id).cloned(),
+            stable_lookup_key: keys.and_then(|keys| keys.get(&d.syntax_id)).cloned(),
         }),
         target: Some(ReferenceTarget {
             syntax_id: decl.syntax_id.clone(),
@@ -3424,6 +3574,21 @@ impl<'a> TargetDocument<'a> {
                 .collect(),
             unnamed: crate::closures::around_unnamed_functions(&doc.declarations, |_| true),
         }
+    }
+
+    /// The declaration a producer's reference in this document is in.
+    fn owner(
+        &self,
+        fact: &crate::semantic_records::ProducerReference,
+    ) -> Result<Option<&'a Declaration>> {
+        let Some(id) = fact.owner_syntax_id.as_deref() else {
+            return Ok(None);
+        };
+        let owner = self.unnamed.get(id).or_else(|| self.by_sid.get(id));
+        owner
+            .copied()
+            .map(Some)
+            .context("store_unavailable: reference display owner absent")
     }
 }
 
@@ -4337,6 +4502,172 @@ fn producer_display_keeps_overlapping_structural_residuals_and_test_membership()
     assert_eq!(tests.len(), 1);
     assert_eq!(tests[0]["role"], "test");
     assert_eq!(tests[0]["range"], json!(row.fact.range));
+}
+
+/// #2183: a folder's producer references parse a file only where an attribute could mark a site,
+/// once for both directions, and derive lookup keys only for the rows that are shown.
+#[cfg(all(test, feature = "test-support"))]
+#[test]
+fn display_references_of_many_files_parse_only_what_their_rows_need() {
+    use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
+    let fixture = ReferenceFixture::split();
+    let response = fixture.store.evidence_response().unwrap();
+    let template = response
+        .architecture_producer_references(fixture.pin, Default::default(), |_, _| true, &mut || {
+            Ok(())
+        })
+        .unwrap()
+        .remove(0);
+    let (state, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let user = "pub struct S;\nimpl S { pub fn user() { target; } }\n";
+    std::fs::create_dir(root.path().join("src")).unwrap();
+    std::fs::write(root.path().join("src/target.rs"), "pub fn target() {}\n").unwrap();
+    for index in 0..12 {
+        let text = match index % 3 {
+            0 => format!("#[derive(Clone)]\npub struct Plain;\n{user}"),
+            1 => format!("#[cfg(test)]\nmod tests {{\n{user}}}\n"),
+            _ => format!("#[cfg(feature = \"extra\")]\nmod extra {{\n{user}}}\n"),
+        };
+        std::fs::write(root.path().join(format!("src/f{index:02}.rs")), text).unwrap();
+    }
+    // What marks this site comes after it.
+    let after = "#![doc = docs::target!()]\n#![cfg(test)]\npub fn other() {}\n";
+    std::fs::write(root.path().join("src/f12.rs"), after).unwrap();
+    let store = crate::testing::retry_admission(|| {
+        crate::store::Store::open_for_tests(state.path(), root.path())
+    });
+    let (pin, _) = crate::index_coordinator::reconcile_workspace(
+        &store,
+        &crate::model::IndexOptions::new(root.path().to_owned()),
+        &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        |_| {},
+    )
+    .unwrap();
+    let snapshot = store
+        .evidence_response()
+        .unwrap()
+        .architecture_snapshot(Some(pin), &mut || Ok(()))
+        .unwrap();
+    let (targets, users): (Vec<_>, Vec<_>) = snapshot
+        .documents
+        .iter()
+        .partition(|doc| doc.key.path == "src/target.rs");
+    let rows: Vec<_> = users
+        .iter()
+        .map(|doc| {
+            let start = doc.file.text.find("target").unwrap();
+            let mut owners = doc.declarations.iter();
+            let owner = owners.find(|decl| decl.name.as_deref() == Some("user"));
+            let mut row = template.clone();
+            row.fact.document = doc.key.clone();
+            row.fact.range =
+                serde_json::from_value(json!({"start":start,"end":start + 6})).unwrap();
+            row.fact.owner_syntax_id = owner.map(|owner| owner.syntax_id.clone());
+            row.fact.target_document = targets[0].key.clone();
+            row.fact.target_syntax_id = targets[0].declarations[0].syntax_id.clone();
+            row
+        })
+        .collect();
+    assert_eq!(rows.len(), 13);
+    // Judged from every file's own syntax, without the quick check.
+    let marked: BTreeSet<_> = users
+        .iter()
+        .zip(&rows)
+        .filter(|(doc, row)| {
+            let tree = syntax(doc, false, &mut || Ok(())).unwrap().0;
+            let (start, end) = (row.fact.range.start, row.fact.range.end);
+            let mut work = Work::new(usize::MAX);
+            let marks =
+                rust::site_marks(doc, &tree, start, end, &mut work, &mut || Ok(())).unwrap();
+            marks.test || !marks.features.is_empty()
+        })
+        .map(|(doc, _)| doc.key.path.clone())
+        .collect();
+    assert_eq!(marked.len(), 9);
+    let members = BTreeSet::from(["src/target.rs".to_owned()]);
+    let features = ["extra".to_owned()];
+    let mut check = || Ok(());
+    let base = {
+        let request = parallel_check::RequestCheck::new(&mut check);
+        let result = resolve(&snapshot, Sources::all(), MAX_SAMPLE_LIMIT, 1, &request);
+        request.result(result).unwrap()
+    };
+    let read = |documents: &mut DisplayDocuments<_>, destinations| {
+        let selection = DisplaySelection {
+            paths: &[],
+            prefix: None,
+            files: None,
+            destinations,
+            test_features: &features,
+            sample_limit: 5,
+            checkout_partial_files: false,
+            completeness: false,
+        };
+        let document = |key: &DocumentKey| {
+            let found = snapshot.documents.iter().find(|doc| doc.key == *key);
+            found.context("document")
+        };
+        mark_recovered_display_sites(|| {
+            base.select_display(
+                &selection,
+                rows.clone(),
+                documents,
+                document,
+                &mut || Ok(()),
+            )
+        })
+        .unwrap()
+        .data
+    };
+    take_display_parses();
+    let whole = read(&mut DisplayDocuments::new(false), Some(&members));
+    assert_eq!(take_display_parses(), (5, 13));
+    let paths = |data: &Value, field: &str| -> BTreeSet<String> {
+        let edges = data[field].as_array().unwrap().iter();
+        edges
+            .map(|edge| edge["source"]["path"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(paths(&whole, "tests"), marked);
+    assert_eq!(paths(&whole, "production").len(), 4);
+
+    let mut documents = DisplayDocuments::new(true);
+    read(&mut documents, None);
+    let mut incoming = read(&mut documents, Some(&members));
+    assert_eq!(
+        take_display_parses(),
+        (5, 0),
+        "one tree for both directions"
+    );
+    documents.finish();
+    assert_eq!(
+        documents.documents.len(),
+        13,
+        "the target itself is not kept"
+    );
+    documents
+        .add_lookup_keys(&mut incoming["production"][0], &mut || Ok(()))
+        .unwrap();
+    documents
+        .add_lookup_keys(&mut incoming["production"][0], &mut || Ok(()))
+        .unwrap();
+    assert_eq!(take_display_parses(), (0, 1), "only the row that is shown");
+    let key = &incoming["production"][0]["sites"][0]["owner"]["stableLookupKey"];
+    assert!(
+        key.as_str().is_some_and(|key| key.contains("user")),
+        "{key}"
+    );
+    for field in ["production", "tests"] {
+        for edge in incoming[field].as_array_mut().unwrap() {
+            documents.add_lookup_keys(edge, &mut || Ok(())).unwrap();
+        }
+    }
+    assert_eq!(incoming, whole);
+    let mut module = json!({"identity":{"path":"target.rs"}});
+    documents
+        .add_lookup_keys(&mut module, &mut || Ok(()))
+        .unwrap();
+    assert_eq!(module, json!({"identity":{"path":"target.rs"}}));
 }
 
 /// #1886: a producer's site in an unnamed `function` is shown in what is around that `function`.

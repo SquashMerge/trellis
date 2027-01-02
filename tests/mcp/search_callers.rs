@@ -103,6 +103,53 @@ const SOURCE: &str = concat!(
     "pub fn twice() {}\n#[cfg(test)]\nmod tests {\n    fn twice() {}\n}\n",
 );
 
+/// #2154: a `mod name;` whose file isn't indexed leaves every caller list with a gap: compact
+/// and full, in a search, and if `paths` leaves the file with the `mod` out. A byte order mark
+/// before it changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_module_whose_file_is_not_indexed_leaves_every_list_with_gaps() {
+    for (text, status) in [
+        ("mod target;\nmod hidden;\n", "gaps"),
+        ("\u{feff}mod hidden;\nmod target;\n", "gaps"),
+        ("mod target;\n", "complete"),
+    ] {
+        let checkout = Checkout::with_files(&[
+            (".gitignore", "hidden.rs\n"),
+            ("src/lib.rs", text),
+            ("src/target.rs", "pub fn popular() {}\n"),
+            ("src/hidden.rs", "fn h() { crate::target::popular() }\n"),
+        ])
+        .await;
+        let mut session = checkout.session();
+        let check = |completeness: &Value, answer: &Value| {
+            assert_eq!(completeness["status"], status, "{text:?} {answer:#}");
+            let unread = completeness["reasons"]
+                .as_array()
+                .is_some_and(|reasons| reasons.contains(&json!("unreadSource")));
+            assert_eq!(unread, status == "gaps", "{text:?} {answer:#}");
+        };
+        let answer = search(&mut session, "popular", json!({}));
+        check(&hit(&answer)["callers"]["meta"]["completeness"], &answer);
+        for paths in [None, Some(["src/target.rs"])] {
+            for detail in ["compact", "full"] {
+                let mut call = json!({"schemaVersion":1,"kind":"symbol",
+                    "target":"src/target.rs::popular","aspects":["callers"],"detail":detail});
+                if let Some(paths) = paths {
+                    call["paths"] = json!(paths);
+                }
+                let answer = session.explore(call);
+                let meta = &crate::explore_catalog::section(&answer, "callers")["meta"];
+                let completeness = if detail == "compact" {
+                    &meta["completeness"]
+                } else {
+                    &meta["native"]["incoming"]["completeness"]
+                };
+                check(completeness, &answer);
+            }
+        }
+    }
+}
+
 /// Of 21 callers a search lists the first, says how many there are, and where Explore goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_long_list_says_that_it_goes_on() {
