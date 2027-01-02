@@ -234,7 +234,8 @@ impl World {
                         let need = |_: RulesFile<'_>| CoreNeed::Exact;
                         let can_answer = w.can_answer(waited);
                         let (answer, _) = w.state.overdue(waited, None, need, true);
-                        assert_eq!(answer.is_some(), can_answer, "at the deadline");
+                        let answers = matches!(answer, Some(Overdue::Building(_)));
+                        assert_eq!(answers, can_answer, "at the deadline");
                         if let Some(Overdue::Building(now)) = answer {
                             w.told(&now);
                         }

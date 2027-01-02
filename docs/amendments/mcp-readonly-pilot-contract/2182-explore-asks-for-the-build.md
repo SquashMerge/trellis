@@ -34,4 +34,6 @@ The call gets no extra time. This `building` doesn't say whether the target stil
 
 In every other case the call still fails with `deadline_exceeded`, for example if the build has finished or failed and only the read takes too long, if the checkout can't be checked in time, or if only the read could tell whether the question still needs the build, as for a plain name without `kind`, which #2134 may answer without it. A cancelled call gets no answer, as before.
 
+*Amended by [#2135: say that the architecture build has ended](2135-the-build-has-ended.md).*
+
 **Everything else stays:** when the index starts (#2083), the order and the exceptions of a lookup (#2134, #1940), the folder's `structure` match (#1744), retries after a failed build (#1877), and, except as described above, how a call handles a new index version (#1584).

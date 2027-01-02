@@ -548,6 +548,10 @@ async fn a_stuck_second_read_without_a_build_to_wait_for_is_deadline_exceeded() 
         )
         .await;
         assert_eq!(answer["error"]["code"], "deadline_exceeded", "{answer}");
+        // #2135: whether the build the call waited for is still the one it needs.
+        let message = answer["error"]["message"].as_str().unwrap();
+        let ended = message.contains("has ended") && answer["error"]["retryable"] == true;
+        assert_eq!(ended, change == Change::Nothing, "{answer}");
     }
 }
 

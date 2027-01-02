@@ -92,6 +92,9 @@ pub(crate) enum Overdue {
     Moved(IndexPin),
     /// The core of the head and its rules is being built.
     Building(ArchitectureBuilding),
+    /// The build the call waited for has ended, and is still the one of the head and its rules
+    /// (#2135).
+    Ended,
 }
 
 /// The core an Explore question needs (#2182).
@@ -651,14 +654,17 @@ impl OwnerState {
         need: impl FnOnce(RulesFile<'_>) -> CoreNeed,
         able: bool,
     ) -> (Option<Overdue>, bool) {
-        let Some(live) = self
-            .live
-            .as_ref()
-            .filter(|_| !self.shutdown && self.replaced(waited))
-        else {
+        let Some(live) = self.live.as_ref().filter(|_| !self.shutdown) else {
             return (None, false);
         };
         let pin = live.key.pin;
+        if !self.replaced(waited) {
+            let rules = waited.rules.core_rules();
+            let ended = pin == waited.pin
+                && rules.admits(live.key.rules_hash.as_deref())
+                && matches!(self.missing(waited, None), Missing::Answered);
+            return (ended.then_some(Overdue::Ended), false);
+        }
         if expected.is_some_and(|expected| expected != pin) {
             return (Some(Overdue::Moved(pin)), false);
         }
@@ -1742,8 +1748,9 @@ impl DaemonState {
     }
 
     /// What a call answers that waited for `waited` and whose new read has not finished at the
-    /// deadline (#2182): only when the head or its rules are proved to be others since, and from
-    /// what the owner observed of them. `need` is what the question needs under a rules file.
+    /// deadline (#2182): when the head or its rules are proved to be others since, from what the
+    /// owner observed of them, and otherwise only that the build has ended (#2135). `need` is
+    /// what the question needs under a rules file.
     ///
     /// The coordinator asks at the send, where nothing may wait, so the owner's lock is tried
     /// once. The owner's own state is the only witness: whether the build is missing, and the
@@ -3647,7 +3654,7 @@ mod tests {
         drop(busy);
         drop(release);
         edits.state.await_architecture_idle_for_tests();
-        // The build has finished: only reading its result took too long.
+        // The build of the other rules has finished: nothing is being built.
         assert!(overdue(None, CoreNeed::Exact).is_none());
         edits.write("", None);
         edits.turn();
