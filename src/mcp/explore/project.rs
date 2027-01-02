@@ -1100,6 +1100,9 @@ impl Section {
 /// The pages of one section that fitting an answer tries. A page depends only on its range and
 /// hints, and fitting one section asks for the same pages of the others again, so the last ones
 /// are kept (#2183).
+///
+/// That bounds their number, not their bytes: each is a page that fits, or one with at most 65
+/// rows more that was too large.
 struct Trials<'a> {
     section: &'a Section,
     tiers: &'a projection::Tiers,
@@ -2230,6 +2233,82 @@ mod tests {
         }
     }
 
+    /// #2183: a kept page is the one a fresh projection gives, at any offset and for each number
+    /// of hints.
+    #[test]
+    fn a_kept_page_is_the_one_projected_afresh() {
+        let fixture = PublishedFixture::new(
+            &[
+                (
+                    "src/a.rs",
+                    "fn Caller() { Target(); Target(); Target(); Target(); }\n",
+                ),
+                ("src/b.rs", "fn Target() {}\n"),
+                ("src/c.rs", "fn Target() {}\n"),
+            ],
+            &[],
+        );
+        let read = fixture.store.evidence_response().unwrap();
+        let caller = fixture.declaration("src/a.rs", "Caller");
+        let facts = read
+            .mcp_native_outgoing(
+                &caller.syntax_id,
+                Some(fixture.pin),
+                None,
+                &std::time::Instant::now,
+                std::time::Instant::now() + crate::testing::HANG_BACKSTOP,
+                &mut || Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        let semantic = read
+            .mcp_native_call_semantics(
+                None,
+                &caller.document,
+                facts.calls.iter().map(|row| &row.selected.call),
+                std::iter::empty(),
+                &mut || Ok(()),
+            )
+            .unwrap();
+        let section = Section {
+            aspect: "callees",
+            rows: Rows::Outgoing {
+                tally: projection::tally_callees(facts.calls.len(), &semantic),
+                facts: Box::new(facts),
+                semantic,
+                references: McpReferenceRelation {
+                    groups: Vec::new(),
+                    totals: Vec::new(),
+                    call_totals: Vec::new(),
+                    candidate_calls: Default::default(),
+                    offset: 0,
+                    unmeasured: Default::default(),
+                },
+            },
+            meta: meta(),
+            compact: false,
+            offset: 1,
+            limit: 2,
+            architecture: false,
+            no_file: Vec::new(),
+            pinned: true,
+        };
+        let tiers = projection::Tiers::default();
+        let check = &mut || Ok(());
+        let mut trials = Trials::new(&section, &tiers);
+        let fresh: Vec<_> = (0..3)
+            .map(|hints| section.project(2, &tiers, hints, check).unwrap())
+            .collect();
+        assert!(fresh[0] != fresh[1] && fresh[1] != fresh[2], "{fresh:?}");
+        PROJECTED.take();
+        for _ in 0..2 {
+            for (hints, fresh) in fresh.iter().enumerate() {
+                assert_eq!(trials.page(2, hints, check).unwrap(), *fresh);
+            }
+        }
+        assert_eq!(PROJECTED.take().len(), 3);
+    }
+
     /// #1972: pages of any size show each row of a call list once and in one order, with the
     /// producer calls between the proven native calls and the others. Pages of one row show the
     /// order; a longer page takes its native and producer rows apart, so those are compared as sets.
@@ -3209,6 +3288,7 @@ mod tests {
             "{answer}"
         );
         let projected = PROJECTED.take();
+        assert!(!projected.is_empty());
         for (index, page) in projected.iter().enumerate() {
             assert!(!projected[..index].contains(page), "{page:?} twice");
         }

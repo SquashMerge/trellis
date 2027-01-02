@@ -975,8 +975,8 @@ pub(super) fn attempt(
             } else {
                 json!({"aspect":aspect,"reason":"not_requested","note":format!(
                     "More than {} files are selected, so only `declaration` was read. Ask for \
-                     another section with `aspects`, one at a time, or select fewer files with \
-                     `paths`.", super::LARGE_FOLDER_FILES)})
+                     another section with `aspects`, one at a time, or select at most {} files \
+                     with `paths`.", super::LARGE_FOLDER_FILES, super::LARGE_FOLDER_FILES)})
             });
             continue;
         }

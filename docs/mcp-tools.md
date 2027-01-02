@@ -69,7 +69,7 @@ Inspect one literal entity across independently paged sections. Replaces per-ent
   - `workspace`: `["declaration"]`
   - callable `symbol` (function/method): `["declaration", "callers", "callees"]`; other symbols: `["declaration"]`
   - `file` (indexed) / `directory`: `["declaration", "references", "rules"]`; prospective `file`: `["rules"]`
-  - A `directory` with more than 200 selected files: only `["declaration"]`. The `not_requested` entry in `omitted` then has a `note`. `paths` counts: only files that match are selected. Ask for the other sections with `aspects`, one at a time, or for a smaller folder.
+  - A `directory` with more than 200 selected files: only `["declaration"]`. The `not_requested` entry in `omitted` then has a `note`. With `paths`, only files that match are selected. Ask for the other sections with `aspects`, one at a time, or for a smaller folder.
   - `layer` / `app`: `["rules"]`
   - Without a rules file, `rules` is left out and the other sections answer.
   - `endpoint`: `["endpoints"]`
@@ -277,7 +277,7 @@ Every error says whether it is `retryable`; follow that field first.
 | `rules_not_found` / `invalid_rules` | `.trellis/rules.toml` is missing or failed validation (`diagnostic` gives location). A missing file fails only rule targets, also those without a `kind` (an `instance`, or a built-in rule's name); other answers list `rules` in `data.omitted` with the reason `rules_not_found` and have their other sections (#1940). | Missing: ask the user to run the `trellis_propose_rules` prompt. Invalid: fix the reported TOML error. |
 | `range_too_large` | `offset` is past the section's `total`, or a required row exceeds the frame cap. | Check `page.total` or reduce `limit`. |
 | `bounded_work` / `response_too_large` | The question needs more work, or a larger answer, than is allowed. Not retryable as asked. | Narrow with `paths` or request a single aspect. |
-| `deadline_exceeded` | The 5 s call deadline passed (`retryable: true`). | Retry; if it repeats, narrow as above. For `callers`, and for `references` of a folder, the message says so if `paths` is missing. |
+| `deadline_exceeded` | The 5 s call deadline passed (`retryable: true`). | Retry; if it repeats, narrow as above. If `paths` is missing, the message says so for `callers`, and for `references` of a folder. It goes by the call's arguments, not by what the target turned out to be: without `aspects`, it names folders only if `kind` is `"directory"`. |
 | `unsupported_target` | Explore can't take this spelling of a target. | Use the `alternative` `{kind, target}` in the error, if present. |
 | `store_unavailable` | The index or another store can't be read or created, or building the index keeps failing; in that last case the message names the reason. | Retry only if `retryable: true` (a failed architecture build that will be tried again). Otherwise tell the user to run `trellis status`. |
 | `root_changed` | The checkout's folder was replaced. | Check that the checkout is still at that path, then reconnect the server. |

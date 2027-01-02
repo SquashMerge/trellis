@@ -645,8 +645,8 @@ async fn explore_prospective_file_needs_no_core() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_large_folder_answers_with_its_declaration_unless_aspects_are_named() {
     const NOTE: &str = "More than 200 files are selected, so only `declaration` was read. Ask for \
-                        another section with `aspects`, one at a time, or select fewer files with \
-                        `paths`.";
+                        another section with `aspects`, one at a time, or select at most 200 \
+                        files with `paths`.";
     const ALL: [&str; 3] = ["declaration", "references", "rules"];
     let names: Vec<_> = (0..200)
         .map(|at| format!("lib/f{at:03}.js"))
@@ -682,6 +682,7 @@ async fn a_large_folder_answers_with_its_declaration_unless_aspects_are_named() 
         json!({}),
         json!({"kind":"directory"}),
         json!({"paths":["lib/**"]}),
+        json!({"paths":[]}),
     ] {
         let full = session.explore(call("full", more.clone()));
         assert!(left_out(&full).is_empty(), "{full}");
