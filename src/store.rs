@@ -1300,7 +1300,7 @@ const PUBLICATION_CACHE_KIB: i64 = 256 * 1024;
 /// Page cache for a maintenance unit's connection, in KiB (64 MiB). When changed pages fill most
 /// of it, SQLite writes them to the file before the commit, which locks readers out until the
 /// unit ends. With SQLite's default of 2 MB most units did that; the largest measured needs
-/// about 20 MiB (#2192).
+/// 26 MiB (#2192).
 const MAINTENANCE_CACHE_KIB: i64 = 64 * 1024;
 
 enum PublicationConnection {
