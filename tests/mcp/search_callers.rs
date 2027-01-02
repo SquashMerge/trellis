@@ -129,7 +129,17 @@ async fn a_module_whose_file_is_not_indexed_leaves_every_list_with_gaps() {
             assert_eq!(unread, status == "gaps", "{text:?} {answer:#}");
         };
         let answer = search(&mut session, "popular", json!({}));
-        check(&hit(&answer)["callers"]["meta"]["completeness"], &answer);
+        let found = hit(&answer);
+        check(&found["callers"]["meta"]["completeness"], &answer);
+        // The file is named as Explore names it.
+        assert_eq!(found["callers"], explored(&mut session, &found["target"]));
+        let line = if text.starts_with("mod target") { 2 } else { 1 };
+        let places = json!([{"path":"src/lib.rs","line":line,"kind":"module"}]);
+        assert_eq!(
+            found["callers"]["meta"]["completeness"].get("unreadPlaces"),
+            (status == "gaps").then_some(&places),
+            "{answer:#}"
+        );
         for paths in [None, Some(["src/target.rs"])] {
             for detail in ["compact", "full"] {
                 let mut call = json!({"schemaVersion":1,"kind":"symbol",

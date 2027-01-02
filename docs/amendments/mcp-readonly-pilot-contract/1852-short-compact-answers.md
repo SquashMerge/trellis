@@ -174,6 +174,7 @@ opens the group. Only its type, `view` and an external target's shared fields ca
   *Amended by [#1946: unproven callers are split by what their bindings say](1946-unproven-bindings.md).*
   *Amended by [#1972: every page says how the whole list stands, and why](1972-call-list-status.md#where-it-is).*
   *Amended by [#2046: what `callers` says after an edit](2046-answers-after-an-edit.md).*
+  *Amended by [#2154: when a text search finds no further call](2154-calls-in-text.md).*
 - **`gapCandidates`** keeps `path`, `line`, `cause` and `producerCall`, for at most eight
   places. `gapCandidateCount` is the number of documents with such a place, when there are more
   than are listed. By owner ruling of 2026-12-24

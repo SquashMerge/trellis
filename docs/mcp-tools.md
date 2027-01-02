@@ -201,7 +201,7 @@ Every page of `callers` and `callees` says how the whole list of calls stands, e
 
 | Reason | Meaning, and what to do | Number |
 | --- | --- | --- |
-| `unprovenMentions` (gaps) | `callers`: source that Trellis didn't measure has the name, or another spelling of it, or a string that may spell it didn't fit in `gapCandidates`. Read the [candidate files](#files-to-check-yourself). | `unprovenMentions` |
+| `unprovenMentions` (gaps) | `callers`: source that Trellis didn't measure has the name, or another spelling of it, or a string that may spell it didn't fit in `gapCandidates`, or, in Rust, a call such as `(target)()` has the name in an expression and isn't listed. Read the [candidate files](#files-to-check-yourself). | `unprovenMentions` |
 | `unreadSource` (gaps) | `callers`: a file couldn't be read, or an include may bring in source that the search didn't account for, or a Rust `mod name;` leads to a file that may not be indexed. Look at the [affected files and includes](#files-to-check-yourself); a text search doesn't cover a file that can't be read. | `unreadSource` |
 | `unmeasuredSource` (gaps) | `callees`: part of the declaration wasn't measured. Read its source. | `gapDocuments` |
 | `closureCallsLeftOut` (gaps) | `callees`: calls in closures that no named function links to the target aren't listed. Read the declaration and its closures. | `closureCallsLeftOut` |
@@ -219,10 +219,19 @@ Every page of `callers` and `callees` says how the whole list of calls stands, e
 | `unresolvedUses` (listed) | `callers` of the same declarations, whenever `usesNotChecked` isn't there: a use can be missing because the type checker didn't resolve or report it, or because Trellis couldn't match it. Before you rely on the list being whole, search the text for the name. | |
 | `observedOnly` (listed) | `callees` of an endpoint: it was only observed that this handler belongs to the endpoint. Check that link. | |
 
+For Rust callers, `completeness` has two more fields:
+
+- **`callsInText: "accounted"`**, for a function or method: every direct call by this name that is written in the searched files is in the list or counted as left out, so a text search finds no other. It can be there with any status. It says nothing about comments, doc tests and strings, macro calls such as `name!()`, code that a macro builds, or calls through another name or a value. Without the field, nothing is known about that.
+- **`unreadPlaces`**, in compact answers only: the files behind `unreadSource` and `unverifiedInclude`, at most eight, as `{path, line, kind}`. They can be outside `paths`. `unreadPlacesMore` counts the files that aren't named. `kind` is one of:
+  - `unread`: the file's text couldn't be read;
+  - `include`: an `include!` that the search didn't follow, or something that may act as one;
+  - `module`: a `mod name;` whose file may not be indexed;
+  - `outDir`: an `include!` of a file in `OUT_DIR`.
+
 #### Files to check yourself
 
 - **For `unprovenMentions` and `gapCandidates`:** read the files in `gapCandidates` and compare their number with `gapCandidateCount`. If the list is empty or too short, search the text of the searched files for the name. Report the files that you couldn't account for.
-- **For `unreadSource` and `unverifiedInclude`:** a compact answer names no file. Ask again with `detail: "full"` at the same `basis` and read `gaps`. It is only a sample and can be empty. If it names fewer files than the reason counts, look at the other includes that matter and at what they include. For `unreadSource`, the file can be outside `paths`. For `unverifiedInclude`, look for includes with `OUT_DIR` and check where they lead. Report what you couldn't check.
+- **For `unreadSource` and `unverifiedInclude`:** for a Rust target, a compact answer names up to eight of the files in `unreadPlaces`, and `unreadPlacesMore` counts the others. A full answer doesn't list the rest: its `gaps` are a separate, limited sample. For another language, ask again with `detail: "full"` at the same `basis` and read `gaps`. It is only a sample and can be empty. If an answer names fewer files than the reason counts, look at the other includes that matter and at what they include. For `unreadSource`, the file can be outside `paths`. For `unverifiedInclude`, look for includes with `OUT_DIR` and check where they lead. Report what you couldn't check.
 - **For `included` and `macroText`:** no answer names the files. Search the searched files for `include!` or for macros. Then read the included source, or the macro's expansion if you have it. You can narrow `paths` to find an `included` file, but keep the file that it includes in `paths`: without it, the reason can change to `unreadSource`.
 
 The numbers don't cover the `producerCalls`, `references` and `use` rows. The status covers the `use` rows only where `scope` is `callsAndUses`: for every declaration that isn't a function, a method, a constructor, or a JavaScript or TypeScript `const` that holds a function. JavaScript and TypeScript getters and setters count there too, and so does a function, method or constructor that Trellis can't search for by name. Such a list is never `complete`. No warning repeats a reason, and a compact list of calls doesn't set `partial`. A full one sets it when the status isn't `complete`, when rows follow, or when the text of a call was shortened.

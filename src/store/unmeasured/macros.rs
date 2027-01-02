@@ -125,7 +125,9 @@ struct Invocation {
 
 /// One `macro_rules! name { … }` written in the document.
 struct Definition {
+    /// In NFC ([`macro_name`]), and whether the name as written is ASCII: U+212A is `K` in NFC.
     name: Vec<u8>,
+    ascii: bool,
     /// The `macro_rules` word, and the body's open and close delimiters.
     keyword: usize,
     open: usize,
@@ -317,7 +319,8 @@ impl<'t> Document<'t> {
                             .get(at + 1)
                             .is_some_and(|next| next.kind == Kind::Word)
                     {
-                        self.declared.insert(stripped(self.word(at + 1)).to_vec());
+                        self.declared
+                            .insert(macro_name(self.word(at + 1)).into_owned());
                     }
                 }
                 _ => {}
@@ -363,7 +366,8 @@ impl<'t> Document<'t> {
         {
             let parent = outer.map(|frame| frame.open);
             self.definitions.push(Definition {
-                name: stripped(self.word(at - 1)).to_vec(),
+                name: macro_name(self.word(at - 1)).into_owned(),
+                ascii: self.word(at - 1).is_ascii(),
                 keyword: at - 3,
                 open: at,
                 close: at,
@@ -447,7 +451,8 @@ impl<'t> Document<'t> {
         (names, name)
     }
 
-    /// The offsets of the invocations that resolve to a literal-inert local macro (A), or
+    /// The offsets of the invocations that resolve to a literal-inert local macro (A), never
+    /// one whose name as written isn't ASCII, in a definition or the invocation (#2154), or
     /// none when the document cannot prove any: its scan is not whole, its scope is poisoned
     /// (`identity`), or it has a `#[macro_use]`.
     pub(super) fn inert(&mut self, identity: &Identity) -> BTreeSet<usize> {
@@ -491,6 +496,7 @@ impl<'t> Document<'t> {
                 || invocation.leading
                 || !qualifiers.is_empty()
                 || invocation.carries_path
+                || !name.is_ascii()
                 || untrusted.contains(name)
             {
                 continue;
@@ -518,7 +524,11 @@ impl<'t> Document<'t> {
     ) -> Option<usize> {
         let definition = &self.definitions[index];
         let name = definition.name.as_slice();
-        if listed(name) || self.declared.contains(name) || !self.attributes_allow(definition) {
+        if !definition.ascii
+            || listed(name)
+            || self.declared.contains(name)
+            || !self.attributes_allow(definition)
+        {
             return None;
         }
         let arms = Arms::parse(self, definition.open + 1, definition.close)?;

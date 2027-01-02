@@ -33,6 +33,8 @@ fn probe(document: &str, gap: &str, probe: Probe<'_>) -> Option<usize> {
         any_at: None,
         whole: None,
         searched: true,
+        called_at: None,
+        module_at: None,
     };
     regions.first(probe).map(|at| at - start)
 }
@@ -288,6 +290,42 @@ fn definitions_that_could_change_a_literal_are_not_inert() {
             "macro_rules! m { ($s:literal) => { $s }; }\nmacro_rules! m { ($s:literal) => { include!($s) }; }\n",
             "m!(\"piece.inc\")",
         ),
+        // #2154: the same with the later name in another spelling that Rust reads as equal: `e`
+        // and U+0301, and U+212A for `K`.
+        (
+            "macro_rules! r#\u{e9}cho { ($s:literal) => { $s }; }\nmacro_rules! e\u{301}cho { ($s:literal) => { include!($s) }; }\n",
+            "r#\u{e9}cho!(\"piece.inc\")",
+        ),
+        (
+            "macro_rules! KEEP { ($s:literal) => { $s }; }\nmacro_rules! \u{212a}EEP { ($s:literal) => { include!($s) }; }\n",
+            "KEEP!(\"piece.inc\")",
+        ),
+        // #2154: no macro is proved by a name outside ASCII, neither its own nor one it uses.
+        (
+            "macro_rules! \u{e9}cho { ($s:literal) => { $s }; }\n",
+            "\u{e9}cho!(\"piece\")",
+        ),
+        (
+            "macro_rules! \u{212a}EEP { ($s:literal) => { $s }; }\n",
+            "KEEP!(\"piece\")",
+        ),
+        (
+            "macro_rules! KEEP { ($s:literal) => { $s }; }\n",
+            "\u{212a}EEP!(\"piece\")",
+        ),
+        // One such definition is enough, before or after an ASCII one.
+        (
+            "macro_rules! \u{212a}EEP { ($s:literal) => { $s }; }\nmacro_rules! KEEP { ($s:literal) => { $s }; }\n",
+            "KEEP!(\"piece\")",
+        ),
+        (
+            "macro_rules! KEEP { ($s:literal) => { $s }; }\nmacro_rules! \u{212a}EEP { ($s:literal) => { $s }; }\n",
+            "KEEP!(\"piece\")",
+        ),
+        (
+            "macro_rules! \u{e9}cho { ($s:literal) => { $s }; }\nmacro_rules! m { ($s:literal) => { \u{e9}cho!($s) }; }\n",
+            "m!(\"piece\")",
+        ),
         // A1.5: a listed name, or a name a `macro` item also defines.
         (
             "macro_rules! vec { ($s:literal) => { $s }; }\n",
@@ -301,6 +339,24 @@ fn definitions_that_could_change_a_literal_are_not_inert() {
         assert!(
             at.is_some_and(|at| at <= call.find('"').unwrap()),
             "{document} {at:?}"
+        );
+    }
+}
+
+/// #2154: C4 finds a macro that loads a module under another spelling of its name.
+#[test]
+fn a_module_macro_is_found_in_every_spelling() {
+    for (defined, used) in [
+        ("\u{e9}", "e\u{301}"),
+        ("e\u{301}", "r#\u{e9}"),
+        ("K", "\u{212a}"),
+    ] {
+        let call = format!("{used}!(hidden)");
+        let document =
+            format!("macro_rules! {defined} {{ ($m:ident) => {{ mod $m; }}; }}\n{call};\n");
+        assert!(
+            probe(&document, &call, Probe::Name("target")).is_some(),
+            "{document}"
         );
     }
 }

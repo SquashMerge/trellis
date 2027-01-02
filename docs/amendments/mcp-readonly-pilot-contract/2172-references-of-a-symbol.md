@@ -31,6 +31,8 @@ Other kinds don't change: `references` of an indexed file, a directory, a layer 
 
   > - For callers and uses of any declaration, pass `target` to `trellis_explore` with `kind:"symbol"`, `aspects:["callers"]`, `limit:50`. Next page: `nextOffset` as `offset`, the basis as `expectedBasis`. With all pages of a `complete` list, skip grep for the measured calls by that name in the searched files. Other calls and uses can be missing: search for them.
 
+  *Amended by [#2154: when a text search finds no further call](2154-calls-in-text.md).*
+
 - **Skill `explore-checkout`:** the section "Follow the calls" gets one more item:
 
   > - For the uses of a type, a field, a constant or a module, ask for `aspects:["callers"]` too. It isn't a default section for them, and the list is never `complete`, except for a JavaScript or TypeScript `const` that holds a function.

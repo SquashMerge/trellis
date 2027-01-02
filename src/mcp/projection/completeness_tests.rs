@@ -1397,6 +1397,467 @@ fn line_of(text: &str, marker: &str) -> u64 {
     u64::try_from(text.lines().position(|line| line.contains(marker)).unwrap() + 1).unwrap()
 }
 
+/// #2154: a measured call whose callee is an expression has no name key, so no list has it.
+/// If the callee spells the name, compared as a key is, the list isn't `complete`, and the
+/// document is counted and named at that place.
+#[test]
+fn a_call_without_a_name_key_that_spells_the_name_is_a_gap() {
+    for (name, call) in [
+        ("target", "(target)()"),
+        ("target", "((target))()"),
+        ("target", "(r#target)()"),
+        ("target", "(crate::target)()"),
+        ("target", "(target::<u8>)()"),
+        ("target", "(&target)()"),
+        ("target", "(target as fn())()"),
+        ("target", "let _ = { target }()"),
+        ("target", "(if true { target } else { other })()"),
+        ("target", "[target][0]()"),
+        ("target", "((target)())()"),
+        ("target", "(s.target)()"),
+        ("target", "#[allow(unused)] (target)()"),
+        // The name once as a callee with a key, and once as the value that is called.
+        ("target", "({ target(); target })()"),
+        // NFC, and U+212A, whose NFC form is `K`.
+        ("caf\u{e9}", "(cafe\u{301})()"),
+        ("\u{e9}cho", "(r#\u{e9}cho)()"),
+        ("KEEP", "(\u{212A}EEP)()"),
+    ] {
+        let caller = format!("pub fn caller() {{\n    let _ = 1;\n    {call};\n}}\n");
+        let fixture = PublishedFixture::new(
+            &[
+                ("defs/target.rs", &format!("pub fn {name}() {{}}\n")),
+                ("src/caller.rs", &caller),
+            ],
+            &[],
+        );
+        let page = incoming_page(&fixture, ("defs/target.rs", name), 50);
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["status"], "gaps", "{call} {page}");
+        assert_eq!(completeness["unprovenMentions"], 1, "{call} {page}");
+        assert_eq!(completeness["gapDocuments"], 1, "{call} {page}");
+        assert_eq!(
+            completeness["gapCandidates"][0]["path"], "src/caller.rs",
+            "{call} {page}"
+        );
+        assert_eq!(completeness["gapCandidates"][0]["line"], 3, "{call} {page}");
+    }
+}
+
+/// #2154: a callee without a name key that doesn't spell the name, or only where a call with
+/// a key already has it, leaves the list as it is; so does a document the answer doesn't
+/// search.
+#[test]
+fn other_calls_without_a_name_key_leave_the_list_complete() {
+    for call in [
+        "(other)()",
+        "(targets)()",
+        "(my_target)()",
+        "(pick(\"target\"))()",
+        "(other /* target */)()",
+        "(other)(target)",
+        "(pick('t'))()",
+    ] {
+        let lib = format!("pub fn target() {{}}\npub fn caller() {{\n    {call};\n}}\n");
+        let completeness = target_completeness(&[("src/lib.rs", &lib)]);
+        assert_eq!(completeness["status"], "complete", "{call} {completeness}");
+        assert_eq!(completeness["gapDocuments"], 0, "{call} {completeness}");
+    }
+    // The inner call is in the list by its name; the outer one goes to what it returns.
+    let completeness = target_completeness(&[(
+        "src/lib.rs",
+        "pub fn target() -> fn() { other }\npub fn caller() {\n    (target())();\n    (r#target())();\n}\n",
+    )]);
+    assert_eq!(completeness["gapDocuments"], 0, "{completeness}");
+    assert_eq!(completeness["unprovenSites"], 2, "{completeness}");
+    // The same with a raw name that starts outside ASCII.
+    let fixture = PublishedFixture::new(
+        &[(
+            "src/lib.rs",
+            "pub fn \u{e9}cho() -> fn() { other }\npub fn caller() {\n    (r#\u{e9}cho())();\n}\n",
+        )],
+        &[],
+    );
+    let page = incoming_page(&fixture, ("src/lib.rs", "\u{e9}cho"), 50);
+    let completeness = &page["data"]["completeness"];
+    assert_eq!(completeness["gapDocuments"], 0, "{page}");
+    assert_eq!(completeness["callsInText"], "accounted", "{page}");
+    // The `r` of a raw name is no name.
+    for call in ["(r#\u{e9})()", "(r#other)()"] {
+        let lib = format!("pub fn r() {{}}\npub fn caller() {{ {call}; }}\n");
+        let fixture = PublishedFixture::new(&[("src/lib.rs", &lib)], &[]);
+        let page = incoming_page(&fixture, ("src/lib.rs", "r"), 50);
+        assert_eq!(page["data"]["completeness"]["gapDocuments"], 0, "{page}");
+    }
+
+    let files = [
+        ("src/lib.rs", "pub fn target() {}\n"),
+        ("tests/t.rs", "fn t() { (target)(); }\n"),
+    ];
+    let fixture = PublishedFixture::new(&files, &[]);
+    let scoped = ["src/lib.rs"];
+    let page = incoming_page_in(&fixture, ("src/lib.rs", "target"), 50, Some(&scoped));
+    assert_eq!(page["data"]["completeness"]["status"], "complete", "{page}");
+}
+
+/// #2154: such a call counts beside what its document already counts for, under the more
+/// serious cause.
+#[test]
+fn a_call_without_a_name_key_keeps_the_more_serious_cause() {
+    for (body, cause) in [
+        ("relay!(1);", "name"),
+        ("relay!(\"target\");", "name"),
+        ("relay!(include);", "include"),
+    ] {
+        let lib =
+            format!("pub fn target() {{}}\npub fn caller() {{\n    {body}\n    (target)();\n}}\n");
+        let completeness = target_completeness(&[("src/lib.rs", &lib)]);
+        assert_eq!(completeness["status"], "gaps", "{body} {completeness}");
+        assert_eq!(completeness["gapDocuments"], 1, "{body} {completeness}");
+        assert_eq!(
+            completeness["causes"],
+            json!([{"cause": cause, "count": 1}]),
+            "{body} {completeness}"
+        );
+    }
+}
+
+/// #2154: `callsInText` says that no searched document spells the name in unmeasured code, in a
+/// string that counts, or in the callee of a call without a name key. It doesn't depend on the
+/// status.
+#[test]
+fn a_text_search_that_finds_no_further_call_is_said() {
+    let lib = |body: &str| format!("pub fn target() {{}}\npub fn caller() {{\n{body}\n}}\n");
+    for (body, expected, status) in [
+        ("    target();", true, "listed"),
+        ("    relay!(other);", true, "complete"),
+        ("    relay!(/* target */ other);", true, "complete"),
+        ("    println!(\"target\");", true, "complete"),
+        // A macro may build the name, which no text search finds.
+        ("    relay!(\"other\");", true, "listed"),
+        ("    relay!(include);", true, "gaps"),
+        ("    let _ = include!(concat!(\"a\", \"b\"));", true, "gaps"),
+        ("    relay!(target());", false, "gaps"),
+        ("    relay!(r#target);", false, "gaps"),
+        ("    relay!(\"target\");", false, "listed"),
+        ("    (target)();", false, "gaps"),
+        // Each fact counts beside a more serious cause.
+        ("    relay!(include); relay!(target());", false, "gaps"),
+        ("    relay!(include); relay!(\"target\");", false, "gaps"),
+        ("    relay!(include); (target)();", false, "gaps"),
+    ] {
+        let completeness = target_completeness(&[("src/lib.rs", &lib(body))]);
+        assert_eq!(completeness["status"], status, "{body} {completeness}");
+        let field = completeness.get("callsInText");
+        assert_eq!(field.is_some(), expected, "{body} {completeness}");
+        assert!(field.is_none_or(|value| value == "accounted"), "{body}");
+    }
+    // Only functions and methods have the field.
+    let fixture = PublishedFixture::new(&[("src/lib.rs", "pub struct Target;\n")], &[]);
+    let page = incoming_page(&fixture, ("src/lib.rs", "Target"), 50);
+    assert!(
+        page["data"]["completeness"].get("callsInText").is_none(),
+        "{page}"
+    );
+    // A file the answer doesn't search takes nothing away.
+    let other = lib("    relay!(target());");
+    let fixture = PublishedFixture::new(
+        &[
+            ("src/lib.rs", "pub fn target() {}\n"),
+            ("src/other.rs", &other),
+        ],
+        &[],
+    );
+    for (searched, expected) in [(None, false), (Some(&["src/lib.rs"][..]), true)] {
+        let page = incoming_page_in(&fixture, ("src/lib.rs", "target"), 50, searched);
+        assert_eq!(
+            page["data"]["completeness"].get("callsInText").is_some(),
+            expected,
+            "{page}"
+        );
+    }
+}
+
+/// #2154: a document that spells the name counts in `unprovenMentions` beside the cause
+/// `include`, but once in the other counts, and it stays out of the candidates.
+#[test]
+fn a_mention_counts_beside_an_include() {
+    let text =
+        "pub fn target() {}\npub fn caller() {\n    relay!(include);\n    relay!(target());\n}\n";
+    let completeness = target_completeness(&[("src/lib.rs", text)]);
+    assert_eq!(completeness["unprovenMentions"], 1, "{completeness}");
+    assert_eq!(completeness["unreadSource"], 1, "{completeness}");
+    assert_eq!(completeness["gapDocuments"], 1, "{completeness}");
+    assert_eq!(
+        completeness["causes"],
+        json!([{"cause":"include","count":1}])
+    );
+    assert_eq!(
+        completeness["reasons"],
+        json!(["unprovenMentions", "unreadSource"])
+    );
+    assert!(
+        completeness.get("gapCandidateCount").is_none(),
+        "{completeness}"
+    );
+}
+
+/// #2154: a bound that stops the search of an `include!` leaves it open what the text has.
+#[test]
+fn a_bound_that_stops_an_include_is_not_accounted() {
+    let chain = |length: usize| {
+        let mut files = vec![(
+            "src/lib.rs".to_owned(),
+            "pub fn target() {}\npub fn caller() { let _ = include!(\"i0.rs\"); }\n".to_owned(),
+        )];
+        for index in 0..length {
+            let text = if index + 1 < length {
+                format!("const _: () = include!(\"i{}.rs\");\n", index + 1)
+            } else {
+                "pub fn end() {}\n".to_owned()
+            };
+            files.push((format!("src/i{index}.rs"), text));
+        }
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        target_completeness(&files)
+    };
+    let short = chain(2);
+    assert_eq!(short["callsInText"], "accounted", "{short}");
+    let long = chain(8);
+    assert_eq!(long["status"], "gaps", "{long}");
+    assert!(long.get("callsInText").is_none(), "{long}");
+}
+
+/// #2154: where the tokenizer stops, what follows isn't checked, so the field is absent: here
+/// a string or an attribute with the name escaped. It is the same in an included text.
+#[test]
+fn a_tokenizer_that_stops_is_not_accounted() {
+    for (body, expected) in [
+        // A word before a quote, as an edition before 2021 reads them.
+        (r#"relay!(prefix"ignored", "\x74arget");"#, false),
+        (r#"relay!('a: loop { break'a; } "\x74arget");"#, false),
+        (
+            r#"relay!('a: loop { break'a; } #[serde(deserialize_with = "\x74arget")] struct S;);"#,
+            false,
+        ),
+        // A syntax error. Outside the macro it stops only the reading of an included text: in the
+        // file itself, the string is found.
+        (r#"relay!('\z' "\x74arget");"#, false),
+        (r#"let _ = '\z'; relay!("\x74arget");"#, false),
+        // An include that isn't followed stops no check.
+        (r#"relay!(include, "other");"#, true),
+    ] {
+        let caller = format!("pub fn caller() {{ {body} }}\n");
+        let lib = "pub fn target() {}\n";
+        let include = "const _: () = include!(\"piece.rs\");\n";
+        for (files, searched) in [
+            (vec![("src/lib.rs", lib), ("src/a.rs", &caller)], None),
+            (
+                vec![
+                    ("src/lib.rs", lib),
+                    ("src/a.rs", include),
+                    ("src/piece.rs", &caller),
+                ],
+                Some(&["src/lib.rs", "src/a.rs"][..]),
+            ),
+        ] {
+            let fixture = PublishedFixture::new(&files, &[]);
+            let page = incoming_page_in(&fixture, ("src/lib.rs", "target"), 50, searched);
+            let completeness = &page["data"]["completeness"];
+            let listed = body.starts_with("let") && searched.is_none();
+            let status = if listed { "listed" } else { "gaps" };
+            assert_eq!(completeness["status"], status, "{body} {page}");
+            let field = completeness.get("callsInText");
+            assert_eq!(field.is_some(), expected, "{body} {page}");
+        }
+    }
+}
+
+/// #2154: a string passed to a macro that another spelling of its name shadows is kept, so the
+/// field is absent.
+#[test]
+fn a_macro_shadowed_in_another_spelling_keeps_its_string() {
+    let caller = "macro_rules! r#\u{e9}cho { ($s:literal) => { $s }; }\n\
+        macro_rules! e\u{301}cho { ($s:literal) => { include!($s) }; }\n\
+        pub fn caller() { let _ = r#\u{e9}cho!(\"target\"); }\n";
+    let completeness =
+        target_completeness(&[("src/lib.rs", "pub fn target() {}\n"), ("src/a.rs", caller)]);
+    assert_eq!(completeness["status"], "gaps", "{completeness}");
+    assert!(completeness.get("callsInText").is_none(), "{completeness}");
+    // U+212A is another spelling of `K`; the macro is harmless, and the string is still kept.
+    for (defined, called) in [("\u{212a}EEP", "KEEP"), ("KEEP", "\u{212a}EEP")] {
+        let caller = format!(
+            "macro_rules! {defined} {{ ($s:literal) => {{ $s }}; }}\n\
+             pub fn caller() {{ let _ = {called}!(\"target\"); }}\n"
+        );
+        let completeness = target_completeness(&[
+            ("src/lib.rs", "pub fn target() {}\n"),
+            ("src/a.rs", &caller),
+        ]);
+        assert_eq!(completeness["status"], "listed", "{completeness}");
+        assert!(completeness.get("callsInText").is_none(), "{completeness}");
+    }
+}
+
+/// #2154: looking for calls without a name key reads only those of the searched files at this
+/// basis, and a file's other calls only if one of them spells the name: never those of other
+/// files or of a file's earlier version, however many files are searched.
+#[test]
+fn only_the_searched_files_are_read_for_calls_without_a_name_key() {
+    let nested = |calls: usize| format!("fn f() {{ {} }}\n", "(target())(); ".repeat(calls));
+    let plain = format!("fn g() {{ {} }}\n", "target(); ".repeat(30));
+    let lib = "pub fn target() {}\nfn h() { target(); (target)(); }\n";
+    let other = "fn k() { target(); (other)(); }\n";
+    let old = nested(50);
+    let mut files = vec![
+        ("src/lib.rs".to_owned(), lib),
+        ("src/nested.rs".to_owned(), old.as_str()),
+        ("src/other.rs".to_owned(), other),
+    ];
+    files.extend((0..20).map(|n| (format!("src/p{n:02}.rs"), plain.as_str())));
+    let files: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_bytes()))
+        .collect();
+    let (_state, workspace, store, earlier) = native_store(&files, None, &[]);
+    std::fs::write(workspace.path().join("src/nested.rs"), nested(40)).unwrap();
+    let (pin, _owner) = crate::index_coordinator::reconcile_workspace(
+        &store,
+        &crate::indexer::IndexOptions::new(workspace.path().to_owned()),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        |_| {},
+    )
+    .unwrap();
+    let read = store.evidence_response().unwrap();
+    let selected = read.selected(Some(pin)).unwrap();
+    let count = |selected, keep: &dyn Fn(&str) -> bool, calls: usize, paths: &[&str]| {
+        let found = read
+            .mcp_calls_without_a_name(
+                selected,
+                &|key| keep(&key.path),
+                &["target".to_owned()],
+                &mut || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(found.read, calls);
+        assert!(!found.unfinished);
+        let found: Vec<_> = found.found.keys().map(|key| key.path.as_str()).collect();
+        assert_eq!(found, paths);
+    };
+    // The earlier version is still there.
+    let before = read.selected(Some(earlier)).unwrap();
+    count(&before, &|path| path == "src/nested.rs", 100, &[]);
+    let counted = |keep: &dyn Fn(&str) -> bool, calls, paths: &[&str]| {
+        count(&selected, keep, calls, paths);
+    };
+    counted(&|path| path == "src/p00.rs", 0, &[]);
+    counted(&|path| path == "src/other.rs", 1, &[]);
+    counted(&|path| path == "src/lib.rs", 2, &["src/lib.rs"]);
+    // Each inner call has a name key, and each outer one has none.
+    counted(&|path| path == "src/nested.rs", 80, &[]);
+    // 22 files, and all 23.
+    counted(&|path| path != "src/nested.rs", 3, &["src/lib.rs"]);
+    counted(&|_| true, 83, &["src/lib.rs"]);
+}
+
+/// #2154: every file that counts in `unreadSource` or `unverifiedIncludes` is named once, for
+/// the first kind that applies, at its first place; those of `OUT_DIR` come last.
+#[test]
+fn unread_places_name_the_files_that_could_not_be_followed() {
+    let out_dir = "pub fn o() { let _ = include!(concat!(env!(\"OUT_DIR\"), \"/p.rs\")); }\n";
+    let computed = "pub fn c() {}\npub fn d() { let _ = include!(concat!(\"a\", \"b\")); }\n";
+    let both = format!("{out_dir}{computed}");
+    let fixture = PublishedFixture::new(
+        &[
+            ("src/a.rs", out_dir),
+            ("src/b.rs", both.as_str()),
+            ("src/c.rs", "pub fn x() {}\nmod missing;\n"),
+            (
+                "src/d.rs",
+                "mod missing;\npub fn d() { relay!(include); }\n",
+            ),
+            ("src/lib.rs", "pub fn target() {}\npub struct Target;\n"),
+        ],
+        &[],
+    );
+    for name in ["target", "Target"] {
+        let page = incoming_page(&fixture, ("src/lib.rs", name), 50);
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(
+            completeness["unreadPlaces"],
+            json!([
+                {"path":"src/b.rs","line":3,"kind":"include"},
+                {"path":"src/c.rs","line":2,"kind":"module"},
+                {"path":"src/d.rs","line":2,"kind":"include"},
+                {"path":"src/a.rs","line":1,"kind":"outDir"},
+            ]),
+            "{page}"
+        );
+        assert!(completeness.get("unreadPlacesMore").is_none(), "{page}");
+    }
+    // Outside the searched files, only a module counts.
+    let page = incoming_page_in(
+        &fixture,
+        ("src/lib.rs", "target"),
+        50,
+        Some(&["src/lib.rs"]),
+    );
+    assert_eq!(
+        page["data"]["completeness"]["unreadPlaces"],
+        json!([
+            {"path":"src/c.rs","line":2,"kind":"module"},
+            {"path":"src/d.rs","line":1,"kind":"module"},
+        ]),
+        "{page}"
+    );
+}
+
+/// #2154: at most eight files and 1,024 bytes; the rest are counted.
+#[test]
+fn unread_places_stay_within_their_bounds() {
+    use crate::store::unmeasured::{PLACE_BYTES, PLACES, Textual, UnreadPlace};
+    let places = |path: &str, listed: usize, outputs: usize, documents: u64| {
+        let place = |kind| UnreadPlace {
+            path: path.to_owned(),
+            line: 7,
+            kind,
+        };
+        Textual {
+            places: [
+                vec![place("include"); listed],
+                vec![place("outDir"); outputs],
+            ],
+            unread_documents: documents,
+            ..Default::default()
+        }
+        .unread_places()
+    };
+    let (rows, more) = places("a.rs", 7, 3, 12);
+    assert_eq!((rows.len(), more), (PLACES, 4));
+    assert_eq!(rows[6]["kind"], "include");
+    assert_eq!(rows[7]["kind"], "outDir");
+    let (rows, more) = places(&"d/".repeat(100), 8, 0, 8);
+    assert!(rows.len() < 8 && !rows.is_empty());
+    assert!(serde_json::to_vec(&rows).unwrap().len() <= PLACE_BYTES);
+    assert_eq!(more, 8 - rows.len() as u64);
+    // The bytes are those of the JSON text, where a quote takes two and a control character six.
+    for (path, fits) in [
+        ("\"".repeat(480), 1),
+        ("\"".repeat(500), 0),
+        ("\u{1}".repeat(160), 1),
+        ("\u{1}".repeat(170), 0),
+    ] {
+        let (rows, more) = places(&path, 1, 0, 1);
+        assert_eq!((rows.len(), more), (fits, 1 - fits as u64), "{path:?}");
+        assert!(serde_json::to_vec(&rows).unwrap().len() <= PLACE_BYTES);
+    }
+    assert_eq!(places(&"d/".repeat(600), 1, 0, 1), (vec![], 1));
+    assert_eq!(places("a.rs", 0, 0, 0), (vec![], 0));
+}
+
 /// #1788 (7.1): a literal in a literal-inert local macro, a qualified ecosystem macro, or a
 /// list macro in a document whose `macro_use` words are identifiers or whose `if !(…)` is the
 /// operator, cannot hold an unrelated call: incoming calls are `complete`. Outgoing calls of
@@ -2382,7 +2843,7 @@ fn every_blocker_of_the_revision_is_visited() {
             &selected,
             &|_: &crate::native_records::DocumentKey| false,
             true,
-            blockers,
+            blockers.then(Default::default),
             &mut || Ok(()),
             &mut |_, document| {
                 read.mcp_probe_unmeasured(
@@ -2431,7 +2892,7 @@ fn remaining_blockers_keep_their_scope_and_path_order() {
         &selected,
         &|key: &crate::native_records::DocumentKey| !key.path.starts_with("vendor/"),
         true,
-        true,
+        Some(Default::default()),
         &mut || Ok(()),
         &mut |_, document| {
             read.mcp_classify_unmeasured(document, &["Target".into()], &mut unmeasured)
@@ -2481,7 +2942,7 @@ fn blocking(
             searched.is_none_or(|paths| paths.contains(&key.path.as_str()))
         },
         true,
-        true,
+        Some(Default::default()),
         &mut || Ok(()),
         &mut |_, document| {
             read.mcp_classify_unmeasured(document, &["Target".into()], &mut unmeasured)
@@ -2865,7 +3326,7 @@ fn the_rename_scan_stops_at_the_deadline_while_it_finds_nothing() {
             &selected,
             &|_: &crate::native_records::DocumentKey| false,
             true,
-            true,
+            Some(Default::default()),
             &mut check,
             &mut |_, _| Ok(()),
         );

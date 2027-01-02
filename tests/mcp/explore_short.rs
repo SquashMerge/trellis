@@ -523,6 +523,24 @@ async fn explore_short_every_incomplete_answer_says_why() {
     let callers = section(&answer, "callers");
     assert_eq!(completeness(callers)["status"], "gaps", "{answer}");
     assert!(reasons(callers).contains(&"unreadSource"), "{answer}");
+    // #2154: a compact answer names the file; a full one has `gaps`.
+    // Both say that a text search finds no further call.
+    for detail in ["compact", "full"] {
+        let answer = checkout
+            .session()
+            .explore(json!({"schemaVersion":1,"kind":"symbol",
+            "target":"src/a.rs::helper","aspects":["callers"],"detail":detail}));
+        let meta = &section(&answer, "callers")["meta"];
+        let (summary, places) = if detail == "compact" {
+            let place = json!([{"path":"src/lib.rs","line":1,"kind":"include"}]);
+            (&meta["completeness"], Some(place))
+        } else {
+            (&meta["native"]["incoming"]["completeness"], None)
+        };
+        assert_eq!(summary["callsInText"], "accounted", "{answer}");
+        assert_eq!(summary.get("unreadPlaces"), places.as_ref(), "{answer}");
+        assert!(summary.get("unreadPlacesMore").is_none(), "{answer}");
+    }
 
     // A callee list whose own body has unmeasured source, and what always is observed only.
     let sources = [

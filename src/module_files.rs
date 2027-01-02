@@ -137,8 +137,6 @@ fn spelled(text: &[u8], macros: &[Range<usize>]) -> Vec<usize> {
             (_, Lexeme::Comment) => open,
             (b"mod", Lexeme::Word) => Some((at, false)),
             (_, Lexeme::Word) => open.map(|(place, _)| (place, true)),
-            // `r#name`, where the name isn't ASCII.
-            (b"#", _) => open,
             (b";", _) => {
                 places.extend(open.filter(|(_, named)| *named).map(|(place, _)| place));
                 None

@@ -490,7 +490,7 @@ fn apply_keeps_the_mode_of_an_existing_file() {
 fn the_usage_block_names_only_catalog_tools_and_stays_small() {
     for global in [false, true] {
         let content = block::tools_content(global);
-        assert!(content.len() <= 1100, "{} bytes", content.len());
+        assert!(content.len() <= 1200, "{} bytes", content.len());
         for word in content.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
             if word.starts_with("trellis_") {
                 assert!(

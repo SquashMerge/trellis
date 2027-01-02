@@ -64,6 +64,9 @@ The list is a **name match, not proof**. Read each native caller's `bindingMatch
     checked forces `gaps`, but something is still open.
   - `gaps`: calls may be missing, no file was searched, or this page wasn't checked against the
     earlier ones.
+- `callsInText: "accounted"`, for a Rust function or method, means that a text search of the
+  searched files finds no other direct call by this name. It doesn't cover calls that a macro
+  builds, or calls through another name or a value.
 - `reasons` says what is open. What to do for each:
   - `unprovenSites`: check the calls that aren't `boundHere` in their source.
   - `unprovenMentions`, `gapCandidates`: read the files in `gapCandidates` and compare their number
@@ -76,9 +79,13 @@ The list is a **name match, not proof**. Read each native caller's `bindingMatch
     parts.
   - `unverifiedInclude`: Trellis couldn't check where an `include!` with `OUT_DIR` leads; it may
     bring in more calls. Find out where it leads, or report that this wasn't checked.
-  - To find the files for `unreadSource` and `unverifiedInclude`, ask again with `detail:"full"`
-    at the same `basis` and read `gaps`. It is only a sample and can be empty. If it names fewer
-    files than the reason counts, look at the other includes that matter and at what they include.
+  - For a Rust target, `unreadPlaces` names up to eight of the files for `unreadSource` and
+    `unverifiedInclude`, and `unreadPlacesMore` counts the others. Only compact answers have
+    them. A full answer doesn't list the rest: its `gaps` are a separate, limited sample.
+  - For another language, ask again with `detail:"full"` at the same `basis` and read `gaps`. It is
+    only a sample and can be empty.
+  - If an answer names fewer files than the reason counts, look at the other includes that matter
+    and at what they include.
     For `unreadSource`, the file can be outside `paths`. For `unverifiedInclude`, look for includes
     with `OUT_DIR`. Report what you couldn't check.
   - No answer names the files for `included` and `macroText`. Search the searched files for

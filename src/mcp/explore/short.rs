@@ -500,6 +500,7 @@ fn header(meta: &mut Value, verdicts: Vec<Value>) {
         for field in [
             "scope",
             "reasons",
+            "callsInText",
             "unprovenBindings",
             "boundBefore",
             "gapCandidateCount",
@@ -509,6 +510,8 @@ fn header(meta: &mut Value, verdicts: Vec<Value>) {
             "macroText",
             "unverifiedIncludes",
             "closureCallsLeftOut",
+            "unreadPlaces",
+            "unreadPlacesMore",
         ] {
             if let Some(value) = direction["completeness"].get(field) {
                 summary[field] = value.clone();
