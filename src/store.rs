@@ -4351,15 +4351,19 @@ impl std::fmt::Display for StorageFull {
 
 impl std::error::Error for StorageFull {}
 
-/// Types a SQLITE_FULL anywhere in `error`'s chain as `StorageFull`; any other error is returned
-/// unchanged.
-pub(crate) fn typed_storage_full(error: anyhow::Error) -> anyhow::Error {
-    let full = error.chain().any(|cause| {
+/// Whether SQLite reported SQLITE_FULL anywhere in the error chain.
+fn sqlite_disk_full(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
         matches!(cause.downcast_ref::<rusqlite::Error>(),
             Some(rusqlite::Error::SqliteFailure(info, _))
                 if info.code == rusqlite::ErrorCode::DiskFull)
-    });
-    if full && !error.is::<StorageFull>() {
+    })
+}
+
+/// Types a SQLITE_FULL anywhere in `error`'s chain as `StorageFull`; any other error is returned
+/// unchanged.
+pub(crate) fn typed_storage_full(error: anyhow::Error) -> anyhow::Error {
+    if sqlite_disk_full(&error) && !error.is::<StorageFull>() {
         error.context(StorageFull(()))
     } else {
         error

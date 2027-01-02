@@ -217,9 +217,14 @@ pub(crate) fn classify(
 }
 
 /// The reason a `recovery_blocked` row and reply record for the recovery failure that blocked
-/// them (#768): the reason [`classify`] gives it, so paths and error chains stay out.
+/// them (#768). Startup can return raw SQLITE_FULL; otherwise use the reason [`classify`]
+/// gives it. Paths and error chains stay out.
 pub(crate) fn recovery_blocked_reason(error: &anyhow::Error) -> &'static str {
-    classify(super::RequestKind::Index, error).1
+    if crate::store::sqlite_disk_full(error) {
+        STORAGE_FULL_REASON
+    } else {
+        classify(super::RequestKind::Index, error).1
+    }
 }
 
 /// The codes a semantic import request may settle with besides `index_failed`.
@@ -408,6 +413,38 @@ mod tests {
             classify(RequestKind::Index, &typed),
             ("storage_full", STORAGE_FULL_REASON)
         );
+    }
+
+    #[test]
+    fn recovery_blocked_reports_nested_sqlite_full_without_context() {
+        let error = anyhow::Error::new(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+            None,
+        ))
+        .context("writing /home/user/checkout/index.db")
+        .context("startup reconciliation");
+
+        assert_eq!(recovery_blocked_reason(&error), STORAGE_FULL_REASON);
+        for kind in [RequestKind::Index, RequestKind::SemanticImport] {
+            assert_eq!(classify(kind, &error), ("index_failed", INTERNAL_REASON));
+        }
+    }
+
+    #[test]
+    fn recovery_blocked_keeps_typed_storage_full() {
+        let error = anyhow::Error::new(crate::store::StorageFull(())).context("startup");
+        assert_eq!(recovery_blocked_reason(&error), STORAGE_FULL_REASON);
+    }
+
+    #[test]
+    fn recovery_blocked_ignores_other_sqlite_errors() {
+        let error = anyhow::Error::new(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+            Some(STORAGE_FULL_REASON.into()),
+        ))
+        .context("startup reconciliation");
+
+        assert_eq!(recovery_blocked_reason(&error), INTERNAL_REASON);
     }
 
     #[test]
