@@ -709,7 +709,7 @@ pub struct Store {
     semantic_test_hooks: Arc<Mutex<SemanticTestHooks>>,
     #[cfg(test)]
     test_stream_before_preflight_hook: Arc<Mutex<Option<TestStreamPreflightHook>>>,
-    /// The publication page cache in KiB; only tests lower it.
+    /// The publication page cache in KiB; only tests lower it, and so that of maintenance.
     publication_cache_kib: Arc<std::sync::atomic::AtomicI64>,
     /// The read connections S continuations keep across yields (#671), so exclusive use
     /// transitions and retirement can close them first. Each continuation owns its own.
@@ -1111,11 +1111,11 @@ UNION ALL
 SELECT (SELECT length(content_hash)+20 FROM class_projections WHERE cid=x.cid)+COALESCE(length(CAST(x.id AS BLOB)),0)+39+(CASE WHEN x.target IS NULL THEN 0 ELSE 39 END)+COALESCE(length(CAST(x.payload AS BLOB)),0) AS row_bytes,1 AS class,0 AS read_a FROM class_relations x WHERE x.cid=?2
 )"#;
 /// The `user_version` of an index of this build. An older index is built again.
-pub const DATABASE_SCHEMA_VERSION: u32 = 70;
+pub const DATABASE_SCHEMA_VERSION: u32 = 71;
 const EXTRACTOR_VERSION: &str = "native-v6-delta-v1";
 const EVIDENCE_FORMAT: &str = "terminal-native-graph-v1";
-const CACHE_SCHEMA_V70: &str = r#"
-CREATE TABLE index_metadata(singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL CHECK(schema_version=70), extractor_version TEXT NOT NULL CHECK(extractor_version='native-v6-delta-v1'), root_spelling TEXT NOT NULL, root_device TEXT NOT NULL, root_inode TEXT NOT NULL, index_generation TEXT NOT NULL, index_revision INTEGER NOT NULL CHECK(index_revision BETWEEN 0 AND 9007199254740991), last_opened_at INTEGER NOT NULL CHECK(last_opened_at BETWEEN 0 AND 9007199254740991), indexed_at TEXT NOT NULL, stats TEXT NOT NULL, diagnostics TEXT NOT NULL, reconcile_options TEXT);
+const CACHE_SCHEMA_V71: &str = r#"
+CREATE TABLE index_metadata(singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL CHECK(schema_version=71), extractor_version TEXT NOT NULL CHECK(extractor_version='native-v6-delta-v1'), root_spelling TEXT NOT NULL, root_device TEXT NOT NULL, root_inode TEXT NOT NULL, index_generation TEXT NOT NULL, index_revision INTEGER NOT NULL CHECK(index_revision BETWEEN 0 AND 9007199254740991), last_opened_at INTEGER NOT NULL CHECK(last_opened_at BETWEEN 0 AND 9007199254740991), indexed_at TEXT NOT NULL, stats TEXT NOT NULL, diagnostics TEXT NOT NULL, reconcile_options TEXT);
 CREATE TABLE native_producers(id TEXT NOT NULL,version TEXT NOT NULL,executable_hash TEXT NOT NULL CHECK(length(executable_hash)=64),kind TEXT NOT NULL CHECK(kind='native'),position_encoding TEXT NOT NULL CHECK(position_encoding='utf8'),PRIMARY KEY(id,version));
 CREATE TABLE native_producer_languages(producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,inventory_authenticated INTEGER NOT NULL CHECK(inventory_authenticated IN (0,1)),ordinal INTEGER NOT NULL CHECK(ordinal>=0),PRIMARY KEY(producer_id,producer_version,language),UNIQUE(producer_id,producer_version,ordinal),FOREIGN KEY(producer_id,producer_version) REFERENCES native_producers(id,version) DEFERRABLE INITIALLY DEFERRED);
 CREATE TABLE native_producer_inputs(producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,component_name TEXT NOT NULL,ordinal INTEGER NOT NULL CHECK(ordinal>=0),PRIMARY KEY(producer_id,producer_version,language,component_name),UNIQUE(producer_id,producer_version,language,ordinal),FOREIGN KEY(producer_id,producer_version,language) REFERENCES native_producer_languages(producer_id,producer_version,language) DEFERRABLE INITIALLY DEFERRED);
@@ -1127,8 +1127,11 @@ CREATE INDEX native_supersessions_clock ON native_revision_supersessions(superse
 CREATE INDEX native_supersessions_due ON native_revision_supersessions(superseded_at,revision_id) WHERE state='retained';
 CREATE TABLE native_revision_release_debt(revision_id TEXT PRIMARY KEY REFERENCES native_revisions(id) DEFERRABLE INITIALLY DEFERRED,phase TEXT NOT NULL CHECK(phase='pending'));
 CREATE TABLE native_release_candidate_versions(revision_id TEXT NOT NULL REFERENCES native_revisions(id) DEFERRABLE INITIALLY DEFERRED,vid INTEGER NOT NULL REFERENCES document_versions(vid) DEFERRABLE INITIALLY DEFERRED,PRIMARY KEY(revision_id,vid));
+CREATE INDEX native_release_candidate_versions_vid ON native_release_candidate_versions(vid);
 CREATE TABLE native_release_candidate_graphs(revision_id TEXT NOT NULL REFERENCES native_revisions(id) DEFERRABLE INITIALLY DEFERRED,gid INTEGER NOT NULL REFERENCES graph_projections(gid) DEFERRABLE INITIALLY DEFERRED,PRIMARY KEY(revision_id,gid));
+CREATE INDEX native_release_candidate_graphs_gid ON native_release_candidate_graphs(gid);
 CREATE TABLE native_release_candidate_classes(revision_id TEXT NOT NULL REFERENCES native_revisions(id) DEFERRABLE INITIALLY DEFERRED,cid INTEGER NOT NULL REFERENCES class_projections(cid) DEFERRABLE INITIALLY DEFERRED,PRIMARY KEY(revision_id,cid));
+CREATE INDEX native_release_candidate_classes_cid ON native_release_candidate_classes(cid);
 CREATE TABLE native_revisions(id TEXT PRIMARY KEY,source_set_id TEXT NOT NULL REFERENCES native_source_sets(id) DEFERRABLE INITIALLY DEFERRED,toolchain_hash TEXT NOT NULL CHECK(length(toolchain_hash)=64),config_hash TEXT NOT NULL CHECK(length(config_hash)=64),dependency_hash TEXT NOT NULL CHECK(length(dependency_hash)=64),native_revision_id TEXT NOT NULL,source_inventory TEXT NOT NULL,dependency_observations TEXT NOT NULL,retained_toolchain TEXT NOT NULL,retained_config TEXT NOT NULL,retained_dependencies TEXT NOT NULL,reconcile_options TEXT,class_warnings TEXT NOT NULL,class_truncated INTEGER NOT NULL CHECK(class_truncated IN (0,1)),graph_stats TEXT NOT NULL CHECK(json_valid(graph_stats) AND json_type(graph_stats)='object'),graph_diagnostics TEXT NOT NULL CHECK(json_valid(graph_diagnostics) AND json_type(graph_diagnostics)='array'),published_index_revision INTEGER NOT NULL CHECK(published_index_revision BETWEEN 0 AND 9007199254740991));
 CREATE UNIQUE INDEX native_revisions_pin ON native_revisions(published_index_revision);
 CREATE INDEX native_revisions_header_cover ON native_revisions(source_set_id,published_index_revision,id);
@@ -1144,6 +1147,7 @@ CREATE TRIGGER graph_node_trigrams_delete AFTER DELETE ON graph_nodes BEGIN INSE
 CREATE TRIGGER graph_node_trigrams_update AFTER UPDATE OF name ON graph_nodes BEGIN INSERT INTO graph_node_trigrams(graph_node_trigrams,rowid,name) VALUES('delete',old.rowid,lower(old.name)); INSERT INTO graph_node_trigrams(rowid,name) VALUES(new.rowid,lower(new.name)); END;
 CREATE TABLE class_projections(cid INTEGER PRIMARY KEY,gid INTEGER NOT NULL REFERENCES graph_projections(gid) DEFERRABLE INITIALLY DEFERRED,content_hash TEXT NOT NULL UNIQUE CHECK(length(content_hash)=64),state TEXT NOT NULL CHECK(state IN ('ready','unavailable')),UNIQUE(gid,content_hash),UNIQUE(cid,gid));
 CREATE TABLE classes(cid INTEGER NOT NULL,gid INTEGER NOT NULL,id BLOB NOT NULL,name TEXT NOT NULL,qualified_name TEXT NOT NULL,path TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(cid,id),FOREIGN KEY(cid,gid) REFERENCES class_projections(cid,gid) DEFERRABLE INITIALLY DEFERRED,FOREIGN KEY(gid,id) REFERENCES graph_nodes(gid,id) DEFERRABLE INITIALLY DEFERRED);
+CREATE INDEX classes_graph_node ON classes(gid,id);
 CREATE TABLE class_relations(cid INTEGER NOT NULL,id TEXT NOT NULL,owner BLOB NOT NULL,target BLOB,payload TEXT NOT NULL,PRIMARY KEY(cid,id),FOREIGN KEY(cid,owner) REFERENCES classes(cid,id) DEFERRABLE INITIALLY DEFERRED,FOREIGN KEY(cid,target) REFERENCES classes(cid,id) DEFERRABLE INITIALLY DEFERRED);
 CREATE INDEX class_relations_owner ON class_relations(cid,owner,id);
 CREATE INDEX class_relations_target ON class_relations(cid,target,id);
@@ -1264,6 +1268,7 @@ CREATE TABLE semantic_projection_dependency_targets(payload_id INTEGER NOT NULL 
 CREATE TABLE semantic_projection_contexts(payload_id INTEGER PRIMARY KEY REFERENCES semantic_payloads(payload_id));
 CREATE TABLE semantic_projection_lookup_dependencies(payload_id INTEGER NOT NULL REFERENCES semantic_payloads(payload_id),lookup_key TEXT NOT NULL,PRIMARY KEY(payload_id,lookup_key));
 CREATE TABLE semantic_release_candidate_payloads(revision_id TEXT NOT NULL REFERENCES native_revisions(id) DEFERRABLE INITIALLY DEFERRED,payload_id INTEGER NOT NULL REFERENCES semantic_payloads(payload_id) DEFERRABLE INITIALLY DEFERRED,PRIMARY KEY(revision_id,payload_id));
+CREATE INDEX semantic_release_candidate_payloads_payload ON semantic_release_candidate_payloads(payload_id);
 
 "#;
 /// A normal connection keeps the verified index use lock until SQLite closes.
@@ -1292,6 +1297,11 @@ impl DerefMut for IndexConnection {
 // the caller's verified exclusive leader guard alive across its transaction.
 /// Page cache for a publication's connection, in KiB (256 MiB).
 const PUBLICATION_CACHE_KIB: i64 = 256 * 1024;
+/// Page cache for a maintenance unit's connection, in KiB (64 MiB). When changed pages fill most
+/// of it, SQLite writes them to the file before the commit, which locks readers out until the
+/// unit ends. With SQLite's default of 2 MB most units did that; the largest measured needs
+/// 26 MiB (#2192).
+const MAINTENANCE_CACHE_KIB: i64 = 64 * 1024;
 
 enum PublicationConnection {
     Live(IndexConnection),
@@ -3664,7 +3674,7 @@ fn expected_cache_objects() -> Result<&'static Vec<CacheObject>> {
     #[cfg(test)]
     EXPECTED_CACHE_SHAPE_BUILDS.with(|count| count.set(count.get() + 1));
     let expected = Connection::open_in_memory()?;
-    expected.execute_batch(CACHE_SCHEMA_V70)?;
+    expected.execute_batch(CACHE_SCHEMA_V71)?;
     let built = cache_objects(&expected)?;
     Ok(EXPECTED.get_or_init(|| built))
 }
@@ -3688,7 +3698,7 @@ mod cache_shape_once_tests {
 
     fn current_schema_db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V70).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V71).unwrap();
         db.pragma_update(None, "user_version", DATABASE_SCHEMA_VERSION)
             .unwrap();
         db
@@ -3801,6 +3811,27 @@ fn maintenance_sqlite_busy(error: &anyhow::Error) -> bool {
             rusqlite::Error::SqliteFailure(info, _) if matches!(info.code,
                 rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
             })
+}
+
+/// Commits a maintenance unit. If a read is running, tries again for `MAINTENANCE_COMMIT_WAIT`
+/// while `may_wait`: after a refused COMMIT the transaction stays open, and SQLite lets no new
+/// read begin, so the running ones come to an end. Without this, a unit was rolled back again
+/// and again while reads kept coming (#2192). SQLite's own busy timeout adds up its planned
+/// pauses, not the time, and on a busy machine took five times as long.
+fn commit_maintenance_unit(tx: Transaction<'_>, mut may_wait: impl FnMut() -> bool) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        match tx.execute_batch("COMMIT").map_err(anyhow::Error::from) {
+            Err(error)
+                if maintenance_sqlite_busy(&error)
+                    && started.elapsed() < MAINTENANCE_COMMIT_WAIT
+                    && may_wait() =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            outcome => return outcome,
+        }
+    }
 }
 
 fn maintenance_contention(error: &anyhow::Error) -> bool {
@@ -6467,6 +6498,10 @@ const RAW_PROOF_RELEASE_SQL: &str = "SELECT p.rowid FROM semantic_raw_captures c
 /// waiting publisher still interrupts mid-statement, and a higher class of work ends the unit
 /// at the next chunk, which rolls the unit back (#583).
 const MAINTENANCE_UNIT_BUDGET: Duration = Duration::from_millis(100);
+
+/// How long a maintenance unit's commit waits for the reads that are running. Most take less, so
+/// they can't roll a unit back (#2192).
+const MAINTENANCE_COMMIT_WAIT: Duration = Duration::from_millis(500);
 
 /// Whether a pending revision is held again and still whole. Its release starts by deleting
 /// its selections, so one that still selects a batch has had nothing released.
@@ -10853,7 +10888,7 @@ fn validate_v8_bootstrap(db: &Connection) -> Result<()> {
         indexed_at.is_empty() && options.is_none(),
         "incompatible_index: invalid v8 bootstrap metadata"
     );
-    // Fixed identifiers from CACHE_SCHEMA_V70 only. Do not read table names from
+    // Fixed identifiers from CACHE_SCHEMA_V71 only. Do not read table names from
     // sqlite_master or treat a partial publication as a valid empty bootstrap.
     for name in [
         "class_projections",
@@ -13969,7 +14004,7 @@ impl Store {
             db.pragma_update(None, "synchronous", "FULL")?;
             db.execute_batch("BEGIN IMMEDIATE")?;
             let result = (|| -> Result<()> {
-                db.execute_batch(CACHE_SCHEMA_V70)?;
+                db.execute_batch(CACHE_SCHEMA_V71)?;
                 let age = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
                 ensure!(age <= 9_007_199_254_740_991, "invalid_open_age");
                 db.execute(
@@ -20982,6 +21017,10 @@ impl Store {
             }
             Err(error) => return Err(error),
         };
+        // This connection is only for this unit, and so is the larger cache.
+        let cache_kib = self.publication_cache_kib.load(Ordering::Acquire);
+        let cache_kib = cache_kib.min(MAINTENANCE_CACHE_KIB);
+        storage_result(db.pragma_update(None, "cache_size", -cache_kib))?;
         if !self.maintenance_priority(permit, probe, &mut priority) {
             return Ok(MaintenanceOutcome::Deferred);
         }
@@ -21022,7 +21061,9 @@ impl Store {
                 if !progress.check() || !self.maintenance_priority(permit, probe, &mut priority) {
                     return Ok(MaintenanceOutcome::Deferred);
                 }
-                tx.commit()?;
+                commit_maintenance_unit(tx, || {
+                    progress.check() && self.maintenance_priority(permit, probe, &mut priority)
+                })?;
                 return Ok(if collected {
                     MaintenanceOutcome::Progress
                 } else {
@@ -21099,7 +21140,9 @@ impl Store {
             if !progress.check() || !self.maintenance_priority(permit, probe, &mut priority) {
                 return Ok(MaintenanceOutcome::Deferred);
             }
-            tx.commit()?;
+            commit_maintenance_unit(tx, || {
+                progress.check() && self.maintenance_priority(permit, probe, &mut priority)
+            })?;
             Ok(MaintenanceOutcome::Progress)
         })();
         drop(progress_guard);
@@ -22843,7 +22886,7 @@ impl Store {
 #[test]
 fn selected_ancillary_budget_matches_main_text_key_bytes() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V70).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V71).unwrap();
     // The aggregate needs only synthetic child rows; FK behavior is covered by
     // publication/retention tests, not this isolated budget-SQL fixture.
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
@@ -22986,7 +23029,7 @@ fn selected_ancillary_budget_matches_main_text_key_bytes() {
 #[test]
 fn immutable_reference_slot_rejects_changed_payload() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V70).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V71).unwrap();
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
     let owner = [0x11u8; 16];
     let original = [0x22u8; 16];
@@ -23053,7 +23096,7 @@ fn immutable_rows(db: &Connection, table: &str) -> Vec<(Option<i64>, Option<i64>
 #[test]
 fn immutable_append_inserts_skips_identical_and_rejects_changed_rows() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V70).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V71).unwrap();
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
     let sql = "INSERT INTO native_version_macro_expansions VALUES(?1,?2,?3,?4)";
     let mut append = ImmutableAppend::default();
