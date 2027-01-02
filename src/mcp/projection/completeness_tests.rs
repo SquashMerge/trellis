@@ -1643,7 +1643,9 @@ fn a_tokenizer_that_stops_is_not_accounted() {
             r#"relay!('a: loop { break'a; } #[serde(deserialize_with = "\x74arget")] struct S;);"#,
             false,
         ),
-        // A syntax error.
+        // A syntax error. Outside the macro it stops only the reading of an included text: in the
+        // file itself, the string is found.
+        (r#"relay!('\z' "\x74arget");"#, false),
         (r#"let _ = '\z'; relay!("\x74arget");"#, false),
         // An include that isn't followed stops no check.
         (r#"relay!(include, "other");"#, true),
@@ -1665,7 +1667,9 @@ fn a_tokenizer_that_stops_is_not_accounted() {
             let fixture = PublishedFixture::new(&files, &[]);
             let page = incoming_page_in(&fixture, ("src/lib.rs", "target"), 50, searched);
             let completeness = &page["data"]["completeness"];
-            assert_eq!(completeness["status"], "gaps", "{body} {page}");
+            let listed = body.starts_with("let") && searched.is_none();
+            let status = if listed { "listed" } else { "gaps" };
+            assert_eq!(completeness["status"], status, "{body} {page}");
             let field = completeness.get("callsInText");
             assert_eq!(field.is_some(), expected, "{body} {page}");
         }
