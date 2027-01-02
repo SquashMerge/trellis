@@ -73,7 +73,11 @@ pub(crate) fn structure_references(
         checkout_partial_files: false,
         completeness: true,
     };
-    Ok(core.display_references(response, &selection, check)?.data)
+    // The sums show no site, so none needs its owner's lookup key.
+    let documents = &mut crate::references::DisplayDocuments::new(true);
+    Ok(core
+        .display_references(response, &selection, documents, check)?
+        .data)
 }
 
 /// One read's live configuration, including captured absence. Consumers must reuse it:
@@ -553,17 +557,30 @@ impl ArchitectureContext {
 
     /// Explore reference and observed-user sections may opt in; rule and endpoint
     /// projections still use only the core's shared structural/bound-native relation.
-    pub fn display_references(
+    ///
+    /// `documents` holds what both directions loaded, for the owner lookup keys of the rows that
+    /// are shown (#2183).
+    pub(crate) fn display_references(
         &self,
         response: &EvidenceResponse,
         sources: &BTreeSet<String>,
         members: &BTreeSet<String>,
         sample_limit: usize,
+        documents: &mut crate::references::DisplayDocuments,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<(serde_json::Value, serde_json::Value)> {
         let selected = sources.intersection(members).cloned().collect();
-        let out = self.display_direction(response, &selected, None, sample_limit, check)?;
-        let incoming = self.display_users(response, sources, members, sample_limit, check)?;
+        let out =
+            self.display_direction(response, &selected, None, sample_limit, documents, check)?;
+        let incoming = self.display_direction(
+            response,
+            sources,
+            Some(members),
+            sample_limit,
+            documents,
+            check,
+        )?;
+        documents.drop_trees();
         Ok((out, incoming))
     }
 
@@ -577,7 +594,15 @@ impl ArchitectureContext {
         sample_limit: usize,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<serde_json::Value> {
-        self.display_direction(response, sources, Some(members), sample_limit, check)
+        let documents = &mut crate::references::DisplayDocuments::new(false);
+        self.display_direction(
+            response,
+            sources,
+            Some(members),
+            sample_limit,
+            documents,
+            check,
+        )
     }
 
     fn display_direction(
@@ -586,6 +611,7 @@ impl ArchitectureContext {
         files: &BTreeSet<String>,
         destinations: Option<&BTreeSet<String>>,
         sample_limit: usize,
+        documents: &mut crate::references::DisplayDocuments,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<serde_json::Value> {
         let selection = crate::references::DisplaySelection {
@@ -600,7 +626,7 @@ impl ArchitectureContext {
         };
         let mut data = self
             .core
-            .display_references(response, &selection, check)?
+            .display_references(response, &selection, documents, check)?
             .data;
         data["groupBy"] = serde_json::json!("file");
         Ok(data)
@@ -1372,6 +1398,7 @@ impl EvidenceResponse {
                     checkout_partial_files: false,
                     completeness: false,
                 },
+                &mut crate::references::DisplayDocuments::new(false),
                 check,
             )?
         } else {
@@ -2530,7 +2557,14 @@ fn producer_reference_display_does_not_change_shared_architecture_inputs() {
     let files = BTreeSet::from([fixture.caller.document.path.clone()]);
     let shared = context.references(&files, &files, 5, &mut check).unwrap();
     let display = context
-        .display_references(&response, &files, &files, 5, &mut check)
+        .display_references(
+            &response,
+            &files,
+            &files,
+            5,
+            &mut crate::references::DisplayDocuments::new(false),
+            &mut check,
+        )
         .unwrap();
     let sites = |value: &serde_json::Value| {
         value["production"]
@@ -2608,7 +2642,14 @@ fn display_reads_visit_only_the_selected_producer_reference_rows() {
 
     let members = BTreeSet::from([unrelated]);
     let (out, incoming) = context
-        .display_references(&read, &sources, &members, 5, &mut || Ok(()))
+        .display_references(
+            &read,
+            &sources,
+            &members,
+            5,
+            &mut crate::references::DisplayDocuments::new(false),
+            &mut || Ok(()),
+        )
         .unwrap();
     assert!(out["production"].as_array().unwrap().is_empty());
     assert!(incoming["production"].as_array().unwrap().is_empty());
@@ -2630,7 +2671,14 @@ fn display_reads_visit_only_the_selected_producer_reference_rows() {
     assert_eq!(edge["kindCounts"]["reference"], 1);
     assert_eq!(take_producer_reference_work().0, 1);
     let (_, incoming) = context
-        .display_references(&read, &sources, &members, 5, &mut || Ok(()))
+        .display_references(
+            &read,
+            &sources,
+            &members,
+            5,
+            &mut crate::references::DisplayDocuments::new(false),
+            &mut || Ok(()),
+        )
         .unwrap();
     assert_eq!(incoming, users);
     // Outbound reads only the target's own document, where no reference starts.
@@ -2704,7 +2752,14 @@ fn producer_only_incoming_source_does_not_add_legacy_external_packages() {
         .references(&sources, &members, 5, &mut || Ok(()))
         .unwrap();
     let (_, display) = context
-        .display_references(&read, &sources, &members, 5, &mut || Ok(()))
+        .display_references(
+            &read,
+            &sources,
+            &members,
+            5,
+            &mut crate::references::DisplayDocuments::new(false),
+            &mut || Ok(()),
+        )
         .unwrap();
     let (outbound, _) = context
         .references(&sources, &sources, 5, &mut || Ok(()))

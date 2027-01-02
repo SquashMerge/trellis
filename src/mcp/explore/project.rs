@@ -54,7 +54,8 @@ pub(super) enum Rows {
     Declarations {
         rows: Vec<Value>,
         declarations: Vec<McpDeclarationWithLines>,
-        /// A declaration's index for each row; membership and handler rows have none.
+        /// The index of each row's declaration. Membership and handler rows have none, nor do
+        /// declarations that no page of this call can show (#2183).
         indices: Vec<Option<usize>>,
         scope: Option<[[u64; 5]; 5]>,
     },
@@ -149,6 +150,8 @@ pub(super) struct References {
     files: Vec<usize>,
     /// The position the call asked for.
     requested: usize,
+    /// For the owner lookup keys of the rows a page shows (#2183).
+    documents: crate::references::DisplayDocuments,
 }
 
 impl References {
@@ -158,6 +161,7 @@ impl References {
         mut incoming: Vec<Value>,
         requested: usize,
         header: Option<&mut Value>,
+        documents: crate::references::DisplayDocuments,
     ) -> Self {
         let start = rows.len();
         let mut list = Self {
@@ -165,6 +169,7 @@ impl References {
             left_out: start..start,
             files: Vec::new(),
             requested,
+            documents,
         };
         if let Some(header) = header {
             let mut counts = serde_json::Map::new();
@@ -675,7 +680,13 @@ impl Section {
                 .collect(),
             Rows::Values(rows) => rows[range.clone()].to_vec(),
             Rows::References(list) => {
-                let rows = list.rows[range.clone()].to_vec();
+                let mut rows = list.rows[range.clone()].to_vec();
+                for edge in rows
+                    .iter_mut()
+                    .filter_map(|row| row.pointer_mut("/row/value"))
+                {
+                    list.documents.add_lookup_keys(edge)?;
+                }
                 let semantic = rows.iter().any(|row| {
                     matches!(
                         row["type"].as_str(),
@@ -712,6 +723,13 @@ impl Section {
                 indices,
                 scope,
             } => {
+                ensure!(
+                    rows[range.clone()]
+                        .iter()
+                        .zip(&indices[range.clone()])
+                        .all(|(row, index)| row["type"] != "declaration" || index.is_some()),
+                    "store_unavailable: explore declaration outside the page"
+                );
                 let selected: Vec<_> = indices[range.clone()]
                     .iter()
                     .filter_map(|index| index.map(|index| &declarations[index]))
@@ -2779,6 +2797,7 @@ mod tests {
                 ],
                 0,
                 Some(&mut meta["references"]["in"]),
+                crate::references::DisplayDocuments::new(true),
             );
             Section {
                 aspect: "references",
@@ -2852,7 +2871,13 @@ mod tests {
             } else {
                 None
             };
-            let list = References::new(out(), incoming, offset, header);
+            let list = References::new(
+                out(),
+                incoming,
+                offset,
+                header,
+                crate::references::DisplayDocuments::new(true),
+            );
             let section = Section {
                 aspect: "references",
                 offset: list.start(),
@@ -2948,7 +2973,13 @@ mod tests {
                     groups: None,
                 }
             } else {
-                Rows::References(References::new(rows, Vec::new(), offset, None))
+                Rows::References(References::new(
+                    rows,
+                    Vec::new(),
+                    offset,
+                    None,
+                    crate::references::DisplayDocuments::new(true),
+                ))
             },
             meta: meta(),
             compact: false,

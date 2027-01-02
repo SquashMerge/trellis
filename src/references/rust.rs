@@ -5774,6 +5774,41 @@ fn feature_gate(attribute: &str) -> Option<String> {
     feature_name(name).then(|| name.to_owned())
 }
 
+/// Whether [`site_marks`] could find a mark for a site that ends at `end`, judged without the
+/// syntax tree (#2183). Every attribute it reads starts before that. One is ruled out only if it
+/// is surely neither a `test` attribute nor a `cfg` that names `test` or `feature`.
+pub(super) fn may_be_marked(text: &str, end: usize) -> bool {
+    text.get(..end)
+        .unwrap_or(text)
+        .match_indices('#')
+        .any(|(at, _)| {
+            let rest = text[at + 1..].trim_start();
+            let rest = rest.strip_prefix('!').map_or(rest, str::trim_start);
+            let Some(attribute) = rest.strip_prefix('[') else {
+                // A comment can stand before the bracket.
+                return rest.starts_with('/');
+            };
+            let path = attribute
+                .find(|c: char| {
+                    !(c.is_ascii_alphanumeric() || c == '_' || c == ':' || c.is_whitespace())
+                })
+                .unwrap_or(attribute.len());
+            if !attribute[path..].starts_with(['(', '=', ']']) {
+                return true;
+            }
+            let name = attribute[..path].rsplit(':').next().unwrap_or_default();
+            if name.trim() != "cfg" {
+                return name.trim() == "test";
+            }
+            let end = attribute.find(']').unwrap_or(attribute.len());
+            let condition = &attribute[..end];
+            // A literal or a comment can hold the bracket.
+            condition.contains(['"', '\'', '/'])
+                || condition.contains("test")
+                || condition.contains("feature")
+        })
+}
+
 /// The marks of the syntax at `start..end` and of everything enclosing it: whether an
 /// attribute marks test code under Decision 0011, and otherwise the features that gate it
 /// (#988). The pinned grammar attaches an attribute in one of three shapes, and every
@@ -5848,6 +5883,78 @@ fn child_path(directory: &str, name: &str) -> String {
         name.to_owned()
     } else {
         format!("{directory}/{name}")
+    }
+}
+
+#[cfg(test)]
+mod mark_tests {
+    use super::*;
+
+    /// #2183: a site that is ruled out without the tree has no mark in it.
+    #[test]
+    fn a_site_is_ruled_out_only_if_no_attribute_marks_it() {
+        // Each attribute, whether it marks the site, and whether it may be taken for one.
+        for (attribute, marked, possible) in [
+            ("#[cfg(test)]", true, true),
+            ("# [ cfg ( test ) ]", true, true),
+            ("#[cfg(all(unix, test))]", true, true),
+            ("#[cfg(all(feature = \"a]\", test))]", true, true),
+            ("#[cfg(/* ] */ test)]", true, true),
+            ("#/* c */[cfg(test)]", true, true),
+            ("#[test]", true, true),
+            ("#[tokio::test(flavor = \"current_thread\")]", true, true),
+            ("#[tokio :: test]", true, true),
+            ("#[cfg(feature = \"extra\")]", true, true),
+            ("#[cfg(any(test, feature = \"extra\"))]", true, true),
+            ("#[cfg(not(test))]", false, true),
+            ("#[cfg(unix)]", false, false),
+            ("#[derive(Clone)]", false, false),
+            ("#[doc = \"see #[test]\"]", false, true),
+            ("#[allow(dead_code, reason = \"test\")]", false, false),
+            ("#[must_use]", false, false),
+            ("/// A test of a feature.", false, false),
+        ] {
+            let text = format!("mod outer {{\n{attribute}\nfn user() {{ target; }}\n}}\n");
+            let doc = DocumentInput {
+                key: DocumentKey {
+                    source_set_id: "set".into(),
+                    language: "rust".into(),
+                    path: "src/a.rs".into(),
+                },
+                file: crate::model::SourceFile {
+                    path: "src/a.rs".into(),
+                    language: "rust".into(),
+                    text,
+                    hash: String::new(),
+                },
+                declarations: Vec::new(),
+                calls: Vec::new(),
+                semantic: Default::default(),
+            };
+            let start = doc.file.text.find("target").unwrap();
+            let tree = parse(&doc, &mut || Ok(())).unwrap();
+            let marks = site_marks(
+                &doc,
+                &tree,
+                start,
+                start + 6,
+                &mut Work::new(usize::MAX),
+                &mut || Ok(()),
+            )
+            .unwrap();
+            assert_eq!(
+                marks.test || !marks.features.is_empty(),
+                marked,
+                "{attribute}"
+            );
+            assert_eq!(
+                may_be_marked(&doc.file.text, start + 6),
+                possible,
+                "{attribute}"
+            );
+            // An attribute after the site is not its own.
+            assert!(!may_be_marked(&doc.file.text, 5), "{attribute}");
+        }
     }
 }
 
