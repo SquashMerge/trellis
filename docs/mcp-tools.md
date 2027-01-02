@@ -69,7 +69,7 @@ Inspect one literal entity across independently paged sections. Replaces per-ent
   - `workspace`: `["declaration"]`
   - callable `symbol` (function/method): `["declaration", "callers", "callees"]`; other symbols: `["declaration"]`
   - `file` (indexed) / `directory`: `["declaration", "references", "rules"]`; prospective `file`: `["rules"]`
-  - A `directory` with more than 200 selected files: only `["declaration"]`. The `not_requested` entry in `omitted` then has a `note`. With `paths`, only files that match are selected. Ask for the other sections with `aspects`, one at a time, or for a smaller folder.
+  - A `directory` with more than 120 selected files: only `["declaration"]`. The `not_requested` entry in `omitted` then has a `note`. With `paths`, only files that match are selected. Ask for the other sections with `aspects`, one at a time, or for a smaller folder.
   - `layer` / `app`: `["rules"]`
   - Without a rules file, `rules` is left out and the other sections answer.
   - `endpoint`: `["endpoints"]`

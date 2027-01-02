@@ -640,15 +640,15 @@ async fn explore_prospective_file_needs_no_core() {
     assert_eq!(rows(section(&answer, "rules"), "governance").len(), 1);
 }
 
-/// #2183: without `aspects`, a folder with more than 200 selected files answers with
+/// #2183: without `aspects`, a folder with more than 120 selected files answers with
 /// `declaration` alone, and says how to ask for the rest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_large_folder_answers_with_its_declaration_unless_aspects_are_named() {
-    const NOTE: &str = "More than 200 files are selected, so only `declaration` was read. Ask for \
-                        another section with `aspects`, one at a time, or select at most 200 \
+    const NOTE: &str = "More than 120 files are selected, so only `declaration` was read. Ask for \
+                        another section with `aspects`, one at a time, or select at most 120 \
                         files with `paths`.";
     const ALL: [&str; 3] = ["declaration", "references", "rules"];
-    let names: Vec<_> = (0..200)
+    let names: Vec<_> = (0..120)
         .map(|at| format!("lib/f{at:03}.js"))
         .chain(["lib/below/last.js".to_owned()])
         .collect();
@@ -705,7 +705,7 @@ async fn a_large_folder_answers_with_its_declaration_unless_aspects_are_named() 
     }
     for detail in ["compact", "full"] {
         for more in [
-            // 200 files, without the one in the folder below.
+            // 120 files, without the one in the folder below.
             json!({"paths":["lib/*.js"]}),
             json!({"aspects":ALL}),
         ] {
@@ -740,7 +740,7 @@ async fn a_large_folder_answers_with_its_declaration_unless_aspects_are_named() 
 /// the architecture like a small one's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_large_folder_waits_for_the_architecture() {
-    let names: Vec<_> = (0..201).map(|at| format!("lib/f{at:03}.js")).collect();
+    let names: Vec<_> = (0..121).map(|at| format!("lib/f{at:03}.js")).collect();
     let files: Vec<_> = names
         .iter()
         .map(|name| (name.as_str(), "export function f() {}\n"))
