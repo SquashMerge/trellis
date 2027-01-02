@@ -1,5 +1,9 @@
 # Design note: target-scoped reference completeness (#1789)
 
+> **For calls, read [the calls-first settlement note](1789-calls-first-settlement.md)** (owner
+> decision, 2026-12-21). It replaces R1, R2's deferral and the build order below for "who calls
+> X" answers. This note remains the design for references.
+
 **Status:** Proposed, for design review before any code (owner rule, 2026-12-19: soundness
 work gets a reviewed design note first). No product code and no contract text are in this
 change. The draft amendment is in [section 11](#11-contract); it is written into
