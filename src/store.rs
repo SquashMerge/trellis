@@ -1127,8 +1127,11 @@ CREATE INDEX native_supersessions_clock ON native_revision_supersessions(superse
 CREATE INDEX native_supersessions_due ON native_revision_supersessions(superseded_at,revision_id) WHERE state='retained';
 CREATE TABLE native_revision_release_debt(revision_id TEXT PRIMARY KEY REFERENCES native_revisions(id) DEFERRABLE INITIALLY DEFERRED,phase TEXT NOT NULL CHECK(phase='pending'));
 CREATE TABLE native_release_candidate_versions(revision_id TEXT NOT NULL REFERENCES native_revisions(id) DEFERRABLE INITIALLY DEFERRED,vid INTEGER NOT NULL REFERENCES document_versions(vid) DEFERRABLE INITIALLY DEFERRED,PRIMARY KEY(revision_id,vid));
+CREATE INDEX native_release_candidate_versions_vid ON native_release_candidate_versions(vid);
 CREATE TABLE native_release_candidate_graphs(revision_id TEXT NOT NULL REFERENCES native_revisions(id) DEFERRABLE INITIALLY DEFERRED,gid INTEGER NOT NULL REFERENCES graph_projections(gid) DEFERRABLE INITIALLY DEFERRED,PRIMARY KEY(revision_id,gid));
+CREATE INDEX native_release_candidate_graphs_gid ON native_release_candidate_graphs(gid);
 CREATE TABLE native_release_candidate_classes(revision_id TEXT NOT NULL REFERENCES native_revisions(id) DEFERRABLE INITIALLY DEFERRED,cid INTEGER NOT NULL REFERENCES class_projections(cid) DEFERRABLE INITIALLY DEFERRED,PRIMARY KEY(revision_id,cid));
+CREATE INDEX native_release_candidate_classes_cid ON native_release_candidate_classes(cid);
 CREATE TABLE native_revisions(id TEXT PRIMARY KEY,source_set_id TEXT NOT NULL REFERENCES native_source_sets(id) DEFERRABLE INITIALLY DEFERRED,toolchain_hash TEXT NOT NULL CHECK(length(toolchain_hash)=64),config_hash TEXT NOT NULL CHECK(length(config_hash)=64),dependency_hash TEXT NOT NULL CHECK(length(dependency_hash)=64),native_revision_id TEXT NOT NULL,source_inventory TEXT NOT NULL,dependency_observations TEXT NOT NULL,retained_toolchain TEXT NOT NULL,retained_config TEXT NOT NULL,retained_dependencies TEXT NOT NULL,reconcile_options TEXT,class_warnings TEXT NOT NULL,class_truncated INTEGER NOT NULL CHECK(class_truncated IN (0,1)),graph_stats TEXT NOT NULL CHECK(json_valid(graph_stats) AND json_type(graph_stats)='object'),graph_diagnostics TEXT NOT NULL CHECK(json_valid(graph_diagnostics) AND json_type(graph_diagnostics)='array'),published_index_revision INTEGER NOT NULL CHECK(published_index_revision BETWEEN 0 AND 9007199254740991));
 CREATE UNIQUE INDEX native_revisions_pin ON native_revisions(published_index_revision);
 CREATE INDEX native_revisions_header_cover ON native_revisions(source_set_id,published_index_revision,id);
@@ -1265,6 +1268,7 @@ CREATE TABLE semantic_projection_dependency_targets(payload_id INTEGER NOT NULL 
 CREATE TABLE semantic_projection_contexts(payload_id INTEGER PRIMARY KEY REFERENCES semantic_payloads(payload_id));
 CREATE TABLE semantic_projection_lookup_dependencies(payload_id INTEGER NOT NULL REFERENCES semantic_payloads(payload_id),lookup_key TEXT NOT NULL,PRIMARY KEY(payload_id,lookup_key));
 CREATE TABLE semantic_release_candidate_payloads(revision_id TEXT NOT NULL REFERENCES native_revisions(id) DEFERRABLE INITIALLY DEFERRED,payload_id INTEGER NOT NULL REFERENCES semantic_payloads(payload_id) DEFERRABLE INITIALLY DEFERRED,PRIMARY KEY(revision_id,payload_id));
+CREATE INDEX semantic_release_candidate_payloads_payload ON semantic_release_candidate_payloads(payload_id);
 
 "#;
 /// A normal connection keeps the verified index use lock until SQLite closes.

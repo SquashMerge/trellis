@@ -658,91 +658,78 @@ fn a_common_name_costs_the_language_check_nothing() {
     assert_eq!(steps(10), steps(1000));
 }
 
+/// The foreign keys whose children no index finds by the whole key, each after why that is cheap.
+const KEYS_WITHOUT_AN_INDEX: &str = "\
+# The parent is deleted only with the whole index, after its children.
+native_source_set_dependencies(dependency_id) -> native_source_sets(id)
+document_versions(producer_id,producer_version,language) -> native_producer_languages(producer_id,producer_version,language)
+semantic_revision_producers(id,version) -> semantic_producers(id,version)
+semantic_payloads(producer_id,producer_version,language) -> semantic_producer_languages(id,version,language)
+semantic_coverage(producer_id,producer_version,language) -> semantic_producer_languages(id,version,language)
+semantic_pending_target(revision_id) -> native_revisions(id)
+semantic_pending_selections(base_captured_pin) -> native_revisions(id)
+semantic_pending_selections(basis_pin) -> native_revisions(id)
+semantic_pending_selections(captured_pin) -> native_revisions(id)
+semantic_catchup_commits(target_revision_id) -> native_revisions(id)
+# The child table has one small row for each type checker and revision, and an old revision
+# is removed after 15 minutes.
+semantic_pending_selections(base_batch_id) -> semantic_raw_batches(batch_id)
+semantic_pending_selections(batch_id) -> semantic_raw_batches(batch_id)
+# An index finds the rows of one file, payload or revision, and these are deleted before the
+# parent.
+graph_projections(vid,language) -> document_versions(vid,language)
+classes(cid,gid) -> class_projections(cid,gid)
+native_version_call_regions(vid,region_id) -> native_version_control_regions(vid,id)
+semantic_coverage(revision_id,language,path) -> revision_documents(revision_id,language,path)
+semantic_coverage(revision_id,producer_id,producer_version) -> semantic_revision_producers(revision_id,id,version)
+semantic_provenance(payload_id,basis_id) -> semantic_basis(payload_id,basis_id)
+semantic_symbols(payload_id,provenance_ordinal) -> semantic_provenance(payload_id,ordinal)
+semantic_declaration_bindings(payload_id,provenance_ordinal) -> semantic_provenance(payload_id,ordinal)
+semantic_references(payload_id,provenance_ordinal) -> semantic_provenance(payload_id,ordinal)
+semantic_producer_references(payload_id,provenance_ordinal) -> semantic_provenance(payload_id,ordinal)
+semantic_call_bindings(payload_id,provenance_ordinal) -> semantic_provenance(payload_id,ordinal)
+semantic_type_relationships(payload_id,provenance_ordinal) -> semantic_provenance(payload_id,ordinal)
+# An index finds the rows of the parent's file, and the parent is deleted only when there are
+# none.
+revision_documents(cid,gid) -> class_projections(cid,gid)
+revision_documents(gid,vid) -> graph_projections(gid,vid)
+revision_documents(vid,language,path) -> document_versions(vid,language,path)
+";
+
 /// SQLite looks up the children of every row it deletes. Without an index that has all columns
 /// of the key, it reads more of the child table than the children, often all of it: each deleted
-/// graph node read all classes (#2192). The keys without one are here, with why that is cheap.
+/// graph node read all classes (#2192).
 #[test]
 fn every_foreign_key_finds_its_children_by_index() {
-    const KEPT: &str = "the parent is deleted only with the whole index, after its children";
-    const QUEUE: &str = "the child table holds one small row for each file now being cleaned up";
-    const FEW: &str = "the child table has at most a few rows for each type checker";
-    // For these, an index finds the rows of one file, payload or revision.
-    const GONE: &str = "those rows are deleted before the parent";
-    const SHARED: &str = "they are one row for each revision that still has the file";
-    let expected: BTreeMap<&str, &str> = [
-        ("native_source_set_dependencies(dependency_id)", KEPT),
-        (
-            "document_versions(producer_id,producer_version,language)",
-            KEPT,
-        ),
-        ("semantic_revision_producers(id,version)", KEPT),
-        (
-            "semantic_payloads(producer_id,producer_version,language)",
-            KEPT,
-        ),
-        (
-            "semantic_coverage(producer_id,producer_version,language)",
-            KEPT,
-        ),
-        ("native_release_candidate_versions(vid)", QUEUE),
-        ("native_release_candidate_graphs(gid)", QUEUE),
-        ("native_release_candidate_classes(cid)", QUEUE),
-        ("semantic_release_candidate_payloads(payload_id)", QUEUE),
-        ("semantic_pending_target(revision_id)", KEPT),
-        ("semantic_pending_selections(base_captured_pin)", KEPT),
-        ("semantic_pending_selections(base_batch_id)", FEW),
-        ("semantic_pending_selections(basis_pin)", KEPT),
-        ("semantic_pending_selections(captured_pin)", KEPT),
-        ("semantic_pending_selections(batch_id)", FEW),
-        ("semantic_catchup_commits(target_revision_id)", KEPT),
-        ("graph_projections(vid,language)", GONE),
-        ("classes(cid,gid)", GONE),
-        ("native_version_call_regions(vid,region_id)", GONE),
-        ("semantic_coverage(revision_id,language,path)", GONE),
-        (
-            "semantic_coverage(revision_id,producer_id,producer_version)",
-            GONE,
-        ),
-        ("semantic_provenance(payload_id,basis_id)", GONE),
-        ("semantic_symbols(payload_id,provenance_ordinal)", GONE),
-        (
-            "semantic_declaration_bindings(payload_id,provenance_ordinal)",
-            GONE,
-        ),
-        ("semantic_references(payload_id,provenance_ordinal)", GONE),
-        (
-            "semantic_producer_references(payload_id,provenance_ordinal)",
-            GONE,
-        ),
-        (
-            "semantic_call_bindings(payload_id,provenance_ordinal)",
-            GONE,
-        ),
-        (
-            "semantic_type_relationships(payload_id,provenance_ordinal)",
-            GONE,
-        ),
-        ("revision_documents(cid,gid)", SHARED),
-        ("revision_documents(gid,vid)", SHARED),
-        ("revision_documents(vid,language,path)", SHARED),
-    ]
-    .into();
+    // SQLite compares as the parent's column does, and the query below as the child's. These are
+    // the same if both have the same type and no column has a collation of its own.
+    let collations = CACHE_SCHEMA_V71.matches("COLLATE").count();
+    assert_eq!(
+        collations,
+        CACHE_SCHEMA_V71.matches("COLLATE BINARY").count()
+    );
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(CACHE_SCHEMA_V71).unwrap();
-    let keys: Vec<(String, String)> = db
+    let keys: Vec<(String, String, String, bool)> = db
         .prepare(
-            "SELECT t.name,group_concat(f.\"from\" ORDER BY f.seq)
+            "SELECT t.name,group_concat(f.\"from\" ORDER BY f.seq),
+                 f.\"table\"||'('||group_concat(f.\"to\" ORDER BY f.seq)||')',
+                 count(*)=sum((SELECT type FROM pragma_table_info(t.name) WHERE name=f.\"from\")
+                     IS (SELECT type FROM pragma_table_info(f.\"table\") WHERE name=f.\"to\"))
              FROM sqlite_schema t, pragma_foreign_key_list(t.name) f
              WHERE t.type='table' GROUP BY t.name,f.id",
         )
         .unwrap()
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
         .unwrap()
         .map(Result::unwrap)
         .collect();
     assert!(keys.len() > 100, "{}", keys.len());
     let mut scanned = BTreeSet::new();
-    for (table, key) in keys {
+    for (table, key, parent, same_types) in keys {
+        assert!(same_types, "{table}({key}) -> {parent}");
         let by: Vec<String> = key.split(',').map(|column| format!("{column}=?")).collect();
         let sql = format!("SELECT 1 FROM {table} WHERE {}", by.join(" AND "));
         let plan = plan_with_nulls(&sql, by.len());
@@ -753,32 +740,95 @@ fn every_foreign_key_finds_its_children_by_index() {
             .map(|(_, columns)| columns.trim_end_matches(')').split(" AND ").collect())
             .unwrap_or_default();
         if !searched.contains("rowid=?") && !by.iter().all(|by| searched.contains(by.as_str())) {
-            scanned.insert(format!("{table}({key})"));
+            scanned.insert(format!("{table}({key}) -> {parent}"));
         }
     }
-    let expected: BTreeSet<String> = expected.into_keys().map(str::to_owned).collect();
-    assert_eq!(scanned, expected);
+    let expected = KEYS_WITHOUT_AN_INDEX.lines();
+    let expected = expected.filter(|line| !line.starts_with('#'));
+    assert_eq!(scanned, expected.map(str::to_owned).collect());
 }
 
-/// Deleting a graph node costs the same with 10 classes of other files as with 1,000 (#2192).
+/// The SQLite steps of `delete`, which removes one row.
+fn steps_to_delete(db: &Connection, delete: &str) -> i32 {
+    let mut delete = db.prepare(delete).unwrap();
+    assert_eq!(delete.execute([]).unwrap(), 1);
+    delete.get_status(rusqlite::StatementStatus::VmStep)
+}
+
+/// Deleting a graph node costs the same with 10 other classes as with 1,000 (#2192).
 #[test]
 fn deleting_a_graph_node_reads_no_other_class() {
     let steps = |classes: u32| {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(CACHE_SCHEMA_V71).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        // Half of the classes are in the node's own file.
         db.execute_batch(&format!(
             "INSERT INTO graph_nodes(gid,id,name,kind) VALUES(1,x'01','node','function');
              INSERT INTO graph_node_trigrams(rowid,name) SELECT rowid,name FROM graph_nodes;
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{classes})
              INSERT INTO classes(cid,gid,id,name,qualified_name,path,payload)
-             SELECT 2,2,CAST(i AS BLOB),'C','C','c.rs','{{}}' FROM n;"
+             SELECT 1+i%2,1+i%2,CAST('c'||i AS BLOB),'C','C','c.rs','{{}}' FROM n;"
         ))
         .unwrap();
         db.pragma_update(None, "foreign_keys", "ON").unwrap();
-        let mut delete = db.prepare("DELETE FROM graph_nodes WHERE gid=1").unwrap();
-        assert_eq!(delete.execute([]).unwrap(), 1);
-        delete.get_status(rusqlite::StatementStatus::VmStep)
+        steps_to_delete(&db, "DELETE FROM graph_nodes WHERE gid=1")
     };
     assert_eq!(steps(10), steps(1000));
+}
+
+/// Clean-up first lists what it will delete, and each of those rows is the child of what it
+/// names. Deleting one of these costs the same with 10 others listed as with 1,000 (#2192).
+#[test]
+fn deleting_what_cleanup_lists_reads_no_other_row_of_the_list() {
+    for (parent, key, list) in [
+        (
+            "document_versions",
+            "vid",
+            "native_release_candidate_versions",
+        ),
+        (
+            "graph_projections",
+            "gid",
+            "native_release_candidate_graphs",
+        ),
+        (
+            "class_projections",
+            "cid",
+            "native_release_candidate_classes",
+        ),
+        (
+            "semantic_payloads",
+            "payload_id",
+            "semantic_release_candidate_payloads",
+        ),
+    ] {
+        let steps = |others: u32| {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(CACHE_SCHEMA_V71).unwrap();
+            db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            db.pragma_update(None, "ignore_check_constraints", "ON")
+                .unwrap();
+            // Only the key matters, so every other required column is 1.
+            let columns: String = db
+                .query_row(
+                    "SELECT group_concat(name) FROM pragma_table_info(?1) WHERE \"notnull\" OR pk",
+                    [parent],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let ones = vec!["1"; columns.split(',').count()].join(",");
+            db.execute_batch(&format!(
+                "INSERT INTO {parent}({columns}) VALUES({ones});
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<={others})
+                 INSERT INTO {list} SELECT 'revision',i FROM n;"
+            ))
+            .unwrap();
+            // As in clean-up, the row's own entry in the list goes later in the transaction.
+            db.pragma_update(None, "foreign_keys", "ON").unwrap();
+            db.execute_batch("BEGIN").unwrap();
+            steps_to_delete(&db, &format!("DELETE FROM {parent} WHERE {key}=1"))
+        };
+        assert_eq!(steps(10), steps(1000), "{list}");
+    }
 }
