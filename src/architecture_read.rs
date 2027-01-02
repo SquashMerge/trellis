@@ -580,7 +580,7 @@ impl ArchitectureContext {
             documents,
             check,
         )?;
-        documents.drop_trees();
+        documents.finish();
         Ok((out, incoming))
     }
 

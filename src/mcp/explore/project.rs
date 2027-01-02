@@ -654,8 +654,14 @@ impl Section {
         }
     }
 
-    fn project(&self, count: usize, tiers: &projection::Tiers, hints: usize) -> Result<Value> {
-        self.project_range(self.offset..self.offset + count, tiers, hints)
+    fn project(
+        &self,
+        count: usize,
+        tiers: &projection::Tiers,
+        hints: usize,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Value> {
+        self.project_range(self.offset..self.offset + count, tiers, hints, check)
     }
 
     fn project_range(
@@ -663,6 +669,7 @@ impl Section {
         range: std::ops::Range<usize>,
         tiers: &projection::Tiers,
         mut hints: usize,
+        check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Value> {
         ensure!(
             range.end <= self.total(),
@@ -685,7 +692,7 @@ impl Section {
                     .iter_mut()
                     .filter_map(|row| row.pointer_mut("/row/value"))
                 {
-                    list.documents.add_lookup_keys(edge)?;
+                    list.documents.add_lookup_keys(edge, check)?;
                 }
                 let semantic = rows.iter().any(|row| {
                     matches!(
@@ -1049,8 +1056,13 @@ impl Section {
         }
     }
 
-    fn page_limited(&self, count: usize, tiers: &projection::Tiers) -> Result<bool> {
-        self.page_limited_from(self.offset, count, tiers)
+    fn page_limited(
+        &self,
+        count: usize,
+        tiers: &projection::Tiers,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<bool> {
+        self.page_limited_from(self.offset, count, tiers, check)
     }
 
     /// `page_limited` for a page of this section starting at `start`.
@@ -1059,6 +1071,7 @@ impl Section {
         start: usize,
         count: usize,
         tiers: &projection::Tiers,
+        check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<bool> {
         // Only these sections have a size of their own. The rows of another were read for the
         // requested window alone, so a trial could ask for one that wasn't (#1966).
@@ -1067,7 +1080,7 @@ impl Section {
         {
             return Ok(false);
         }
-        let trial = self.project_range(start..start + count + 1, tiers, 0)?;
+        let trial = self.project_range(start..start + count + 1, tiers, 0, check)?;
         if self.aspect == "source" {
             let bytes: usize = trial["rows"]
                 .as_array()
@@ -1386,7 +1399,7 @@ impl Frame<'_> {
             );
             if matches!(section.rows, Rows::Workspace { .. }) {
                 ensure!(
-                    serde_json::to_vec(&section.project(0, self.tiers, 0)?)?.len()
+                    serde_json::to_vec(&section.project(0, self.tiers, 0, check)?)?.len()
                         <= architecture::PAGE_BYTES,
                     "range_too_large: workspace fixed rows exceed section"
                 );
@@ -1394,14 +1407,18 @@ impl Frame<'_> {
         }
         let mut counts = vec![0; sections.len()];
         let mut hints = vec![0; sections.len()];
-        let build = |counts: &[usize], blocked: &[bool], hints: &[usize]| -> Result<Value> {
+        let build = |counts: &[usize],
+                     blocked: &[bool],
+                     hints: &[usize],
+                     check: &mut dyn FnMut() -> Result<()>|
+         -> Result<Value> {
             let mut projected = Vec::new();
             let mut omissions = omitted.to_vec();
             for (index, section) in sections.iter().enumerate() {
-                let mut page = section.project(counts[index], self.tiers, hints[index])?;
+                let mut page = section.project(counts[index], self.tiers, hints[index], check)?;
                 if blocked[index]
                     || (section.allows(counts[index])
-                        && !section.page_limited(counts[index], self.tiers)?)
+                        && !section.page_limited(counts[index], self.tiers, check)?)
                 {
                     omissions
                         .push(section.budget_omission(&mut page, section.offset + counts[index]));
@@ -1422,7 +1439,7 @@ impl Frame<'_> {
         };
         let mut blocked = vec![false; sections.len()];
         ensure!(
-            self.fits(&build(&counts, &blocked, &hints)?),
+            self.fits(&build(&counts, &blocked, &hints, check)?),
             "range_too_large: section descriptors exceed frame"
         );
         // #1852: short rows make long pages, and each trial projects the whole page again, so a
@@ -1449,12 +1466,15 @@ impl Frame<'_> {
                 if rows == 0 {
                     continue;
                 }
-                if section.page_limited(counts[index] + rows - 1, self.tiers)? {
+                if section.page_limited(counts[index] + rows - 1, self.tiers, check)? {
                     cut |= rows > 1;
                     continue;
                 }
                 counts[index] += rows;
-                if self.grows(&build(&counts, &blocked, &hints)?, counts.iter().sum()) {
+                if self.grows(
+                    &build(&counts, &blocked, &hints, check)?,
+                    counts.iter().sum(),
+                ) {
                     advanced = true;
                     continue;
                 }
@@ -1472,8 +1492,8 @@ impl Frame<'_> {
                 let offset = section.offset + counts[index];
                 let next = offset + 1;
                 let continues = section.allows_from(offset, 1)
-                    && !section.page_limited_from(offset, 1, self.tiers)?;
-                let mut row = section.project_range(offset..next, self.tiers, 0)?;
+                    && !section.page_limited_from(offset, 1, self.tiers, check)?;
+                let mut row = section.project_range(offset..next, self.tiers, 0, check)?;
                 let omitted_aspect = |aspect| {
                     if aspect != section.aspect {
                         Some(json!({"aspect":aspect,"reason":"not_requested"}))
@@ -1525,7 +1545,7 @@ impl Frame<'_> {
             while hints[index] < maximum {
                 check()?;
                 hints[index] += 1;
-                let trial = build(&counts, &blocked, &hints)?;
+                let trial = build(&counts, &blocked, &hints, check)?;
                 let result = tools::result(NAME, trial.clone(), self.modern);
                 let bytes =
                     serde_json::to_vec(&json!({"jsonrpc":"2.0","id":self.id,"result":result}))?
@@ -1538,7 +1558,7 @@ impl Frame<'_> {
                 }
             }
         }
-        let envelope = build(&counts, &blocked, &hints)?;
+        let envelope = build(&counts, &blocked, &hints, check)?;
         ensure!(self.fits(&envelope), "range_too_large: explore frame");
         Ok(envelope)
     }
@@ -1699,7 +1719,7 @@ mod tests {
                 json!({"kind":"symbol","path":fixture.caller.document.path,
                 "displayKey":"x".repeat(padding)})
             };
-            let page = section.project(1, frame.tiers, 0).unwrap();
+            let page = section.project(1, frame.tiers, 0, &mut || Ok(())).unwrap();
             assert_eq!(page["rows"][0]["type"], "outgoing_call");
             assert_eq!(page["page"]["nextOffset"], offset + 1);
             assert_eq!(page["page"]["total"], offset + 2);
@@ -1845,7 +1865,7 @@ mod tests {
             .map(|aspect| json!({"aspect":aspect,"reason":"not_requested"}))
             .collect();
         let first_without_omission = |section: &Section| {
-            let row = section.project(1, frame.tiers, 0).unwrap();
+            let row = section.project(1, frame.tiers, 0, &mut || Ok(())).unwrap();
             frame
                 .envelope(
                     json!({"resolved":resolved,"candidates":[],"sections":[row],
@@ -1994,7 +2014,9 @@ mod tests {
             no_file: Vec::new(),
             pinned: true,
         };
-        let page = section.project(0, &Default::default(), 0).unwrap();
+        let page = section
+            .project(0, &Default::default(), 0, &mut || Ok(()))
+            .unwrap();
         assert_eq!(page["rows"], json!([]), "{page}");
         let incoming = &page["meta"]["native"]["incoming"];
         assert_eq!(incoming["pointsElsewhereOmitted"], 2, "{page}");
@@ -2260,7 +2282,12 @@ mod tests {
                 pinned,
             };
             section
-                .project(limit.min(total - offset), &Default::default(), 0)
+                .project(
+                    limit.min(total - offset),
+                    &Default::default(),
+                    0,
+                    &mut || Ok(()),
+                )
                 .unwrap()
         };
         let whole = project(0, 50, false);
@@ -2388,7 +2415,9 @@ mod tests {
                 no_file: Vec::new(),
                 pinned: true,
             };
-            let page = section.project(1, &Default::default(), 0).unwrap();
+            let page = section
+                .project(1, &Default::default(), 0, &mut || Ok(()))
+                .unwrap();
             let completeness = &page["meta"]["native"]["incoming"]["completeness"];
             assert_eq!(completeness["status"], "complete", "{page}");
             assert_eq!(completeness["reasons"], json!([]), "{page}");
@@ -2479,7 +2508,9 @@ mod tests {
                 no_file: Vec::new(),
                 pinned: true,
             };
-            let page = section.project(1, &Default::default(), 0).unwrap();
+            let page = section
+                .project(1, &Default::default(), 0, &mut || Ok(()))
+                .unwrap();
             assert_eq!(page["rows"].as_array().unwrap().len(), 1, "{page}");
             assert_eq!(
                 page["page"],
@@ -2562,7 +2593,9 @@ mod tests {
                 no_file: Vec::new(),
                 pinned: true,
             };
-            let page = section.project(1, &Default::default(), 0).unwrap();
+            let page = section
+                .project(1, &Default::default(), 0, &mut || Ok(()))
+                .unwrap();
             let completeness = if compact {
                 &page["meta"]["completeness"]
             } else {
@@ -2665,7 +2698,9 @@ mod tests {
                 pinned: false,
             };
             assert_eq!(section.total(), 1);
-            let page = section.project(0, &Default::default(), 0).unwrap();
+            let page = section
+                .project(0, &Default::default(), 0, &mut || Ok(()))
+                .unwrap();
             assert_eq!(page["meta"]["completeness"]["status"], "gaps", "{page}");
             assert_eq!(page["meta"]["completeness"]["reasons"], reasons, "{page}");
             assert_eq!(page["meta"]["labels"]["warnings"], json!([]), "{page}");
@@ -2814,7 +2849,9 @@ mod tests {
         let tiers = projection::Tiers::default();
         for (status, partial) in [("partial", true), ("complete", false)] {
             for (count, omitted) in [(1, 2), (2, 1), (3, 0)] {
-                let page = section(status).project(count, &tiers, 0).unwrap();
+                let page = section(status)
+                    .project(count, &tiers, 0, &mut || Ok(()))
+                    .unwrap();
                 let labels = &page["meta"]["labels"];
                 let files = &page["meta"]["references"]["in"]["files"];
                 assert_eq!(files, &json!({"total":2,"omitted":omitted}), "{page}");
@@ -2890,7 +2927,7 @@ mod tests {
                 pinned: false,
             };
             let mut page = section
-                .project(count, &projection::Tiers::default(), 0)
+                .project(count, &projection::Tiers::default(), 0, &mut || Ok(()))
                 .unwrap();
             let next = page["page"]["nextOffset"].clone();
             if !next.is_null() {
@@ -2936,6 +2973,50 @@ mod tests {
         }
         assert_eq!(page(&[], 0, 2, true), Value::Null);
         assert_eq!(page(&[], 0, 2, false), 2);
+    }
+
+    /// #2183: the lookup keys of a page's rows are derived under the request's own check, so a
+    /// cancelled call stops there too: for the page, its continuation probe and its size trial.
+    #[test]
+    fn a_cancelled_call_stops_while_a_page_derives_its_lookup_keys() {
+        let (documents, edge) = crate::references::DisplayDocuments::without_keys();
+        let row = tagged("reference_production", json!({"view":"out","value":edge}));
+        let mut meta = meta();
+        meta["references"] = json!({"out":{},"in":{},"users":null});
+        let section = Section {
+            aspect: "references",
+            offset: 0,
+            rows: Rows::References(References::new(
+                vec![row.clone(), row],
+                Vec::new(),
+                0,
+                None,
+                documents,
+            )),
+            meta,
+            compact: false,
+            limit: 20,
+            architecture: true,
+            no_file: Vec::new(),
+            pinned: false,
+        };
+        let tiers = projection::Tiers::default();
+        let cancelled = &mut || anyhow::bail!("cancelled");
+        for stopped in [
+            section.project(1, &tiers, 0, cancelled).map(drop),
+            section.project_range(1..2, &tiers, 0, cancelled).map(drop),
+            section.page_limited_from(0, 1, &tiers, cancelled).map(drop),
+        ] {
+            assert_eq!(stopped.unwrap_err().to_string(), "cancelled");
+        }
+        let page = section.project(1, &tiers, 0, &mut || Ok(())).unwrap();
+        let owner = &page["rows"][0]["row"]["value"]["sites"][0]["owner"];
+        assert!(
+            owner["stableLookupKey"]
+                .as_str()
+                .is_some_and(|key| key.contains("user")),
+            "{page}"
+        );
     }
 
     /// A section of `rows` (each a `tag` row holding `sizes[i]` bytes of padding) as Explore
@@ -3023,7 +3104,7 @@ mod tests {
                 .collect()
         };
         let resolved = |padding: usize| json!({"kind":"file","path":"x".repeat(padding)});
-        let row = probed.project_range(at..at + 1, frame.tiers, 0)?;
+        let row = probed.project_range(at..at + 1, frame.tiers, 0, &mut || Ok(()))?;
         let alone = frame.envelope(
             json!({"resolved":resolved(0),"candidates":[],"sections":[row],
                 "omitted":not_requested(&[probed.aspect]),
