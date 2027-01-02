@@ -3104,10 +3104,8 @@ fn a_read_works_until_a_maintenance_unit_commits() {
     store.set_retention_clock_for_tests(1_901, 901);
     let reader = Connection::open(published_db(state.path(), root.path())).unwrap();
     reader.busy_timeout(std::time::Duration::ZERO).unwrap();
-    // The file's own cache size, which each new connection uses: 10 pages.
-    reader
-        .pragma_update(None, "default_cache_size", 10)
-        .unwrap();
+    // The unit changes more than these ten pages.
+    store.set_publication_cache_kib_for_tests(40);
     let permit = store.maintenance_try_enter().unwrap();
     let probe = store.open_maintenance_queue_probe().unwrap();
     let (reads, failure) = (Cell::new(0), RefCell::new(None));

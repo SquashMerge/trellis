@@ -709,7 +709,7 @@ pub struct Store {
     semantic_test_hooks: Arc<Mutex<SemanticTestHooks>>,
     #[cfg(test)]
     test_stream_before_preflight_hook: Arc<Mutex<Option<TestStreamPreflightHook>>>,
-    /// The publication page cache in KiB; only tests lower it.
+    /// The publication page cache in KiB; only tests lower it, and so that of maintenance.
     publication_cache_kib: Arc<std::sync::atomic::AtomicI64>,
     /// The read connections S continuations keep across yields (#671), so exclusive use
     /// transitions and retirement can close them first. Each continuation owns its own.
@@ -1297,6 +1297,9 @@ impl DerefMut for IndexConnection {
 // the caller's verified exclusive leader guard alive across its transaction.
 /// Page cache for a publication's connection, in KiB (256 MiB).
 const PUBLICATION_CACHE_KIB: i64 = 256 * 1024;
+/// Page cache for a maintenance unit's connection, in KiB (32 MiB). A unit changes up to about
+/// 20 MiB; with SQLite's default of 2 MB it would read the same pages again and again (#2192).
+const MAINTENANCE_CACHE_KIB: i64 = 32 * 1024;
 
 enum PublicationConnection {
     Live(IndexConnection),
@@ -20991,6 +20994,10 @@ impl Store {
         // which locks readers out until the unit ends. This connection is only for this unit, so
         // the changed pages can stay in memory until the commit (#2192).
         storage_result(db.pragma_update(None, "cache_spill", "OFF"))?;
+        // Once they fill the cache, it keeps no unchanged page, and each is read again.
+        let cache_kib = self.publication_cache_kib.load(Ordering::Acquire);
+        let cache_kib = cache_kib.min(MAINTENANCE_CACHE_KIB);
+        storage_result(db.pragma_update(None, "cache_size", -cache_kib))?;
         if !self.maintenance_priority(permit, probe, &mut priority) {
             return Ok(MaintenanceOutcome::Deferred);
         }
