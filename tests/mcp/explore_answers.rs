@@ -639,3 +639,131 @@ async fn explore_prospective_file_needs_no_core() {
     success(&answer);
     assert_eq!(rows(section(&answer, "rules"), "governance").len(), 1);
 }
+
+/// #2183: without `aspects`, a folder with more than 120 selected files answers with
+/// `declaration` alone, and says how to ask for the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_folder_answers_with_its_declaration_unless_aspects_are_named() {
+    const NOTE: &str = "More than 120 files are selected, so only `declaration` was read. Ask for \
+                        another section with `aspects`, one at a time, or select at most 120 \
+                        files with `paths`.";
+    const ALL: [&str; 3] = ["declaration", "references", "rules"];
+    let names: Vec<_> = (0..120)
+        .map(|at| format!("lib/f{at:03}.js"))
+        .chain(["lib/below/last.js".to_owned()])
+        .collect();
+    let mut files: Vec<_> = names
+        .iter()
+        .map(|name| (name.as_str(), "export function f() {}\n"))
+        .collect();
+    files.push(("package.json", "{\"name\":\"web\"}\n"));
+    let mut ruled = files.clone();
+    let rules = "version = 1\n[layers.web]\napp = \"web\"\norder = 1\npaths = [\"lib/**\"]\n";
+    ruled.push((".trellis/rules.toml", rules));
+    let call = |detail: &str, more: Value| {
+        let mut call = json!({"schemaVersion":1,"target":"lib","detail":detail});
+        call.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        call
+    };
+    let noted = |answer: &Value| -> Vec<Value> {
+        let omitted = answer["data"]["omitted"].as_array().unwrap();
+        omitted
+            .iter()
+            .filter(|entry| entry.get("note").is_some())
+            .cloned()
+            .collect()
+    };
+
+    let checkout = Checkout::with_files(&ruled).await;
+    let mut session = checkout.session();
+    for more in [
+        json!({}),
+        json!({"kind":"directory"}),
+        json!({"paths":["lib/**"]}),
+        json!({"paths":[]}),
+    ] {
+        let full = session.explore(call("full", more.clone()));
+        assert!(left_out(&full).is_empty(), "{full}");
+        assert_eq!(sections(&full), ["declaration"], "{full}");
+        assert_eq!(
+            noted(&full),
+            [
+                json!({"aspect":"references","reason":"not_requested","note":NOTE}),
+                json!({"aspect":"rules","reason":"not_requested","note":NOTE}),
+            ]
+        );
+        let compact = session.explore(call("compact", more));
+        success(&compact);
+        assert_eq!(sections(&compact), ["declaration"], "{compact}");
+        assert_eq!(
+            compact["data"]["omitted"],
+            json!([{"reason":"not_requested","aspects":["callers","callees","references","rules",
+                "endpoints","source","metrics","structure"],"note":NOTE}])
+        );
+    }
+    for detail in ["compact", "full"] {
+        for more in [
+            // 120 files, without the one in the folder below.
+            json!({"paths":["lib/*.js"]}),
+            json!({"aspects":ALL}),
+        ] {
+            let answer = session.explore(call(detail, more));
+            success(&answer);
+            assert_eq!(sections(&answer), ALL, "{answer}");
+            assert!(noted(&answer).is_empty(), "{answer}");
+        }
+    }
+
+    let checkout = Checkout::with_files(&files).await;
+    let mut session = checkout.session();
+    for (detail, aspects) in [
+        ("full", json!({"aspect":"references"})),
+        (
+            "compact",
+            json!({"aspects":["callers","callees","references","endpoints","source","metrics",
+                "structure"]}),
+        ),
+    ] {
+        let answer = session.explore(call(detail, json!({})));
+        assert_eq!(sections(&answer), ["declaration"], "{answer}");
+        assert_eq!(left_out(&answer), RULES_NOT_FOUND, "{answer}");
+        let mut entry = aspects;
+        entry["reason"] = json!("not_requested");
+        entry["note"] = json!(NOTE);
+        assert_eq!(noted(&answer), [entry], "{answer}");
+    }
+}
+
+/// #2183: each row of a folder names its app and layer, so a large folder's default waits for
+/// the architecture like a small one's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_folder_waits_for_the_architecture() {
+    let names: Vec<_> = (0..121).map(|at| format!("lib/f{at:03}.js")).collect();
+    let files: Vec<_> = names
+        .iter()
+        .map(|name| (name.as_str(), "export function f() {}\n"))
+        .collect();
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, topology) =
+        crate::mcp_protocol::published_inactive_checkout(temp.path(), &files);
+    let (checkout, _release) = Checkout::held(temp, identity, topology).await;
+    let runtime = checkout
+        .registry
+        .lock()
+        .await
+        .runtime(&checkout.identity.root_key)
+        .unwrap();
+    let clock = std::sync::Arc::downgrade(&runtime);
+    runtime.set_mcp_building_gate_for_tests(std::sync::Arc::new(move || {
+        clock
+            .upgrade()
+            .unwrap()
+            .advance_mcp_clock_for_tests(std::time::Duration::from_secs(60));
+    }));
+    let answer = checkout
+        .session()
+        .explore(json!({"schemaVersion":1,"target":"lib","kind":"directory"}));
+    assert_eq!(answer["error"]["code"], "building", "{answer}");
+}

@@ -904,46 +904,66 @@ fn messages_of_the_listed_tools_name_only_listed_tools() {
     }
 }
 
-/// #2143: only a question about callers without `paths` is told to narrow by them.
+/// #2143, #2183: only a question without `paths` about callers, or about what a folder references,
+/// is told to narrow by them.
 #[test]
 fn a_late_answer_names_paths_only_where_they_narrow() {
-    use super::super::explore::{NAME, paths_would_narrow};
-    for (tool, args, narrows) in [
-        (NAME, json!({"aspects":["callers"]}), true),
+    use super::super::explore::{NAME, narrower};
+    let (callers, folder) = (
+        Some("For callers"),
+        Some("For `references` of a large folder"),
+    );
+    for (tool, args, hint) in [
+        (NAME, json!({"aspects":["callers"]}), callers),
         (
             NAME,
             json!({"kind":"symbol","aspects":["callees","callers"],"paths":[]}),
-            true,
+            callers,
         ),
-        (NAME, json!({"kind":"symbol"}), true),
-        (NAME, json!({}), true),
-        (NAME, json!({"kind":"file"}), false),
+        (NAME, json!({"kind":"symbol"}), callers),
+        (NAME, json!({}), callers),
+        (NAME, json!({"kind":"file"}), None),
         (
             NAME,
             json!({"kind":"file","aspects":["structure","callers"]}),
-            false,
+            None,
         ),
-        (NAME, json!({"kind":"endpoint","aspects":["callers"]}), true),
-        (NAME, json!({"kind":"endpoint"}), false),
-        (NAME, json!({"aspects":["callees"]}), false),
+        (
+            NAME,
+            json!({"kind":"endpoint","aspects":["callers"]}),
+            callers,
+        ),
+        (NAME, json!({"kind":"endpoint"}), None),
+        (NAME, json!({"aspects":["callees"]}), None),
         (
             NAME,
             json!({"kind":"symbol","aspects":["references"]}),
-            true,
+            callers,
         ),
-        (NAME, json!({"kind":"file","aspects":["references"]}), false),
+        (NAME, json!({"kind":"file","aspects":["references"]}), None),
         (
             NAME,
             json!({"aspects":["callers"],"paths":["src/**"]}),
-            false,
+            None,
         ),
-        ("trellis_search", json!({"query":"callers"}), false),
+        (NAME, json!({"aspects":["references"]}), folder),
+        (
+            NAME,
+            json!({"kind":"directory","aspects":["references"]}),
+            folder,
+        ),
+        (NAME, json!({"kind":"directory"}), folder),
+        (NAME, json!({"kind":"directory","aspects":["rules"]}), None),
+        (NAME, json!({"kind":"directory","paths":["src/**"]}), None),
+        (NAME, json!({"kind":"app","aspects":["references"]}), None),
+        ("trellis_search", json!({"query":"callers"}), None),
     ] {
-        assert_eq!(
-            paths_would_narrow(tool, Some(&args)),
-            narrows,
+        let said = narrower(tool, Some(&args));
+        assert_eq!(said.is_some(), hint.is_some(), "{tool} {args}");
+        assert!(
+            said.is_none_or(|said| said.starts_with(hint.unwrap())),
             "{tool} {args}"
         );
     }
-    assert!(!paths_would_narrow(NAME, None));
+    assert!(narrower(NAME, None).is_none());
 }

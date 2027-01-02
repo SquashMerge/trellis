@@ -954,12 +954,30 @@ pub(super) fn attempt(
         .iter()
         .map(|document| document.path.clone())
         .collect();
+    // #2183: all default sections of a large folder can take longer than a call may.
+    let large = kind == "directory"
+        && explicit.is_none()
+        && included_paths.len() > super::LARGE_FOLDER_FILES;
+    let left_out = if large {
+        requested.split_off(1)
+    } else {
+        Vec::new()
+    };
     let mut sections = Vec::new();
     let mut omitted = Vec::new();
     for aspect in ASPECTS {
         check()?;
         if !requested.contains(&aspect) {
-            omitted.push(json!({"aspect":aspect,"reason":"not_requested"}));
+            omitted.push(if !left_out.contains(&aspect) {
+                json!({"aspect":aspect,"reason":"not_requested"})
+            } else if aspect == "rules" && !ruled {
+                no_rules_file()
+            } else {
+                json!({"aspect":aspect,"reason":"not_requested","note":format!(
+                    "More than {} files are selected, so only `declaration` was read. Ask for \
+                     another section with `aspects`, one at a time, or select at most {} files \
+                     with `paths`.", super::LARGE_FOLDER_FILES, super::LARGE_FOLDER_FILES)})
+            });
             continue;
         }
         if aspect == "references" && in_callers {

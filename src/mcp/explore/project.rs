@@ -1056,33 +1056,19 @@ impl Section {
         }
     }
 
-    fn page_limited(
-        &self,
-        count: usize,
-        tiers: &projection::Tiers,
-        check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<bool> {
-        self.page_limited_from(self.offset, count, tiers, check)
+    /// Whether a page of this section starting at `start` with `count` rows and one more can be
+    /// too large for a section of its own.
+    // Only these sections have a size of their own. The rows of another were read for the
+    // requested window alone, so a trial could ask for one that wasn't (#1966).
+    fn has_own_size(&self, start: usize, count: usize) -> bool {
+        self.allows_from(start, count)
+            && (self.aspect == "source" || (self.architecture && count > 0))
     }
 
-    /// `page_limited` for a page of this section starting at `start`.
-    fn page_limited_from(
-        &self,
-        start: usize,
-        count: usize,
-        tiers: &projection::Tiers,
-        check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<bool> {
-        // Only these sections have a size of their own. The rows of another were read for the
-        // requested window alone, so a trial could ask for one that wasn't (#1966).
-        if !self.allows_from(start, count)
-            || (self.aspect != "source" && (!self.architecture || count == 0))
-        {
-            return Ok(false);
-        }
-        let trial = self.project_range(start..start + count + 1, tiers, 0, check)?;
+    /// Whether `page` is larger than a section may be.
+    fn over_own_size(&self, page: &Value) -> Result<bool> {
         if self.aspect == "source" {
-            let bytes: usize = trial["rows"]
+            let bytes: usize = page["rows"]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -1090,7 +1076,7 @@ impl Section {
                 .sum();
             return Ok(bytes > 16384);
         }
-        Ok(serde_json::to_vec(&trial)?.len() > architecture::PAGE_BYTES)
+        Ok(serde_json::to_vec(page)?.len() > architecture::PAGE_BYTES)
     }
 
     fn budget_omission(&self, page: &mut Value, next: usize) -> Value {
@@ -1108,6 +1094,119 @@ impl Section {
         };
         json!({"aspect":self.aspect,"reason":"over_budget","offset":offset,
             "count":self.total()-next})
+    }
+}
+
+/// The pages of one section that fitting an answer tries. A page depends only on its range and
+/// hints, and fitting one section asks for the same pages of the others again, so the last ones
+/// are kept (#2183).
+///
+/// That bounds their number, not their bytes: each is a page that fits, or one with at most 65
+/// rows more that was too large.
+struct Trials<'a> {
+    section: &'a Section,
+    tiers: &'a projection::Tiers,
+    kept: std::collections::VecDeque<Trial>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The pages projected to fit answers on this thread.
+    static PROJECTED: std::cell::RefCell<Vec<(&'static str, std::ops::Range<usize>, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct Trial {
+    range: std::ops::Range<usize>,
+    hints: usize,
+    page: Value,
+    /// Set once asked for.
+    over_own_size: Option<bool>,
+}
+
+impl<'a> Trials<'a> {
+    /// The page that fits, the one that is tried, and the size trial of each.
+    const KEPT: usize = 4;
+
+    fn new(section: &'a Section, tiers: &'a projection::Tiers) -> Self {
+        Self {
+            section,
+            tiers,
+            kept: Default::default(),
+        }
+    }
+
+    fn trial(
+        &mut self,
+        range: std::ops::Range<usize>,
+        hints: usize,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<&mut Trial> {
+        let kept = self
+            .kept
+            .iter()
+            .position(|trial| trial.range == range && trial.hints == hints);
+        let trial = match kept.and_then(|index| self.kept.remove(index)) {
+            Some(trial) => trial,
+            None => {
+                #[cfg(test)]
+                PROJECTED.with_borrow_mut(|all| {
+                    all.push((self.section.aspect, range.clone(), hints));
+                });
+                Trial {
+                    page: self
+                        .section
+                        .project_range(range.clone(), self.tiers, hints, check)?,
+                    range,
+                    hints,
+                    over_own_size: None,
+                }
+            }
+        };
+        self.kept.truncate(Self::KEPT - 1);
+        self.kept.push_front(trial);
+        Ok(&mut self.kept[0])
+    }
+
+    /// The section's page of `count` rows.
+    fn page(
+        &mut self,
+        count: usize,
+        hints: usize,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Value> {
+        let start = self.section.offset;
+        Ok(self.trial(start..start + count, hints, check)?.page.clone())
+    }
+
+    /// Whether the section's page of `count` rows ends there because one more makes it larger
+    /// than a section may be.
+    fn page_limited(
+        &mut self,
+        count: usize,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<bool> {
+        self.page_limited_from(self.section.offset, count, check)
+    }
+
+    /// `page_limited` for a page of this section starting at `start`.
+    fn page_limited_from(
+        &mut self,
+        start: usize,
+        count: usize,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<bool> {
+        let section = self.section;
+        if !section.has_own_size(start, count) {
+            return Ok(false);
+        }
+        let trial = self.trial(start..start + count + 1, 0, check)?;
+        if let Some(over) = trial.over_own_size {
+            return Ok(over);
+        }
+        let over = section.over_own_size(&trial.page)?;
+        trial.over_own_size = Some(over);
+        Ok(over)
     }
 }
 
@@ -1407,7 +1506,12 @@ impl Frame<'_> {
         }
         let mut counts = vec![0; sections.len()];
         let mut hints = vec![0; sections.len()];
-        let build = |counts: &[usize],
+        let mut trials: Vec<_> = sections
+            .iter()
+            .map(|section| Trials::new(section, self.tiers))
+            .collect();
+        let build = |trials: &mut [Trials<'_>],
+                     counts: &[usize],
                      blocked: &[bool],
                      hints: &[usize],
                      check: &mut dyn FnMut() -> Result<()>|
@@ -1415,10 +1519,10 @@ impl Frame<'_> {
             let mut projected = Vec::new();
             let mut omissions = omitted.to_vec();
             for (index, section) in sections.iter().enumerate() {
-                let mut page = section.project(counts[index], self.tiers, hints[index], check)?;
+                let mut page = trials[index].page(counts[index], hints[index], check)?;
                 if blocked[index]
                     || (section.allows(counts[index])
-                        && !section.page_limited(counts[index], self.tiers, check)?)
+                        && !trials[index].page_limited(counts[index], check)?)
                 {
                     omissions
                         .push(section.budget_omission(&mut page, section.offset + counts[index]));
@@ -1439,7 +1543,7 @@ impl Frame<'_> {
         };
         let mut blocked = vec![false; sections.len()];
         ensure!(
-            self.fits(&build(&counts, &blocked, &hints, check)?),
+            self.fits(&build(&mut trials, &counts, &blocked, &hints, check)?),
             "range_too_large: section descriptors exceed frame"
         );
         // #1852: short rows make long pages, and each trial projects the whole page again, so a
@@ -1466,13 +1570,13 @@ impl Frame<'_> {
                 if rows == 0 {
                     continue;
                 }
-                if section.page_limited(counts[index] + rows - 1, self.tiers, check)? {
+                if trials[index].page_limited(counts[index] + rows - 1, check)? {
                     cut |= rows > 1;
                     continue;
                 }
                 counts[index] += rows;
                 if self.grows(
-                    &build(&counts, &blocked, &hints, check)?,
+                    &build(&mut trials, &counts, &blocked, &hints, check)?,
                     counts.iter().sum(),
                 ) {
                     advanced = true;
@@ -1492,7 +1596,7 @@ impl Frame<'_> {
                 let offset = section.offset + counts[index];
                 let next = offset + 1;
                 let continues = section.allows_from(offset, 1)
-                    && !section.page_limited_from(offset, 1, self.tiers, check)?;
+                    && !trials[index].page_limited_from(offset, 1, check)?;
                 let mut row = section.project_range(offset..next, self.tiers, 0, check)?;
                 let omitted_aspect = |aspect| {
                     if aspect != section.aspect {
@@ -1545,7 +1649,7 @@ impl Frame<'_> {
             while hints[index] < maximum {
                 check()?;
                 hints[index] += 1;
-                let trial = build(&counts, &blocked, &hints, check)?;
+                let trial = build(&mut trials, &counts, &blocked, &hints, check)?;
                 let result = tools::result(NAME, trial.clone(), self.modern);
                 let bytes =
                     serde_json::to_vec(&json!({"jsonrpc":"2.0","id":self.id,"result":result}))?
@@ -1558,7 +1662,7 @@ impl Frame<'_> {
                 }
             }
         }
-        let envelope = build(&counts, &blocked, &hints, check)?;
+        let envelope = build(&mut trials, &counts, &blocked, &hints, check)?;
         ensure!(self.fits(&envelope), "range_too_large: explore frame");
         Ok(envelope)
     }
@@ -2127,6 +2231,82 @@ mod tests {
                 assert_eq!(projection::take_tallied_for_tests(), 0, "{aspect} {limit}");
             }
         }
+    }
+
+    /// #2183: a kept page is the one a fresh projection gives, at any offset and for each number
+    /// of hints.
+    #[test]
+    fn a_kept_page_is_the_one_projected_afresh() {
+        let fixture = PublishedFixture::new(
+            &[
+                (
+                    "src/a.rs",
+                    "fn Caller() { Target(); Target(); Target(); Target(); }\n",
+                ),
+                ("src/b.rs", "fn Target() {}\n"),
+                ("src/c.rs", "fn Target() {}\n"),
+            ],
+            &[],
+        );
+        let read = fixture.store.evidence_response().unwrap();
+        let caller = fixture.declaration("src/a.rs", "Caller");
+        let facts = read
+            .mcp_native_outgoing(
+                &caller.syntax_id,
+                Some(fixture.pin),
+                None,
+                &std::time::Instant::now,
+                std::time::Instant::now() + crate::testing::HANG_BACKSTOP,
+                &mut || Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        let semantic = read
+            .mcp_native_call_semantics(
+                None,
+                &caller.document,
+                facts.calls.iter().map(|row| &row.selected.call),
+                std::iter::empty(),
+                &mut || Ok(()),
+            )
+            .unwrap();
+        let section = Section {
+            aspect: "callees",
+            rows: Rows::Outgoing {
+                tally: projection::tally_callees(facts.calls.len(), &semantic),
+                facts: Box::new(facts),
+                semantic,
+                references: McpReferenceRelation {
+                    groups: Vec::new(),
+                    totals: Vec::new(),
+                    call_totals: Vec::new(),
+                    candidate_calls: Default::default(),
+                    offset: 0,
+                    unmeasured: Default::default(),
+                },
+            },
+            meta: meta(),
+            compact: false,
+            offset: 1,
+            limit: 2,
+            architecture: false,
+            no_file: Vec::new(),
+            pinned: true,
+        };
+        let tiers = projection::Tiers::default();
+        let check = &mut || Ok(());
+        let mut trials = Trials::new(&section, &tiers);
+        let fresh: Vec<_> = (0..3)
+            .map(|hints| section.project(2, &tiers, hints, check).unwrap())
+            .collect();
+        assert!(fresh[0] != fresh[1] && fresh[1] != fresh[2], "{fresh:?}");
+        PROJECTED.take();
+        for _ in 0..2 {
+            for (hints, fresh) in fresh.iter().enumerate() {
+                assert_eq!(trials.page(2, hints, check).unwrap(), *fresh);
+            }
+        }
+        assert_eq!(PROJECTED.take().len(), 3);
     }
 
     /// #1972: pages of any size show each row of a call list once and in one order, with the
@@ -3005,7 +3185,9 @@ mod tests {
         for stopped in [
             section.project(1, &tiers, 0, cancelled).map(drop),
             section.project_range(1..2, &tiers, 0, cancelled).map(drop),
-            section.page_limited_from(0, 1, &tiers, cancelled).map(drop),
+            Trials::new(&section, &tiers)
+                .page_limited_from(0, 1, cancelled)
+                .map(drop),
         ] {
             assert_eq!(stopped.unwrap_err().to_string(), "cancelled");
         }
@@ -3069,6 +3251,46 @@ mod tests {
             architecture: true,
             no_file: Vec::new(),
             pinned: true,
+        }
+    }
+
+    /// #2183: growing one section tries the pages of all again, but projects only its own new one.
+    #[test]
+    fn fitting_an_answer_projects_each_page_once() {
+        let sections = [
+            padded_section("references", &[300; 60], 0, 20),
+            padded_section("rules", &[300; 60], 0, 20),
+        ];
+        let (id, tiers) = (json!(1), projection::Tiers::default());
+        let frame = Frame {
+            id: &id,
+            root: std::path::Path::new("/workspace"),
+            sampled: false,
+            edits_not_indexed: false,
+            pin: crate::model::IndexPin {
+                index_generation: uuid::Uuid::nil(),
+                index_revision: 1,
+            },
+            modern: true,
+            tiers: &tiers,
+            compact: true,
+            text_results: false,
+        };
+        PROJECTED.take();
+        let answer = frame
+            .sections(&json!({}), &sections, &[], &mut || Ok(()))
+            .unwrap();
+        let pages = answer["data"]["sections"].as_array().unwrap();
+        assert!(
+            pages
+                .iter()
+                .all(|page| page["rows"].as_array().unwrap().len() > 20),
+            "{answer}"
+        );
+        let projected = PROJECTED.take();
+        assert!(!projected.is_empty());
+        for (index, page) in projected.iter().enumerate() {
+            assert!(!projected[..index].contains(page), "{page:?} twice");
         }
     }
 
