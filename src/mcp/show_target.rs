@@ -49,16 +49,11 @@ pub(super) fn reader<'a>(
         let target = args["target"].as_str().context("validated target")?;
         let kind = args.get("kind").and_then(Value::as_str);
         let line = args.get("line").and_then(wire::uint);
-        // Validation made `line` and the view agree.
-        let view = match args.get("view").and_then(Value::as_str) {
-            Some(view) => view,
-            None if line.is_some() => "source",
-            None => "sequence",
-        };
+        let view = view(args);
         let answer =
             |outcome: &str, message: &str| show::envelope(cx.id, pin, view, outcome, message);
         if expected.is_some_and(|expected| expected != pin) {
-            return Ok(answer("stale", show::STALE));
+            return Ok(stale(cx.id, args, pin));
         }
         let documents = response.mcp_native_documents(None, &mut check)?;
         let found = match explore::showable(target, kind, runtime, response, &documents, &mut check)
@@ -115,6 +110,20 @@ pub(super) fn reader<'a>(
             }
         })
     }))
+}
+
+/// The view a call asks for. Validation made `line` and it agree.
+fn view(args: &Map<String, Value>) -> &str {
+    match args.get("view").and_then(Value::as_str) {
+        Some(view) => view,
+        None if args.contains_key("line") => "source",
+        None => "sequence",
+    }
+}
+
+/// The answer to a call whose `expectedBasis` is not the head `pin`.
+pub(super) fn stale(id: &Value, args: &Map<String, Value>, pin: crate::model::IndexPin) -> Value {
+    show::envelope(id, pin, view(args), "stale", show::STALE)
 }
 
 /// One of several resolved targets as a lookup candidate: the `target` that names only it, and

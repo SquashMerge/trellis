@@ -327,6 +327,8 @@ Release/retry discards the entire attempt. Native-only capture keeps lenient con
 handling; attempted governance/architecture validation, corruption, cancellation, deadline
 and root failures fail the whole call, never a successful partial failed section.
 
+*Amended by [#2182: Explore asks for the architecture build it needs](2182-explore-asks-for-the-build.md).*
+
 *Amended by [#2083: every MCP read starts the index](2083-every-read-starts-the-index.md): in a checkout without a head, the call starts the checkout, and with it the index.*
 
 Explore outgoing hints keep lexical eligibility/ranking/roles/proof verification, but use
@@ -380,6 +382,8 @@ admitted again rather than followed: a call pinned by `expectedBasis` to the old
 fails `revision_conflict`, and an unpinned call's `building` carries the basis of the head
 it was admitted at. This holds until the call's deadline: the final answer reserve shortens
 only the wait for the owner, never the re-admission.
+
+*Amended by [#2182: Explore asks for the architecture build it needs](2182-explore-asks-for-the-build.md).*
 
 A published core whose owner kept no app part (#1562: a failure the owner does not
 keep) gets its app part computed at first use from that core, as ordinary reads do, rather

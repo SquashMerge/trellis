@@ -622,6 +622,8 @@ async fn show_plain_targets_while_the_core_is_building() {
     );
     let (checkout, _release) = Checkout::held(temp, identity, topology).await;
     let runtime = checkout.runtime().await;
+    let (_reached, _build) =
+        crate::explore_catalog::hold_build(&runtime.browser_scheduler().unwrap());
     let clock = Arc::downgrade(&runtime);
     // Spends the wait for the owner, but not the answer reserve.
     runtime.set_mcp_building_gate_for_tests(Arc::new(move || {

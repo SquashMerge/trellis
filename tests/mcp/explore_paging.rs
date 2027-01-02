@@ -105,6 +105,7 @@ async fn explore_metrics_1775_byte_fit_and_failures() {
         "target":".","kind":"workspace","aspects":["metrics"]}));
     success(&native);
     assert_eq!(scheduler.architecture_builds_for_tests(), builds);
+    let (_reached, _build) = crate::explore_catalog::hold_build(&scheduler);
     let clock = std::sync::Arc::downgrade(&runtime);
     // Exhaust the publication wait while retaining the one-second answer reserve.
     runtime.set_mcp_building_gate_for_tests(std::sync::Arc::new(move || {

@@ -9,7 +9,7 @@ use crate::model::IndexPin;
 pub(crate) const RETRY_AFTER_MS: u64 = 250;
 
 /// The read arrived while its core is still being computed. Retryable, never partial.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ArchitectureBuilding {
     pub pin: IndexPin,
     pub(crate) progress: Option<ArchitectureProgress>,
@@ -19,6 +19,13 @@ pub struct ArchitectureBuilding {
     /// #1376 part 2: the digest of the proposal being built over `pin`, when the read waits
     /// for a proposal's core rather than the revision's own.
     pub(crate) proposal: Option<String>,
+    /// How many reads of the head and its rules had begun before the Explore read that found
+    /// the core missing (#2182): only a later one proves that they are replaced. `None` when
+    /// they are replaced already; other tools do not use it.
+    pub(crate) since: Option<u64>,
+    /// The import mappings of an Explore read that uses no rules part (#2182): any core built
+    /// through them answers it.
+    pub(crate) mappings: Option<Vec<crate::architecture_inputs::SpecifierMapping>>,
 }
 
 /// An owned [`CoreRules`].

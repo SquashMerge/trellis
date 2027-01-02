@@ -64,6 +64,8 @@ availability, and watcher health is runtime-sampled. Partial follows describe's
 existing native and semantic coverage/pending policy. There is no completeness
 claim. `paths` does not scope declaration.
 
+*Amended by [#2182: Explore asks for the architecture build it needs](2182-explore-asks-for-the-build.md).*
+
 Only app/no-app rows consume `limit` (default 20, 1–50), cursor and total.
 Offset equal to total repeats the fixed prefix with no pageable rows or
 continuation; past total is `range_too_large`. Fixed rows and metadata are

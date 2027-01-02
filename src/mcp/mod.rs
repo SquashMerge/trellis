@@ -582,6 +582,10 @@ fn evidence_read(
     query: Option<&str>,
     published_only: bool,
     startup_progress: bool,
+    reread: &dyn Fn(
+        &crate::daemon::registry::CheckoutRuntime,
+        Option<crate::http::architecture::ArchitectureBuilding>,
+    ),
     read: &EvidenceToolReadFn<'_>,
 ) -> anyhow::Result<(serde_json::Value, bool)> {
     let _profile = query.map(|_| crate::search_model::SearchPhaseTimer::start("search_total"));
@@ -713,10 +717,7 @@ fn evidence_read(
             // W8: a rejected store reports no basis; every other failure reports
             // the admitted snapshot's.
             if envelope.get("error").is_some() && envelope["error"]["code"] != "store_unavailable" {
-                envelope["error"]["currentBasis"] = serde_json::json!({
-                    "indexGeneration": pin.index_generation.to_string(),
-                    "indexRevision": pin.index_revision
-                });
+                envelope["error"]["currentBasis"] = basis_json(pin);
             }
             #[cfg(feature = "test-support")]
             let envelope = response.finish(envelope).inspect_err(|error| {
@@ -731,9 +732,26 @@ fn evidence_read(
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 continue;
             }
-            Err(error) => error.downcast::<crate::http::architecture::ArchitectureBuilding>()?,
-            answer => return answer,
+            Err(error) if error.is::<crate::http::architecture::ArchitectureBuilding>() => {
+                error.downcast::<crate::http::architecture::ArchitectureBuilding>()?
+            }
+            answer => {
+                let code = match &answer {
+                    Ok((envelope, _)) => envelope["error"]["code"].as_str().unwrap_or_default(),
+                    Err(error) => evidence_failure_code(error),
+                };
+                // A read that its deadline stopped is not finished.
+                if code != "deadline_exceeded" {
+                    reread(&runtime, None);
+                }
+                return answer;
+            }
         };
+        // The head or its rules file is another one since (#2182): read again.
+        if published_only && building.since.is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            continue;
+        }
         // The core is still building. The read has ended, so this wait holds nothing; the
         // next attempt answers from what the owner published.
         #[cfg(feature = "test-support")]
@@ -743,25 +761,39 @@ fn evidence_read(
                 .saturating_duration_since(runtime.mcp_clock_now())
                 .saturating_sub(ARCHITECTURE_ANSWER_TIME)
         };
+        // #1252: answered from the owner's state, with the admitted read's basis. Another
+        // admitted read could outlast the deadline on a loaded host or behind a publication's
+        // COMMIT, also once the head moved during the wait (#1329).
+        let still_building = |basis: crate::model::IndexPin, still| {
+            let mut envelope = architecture::failure(id, &anyhow::Error::new(still));
+            envelope["error"]["currentBasis"] = basis_json(basis);
+            envelope
+        };
+        let mut check = || {
+            anyhow::ensure!(!cancelled(), "cancelled");
+            Ok(())
+        };
+        if published_only {
+            reread(&runtime, None);
+            match runtime.explore_architecture_wait(&building, left(), &mut check) {
+                // #1584: explore answers only from a published core matching its admitted read,
+                // so a moved head is always admitted again, even inside the answer reserve (the
+                // reserve bounds waiting only; the outer loop owns the real deadline): a call
+                // pinned to the old basis then fails `revision_conflict`, and an unpinned one
+                // answers for the new head with its own basis. What it answers when that read
+                // is not finished at the deadline is `Reread::overdue` (#2182).
+                Ok(None) => reread(&runtime, Some(building)),
+                Ok(Some(still)) => return Ok((still_building(still.pin, still), last_sampled)),
+                // As the read answers the same failure.
+                Err(error) => return Ok((explore::failed(id, error)?, last_sampled)),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            continue;
+        }
         let basis = building.pin;
         let mut waiting = building;
         let still = loop {
-            let mut check = || {
-                anyhow::ensure!(!cancelled(), "cancelled");
-                Ok(())
-            };
-            let still = if published_only {
-                runtime.explore_architecture_still_building(&waiting, left(), &mut check)
-            } else {
-                runtime.architecture_still_building(&waiting, left(), &mut check)
-            };
-            match still {
-                // #1584: explore answers only from a published core matching its admitted
-                // read, so a moved head is always admitted again, even inside the answer
-                // reserve (the reserve bounds waiting only; the outer loop owns the real
-                // deadline): a call pinned to the old basis then fails `revision_conflict`,
-                // and an unpinned one answers for the new head with its own basis.
-                Some(moved) if published_only && moved.pin != waiting.pin => break None,
+            match runtime.architecture_still_building(&waiting, left(), &mut check) {
                 // #1329: the owner passed the pin (the head moved) and builds the new head.
                 // Wait for that one while time remains: a read admitted now would only find
                 // it building too.
@@ -770,22 +802,17 @@ fn evidence_read(
             }
         };
         match still {
-            // #1252: answered from the owner's state, with the admitted read's basis. Another
-            // admitted read could outlast the deadline on a loaded host or behind a
-            // publication's COMMIT, also once the head moved during the wait (#1329).
-            Some(still) => {
-                // Explore's basis is the building state's own, so progress and basis agree.
-                let basis = if published_only { still.pin } else { basis };
-                let mut envelope = architecture::failure(id, &anyhow::Error::new(still));
-                envelope["error"]["currentBasis"] = serde_json::json!({
-                    "indexGeneration": basis.index_generation.to_string(),
-                    "indexRevision": basis.index_revision
-                });
-                return Ok((envelope, last_sampled));
-            }
+            Some(still) => return Ok((still_building(basis, still), last_sampled)),
             None => std::thread::sleep(std::time::Duration::from_millis(1)),
         }
     }
+}
+
+fn basis_json(pin: crate::model::IndexPin) -> serde_json::Value {
+    serde_json::json!({
+        "indexGeneration": pin.index_generation.to_string(),
+        "indexRevision": pin.index_revision
+    })
 }
 
 /// Every admitted tool call has this work deadline; describe reports it as
@@ -1083,6 +1110,71 @@ enum Finals {
 /// The answering root and `catchingUp`, once read admission sampled it.
 type Resolved = std::sync::Arc<std::sync::Mutex<Option<(std::path::PathBuf, bool)>>>;
 
+/// An Explore or show call that waited for an architecture core and is being read again
+/// (#2182): what its answer at the deadline can come from. Kept only while that read goes on.
+struct Reread {
+    scheduler: std::sync::Arc<crate::http::DaemonState>,
+    waited: crate::http::architecture::ArchitectureBuilding,
+    arguments: serde_json::Map<String, serde_json::Value>,
+    /// A selected checkout and its common Git directories, compared again at the send.
+    selected: Option<(
+        crate::daemon::registry::SelectedCheckout,
+        std::sync::Arc<crate::daemon::registry::CommonDirs>,
+    )>,
+}
+
+type Rereading = std::sync::Arc<std::sync::Mutex<Option<Reread>>>;
+
+impl Reread {
+    /// The answer in place of `deadline_exceeded`, from what the architecture owner already
+    /// observed. `None` when that does not settle it. Nothing here waits.
+    fn overdue(
+        &self,
+        name: &str,
+        id: &serde_json::Value,
+        launch: &OpenedWorkspace,
+    ) -> Option<serde_json::Value> {
+        use crate::http::architecture::{Overdue, RulesFile};
+        let same_checkout = match &self.selected {
+            Some((witness, dirs)) => witness.verify_at_send(dirs).is_ok(),
+            None => launch.check().is_ok(),
+        };
+        if !same_checkout {
+            return None;
+        }
+        let explores = name == explore::NAME;
+        let mut ruled = false;
+        let expected = validated_expected_basis(&self.arguments);
+        let need = |rules: RulesFile<'_>| {
+            ruled = matches!(rules, RulesFile::Hash(_));
+            explore::core_need(&self.arguments, rules)
+        };
+        let overdue = self
+            .scheduler
+            .architecture_overdue(&self.waited, expected, need)?;
+        let (mut envelope, pin) = match overdue {
+            Overdue::Moved(pin) if !explores => {
+                return Some(show_target::stale(id, &self.arguments, pin));
+            }
+            Overdue::Moved(pin) => {
+                let error = anyhow::anyhow!(explore::REVISION_CONFLICT);
+                let code = evidence_failure_code(&error);
+                (tools::failure_for(id, code, &error), pin)
+            }
+            Overdue::Building(building) => {
+                let pin = building.pin;
+                let mut envelope = architecture::failure(id, &anyhow::Error::new(building));
+                if explores {
+                    explore::name_waiting(&mut envelope, &self.arguments, ruled);
+                }
+                (envelope, pin)
+            }
+        };
+        envelope["error"]["currentBasis"] = basis_json(pin);
+        Some(envelope)
+    }
+}
+
 struct InFlight {
     id: serde_json::Value,
     name: String,
@@ -1091,6 +1183,7 @@ struct InFlight {
     deadline: std::time::Instant,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     resolved: Resolved,
+    rereading: Rereading,
     attempted: serde_json::Value,
     /// Whether `paths` would narrow this question (#2143).
     narrows: bool,
@@ -1126,6 +1219,7 @@ struct CallContext {
     deadline: std::time::Instant,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     resolved: Resolved,
+    rereading: Rereading,
 }
 
 fn commit_selection(
@@ -1249,6 +1343,7 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
         deadline,
         cancel,
         resolved,
+        rereading,
     } = ctx;
     phase_hook("call_worker")?;
     let selection = arguments
@@ -1338,6 +1433,38 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 let publish = |sampled: bool| {
                     *resolved.lock().unwrap() = Some((root.to_owned(), sampled));
                 };
+                let common_dirs = std::cell::OnceCell::new();
+                let reread = |runtime: &crate::daemon::registry::CheckoutRuntime, waited| {
+                    let Some(waited) = waited else {
+                        *rereading.lock().unwrap() = None;
+                        return;
+                    };
+                    let selected = match &selected {
+                        Some(witness) => {
+                            let by = workspace.helper_deadline(deadline);
+                            let dirs = common_dirs.get_or_init(|| {
+                                witness
+                                    .common_dirs_by(Some(by))
+                                    .ok()
+                                    .map(std::sync::Arc::new)
+                            });
+                            let Some(dirs) = dirs else {
+                                return;
+                            };
+                            Some((witness.clone(), dirs.clone()))
+                        }
+                        None => None,
+                    };
+                    if let (Some(args), Ok(scheduler)) = (args, runtime.browser_scheduler()) {
+                        let armed = Reread {
+                            scheduler,
+                            waited,
+                            arguments: args.clone(),
+                            selected,
+                        };
+                        *rereading.lock().unwrap() = Some(armed);
+                    }
+                };
                 match evidence_read(
                     registry,
                     key,
@@ -1357,6 +1484,7 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                     explores,
                     // The prompt's protocol error keeps its shape.
                     name != architecture::PROMPT_NAME,
+                    &reread,
                     &*tool_read,
                 ) {
                     Ok((found, sampled)) => {
@@ -2265,7 +2393,7 @@ impl<W: std::io::Write> Connection<W> {
             // The show recorded with this answer, only if the answer stays this success.
             let mut record = None;
             let result = if self.workspace.clock_now() >= call.deadline {
-                deadline_answer(&call)
+                deadline_answer(&call, &self.workspace)
             } else if let Some(gate) = gate {
                 phase_hook("selected_call_send")?;
                 match gate.witness.verify_at_send(&gate.dirs) {
@@ -2353,9 +2481,11 @@ impl<W: std::io::Write> Connection<W> {
         expired.sort_unstable();
         for token in expired {
             let call = self.in_flight.remove(&token).expect("expired call");
+            // Decided while the call still counts as running (#2182).
+            let response =
+                architecture::response(&call.id, deadline_answer(&call, &self.workspace));
             call.cancel
                 .store(true, std::sync::atomic::Ordering::Release);
-            let response = architecture::response(&call.id, deadline_answer(&call));
             if let Some(value) = self
                 .session
                 .prepare(token, response)
@@ -2465,6 +2595,7 @@ impl<W: std::io::Write> Connection<W> {
         }
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let resolved: Resolved = Default::default();
+        let rereading: Rereading = Default::default();
         let narrows = explore::paths_would_narrow(&call.name, call.arguments.as_ref());
         let context = CallContext {
             workspace: self.workspace.clone(),
@@ -2477,6 +2608,7 @@ impl<W: std::io::Write> Connection<W> {
             deadline,
             cancel: cancel.clone(),
             resolved: resolved.clone(),
+            rereading: rereading.clone(),
         };
         let done = self.sender.clone();
         let token = call.token;
@@ -2515,6 +2647,7 @@ impl<W: std::io::Write> Connection<W> {
                 deadline,
                 cancel,
                 resolved,
+                rereading,
                 attempted: call.attempted,
                 narrows,
                 _slot: slot,
@@ -2780,15 +2913,26 @@ impl<W: std::io::Write> Connection<W> {
 
 /// A call's `deadline_exceeded` answer, in the resolved shape once read admission sampled
 /// its root. It can't tell a long read from an index that stayed busy, or from a call that had
-/// nothing to read, so it names `paths` for all of them (#2143).
-fn deadline_answer(call: &InFlight) -> serde_json::Value {
+/// nothing to read, so it names `paths` for all of them (#2143). The read that follows a wait
+/// for an architecture core can have another answer (`Reread::overdue`).
+fn deadline_answer(call: &InFlight, launch: &OpenedWorkspace) -> serde_json::Value {
+    // The worker may be changing it: then the read is not what this call waits for.
+    let reread = call
+        .rereading
+        .try_lock()
+        .ok()
+        .and_then(|mut reread| reread.take());
+    let overdue = reread.and_then(|reread| reread.overdue(&call.name, &call.id, launch));
     let envelope = match &*call.resolved.lock().unwrap() {
         Some((root, catching_up)) => {
-            let mut failure = tools::failure(&call.id, "deadline_exceeded");
-            if call.narrows {
-                explore::name_paths(&mut failure);
-            }
-            tools::attributed_root(failure, root, *catching_up)
+            let answer = overdue.unwrap_or_else(|| {
+                let mut failure = tools::failure(&call.id, "deadline_exceeded");
+                if call.narrows {
+                    explore::name_paths(&mut failure);
+                }
+                failure
+            });
+            tools::attributed_root(answer, root, *catching_up)
         }
         None => tools::admission_failure(&call.id, admission::Failure::Deadline, &call.attempted),
     };

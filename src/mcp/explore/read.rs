@@ -7,6 +7,7 @@ use crate::architecture_read::{
 };
 use crate::daemon::registry::{CheckoutEvidence, CheckoutRuntime};
 use crate::graph_query::GraphDirection;
+use crate::http::architecture::{CoreNeed, RulesFile};
 use crate::mcp::{architecture, readers::ReadCx};
 use crate::native_records::DocumentKey;
 use crate::store::mcp_read::{
@@ -535,6 +536,77 @@ pub(super) fn waits_for_core(kind: &str, literal: &str, aspect: &str, ruled: boo
     }
 }
 
+/// Whether a call reads the core before it resolves `literal`, with or without a rules file.
+/// Without a kind, a declaration may still be answered without it (#2134).
+fn needs_core(
+    kind: Option<&str>,
+    literal: &str,
+    aspects: Option<&Vec<Value>>,
+    ruled: bool,
+) -> bool {
+    match (kind, aspects) {
+        // A directory's `structure` takes the core itself, whatever its rules file says.
+        (Some(kind), Some(aspects)) => aspects.iter().filter_map(Value::as_str).any(|aspect| {
+            !(kind == "directory" && aspect == "structure")
+                && waits_for_core(kind, literal, aspect, ruled)
+        }),
+        (Some("symbol"), None) => rust_module_path(literal).is_some(),
+        _ => true,
+    }
+}
+
+/// The core a call of Explore or show needs under `rules`, as far as its arguments tell (#2182).
+/// A file counts as still indexed. Explore's read and its answer at the deadline both go by it.
+pub(in crate::mcp) fn core_need(
+    args: &serde_json::Map<String, Value>,
+    rules: RulesFile<'_>,
+) -> CoreNeed {
+    let Some(literal) = args.get("target").and_then(Value::as_str) else {
+        return CoreNeed::No;
+    };
+    let aspects = args.get("aspects").and_then(Value::as_array);
+    let ruled = !matches!(rules, RulesFile::Missing);
+    let instance = args.get("instance");
+    let kind = match args.get("kind").and_then(Value::as_str) {
+        Some("endpoint") => Some("endpoint"),
+        // Without that kind, an instance is a rule's (#1705).
+        _ if instance.is_some() => Some("rule"),
+        kind => kind,
+    };
+    let needed = needs_core(kind, literal, aspects, ruled);
+    match kind {
+        // A directory's `structure` reads no rules, also when their file does not load (#1783).
+        Some("directory")
+            if !needed
+                && aspects.is_some_and(|aspects| aspects.iter().any(|a| a == "structure")) =>
+        {
+            CoreNeed::Mapped
+        }
+        _ if !needed || matches!(rules, RulesFile::Broken) => CoreNeed::No,
+        // The overview waits for nothing.
+        Some("workspace") if aspects.is_none() => CoreNeed::No,
+        // The read fails with `rules_not_found` (#1940).
+        Some("rule") if !ruled && (instance.is_some() || BUILT_IN_RULES.contains(&literal)) => {
+            CoreNeed::No
+        }
+        // An instance of another rules file is a conflict.
+        Some("endpoint")
+            if instance.is_some_and(|route| {
+                let hash = match rules {
+                    RulesFile::Hash(hash) => Some(hash),
+                    _ => None,
+                };
+                route["configuration"]["contentHash"].as_str() != hash
+            }) =>
+        {
+            CoreNeed::No
+        }
+        // The name of a declaration can be answered without the core (#2134).
+        None if !needs_core(Some("symbol"), literal, aspects, ruled) => CoreNeed::Unknown,
+        _ => CoreNeed::Exact,
+    }
+}
+
 /// Whether `literal`, which names a declaration, may name something else too (#2134), judged
 /// without the core: a file or directory, an endpoint, an app or a layer. What cannot be judged,
 /// a work bound or rules that do not fit the checkout, may: the build reports it.
@@ -720,16 +792,7 @@ pub(super) fn attempt(
     if kind == Some("file") && !documents.iter().any(|document| document.path == literal) {
         return prospective_attempt(cx, args, response, sampled, pin, literal, check);
     }
-    let needs_core = |kind: Option<&str>, ruled: bool| match (kind, explicit) {
-        // A directory's `structure` takes the core itself, whatever its rules file says.
-        (Some(kind), Some(aspects)) => aspects.iter().filter_map(Value::as_str).any(|aspect| {
-            !(kind == "directory" && aspect == "structure")
-                && waits_for_core(kind, literal, aspect, ruled)
-        }),
-        (Some("symbol"), None) => rust_module_path(literal).is_some(),
-        _ => true,
-    };
-    let strict = needs_core(kind, true)
+    let strict = needs_core(kind, literal, explicit, true)
         || explicit.is_some_and(|aspects| aspects.iter().any(|aspect| aspect == "rules"));
     let configuration = response.capture_architecture_configuration(strict)?;
     let ruled = configuration.config().is_some();
@@ -739,8 +802,12 @@ pub(super) fn attempt(
     let explicit_rule =
         kind == Some("rule") && (instance.is_some() || names_rule(literal, &configuration));
     ensure!(ruled || !explicit_rule, "rules_not_found");
-    let core_needed = needs_core(kind, ruled);
-    let declaration = kind.is_none() && !needs_core(Some("symbol"), ruled);
+    let rules = configuration.config().map_or(RulesFile::Missing, |config| {
+        RulesFile::Hash(&config.content_hash)
+    });
+    let need = core_need(args, rules);
+    let core_needed = matches!(need, CoreNeed::Exact | CoreNeed::Unknown);
+    let declaration = need == CoreNeed::Unknown;
     let descriptor = configuration.descriptor();
     if let Some(route) = route {
         let hash = |configuration: &Value| configuration["contentHash"].clone();
@@ -757,7 +824,7 @@ pub(super) fn attempt(
         // A core can be published with a part that failed, so all this read needs of it is
         // read before a missing one is judged (#2134).
         let published = runtime
-            .explore_architecture_core(response, &configuration, check)
+            .explore_architecture_core(response, &configuration, false, check)
             .and_then(|core| {
                 let context =
                     ArchitectureContext::from_published(configuration.clone(), core, check)?;
@@ -2224,4 +2291,98 @@ fn reference_rows(
         ));
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::http::architecture::{
+        CoreNeed::{self, Exact, Mapped, No, Unknown},
+        RulesFile,
+    };
+    use serde_json::json;
+
+    /// #2182: what the arguments alone tell about the core, with a rules file, without one and
+    /// with one that does not load.
+    #[test]
+    fn the_core_a_question_needs_by_its_arguments() {
+        let route = json!({"configuration":{"contentHash":"now"}});
+        let other = json!({"configuration":{"contentHash":"before"}});
+        let unruled = json!({"configuration":null});
+        for (arguments, needs) in [
+            (
+                json!({"target":"src","kind":"directory"}),
+                [Exact, Exact, No],
+            ),
+            (
+                json!({"target":"src","kind":"directory","aspects":["rules"]}),
+                [Exact, No, No],
+            ),
+            (
+                json!({"target":"src","kind":"directory","aspects":["structure"]}),
+                [Mapped; 3],
+            ),
+            (
+                json!({"target":"src","kind":"directory","aspects":["structure","rules"]}),
+                [Exact, Mapped, No],
+            ),
+            (
+                json!({"target":"a.rs","kind":"file","aspects":["references"]}),
+                [Exact, Exact, No],
+            ),
+            (
+                json!({"target":"a.rs","kind":"file","aspects":["source"]}),
+                [No; 3],
+            ),
+            (json!({"target":".","kind":"workspace"}), [No; 3]),
+            (
+                json!({"target":".","kind":"workspace","aspects":["rules"]}),
+                [Exact, No, No],
+            ),
+            (
+                json!({"target":".","kind":"workspace","aspects":["structure"]}),
+                [Exact, Exact, No],
+            ),
+            (json!({"target":"web","kind":"app"}), [Exact, Exact, No]),
+            (
+                json!({"target":"deps/allowed","kind":"rule"}),
+                [Exact, Exact, No],
+            ),
+            (
+                json!({"target":super::BUILT_IN_RULES[0],"kind":"rule"}),
+                [Exact, No, No],
+            ),
+            (json!({"target":"any","instance":{}}), [Exact, No, No]),
+            (
+                json!({"target":"GET /a","kind":"endpoint"}),
+                [Exact, Exact, No],
+            ),
+            (
+                json!({"target":"GET /a","kind":"endpoint","instance":route}),
+                [Exact, No, No],
+            ),
+            (
+                json!({"target":"GET /a","kind":"endpoint","instance":other}),
+                [No; 3],
+            ),
+            (
+                json!({"target":"GET /a","kind":"endpoint","instance":unruled}),
+                [No, Exact, No],
+            ),
+            (json!({"target":"run"}), [Unknown, Unknown, No]),
+            (json!({"target":"run","kind":"symbol"}), [No; 3]),
+            (
+                json!({"target":"run","aspects":["endpoints"]}),
+                [Exact, Exact, No],
+            ),
+            (json!({"target":"outside::run"}), [Exact, Exact, No]),
+        ] {
+            let found: [CoreNeed; 3] = [
+                RulesFile::Hash("now"),
+                RulesFile::Missing,
+                RulesFile::Broken,
+            ]
+            .map(|rules| super::core_need(arguments.as_object().unwrap(), rules));
+            assert_eq!(found, needs, "{arguments}");
+        }
+    }
 }

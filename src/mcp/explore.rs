@@ -6,6 +6,7 @@ pub(super) use project::TEXT_PAGE_BYTES;
 mod read;
 mod short;
 mod structure;
+pub(super) use read::core_need;
 pub(super) use read::rust_module_path;
 pub(super) use read::showable;
 
@@ -59,6 +60,10 @@ pub enum Stage {
 #[cfg(feature = "test-support")]
 pub type TestHook = std::sync::Arc<dyn Fn(Stage) + Send + Sync>;
 
+/// A call's `expectedBasis` is not the head.
+pub(super) const REVISION_CONFLICT: &str =
+    "revision conflict: expected basis differs from admitted head";
+
 pub(super) fn reader<'a>(
     cx: super::readers::ReadCx<'a>,
     args: &'a serde_json::Map<String, Value>,
@@ -77,7 +82,7 @@ pub(super) fn reader<'a>(
         let pin = response.selected_pin(None)?;
         anyhow::ensure!(
             super::validated_expected_basis(args).is_none_or(|expected| expected == pin),
-            "revision conflict: expected basis differs from admitted head"
+            REVISION_CONFLICT
         );
         let answer = match read::attempt(
             cx,

@@ -153,11 +153,14 @@ async fn explore_workspace_1775_bounded_core() {
         .await
         .unwrap();
     let builds = scheduler.architecture_builds_for_tests();
-    let basis = checkout
+    let overview = checkout
         .session()
         .explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
-            "aspects":["declaration"]}))["basis"]
-        .clone();
+            "aspects":["declaration"]}));
+    // #2182: the build failed for good, so its apps are not `building`.
+    let apps = &section(&overview, "declaration")["meta"]["workspace"]["apps"];
+    assert_eq!(apps["state"], "unavailable", "{overview}");
+    let basis = overview["basis"].clone();
     let failed = checkout.session().explore(json!({"schemaVersion":1,
         "target":".","kind":"workspace","aspects":["rules"],"paths":["web/app.js"],
         "expectedBasis":basis,"limit":50}));
@@ -1063,62 +1066,49 @@ async fn explore_rules_instance_reads_only_the_captured_rules_file() {
     );
 }
 
-/// Review of #1710: with no published core for the captured rules file, an instance answers
-/// `building` as Explore's other routes do, and never asks the owner for a core.
+/// #2182: with no published core for the captured rules file, an instance asks the owner for it
+/// and answers from it.
 ///
 /// #1782: every worker step reads the live rules file and hints the owner when it changed
 /// (#798), so a step after the edit below would build a core no read asked for. The test
-/// holds the worker over the edit and the call: held, only a read can ask the owner for a
-/// core, so every counted owner turn is the call's.
+/// holds the worker over the edit and the call: held, only the call can ask for a core.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explore_rules_instance_never_requests_a_core() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+async fn explore_rules_instance_asks_for_its_core() {
     let rules = rules_text();
     let checkout = Checkout::with_files(&rules_files(&rules)).await;
     let mut session = checkout.session();
     let instance = first_instance(&mut session);
-    let runtime = checkout
-        .registry
-        .lock()
-        .await
-        .activate(&checkout.identity.root_key)
-        .unwrap();
+    let runtime = checkout.runtime().await;
     let scheduler = runtime.browser_scheduler().unwrap();
     // Taking the hold waits out the iteration in flight, which read the old file; a turn
     // that iteration hinted ends before the count starts. No await runs while it is held.
     let worker = scheduler.hold_worker_for_tests();
     scheduler.await_architecture_idle_for_tests();
-    let requests = std::sync::Arc::new(AtomicUsize::new(0));
-    let counted = requests.clone();
-    scheduler.set_architecture_hook_for_tests(std::sync::Arc::new(move |point| {
-        if matches!(
-            point,
-            "architecture_read_waiting"
-                | "architecture_step_started"
-                | "architecture_build_started"
-        ) {
-            counted.fetch_add(1, Ordering::AcqRel);
-        }
-    }));
-    // The file no published core was built for; with the worker held, nothing hints the owner.
+    let builds = scheduler.architecture_builds_for_tests();
     std::fs::write(
         checkout.identity.root.join(".trellis/rules.toml"),
         format!("{rules}\n[[rules]]\nid='extra'\nfor_each='any'\nforbid=[{{calls='any'}}]\n"),
     )
     .unwrap();
-    // A found-building attempt ends; spend the call's time so it answers at once.
-    let clock = runtime.clone();
-    runtime.set_mcp_building_gate_for_tests(std::sync::Arc::new(move || {
-        clock.advance_mcp_clock_for_tests(std::time::Duration::from_secs(3600));
-    }));
+    // `source` needs no core, so it asks for none.
+    let source = explore(
+        &mut session,
+        json!({"schemaVersion":1,"target":"src/lib.rs","kind":"file","aspects":["source"]}),
+    );
+    success(&source);
+    // Nor does a declaration that answers without it (#2134).
+    success(&explore(
+        &mut session,
+        json!({"schemaVersion":1,"target":"src/lib.rs::caller"}),
+    ));
+    scheduler.await_architecture_idle_for_tests();
+    assert_eq!(scheduler.architecture_builds_for_tests(), builds);
     let answer = explore(
         &mut session,
         json!({"schemaVersion":1,"target":"no-calls","instance":instance}),
     );
-    assert_eq!(answer["error"]["code"], "building", "{answer}");
-    assert_eq!(answer["error"]["retryable"], true, "{answer}");
-    // A turn the call asked for is due by now, and ends before the count is read.
+    success(&answer);
     scheduler.await_architecture_idle_for_tests();
-    assert_eq!(requests.load(Ordering::Acquire), 0);
+    assert_eq!(scheduler.architecture_builds_for_tests(), builds + 1);
     drop(worker);
 }
