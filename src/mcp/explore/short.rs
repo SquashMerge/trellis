@@ -134,9 +134,18 @@ pub(super) fn finish(envelope: &mut Value) {
             .filter(|entry| unrequested(entry))
             .map(|entry| entry["aspect"].clone())
             .collect();
+        // #2183: the entries of a large folder that have a note have the same one.
+        let note = omitted
+            .iter()
+            .find_map(|entry| entry.get("note").filter(|_| unrequested(entry)))
+            .cloned();
         omitted.retain(|entry| !unrequested(entry));
         if !aspects.is_empty() {
-            omitted.push(json!({"reason":"not_requested","aspects":aspects}));
+            let mut entry = json!({"reason":"not_requested","aspects":aspects});
+            if let Some(note) = note {
+                entry["note"] = note;
+            }
+            omitted.push(entry);
         }
     }
     // Its lookup key names one of these; another kind's identity says which one it is. A path

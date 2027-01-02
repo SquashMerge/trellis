@@ -293,6 +293,10 @@ pub fn applicable(kind: &str, aspect: &str, handler: bool) -> bool {
     }
 }
 
+/// #2183: a directory question without `aspects` that selects more files than this answers with
+/// `declaration` alone.
+pub(super) const LARGE_FOLDER_FILES: usize = 200;
+
 pub fn defaults(kind: &str, callable: bool) -> &'static [&'static str] {
     match kind {
         "symbol" if callable => &["declaration", "callers", "callees"],
