@@ -1,9 +1,9 @@
 # Amendment (#2183): a large folder answers with `declaration` unless aspects are named
 
 - **Issue:** [#2183](https://github.com/SquashMerge/trellis/issues/2183)
-- **Owner ruling:** pending
+- **Owner ruling:** "Yes" to this text (owner, 2027-01-02), version r4, SHA-256 `8d296a0fc991f938481929b7c00a0464037b161c960800b5be6f38fe9a6102e0` with the header it had then
 - **Date:** 2027-01-02
-- **Ratification:** proposed, for the owner
+- **Ratification:** ratified under the owner's ruling above
 - **Amends:** [#1584 applicability and defaults](1584-explore.md#applicability-and-defaults), [#1584 closed output and rows](1584-explore.md#closed-output-and-rows), [#1852 metadata](1852-short-compact-answers.md#metadata)
 
 ## The default sections of a large folder

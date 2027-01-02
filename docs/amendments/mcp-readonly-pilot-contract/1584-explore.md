@@ -102,7 +102,7 @@ Defaults: function/method symbols declaration/callers/callees; other symbols dec
 files/directories declaration/references/rules; layers/apps rules; endpoints endpoints.
 Expand once after resolution. Explicit calls on nonfunctions retain native reader semantics.
 
-*Proposed amendment [#2183: a large folder answers with `declaration` unless aspects are named](2183-large-folders.md).*
+*Amended by [#2183: a large folder answers with `declaration` unless aspects are named](2183-large-folders.md).*
 
 *Proposed amendment [#1744: metrics applicability, with unchanged defaults](1744-explore-metrics.md#input-and-population).*
 
@@ -135,7 +135,7 @@ omitted:Omission[],page:Page}`.
 Omission variants are `{aspect,reason:"not_requested"}`, `{aspect,reason:"not_applicable"}`,
 `{aspect,reason:"over_budget",offset:UInt,count:UInt}`, `{aspect,reason:"building"}`.
 *Amended by [#1940: a missing rules file is an answer](1940-missing-rules-file.md): `{aspect:"rules",reason:"rules_not_found"}`.*
-*Proposed amendment [#2183: a large folder answers with `declaration` unless aspects are named](2183-large-folders.md).*
+*Amended by [#2183: a large folder answers with `declaration` unless aspects are named](2183-large-folders.md).*
 *Amended by [#2172: `references` of a symbol answers with its `callers` list](2172-references-of-a-symbol.md).*
 Building is reserved vocabulary, never a way to hide an attempted failed read.
 Over-budget offset equals section nextOffset and count equals total minus offset.
