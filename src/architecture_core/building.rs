@@ -23,6 +23,9 @@ pub struct ArchitectureBuilding {
     /// the core missing (#2182): only a later one proves that they are replaced. `None` when
     /// they are replaced already; other tools do not use it.
     pub(crate) since: Option<u64>,
+    /// The import mappings of an Explore read that uses no rules part (#2182): any core built
+    /// through them answers it.
+    pub(crate) mappings: Option<Vec<crate::architecture_inputs::SpecifierMapping>>,
 }
 
 /// An owned [`CoreRules`].

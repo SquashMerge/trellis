@@ -461,6 +461,7 @@ impl ArchitectureContext {
             .into(),
             proposal: None,
             since: None,
+            mappings: None,
         }
         .into()
     }

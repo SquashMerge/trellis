@@ -1828,6 +1828,7 @@ mod tests {
             rules: crate::http::architecture::CoreRules::Exactly(None).into(),
             proposal: None,
             since: None,
+            mappings: None,
         }
     }
 

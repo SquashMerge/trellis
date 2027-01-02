@@ -162,6 +162,37 @@ async fn every_question_that_needs_the_build_asks_for_it_first() {
     }
 }
 
+/// The owner's turn ends without a result while the call waits for it. The first call to see that
+/// is told to retry, as one that finds the failure published is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wait_that_fails_can_be_retried() {
+    for (tool, arguments) in [
+        ("trellis_explore", references_of("directory", "src")),
+        (
+            "trellis_show",
+            json!({"schemaVersion":1,"target":"outside::outside"}),
+        ),
+    ] {
+        let (checkout, _release) = unbuilt().await;
+        let runtime = checkout.runtime().await;
+        let scheduler = runtime.browser_scheduler().unwrap();
+        scheduler.set_architecture_hook_for_tests(Arc::new(|point| {
+            assert_ne!(point, "architecture_step_admitted", "a test's panic");
+        }));
+        let mut session = checkout.paused_session().await;
+        let answer = session.ask(tool, arguments.clone());
+        assert_eq!(answer["error"]["code"], "store_unavailable", "{answer}");
+        assert_eq!(answer["error"]["retryable"], true, "{answer}");
+        assert_eq!(
+            answer["error"]["message"],
+            "The architecture build failed and will be tried again; retry later"
+        );
+        scheduler.set_architecture_hook_for_tests(Arc::new(|_| {}));
+        let answer = session.ask(tool, arguments);
+        assert!(answer.get("error").is_none(), "{answer}");
+    }
+}
+
 /// The rules file is edited, and the owner builds for it, between the overview's capture of the
 /// old one and its lookup: the overview reads again instead of reporting a build that is not
 /// coming.
@@ -453,6 +484,42 @@ async fn a_change_during_the_stuck_second_read_answers_its_build() {
         assert_eq!(answer["error"]["currentBasis"], after, "{answer}");
         assert!(answer["error"]["progress"].is_object(), "{answer}");
     }
+}
+
+/// The second read has finished, but its answer is sent too late. The rules changed in between:
+/// that read needed no build of them, so the call is `deadline_exceeded`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_answer_of_a_finished_read_asks_for_nothing() {
+    let (checkout, _release) = unbuilt().await;
+    let runtime = checkout.runtime().await;
+    let scheduler = runtime.browser_scheduler().unwrap();
+    let (waiting, waits) = std::sync::mpsc::channel();
+    scheduler.set_architecture_hook_for_tests(Arc::new(move |point| {
+        if point == "architecture_published_waiting" {
+            let _ = waiting.send(());
+        }
+    }));
+    let mut hooks = crate::mcp_protocol::paused_clock_hooks(&runtime);
+    let (owner, clock) = (scheduler.clone(), runtime.clone());
+    let rules = checkout.identity.root.join(".trellis/rules.toml");
+    hooks.send_decision = Some(Arc::new(move |_| {
+        let (entered, reached) = std::sync::mpsc::channel();
+        owner.set_architecture_hook_for_tests(Arc::new(move |point| {
+            if point == "architecture_build_started" {
+                let _ = entered.send(());
+            }
+        }));
+        std::fs::write(&rules, RULES.replace("app", "other")).unwrap();
+        owner.architecture_hint();
+        reached
+            .recv_timeout(trellis::testing::HANG_BACKSTOP)
+            .unwrap();
+        clock.advance_mcp_clock_for_tests(trellis::mcp::CALL_DEADLINE);
+    }));
+    let mut session = checkout.hooked(hooks);
+    let answer = session.explore(references_of("directory", "src"));
+    waits.try_recv().expect("the call waited for the build");
+    assert_eq!(answer["error"]["code"], "deadline_exceeded", "{answer}");
 }
 
 /// What only the read can settle stays `deadline_exceeded`: a build that has finished, an

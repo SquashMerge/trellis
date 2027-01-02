@@ -52,6 +52,7 @@ enum Outcome {
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct Slot {
     queued: Option<Arc<ProposalRequest>>,
     running: Option<(ProposalKey, Option<ArchitectureProgress>)>,
@@ -112,6 +113,7 @@ impl ProposalKey {
             rules: CoreRules::Exactly(self.rules_hash.as_deref()).into(),
             proposal: Some(self.digest.clone()),
             since: None,
+            mappings: None,
         }
     }
 }
@@ -290,8 +292,9 @@ impl DaemonState {
             Err(error) if cancelled(&error) => requeue(&mut state),
             Err(error) if contention(&error) => {
                 requeue(&mut state);
+                state.retry_later(|_| ());
                 drop(state);
-                owner.retry_later(|_| ());
+                owner.changed.notify_all();
                 return;
             }
             Err(error) => {

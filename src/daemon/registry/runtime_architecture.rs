@@ -97,7 +97,7 @@ impl CheckoutRuntime {
             .and_then(|descriptor| descriptor["contentHash"].as_str());
         self.resources()?.scheduler.architecture_published(
             pin,
-            crate::http::architecture::CoreRules::Exactly(hash),
+            (crate::http::architecture::CoreRules::Exactly(hash), None),
             response.architecture_reads,
             ask,
             check,
@@ -122,13 +122,16 @@ impl CheckoutRuntime {
             "store_unavailable: architecture admission mismatch"
         );
         let config = configuration.config();
-        let core = self.resources()?.scheduler.architecture_published_mapped(
+        let hash = config.map(|config| config.content_hash.as_str());
+        let mappings = config.map_or(&[][..], crate::rules::Config::specifiers);
+        let core = self.resources()?.scheduler.architecture_published(
             pin,
-            config.map_or(&[][..], crate::rules::Config::specifiers),
-            crate::http::architecture::CoreRules::Exactly(
-                config.map(|config| config.content_hash.as_str()),
+            (
+                crate::http::architecture::CoreRules::Exactly(hash),
+                Some(mappings),
             ),
             response.architecture_reads,
+            false,
             check,
         )?;
         crate::architecture_read::structure_references(&core, response, configuration, files, check)
@@ -143,7 +146,12 @@ impl CheckoutRuntime {
         wait: Duration,
         check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
     ) -> anyhow::Result<Option<crate::http::architecture::ArchitectureBuilding>> {
-        let scheduler = self.resources()?.scheduler.clone();
+        // A released checkout is the next read's to report.
+        let Ok(resources) = self.resources() else {
+            return Ok(None);
+        };
+        let scheduler = resources.scheduler.clone();
+        drop(resources);
         scheduler.architecture_explore_wait(building, wait, check)
     }
 
@@ -1248,6 +1256,7 @@ mod workspace_inventory_tests {
             rules: http::architecture::CoreRules::Exactly(None).into(),
             proposal: None,
             since: None,
+            mappings: None,
         };
         assert_eq!(
             passive_apps(Err(building.into())).unwrap()["state"],
