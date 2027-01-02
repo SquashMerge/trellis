@@ -1687,6 +1687,19 @@ fn a_macro_shadowed_in_another_spelling_keeps_its_string() {
         target_completeness(&[("src/lib.rs", "pub fn target() {}\n"), ("src/a.rs", caller)]);
     assert_eq!(completeness["status"], "gaps", "{completeness}");
     assert!(completeness.get("callsInText").is_none(), "{completeness}");
+    // U+212A is another spelling of `K`; the macro is harmless, and the string is still kept.
+    for (defined, called) in [("\u{212a}EEP", "KEEP"), ("KEEP", "\u{212a}EEP")] {
+        let caller = format!(
+            "macro_rules! {defined} {{ ($s:literal) => {{ $s }}; }}\n\
+             pub fn caller() {{ let _ = {called}!(\"target\"); }}\n"
+        );
+        let completeness = target_completeness(&[
+            ("src/lib.rs", "pub fn target() {}\n"),
+            ("src/a.rs", &caller),
+        ]);
+        assert_eq!(completeness["status"], "listed", "{completeness}");
+        assert!(completeness.get("callsInText").is_none(), "{completeness}");
+    }
 }
 
 /// #2154: an answer over one file reads only that file's calls; one over many reads those of

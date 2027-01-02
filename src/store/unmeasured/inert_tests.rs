@@ -306,6 +306,23 @@ fn definitions_that_could_change_a_literal_are_not_inert() {
             "\u{e9}cho!(\"piece\")",
         ),
         (
+            "macro_rules! \u{212a}EEP { ($s:literal) => { $s }; }\n",
+            "KEEP!(\"piece\")",
+        ),
+        (
+            "macro_rules! KEEP { ($s:literal) => { $s }; }\n",
+            "\u{212a}EEP!(\"piece\")",
+        ),
+        // One such definition is enough, before or after an ASCII one.
+        (
+            "macro_rules! \u{212a}EEP { ($s:literal) => { $s }; }\nmacro_rules! KEEP { ($s:literal) => { $s }; }\n",
+            "KEEP!(\"piece\")",
+        ),
+        (
+            "macro_rules! KEEP { ($s:literal) => { $s }; }\nmacro_rules! \u{212a}EEP { ($s:literal) => { $s }; }\n",
+            "KEEP!(\"piece\")",
+        ),
+        (
             "macro_rules! \u{e9}cho { ($s:literal) => { $s }; }\nmacro_rules! m { ($s:literal) => { \u{e9}cho!($s) }; }\n",
             "m!(\"piece\")",
         ),
