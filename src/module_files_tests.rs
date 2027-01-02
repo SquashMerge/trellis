@@ -14,6 +14,19 @@ fn with_look_hook<T>(hook: impl FnMut(&str) + 'static, run: impl FnOnce() -> T) 
     run()
 }
 
+/// Runs `hook` for each name that a folder lists; where it says true, the look misses the name.
+fn with_list_hook<T>(hook: impl FnMut(&str) -> bool + 'static, run: impl FnOnce() -> T) -> T {
+    LIST_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LIST_HOOK.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    let _reset = Reset;
+    run()
+}
+
 fn source(path: &str, text: &str, language: &str) -> SourceFile {
     SourceFile {
         path: path.into(),
@@ -324,7 +337,7 @@ fn a_folder_replaced_by_a_link_is_not_followed() {
     assert!(!opened.borrow().contains(&"src/a/x".to_owned()));
 }
 
-/// A folder that can't be read says nothing of what is in it.
+/// A folder that can't be read says nothing of what is in it, also if only its names can.
 #[test]
 fn a_folder_that_cannot_be_read_is_unclear() {
     use std::os::unix::fs::PermissionsExt;
@@ -347,6 +360,7 @@ fn a_folder_that_cannot_be_read_is_unclear() {
         std::fs::read_dir(&folder).is_err()
     };
     assert_eq!(result(0o000), denied.then_some(0));
+    assert_eq!(result(0o400), denied.then_some(0));
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
@@ -620,11 +634,75 @@ fn a_limit_of_a_look_leaves_a_module_unclear() {
     }
 }
 
-/// A look that is cancelled while it reads a folder, the last one too, fails as cancelled.
+/// A file or a folder on the way that isn't listed, but that the system finds, isn't absent.
+#[test]
+fn a_name_that_only_the_system_finds_is_unclear() {
+    let files = [("src/a.rs", "mod x;"), ("src/x.rs", X), ("src/a/x.rs", X)];
+    // How many of the files there are, and the folder and the name in it that the look misses.
+    for (count, folder, missed, expected) in [
+        (2, "src/a", "x.rs", None),
+        (3, "src/a", "x.rs", Some(0)),
+        (2, "src", "a", None),
+        (3, "src", "a", Some(0)),
+    ] {
+        let (dir, sources) = checkout(&files[..count], &["src/a.rs", "src/x.rs"]);
+        std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+        let reading = Rc::new(RefCell::new(String::new()));
+        let now = reading.clone();
+        let modules = ModuleFiles::default();
+        let cancel = CancelFlag::default();
+        with_look_hook(
+            move |path| *now.borrow_mut() = path.to_owned(),
+            || {
+                with_list_hook(
+                    move |name| *reading.borrow() == folder && name == missed,
+                    || {
+                        modules.look(dir.path(), &sources, &cancel).unwrap();
+                        modules.settle(dir.path(), &cancel).unwrap();
+                    },
+                )
+            },
+        );
+        let found = modules.unclear("src/a.rs").unwrap();
+        assert_eq!(found, expected, "{folder}/{missed} {count}");
+    }
+}
+
+/// Many spellings of one name are one group, in which each is found by its exact name. So neither
+/// planning nor a listed name goes through the whole group.
+#[test]
+fn many_spellings_of_a_name_are_one_group() {
+    let spelling = |n: u32| -> String {
+        let letters = (0..12).map(|bit| ['\u{df}', '\u{1e9e}'][(n >> bit & 1) as usize]);
+        letters.chain(".rs".chars()).collect()
+    };
+    let text: String = (0..4096)
+        .map(|n| format!("#[path = \"{}\"] mod m{n};\n", spelling(n)))
+        .collect();
+    let file = spelling(0);
+    let files = [("a.rs", text.as_str()), (&file, X)];
+    let (dir, sources) = checkout(&files, &["a.rs", &file]);
+    let modules = ModuleFiles::default();
+    let cancel = CancelFlag::default();
+    modules.look(dir.path(), &sources, &cancel).unwrap();
+    {
+        let state = modules.state();
+        let places = &state.as_ref().unwrap().places;
+        let groups = &places.all[0].inside;
+        assert_eq!((places.all.len(), groups.len()), (4097, 1));
+        assert!(groups.values().all(|group| group.len() == 4096));
+    }
+    modules.settle(dir.path(), &cancel).unwrap();
+    // The first has its exact file, and the system may take it for the second.
+    let second = text.find("mod m1;").unwrap();
+    assert_eq!(modules.unclear("a.rs").unwrap(), Some(second));
+}
+
+/// A look that is cancelled while it reads the names in a folder reads no more of them.
 #[test]
 fn a_look_stops_within_a_folder() {
-    let files = [("src/a.rs", "mod x;"), ("src/x.rs", X)];
-    let (dir, sources) = checkout(&files, &["src/a.rs", "src/x.rs"]);
+    let files = [("a.rs", "mod x;"), ("x.rs", X), ("y.rs", X), ("z.rs", X)];
+    let (dir, sources) = checkout(&files, &["a.rs", "x.rs"]);
     for settling in [false, true] {
         let modules = ModuleFiles::default();
         let cancel = CancelFlag::default();
@@ -632,11 +710,13 @@ fn a_look_stops_within_a_folder() {
             modules.look(dir.path(), &sources, &cancel).unwrap();
         }
         let flag = cancel.clone();
-        let result = with_look_hook(
-            move |path| {
-                if path == "src" {
-                    flag.store(true, Ordering::Release);
-                }
+        let names = Rc::new(RefCell::new(0));
+        let count = names.clone();
+        let result = with_list_hook(
+            move |_| {
+                *count.borrow_mut() += 1;
+                flag.store(true, Ordering::Release);
+                false
             },
             || {
                 if settling {
@@ -647,6 +727,7 @@ fn a_look_stops_within_a_folder() {
             },
         );
         assert_eq!(result.unwrap_err().to_string(), "indexing cancelled");
-        assert!(modules.unclear("src/a.rs").is_err());
+        assert_eq!(*names.borrow(), 1);
+        assert!(modules.unclear("a.rs").is_err());
     }
 }

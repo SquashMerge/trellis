@@ -20,7 +20,8 @@ use crate::{
 use anyhow::{Context, Result};
 use icu_normalizer::DecomposingNormalizerBorrowed;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ffi::CString,
     ops::Range,
     path::Path,
     sync::{Arc, Mutex, OnceLock, atomic::Ordering},
@@ -328,9 +329,9 @@ fn folded(name: &str) -> String {
 /// A path that some candidate has or leads through.
 struct Place {
     name: String,
-    /// The places looked for in this one, by their folded names, so that each look goes through
-    /// them in the same order.
-    inside: BTreeMap<String, Vec<usize>>,
+    /// The places looked for in this one, by their folded and then their exact names, so that
+    /// each look goes through them in the same order.
+    inside: BTreeMap<String, BTreeMap<String, usize>>,
     parent: usize,
     /// Whether a candidate leads through it.
     entered: bool,
@@ -438,12 +439,8 @@ impl Places {
     /// The place `name` in `parent`.
     fn inside(&mut self, parent: usize, name: &str) -> usize {
         let key = folded(name);
-        let same = self.all[parent].inside.get(&key);
-        let known = same
-            .into_iter()
-            .flatten()
-            .find(|&&at| self.all[at].name == name);
-        if let Some(&known) = known {
+        let known = self.all[parent].inside.get(&key);
+        if let Some(&known) = known.and_then(|group| group.get(name)) {
             return known;
         }
         self.left -= 1;
@@ -455,7 +452,8 @@ impl Places {
             entered: false,
             indexed: false,
         });
-        self.all[parent].inside.entry(key).or_default().push(at);
+        let group = self.all[parent].inside.entry(key).or_default();
+        group.insert(name.to_owned(), at);
         at
     }
 
@@ -528,7 +526,11 @@ impl<'a> Look<'a> {
             return Ok(());
         };
         self.found[at] = Found::Folder(Box::new(read));
-        for &inside in self.places.all[at].inside.values().flatten() {
+        for &inside in self.places.all[at]
+            .inside
+            .values()
+            .flat_map(BTreeMap::values)
+        {
             let place = &self.places.all[inside];
             if place.entered && self.found[inside] == Found::Unread {
                 self.folder(inside, &|| folder.child(&place.name))?;
@@ -543,33 +545,56 @@ impl<'a> Look<'a> {
         let before = stamp(&folder.metadata().ok()?);
         let inside = &self.places.all[at].inside;
         let mut found: HashMap<usize, Found> = HashMap::new();
+        // The groups that the folder has a name of.
+        let mut groups: HashSet<&str> = HashSet::new();
         if !inside.is_empty() {
             while let Some((entry, kind)) = folder.next_entry().ok()? {
                 self.left.names = self.left.names.checked_sub(1)?;
+                #[cfg(test)]
+                if listed(&entry) {
+                    continue;
+                }
                 check(self.cancel).ok()?;
                 let Ok(name) = entry.to_str() else {
                     continue;
                 };
-                for &place in inside.get(&folded(name)).into_iter().flatten() {
-                    if self.places.all[place].name == name {
-                        let kind = match kind.map_or_else(|| folder.kind(&entry), Ok).ok()? {
-                            Kind::File => Found::File,
-                            Kind::Folder => Found::Unread,
-                            _ => Found::Other,
-                        };
-                        found.insert(place, kind);
-                    } else {
-                        // The system may take one for the other.
+                let Some((key, group)) = inside.get_key_value(&folded(name)) else {
+                    continue;
+                };
+                groups.insert(key);
+                if let Some(&place) = group.get(name) {
+                    let kind = match kind.map_or_else(|| folder.kind(&entry), Ok).ok()? {
+                        Kind::File => Found::File,
+                        Kind::Folder => Found::Unread,
+                        _ => Found::Other,
+                    };
+                    found.insert(place, kind);
+                }
+            }
+            for (key, group) in inside {
+                // The system may take one name of a group for another.
+                let listed = groups.contains(key.as_str());
+                for (name, &place) in group {
+                    if listed {
                         found.entry(place).or_insert(Found::Other);
+                        continue;
                     }
+                    check(self.cancel).ok()?;
+                    // It may also know the name by rules of its own, or not let it be looked up.
+                    let missing = CString::new(name.as_str()).is_ok_and(|name| {
+                        let kind = folder.kind(&name);
+                        kind.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    });
+                    let kind = if missing { Found::Absent } else { Found::Other };
+                    found.insert(place, kind);
                 }
             }
         }
         if stamp(&folder.metadata().ok()?) != before {
             return None;
         }
-        for &place in inside.values().flatten() {
-            self.found[place] = found.remove(&place).unwrap_or(Found::Absent);
+        for (place, found) in found {
+            self.found[place] = found;
         }
         Some(before)
     }
@@ -784,6 +809,22 @@ type LookHook = Box<dyn FnMut(&str)>;
 thread_local! {
     static LOOK_HOOK: std::cell::RefCell<Option<LookHook>> = const { std::cell::RefCell::new(None) };
 }
+#[cfg(test)]
+type ListHook = Box<dyn FnMut(&str) -> bool>;
+#[cfg(test)]
+thread_local! {
+    static LIST_HOOK: std::cell::RefCell<Option<ListHook>> = const { std::cell::RefCell::new(None) };
+}
+/// Runs the thread's hook when a folder lists `name`, and returns whether the look shall miss it.
+#[cfg(test)]
+fn listed(name: &std::ffi::CStr) -> bool {
+    LIST_HOOK.with(|hook| {
+        let mut hook = hook.borrow_mut();
+        hook.as_mut()
+            .is_some_and(|hook| hook(&name.to_string_lossy()))
+    })
+}
+
 /// Runs the thread's hook before the folder at `path` is opened.
 #[cfg(test)]
 fn looked(path: &str) {

@@ -143,6 +143,10 @@ const NON_NATIVE_SOURCE_PARSERS: &[(&str, &str)] = &[
         "where each `mod name;` leads, looked up by every publication of an index (#2154)",
     ),
     (
+        "src/module_files_tests.rs",
+        "tests only: the Unicode forms of each letter (#2154)",
+    ),
+    (
         "src/own_names.rs",
         "read-time comparison of external names (#1982): Rust items and a Java file's package line",
     ),
