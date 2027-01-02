@@ -159,7 +159,12 @@ impl World {
     }
 
     fn end_turn(&mut self, turn: u64) {
+        let declined = self.state.declined.as_ref().map(|(turn, _)| *turn);
         self.state.settle_turn(turn);
+        let after = self.state.declined.as_ref().map(|(turn, _)| *turn);
+        // A released checkout builds nothing more.
+        let ended = self.state.shutdown || after == declined;
+        assert!(ended, "a turn without a fault dropped a request");
         self.state.stepping = false;
         self.owner = Owner::Idle;
     }

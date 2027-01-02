@@ -316,6 +316,7 @@ impl Later {
 
 impl OwnerState {
     /// Whether a turn is running or due.
+    #[cfg(test)]
     fn pending(&self) -> bool {
         self.hinted || self.stepping || self.retry_at.is_some()
     }
@@ -454,15 +455,20 @@ impl OwnerState {
     }
 
     /// The turn that began at `turn` ended. A request it neither answered nor left to another
-    /// turn fails, so that no question waits for a build that is not coming.
+    /// turn fails, so that no question waits for a build that is not coming. But if the turn read
+    /// other rules, a question that shares the request may have read them later: the next
+    /// turn's read decides.
     fn settle_turn(&mut self, turn: u64) {
-        if !self.hinted
-            && self.retry_at.is_none()
-            && self
-                .request
-                .as_ref()
-                .is_some_and(|request| request.since < turn)
-        {
+        let Some(request) = self.request.as_ref().filter(|request| request.since < turn) else {
+            return;
+        };
+        if self.hinted || self.retry_at.is_some() {
+            return;
+        }
+        let other = |live: &Live| live.read > turn && live.key != request.key;
+        if self.live.as_ref().is_some_and(other) {
+            self.hinted = true;
+        } else {
             self.decline(turn, CoreFailure::panicked());
         }
     }
@@ -597,7 +603,9 @@ impl OwnerState {
     ///
     /// An accepted request stays until its core is published, has failed, or a newer state is
     /// proved. Another question never takes its place, not even one for what the owner
-    /// last read: that is older than an accepted state it has not read yet.
+    /// last read: that is older than an accepted state it has not read yet. Nor does it wake the
+    /// owner: publishing a revision stops the running build by itself, and an edit of a rules
+    /// file wakes the worker, whose next step reads it.
     fn request(
         &mut self,
         building: &ArchitectureBuilding,
@@ -615,7 +623,7 @@ impl OwnerState {
             pin: building.pin,
             rules_hash: building.rules.core_rules().hash().map(str::to_owned),
         };
-        let (missing, new) = match &mut self.request {
+        match &mut self.request {
             Some(request) if request.key != key => (Missing::Unread, false),
             Some(request) => {
                 request.read = request.read.max(building.since);
@@ -632,10 +640,7 @@ impl OwnerState {
                 self.hinted |= self.retry_at.is_none();
                 (missing, true)
             }
-        };
-        let idle = !self.pending();
-        self.hinted |= idle;
-        (missing, new || idle)
+        }
     }
 
     /// `DaemonState::architecture_overdue` under the owner's lock.
@@ -4818,6 +4823,47 @@ mod owner_state_tests {
             panic!("the newer revision is asked for");
         };
         assert_eq!(now.pin, next.key.pin);
+    }
+
+    /// The turn reads the rules file B, whose core is published, and then it is A again. A question
+    /// that reads A shares an older request for it: the next turn builds A.
+    #[test]
+    fn a_request_shared_during_a_turn_that_read_other_rules_gets_the_next_one() {
+        let a = published(8).key;
+        let b = CoreKey {
+            rules_hash: Some("b".into()),
+            ..a.clone()
+        };
+        let asks = |since| ArchitectureBuilding {
+            pin: a.pin,
+            progress: None,
+            rules: CoreRules::Exactly(None).into(),
+            proposal: None,
+            since: Some(since),
+            mappings: None,
+        };
+        let mut state = OwnerState {
+            published: vec![Published {
+                key: b.clone(),
+                ..published(8)
+            }],
+            ..OwnerState::default()
+        };
+        state.request(&asks(0), 0, |_| true);
+        let turn = state.begin_turn(Instant::now()).unwrap();
+        state.reads += 1;
+        let mut read = live(&b);
+        read.read = state.reads;
+        let (shared, _) = state.request(&asks(state.reads), state.reads, |_| true);
+        assert!(matches!(shared, Missing::Building(_)));
+        assert!(!state.choose_head(read, None, 0, true).unwrap().build);
+        state.settle_turn(turn);
+        state.stepping = false;
+        state.begin_turn(Instant::now()).expect("its turn");
+        state.reads += 1;
+        let mut read = live(&a);
+        read.read = state.reads;
+        assert!(state.choose_head(read, None, 0, true).unwrap().build);
     }
 
     /// Contention in the build of an older revision does not hold up a question for the head.
