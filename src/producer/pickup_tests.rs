@@ -207,3 +207,39 @@ fn shutdown_waits_for_an_import_in_flight() {
         .expect("shutdown returns once the import ends");
     handle.join().unwrap();
 }
+
+/// A trigger can wait behind the import that a daemon stop ends. By the time it runs, its owner
+/// is closed: it must queue nothing.
+#[test]
+fn a_closed_owner_starts_no_import() {
+    use super::import::{ImportScheduler, SchedulerPhase};
+    struct NoImport;
+    impl ImportScheduler for NoImport {
+        fn phase(&self) -> SchedulerPhase {
+            SchedulerPhase::Ready
+        }
+        fn state_version(&self) -> u64 {
+            0
+        }
+        fn wait_state_change(&self, _: u64, _: std::time::Duration) {}
+        fn enqueue_generated_semantic_import(
+            &self,
+            _: &crate::store::requests::GeneratedImportOptions,
+            _: uuid::Uuid,
+        ) -> anyhow::Result<crate::store::requests::Request> {
+            panic!("a closed owner must not enqueue")
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let store = crate::testing::retry_admission(|| {
+        crate::store::Store::open_for_tests(&temp.path().join("state"), &workspace)
+    });
+    let owner = PickupOwner::default();
+    owner.shutdown();
+    let error = owner
+        .import(&store, &NoImport, "scip-java", false)
+        .unwrap_err();
+    assert_eq!(error.to_string(), "index_not_ready: checkout is closing");
+}
