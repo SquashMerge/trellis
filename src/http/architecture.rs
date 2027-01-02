@@ -1751,9 +1751,14 @@ impl DaemonState {
         need: impl FnOnce(RulesFile<'_>) -> CoreNeed,
     ) -> Option<Overdue> {
         use super::RuntimePhase;
-        // What a closing index's owner last read says nothing of an index created after it.
-        let phase = RuntimePhase::of(&*self.runtime.try_lock().ok()?);
-        if matches!(phase, RuntimePhase::Closing | RuntimePhase::Retired) {
+        // What a closing index's owner last read says nothing of an index created after it. The
+        // guard stays until the decision is made: otherwise closing could begin in between, and
+        // the owner record a head that this runtime never accepted work for.
+        let runtime = self.runtime.try_lock().ok()?;
+        if matches!(
+            RuntimePhase::of(&runtime),
+            RuntimePhase::Closing | RuntimePhase::Retired
+        ) {
             return None;
         }
         let mut state = self.architecture.0.state.try_lock().ok()?;
@@ -3606,7 +3611,14 @@ mod tests {
         edits.state.architecture_hint();
         reached.recv_timeout(crate::testing::HANG_BACKSTOP).unwrap();
         // The rules file does not move the basis.
-        let Some(Overdue::Building(now)) = overdue(Some(waited.pin), CoreNeed::Exact) else {
+        let decided = edits
+            .state
+            .architecture_overdue(&waited, Some(waited.pin), |_| {
+                let closes = edits.state.runtime.try_lock();
+                assert!(closes.is_err(), "closing cannot begin during the decision");
+                CoreNeed::Exact
+            });
+        let Some(Overdue::Building(now)) = decided else {
             panic!("the other rules' build runs");
         };
         assert_eq!(now.pin, waited.pin);
