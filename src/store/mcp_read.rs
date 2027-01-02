@@ -3981,6 +3981,9 @@ impl EvidenceResponse {
             let calls = rust
                 .then(|| self.mcp_calls_without_a_name(&selected, &keep, &targets.names, check))
                 .transpose()?;
+            if let (Some(textual), Some(calls)) = (&mut unmeasured.textual, &calls) {
+                textual.unaccounted |= calls.unfinished;
+            }
             self.mcp_scope_each(&selected, &keep, true, calls, check, &mut |_, document| {
                 self.mcp_classify_unmeasured(document, &targets.names, &mut unmeasured)
             })?;

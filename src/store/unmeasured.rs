@@ -170,8 +170,8 @@ pub struct Textual {
     pub rust: bool,
     /// The searched documents whose code spells the name, but that count for another cause.
     pub other_mentions: u64,
-    /// A searched document has the name in a string a macro keeps, or wasn't read, or a bound
-    /// stopped the search of one.
+    /// A searched document has the name in a string a macro keeps, or wasn't read, or the
+    /// search of one stopped before its end.
     pub unaccounted: bool,
     /// The first [`PLACES`] documents that count in `unreadSource`, and those that only hold
     /// an unverified `OUT_DIR` include, in path order, and how many there are of both.
@@ -890,6 +890,9 @@ struct Scan {
     /// `include` handed to a macro, a macro named `include` that is not the built-in, `$m!`,
     /// or a token boundary the scan could not read.
     signal: Option<usize>,
+    /// The scan couldn't read a token boundary, so neither the code nor the strings after it
+    /// were checked (#2154).
+    stopped: bool,
     untrusted_macro: Option<usize>,
     /// The offset of each built-in `include!`'s name, and whether it is written inside another
     /// macro's tokens or a `macro_rules!` body (#1802), where it resolves from wherever the
@@ -979,6 +982,7 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
         kept: Vec::new(),
         named: Vec::new(),
         signal: None,
+        stopped: false,
         untrusted_macro: None,
         includes: Vec::new(),
         placeholders: Vec::new(),
@@ -1169,6 +1173,7 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
     // name from there. Its text also stays code, so a call probe still matches by its `(`.
     if let Some(at) = lexer.stopped {
         scan.signal = min(scan.signal, Some(at));
+        scan.stopped = true;
     }
     scan
 }
@@ -1235,6 +1240,7 @@ fn rust_regions(regions: Vec<(usize, Vec<u8>)>, path: &str, identity: &Identity)
                     kept: scan.kept,
                     named: scan.named,
                     signal: scan.signal,
+                    stopped: scan.stopped,
                     untrusted_macro: scan.untrusted_macro,
                     placeholders: scan.placeholders,
                 }),
@@ -2092,7 +2098,7 @@ struct Class {
     /// The first place of an [`Cause::Include`] that is no `mod name;` (#2154).
     include: Option<usize>,
     /// What the document holds besides its cause (#2154): the name in code, or in a string a
-    /// macro keeps, or a bound that stopped the search for either.
+    /// macro keeps, or that the search for either stopped before its end.
     mentions: bool,
     literal: bool,
     limited: bool,
@@ -2195,6 +2201,7 @@ struct Masks {
     kept: Vec<Kept>,
     named: Vec<(usize, String)>,
     signal: Option<usize>,
+    stopped: bool,
     untrusted_macro: Option<usize>,
     placeholders: Vec<(usize, usize)>,
 }
@@ -2246,7 +2253,7 @@ enum Include {
 #[derive(Default)]
 struct Spelled {
     unknown: bool,
-    /// A bound stopped the search somewhere below (#2154).
+    /// The search stopped before its end, here or somewhere below (#2154).
     limited: bool,
     literal: bool,
     calls: Words,
@@ -2307,7 +2314,7 @@ impl Spelled {
         let mut merged = BTreeSet::new();
         for region in &document.regions {
             let Some(masks) = &region.masks else {
-                spelled.unknown = true;
+                (spelled.unknown, spelled.limited) = (true, true);
                 continue;
             };
             spelled.calls.add(&masks.calls);
@@ -2317,6 +2324,7 @@ impl Spelled {
                 .extend(masks.named.iter().map(|(_, name)| name.clone()));
             spelled.literal |= masks.code_string.is_some();
             spelled.unknown |= masks.signal.is_some();
+            spelled.limited |= masks.stopped;
             for (_, include) in &masks.includes {
                 match include {
                     // An unverified output in included text is an include like any other.
@@ -2493,6 +2501,7 @@ impl DocumentRegions {
                 }
                 continue;
             };
+            limited |= masks.stopped;
             let kind = if self.whole.is_some() {
                 "document"
             } else {
@@ -3234,32 +3243,26 @@ impl Blocker {
     }
 }
 
-/// #2154: where measured Rust calls without a name key spell a name, by document, each with
-/// its version.
-pub(crate) type NamelessCalls = BTreeMap<crate::native_records::DocumentKey, (i64, usize)>;
+/// #2154: where measured Rust calls without a name key spell a name.
+#[derive(Default)]
+pub(crate) struct NamelessCalls {
+    /// The first such place in each document, with the document's version.
+    pub(crate) found: BTreeMap<crate::native_records::DocumentKey, (i64, usize)>,
+    /// The callee of one couldn't be read to its end.
+    pub(crate) unfinished: bool,
+    /// How many calls were read, with and without a name key.
+    pub(crate) read: usize,
+}
 
-/// The measured Rust calls of revision `?1` without a name key: the callee is an expression,
-/// whose text is `spelling` from the call's start on. The last column says whether the
-/// captured source has it there. The calls are read first, by their index: they are few, and
-/// each document's path is then a key.
-const CALLS_WITHOUT_A_NAME: &str = "SELECT s.id,m.path,c.vid,c.start_byte,c.spelling,
-            substr(d.source_bytes,c.start_byte+1,length(CAST(c.spelling AS BLOB)))
-              =CAST(c.spelling AS BLOB)
-     FROM native_version_calls c
-     CROSS JOIN document_versions d ON d.vid=c.vid
-     CROSS JOIN revision_documents m
-       ON m.revision_id=?1 AND m.language=d.language AND m.path=d.path AND m.vid=d.vid
-     CROSS JOIN native_revisions r ON r.id=m.revision_id
-     CROSS JOIN native_source_sets s ON s.id=r.source_set_id
-     WHERE c.language='rust' AND c.callee_lookup_key IS NULL
-       AND m.coverage_selected=1 AND m.coverage_state IN ('complete','partial')
-     ORDER BY m.path,s.id,c.start_byte,c.end_byte";
+/// Up to this many searched documents are each read for their calls. For more, one pass over
+/// the calls without a name key, which are few, first says which documents have any.
+const EACH_CALLS: usize = 16;
 
 impl EvidenceResponse {
     /// #2154: the calls of `keep`'s documents whose callee has no name key but spells one of
-    /// `names`, each document at its first such place. A place that is itself the callee of a
-    /// call with a name key doesn't count: that call is found by its name. `check` runs every
-    /// [`CHECK_ROWS`] rows and before each document that holds a name.
+    /// `names`. A place that is itself the callee of a call with a name key doesn't count: that
+    /// call is found by its name. `check` runs every [`CHECK_ROWS`] rows, and before each
+    /// document and each call without a name key.
     pub(crate) fn mcp_calls_without_a_name(
         &self,
         selected: &ReadRevision,
@@ -3267,76 +3270,138 @@ impl EvidenceResponse {
         names: &[String],
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<NamelessCalls> {
-        let mut statement = self.db.prepare_cached(CALLS_WITHOUT_A_NAME)?;
-        let mut keyed = self.db.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM native_version_calls
-             WHERE vid=?1 AND callee_start=?2 AND callee_lookup_key IS NOT NULL)",
+        let mut rows_read = 0_usize;
+        let mut each = |check: &mut dyn FnMut() -> Result<()>| {
+            rows_read += 1;
+            if rows_read.is_multiple_of(CHECK_ROWS) {
+                check()?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let mut documents = Vec::new();
+        {
+            let mut statement = self.db.prepare_cached(
+                "SELECT s.id,m.path,m.vid FROM revision_documents m
+                 JOIN native_revisions r ON r.id=m.revision_id
+                 JOIN native_source_sets s ON s.id=r.source_set_id
+                 WHERE m.revision_id=?1 AND m.language='rust' AND m.coverage_selected=1
+                   AND m.coverage_state IN ('complete','partial')",
+            )?;
+            let mut rows = statement.query([&selected.key])?;
+            while let Some(row) = rows.next()? {
+                each(check)?;
+                let key = crate::native_records::DocumentKey {
+                    source_set_id: row.get(0)?,
+                    language: "rust".into(),
+                    path: row.get(1)?,
+                };
+                if keep(&key) {
+                    documents.push((key, row.get::<_, i64>(2)?));
+                }
+            }
+        }
+        if documents.len() > EACH_CALLS {
+            let mut with = BTreeSet::new();
+            let mut statement = self.db.prepare_cached(
+                "SELECT vid FROM native_version_calls
+                 WHERE language='rust' AND callee_lookup_key IS NULL",
+            )?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                each(check)?;
+                with.insert(row.get::<_, i64>(0)?);
+            }
+            documents.retain(|(_, vid)| with.contains(vid));
+        }
+        let mut calls = self.db.prepare_cached(
+            "SELECT start_byte,spelling,callee_start,callee_lookup_key IS NULL
+             FROM native_version_calls WHERE vid=?1",
         )?;
-        let mut found = NamelessCalls::new();
-        let mut rows = statement.query([&selected.key])?;
-        let mut read = 0_usize;
-        while let Some(row) = rows.next()? {
-            read += 1;
-            if read.is_multiple_of(CHECK_ROWS) {
-                check()?;
+        let mut source = self
+            .db
+            .prepare_cached("SELECT source_bytes FROM document_versions WHERE vid=?1")?;
+        let mut result = NamelessCalls::default();
+        for (key, vid) in documents {
+            check()?;
+            let mut nameless: Vec<(usize, Option<String>)> = Vec::new();
+            let mut keyed = BTreeSet::new();
+            let mut rows = calls.query([vid])?;
+            while let Some(row) = rows.next()? {
+                each(check)?;
+                result.read += 1;
+                if row.get(3)? {
+                    nameless.push((usize::try_from(row.get::<_, i64>(0)?)?, row.get(1)?));
+                } else if let Some(start) = row.get::<_, Option<i64>>(2)? {
+                    keyed.insert(usize::try_from(start)?);
+                }
             }
-            let key = crate::native_records::DocumentKey {
-                source_set_id: row.get(0)?,
-                language: "rust".into(),
-                path: row.get(1)?,
-            };
-            if found.contains_key(&key) || !keep(&key) {
+            if nameless.is_empty() {
                 continue;
             }
-            let (vid, start): (i64, i64) = (row.get(2)?, row.get(3)?);
-            let (spelling, aligned): (Option<String>, Option<bool>) = (row.get(4)?, row.get(5)?);
-            let start = usize::try_from(start)?;
-            let Some(spelling) = spelling.filter(|_| aligned == Some(true)) else {
-                // Without its callee's text, the call could be of any name.
-                found.insert(key, (vid, start));
-                continue;
-            };
-            let mut places: Vec<usize> = names
-                .iter()
-                .flat_map(|name| identifier_places(spelling.as_bytes(), name))
-                .collect();
-            places.sort_unstable();
-            for at in places {
+            nameless.sort_unstable();
+            let text: Vec<u8> = source.query_row([vid], |row| row.get(0))?;
+            for (start, spelling) in nameless {
                 check()?;
-                // A raw identifier's `r#` is part of the callee's token.
-                let at = start + at;
-                if !keyed.query_row(params![vid, i64::try_from(at)?], |row| row.get(0))? {
-                    found.insert(key, (vid, at));
+                let callee = spelling
+                    .as_deref()
+                    .filter(|callee| text[start.min(text.len())..].starts_with(callee.as_bytes()));
+                let Some(callee) = callee else {
+                    // Without its callee's text, the call could be of any name.
+                    result.found.insert(key, (vid, start));
+                    break;
+                };
+                let (places, finished) = identifier_places(callee.as_bytes(), names);
+                result.unfinished |= !finished;
+                let mut places = places.into_iter().map(|at| start + at);
+                if let Some(at) = places.find(|at| !keyed.contains(at)) {
+                    result.found.insert(key, (vid, at));
                     break;
                 }
             }
         }
-        Ok(found)
+        Ok(result)
     }
 }
 
-/// Every place in the Rust expression `text` that is the identifier `name`, compared as a
-/// name key is (without `r#`, in NFC), outside comments and literals. Where the tokenizer
-/// stops unsure of a boundary, the rest counts from there if it could spell the name.
-fn identifier_places(text: &[u8], name: &str) -> Vec<usize> {
+/// Every place in the Rust expression `text` that is one of the identifiers `names`, compared
+/// as a name key is (without `r#`, in NFC), outside comments and literals, and whether the
+/// tokenizer read it to its end. Where it stops unsure of a boundary, the rest counts from
+/// there if it could spell a name.
+fn identifier_places(text: &[u8], names: &[String]) -> (Vec<usize>, bool) {
     let mut lexer = Lexer::new(text);
     let mut places = Vec::new();
+    // Where a raw identifier's `r` and `#` start, just before this token: the tokenizer joins
+    // them only with an ASCII name. They are part of the callee's token.
+    let (mut r, mut raw) = (None, None);
     let mut read = 0;
     for (at, end, lexeme) in lexer.by_ref() {
+        let word = &text[at..end];
+        let start = raw.take().filter(|_| read == at).unwrap_or(at);
+        raw = r.take().filter(|_| read == at && word == b"#");
         read = end;
-        if lexeme == Lexeme::Word
-            && std::str::from_utf8(&text[at..end])
-                .ok()
-                .and_then(|word| crate::native_records::lookup("rust", word).ok())
-                .is_some_and(|word| word == name)
+        if lexeme != Lexeme::Word {
+            continue;
+        }
+        if word == b"r" {
+            r = Some(at);
+        }
+        if std::str::from_utf8(word)
+            .ok()
+            .and_then(|word| crate::native_records::lookup("rust", word).ok())
+            .is_some_and(|word| names.contains(&word))
         {
-            places.push(at);
+            places.push(start);
         }
     }
-    if lexer.uncertain && first_match(&text[read..], "rust", false, Probe::Name(name)).is_some() {
+    let rest = &text[read..];
+    if lexer.uncertain
+        && names
+            .iter()
+            .any(|name| first_match(rest, "rust", false, Probe::Name(name)).is_some())
+    {
         places.push(read);
     }
-    places
+    (places, !lexer.uncertain)
 }
 
 impl EvidenceResponse {
@@ -3651,7 +3716,7 @@ impl EvidenceResponse {
         } else {
             BTreeMap::new()
         };
-        for (key, (vid, at)) in calls.unwrap_or_default() {
+        for (key, (vid, at)) in calls.unwrap_or_default().found {
             let blocker = found.entry(key).or_insert(Blocker {
                 vid,
                 at: None,

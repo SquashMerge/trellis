@@ -1420,6 +1420,7 @@ fn a_call_without_a_name_key_that_spells_the_name_is_a_gap() {
         ("target", "({ target(); target })()"),
         // NFC, and U+212A, whose NFC form is `K`.
         ("caf\u{e9}", "(cafe\u{301})()"),
+        ("\u{e9}cho", "(r#\u{e9}cho)()"),
         ("KEEP", "(\u{212A}EEP)()"),
     ] {
         let caller = format!("pub fn caller() {{\n    let _ = 1;\n    {call};\n}}\n");
@@ -1469,6 +1470,18 @@ fn other_calls_without_a_name_key_leave_the_list_complete() {
     )]);
     assert_eq!(completeness["gapDocuments"], 0, "{completeness}");
     assert_eq!(completeness["unprovenSites"], 2, "{completeness}");
+    // The same with a raw name that starts outside ASCII.
+    let fixture = PublishedFixture::new(
+        &[(
+            "src/lib.rs",
+            "pub fn \u{e9}cho() -> fn() { other }\npub fn caller() {\n    (r#\u{e9}cho())();\n}\n",
+        )],
+        &[],
+    );
+    let page = incoming_page(&fixture, ("src/lib.rs", "\u{e9}cho"), 50);
+    let completeness = &page["data"]["completeness"];
+    assert_eq!(completeness["gapDocuments"], 0, "{page}");
+    assert_eq!(completeness["callsInText"], "accounted", "{page}");
 
     let files = [
         ("src/lib.rs", "pub fn target() {}\n"),
@@ -1611,6 +1624,80 @@ fn a_bound_that_stops_an_include_is_not_accounted() {
     assert!(long.get("callsInText").is_none(), "{long}");
 }
 
+/// #2154: where the tokenizer stops, what follows isn't checked, so the field is absent: here
+/// a string with the name escaped. It is the same in an included text, and where the included
+/// text has no such string.
+#[test]
+fn a_tokenizer_that_stops_is_not_accounted() {
+    let lib = |body: &str| format!("pub fn target() {{}}\npub fn caller() {{\n    {body}\n}}\n");
+    for (stopped, expected) in [
+        (r#"relay!(prefix"ignored", "\x74arget");"#, false),
+        (r#"relay!(prefix"ignored", "other");"#, false),
+        (r#"relay!(include, "other");"#, true),
+    ] {
+        let completeness = target_completeness(&[("src/lib.rs", &lib(stopped))]);
+        assert_eq!(completeness["status"], "gaps", "{stopped} {completeness}");
+        let field = completeness.get("callsInText");
+        assert_eq!(field.is_some(), expected, "{stopped} {completeness}");
+
+        let text = lib("let _ = include!(\"piece.inc.rs\");");
+        let piece = format!("fn piece() {{ {stopped} }}\n");
+        let fixture =
+            PublishedFixture::new(&[("src/lib.rs", &text), ("src/piece.inc.rs", &piece)], &[]);
+        // Only the file with the `include!` is searched.
+        let searched = ["src/lib.rs"];
+        let page = incoming_page_in(&fixture, ("src/lib.rs", "target"), 50, Some(&searched));
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["status"], "gaps", "{stopped} {page}");
+        let field = completeness.get("callsInText");
+        assert_eq!(field.is_some(), expected, "{stopped} {page}");
+    }
+}
+
+/// #2154: an answer over one file reads only that file's calls; one over many reads those of
+/// the files that have a call without a name key.
+#[test]
+fn only_the_searched_files_are_read_for_calls_without_a_name_key() {
+    let nested = format!("fn f() {{ {} }}\n", "(target())(); ".repeat(40));
+    let plain = format!("fn g() {{ {} }}\n", "target(); ".repeat(30));
+    let mut files = vec![
+        (
+            "src/lib.rs".to_owned(),
+            "pub fn target() {}\nfn h() { target(); (target)(); }\n".to_owned(),
+        ),
+        ("src/nested.rs".to_owned(), nested),
+    ];
+    files.extend((0..20).map(|n| (format!("src/p{n:02}.rs"), plain.clone())));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let fixture = PublishedFixture::new(&files, &[]);
+    let read = fixture.store.evidence_response().unwrap();
+    let selected = read.selected(Some(fixture.pin)).unwrap();
+    for (searched, calls) in [
+        (Some("src/lib.rs"), 2),
+        (Some("src/p00.rs"), 30),
+        // Each inner call has a name key, and each outer one has none.
+        (Some("src/nested.rs"), 80),
+        (None, 82),
+    ] {
+        let found = read
+            .mcp_calls_without_a_name(
+                &selected,
+                &|key| searched.is_none_or(|path| key.path == path),
+                &["target".to_owned()],
+                &mut || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(found.read, calls, "{searched:?}");
+        assert!(!found.unfinished);
+        let paths: Vec<_> = found.found.keys().map(|key| key.path.as_str()).collect();
+        let expected = searched.is_none_or(|path| path == "src/lib.rs");
+        assert_eq!(paths, ["src/lib.rs"][..expected as usize], "{searched:?}");
+    }
+}
+
 /// #2154: every file that counts in `unreadSource` or `unverifiedIncludes` is named once, for
 /// the first kind that applies, at its first place; those of `OUT_DIR` come last.
 #[test]
@@ -1691,6 +1778,17 @@ fn unread_places_stay_within_their_bounds() {
     assert!(rows.len() < 8 && !rows.is_empty());
     assert!(serde_json::to_vec(&rows).unwrap().len() <= PLACE_BYTES);
     assert_eq!(more, 8 - rows.len() as u64);
+    // The bytes are those of the JSON text, where a quote takes two and a control character six.
+    for (path, fits) in [
+        ("\"".repeat(480), 1),
+        ("\"".repeat(500), 0),
+        ("\u{1}".repeat(160), 1),
+        ("\u{1}".repeat(170), 0),
+    ] {
+        let (rows, more) = places(&path, 1, 0, 1);
+        assert_eq!((rows.len(), more), (fits, 1 - fits as u64), "{path:?}");
+        assert!(serde_json::to_vec(&rows).unwrap().len() <= PLACE_BYTES);
+    }
     assert_eq!(places(&"d/".repeat(600), 1, 0, 1), (vec![], 1));
     assert_eq!(places("a.rs", 0, 0, 0), (vec![], 0));
 }

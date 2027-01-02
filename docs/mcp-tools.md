@@ -201,7 +201,7 @@ Every page of `callers` and `callees` says how the whole list of calls stands, e
 
 | Reason | Meaning, and what to do | Number |
 | --- | --- | --- |
-| `unprovenMentions` (gaps) | `callers`: source that Trellis didn't measure has the name, or another spelling of it, or a string that may spell it didn't fit in `gapCandidates`. Read the [candidate files](#files-to-check-yourself). | `unprovenMentions` |
+| `unprovenMentions` (gaps) | `callers`: source that Trellis didn't measure has the name, or another spelling of it, or a string that may spell it didn't fit in `gapCandidates`, or, in Rust, a call such as `(target)()` has the name in an expression and isn't listed. Read the [candidate files](#files-to-check-yourself). | `unprovenMentions` |
 | `unreadSource` (gaps) | `callers`: a file couldn't be read, or an include may bring in source that the search didn't account for, or a Rust `mod name;` leads to a file that may not be indexed. Look at the [affected files and includes](#files-to-check-yourself); a text search doesn't cover a file that can't be read. | `unreadSource` |
 | `unmeasuredSource` (gaps) | `callees`: part of the declaration wasn't measured. Read its source. | `gapDocuments` |
 | `closureCallsLeftOut` (gaps) | `callees`: calls in closures that no named function links to the target aren't listed. Read the declaration and its closures. | `closureCallsLeftOut` |
@@ -219,7 +219,7 @@ Every page of `callers` and `callees` says how the whole list of calls stands, e
 | `unresolvedUses` (listed) | `callers` of the same declarations, whenever `usesNotChecked` isn't there: a use can be missing because the type checker didn't resolve or report it, or because Trellis couldn't match it. Before you rely on the list being whole, search the text for the name. | |
 | `observedOnly` (listed) | `callees` of an endpoint: it was only observed that this handler belongs to the endpoint. Check that link. | |
 
-For Rust targets, `completeness` has two more fields:
+For Rust callers, `completeness` has two more fields:
 
 - **`callsInText: "accounted"`**, for a function or method: every direct call by this name that is written in the searched files is in the list or counted as left out, so a text search finds no other. It can be there with any status. It says nothing about comments, doc tests and strings, macro calls such as `name!()`, code that a macro builds, or calls through another name or a value. Without the field, nothing is known about that.
 - **`unreadPlaces`**, in compact answers only: the files behind `unreadSource` and `unverifiedInclude`, at most eight, as `{path, line, kind}`. They can be outside `paths`. `unreadPlacesMore` counts the files that aren't named. `kind` is one of:
