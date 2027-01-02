@@ -292,7 +292,7 @@ impl DaemonState {
             Err(error) if cancelled(&error) => requeue(&mut state),
             Err(error) if contention(&error) => {
                 requeue(&mut state);
-                state.retry_later(|_| ());
+                state.retry_later(false, |_| ());
                 drop(state);
                 owner.changed.notify_all();
                 return;

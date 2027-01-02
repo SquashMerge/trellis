@@ -3,8 +3,8 @@
 use crate::explore_catalog::{Checkout, hold_build, section, success};
 use crate::mcp_protocol::published_inactive_checkout;
 use serde_json::json;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// A build that outlasts the calls that need it, each slow to be admitted: a call answers
@@ -502,11 +502,16 @@ async fn a_late_answer_of_a_finished_read_asks_for_nothing() {
     let mut hooks = crate::mcp_protocol::paused_clock_hooks(&runtime);
     let (owner, clock) = (scheduler.clone(), runtime.clone());
     let rules = checkout.identity.root.join(".trellis/rules.toml");
+    // The other rules' build is held past the answer, so it could be named in it.
+    let (finish, held) = std::sync::mpsc::channel::<()>();
+    let held = Arc::new(Mutex::new(held));
     hooks.send_decision = Some(Arc::new(move |_| {
         let (entered, reached) = std::sync::mpsc::channel();
+        let held = held.clone();
         owner.set_architecture_hook_for_tests(Arc::new(move |point| {
             if point == "architecture_build_started" {
                 let _ = entered.send(());
+                let _ = held.lock().unwrap().recv();
             }
         }));
         std::fs::write(&rules, RULES.replace("app", "other")).unwrap();
@@ -520,6 +525,7 @@ async fn a_late_answer_of_a_finished_read_asks_for_nothing() {
     let answer = session.explore(references_of("directory", "src"));
     waits.try_recv().expect("the call waited for the build");
     assert_eq!(answer["error"]["code"], "deadline_exceeded", "{answer}");
+    drop(finish);
 }
 
 /// What only the read can settle stays `deadline_exceeded`: a build that has finished, an

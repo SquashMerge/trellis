@@ -78,8 +78,8 @@ enum Missing {
     Failed(CoreFailure),
     /// The head or its rules are others now.
     Replaced,
-    /// Another core is asked for, and the owner has not read the state this one is of: it looks
-    /// again, and nothing is accepted.
+    /// Another core is asked for, and the owner has not read the state this one is of. Nothing
+    /// is accepted.
     Unread,
     /// Its build runs, is due, or can be asked for. A head or rules file the owner has not
     /// read yet is one of these.
@@ -130,9 +130,10 @@ struct HeadTurn {
 #[cfg_attr(test, derive(Clone))]
 struct Request {
     key: CoreKey,
-    /// `OwnerState::reads` when it was accepted: an observation that began later and found
-    /// something else replaces it.
+    /// `OwnerState::reads` when it was accepted: a turn that began later can fail it.
     since: u64,
+    /// `ArchitectureBuilding::since` of the latest question that shares it (`Live::supersedes`).
+    read: Option<u64>,
 }
 
 /// The head and its rules as one read saw them: what the owner's published core must answer.
@@ -147,6 +148,20 @@ struct Live {
     read: u64,
 }
 impl Live {
+    /// Whether this is proved to be newer than what a read that began after `since` saw: a
+    /// newer revision, or an observation that began after that read. A head or rules file that
+    /// only differs may be one the owner has not read yet.
+    fn supersedes(&self, pin: IndexPin, rules: CoreRules<'_>, since: Option<u64>) -> bool {
+        let head = self.key.pin;
+        if head.index_generation == pin.index_generation
+            && head.index_revision != pin.index_revision
+        {
+            return head.index_revision > pin.index_revision;
+        }
+        (head != pin || !rules.admits(self.key.rules_hash.as_deref()))
+            && since.is_none_or(|since| self.read > since)
+    }
+
     /// `rules` is what `owner_rules_at` read for the head, in the read `begin_read` counted.
     fn new(
         read: u64,
@@ -331,10 +346,10 @@ impl OwnerState {
             // A retry that waited was of the old ones.
             self.hinted |= self.retry_at.take().is_some();
         }
-        if let Some(request) = &self.request
-            && live.read > request.since
-            && live.key != request.key
-        {
+        if self.request.as_ref().is_some_and(|request| {
+            let rules = CoreRules::Exactly(request.key.rules_hash.as_deref());
+            live.supersedes(request.key.pin, rules, request.read)
+        }) {
             self.request = None;
         }
         self.live = Some(live);
@@ -538,20 +553,10 @@ impl OwnerState {
         })
     }
 
-    /// Whether the head or its rules are proved to be others now than `building`'s read saw: a
-    /// newer revision, or an observation that began after that read. A head or rules file that
-    /// only differs may be one the owner has not read yet.
+    /// Whether the head or its rules are proved to be others now than `building`'s read saw.
     fn replaced(&self, building: &ArchitectureBuilding) -> bool {
         self.live.as_ref().is_some_and(|live| {
-            let (head, pin) = (live.key.pin, building.pin);
-            if head.index_generation == pin.index_generation
-                && head.index_revision != pin.index_revision
-            {
-                return head.index_revision > pin.index_revision;
-            }
-            let rules = building.rules.core_rules();
-            (head != pin || !rules.admits(live.key.rules_hash.as_deref()))
-                && building.since.is_none_or(|since| live.read > since)
+            live.supersedes(building.pin, building.rules.core_rules(), building.since)
         })
     }
 
@@ -586,36 +591,43 @@ impl OwnerState {
         }
     }
 
-    /// What `missing` says, and the request for a core that is still to be built. `able`: the
-    /// owner's thread runs. The `bool` is whether the owner has something new to look at.
+    /// What `missing` says, and the request for a core that is still to be built. `able`:
+    /// whether the owner's thread runs, or could be started. The `bool` is whether the owner has
+    /// something new to look at.
     ///
-    /// An accepted request stays until its core is published, has failed, or a later read finds
-    /// something else. Another question never takes its place, not even one for what the owner
+    /// An accepted request stays until its core is published, has failed, or a newer state is
+    /// proved. Another question never takes its place, not even one for what the owner
     /// last read: that is older than an accepted state it has not read yet.
     fn request(
         &mut self,
         building: &ArchitectureBuilding,
         asked: u64,
-        able: bool,
+        able: impl FnOnce(&mut Self) -> bool,
     ) -> (Missing, bool) {
         let missing = self.missing(building, Some(asked));
         if !matches!(missing, Missing::Building(_)) || self.runs(building) {
             return (missing, false);
         }
-        if !able {
+        if !able(self) {
             return (Missing::Failed(not_taken()), false);
         }
         let key = CoreKey {
             pin: building.pin,
             rules_hash: building.rules.core_rules().hash().map(str::to_owned),
         };
-        let (missing, new) = match &self.request {
-            Some(request) if request.key != key => (Missing::Unread, true),
-            Some(_) => (missing, false),
+        let (missing, new) = match &mut self.request {
+            Some(request) if request.key != key => (Missing::Unread, false),
+            Some(request) => {
+                request.read = request.read.max(building.since);
+                (missing, false)
+            }
             None => {
                 self.deferred = self.deferred.filter(|pin| *pin != key.pin);
-                let since = self.reads;
-                self.request = Some(Request { key, since });
+                self.request = Some(Request {
+                    key,
+                    since: self.reads,
+                    read: building.since,
+                });
                 // The running turn may have chosen its work already.
                 self.hinted |= self.retry_at.is_none();
                 (missing, true)
@@ -634,7 +646,11 @@ impl OwnerState {
         need: impl FnOnce(RulesFile<'_>) -> CoreNeed,
         able: bool,
     ) -> (Option<Overdue>, bool) {
-        let Some(live) = self.live.as_ref().filter(|_| self.replaced(waited)) else {
+        let Some(live) = self
+            .live
+            .as_ref()
+            .filter(|_| !self.shutdown && self.replaced(waited))
+        else {
             return (None, false);
         };
         let pin = live.key.pin;
@@ -653,7 +669,7 @@ impl OwnerState {
             since: Some(live.read),
             mappings: (need == CoreNeed::Mapped).then(|| live.specifiers.clone()),
         };
-        match self.request(&now, self.reads, able) {
+        match self.request(&now, self.reads, |_| able) {
             (Missing::Building(progress), wake) => (
                 Some(Overdue::Building(ArchitectureBuilding { progress, ..now })),
                 wake,
@@ -681,7 +697,7 @@ impl OwnerState {
             // A later read did, so this failure says nothing of what it found.
             self.hinted = true;
         } else if contention(error) {
-            self.retry_later(|state| state.decline(turn, failure));
+            self.retry_later(true, |state| state.decline(turn, failure));
         } else {
             self.decline(turn, failure);
         }
@@ -771,7 +787,10 @@ impl OwnerState {
                 Err(CoreFailure::of(&error))
             }
             Err(error) if contention(&error) || self.retries < CONTENTION_RETRIES => {
-                self.retry_later(|state| state.attempts_spent(&key, CoreFailure::of(&error)));
+                let current = self.live.as_ref().is_some_and(|live| live.key == key);
+                self.retry_later(current, |state| {
+                    state.attempts_spent(&key, CoreFailure::of(&error));
+                });
                 return false;
             }
             Err(error) => {
@@ -791,13 +810,15 @@ impl OwnerState {
         true
     }
 
-    /// A failed attempt is made again on a bound, and a hint that came meanwhile waits for it
-    /// too. `spent` records the failure once the attempts are used up.
-    fn retry_later(&mut self, spent: impl FnOnce(&mut Self)) {
+    /// A failed attempt is made again on a bound. A hint that came meanwhile waits for it too if
+    /// the attempt was at the `current` head and rules; after one at an older revision or a
+    /// proposal it may be for those, and is due at once. `spent` records the failure once the
+    /// attempts are used up.
+    fn retry_later(&mut self, current: bool, spent: impl FnOnce(&mut Self)) {
         if self.retries < CONTENTION_RETRIES {
             self.retries += 1;
             self.retry_at = Some(Instant::now() + CONTENTION_RETRY);
-            self.hinted = false;
+            self.hinted &= !current;
         } else {
             spent(self);
         }
@@ -1609,12 +1630,13 @@ impl DaemonState {
         building: &ArchitectureBuilding,
         asked: u64,
     ) -> Missing {
-        let able = self.start_architecture_owner(state);
         #[cfg(feature = "test-support")]
         {
             state.demanded = true;
         }
-        let (missing, wake) = state.request(building, asked, able);
+        let (missing, wake) = state.request(building, asked, |state| {
+            self.start_architecture_owner(state)
+        });
         if wake {
             self.architecture.0.wake();
         }
@@ -1728,6 +1750,12 @@ impl DaemonState {
         expected: Option<IndexPin>,
         need: impl FnOnce(RulesFile<'_>) -> CoreNeed,
     ) -> Option<Overdue> {
+        use super::RuntimePhase;
+        // What a closing index's owner last read says nothing of an index created after it.
+        let phase = RuntimePhase::of(&*self.runtime.try_lock().ok()?);
+        if matches!(phase, RuntimePhase::Closing | RuntimePhase::Retired) {
+            return None;
+        }
         let mut state = self.architecture.0.state.try_lock().ok()?;
         let able = state.thread_started;
         #[cfg(feature = "test-support")]
@@ -3617,7 +3645,16 @@ mod tests {
         edits.write("", Some("third"));
         let third = edits.missing();
         edits.observe_only();
+        assert!(overdue(Some(other), CoreNeed::No).is_some());
+        let ready = std::mem::replace(
+            &mut *edits.state.runtime.lock().unwrap(),
+            super::super::worker::RuntimeState::Closing,
+        );
+        assert!(overdue(Some(other), CoreNeed::No).is_none(), "it closes");
+        assert!(overdue(None, CoreNeed::Exact).is_none());
+        *edits.state.runtime.lock().unwrap() = ready;
         edits.owner().shutdown = true;
+        assert!(overdue(Some(other), CoreNeed::No).is_none(), "it is closed");
         assert!(overdue(None, CoreNeed::Exact).is_none());
         edits.wait_fails(&third);
     }
@@ -4721,12 +4758,12 @@ mod owner_state_tests {
             read,
             ..live(&seen.key)
         };
-        let missing = |seen: &Live| ArchitectureBuilding {
+        let missing = |seen: &Live, since| ArchitectureBuilding {
             pin: seen.key.pin,
             progress: None,
             rules: CoreRules::Exactly(seen.key.rules_hash.as_deref()).into(),
             proposal: None,
-            since: Some(1),
+            since: Some(since),
             mappings: None,
         };
         let mut state = OwnerState {
@@ -4735,13 +4772,13 @@ mod owner_state_tests {
         };
         assert!(state.observe(read_at(&old, 1)));
         assert!(matches!(
-            state.missing(&missing(&new), None),
+            state.missing(&missing(&new, 2), None),
             Missing::Building(_)
         ));
-        assert!(state.request(&missing(&new), 2, true).1);
+        assert!(state.request(&missing(&new, 2), 2, |_| true).1);
         assert!(
             state.observe(read_at(&old, 2)),
-            "a read from before the request"
+            "a read from before the question's"
         );
         assert!(state.request.is_some());
         assert!(state.observe(read_at(&new, 3)));
@@ -4749,11 +4786,50 @@ mod owner_state_tests {
         assert!(!state.observe(read_at(&old, 2)), "a late one");
         assert!(state.live.as_ref().is_some_and(|live| live.key == new.key));
         assert!(matches!(
-            state.missing(&missing(&old), None),
+            state.missing(&missing(&old, 1), None),
             Missing::Replaced
         ));
         assert!(state.observe(read_at(&old, 4)));
         assert!(state.request.is_none(), "replaced");
+
+        // A question for a revision is accepted while the owner reads the next one, and another
+        // call is at its deadline once that read is recorded.
+        let mut next = live(&old.key);
+        next.key.pin.index_revision += 1;
+        state.reads = 5;
+        let asked = missing(&old, 4);
+        let (accepted, _) = state.request(&asked, 5, |_| true);
+        assert!(matches!(accepted, Missing::Building(_)) && state.request.is_some());
+        assert!(state.observe(read_at(&next, 5)));
+        let (answer, _) = state.overdue(&asked, None, |_| CoreNeed::Exact, true);
+        let Some(Overdue::Building(now)) = answer else {
+            panic!("the newer revision is asked for");
+        };
+        assert_eq!(now.pin, next.key.pin);
+    }
+
+    /// Contention in the build of an older revision does not hold up a question for the head.
+    #[test]
+    fn a_failed_older_build_leaves_the_heads_question_its_turn() {
+        let (older, head) = (published(7).key, live(&published(8).key));
+        for current in [false, true] {
+            let key = if current {
+                head.key.clone()
+            } else {
+                older.clone()
+            };
+            let mut state = OwnerState::default();
+            assert!(state.observe(live(&head.key)));
+            state.head = Some(head.key.pin);
+            state.hinted = true;
+            let failure = Err(anyhow::anyhow!("storage_busy: SQLite lock contention"));
+            let (built, moved) = state.end_build(&key, failure);
+            assert!(!moved);
+            state.settle_build(key, Vec::new(), built, moved);
+            assert!(state.retry_at.is_some());
+            let turn = state.begin_turn(Instant::now());
+            assert_eq!(turn.is_none(), current, "only its own retry waits");
+        }
     }
 
     /// #1877: a build that panicked and cannot be judged waits for the bound, also with a hint

@@ -43,8 +43,9 @@ struct World {
     calls: [Call; 2],
     owner: Owner,
     step: Option<Live>,
-    /// The accepted request that has not ended, and `reads` then.
-    accepted: Option<(CoreKey, u64)>,
+    /// The accepted request that has not ended, `reads` then, and `reads` before the latest
+    /// question for it read.
+    accepted: Option<(CoreKey, u64, u64)>,
     /// Failed attempts at what the owner last read, in its present series.
     failed: u32,
     /// An attempt failed, and its retry is not due yet.
@@ -114,14 +115,18 @@ impl World {
         };
         let request = self.state.request.as_ref().expect("nothing is asked for");
         assert_eq!(request.key, key, "something else is asked for");
-        match &self.accepted {
-            Some((accepted, _)) => assert_eq!(*accepted, key, "an accepted request is lost"),
-            None => self.accepted = Some((key, request.since)),
+        let read = now.since.unwrap();
+        match &mut self.accepted {
+            Some((accepted, _, latest)) => {
+                assert_eq!(*accepted, key, "an accepted request is lost");
+                *latest = read.max(*latest);
+            }
+            None => self.accepted = Some((key, request.since, read)),
         }
     }
 
     fn ask(&mut self, call: usize, missing: ArchitectureBuilding, asked: u64) {
-        let (answer, _) = self.state.request(&missing, asked, true);
+        let (answer, _) = self.state.request(&missing, asked, |_| true);
         self.calls[call] = match answer {
             Missing::Building(_) => {
                 self.told(&missing);
@@ -131,6 +136,26 @@ impl World {
             Missing::Failed(_) => Call::Done,
             Missing::Answered | Missing::Replaced => Call::Rereads(missing),
         };
+    }
+
+    /// Whether the owner knows of a newer head or rules file than `waited`, whose core is
+    /// missing and can be built: then a call at its deadline must get `building`.
+    fn can_answer(&self, waited: &ArchitectureBuilding) -> bool {
+        let state = &self.state;
+        let Some(live) = &state.live else {
+            return false;
+        };
+        let newer = live.key.pin.index_revision > waited.pin.index_revision
+            || (live.key.pin == waited.pin
+                && WantedRules::Exactly(live.key.rules_hash.clone()) != waited.rules
+                && live.read > waited.since.unwrap());
+        let free = state
+            .request
+            .as_ref()
+            .is_none_or(|request| request.key == live.key);
+        let ended = state.spent.is_some() || state.published.iter().any(|p| p.key == live.key);
+        let runs = state.building_live();
+        newer && (free || runs) && !ended && !state.shutdown
     }
 
     fn end_turn(&mut self, turn: u64) {
@@ -183,6 +208,18 @@ impl World {
                 Call::Waits(missing, asked) => {
                     add(&name("wakes"), &|w| w.ask(call, missing.clone(), *asked));
                     add(&name("leaves"), &|w| w.calls[call] = Call::Done);
+                    add(&name("waits no longer"), &|w| {
+                        // Its request stays. Without one it reads again.
+                        let (answer, _) = w.state.request(missing, *asked, |_| true);
+                        w.calls[call] = match answer {
+                            Missing::Building(_) => {
+                                w.told(missing);
+                                Call::Done
+                            }
+                            Missing::Failed(_) => Call::Done,
+                            _ => Call::Rereads(missing.clone()),
+                        };
+                    });
                 }
                 Call::Rereads(waited) => {
                     add(&name("begins again"), &|w| {
@@ -190,7 +227,9 @@ impl World {
                     });
                     add(&name("is at its deadline"), &|w| {
                         let need = |_: RulesFile<'_>| CoreNeed::Exact;
+                        let can_answer = w.can_answer(waited);
                         let (answer, _) = w.state.overdue(waited, None, need, true);
+                        assert_eq!(answer.is_some(), can_answer, "at the deadline");
                         if let Some(Overdue::Building(now)) = answer {
                             w.told(&now);
                         }
@@ -270,6 +309,10 @@ impl World {
                     .state
                     .end_build::<Arc<ArchitectureCore>>(key, Err(anyhow::anyhow!(*end)));
                 w.state.settle_build(key.clone(), Vec::new(), ended, moved);
+                if let Some(later) = &mut w.state.later {
+                    // Its minutes are no move: a slow host must not make it due.
+                    later.due += Duration::from_secs(24 * 60 * 60);
+                }
                 if moved {
                     let charged = w.state.retry_at.is_some() || w.state.spent.is_some();
                     assert!(!charged, "another state's failure is charged");
@@ -343,12 +386,16 @@ impl World {
             (self.failed, self.resting) = (0, false);
         }
         assert!(!(self.state.hinted && self.state.retry_at.is_some()));
-        let Some((key, since)) = &self.accepted else {
+        let Some((key, since, latest)) = &self.accepted else {
             return;
         };
         let state = &self.state;
         let current = live.as_ref() == Some(key);
-        let later = state.live.as_ref().is_some_and(|live| live.read > *since);
+        let later = state.live.as_ref().is_some_and(|live| {
+            // Revisions only grow; rules files can come back.
+            live.key.pin.index_revision > key.pin.index_revision
+                || (live.key.pin == key.pin && live.read > *latest)
+        });
         let ended = state.shutdown
             || state.published.iter().any(|p| p.key == *key)
             || (state.spent.is_some() && current)
@@ -357,14 +404,15 @@ impl World {
                 .as_ref()
                 .is_some_and(|(turn, _)| turn > since)
             || (later && !current);
-        if ended {
-            self.accepted = None;
-            return;
-        }
         let kept = state
             .request
             .as_ref()
             .is_some_and(|request| request.key == *key);
+        if ended {
+            assert!(!(kept && later && !current), "an outdated request stays");
+            self.accepted = None;
+            return;
+        }
         assert!(kept, "an accepted request is lost");
         assert!(state.pending(), "nobody works on an accepted request");
     }
@@ -421,7 +469,7 @@ impl World {
             u64::from(state.shutdown),
             u64::from(self.failed),
             u64::from(self.resting),
-            of(self.accepted.as_ref().map(|(key, _)| key)),
+            of(self.accepted.as_ref().map(|(key, ..)| key)),
             u64::from(state.hinted),
             u64::from(state.stepping),
             state
@@ -441,9 +489,12 @@ impl World {
         for published in &state.published {
             print.push(id(&published.key) * 2 + u64::from(published.report_once));
         }
-        counts.push(self.accepted.as_ref().map_or(0, |(_, since)| *since));
+        counts.push(self.accepted.as_ref().map_or(0, |(_, since, _)| *since));
+        counts.push(self.accepted.as_ref().map_or(0, |(.., latest)| *latest));
         counts.push(state.live.as_ref().map_or(0, |live| live.read));
         counts.push(state.request.as_ref().map_or(0, |request| request.since));
+        let read = state.request.as_ref().and_then(|request| request.read);
+        counts.push(read.unwrap_or(0));
         counts.push(state.declined.as_ref().map_or(0, |(turn, _)| *turn));
         counts.push(self.step.as_ref().map_or(0, |live| live.read));
         for call in &self.calls {
